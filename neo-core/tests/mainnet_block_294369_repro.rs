@@ -63,7 +63,10 @@ fn open_state_store() -> StateStore {
         .parent()
         .expect("repo root")
         .to_path_buf();
-    let state_root_path = repo_root.join("data/mainnet/StateRoot");
+    let state_root_path = match std::env::var("NEO_REPRO_DB_PATH").ok() {
+        Some(p) if !p.is_empty() => Path::new(&p).to_path_buf(),
+        _ => repo_root.join("data/mainnet/StateRoot"),
+    };
     let provider = RocksDBStoreProvider::new(StorageConfig {
         path: state_root_path.clone(),
         read_only: true,
@@ -86,7 +89,11 @@ fn open_state_store() -> StateStore {
 fn replay_block_294369_debug() {
     let state_store = open_state_store();
     let Some(root_294368) = state_store.get_state_root(294_368).map(|r| r.root_hash) else {
-        eprintln!("state root 294368 not present; sync not yet there");
+        eprintln!(
+            "[SKIPPED] mainnet_block_294369_repro: state root 294368 not present in \
+             data/mainnet/StateRoot. This test is a no-op until the local DB has been \
+             synced past height 294_368. Reported as PASS but assertions did NOT run."
+        );
         return;
     };
     let trie = Arc::new(Mutex::new(state_store.trie_for_root(root_294368)));
@@ -217,7 +224,7 @@ fn replay_block_294369_debug() {
 
     let seeded_contracts = on_persist_engine.contracts_snapshot();
     let seeded_native_cache = on_persist_engine.native_contract_cache_handle();
-    let tx_states = on_persist_engine
+    let mut tx_states = on_persist_engine
         .take_state::<LedgerTransactionStates>()
         .unwrap_or_else(|| {
             LedgerTransactionStates::new(vec![
@@ -225,7 +232,7 @@ fn replay_block_294369_debug() {
                 PersistedTransactionState::new(&tx2, block.index()),
             ])
         });
-    let _ = tx_states;
+    drop(on_persist_engine);
 
     // Execute each tx and dump state
     for (idx, tx) in [&tx1, &tx2].iter().enumerate() {
@@ -265,6 +272,7 @@ fn replay_block_294369_debug() {
             None,
         )
         .expect("tx engine");
+        tx_engine.set_state(tx_states);
         tx_engine
             .load_script(tx.script().to_vec(), CallFlags::ALL, None)
             .expect("load");
@@ -282,6 +290,10 @@ fn replay_block_294369_debug() {
             eprintln!("  [{}] contract={} event={}", i, n.script_hash, n.event_name);
         }
 
+        tx_states = tx_engine
+            .take_state::<LedgerTransactionStates>()
+            .unwrap_or_else(|| LedgerTransactionStates::new(Vec::new()));
+
         // Both txs must FAULT on mainnet — if either HALTs, gas metering is wrong
         // and the resulting state writes would cascade through subsequent blocks.
         assert_eq!(
@@ -290,5 +302,70 @@ fn replay_block_294369_debug() {
             "tx{} must FAULT (gas={gas}) — HALT means gas is under-counted",
             idx + 1,
         );
+        // FAULT path: tx_snapshot writes are discarded (no merge into base_cache),
+        // matching production persist_block_internal behavior.
     }
+
+    // Run PostPersist on the block-level base_cache (mirrors persist_block_internal).
+    let mut post_persist_engine = ApplicationEngine::new_with_preloaded_native(
+        TriggerType::PostPersist,
+        None,
+        Arc::clone(&base_cache),
+        Some(Arc::clone(&block)),
+        ProtocolSettings::mainnet(),
+        neo_core::smart_contract::application_engine::TEST_MODE_GAS,
+        seeded_contracts,
+        seeded_native_cache,
+        None,
+    )
+    .expect("post persist engine");
+    post_persist_engine.set_state(tx_states);
+    post_persist_engine.native_post_persist().expect("post persist");
+    drop(post_persist_engine);
+
+    // Apply all non-Ledger storage changes to the trie and compute the new state root.
+    let mut applied = 0usize;
+    let mut skipped_ledger = 0usize;
+    let mut all: Vec<_> = base_cache.tracked_items().into_iter().collect();
+    all.sort_by(|a, b| (a.0.id, a.0.key()).cmp(&(b.0.id, b.0.key())));
+    let mut trie_guard = trie.lock();
+    for (key, trackable) in all.iter() {
+        let state_str = format!("{:?}", trackable.state);
+        if state_str == "None" || state_str == "NotFound" {
+            continue;
+        }
+        if key.id == -4 {
+            skipped_ledger += 1;
+            continue;
+        }
+        let key_bytes = key.to_array();
+        match state_str.as_str() {
+            "Added" | "Changed" => {
+                trie_guard
+                    .put(&key_bytes, &trackable.item.value_bytes())
+                    .expect("trie.put");
+                applied += 1;
+            }
+            "Deleted" => {
+                trie_guard.delete(&key_bytes).expect("trie.delete");
+                applied += 1;
+            }
+            _ => {}
+        }
+    }
+    let new_root = trie_guard
+        .root_hash()
+        .unwrap_or_else(neo_core::UInt256::zero);
+    eprintln!(
+        "applied={} skipped_ledger={} new_root={}",
+        applied, skipped_ledger, new_root
+    );
+    let expected_csharp_root = UInt256::parse(
+        "0x14de672b83fd13e8296edc7badf3e33a221eb5eb06d62e16f46966613bfa0b49",
+    )
+    .expect("parse expected C# root");
+    assert_eq!(
+        new_root, expected_csharp_root,
+        "block 294369 OnPersist + 2-FAULT-tx + PostPersist state root must match C# v3.9.1",
+    );
 }
