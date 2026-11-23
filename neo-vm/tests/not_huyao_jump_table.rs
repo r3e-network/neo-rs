@@ -16,7 +16,7 @@ fn run(script: Vec<u8>, jump_table: JumpTable) -> (VmState, Option<StackItem>) {
         .expect("load script");
     let state = engine.execute();
     let top = if state == VmState::HALT {
-        engine.result_stack().peek(0).ok().map(|item| item.clone())
+        engine.result_stack().peek(0).ok().cloned()
     } else {
         None
     };

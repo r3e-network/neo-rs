@@ -23,7 +23,6 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
@@ -437,7 +436,7 @@ impl RpcServer {
                 let gate = Arc::clone(&gate);
 
                 async move {
-                    Ok::<_, Infallible>(service_fn(move |req: hyper::Request<hyper::Body>| {
+                    Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
                         // R-7(d): the gate binds the peer identity around the
                         // whole call so handlers that create iterator sessions
                         // can enforce per-client quotas without access to the
@@ -527,7 +526,7 @@ impl RpcServer {
                 let gate = Arc::clone(&gate);
 
                 async move {
-                    Ok::<_, Infallible>(service_fn(move |req: hyper::Request<hyper::Body>| {
+                    Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
                         // R-7(d): the gate binds the peer identity around the
                         // whole call so handlers that create iterator sessions
                         // can enforce per-client quotas without access to the

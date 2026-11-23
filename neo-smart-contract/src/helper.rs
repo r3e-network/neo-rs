@@ -454,7 +454,7 @@ mod tests {
     /// policy getter returns the human-readable factor at every hardfork
     /// height, so the decimal form is always `raw * FEE_FACTOR`.
     fn exec_fee_factor_with_decimals(_settings: &ProtocolSettings, _index: u32, raw: u32) -> i64 {
-        i64::from(raw) * i64::from(crate::application_engine::FEE_FACTOR)
+        i64::from(raw) * crate::application_engine::FEE_FACTOR
     }
 
     /// Builds parameters the way the C# fee formula derived the push opcodes
@@ -481,7 +481,7 @@ mod tests {
         let cost = Helper::signature_contract_cost(&settings, 0, exec_fee_factor);
         // The pre-Huyao formula must equal the legacy
         // execFeeFactor * (PUSHDATA1 * 2 + SYSCALL + CheckSigPrice) exactly.
-        let legacy = (exec_fee_factor / i64::from(crate::application_engine::FEE_FACTOR))
+        let legacy = (exec_fee_factor / crate::application_engine::FEE_FACTOR)
             * (ApplicationEngine::get_opcode_price(OpCode::PUSHDATA1.byte()) * 2
                 + ApplicationEngine::get_opcode_price(OpCode::SYSCALL.byte())
                 + crate::application_engine::CHECK_SIG_PRICE);
@@ -543,7 +543,7 @@ mod tests {
         // execFeeFactor * (PUSHDATA1 * (m + n) + MOpcode + NOpcode + SYSCALL
         //                  + CheckSigPrice * n) exactly.
         let parameters = multi_sig_parameters(2, 3);
-        let legacy = (exec_fee_factor / i64::from(crate::application_engine::FEE_FACTOR))
+        let legacy = (exec_fee_factor / crate::application_engine::FEE_FACTOR)
             * (ApplicationEngine::get_opcode_price(OpCode::PUSHDATA1.byte()) * 5
                 + ApplicationEngine::get_opcode_price(parameters.m_opcode)
                 + ApplicationEngine::get_opcode_price(parameters.n_opcode)

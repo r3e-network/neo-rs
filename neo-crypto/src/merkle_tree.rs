@@ -247,10 +247,8 @@ fn trim_node(node: &mut MerkleTreeNode, index: usize, depth: usize, flags: &[boo
         (&node.left, &node.right),
         (Some(left), Some(right)) if left.hash == right.hash
     );
-    if !right_is_shared {
-        if let Some(right) = node.right.as_mut() {
-            trim_node(right, index * 2 + 1, depth - 1, flags);
-        }
+    if !right_is_shared && let Some(right) = node.right.as_mut() {
+        trim_node(right, index * 2 + 1, depth - 1, flags);
     }
 
     let left_pruned = node.left.as_ref().is_none_or(|child| child.is_pruned());

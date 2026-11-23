@@ -7,7 +7,6 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use warp::Filter;
@@ -165,9 +164,7 @@ pub(crate) fn max_post_body_len(settings: &RpcServerConfig) -> u64 {
     (settings.max_request_body_size as u64).max(1)
 }
 
-fn with_filters(
-    filters: RpcFilters,
-) -> impl Filter<Extract = (RpcFilters,), Error = Infallible> + Clone {
+fn with_filters(filters: RpcFilters) -> impl Filter<Extract = (RpcFilters,), Error = !> + Clone {
     warp::any().map(move || filters.clone())
 }
 

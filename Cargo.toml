@@ -98,7 +98,7 @@ exclude = [
 version = "0.22.0"
 edition = "2024"
 # MSRV equals the rust-toolchain.toml pin; see docs/TOOLCHAIN.md.
-rust-version = "1.99"
+rust-version = "1.100"
 authors = [
     "R3E Network <jimmy@r3e.network>"
 ]
@@ -112,7 +112,7 @@ readme = "README.md"
 
 [workspace.metadata]
 # Minimum supported Rust version policy
-msrv = "1.99"
+msrv = "1.100"
 
 # Inherited by every member via `[lints] workspace = true`. CI runs clippy with
 # CARGO_BUILD_WARNINGS=deny, so every `warn` here is a hard gate in CI.
@@ -134,6 +134,15 @@ too_many_arguments = "allow"
 field_reassign_with_default = "allow"
 assertions_on_constants = "allow"
 
+# Cargo 1.100 introduced manifest lints under the `cargo::` namespace. The
+# built-in unused-dependency check only observes the feature/target combination
+# being built, so a dependency used solely by an optional feature or a
+# non-default target reads as "unused"; with CARGO_BUILD_WARNINGS=deny that
+# would turn feature-matrix lanes red on false positives. Keep the check
+# advisory (visible locally) until it is feature-aware.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
 [workspace.dependencies]
 # === Internal crates ===
 # Foundation layer
@@ -147,8 +156,6 @@ neo-json = { path = "neo-json", version = "0.22.0" }
 neo-vm = { path = "neo-vm", version = "0.22.0" }
 neo-protocol = { path = "neo-protocol", version = "0.22.0" }
 neo-rpc = { path = "neo-rpc", version = "0.22.0" }
-neo-rpc-client = { path = "neo-rpc-client", version = "0.22.0" }
-neo-rpc-server = { path = "neo-rpc-server", version = "0.22.0" }
 neo-native-contracts = { path = "neo-native-contracts", version = "0.22.0" }
 
 # Generic actor runtime extracted from neo-core (task 189). It has no neo-*
@@ -167,13 +174,11 @@ neo-oracle = { path = "neo-oracle" }
 neo-consensus = { path = "neo-consensus" }
 neo-tee = { path = "neo-tee" }
 neo-hsm = { path = "neo-hsm" }
-neo-signer-server = { path = "neo-signer-server" }
 neo-ai-agent = { path = "neo-ai-agent", version = "0.22.0" }
 neo-probe = { path = "neo-probe", version = "0.22.0" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node
-neo-node = { path = "neo-node", version = "0.22.0" }
 
 # === Core dependencies ===
 # Async runtime
@@ -275,7 +280,6 @@ lazy_static = "1.4"
 tempfile = "=3.23.0"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "=1.7.0"
-mockall = "0.12"
 
 # === Profiling ===
 pprof = { version = "0.13", features = ["flamegraph", "criterion"] }
@@ -293,7 +297,6 @@ num_cpus = "1.16"
 murmur3 = "0.5"
 rayon = "=1.10.0"
 subtle = "2.5"
-byteorder = "1.5"
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 
 # Profiles

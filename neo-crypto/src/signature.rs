@@ -288,7 +288,7 @@ impl Secp256k1Crypto {
         let mut compressed = [0u8; 33];
         compressed[0] = if y_bit { 0x03 } else { 0x02 };
         compressed[1..].copy_from_slice(&to_32_bytes_be(&x));
-        let encoded = K256EncodedPoint::from_bytes(&compressed)
+        let encoded = K256EncodedPoint::from_bytes(compressed)
             .map_err(|_| CryptoError::invalid_signature("Invalid R point encoding"))?;
         let r_affine =
             Option::<K256AffinePoint>::from(K256AffinePoint::from_encoded_point(&encoded))

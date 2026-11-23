@@ -339,7 +339,7 @@ impl TemporaryStorage {
         }
 
         let storage_price = i128::from(engine.storage_price());
-        let max_ttl = u64::from(PolicyContract::MAX_TEMPORARY_STORAGE_MAX_TTL);
+        let max_ttl = PolicyContract::MAX_TEMPORARY_STORAGE_MAX_TTL;
         let mut min_old: i128 = 0;
         let mut actual_old: i128 = 0;
         let mut min_new: i128 = 0;

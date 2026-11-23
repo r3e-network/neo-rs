@@ -13,7 +13,6 @@ use neo_primitives::UInt256;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -47,9 +46,9 @@ impl ProxyGateway {
         let make = make_service_fn(move |_| {
             let gateway = self.clone();
             async move {
-                Ok::<_, Infallible>(service_fn(move |request| {
+                Ok::<_, !>(service_fn(move |request| {
                     let gateway = gateway.clone();
-                    async move { Ok::<_, Infallible>(gateway.handle(request).await) }
+                    async move { Ok::<_, !>(gateway.handle(request).await) }
                 }))
             }
         });
@@ -216,9 +215,9 @@ impl AdminApi {
         let make = make_service_fn(move |_| {
             let api = self.clone();
             async move {
-                Ok::<_, Infallible>(service_fn(move |request| {
+                Ok::<_, !>(service_fn(move |request| {
                     let api = api.clone();
-                    async move { Ok::<_, Infallible>(api.handle(request).await) }
+                    async move { Ok::<_, !>(api.handle(request).await) }
                 }))
             }
         });

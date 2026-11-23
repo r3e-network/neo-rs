@@ -79,7 +79,6 @@ pub(crate) fn ensure_wallet_can_validate(
 }
 
 /// Wallet-changed handler that starts/stops the consensus actor.
-
 struct ConsensusActor {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,

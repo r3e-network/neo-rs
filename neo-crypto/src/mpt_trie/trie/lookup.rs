@@ -165,14 +165,19 @@ where
             }
             NodeType::BranchNode => {
                 if offset < from.len() {
-                    for i in 0..(BRANCH_CHILD_COUNT - 1) {
+                    for (i, child_slot) in node
+                        .children
+                        .iter()
+                        .enumerate()
+                        .take(BRANCH_CHILD_COUNT - 1)
+                    {
                         let nibble = i as u8;
                         match from[offset].cmp(&nibble) {
                             Ordering::Less => {
                                 let mut new_path = path.clone();
                                 new_path.push(nibble);
                                 // Use Arc::clone for efficient structural sharing
-                                let child = node.children[i].as_ref().clone();
+                                let child = child_slot.as_ref().clone();
                                 Self::traverse(
                                     cache,
                                     Some(child),
@@ -185,7 +190,7 @@ where
                             Ordering::Equal => {
                                 let mut new_path = path.clone();
                                 new_path.push(nibble);
-                                let child = node.children[i].as_ref().clone();
+                                let child = child_slot.as_ref().clone();
                                 Self::traverse(
                                     cache,
                                     Some(child),
@@ -201,10 +206,15 @@ where
                 } else {
                     let child = node.children[BRANCH_VALUE_INDEX].as_ref().clone();
                     Self::traverse(cache, Some(child), path.clone(), from, offset, results)?;
-                    for i in 0..(BRANCH_CHILD_COUNT - 1) {
+                    for (i, child_slot) in node
+                        .children
+                        .iter()
+                        .enumerate()
+                        .take(BRANCH_CHILD_COUNT - 1)
+                    {
                         let mut new_path = path.clone();
                         new_path.push(i as u8);
-                        let child = node.children[i].as_ref().clone();
+                        let child = child_slot.as_ref().clone();
                         Self::traverse(cache, Some(child), new_path, from, offset, results)?;
                     }
                 }

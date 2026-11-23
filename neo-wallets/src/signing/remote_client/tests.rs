@@ -9,7 +9,6 @@ use crate::signing::{
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Request as HttpRequest, Response as HttpResponse, Server};
 use parking_lot::Mutex;
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::oneshot;
 
@@ -1035,7 +1034,7 @@ async fn spawn_mock_http_signer(
     let service = make_service_fn(move |_| {
         let connection_state = service_state.clone();
         async move {
-            Ok::<_, Infallible>(service_fn(move |request| {
+            Ok::<_, !>(service_fn(move |request| {
                 connection_state.clone().handle(request)
             }))
         }

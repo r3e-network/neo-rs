@@ -87,10 +87,7 @@ impl ApplicationEngine {
         // direct path would report a different instruction count, so the
         // canonical interpreter stays responsible for the outcome.
         let required = params.entry_instructions.len() as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
-        if self.direct_transfer_instruction_budget() < required {
-            return false;
-        }
-        true
+        self.direct_transfer_instruction_budget() >= required
     }
 
     /// Returns whether `hash` takes part in a transfer as a contract.

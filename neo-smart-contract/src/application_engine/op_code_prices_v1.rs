@@ -670,10 +670,12 @@ mod tests {
 
         stats.collect_type(StackItemType::Array);
         assert_eq!(new_array_gas(&stats), 126 * 10 + 2718);
-        assert_eq!(convert_gas(&stats), 77 * 0 + 134 * 10 + 3218);
+        // Array convert: 77 * refs + 134 * length + 3218 (refs delta is 0).
+        assert_eq!(convert_gas(&stats), 134 * 10 + 3218);
 
         stats.collect_type(StackItemType::Map);
-        assert_eq!(remove_gas(&stats), 96 * 0 + 706 * 10 + 6776);
+        // Map remove: 96 * refs + 706 * length + 6776 (refs delta is 0).
+        assert_eq!(remove_gas(&stats), 706 * 10 + 6776);
 
         stats.collect_type(StackItemType::Buffer);
         assert_eq!(reverse_items_gas(&stats), 9 * 10 + 1690);

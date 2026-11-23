@@ -84,14 +84,22 @@ impl AuditLog for FailOnCallAudit {
 }
 
 fn section(name: &str) -> DiagnosticsSection {
+    let audit_path =
+        std::env::temp_dir().join(format!("neo-task9-{name}-{}.jsonl", std::process::id()));
+    // The durable audit journal and the action store resume existing files
+    // (the audit window is seeded from the resumed tail), and Windows reuses
+    // process IDs, so a leftover journal from a previous test run with this
+    // PID would leak its events into this run's `audit_snapshot()`. Remove
+    // every stale generation (active file, rotated `.1`/`.2`, action store)
+    // before handing the path to the runtime.
+    for suffix in ["", ".1", ".2", ".actions", ".actions.1", ".actions.2"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", audit_path.display()));
+    }
     DiagnosticsSection {
         enabled: true,
         observe_only: false,
         audit_enabled: true,
-        audit_path: std::env::temp_dir()
-            .join(format!("neo-task9-{name}-{}.jsonl", std::process::id()))
-            .to_string_lossy()
-            .into_owned(),
+        audit_path: audit_path.to_string_lossy().into_owned(),
         evidence_queue_capacity: 16,
         event_freshness_ms: 10_000,
         sampling_interval_ms: 200,

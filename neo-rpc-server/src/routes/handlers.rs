@@ -11,7 +11,6 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
@@ -25,7 +24,7 @@ pub(super) async fn handle_post_request(
     origin: Option<HeaderValue>,
     auth_header: Option<String>,
     body: Bytes,
-) -> Result<HttpResponse, Infallible> {
+) -> Result<HttpResponse, !> {
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
     // A11: do not pre-charge Standard here — process_object charges the method tier once.
@@ -61,7 +60,7 @@ pub(super) async fn handle_get_request(
     auth_header: Option<String>,
     raw_query: String,
     max_query_len: u64,
-) -> Result<HttpResponse, Infallible> {
+) -> Result<HttpResponse, !> {
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
     // A11: charge only inside process_object (method tier). Pre-charging doubled GET cost.

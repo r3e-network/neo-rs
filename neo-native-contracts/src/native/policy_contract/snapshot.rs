@@ -92,7 +92,7 @@ impl PolicyContract {
     {
         Ok(
             self.get_exec_fee_factor_snapshot(snapshot, settings, block_height)? as i64
-                * neo_smart_contract::application_engine::FEE_FACTOR as i64,
+                * neo_smart_contract::application_engine::FEE_FACTOR,
         )
     }
 

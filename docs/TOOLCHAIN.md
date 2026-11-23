@@ -10,12 +10,12 @@ policy, and the compiler-level performance knobs that have been evaluated.
 
 | Item | Value | Where |
 |---|---|---|
-| Pinned toolchain | `1.99.1` | `rust-toolchain.toml` |
-| MSRV (`rust-version`) | `1.99` | `[workspace.package]` in `Cargo.toml` |
+| Pinned toolchain | `1.100.0` | `rust-toolchain.toml` |
+| MSRV (`rust-version`) | `1.100` | `[workspace.package]` in `Cargo.toml` |
 | Edition | `2024` | `[workspace.package]` in `Cargo.toml` |
 | Windows host | `x86_64-pc-windows-gnullvm` (LLVM-MinGW) or `x86_64-pc-windows-msvc` | local choice |
 | Fuzzing toolchain | `nightly` | `fuzz/rust-toolchain.toml` |
-| Docker builder | `rust:1.99.1-bookworm` | `Dockerfile` |
+| Docker builder | `rust:1.100.0-bookworm` | `Dockerfile` |
 
 ## Why MSRV equals the pinned toolchain
 
@@ -31,8 +31,8 @@ then run the verification steps at the end of this document.
 ## Usage
 
 ```bash
-# rustup reads rust-toolchain.toml and installs 1.99.1 + rustfmt + clippy on first use.
-# `rustc -vV` inside the repo must report 1.99.1. A standalone Rust install earlier
+# rustup reads rust-toolchain.toml and installs 1.100.0 + rustfmt + clippy on first use.
+# `rustc -vV` inside the repo must report 1.100.0. A standalone Rust install earlier
 # on PATH (this machine has one at "C:\Program Files\Rust stable LLVM 1.95") ignores
 # the pin; use %USERPROFILE%\.cargo\bin\cargo.exe in that case.
 cargo build --workspace
@@ -48,9 +48,25 @@ CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets
 ```
 
 CI installs the pinned toolchain via `dtolnay/rust-toolchain@master` with
-`toolchain: "1.99.1"`; `rust-toolchain.toml` would override any other choice
+`toolchain: "1.100.0"`; `rust-toolchain.toml` would override any other choice
 anyway. The `stable-forward` CI lane deliberately runs `cargo +stable` so a new
 stable release that breaks the build is noticed before the pin is moved.
+
+## Cargo manifest lints
+
+Cargo 1.100 introduced its own lint namespace (`cargo::…`) configurable through
+`[workspace.lints.cargo]`. The built-in `unused_dependencies` check only observes
+the feature/target combination being built, so dependencies used solely by an
+optional feature or a non-default target read as unused; the workspace keeps it
+`allow` (advisory) until the check is feature-aware, instead of letting
+`CARGO_BUILD_WARNINGS=deny` fail feature-matrix lanes on false positives.
+
+`CARGO_BUILD_WARNINGS=deny` also promotes Cargo's manifest-level warnings, so a
+warning cannot be silenced with an `allow` lint entry. The workspace-level
+`unused workspace dependency` diagnostic (a `[workspace.dependencies]` hoist no
+member references) therefore fails the gate; such entries are dead config and
+must be deleted, not allowed. When adding a hoist, reference it from a member
+manifest in the same change, or the CI clippy gate turns red.
 
 ## Lint policy
 
@@ -122,7 +138,7 @@ PGO_TRAIN_CMD="..." scripts/pgo-build.sh   # custom training workload, e.g. a ma
 Requires the `llvm-tools` rustup component (the script installs it). The
 optimised binary is written to `target/pgo/production/neo-node`.
 
-On Windows, run it with the MSVC host (`RUSTUP_TOOLCHAIN=1.99.1-x86_64-pc-windows-msvc`).
+On Windows, run it with the MSVC host (`RUSTUP_TOOLCHAIN=1.100.0-x86_64-pc-windows-msvc`).
 On `x86_64-pc-windows-gnullvm` the instrumented binaries crash during training
 (exit 139 in the `hashing` suite, observed with 1.99.1). Linux is unaffected.
 

@@ -113,7 +113,7 @@ impl OracleSnapshot for TestSnapshot {
     fn exec_fee_factor_with_decimals(&self) -> i64 {
         // Raw factor 30 with the full decimals applied
         // (C# `Policy.GetExecFeeFactorWithDecimals`).
-        30 * neo_smart_contract::application_engine::FEE_FACTOR as i64
+        30 * neo_smart_contract::application_engine::FEE_FACTOR
     }
 
     fn fee_per_byte(&self) -> i64 {

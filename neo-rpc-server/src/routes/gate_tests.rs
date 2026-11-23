@@ -46,7 +46,7 @@ fn counted_body(content: &'static [u8], reads: &Arc<AtomicUsize>) -> Body {
     let reads = Arc::clone(reads);
     Body::wrap_stream(futures::stream::once(async move {
         reads.fetch_add(1, Ordering::SeqCst);
-        Ok::<_, Infallible>(content)
+        Ok::<_, !>(content)
     }))
 }
 
@@ -69,14 +69,14 @@ fn get(path_and_query: &str, authorization: Option<&str>) -> Request<Body> {
 /// Stands in for the routes: counts calls and reads the whole body.
 fn draining_service(
     calls: &Arc<AtomicUsize>,
-) -> impl Service<Request<Body>, Response = Response<Body>, Error = Infallible> + use<> {
+) -> impl Service<Request<Body>, Response = Response<Body>, Error = !> + use<> {
     let calls = Arc::clone(calls);
     service_fn(move |request: Request<Body>| {
         let calls = Arc::clone(&calls);
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let _ = hyper::body::to_bytes(request.into_body()).await;
-            Ok::<_, Infallible>(Response::new(Body::empty()))
+            Ok::<_, !>(Response::new(Body::empty()))
         }
     })
 }
@@ -521,7 +521,7 @@ async fn client_identity_is_the_tcp_peer_not_a_forwarding_header() {
                     client_identity::current_client_key(),
                     request.extensions().get::<SocketAddr>().copied(),
                 ));
-                Ok::<_, Infallible>(Response::new(Body::empty()))
+                Ok::<_, !>(Response::new(Body::empty()))
             }
         })
     };
@@ -668,7 +668,7 @@ async fn timed<S>(
     service: S,
 ) -> (Result<Response<Body>, BodyReadError>, Duration)
 where
-    S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
+    S: Service<Request<Body>, Response = Response<Body>, Error = !>,
 {
     let started = tokio::time::Instant::now();
     let result = Arc::clone(gate)
@@ -787,7 +787,7 @@ async fn body_deadlines_end_once_the_body_is_complete() {
             .await
             .expect("buffered body");
         tokio::time::sleep(HANDLING).await;
-        Ok::<_, Infallible>(Response::new(Body::from(body)))
+        Ok::<_, !>(Response::new(Body::from(body)))
     });
 
     let (result, elapsed) = timed(&gate, post(Body::from(ECHO), ECHO.len(), None), slow).await;
@@ -854,7 +854,7 @@ async fn body_is_measured_as_it_arrives_not_as_declared() {
     let gate = body_gate(0, 0, 16);
     let calls = Arc::new(AtomicUsize::new(0));
     let pieces = |pieces: [&'static str; 2]| {
-        Body::wrap_stream(futures::stream::iter(pieces.map(Ok::<_, Infallible>)))
+        Body::wrap_stream(futures::stream::iter(pieces.map(Ok::<_, !>)))
     };
 
     // Sixteen bytes are allowed, however they arrive.

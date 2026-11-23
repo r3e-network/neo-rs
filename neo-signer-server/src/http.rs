@@ -30,7 +30,6 @@ use hyper::body::{Body, HttpBody};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,7 +210,7 @@ async fn handle_request(
     service: Arc<SignerService>,
     identity: Option<ClientIdentity>,
     request: Request<Body>,
-) -> Result<Response<Body>, Infallible> {
+) -> Result<Response<Body>, !> {
     Ok(route(service, identity, request).await)
 }
 

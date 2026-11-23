@@ -111,7 +111,7 @@ async fn spawn_upstream(
         let height = height.clone();
         let calls = calls.clone();
         async move {
-            Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+            Ok::<_, !>(service_fn(move |request: Request<Body>| {
                 let gates = gates.clone();
                 let height = height.clone();
                 let calls = calls.clone();
@@ -136,7 +136,7 @@ async fn spawn_upstream(
                         "id":id,
                         "result":height.load(Ordering::SeqCst),
                     });
-                    Ok::<_, Infallible>(Response::new(Body::from(body.to_string())))
+                    Ok::<_, !>(Response::new(Body::from(body.to_string())))
                 }
             }))
         }

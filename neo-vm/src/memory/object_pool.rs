@@ -109,6 +109,13 @@ impl<'a, T> Drop for PooledRef<'a, T> {
     }
 }
 
+impl<'a, T> PooledRef<'a, T> {
+    /// Returns whether this pooled reference has been returned to the pool.
+    pub fn returned(&self) -> bool {
+        self.returned.get()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,12 +172,5 @@ mod tests {
         // This should allocate new since ref1 wasn't recycled
 
         assert_eq!(pool.total_allocated(), 2);
-    }
-}
-
-impl<'a, T> PooledRef<'a, T> {
-    /// Returns whether this pooled reference has been returned to the pool.
-    pub fn returned(&self) -> bool {
-        self.returned.get()
     }
 }

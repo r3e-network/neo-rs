@@ -98,11 +98,7 @@ pub fn validate_serialization<T: Serialize + for<'de> Deserialize<'de> + Partial
 
     // 3. Validate size estimation accuracy
     let estimated_size = estimate_serialized_size(data)?;
-    if estimated_size != binary_serialized.len() {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(estimated_size == binary_serialized.len())
 }
 
 /// Compresses serialized data using LZ4 (production implementation matching C# Neo compression)

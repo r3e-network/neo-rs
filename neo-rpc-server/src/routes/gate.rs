@@ -24,7 +24,6 @@ use hyper::body::HttpBody;
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderValue, ORIGIN};
 use hyper::service::Service;
 use hyper::{Body, Method, Request, Response, StatusCode};
-use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -180,7 +179,7 @@ impl HttpGate {
         service: S,
     ) -> Result<Response<Body>, BodyReadError>
     where
-        S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
+        S: Service<Request<Body>, Response = Response<Body>, Error = !>,
     {
         client_identity::scope_client_key(
             remote.ip().to_string(),
@@ -196,7 +195,7 @@ impl HttpGate {
         mut service: S,
     ) -> Result<Response<Body>, BodyReadError>
     where
-        S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
+        S: Service<Request<Body>, Response = Response<Body>, Error = !>,
     {
         if let Some(refusal) = self.refuse(remote.ip(), &request) {
             // The body is dropped unread; hyper then closes the connection

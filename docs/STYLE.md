@@ -21,7 +21,7 @@ Dependencies point at the same layer or a lower one. `tests/tests/layer_boundary
 
 A wire layout that two types hash or encode has one writer. The unsigned Neo N3 block header is `neo-core/src/ledger/header_wire.rs` (`UnsignedHeader::WIRE_SIZE` is the byte length). Witness framing stays on the ledger `BlockHeader` and the P2P `Header`.
 
-On the Rust 1.99 pin, write new code with these forms:
+On the Rust 1.100 pin, write new code with these forms:
 
 | Form | Use |
 |---|---|
@@ -29,6 +29,7 @@ On the Rust 1.99 pin, write new code with these forms:
 | `if let A = x && let B = y` | Chained patterns. Prefer this over a nested `if let`. |
 | `std::assert_matches!` | Pattern assertions. The macro is not in the prelude, and the value must implement `Debug`. |
 | `Atomic*::update` | Infallible atomic read-modify-write. `fetch_update` stays only when the closure can fail. |
+| `!` | Infallible error slot. Write `Result<T, !>` / `Error = !`; do not write `Infallible`, which is only its alias. |
 | `Box::into_non_null` | A box that must be stored as a pointer. Do not pair `Box::into_raw` with `mem::forget(Box::from_raw(_))`. |
 
 `f32`/`f64::algebraic_*` is not used. Consensus code must stay deterministic. A permanent `Box::leak` that lives for the process (RPC method names) stays; leak-then-free does not.

@@ -34,7 +34,7 @@ Thanks for helping improve the Neo Rust node implementation. This guide will hel
 
 ### Prerequisites
 
-- **Rust**: 1.99.1, pinned by `rust-toolchain.toml`. Install [rustup](https://rustup.rs/);
+- **Rust**: 1.100.0, pinned by `rust-toolchain.toml`. Install [rustup](https://rustup.rs/);
   it selects the pinned toolchain automatically inside the repository. See
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) for the toolchain and lint policy.
 

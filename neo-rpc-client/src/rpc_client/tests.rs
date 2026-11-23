@@ -15,7 +15,6 @@ use neo_protocol::payloads::Transaction;
 use neo_protocol::payloads::block::Block;
 use num_bigint::BigInt;
 use regex::escape;
-use std::convert::Infallible;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -148,11 +147,11 @@ async fn start_slow_server(
         .serve(make_service_fn(move |_| {
             let body = body.to_string();
             async move {
-                Ok::<_, Infallible>(service_fn(move |_| {
+                Ok::<_, !>(service_fn(move |_| {
                     let body = body.clone();
                     async move {
                         tokio::time::sleep(delay).await;
-                        Ok::<_, Infallible>(Response::new(Body::from(body.clone())))
+                        Ok::<_, !>(Response::new(Body::from(body.clone())))
                     }
                 }))
             }

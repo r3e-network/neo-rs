@@ -385,14 +385,17 @@ mod tests {
     fn bls12381_deserialize_g2_identity_requires_iara() {
         let lib = CryptoLib::new();
         let g2_identity: Vec<u8> = std::iter::once(0xc0)
-            .chain(std::iter::repeat(0).take(95))
+            .chain(std::iter::repeat_n(0, 95))
             .collect();
 
         // C# v3.11.2: `G2Affine.FromCompressed` faults on the canonical
         // compressed identity before Iara — decompression computes
         // `y = sqrt(4(1+i))`, which does not exist in Fp2.
         let err = lib
-            .bls12381_deserialize(&engine_with_hardforks(&[]), &[g2_identity.clone()])
+            .bls12381_deserialize(
+                &engine_with_hardforks(&[]),
+                std::slice::from_ref(&g2_identity),
+            )
             .expect_err("pre-Iara G2 identity must fault");
         assert!(
             err.to_string().contains("Invalid G2 point"),
@@ -407,7 +410,7 @@ mod tests {
         let result = lib
             .bls12381_deserialize(
                 &engine_with_hardforks_and_snapshot(&[], snapshot),
-                &[g2_identity.clone()],
+                std::slice::from_ref(&g2_identity),
             )
             .expect("Iara accepts the canonical G2 identity");
         assert_eq!(result.len(), 1 + 96);
@@ -416,10 +419,13 @@ mod tests {
         // The G1 identity has no Iara dependency: sqrt(4) exists in Fp, so
         // `G1Affine.FromCompressed` accepts it in every hardfork.
         let g1_identity: Vec<u8> = std::iter::once(0xc0)
-            .chain(std::iter::repeat(0).take(47))
+            .chain(std::iter::repeat_n(0, 47))
             .collect();
         let result = lib
-            .bls12381_deserialize(&engine_with_hardforks(&[]), &[g1_identity.clone()])
+            .bls12381_deserialize(
+                &engine_with_hardforks(&[]),
+                std::slice::from_ref(&g1_identity),
+            )
             .expect("G1 identity is valid in every hardfork");
         assert_eq!(result.len(), 1 + 48);
         assert_eq!(&result[1..], &g1_identity[..]);

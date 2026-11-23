@@ -842,15 +842,15 @@ impl RefModel {
                     }
                 } else {
                     for value in values {
-                        if let RItem::Compound(value_id) = value {
-                            if self.heap[value_id].kind == Kind::Struct {
-                                let clone = self.clone_struct(value_id)?;
-                                self.remove_stack_reference(value);
-                                let clone = RItem::Compound(clone);
-                                self.add_stack_reference(clone, 1);
-                                self.heap[array].items.push(clone);
-                                continue;
-                            }
+                        if let RItem::Compound(value_id) = value
+                            && self.heap[value_id].kind == Kind::Struct
+                        {
+                            let clone = self.clone_struct(value_id)?;
+                            self.remove_stack_reference(value);
+                            let clone = RItem::Compound(clone);
+                            self.add_stack_reference(clone, 1);
+                            self.heap[array].items.push(clone);
+                            continue;
                         }
                         self.heap[array].items.push(value);
                     }

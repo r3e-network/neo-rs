@@ -266,9 +266,9 @@ pub(crate) fn roll_before_575(
         let context = engine
             .current_context_mut()
             .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-        let is_single_zero = context.evaluation_stack().len() == 1
-            && context.peek(0)?.as_integer()?.sign() == Sign::NoSign;
-        is_single_zero
+
+        context.evaluation_stack().len() == 1
+            && context.peek(0)?.as_integer()?.sign() == Sign::NoSign
     };
     if is_single_zero {
         engine.pop()?;

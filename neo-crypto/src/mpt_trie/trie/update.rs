@@ -467,8 +467,8 @@ where
 
                 // Collect non-empty child indexes
                 let mut indexes = Vec::with_capacity(2);
-                for i in 0..BRANCH_CHILD_COUNT {
-                    if !node.children[i].is_empty() {
+                for (i, child) in node.children.iter().enumerate() {
+                    if !child.is_empty() {
                         indexes.push(i as u8);
                         if indexes.len() > 1 {
                             break; // Early exit if more than one child
