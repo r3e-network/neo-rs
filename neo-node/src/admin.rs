@@ -16,9 +16,10 @@ use crate::signing_provider::NodeSignerRuntime;
 use crate::startup::BackgroundTasks;
 use crate::wallet_provider::NodeWalletProvider;
 use neo_admin::{
-    AccountInfo, AdminServerConfig, AdminSources, ConfigSource, KeySecurity, KeysReport,
-    KeysSource, NodeSnapshot, NodeSnapshotStore, PrincipalInfo, SignerProviderInfo, SignersReport,
-    TeeReport, WalletInfo,
+    AccountInfo, AdminServerConfig, AdminSources, ConfigSource, DynamicStatus, KeySecurity,
+    KeysReport, KeysSource, LogEntry, LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore,
+    PeerInfo, PeerTableStore, PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport,
+    WalletInfo,
 };
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_protocol::ProtocolSettings;
@@ -31,8 +32,17 @@ use zeroize::Zeroizing;
 /// How often the status pump refreshes the console snapshot.
 const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
 
+/// How often the pump re-samples the storage volume figures.
+const DISK_SAMPLE_EVERY_TICKS: u32 = 30;
+
 /// Account listing cap: the console never enumerates unbounded account sets.
 const ACCOUNT_LISTING_CAP: usize = 50;
+
+/// Log tail read budget: the console never pulls the whole log into memory.
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+/// Log tail entry cap.
+const LOG_TAIL_ENTRIES: usize = 400;
 
 /// Startup facts the console cannot observe on its own (feature-gated state).
 #[derive(Debug, Clone, Copy, Default)]
@@ -158,8 +168,15 @@ pub(crate) fn start_admin_console_if_enabled(
         backend_name.as_deref(),
         &facts,
     ));
+    let peer_store = PeerTableStore::new();
 
-    spawn_status_pump(tasks, system.clone(), snapshot_store.clone());
+    spawn_status_pump(
+        tasks,
+        system.clone(),
+        storage_path.clone(),
+        snapshot_store.clone(),
+        peer_store.clone(),
+    );
 
     let sources = AdminSources {
         snapshot: snapshot_store,
@@ -175,6 +192,8 @@ pub(crate) fn start_admin_console_if_enabled(
         keys: keys_source(wallet_provider, &facts),
         signers: signers_report(node_config, signer_runtime.as_deref(), &facts),
         tee: tee_report(node_config, &facts),
+        peers: Some(peer_store),
+        logs: logs_source(node_config),
         metrics: Some(Arc::new(|| {
             String::from_utf8_lossy(&crate::metrics::gather_prometheus()).into_owned()
         })),
@@ -231,6 +250,9 @@ fn initial_snapshot(
         privacy_enabled: facts.tee_runtime_active
             && node_config.privacy.as_ref().is_some_and(|p| p.enabled),
         tee_enabled: facts.tee_runtime_active,
+        peer_lag: 0,
+        disk_free_gb: None,
+        disk_total_gb: None,
     }
 }
 
@@ -243,20 +265,32 @@ fn network_name(magic: u32) -> &'static str {
 }
 
 /// One-second pump mirroring the metrics pump's reads into the console
-/// snapshot. Independent of the health endpoint: the console works even when
-/// `--health-port` is unset.
-fn spawn_status_pump(tasks: &BackgroundTasks, system: Arc<NeoSystem>, store: NodeSnapshotStore) {
+/// snapshot and peer table. Independent of the health endpoint: the console
+/// works even when `--health-port` is unset.
+fn spawn_status_pump(
+    tasks: &BackgroundTasks,
+    system: Arc<NeoSystem>,
+    storage_path: Option<String>,
+    store: NodeSnapshotStore,
+    peers: PeerTableStore,
+) {
     let shutdown = tasks.cancellation_token();
     tasks.spawn("admin status pump", async move {
-        status_pump_loop(system, store, shutdown).await;
+        status_pump_loop(system, storage_path, store, peers, shutdown).await;
     });
 }
 
 async fn status_pump_loop(
     system: Arc<NeoSystem>,
+    storage_path: Option<String>,
     store: NodeSnapshotStore,
+    peers: PeerTableStore,
     shutdown: CancellationToken,
 ) {
+    // Disk figures change far slower than the sync state; sample them on a
+    // slower cadence and carry the last known values forward.
+    let mut disk = (None, None);
+    let mut tick: u32 = 0;
     loop {
         tokio::select! {
             () = tokio::time::sleep(SNAPSHOT_POLL) => {}
@@ -276,18 +310,79 @@ async fn status_pump_loop(
         let fast_sync = system.context().is_fast_sync_mode();
         let is_syncing = fast_sync || header_height.saturating_sub(block_height) > 0;
 
-        store
-            .update_dynamic(
-                block_height,
-                header_height,
-                peer_count as u32,
-                mempool_verified as u32,
-                mempool_unverified as u32,
-                is_syncing,
-                fast_sync,
+        // The peer table doubles as the peer-height source: `peer_lag` is
+        // derived from the same snapshots the console renders.
+        let snapshots = system.remote_node_snapshots().await.unwrap_or_default();
+        let max_peer_height = snapshots
+            .iter()
+            .map(|snapshot| snapshot.last_block_index)
+            .max()
+            .unwrap_or(0);
+        let peer_lag = max_peer_height.saturating_sub(block_height);
+        peers
+            .update(
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| PeerInfo {
+                        address: snapshot.remote_address.to_string(),
+                        listen_port: snapshot.listen_tcp_port,
+                        version: snapshot.version,
+                        services: snapshot.services,
+                        last_block_index: snapshot.last_block_index,
+                        last_seen_unix: snapshot.timestamp,
+                    })
+                    .collect(),
             )
             .await;
+
+        if tick.is_multiple_of(DISK_SAMPLE_EVERY_TICKS) {
+            disk = sample_storage_disk(storage_path.as_deref());
+        }
+        tick = tick.wrapping_add(1);
+
+        store
+            .update_dynamic(DynamicStatus {
+                block_height,
+                header_height,
+                peer_count: peer_count as u32,
+                mempool_verified: mempool_verified as u32,
+                mempool_unverified: mempool_unverified as u32,
+                is_syncing,
+                fast_sync,
+                peer_lag,
+                disk_free_gb: disk.0,
+                disk_total_gb: disk.1,
+            })
+            .await;
     }
+}
+
+/// Free/total space of the volume hosting the storage path, in GiB. The same
+/// sysinfo read the metrics pump performs; `None` when the path is absent or
+/// no mount matches.
+fn sample_storage_disk(storage_path: Option<&str>) -> (Option<f64>, Option<f64>) {
+    use sysinfo::{DiskExt, System, SystemExt};
+
+    let Some(storage_path) = storage_path else {
+        return (None, None);
+    };
+    let storage_path = std::fs::canonicalize(storage_path)
+        .unwrap_or_else(|_| std::path::PathBuf::from(storage_path));
+    let mut system = System::new();
+    system.refresh_disks_list();
+    let Some(disk) = system
+        .disks()
+        .iter()
+        .filter(|disk| storage_path.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+    else {
+        return (None, None);
+    };
+    const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    (
+        Some(disk.available_space() as f64 / BYTES_PER_GB),
+        Some(disk.total_space() as f64 / BYTES_PER_GB),
+    )
 }
 
 /// The write validator: the exact loader path the node itself uses at boot
@@ -355,6 +450,128 @@ fn keys_source(
             },
         }
     })
+}
+
+/// Log tail source: resolves the log file exactly the way `init_tracing`
+/// does (file sink enabled + path either pointing at a file or a directory
+/// holding the dated `neo-node-*.log`) and re-reads a bounded tail on every
+/// request. A missing or unreadable file surfaces as an empty report, never
+/// as a fabricated one.
+fn logs_source(node_config: &NodeConfig) -> Option<LogsSource> {
+    let logging = &node_config.logging;
+    if !logging.active || !logging.file_enabled {
+        return None;
+    }
+    let provided = logging
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Logs");
+    let provided = std::path::Path::new(provided);
+    let file_path = if provided.is_file() || provided.extension().is_some() {
+        provided.to_path_buf()
+    } else {
+        provided.join(format!(
+            "neo-node-{}.log",
+            chrono::Local::now().format("%Y-%m-%d")
+        ))
+    };
+    let path = file_path.display().to_string();
+    Some(Arc::new(move || read_log_tail(&path)))
+}
+
+/// Reads the last [`LOG_TAIL_BYTES`] bytes of the log file and parses every
+/// complete line. JSON-formatted entries yield structured fields; other
+/// formats surface the raw line as the message.
+fn read_log_tail(path: &str) -> LogsReport {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return LogsReport {
+            path: None,
+            entries: Vec::new(),
+            truncated: false,
+        };
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return LogsReport {
+            path: None,
+            entries: Vec::new(),
+            truncated: false,
+        };
+    }
+    let mut text = String::new();
+    if file.take(LOG_TAIL_BYTES).read_to_string(&mut text).is_err() {
+        return LogsReport {
+            path: None,
+            entries: Vec::new(),
+            truncated: false,
+        };
+    }
+
+    // Drop the first partial line when the window starts mid-line.
+    let lines: Vec<&str> = if start > 0 {
+        match text.split_once('\n') {
+            Some((_, rest)) => rest.lines().collect(),
+            None => Vec::new(),
+        }
+    } else {
+        text.lines().collect()
+    };
+    let skipped_by_cap = lines.len().saturating_sub(LOG_TAIL_ENTRIES);
+    let entries: Vec<LogEntry> = lines[skipped_by_cap..]
+        .iter()
+        .map(|line| parse_log_line(line))
+        .collect();
+    LogsReport {
+        path: Some(path.to_string()),
+        entries,
+        truncated: start > 0 || skipped_by_cap > 0,
+    }
+}
+
+/// One log line: structured when it parses as the crate's JSON log format,
+/// raw otherwise.
+fn parse_log_line(line: &str) -> LogEntry {
+    let trimmed = line.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let timestamp = value
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let level = value
+            .get("level")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let target = value
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let message = value
+            .pointer("/fields/message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        if !level.is_empty() {
+            return LogEntry {
+                timestamp,
+                level,
+                target,
+                message,
+            };
+        }
+    }
+    LogEntry {
+        timestamp: None,
+        level: String::new(),
+        target: String::new(),
+        message: trimmed.to_string(),
+    }
 }
 
 fn signers_report(

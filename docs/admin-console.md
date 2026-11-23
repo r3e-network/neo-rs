@@ -11,13 +11,15 @@ The console covers node operation end to end:
 
 | Tab | Content |
 |-----|---------|
-| Overview | block/header height, header lag, peers, mempool (verified/unverified), uptime, execution mode, storage, feature chips (RPC, consensus, oracle, state service, privacy, TEE) |
-| Configuration | the full node profile rendered as editable typed fields, with change tracking, revert, and safe server-side apply |
-| Identity | network identity (name, magic, seeds, listen port) and node data identity (storage path/backend, build version) |
+| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity |
+| Peers | summary tiles (highest/average peer height) plus a sortable, searchable peer table (address, listen port, version, services, height, lag vs local, last seen) |
+| Configuration | the full node profile as editable typed fields with key search, per-field revert, pending-change tracking, a review-and-apply diff modal, and a raw masked-TOML view |
+| Identity | network identity (name, magic, listen port, seeds) and node data identity (storage, backend, build, profile path) |
 | Keys & Wallets | active wallet backend, accounts (address, label, default/locked/has-key state) — read-only |
-| Key Security | effective key security level (TEE/HSM/software), TEE posture, simulation warnings, recommendations |
+| Key Security | effective key security level (TEE/HSM/software), TEE posture with simulation warnings, recommendations |
 | Signers | unified signer service status (default provider, policy version, request timeout), purposes, providers and principal tables |
-| Metrics | raw Prometheus text exposition |
+| Logs | live tail of the node's log file with level chips, message/target search, follow mode and structured JSON parsing |
+| Metrics | Prometheus text exposition with syntax coloring |
 
 ## Enabling
 
@@ -86,6 +88,8 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/keys` | token | Wallet backend + account metadata (read-only) |
 | GET | `/api/signers` | token | Signer service report (providers, purposes, principals) |
 | GET | `/api/tee` | token | TEE mode, privacy posture, attestation state |
+| GET | `/api/peers` | token | Connected-peer table: address, listen port, version, services, reported height, last seen (503 when unavailable) |
+| GET | `/api/logs` | token | Bounded tail of the node's log file (last 256 KiB, ≤ 400 entries; 503 when file logging is off) |
 | GET | `/api/metrics` | token | Prometheus text exposition (503 when metrics are off) |
 
 Wallet and key operations are read-only by design; secret material, wallet
@@ -101,9 +105,13 @@ graph and receives all node state through injected sources
 closures, metrics provider). `neo-node/src/admin.rs` is the only adapter:
 
 - a 1-second status pump mirrors the metrics pump reads (block/header
-  height, peers, mempool, sync state) into a `NodeSnapshotStore`; snapshots
-  older than 10 s are flagged stale in `/api/overview`;
+  height, peers, mempool, sync state, per-peer height snapshots, sampled
+  storage-volume figures) into a `NodeSnapshotStore` and `PeerTableStore`;
+  snapshots older than 10 s are flagged stale in `/api/overview`;
 - the config validator re-uses startup validation;
+- the log tail source resolves the log file exactly like `init_tracing`
+  (file logging enabled + file path or dated `neo-node-*.log`) and re-reads a
+  bounded tail per request — JSON lines are parsed into structured entries;
 - wallet/signer/TEE reports are assembled from the live runtime handles
   (`NodeWalletProvider`, `NodeSignerRuntime`, TEE facts passed at startup).
 
@@ -112,11 +120,11 @@ down with the node's graceful shutdown sequence.
 
 ## Test coverage
 
-- `cargo test -p neo-admin` — 23 tests: auth (401 without/wrong token),
+- `cargo test -p neo-admin` — 25 tests: auth (401 without/wrong token),
   route surface, CSP headers, masked config view over HTTP, PUT roundtrip
-  with validation, bad-body/unknown-path handling, fail-closed config
-  validation, plus `config_api` unit tests for masking, type checks,
-  null-removal, comment preservation and validator failure.
+  with validation, peers and logs endpoints, bad-body/unknown-path handling,
+  fail-closed config validation, plus `config_api` unit tests for masking,
+  type checks, null-removal, comment preservation and validator failure.
 - Feature combos: `cargo check -p neo-node --no-default-features`
   (console compiled out), `--features tee`, `--features tee-sgx`
   (console + TEE coexistence).

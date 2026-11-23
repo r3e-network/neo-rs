@@ -68,6 +68,9 @@ pub type ConfigValidator = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>
 /// Read-only key and wallet status, refreshed on every request.
 pub type KeysSource = Arc<dyn Fn() -> KeysReport + Send + Sync>;
 
+/// Node log tail, refreshed on every request.
+pub type LogsSource = Arc<dyn Fn() -> LogsReport + Send + Sync>;
+
 /// Prometheus exposition passthrough, refreshed on every request.
 pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -92,6 +95,10 @@ pub struct AdminSources {
     pub signers: SignersReport,
     /// TEE posture, immutable after startup.
     pub tee: TeeReport,
+    /// Optional live peer table, refreshed by the status pump.
+    pub peers: Option<PeerTableStore>,
+    /// Optional node log tail.
+    pub logs: Option<LogsSource>,
     /// Optional Prometheus exposition.
     pub metrics: Option<MetricsSource>,
 }
@@ -107,30 +114,78 @@ impl NodeSnapshotStore {
     }
 
     /// Replaces the dynamic fields and stamps `updated_at_unix`.
-    pub async fn update_dynamic(
-        &self,
-        block_height: u32,
-        header_height: u32,
-        peer_count: u32,
-        mempool_verified: u32,
-        mempool_unverified: u32,
-        is_syncing: bool,
-        fast_sync: bool,
-    ) {
+    ///
+    /// The disk figures are optional: the embedder samples them on a slower
+    /// cadence than the one-second sync fields and carries the last known
+    /// values forward between samples.
+    pub async fn update_dynamic(&self, dynamic: DynamicStatus) {
         let mut snapshot = self.0.write().await;
-        snapshot.block_height = block_height;
-        snapshot.header_height = header_height;
-        snapshot.peer_count = peer_count;
-        snapshot.mempool_verified = mempool_verified;
-        snapshot.mempool_unverified = mempool_unverified;
-        snapshot.mempool_total = mempool_verified + mempool_unverified;
-        snapshot.is_syncing = is_syncing;
-        snapshot.fast_sync = fast_sync;
+        snapshot.block_height = dynamic.block_height;
+        snapshot.header_height = dynamic.header_height;
+        snapshot.peer_count = dynamic.peer_count;
+        snapshot.mempool_verified = dynamic.mempool_verified;
+        snapshot.mempool_unverified = dynamic.mempool_unverified;
+        snapshot.mempool_total = dynamic.mempool_verified + dynamic.mempool_unverified;
+        snapshot.is_syncing = dynamic.is_syncing;
+        snapshot.fast_sync = dynamic.fast_sync;
+        snapshot.peer_lag = dynamic.peer_lag;
+        if let Some(free) = dynamic.disk_free_gb {
+            snapshot.disk_free_gb = Some(free);
+        }
+        if let Some(total) = dynamic.disk_total_gb {
+            snapshot.disk_total_gb = Some(total);
+        }
         snapshot.updated_at_unix = unix_now();
     }
 
     /// Clones the current snapshot.
     pub async fn read(&self) -> NodeSnapshot {
+        self.0.read().await.clone()
+    }
+}
+
+/// The per-tick dynamic observation the embedder's status pump delivers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicStatus {
+    /// Persisted block index.
+    pub block_height: u32,
+    /// Highest known header index.
+    pub header_height: u32,
+    /// Connected peers.
+    pub peer_count: u32,
+    /// Verified mempool transactions.
+    pub mempool_verified: u32,
+    /// Unverified mempool transactions.
+    pub mempool_unverified: u32,
+    /// The node considers itself behind the chain tip.
+    pub is_syncing: bool,
+    /// Fast-sync (accelerated catch-up) mode is active.
+    pub fast_sync: bool,
+    /// `max_peer_height - block_height`, from the peer-reported heights.
+    pub peer_lag: u32,
+    /// Free space on the storage volume (GiB), when sampled.
+    pub disk_free_gb: Option<f64>,
+    /// Total space on the storage volume (GiB), when sampled.
+    pub disk_total_gb: Option<f64>,
+}
+
+/// Shared, lock-protected peer table the embedder updates once per second.
+#[derive(Debug, Clone, Default)]
+pub struct PeerTableStore(pub(crate) Arc<RwLock<Vec<PeerInfo>>>);
+
+impl PeerTableStore {
+    /// Creates the store with the initial (empty) table.
+    pub fn new() -> Self {
+        Self(Arc::new(RwLock::new(Vec::new())))
+    }
+
+    /// Replaces the table.
+    pub async fn update(&self, peers: Vec<PeerInfo>) {
+        *self.0.write().await = peers;
+    }
+
+    /// Clones the current table.
+    pub async fn read(&self) -> Vec<PeerInfo> {
         self.0.read().await.clone()
     }
 }
@@ -161,6 +216,8 @@ pub struct NodeSnapshot {
     pub header_height: u32,
     /// `header_height - block_height`.
     pub header_lag: u32,
+    /// `max_peer_height - block_height`, from the peer-reported heights.
+    pub peer_lag: u32,
     /// Connected peers.
     pub peer_count: u32,
     /// Verified mempool transactions.
@@ -193,6 +250,52 @@ pub struct NodeSnapshot {
     pub privacy_enabled: bool,
     /// A TEE runtime is active.
     pub tee_enabled: bool,
+    /// Free space on the storage volume (GiB), when sampled.
+    pub disk_free_gb: Option<f64>,
+    /// Total space on the storage volume (GiB), when sampled.
+    pub disk_total_gb: Option<f64>,
+}
+
+/// One connected peer as reported by the local node actor.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PeerInfo {
+    /// Remote socket endpoint as seen by the transport.
+    pub address: String,
+    /// Listener TCP port the peer advertises to the network.
+    pub listen_port: u16,
+    /// Protocol version negotiated with the peer.
+    pub version: u32,
+    /// Service bitmask advertised by the peer.
+    pub services: u64,
+    /// Last block height reported by the peer.
+    pub last_block_index: u32,
+    /// Unix second the peer record was last refreshed.
+    pub last_seen_unix: u64,
+}
+
+/// Tail of the node log file, as resolved by the embedder.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LogsReport {
+    /// Log file the entries came from, when file logging is active.
+    pub path: Option<String>,
+    /// Entries, newest last. Bounded by the embedder's cap.
+    pub entries: Vec<LogEntry>,
+    /// The tail was cut at the read budget.
+    pub truncated: bool,
+}
+
+/// One parsed log line. JSON-formatted logs yield structured fields; other
+/// formats surface the raw line as the message.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LogEntry {
+    /// Timestamp as printed by the logger, when present.
+    pub timestamp: Option<String>,
+    /// Log level (`INFO`, `WARN`, ...).
+    pub level: String,
+    /// Tracing target (`neo`, `neo::admin`, ...).
+    pub target: String,
+    /// Log message.
+    pub message: String,
 }
 
 /// Wallet and account status. Read-only: the console never handles key

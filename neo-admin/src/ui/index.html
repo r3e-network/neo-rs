@@ -5,526 +5,1069 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>neo-rs Node Console</title>
 <style>
-  :root {
-    --bg: #0d1117; --panel: #161b22; --panel-2: #1c2129; --border: #30363d;
-    --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
-    --yellow: #d29922; --red: #f85149; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; }
-  body { background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  #app { display: flex; min-height: 100vh; }
-  #nav { width: 216px; flex: none; background: var(--panel); border-right: 1px solid var(--border); padding: 16px 0; display: flex; flex-direction: column; }
-  #nav .logo { padding: 4px 18px 16px; font-weight: 700; letter-spacing: .5px; }
-  #nav .logo small { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
-  #nav .item { display: block; padding: 8px 18px; color: var(--muted); text-decoration: none; border-left: 2px solid transparent; cursor: pointer; }
-  #nav .item:hover { color: var(--fg); background: var(--panel-2); }
-  #nav .item.active { color: var(--fg); border-left-color: var(--accent); background: var(--panel-2); }
-  #nav .foot { margin-top: auto; padding: 12px 18px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--border); }
-  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  #topbar { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  #topbar h1 { font-size: 16px; margin: 0; flex: 1; }
-  #conn { font-size: 12px; color: var(--muted); }
-  #conn .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; background: var(--red); }
-  #conn.ok .dot { background: var(--green); }
-  #tokenbox { display: none; }
-  #tokenbox input { width: 260px; }
-  #view { padding: 24px; overflow: auto; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-  .card .v { font-size: 24px; font-family: var(--mono); margin-top: 4px; }
-  .card .l { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
-  .card .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-  th, td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; background: var(--panel-2); }
-  tr:last-child td { border-bottom: none; }
-  td.mono { font-family: var(--mono); }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
-  .panel > h3 { margin: 0 0 12px; font-size: 14px; }
-  .panel > h3 .hint { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 8px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
-  .chip { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); }
-  .chip.on { color: var(--fg); border-color: var(--green); }
-  .chip.off { color: var(--muted); }
-  .chip.warn { color: var(--yellow); border-color: var(--yellow); }
-  .banner { border: 1px solid var(--yellow); background: rgba(210,153,34,.08); color: var(--fg); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
-  .banner.err { border-color: var(--red); background: rgba(248,81,73,.08); }
-  .banner.ok { border-color: var(--green); background: rgba(63,185,80,.08); }
-  .row { display: grid; grid-template-columns: 220px 1fr auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); }
-  .row:last-child { border-bottom: none; }
-  .row .k { font-family: var(--mono); font-size: 13px; }
-  .row .k .t { color: var(--muted); font-size: 11px; margin-left: 6px; }
-  .row input[type=text], .row input[type=number], .row input[type=password] { width: 100%; max-width: 480px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-family: var(--mono); font-size: 13px; }
-  .row.changed input { border-color: var(--accent); }
-  .row .mask-note { color: var(--yellow); font-size: 11px; }
-  .btn { background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
-  .btn.primary { background: #1f6feb; border-color: #1f6feb; }
-  .btn:disabled { opacity: .45; cursor: default; }
-  .actions { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 12px 0; background: linear-gradient(transparent, var(--bg) 30%); }
-  pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; max-height: 60vh; font-size: 12px; }
-  #overlay { position: fixed; inset: 0; background: rgba(13,17,23,.9); display: none; align-items: center; justify-content: center; z-index: 10; }
-  #overlay .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 28px; width: 400px; }
-  #overlay .box h2 { margin-top: 0; font-size: 16px; }
-  #overlay .box input { width: 100%; margin: 12px 0; }
-  #toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; }
-  .msg { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 16px; margin-top: 8px; max-width: 420px; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,.4); }
-  .msg.err { border-left-color: var(--red); } .msg.ok { border-left-color: var(--green); }
-  .empty { color: var(--muted); padding: 18px; border: 1px dashed var(--border); border-radius: 8px; }
-  .kv { display: grid; grid-template-columns: 200px 1fr; gap: 6px 12px; font-size: 13px; }
-  .kv .k { color: var(--muted); }
-  .kv .v { font-family: var(--mono); word-break: break-all; }
-  a { color: var(--accent); }
-  h2.view { font-size: 18px; margin: 0 0 16px; }
+:root {
+  --bg:#0a0d13; --bg2:#0d1219; --panel:#121a26; --panel2:#16202e; --panel3:#1a2735;
+  --border:#1d2a3a; --border2:#27364a; --border3:#32465e;
+  --text:#d9e4f2; --muted:#8fa1b8; --dim:#5f7186;
+  --accent:#41a5ee; --accent-soft:rgba(65,165,238,.14);
+  --ok:#3fcf8e; --ok-soft:rgba(63,207,142,.13);
+  --warn:#e8b64c; --warn-soft:rgba(232,182,76,.13);
+  --err:#ef6672; --err-soft:rgba(239,102,114,.12);
+  --purple:#b48ef0; --cyan:#49c9c0;
+  --mono:'Cascadia Code','Consolas','SF Mono',monospace;
+  --sans:-apple-system,'Segoe UI','Inter',system-ui,sans-serif;
+  --r-sm:6px; --r-md:9px; --r-lg:13px;
+  --shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.25);
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+html,body { height:100%; }
+body { background:var(--bg); color:var(--text); font-family:var(--sans); font-size:14px; line-height:1.45; }
+::-webkit-scrollbar { width:10px; height:10px; }
+::-webkit-scrollbar-thumb { background:var(--border2); border-radius:5px; border:2px solid var(--bg); }
+::-webkit-scrollbar-track { background:transparent; }
+::selection { background:rgba(65,165,238,.3); }
+.mono { font-family:var(--mono); }
+.hidden { display:none !important; }
+
+/* ---------- lock overlay ---------- */
+#lock { position:fixed; inset:0; z-index:100; display:flex; align-items:center; justify-content:center;
+  background:radial-gradient(1000px 600px at 50% 30%,#101a28 0%,var(--bg) 70%); }
+.lock-card { width:380px; padding:34px 30px; background:var(--panel); border:1px solid var(--border);
+  border-radius:var(--r-lg); box-shadow:var(--shadow); text-align:center; }
+.lock-brand { display:flex; align-items:center; justify-content:center; gap:10px; margin-bottom:6px; }
+.lock-brand svg { width:30px; height:30px; }
+.lock-brand span { font-size:21px; font-weight:700; letter-spacing:.4px; }
+.lock-sub { color:var(--muted); font-size:12.5px; margin-bottom:22px; }
+.lock-input { width:100%; padding:11px 14px; background:var(--bg2); border:1px solid var(--border2);
+  border-radius:var(--r-md); color:var(--text); font-family:var(--mono); font-size:13px; outline:none; transition:border .15s; }
+.lock-input:focus { border-color:var(--accent); }
+.lock-err { color:var(--err); font-size:12.5px; margin-top:12px; min-height:16px; }
+.lock-hint { margin-top:14px; font-size:11.5px; color:var(--dim); line-height:1.6; }
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:8px 16px;
+  background:var(--panel2); border:1px solid var(--border2); border-radius:var(--r-md);
+  color:var(--text); font-size:13px; font-weight:600; cursor:pointer; transition:all .15s; user-select:none; }
+.btn:hover { border-color:var(--border3); background:var(--panel3); }
+.btn:disabled { opacity:.45; cursor:not-allowed; }
+.btn.primary { background:var(--accent); border-color:transparent; color:#08131f; }
+.btn.primary:hover { filter:brightness(1.12); }
+.btn.danger { background:var(--err-soft); border-color:rgba(239,102,114,.4); color:var(--err); }
+.btn.ghost { background:transparent; border-color:transparent; color:var(--muted); }
+.btn.ghost:hover { color:var(--text); background:var(--panel2); }
+.btn.sm { padding:5px 11px; font-size:12px; border-radius:var(--r-sm); }
+.btn.wide { width:100%; margin-top:14px; padding:11px; }
+
+/* ---------- app frame ---------- */
+.app { display:grid; grid-template-columns:224px 1fr; height:100vh; }
+.sidebar { display:flex; flex-direction:column; background:var(--bg2); border-right:1px solid var(--border); padding:16px 10px; }
+.brand { display:flex; align-items:center; gap:9px; padding:6px 10px 18px; }
+.brand svg { width:24px; height:24px; }
+.brand b { font-size:16px; letter-spacing:.3px; }
+.brand small { color:var(--dim); font-weight:400; }
+.nav { flex:1; display:flex; flex-direction:column; gap:2px; overflow-y:auto; }
+.nav a { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:var(--r-md);
+  color:var(--muted); text-decoration:none; font-size:13px; font-weight:500; transition:all .12s; cursor:pointer; }
+.nav a svg { width:15px; height:15px; opacity:.75; flex:none; }
+.nav a:hover { color:var(--text); background:var(--panel2); }
+.nav a.active { color:var(--text); background:var(--accent-soft); box-shadow:inset 2px 0 0 var(--accent); }
+.nav a.active svg { opacity:1; }
+.nav a .badge { margin-left:auto; }
+.sidebar-foot { padding:10px 8px 0; border-top:1px solid var(--border); margin-top:8px;
+  color:var(--dim); font-size:10.5px; line-height:1.7; }
+
+.badge { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:20px;
+  font-size:10.5px; font-weight:700; letter-spacing:.4px; }
+.badge.ok { background:var(--ok-soft); color:var(--ok); }
+.badge.warn { background:var(--warn-soft); color:var(--warn); }
+.badge.err { background:var(--err-soft); color:var(--err); }
+.badge.dim { background:var(--panel2); color:var(--muted); }
+.badge.acc { background:var(--accent-soft); color:var(--accent); }
+
+/* ---------- main / topbar ---------- */
+.main { display:flex; flex-direction:column; min-width:0; }
+.topbar { display:flex; align-items:center; gap:12px; padding:13px 22px; border-bottom:1px solid var(--border);
+  background:var(--bg2); flex:none; }
+.topbar h1 { font-size:15.5px; font-weight:700; letter-spacing:.2px; margin-right:4px; }
+.topbar .spacer { flex:1; }
+.pillbox { display:flex; gap:14px; align-items:center; color:var(--muted); font-size:12px; }
+.pillbox .p { display:flex; align-items:center; gap:5px; }
+.pillbox .p b { color:var(--text); font-weight:600; }
+.pillbox .p .mono { font-size:11.5px; color:var(--muted); }
+.refresh-ctl { display:flex; align-items:center; gap:7px; }
+select,input[type=text],input[type=number],input[type=password] { background:var(--bg2); color:var(--text);
+  border:1px solid var(--border2); border-radius:var(--r-sm); padding:5px 9px; font-size:12.5px;
+  font-family:var(--sans); outline:none; }
+select:focus,input:focus { border-color:var(--accent); }
+.view { flex:1; overflow-y:auto; padding:22px; }
+
+/* ---------- cards / grids ---------- */
+.grid { display:grid; gap:14px; margin-bottom:16px; }
+.grid.stats { grid-template-columns:repeat(auto-fit,minmax(158px,1fr)); }
+.grid.two { grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
+.grid.charts { grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); }
+.card { background:var(--panel); border:1px solid var(--border); border-radius:var(--r-lg); padding:16px 18px; }
+.card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--muted); margin-bottom:12px;
+  display:flex; align-items:center; gap:8px; }
+.card h2 svg { width:13px; height:13px; opacity:.6; }
+.card h2 .right { margin-left:auto; text-transform:none; letter-spacing:0; }
+
+/* ---------- stat tile ---------- */
+.stat { background:var(--panel); border:1px solid var(--border); border-radius:var(--r-lg); padding:13px 15px; position:relative; overflow:hidden; }
+.stat .k { color:var(--muted); font-size:11px; font-weight:600; letter-spacing:.5px; text-transform:uppercase; margin-bottom:4px; }
+.stat .v { font-size:23px; font-weight:700; font-family:var(--mono); letter-spacing:-.5px; }
+.stat .v small { font-size:12px; color:var(--dim); font-weight:500; }
+.stat .d { margin-top:4px; font-size:11px; color:var(--dim); min-height:14px; }
+.stat.hl { border-color:rgba(65,165,238,.35); }
+.stat.ok .v { color:var(--ok); }
+.stat.warn .v { color:var(--warn); }
+.stat.err .v { color:var(--err); }
+.stat .spark { position:absolute; right:0; bottom:0; left:0; height:26px; opacity:.85; pointer-events:none; }
+
+/* ---------- charts ---------- */
+.chart-wrap { position:relative; }
+.chart-wrap svg.chart { width:100%; display:block; border-radius:var(--r-sm); background:var(--bg2); }
+.chart-hud { display:flex; justify-content:space-between; margin-top:8px; font-size:11px; color:var(--dim); font-family:var(--mono); }
+.chart-hud .now { color:var(--text); }
+
+/* ---------- tables ---------- */
+.tbl { width:100%; border-collapse:collapse; font-size:12.5px; }
+.tbl th { text-align:left; padding:7px 10px; color:var(--muted); font-size:10.5px; font-weight:700;
+  text-transform:uppercase; letter-spacing:.6px; border-bottom:1px solid var(--border2); white-space:nowrap; }
+.tbl th.sortable { cursor:pointer; }
+.tbl th.sortable:hover { color:var(--text); }
+.tbl td { padding:8px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
+.tbl tr:last-child td { border-bottom:none; }
+.tbl tbody tr { transition:background .1s; }
+.tbl tbody tr:hover { background:var(--panel2); }
+.tbl .mono { font-size:12px; }
+.tbl-scroll { overflow-x:auto; }
+.empty { padding:34px 20px; text-align:center; color:var(--dim); }
+.empty svg { width:34px; height:34px; opacity:.4; margin-bottom:10px; }
+.empty p { font-size:12.5px; line-height:1.7; }
+.copy { cursor:pointer; color:var(--accent); }
+.copy:hover { text-decoration:underline; }
+
+/* ---------- chips / rows ---------- */
+.chips { display:flex; flex-wrap:wrap; gap:7px; }
+.chip { display:inline-flex; align-items:center; gap:6px; padding:4px 11px; background:var(--panel2);
+  border:1px solid var(--border2); border-radius:20px; font-size:12px; color:var(--muted); }
+.chip.on { color:var(--ok); background:var(--ok-soft); border-color:rgba(63,207,142,.35); }
+.chip.off { color:var(--dim); }
+.chip.warn { color:var(--warn); background:var(--warn-soft); }
+.kv { display:grid; grid-template-columns:170px 1fr; gap:8px 16px; font-size:13px; }
+.kv dt { color:var(--muted); }
+.kv dd { color:var(--text); overflow-wrap:anywhere; }
+.section-gap { margin-bottom:16px; }
+
+/* ---------- toolbar ---------- */
+.toolbar { display:flex; flex-wrap:wrap; gap:9px; align-items:center; margin-bottom:14px; }
+.toolbar .grow { flex:1; min-width:150px; }
+.toolbar input[type=text] { width:100%; }
+.search-ico { position:relative; }
+.search-ico input { padding-left:28px; }
+.search-ico::before { content:''; position:absolute; left:9px; top:7px; width:12px; height:12px;
+  border:1.6px solid var(--dim); border-radius:50%; box-shadow:0 0 0 4.5px transparent; border-top-color:transparent; transform:rotate(-45deg); }
+
+/* ---------- config editor ---------- */
+.cfg-section { margin-bottom:14px; }
+.cfg-section > h3 { font-size:12px; font-family:var(--mono); color:var(--accent); letter-spacing:.5px;
+  padding:8px 0; border-bottom:1px solid var(--border2); margin-bottom:10px; cursor:pointer; display:flex; align-items:center; gap:8px; }
+.cfg-section > h3 .cnt { margin-left:auto; color:var(--warn); font-family:var(--sans); }
+.cfg-row { display:grid; grid-template-columns:minmax(140px,220px) 1fr auto; gap:10px; align-items:center; padding:6px 4px;
+  border-radius:var(--r-sm); }
+.cfg-row:hover { background:var(--panel2); }
+.cfg-row.changed { background:var(--warn-soft); }
+.cfg-key { font-family:var(--mono); font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.cfg-row input,.cfg-row select { width:100%; }
+.cfg-note { font-size:10.5px; color:var(--dim); margin-top:3px; }
+.raw-toml { font-family:var(--mono); font-size:12px; line-height:1.7; color:var(--muted);
+  background:var(--bg2); border:1px solid var(--border); border-radius:var(--r-md); padding:16px;
+  overflow:auto; max-height:60vh; white-space:pre; }
+.restart-banner { display:flex; gap:10px; align-items:center; padding:11px 14px; margin-bottom:14px;
+  background:var(--warn-soft); border:1px solid rgba(232,182,76,.35); border-radius:var(--r-md);
+  color:var(--warn); font-size:12.5px; }
+
+/* ---------- logs ---------- */
+.logbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+.lvl-chip { padding:4px 11px; border-radius:6px; font-size:11px; font-weight:700; letter-spacing:.5px;
+  cursor:pointer; border:1px solid var(--border2); background:var(--panel2); color:var(--dim); user-select:none; }
+.lvl-chip.on-err { background:var(--err-soft); color:var(--err); border-color:rgba(239,102,114,.4); }
+.lvl-chip.on-warn { background:var(--warn-soft); color:var(--warn); border-color:rgba(232,182,76,.4); }
+.lvl-chip.on-info { background:var(--accent-soft); color:var(--accent); border-color:rgba(65,165,238,.4); }
+.log-panel { font-family:var(--mono); font-size:12px; line-height:1.75; background:var(--bg2);
+  border:1px solid var(--border); border-radius:var(--r-md); padding:10px 0; overflow-y:auto; height:calc(100vh - 330px); min-height:300px; }
+.log-line { display:flex; gap:10px; padding:1px 14px; }
+.log-line:hover { background:var(--panel2); }
+.log-line .ts { color:var(--dim); flex:none; }
+.log-line .lv { flex:none; width:52px; font-weight:700; }
+.lv-ERROR .lv { color:var(--err); } .lv-WARN .lv { color:var(--warn); } .lv-INFO .lv { color:var(--accent); }
+.lv-DEBUG .lv, .lv-TRACE .lv { color:var(--purple); }
+.log-line .tg { color:var(--cyan); flex:none; max-width:180px; overflow:hidden; text-overflow:ellipsis; }
+.log-line .msg { color:var(--text); overflow-wrap:anywhere; }
+
+/* ---------- metrics ---------- */
+.metrics-pre { font-family:var(--mono); font-size:11.8px; line-height:1.7; color:var(--muted);
+  background:var(--bg2); border:1px solid var(--border); border-radius:var(--r-md); padding:16px;
+  overflow:auto; max-height:calc(100vh - 240px); white-space:pre; }
+.metrics-pre b { color:var(--text); }
+
+/* ---------- modal ---------- */
+#modal-root { position:fixed; inset:0; z-index:90; display:none; align-items:center; justify-content:center;
+  background:rgba(5,8,12,.72); backdrop-filter:blur(3px); }
+#modal-root.open { display:flex; }
+.modal { width:min(560px,92vw); max-height:82vh; overflow-y:auto; background:var(--panel);
+  border:1px solid var(--border2); border-radius:var(--r-lg); box-shadow:var(--shadow); padding:20px 22px; }
+.modal h3 { font-size:15px; margin-bottom:14px; display:flex; align-items:center; gap:9px; }
+.modal .foot { display:flex; gap:9px; justify-content:flex-end; margin-top:18px; }
+.diff-row { display:grid; grid-template-columns:1fr 24px 1fr; gap:8px; padding:8px 10px; font-family:var(--mono);
+  font-size:12px; border-radius:var(--r-sm); margin-bottom:6px; background:var(--bg2); border:1px solid var(--border); }
+.diff-row .old { color:var(--err); overflow-wrap:anywhere; }
+.diff-row .new { color:var(--ok); overflow-wrap:anywhere; }
+.diff-row .arr { color:var(--dim); text-align:center; }
+.diff-key { font-family:var(--mono); font-size:11.5px; color:var(--accent); margin-bottom:2px; }
+
+/* ---------- toasts ---------- */
+#toasts { position:fixed; right:18px; bottom:18px; z-index:120; display:flex; flex-direction:column; gap:9px; }
+.toast { display:flex; gap:10px; align-items:center; padding:11px 15px; background:var(--panel2);
+  border:1px solid var(--border2); border-radius:var(--r-md); box-shadow:var(--shadow); font-size:12.5px;
+  max-width:380px; animation:toast-in .22s ease; }
+.toast.ok { border-color:rgba(63,207,142,.45); }
+.toast.err { border-color:rgba(239,102,114,.45); }
+.toast .ico { flex:none; }
+@keyframes toast-in { from { transform:translateY(8px); opacity:0; } to { transform:none; opacity:1; } }
+
+/* ---------- misc ---------- */
+.skeleton { background:linear-gradient(90deg,var(--panel2) 25%,var(--panel3) 50%,var(--panel2) 75%);
+  background-size:200% 100%; animation:sk 1.2s infinite; border-radius:var(--r-sm); }
+@keyframes sk { to { background-position:-200% 0; } }
+.dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex:none; }
+.dot.ok { background:var(--ok); box-shadow:0 0 8px rgba(63,207,142,.6); }
+.dot.warn { background:var(--warn); box-shadow:0 0 8px rgba(232,182,76,.6); }
+.dot.err { background:var(--err); }
+.dot.dim { background:var(--dim); }
+.dim { color:var(--dim); }
+.muted { color:var(--muted); }
+a.link { color:var(--accent); text-decoration:none; }
+.kbd { font-family:var(--mono); font-size:10.5px; padding:1px 5px; border:1px solid var(--border2);
+  border-bottom-width:2px; border-radius:4px; color:var(--muted); }
+@media (max-width:900px) { .app { grid-template-columns:58px 1fr; } .sidebar .brand b, .sidebar .brand small, .nav a span, .sidebar-foot { display:none; } .nav a { justify-content:center; padding:10px 0; } }
 </style>
 </head>
 <body>
-<div id="app">
-  <nav id="nav">
-    <div class="logo">neo-rs<small>node console</small></div>
-    <a class="item" data-tab="overview">Overview</a>
-    <a class="item" data-tab="config">Configuration</a>
-    <a class="item" data-tab="identity">Identity</a>
-    <a class="item" data-tab="keys">Keys &amp; Wallets</a>
-    <a class="item" data-tab="security">Key Security</a>
-    <a class="item" data-tab="signers">Signers</a>
-    <a class="item" data-tab="metrics">Metrics</a>
-    <div class="foot" id="navfoot"></div>
-  </nav>
-  <main>
-    <header id="topbar">
-      <h1 id="title">Overview</h1>
-      <span id="conn"><span class="dot"></span><span id="connlabel">no token</span></span>
-      <span id="tokenbox"><input type="password" id="tokeninput" placeholder="admin token"></span>
-      <button class="btn" id="tokenbtn">Token</button>
-    </header>
-    <section id="view"></section>
-  </main>
+
+<div id="lock">
+  <div class="lock-card">
+    <div class="lock-brand">
+      <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="#41a5ee" stroke-width="1.7"/><path d="M8 12.5l2.7 2.7L16.5 9" stroke="#41a5ee" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>neo-rs</span>
+    </div>
+    <div class="lock-sub">Node administration console</div>
+    <input id="lock-input" class="lock-input" type="password" placeholder="Admin token" autocomplete="off" autofocus>
+    <div id="lock-err" class="lock-err"></div>
+    <button id="lock-btn" class="btn primary wide">Unlock console</button>
+    <div class="lock-hint">The token is printed once at node startup (ephemeral, loopback binds)<br>
+    or set via <span class="mono">NEO_ADMIN_TOKEN</span></div>
+  </div>
 </div>
-<div id="overlay"><div class="box">
-  <h2>Admin token required</h2>
-  <p style="color:var(--muted);font-size:13px">This console is protected. Find the token in the node log
-  (ephemeral token, logged at startup) or the value of <span class="mono">NEO_ADMIN_TOKEN</span>.</p>
-  <input type="password" id="tokeninput2" placeholder="paste admin token">
-  <button class="btn primary" id="tokensubmit" style="width:100%">Unlock console</button>
-</div></div>
-<div id="toast"></div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="#41a5ee" stroke-width="1.7"/><path d="M8 12.5l2.7 2.7L16.5 9" stroke="#41a5ee" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <b>neo-rs</b>&nbsp;<small>console</small>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="sidebar-foot">
+      <div id="foot-version" class="mono"></div>
+      <div id="foot-net" class="mono"></div>
+    </div>
+  </aside>
+  <div class="main">
+    <div class="topbar">
+      <h1 id="tab-title">Overview</h1>
+      <span id="sync-pill" class="badge dim">…</span>
+      <span id="stale-pill" class="badge dim hidden">stale</span>
+      <div class="spacer"></div>
+      <div class="pillbox">
+        <div class="p"><span class="dot dim" id="uptime-dot"></span><span id="tb-uptime">—</span></div>
+        <div class="p"><b id="tb-height">—</b><span class="dim">blocks</span></div>
+        <div class="p" id="tb-peers"><b>—</b><span class="dim">peers</span></div>
+      </div>
+      <div class="refresh-ctl">
+        <span class="dim" title="auto refresh interval">live</span>
+        <select id="refresh-sel">
+          <option value="1000">1s</option>
+          <option value="2000" selected>2s</option>
+          <option value="5000">5s</option>
+          <option value="0">off</option>
+        </select>
+      </div>
+      <button id="btn-lock" class="btn ghost sm" title="lock console">lock</button>
+    </div>
+    <div id="view" class="view"></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<div id="modal-root"></div>
 
 <script>
-"use strict";
-const TOKEN_KEY = "neo_admin_token";
-const MASK = "********";
-let token = sessionStorage.getItem(TOKEN_KEY) || "";
-let timer = null;
-let lastConfig = null;   // /api/config payload
-let configEdits = {};    // "section.key" -> {kind, value}
-
-const $ = (sel, el) => (el || document).querySelector(sel);
-const $$ = (sel, el) => Array.from((el || document).querySelectorAll(sel));
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
-const fmtUptime = (s) => s < 60 ? s + "s" : s < 3600 ? Math.floor(s/60) + "m " + (s%60) + "s" : s < 86400 ? Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m" : Math.floor(s/86400) + "d " + Math.floor((s%86400)/3600) + "h";
-
-function toast(text, cls) {
-  const el = document.createElement("div");
-  el.className = "msg " + (cls || "");
-  el.textContent = text;
-  $("#toast").appendChild(el);
-  setTimeout(() => el.remove(), 6000);
+'use strict';
+/* ============================ helpers ============================ */
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtInt = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));
+const fmtGb = (g) => g == null ? '—' : (g >= 100 ? Math.round(g) + ' GiB' : g.toFixed(1) + ' GiB');
+function fmtUptime(s) {
+  if (s == null) return '—';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m ${Math.floor(s % 60)}s`;
+}
+function ago(unix, now) {
+  if (!unix) return '—';
+  const d = (now || Math.floor(Date.now() / 1000)) - unix;
+  if (d < 0) return 'now';
+  if (d < 60) return d + 's ago';
+  if (d < 3600) return Math.floor(d / 60) + 'm ago';
+  if (d < 86400) return Math.floor(d / 3600) + 'h ago';
+  return Math.floor(d / 86400) + 'd ago';
+}
+function toast(msg, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (kind || '');
+  const dot = kind === 'ok' ? ICONS.check : kind === 'err' ? ICONS.alert : ICONS.info;
+  el.innerHTML = `<span class="ico">${dot}</span><span>${esc(msg)}</span>`;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 320); }, 4200);
+}
+async function copyText(text, ev) {
+  try { await navigator.clipboard.writeText(text); toast('Copied to clipboard', 'ok'); }
+  catch (e) { toast('Copy failed', 'err'); }
+  if (ev) ev.stopPropagation();
 }
 
-function showOverlay() { $("#overlay").style.display = "flex"; $("#tokeninput2").focus(); }
-function setToken(t) {
-  token = t; sessionStorage.setItem(TOKEN_KEY, t);
-  $("#overlay").style.display = "none";
-  if (t) { setConn(true, "connected"); renderTab(currentTab()); } else setConn(false, "no token");
-}
-function setConn(ok, label) { $("#conn").className = ok ? "ok" : ""; $("#connlabel").textContent = label; }
+/* ============================ state ============================ */
+const TOKEN_KEY = 'neo_admin_token';
+const S = {
+  token: sessionStorage.getItem(TOKEN_KEY) || '',
+  tab: 'overview',
+  timer: null,
+  overview: null,
+  samples: [],           /* ring buffer of {t,h,hh,p,m} for charts */
+  peers: null,
+  peerSort: { key: 'last_block_index', dir: -1 },
+  peerQuery: '',
+  config: null,
+  configChanges: new Map(),  /* "table.key" -> new value (raw JSON value) */
+  configRaw: false,
+  configQuery: '',
+  signers: null, tee: null, keys: null,
+  logs: null, logFilter: { ERROR: true, WARN: true, INFO: true, OTHER: true },
+  logQuery: '', logFollow: true,
+  metrics: null,
+};
 
 async function api(path, opts) {
-  const headers = Object.assign({}, (opts && opts.headers) || {});
-  if (token) headers["Authorization"] = "Bearer " + token;
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
-  if (res.status === 401) { showOverlay(); setConn(false, "unauthorized"); throw new Error("unauthorized"); }
+  const res = await fetch(path, Object.assign({
+    headers: { 'Authorization': 'Bearer ' + S.token }
+  }, opts || {}));
+  if (res.status === 401) { lockNow(); throw new Error('unauthorized'); }
+  const text = await res.text();
   let body = null;
-  const ctype = res.headers.get("content-type") || "";
-  if (ctype.includes("application/json")) body = await res.json();
-  else body = await res.text();
-  if (!res.ok) throw Object.assign(new Error((body && body.error) || res.statusText), { body });
-  return body;
+  try { body = JSON.parse(text); } catch (e) { /* metrics/raw endpoints */ }
+  if (!res.ok) throw new Error((body && body.error) || `${res.status} ${res.statusText}`);
+  return body === null ? text : body;
 }
 
-const TABS = {
-  overview:  { title: "Overview",       render: renderOverview, poll: 2000 },
-  config:    { title: "Configuration",  render: renderConfig },
-  identity:  { title: "Identity",       render: renderIdentity },
-  keys:      { title: "Keys & Wallets", render: renderKeys },
-  security:  { title: "Key Security",   render: renderSecurity },
-  signers:   { title: "Signers",        render: renderSigners },
-  metrics:   { title: "Metrics",        render: renderMetrics, poll: 5000 },
+/* ============================ icons ============================ */
+const ICONS = {
+  gauge:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4.5-4.5"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>',
+  peers:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3 2.7-5 6-5s6 2 6 5"/><path d="M16 4a3 3 0 0 1 0 6"/><path d="M18 20c0-2-1-3.7-2.6-4.5"/></svg>',
+  config:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h13M20 18h0"/><circle cx="16" cy="6" r="1.8"/><circle cx="8" cy="12" r="1.8"/><circle cx="19" cy="18" r="1.8"/></svg>',
+  id:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 11a4 4 0 0 0-4 4v2h8v-2a4 4 0 0 0-4-4z"/><path d="M6 21h12"/><path d="M12 11V8"/><circle cx="12" cy="5.5" r="2"/></svg>',
+  key:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3"/><path d="M16.5 6.5l3 3"/></svg>',
+  shield:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg>',
+  signers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18c3.5 0 4.5-2 8-2s4.5 2 8 2"/><path d="M5 13h8"/><path d="M5 9h6"/><path d="M14 15l6-6"/></svg>',
+  logs:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16"/><path d="M4 10h10"/><path d="M4 15h13"/><circle cx="18" cy="10" r="1.6"/></svg>',
+  metrics: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13l4-4 4 4 5-7 5 7"/><path d="M3 21h18"/></svg>',
+  check:   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#3fcf8e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7"/></svg>',
+  alert:   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#ef6672" stroke-width="2" stroke-linecap="round"><path d="M12 8v5"/><circle cx="12" cy="16.6" r="1.1" fill="#ef6672" stroke="none"/><path d="M12 3l9.5 16.5h-19z" stroke-linejoin="round"/></svg>',
+  info:    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#8fa1b8" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5" stroke-linecap="round"/><circle cx="12" cy="8" r="1.1" fill="#8fa1b8" stroke="none"/></svg>',
 };
-function currentTab() { return (location.hash || "#overview").slice(1); }
-function renderTab(name) {
-  if (!TABS[name]) name = "overview";
-  $$("#nav .item").forEach((el) => el.classList.toggle("active", el.dataset.tab === name));
-  $("#title").textContent = TABS[name].title;
-  if (timer) { clearInterval(timer); timer = null; }
-  TABS[name].render();
-  if (TABS[name].poll && token) {
-    timer = setInterval(() => { if (currentTab() === name) TABS[name].render(); }, TABS[name].poll);
-  }
-}
-$$("#nav .item").forEach((el) => el.addEventListener("click", () => { location.hash = el.dataset.tab; }));
-window.addEventListener("hashchange", () => renderTab(currentTab()));
-$("#tokenbtn").addEventListener("click", () => { $("#tokenbox").style.display = $("#tokenbox").style.display === "inline" ? "none" : "inline"; $("#tokeninput").focus(); });
-$("#tokeninput").addEventListener("change", (e) => setToken(e.target.value.trim()));
-$("#tokensubmit").addEventListener("click", () => setToken($("#tokeninput2").value.trim()));
-$("#tokeninput2").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#tokensubmit").click(); });
 
-/* ---------- Overview ---------- */
-async function renderOverview() {
-  const v = $("#view");
-  try {
-    const d = await api("/api/overview");
-    lastConfig = lastConfig || null;
-    setConn(true, "connected");
-    const s = d.snapshot;
-    const syncBadge = d.stale ? '<span class="chip warn">stale data</span>'
-      : s.is_syncing ? '<span class="chip on" style="border-color:var(--yellow);color:var(--yellow)">syncing</span>'
-      : '<span class="chip on">synced</span>';
-    v.innerHTML = `
-      <h2 class="view">Node Status</h2>
-      <div class="cards">
-        <div class="card"><div class="l">Block height</div><div class="v">${esc(s.block_height)}</div><div class="sub">persisted index</div></div>
-        <div class="card"><div class="l">Header height</div><div class="v">${esc(s.header_height)}</div><div class="sub">lag ${esc(s.header_lag)}</div></div>
-        <div class="card"><div class="l">Peers</div><div class="v">${esc(s.peer_count)}</div></div>
-        <div class="card"><div class="l">Mempool</div><div class="v">${esc(s.mempool_total)}</div><div class="sub">${esc(s.mempool_verified)} verified / ${esc(s.mempool_unverified)} unverified</div></div>
-        <div class="card"><div class="l">Uptime</div><div class="v" style="font-size:18px">${fmtUptime(d.uptime_secs)}</div></div>
-        <div class="card"><div class="l">Execution</div><div class="v" style="font-size:18px">${esc(s.execution_mode)}</div><div class="sub">${s.fast_sync ? "fast sync active" : "normal sync"}</div></div>
-      </div>
-      <div class="panel"><h3>Sync state ${syncBadge}</h3><div class="chips">
-        ${chip("RPC", s.rpc_enabled)} ${chip("Consensus", s.consensus_enabled)} ${chip("Oracle", s.oracle_enabled)}
-        ${chip("StateService", s.state_service_enabled)} ${chip("Privacy", s.privacy_enabled)} ${chip("TEE", s.tee_enabled)}
-      </div></div>
-      <table><tbody>
-        <tr><th>Field</th><th>Value</th></tr>
-        <tr><td>Node version</td><td class="mono">${esc(s.version)}</td></tr>
-        <tr><td>Network</td><td class="mono">${esc(s.network_name)} (${esc(s.network_magic)})</td></tr>
-        <tr><td>Storage</td><td class="mono">${esc(s.storage_path || "(in-memory)")} — ${esc(s.storage_backend)}${s.storage_read_only ? " (read-only)" : ""}</td></tr>
-        <tr><td>Snapshot age</td><td class="mono">${d.stale ? "stale (>10s)" : esc(d.server_time_unix - s.updated_at_unix) + "s"} / updated ${esc(s.updated_at_unix)}</td></tr>
-      </tbody></table>`;
-    $("#navfoot").textContent = "v" + s.version + " · " + s.network_name;
-  } catch (e) { v.innerHTML = errBox(e); }
+/* ============================ unlock ============================ */
+function lockNow() {
+  sessionStorage.removeItem(TOKEN_KEY);
+  S.token = '';
+  stopPoll();
+  $('#app').classList.add('hidden');
+  $('#lock').classList.remove('hidden');
+  $('#lock-input').focus();
 }
-const chip = (name, on) => `<span class="chip ${on ? "on" : "off"}">${esc(name)} ${on ? "on" : "off"}</span>`;
-const errBox = (e) => `<div class="banner err">${esc(e.message || String(e))}</div>`;
+async function tryUnlock() {
+  const token = $('#lock-input').value.trim();
+  const err = $('#lock-err');
+  err.textContent = '';
+  if (!token) { err.textContent = 'enter the admin token'; return; }
+  const res = await fetch('/api/overview', { headers: { 'Authorization': 'Bearer ' + token } });
+  if (res.status === 401) { err.textContent = 'token rejected by the node'; return; }
+  if (!res.ok) { err.textContent = 'node answered ' + res.status; return; }
+  S.token = token;
+  sessionStorage.setItem(TOKEN_KEY, token);
+  $('#lock').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  boot();
+}
+$('#lock-btn').addEventListener('click', tryUnlock);
+$('#lock-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryUnlock(); });
+$('#btn-lock').addEventListener('click', lockNow);
+$('#refresh-sel').addEventListener('change', () => { schedulePoll(); });
 
-/* ---------- Configuration ---------- */
-async function renderConfig() {
-  const v = $("#view");
-  try {
-    const d = await api("/api/config");
-    lastConfig = d; configEdits = {};
-    const sections = Object.keys(d.tree).sort();
-    v.innerHTML = `
-      <h2 class="view">Configuration</h2>
-      <div class="banner" id="restartnote">Edits write the profile <span class="mono">${esc(d.path)}</span> after validation.
-      Every change requires a node restart to take effect — the node has no hot reload. A backup is kept at
-      <span class="mono">${esc(d.path)}.bak</span>. CLI/env overrides (NEO_*) take precedence at boot.</div>
-      <div id="resultbox"></div>
-      ${sections.map((sec) => sectionHtml(sec, d.tree[sec])).join("")}
-      <div class="actions">
-        <button class="btn primary" id="savebtn">Save changes</button>
-        <button class="btn" id="revertall">Revert all</button>
-        <span id="changecount" style="color:var(--muted);font-size:13px;align-self:center"></span>
-      </div>`;
-    $("#savebtn").addEventListener("click", saveConfig);
-    $("#revertall").addEventListener("click", () => renderConfig());
-    $$("#view .row input").forEach((input) => input.addEventListener("input", onFieldEdit));
-    updateChangeCount();
-  } catch (e) { v.innerHTML = errBox(e); }
-}
-
-function sectionHtml(sec, fields) {
-  const rows = Object.keys(fields).sort().map((key) => {
-    const f = fields[key];
-    const id = sec + "." + key;
-    if (!f.editable) {
-      return `<div class="row"><div class="k">${esc(key)}<span class="t">${esc(f.type)} · read-only</span></div>
-        <div class="v mono" style="color:var(--muted)">${esc(displayValue(f))}</div><span></span></div>`;
-    }
-    let control;
-    if (f.type === "boolean") {
-      control = `<input type="checkbox" data-id="${esc(id)}" data-kind="boolean" ${f.value ? "checked" : ""}>`;
-    } else if (f.type === "integer" || f.type === "float") {
-      control = `<input type="number" data-id="${esc(id)}" data-kind="${f.type}" step="any" value="${esc(f.value)}">`;
-    } else if (f.type === "array") {
-      const joined = Array.isArray(f.value) ? f.value.join(", ") : String(f.value);
-      control = `<input type="text" data-id="${esc(id)}" data-kind="array" value="${esc(joined)}">`;
-    } else {
-      control = `<input type="text" data-id="${esc(id)}" data-kind="string" value="${esc(f.value)}">`;
-    }
-    const maskNote = f.masked ? '<div class="mask-note">secret — masked; clear and type a new value to replace</div>' : "";
-    return `<div class="row" data-id="${esc(id)}"><div class="k">${esc(key)}<span class="t">${esc(f.type)}${f.masked ? " · secret" : ""}</span>${maskNote}</div>
-      ${control}<button class="btn" data-revert="${esc(id)}" title="revert" style="visibility:hidden">↺</button></div>`;
-  }).join("");
-  return `<div class="panel"><h3>[${esc(sec)}]<span class="hint">${Object.keys(fields).length} keys</span></h3>${rows}</div>`;
-}
-const displayValue = (f) => Array.isArray(f.value) ? f.value.join(", ") : f.value;
-
-function onFieldEdit(e) {
-  const input = e.target;
-  const id = input.dataset.id;
-  const row = input.closest(".row");
-  const revert = row && row.querySelector("[data-revert]");
-  const orig = findOriginal(id);
-  const changed = input.type === "checkbox" ? input.checked !== orig : input.value !== String(orig === null ? "" : orig);
-  if (changed) {
-    row.classList.add("changed");
-    if (revert) revert.style.visibility = "visible";
-    configEdits[id] = input;
-  } else {
-    row.classList.remove("changed");
-    if (revert) revert.style.visibility = "hidden";
-    delete configEdits[id];
-  }
-  updateChangeCount();
-}
-function findOriginal(id) {
-  if (!lastConfig) return null;
-  const [sec, key] = id.split(".");
-  const f = lastConfig.tree[sec] && lastConfig.tree[sec][key];
-  if (!f) return null;
-  if (f.type === "boolean") return f.value;
-  if (f.type === "array") return Array.isArray(f.value) ? f.value.join(", ") : f.value;
-  return f.value;
-}
-function updateChangeCount() {
-  const n = Object.keys(configEdits).length;
-  const el = $("#changecount");
-  if (el) el.textContent = n ? n + " pending change" + (n > 1 ? "s" : "") : "";
-  const btn = $("#savebtn");
-  if (btn) btn.disabled = n === 0;
-}
-$$("#view").forEach(() => {}); // no-op; keep listeners delegated below
-document.addEventListener("click", (e) => {
-  const revert = e.target.closest && e.target.closest("[data-revert]");
-  if (!revert) return;
-  const id = revert.dataset.revert;
-  const row = revert.closest(".row");
-  const input = row && row.querySelector("input");
-  if (!input) return;
-  const orig = findOriginal(id);
-  if (input.type === "checkbox") input.checked = !!orig; else input.value = orig === null ? "" : orig;
-  row.classList.remove("changed");
-  revert.style.visibility = "hidden";
-  delete configEdits[id];
-  updateChangeCount();
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeModal();
 });
 
-function buildChanges() {
-  const changes = [];
-  for (const [id, input] of Object.entries(configEdits)) {
-    const [table, key] = id.split(".");
-    const f = lastConfig.tree[table][key];
-    let value;
-    switch (input.dataset.kind) {
-      case "boolean": value = input.checked; break;
-      case "integer": {
-        const n = parseInt(input.value, 10);
-        if (isNaN(n)) throw new Error(table + "." + key + ": not a valid integer");
-        value = n; break;
-      }
-      case "float": {
-        const n = parseFloat(input.value);
-        if (isNaN(n)) throw new Error(table + "." + key + ": not a valid number");
-        value = n; break;
-      }
-      case "array": {
-        const parts = input.value.split(",").map((s) => s.trim()).filter((s) => s !== "");
-        const origItems = Array.isArray(f.value) ? f.value : [];
-        value = parts.map((p, i) => typeof origItems[i] === "number" && !isNaN(Number(p)) ? Number(p) : p);
-        break;
-      }
-      default: value = input.value;
-    }
-    if (f.masked && value === MASK) continue; // unchanged masked placeholder
-    changes.push({ table, key, value });
+/* ============================ charts ============================ */
+function lineChart(series, opts) {
+  opts = opts || {};
+  const H = opts.height || 132, W = 600, PAD = 6;
+  const n = Math.max(...series.map((s) => s.data.length), 2);
+  let min = Infinity, max = -Infinity;
+  series.forEach((s) => s.data.forEach((v) => { if (v < min) min = v; if (v > max) max = v; }));
+  if (!isFinite(min)) { min = 0; max = 1; }
+  if (max === min) { max = min + 1; }
+  const pad = (max - min) * 0.12; min -= pad; max += pad;
+  const x = (i) => (n <= 1 ? 0 : (i / (n - 1)) * (W - 2 * PAD)) + PAD;
+  const y = (v) => H - PAD - ((v - min) / (max - min)) * (H - 2 * PAD);
+  let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  for (let g = 0; g <= 3; g++) {
+    const gy = PAD + (g / 3) * (H - 2 * PAD);
+    out += `<line x1="0" y1="${gy.toFixed(1)}" x2="${W}" y2="${gy.toFixed(1)}" stroke="#1d2a3a" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }
-  return changes;
+  series.forEach((s) => {
+    if (!s.data.length) return;
+    let d = '';
+    s.data.forEach((v, i) => { d += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1) + ' '; });
+    if (s.fill) {
+      const area = d + `L${x(s.data.length - 1).toFixed(1)} ${(H - PAD).toFixed(1)} L${x(0).toFixed(1)} ${(H - PAD).toFixed(1)} Z`;
+      out += `<path d="${area}" fill="${s.color}" opacity="0.10"/>`;
+    }
+    out += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
+    const last = s.data[s.data.length - 1];
+    out += `<circle cx="${x(s.data.length - 1).toFixed(1)}" cy="${y(last).toFixed(1)}" r="3" fill="${s.color}"/>`;
+  });
+  out += '</svg>';
+  return out;
+}
+function sparkline(data, color) {
+  if (!data || data.length < 2) return '';
+  const W = 100, H = 26;
+  let min = Math.min(...data), max = Math.max(...data);
+  if (max === min) max = min + 1;
+  const pts = data.map((v, i) => `${(i / (data.length - 1)) * W},${H - 2 - ((v - min) / (max - min)) * (H - 4)}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
-async function saveConfig() {
-  const box = $("#resultbox");
+/* ============================ router ============================ */
+const TABS = [
+  { id: 'overview', title: 'Overview',   icon: 'gauge' },
+  { id: 'peers',    title: 'Peers',      icon: 'peers' },
+  { id: 'config',   title: 'Configuration', icon: 'config' },
+  { id: 'identity', title: 'Identity',  icon: 'id' },
+  { id: 'keys',     title: 'Keys & Wallets', icon: 'key' },
+  { id: 'security', title: 'Key Security', icon: 'shield' },
+  { id: 'signers',  title: 'Signers',    icon: 'signers' },
+  { id: 'logs',     title: 'Logs',       icon: 'logs' },
+  { id: 'metrics',  title: 'Metrics',    icon: 'metrics' },
+];
+function buildNav() {
+  const nav = $('#nav');
+  nav.innerHTML = '';
+  TABS.forEach((t) => {
+    const a = document.createElement('a');
+    a.innerHTML = ICONS[t.icon] + `<span>${esc(t.title)}</span>`;
+    a.onclick = () => switchTab(t.id);
+    a.id = 'nav-' + t.id;
+    nav.appendChild(a);
+  });
+}
+function switchTab(id) {
+  S.tab = id;
+  location.hash = id;
+  $$('.nav a').forEach((a) => a.classList.toggle('active', a.id === 'nav-' + id));
+  $('#tab-title').textContent = (TABS.find((t) => t.id === id) || {}).title || '';
+  render();
+  refresh();
+}
+
+/* ============================ polling ============================ */
+function stopPoll() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
+function schedulePoll() {
+  stopPoll();
+  const ms = Number($('#refresh-sel').value || 0);
+  if (ms > 0) S.timer = setInterval(refresh, ms);
+}
+async function refresh() {
+  if (!S.token) return;
   try {
-    const changes = buildChanges();
-    if (!changes.length) { toast("Nothing to save", ""); return; }
-    const report = await api("/api/config", {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ changes }),
-    });
-    box.innerHTML = `<div class="banner ok">Saved ${report.applied.length} change${report.applied.length > 1 ? "s" : ""}:
-      <span class="mono">${esc(report.applied.join(", "))}</span>. Backup at <span class="mono">${esc(report.backup)}</span>.
-      <b>Restart the node to apply.</b></div>`;
-    toast("Configuration saved (restart required)", "ok");
-    renderConfig();
+    const ov = await api('/api/overview');
+    S.overview = ov;
+    const snap = ov.snapshot;
+    S.samples.push({ t: snap.updated_at_unix, h: snap.block_height, hh: snap.header_height, p: snap.peer_count, m: snap.mempool_total });
+    if (S.samples.length > 90) S.samples.shift();
+    updateTopbar(ov);
+    if (S.tab === 'overview') renderOverview();
+    if (S.tab === 'peers') await refreshPeers();
+    if (S.tab === 'config' && !S.config) await refreshConfig(false);
+    if (S.tab === 'identity' && !S.config) await refreshConfig(false);
+    if (S.tab === 'keys' && !S.keys) { S.keys = await api('/api/keys'); renderKeys(); }
+    if (S.tab === 'security') { let dirty = false; if (!S.keys) { S.keys = await api('/api/keys'); dirty = true; } if (!S.tee) { S.tee = await api('/api/tee'); dirty = true; } if (dirty) renderSecurity(); }
+    if (S.tab === 'signers' && !S.signers) { S.signers = await api('/api/signers'); renderSigners(); }
+    if (S.tab === 'logs') await refreshLogs();
+    if (S.tab === 'metrics') { S.mCount = (S.mCount || 0) + 1; if (!S.metrics || S.mCount % 3 === 0) { S.metrics = await api('/api/metrics'); renderMetrics(); } }
   } catch (e) {
-    box.innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
-    toast(e.message, "err");
+    if (e.message !== 'unauthorized') {
+      $('#stale-pill').classList.remove('hidden');
+    }
   }
 }
-
-/* ---------- Identity ---------- */
-async function renderIdentity() {
-  const v = $("#view");
-  try {
-    const [d, cfg] = await Promise.all([api("/api/overview"), api("/api/config")]);
-    const s = d.snapshot;
-    const net = cfg.tree.network || {}, p2p = cfg.tree.p2p || {}, storage = cfg.tree.storage || {};
-    const seeds = p2p.seed_list && p2p.seed_list.value;
-    const seedList = Array.isArray(seeds) ? seeds : [];
-    v.innerHTML = `
-      <h2 class="view">Identity</h2>
-      <div class="panel"><h3>Network identity</h3><div class="kv">
-        <div class="k">Network</div><div class="v">${esc(s.network_name)}</div>
-        <div class="k">Network magic</div><div class="v">${esc(s.network_magic)}</div>
-        <div class="k">Node version</div><div class="v">${esc(s.version)}</div>
-        <div class="k">Listen port</div><div class="v">${esc(getKey(net, "listen_port") || getKey(p2p, "listen_port") || "(default 10333)")}</div>
-        <div class="k">Block time</div><div class="v">${esc(getKey(net, "block_time") || "(protocol default)")}</div>
-        <div class="k">Max txs / block</div><div class="v">${esc(getKey(net, "max_transactions_per_block") || "(protocol default)")}</div>
-        <div class="k">Mempool size</div><div class="v">${esc(getKey(p2p, "mempool_size") || getKey(net, "mempool_size") || "(protocol default)")}</div>
-        <div class="k">Seed nodes</div><div class="v">${seedList.length ? seedList.map(esc).join("<br>") : "(protocol defaults)"}</div>
-      </div></div>
-      <div class="panel"><h3>Data identity</h3><div class="kv">
-        <div class="k">Profile</div><div class="v">${esc(cfg.path)}</div>
-        <div class="k">Storage path</div><div class="v">${esc(s.storage_path || "(in-memory)")}</div>
-        <div class="k">Storage backend</div><div class="v">${esc(s.storage_backend)}${s.storage_read_only ? " (read-only)" : ""}</div>
-        <div class="k">Network meta</div><div class="v">${esc(s.storage_path || "") ? s.storage_path + "\\network.meta (checked at boot)" : "n/a for in-memory storage"}</div>
-      </div></div>
-      <div class="panel"><h3>Raw profile (masked)</h3><pre>${esc(cfg.raw_masked)}</pre></div>`;
-  } catch (e) { v.innerHTML = errBox(e); }
-}
-function getKey(section, key) {
-  const f = section && section[key];
-  return f ? f.value : null;
-}
-
-/* ---------- Keys & Wallets ---------- */
-async function renderKeys() {
-  const v = $("#view");
-  try {
-    const d = await api("/api/keys");
-    let body;
-    if (d.wallet) {
-      const w = d.wallet;
-      const accounts = w.accounts.map((a) => `<tr>
-        <td class="mono">${esc(a.address)}</td><td>${esc(a.label || "")}</td>
-        <td>${a.is_default ? "✓" : ""}</td><td>${a.is_locked ? "locked" : "unlocked"}</td><td>${a.has_key ? "yes" : "no"}</td></tr>`).join("");
-      body = `
-        <div class="cards">
-          <div class="card"><div class="l">Wallet kind</div><div class="v" style="font-size:18px">${esc(w.kind)}</div></div>
-          <div class="card"><div class="l">Accounts</div><div class="v">${esc(w.account_count)}</div></div>
-          <div class="card"><div class="l">Security level</div><div class="v" style="font-size:18px">${esc(d.key_security.security_level || "software")}</div></div>
-        </div>
-        <div class="panel"><h3>Wallet</h3><div class="kv">
-          <div class="k">Name</div><div class="v">${esc(w.name)}</div>
-          <div class="k">Path</div><div class="v">${esc(w.path || "(not file-backed)")}</div>
-        </div></div>
-        <table><thead><tr><th>Address</th><th>Label</th><th>Default</th><th>Key state</th><th>Has key</th></tr></thead>
-        <tbody>${accounts || '<tr><td colspan="5" style="color:var(--muted)">no accounts</td></tr>'}</tbody></table>
-        ${w.account_count > w.accounts.length ? '<p style="color:var(--muted);font-size:12px">Listing capped at ' + w.accounts.length + ' accounts.</p>' : ""}`;
-    } else {
-      body = `<div class="empty">No wallet is active on this node. Unlock a NEP-6 wallet
-      (<span class="mono">--wallet</span> / <span class="mono">[unlock_wallet]</span>), enable the TEE-sealed wallet
-      (<span class="mono">--tee</span>) or an HSM wallet (<span class="mono">--hsm</span>) to expose key metadata here.
-      Private key material is never exposed by this console.</div>`;
-    }
-    const notes = (d.key_security.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
-    v.innerHTML = `<h2 class="view">Keys &amp; Wallets</h2>` + body +
-      (notes ? `<div class="panel"><h3>Key security notes</h3><ul style="margin:0;padding-left:18px">${notes}</ul></div>` : "");
-  } catch (e) { v.innerHTML = errBox(e); }
-}
-
-/* ---------- Key Security ---------- */
-async function renderSecurity() {
-  const v = $("#view");
-  try {
-    const [keys, tee] = await Promise.all([api("/api/keys"), api("/api/tee")]);
-    const level = keys.key_security.security_level || "software";
-    const levelTone = level === "hsm" || level === "hardware" ? "ok" : level === "host-sealed" ? "warn" : "err";
-    const mode = tee.mode || "disabled";
-    const notes = (tee.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
-    v.innerHTML = `
-      <h2 class="view">Key Security</h2>
-      <div class="cards">
-        <div class="card"><div class="l">Signing security</div><div class="v" style="font-size:18px;color:${levelTone === "ok" ? "var(--green)" : levelTone === "warn" ? "var(--yellow)" : "var(--red)"}">${esc(level)}</div></div>
-        <div class="card"><div class="l">TEE mode</div><div class="v" style="font-size:18px">${esc(mode)}</div><div class="sub">${tee.available ? "compiled in" : "not compiled in (build with --features tee)"}</div></div>
-        <div class="card"><div class="l">Attestation</div><div class="v" style="font-size:18px">${tee.attestation_verified ? "verified" : "unverified"}</div></div>
-      </div>
-      <div class="panel"><h3>TEE posture</h3><div class="kv">
-        <div class="k">Privacy mode</div><div class="v">${tee.privacy_enabled ? "enabled (" + esc(tee.encryption_mode || "default") + ")" : "disabled"}</div>
-        <div class="k">Wallet sealing</div><div class="v">${tee.wallet_sealed ? "TEE-sealed wallet active" : "not sealed"}</div>
-        <div class="k">Simulation allowed</div><div class="v">${tee.allow_simulation ? "yes — software fallback is permitted" : "no"}</div>
-      </div>
-      ${tee.allow_simulation ? '<div class="banner">TEE simulation is allowed on this node. For production key security, disable simulation and run SGX hardware attestation (see docs/tee-sgx-quote-service.md).</div>' : ""}
-      ${notes ? `<ul style="padding-left:18px">${notes}</ul>` : ""}</div>
-      <div class="panel"><h3>Recommendations</h3><ul style="padding-left:18px">
-        <li>Prefer <span class="mono">hsm</span> or TEE-sealed signing over NEP-6 host wallets for operator keys.</li>
-        <li>Keep the admin console token and RPC credentials out of the profile file when possible (env overrides).</li>
-        <li>On SGX nodes, run the DCAP quote sidecar so per-request attestation stays fresh (R16).</li>
-      </ul></div>`;
-  } catch (e) { v.innerHTML = errBox(e); }
-}
-
-/* ---------- Signers ---------- */
-async function renderSigners() {
-  const v = $("#view");
-  try {
-    const d = await api("/api/signers");
-    if (!d.enabled) {
-      v.innerHTML = `<h2 class="view">Signers</h2>
-      <div class="empty">The unified signer service is not configured. Add a <span class="mono">[signer_service]</span>
-      section (see neo-wallets signing config) or rely on the node-local default. Signers manage which principals
-      (RPC wallet, state root, oracle) may request signatures and with which providers.</div>`;
-      return;
-    }
-    const providers = d.providers.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td>${esc(p.kind)}</td><td class="mono">${esc(p.endpoint || "local")}</td></tr>`).join("");
-    const principals = d.principals.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td class="mono">${esc(p.scope)}</td><td>${p.enabled ? "✓ active" : "inactive"}</td></tr>`).join("");
-    v.innerHTML = `
-      <h2 class="view">Signers</h2>
-      <div class="cards">
-        <div class="card"><div class="l">Default provider</div><div class="v" style="font-size:18px">${esc(d.default_provider)}</div></div>
-        <div class="card"><div class="l">Policy version</div><div class="v" style="font-size:18px">${esc(d.policy_version)}</div></div>
-        <div class="card"><div class="l">Request timeout</div><div class="v" style="font-size:18px">${esc(d.request_timeout_ms)} ms</div></div>
-        <div class="card"><div class="l">Security level</div><div class="v" style="font-size:18px">${esc(d.security_level)}</div></div>
-        <div class="card"><div class="l">Wallet backend</div><div class="v" style="font-size:18px">${esc(d.backend)}</div></div>
-      </div>
-      <div class="panel"><h3>Required purposes</h3><div class="chips">
-        ${(d.required_purposes || []).map((p) => `<span class="chip on">${esc(p)}</span>`).join("") || '<span class="chip off">none declared</span>'}
-      </div></div>
-      <div class="panel"><h3>Providers</h3><table><thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th></tr></thead>
-        <tbody>${providers || '<tr><td colspan="3" style="color:var(--muted)">none registered</td></tr>'}</tbody></table></div>
-      <div class="panel"><h3>Node-local principals</h3><table><thead><tr><th>Principal</th><th>Scope</th><th>State</th></tr></thead>
-        <tbody>${principals || '<tr><td colspan="3" style="color:var(--muted)">none</td></tr>'}</tbody></table></div>`;
-  } catch (e) { v.innerHTML = errBox(e); }
-}
-
-/* ---------- Metrics ---------- */
-async function renderMetrics() {
-  const v = $("#view");
-  try {
-    const text = await api("/api/metrics");
-    v.innerHTML = `<h2 class="view">Metrics</h2>
-    <p style="color:var(--muted);font-size:13px">Prometheus exposition (same series as the node health endpoint). Refreshes every 5s.</p>
-    <pre>${esc(text)}</pre>`;
-  } catch (e) {
-    v.innerHTML = `<h2 class="view">Metrics</h2>` + errBox(e);
+function updateTopbar(ov) {
+  const s = ov.snapshot;
+  const sync = $('#sync-pill');
+  if (s.is_syncing) {
+    sync.className = 'badge warn';
+    sync.innerHTML = s.fast_sync ? '⚡ fast sync' : 'syncing';
+  } else {
+    sync.className = 'badge ok'; sync.textContent = 'synced';
   }
+  const stale = $('#stale-pill');
+  if (ov.stale) stale.classList.remove('hidden'); else stale.classList.add('hidden');
+  $('#tb-uptime').textContent = fmtUptime(ov.uptime_secs);
+  $('#uptime-dot').className = 'dot ' + (s.is_syncing ? 'warn' : 'ok');
+  $('#tb-height').textContent = fmtInt(s.block_height);
+  $('#tb-peers').innerHTML = `<b>${fmtInt(s.peer_count)}</b><span class="dim">peers</span>`;
+  $('#foot-version').textContent = 'v' + s.version;
+  $('#foot-net').textContent = s.network_name + ' ' + s.network_magic;
 }
 
-/* ---------- boot ---------- */
-if (token) setConn(true, "connected"); else showOverlay();
-renderTab(currentTab());
+/* ============================ overview ============================ */
+function tile(k, v, cls, d, spark) {
+  return `<div class="stat ${cls || ''}">${spark || ''}<div class="k">${esc(k)}</div><div class="v">${v}</div><div class="d">${d || ''}</div></div>`;
+}
+function renderOverview() {
+  const ov = S.overview;
+  if (!ov) { $('#view').innerHTML = '<div class="empty">' + ICONS.gauge + '<p>waiting for the first snapshot…</p></div>'; return; }
+  const s = ov.snapshot;
+  const hs = S.samples.map((x) => x.h), ps = S.samples.map((x) => x.p), ms = S.samples.map((x) => x.m), hhs = S.samples.map((x) => x.hh);
+  const rate = () => {
+    if (S.samples.length < 4) return null;
+    const a = S.samples[0], b = S.samples[S.samples.length - 1];
+    const dt = Math.max(b.t - a.t, 1);
+    return (b.h - a.h) / dt;
+  };
+  const r = rate();
+  const disk = s.disk_total_gb != null && s.disk_free_gb != null;
+  const diskUsed = disk ? (s.disk_total_gb - s.disk_free_gb) : null;
+  const feats = [
+    ['RPC', s.rpc_enabled], ['Consensus', s.consensus_enabled], ['Oracle', s.oracle_enabled],
+    ['State service', s.state_service_enabled], ['Privacy', s.privacy_enabled], ['TEE', s.tee_enabled],
+  ];
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Block height', fmtInt(s.block_height), 'hl', r != null ? r.toFixed(2) + ' blocks/s' : '', sparkline(hs, '#41a5ee'))}
+      ${tile('Header height', fmtInt(s.header_height), '', 'lag ' + fmtInt(s.header_lag), sparkline(hhs, '#b48ef0'))}
+      ${tile('Peer lag', fmtInt(s.peer_lag), s.peer_lag > 1000 ? 'err' : s.peer_lag > 0 ? 'warn' : 'ok', 'max peer height minus local')}
+      ${tile('Peers', fmtInt(s.peer_count), s.peer_count > 0 ? 'ok' : 'warn', sparkline(ps, '#3fcf8e'))}
+      ${tile('Mempool', fmtInt(s.mempool_total), '', fmtInt(s.mempool_verified) + ' verified / ' + fmtInt(s.mempool_unverified) + ' unverified', sparkline(ms, '#e8b64c'))}
+      ${tile('Uptime', fmtUptime(ov.uptime_secs), '', s.fast_sync ? 'fast-sync active' : s.execution_mode.toLowerCase())}
+      ${disk ? tile('Storage volume', fmtGb(diskUsed), diskUsed / s.disk_total_gb > 0.9 ? 'err' : '', fmtGb(s.disk_free_gb) + ' free of ' + fmtGb(s.disk_total_gb)) : tile('Storage volume', '—', '', 'not sampled')}
+      ${tile('Execution mode', esc(s.execution_mode), '', s.storage_backend + (s.storage_read_only ? ' · read-only' : ''))}
+    </div>
+    <div class="grid charts">
+      <div class="card chart-wrap"><h2>${ICONS.metrics} Block & header height</h2>
+        ${lineChart([{ name: 'blocks', color: '#41a5ee', data: hs, fill: true }, { name: 'headers', color: '#b48ef0', data: hhs }])}
+        <div class="chart-hud"><span>live feed · last ${S.samples.length} samples</span><span class="now">${fmtInt(s.block_height)}</span></div>
+      </div>
+      <div class="card chart-wrap"><h2>${ICONS.peers} Peers</h2>
+        ${lineChart([{ name: 'peers', color: '#3fcf8e', data: ps, fill: true }])}
+        <div class="chart-hud"><span>connections</span><span class="now">${fmtInt(s.peer_count)}</span></div>
+      </div>
+      <div class="card chart-wrap"><h2>${ICONS.logs} Mempool occupancy</h2>
+        ${lineChart([{ name: 'mempool', color: '#e8b64c', data: ms, fill: true }])}
+        <div class="chart-hud"><span>verified + unverified</span><span class="now">${fmtInt(s.mempool_total)}</span></div>
+      </div>
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.shield} Node services</h2>
+        <div class="chips">${feats.map(([n, on]) => `<span class="chip ${on ? 'on' : 'off'}">${n}</span>`).join('')}</div>
+      </div>
+      <div class="card"><h2>${ICONS.id} Node identity</h2>
+        <dl class="kv">
+          <dt>Network</dt><dd>${esc(s.network_name)} <span class="muted mono">${esc(s.network_magic)}</span></dd>
+          <dt>Version</dt><dd class="mono">${esc(s.version)}</dd>
+          <dt>Storage</dt><dd class="mono">${esc(s.storage_path || 'in-memory')} <span class="muted">(${esc(s.storage_backend)})</span></dd>
+          <dt>Sync state</dt><dd>${s.is_syncing ? (s.fast_sync ? 'catching up (fast sync)' : 'catching up') : 'at tip'}</dd>
+          <dt>Snapshot age</dt><dd>${ago(s.updated_at_unix, ov.server_time_unix)}${ov.stale ? ' <span class="badge err">stale</span>' : ''}</dd>
+        </dl>
+      </div>
+    </div>`;
+}
+
+/* ============================ peers ============================ */
+async function refreshPeers() {
+  try { S.peers = await api('/api/peers'); renderPeers(); }
+  catch (e) { if (e.message !== 'unauthorized') toast('peers unavailable: ' + e.message, 'err'); }
+}
+function renderPeers() {
+  const data = S.peers;
+  if (!data || !data.available) {
+    $('#view').innerHTML = '<div class="empty">' + ICONS.peers + '<p>peer table not available on this node</p></div>';
+    return;
+  }
+  const peers = data.peers || [];
+  const now = Math.floor(Date.now() / 1000);
+  const localH = S.overview ? S.overview.snapshot.block_height : 0;
+  const maxH = peers.reduce((m, p) => Math.max(m, p.last_block_index), 0);
+  const avgH = peers.length ? Math.round(peers.reduce((a, p) => a + p.last_block_index, 0) / peers.length) : 0;
+  const q = S.peerQuery.toLowerCase();
+  let rows = peers.filter((p) => !q || p.address.toLowerCase().includes(q));
+  rows = rows.map((p) => Object.assign({}, p, { lag: p.last_block_index - localH }));
+  const key = S.peerSort.key, dir = S.peerSort.dir;
+  rows = rows.slice().sort((a, b) => {
+    const va = a[key], vb = b[key];
+    const c = typeof va === 'string' ? va.localeCompare(vb) : (va - vb);
+    return c * dir;
+  });
+  const cols = [
+    ['address', 'Address', true], ['listen_port', 'Listen', true], ['version', 'Version', true],
+    ['services', 'Services', false], ['last_block_index', 'Height', true], ['lag', 'Lag', true], ['last_seen_unix', 'Seen', true],
+  ];
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Connected peers', fmtInt(peers.length), peers.length > 0 ? 'ok' : 'warn')}
+      ${tile('Highest peer height', fmtInt(maxH), maxH > localH ? 'warn' : 'ok', 'local ' + fmtInt(localH))}
+      ${tile('Average peer height', fmtInt(avgH), '', 'spread ' + fmtInt(maxH - (peers.length ? Math.min(...peers.map((p) => p.last_block_index)) : 0)))}
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <div class="grow search-ico"><input type="text" id="peer-q" placeholder="filter by address…" value="${esc(S.peerQuery)}"></div>
+      </div>
+      ${peers.length ? `<div class="tbl-scroll"><table class="tbl"><thead><tr>
+        ${cols.map(([k, label, sortable]) => `<th class="${sortable ? 'sortable' : ''}" data-k="${k}">${label}${S.peerSort.key === k ? (S.peerSort.dir === 1 ? ' ↑' : ' ↓') : ''}</th>`).join('')}
+      </tr></thead><tbody>
+        ${rows.map((p) => {
+          const lag = p.lag;
+          return `<tr>
+            <td class="mono copy" title="copy" onclick="copyText('${esc(p.address)}', event)">${esc(p.address)}</td>
+            <td class="mono">${p.listen_port}</td>
+            <td class="mono">${p.version}</td>
+            <td class="mono dim">0x${(p.services >>> 0).toString(16)}</td>
+            <td class="mono">${fmtInt(p.last_block_index)}</td>
+            <td class="mono ${lag > 0 ? 'muted' : 'dim'}">${lag > 0 ? '+' + fmtInt(lag) : '0'}</td>
+            <td class="mono dim">${ago(p.last_seen_unix, now)}</td>
+          </tr>`;
+        }).join('')}
+      </tbody></table></div>`
+      : '<div class="empty">' + ICONS.peers + '<p>no peers connected — the node may still be dialing seeds</p></div>'}
+    </div>`;
+  const qEl = $('#peer-q');
+  if (qEl) qEl.oninput = () => { S.peerQuery = qEl.value; renderPeers(); };
+  $$('th.sortable').forEach((th) => th.onclick = () => {
+    const k = th.dataset.k;
+    if (S.peerSort.key === k) S.peerSort.dir *= -1; else { S.peerSort.key = k; S.peerSort.dir = 1; }
+    renderPeers();
+  });
+}
+/* ============================ modal ============================ */
+function openModal(html) {
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="modal">${html}</div>`;
+  root.classList.add('open');
+}
+function closeModal() { const root = $('#modal-root'); root.classList.remove('open'); root.innerHTML = ''; }
+
+/* ============================ config ============================ */
+async function refreshConfig(reset) {
+  try {
+    S.config = await api('/api/config');
+    if (reset) { S.configChanges.clear(); }
+    if (S.tab === 'config' || S.tab === 'identity') render();
+  } catch (e) { toast('config unavailable: ' + e.message, 'err'); }
+}
+function parseTyped(type, text) {
+  if (type === 'integer') { const v = Number(text); return Number.isFinite(v) ? v : undefined; }
+  if (type === 'float') { const v = Number(text); return Number.isFinite(v) ? v : undefined; }
+  if (type === 'boolean') return text === 'true';
+  if (type === 'array') { try { const v = JSON.parse(text); return Array.isArray(v) ? v : undefined; } catch (e) { return undefined; } }
+  return text;
+}
+function renderConfig() {
+  const cfg = S.config;
+  if (!cfg) { $('#view').innerHTML = '<div class="empty">' + ICONS.config + '<p>loading profile…</p></div>'; return; }
+  if (S.configRaw) {
+    $('#view').innerHTML = `
+      <div class="toolbar">
+        <span class="dim mono">${esc(cfg.path)}</span>
+        <div class="spacer" style="flex:1"></div>
+        <button class="btn sm" onclick="S.configRaw=false;renderConfig()">structured view</button>
+      </div>
+      <div class="raw-toml">${esc(cfg.raw_masked)}</div>`;
+    return;
+  }
+  const tree = cfg.tree || {};
+  const sections = Object.keys(tree).sort();
+  const q = S.configQuery.toLowerCase();
+  const changeCount = S.configChanges.size;
+  let html = `
+    ${changeCount ? `<div class="restart-banner">${ICONS.alert}<span class="cnt-badge">${changeCount} pending change${changeCount > 1 ? 's' : ''} — not written yet.</span><span style="flex:1"></span><button class="btn sm ghost" onclick="configRevertAll()">revert all</button><button class="btn sm primary" onclick="configApply()">review & apply</button></div>` : ''}
+    <div class="toolbar">
+      <div class="grow search-ico"><input type="text" id="cfg-q" placeholder="filter keys…" value="${esc(S.configQuery)}"></div>
+      <button class="btn sm" onclick="S.configRaw=true;renderConfig()">raw TOML</button>
+      <button class="btn sm" id="cfg-apply" ${changeCount ? '' : 'disabled'} onclick="configApply()">apply ${changeCount ? '(' + changeCount + ')' : ''}</button>
+    </div>`;
+  for (const section of sections) {
+    const fields = Object.entries(tree[section]);
+    const shown = q ? fields.filter(([k]) => (section + '.' + k).toLowerCase().includes(q)) : fields;
+    if (!shown.length) continue;
+    const changedIn = fields.filter(([k]) => S.configChanges.has(section + '.' + k)).length;
+    html += `<div class="card cfg-section"><h3 class="mono">[${esc(section)}]${changedIn ? `<span class="cnt">${changedIn} changed</span>` : ''}</h3>`;
+    for (const [k, f] of shown) {
+      const cid = `cfg-${esc(section)}-${esc(k)}`;
+      const key = section + '.' + k;
+      const changed = S.configChanges.has(key);
+      let control = '';
+      if (f.masked) {
+        control = `<input type="password" id="${cid}" placeholder="******** (unchanged)" autocomplete="off" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">` +
+          `<div class="cfg-note">secret — enter a new value to replace, leave blank to keep</div>`;
+      } else if (f.type === 'boolean') {
+        control = `<select id="${cid}" onchange="configField('${esc(section)}','${esc(k)}','${cid}')"><option value="true"${f.value === true ? ' selected' : ''}>true</option><option value="false"${f.value === false ? ' selected' : ''}>false</option></select>`;
+      } else if (f.type === 'integer' || f.type === 'float') {
+        control = `<input type="number" step="any" id="${cid}" value="${esc(f.value)}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">`;
+      } else if (f.type === 'array') {
+        control = `<input type="text" id="${cid}" class="mono" value="${esc(JSON.stringify(f.value))}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')" data-array="1"><div class="cfg-note">JSON array</div>`;
+      } else {
+        control = `<input type="text" id="${cid}" value="${esc(f.value)}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">`;
+      }
+      html += `<div class="cfg-row${changed ? ' changed' : ''}">
+        <div class="cfg-key">${esc(k)}<div class="cfg-note">${esc(f.type)}${f.masked ? ' · secret' : ''}</div></div>
+        <div>${control}</div>
+        <div>${changed ? `<button class="btn sm ghost" title="revert" onclick="configRevert('${esc(section)}','${esc(k)}')">↺</button>` : ''}</div>
+      </div>`;
+    }
+    html += '</div>';
+  }
+  $('#view').innerHTML = html;
+  const qEl = $('#cfg-q');
+  if (qEl) qEl.oninput = () => { S.configQuery = qEl.value; renderConfig(); };
+}
+function configField(section, k, cid) {
+  const el = document.getElementById(cid);
+  const tree = S.config.tree[section][k];
+  const key = section + '.' + k;
+  let value;
+  if (tree.masked) {
+    if (!el.value) { S.configChanges.delete(key); }
+    else if (el.value === '********') { S.configChanges.delete(key); }
+    else value = el.value;
+  } else {
+    value = parseTyped(tree.type, el.value);
+    if (value === undefined) { el.style.borderColor = 'var(--err)'; S.configChanges.delete(key); renderConfigCountOnly(); return; }
+    el.style.borderColor = '';
+    if (String(value) === String(tree.value) && tree.type !== 'array') { S.configChanges.delete(key); }
+  }
+  if (value !== undefined) S.configChanges.set(key, { table: section, key: k, value: value });
+  renderConfigCountOnly();
+}
+function renderConfigCountOnly() {
+  /* refresh the pending-change count without rebuilding inputs (keeps focus) */
+  const n = S.configChanges.size;
+  const btn = $('#cfg-apply');
+  if (btn) { btn.disabled = n === 0; btn.textContent = n ? `apply (${n})` : 'apply'; }
+  let banner = $('#view .restart-banner');
+  if (n > 0 && !banner) {
+    banner = document.createElement('div');
+    banner.className = 'restart-banner';
+    banner.innerHTML = `${ICONS.alert}<span class="cnt-badge"></span><span style="flex:1"></span><button class="btn sm ghost" onclick="configRevertAll()">revert all</button><button class="btn sm primary" onclick="configApply()">review &amp; apply</button>`;
+    const view = $('#view');
+    view.insertBefore(banner, view.firstChild);
+  }
+  if (n === 0 && banner) banner.remove();
+  const cnt = banner && banner.querySelector('.cnt-badge');
+  if (cnt) cnt.textContent = `${n} pending change${n > 1 ? 's' : ''} — not written yet.`;
+}
+function configRevert(section, k) {
+  S.configChanges.delete(section + '.' + k);
+  renderConfig();
+}
+function configRevertAll() { S.configChanges.clear(); renderConfig(); }
+function configApply() {
+  if (!S.configChanges.size) return;
+  const tree = S.config.tree;
+  let rows = '';
+  for (const [key, ch] of S.configChanges) {
+    const old = tree[ch.table] && tree[ch.table][ch.key];
+    const oldv = old ? (old.masked ? '********' : JSON.stringify(old.value)) : '(absent)';
+    rows += `<div><div class="diff-key">${esc(ch.table)}.${esc(ch.key)}</div>
+      <div class="diff-row"><span class="old">${esc(oldv)}</span><span class="arr">→</span><span class="new">${esc(JSON.stringify(ch.value))}</span></div></div>`;
+  }
+  openModal(`
+    <h3>${ICONS.config} Apply configuration changes</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">The profile is re-validated with the node's own loader before anything is written; a <span class="mono">.bak</span> backup is kept and the change takes effect after restart.</p>
+    ${rows}
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn primary" id="modal-apply">write changes</button>
+    </div>`);
+  $('#modal-apply').onclick = async () => {
+    try {
+      const report = await api('/api/config', {
+        method: 'PUT',
+        headers: { 'Authorization': 'Bearer ' + S.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ changes: Array.from(S.configChanges.values()) }),
+      });
+      closeModal();
+      toast('applied: ' + (report.applied || []).join(', '), 'ok');
+      await refreshConfig(true);
+    } catch (e) {
+      closeModal();
+      toast('apply rejected: ' + e.message, 'err');
+    }
+  };
+}
+
+/* ============================ identity ============================ */
+function renderIdentity() {
+  const cfg = S.config, s = S.overview ? S.overview.snapshot : null;
+  if (!cfg || !s) { $('#view').innerHTML = '<div class="empty">' + ICONS.id + '<p>loading identity…</p></div>'; return; }
+  const tree = cfg.tree || {};
+  const g = (sec, key) => tree[sec] && tree[sec][key] ? tree[sec][key].value : undefined;
+  $('#view').innerHTML = `
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.id} Network identity</h2>
+        <dl class="kv">
+          <dt>Network</dt><dd>${esc(s.network_name)} <span class="muted mono">${esc(s.network_magic)}</span></dd>
+          <dt>P2P listen port</dt><dd class="mono">${esc(g('p2p', 'port') ?? '—')}</dd>
+          <dt>Seed nodes</dt><dd class="mono" style="white-space:pre-wrap">${esc((g('p2p', 'seed_nodes') || []).map((x) => '· ' + x).join('\n') || 'protocol defaults')}</dd>
+          <dt>Protocol version</dt><dd class="mono">${esc(g('network', 'network_type') ?? '—')}</dd>
+        </dl>
+      </div>
+      <div class="card"><h2>${ICONS.key} Data identity</h2>
+        <dl class="kv">
+          <dt>Build</dt><dd class="mono">${esc(s.version)}</dd>
+          <dt>Storage path</dt><dd class="mono">${esc(s.storage_path || 'in-memory')}</dd>
+          <dt>Storage backend</dt><dd class="mono">${esc(s.storage_backend)}${s.storage_read_only ? ' <span class="badge warn">read-only</span>' : ''}</dd>
+          <dt>Execution mode</dt><dd class="mono">${esc(s.execution_mode)}</dd>
+          <dt>Profile</dt><dd class="mono copy" title="copy" onclick="copyText('${esc(cfg.path)}', event)">${esc(cfg.path)}</dd>
+        </dl>
+      </div>
+    </div>
+    <div class="card"><h2>${ICONS.config} Masked profile</h2><div class="raw-toml">${esc(cfg.raw_masked)}</div></div>`;
+}
+
+/* ============================ keys ============================ */
+function renderKeys() {
+  const k = S.keys;
+  if (!k) { $('#view').innerHTML = '<div class="empty">' + ICONS.key + '<p>loading wallet…</p></div>'; return; }
+  const w = k.wallet;
+  if (!w) {
+    $('#view').innerHTML = `
+      <div class="card"><h2>${ICONS.key} Active wallet</h2>
+        <div class="empty">${ICONS.key}<p>No signing wallet is active on this node.<br>
+        <span class="dim">Open a wallet via <span class="mono">[wallet]</span> in the node profile, or enable the TEE/HSM wallet backends.<br>
+        Key operations stay read-only in the console: rotate keys with the wallet tooling, not over HTTP.</span></p></div>
+      </div>`;
+    return;
+  }
+  $('#view').innerHTML = `
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.key} Wallet</h2>
+        <dl class="kv">
+          <dt>Backend</dt><dd><span class="badge acc">${esc(w.kind)}</span></dd>
+          <dt>Name</dt><dd>${esc(w.name)}</dd>
+          <dt>File</dt><dd class="mono copy" title="copy" onclick="copyText('${esc(w.path || '')}', event)">${esc(w.path || '—')}</dd>
+          <dt>Accounts</dt><dd><b>${fmtInt(w.account_count)}</b> <span class="dim">(${w.accounts.length} shown)</span></dd>
+        </dl>
+      </div>
+      <div class="card"><h2>${ICONS.shield} Key protection</h2>
+        <div class="chips"><span class="chip ${k.key_security.security_level === 'software' ? 'warn' : 'on'}">${esc(k.key_security.security_level)}</span></div>
+        <div style="margin-top:12px">${(k.key_security.notes || []).map((n) => `<p class="dim" style="font-size:12px;margin:4px 0">· ${esc(n)}</p>`).join('')}</div>
+      </div>
+    </div>
+    <div class="card"><h2>${ICONS.id} Accounts</h2>
+      <div class="tbl-scroll"><table class="tbl"><thead><tr><th>Address</th><th>Label</th><th>Default</th><th>Locked</th><th>Has key</th></tr></thead>
+      <tbody>${w.accounts.map((a) => `<tr>
+        <td class="mono copy" title="copy" onclick="copyText('${esc(a.address)}', event)">${esc(a.address)}</td>
+        <td>${esc(a.label || '—')}</td>
+        <td>${a.is_default ? '<span class="badge ok">default</span>' : ''}</td>
+        <td>${a.is_locked ? '<span class="badge warn">locked</span>' : '<span class="badge dim">unlocked</span>'}</td>
+        <td>${a.has_key ? '<span class="badge acc">key</span>' : '<span class="badge dim">watch-only</span>'}</td>
+      </tr>`).join('')}</tbody></table></div>
+    </div>`;
+}
+
+/* ============================ key security ============================ */
+function renderSecurity() {
+  const k = S.keys, tee = S.tee;
+  if (!k || !tee) { $('#view').innerHTML = '<div class="empty">' + ICONS.shield + '<p>loading posture…</p></div>'; return; }
+  const lvl = k.key_security.security_level;
+  const tone = lvl === 'hsm' || lvl === 'hardware' ? 'ok' : lvl === 'host-sealed' ? 'warn' : lvl === 'software' ? 'warn' : 'dim';
+  const simWarn = tee.allow_simulation && tee.available;
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Security level', esc(lvl || 'none'), tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : '')}
+      ${tile('TEE mode', esc(tee.mode), tee.mode === 'hardware-sgx' ? 'ok' : tee.mode === 'disabled' ? '' : 'warn')}
+      ${tile('Attestation', tee.attestation_verified ? 'verified' : 'unverified', tee.attestation_verified ? 'ok' : 'warn')}
+      ${tile('TEE wallet', tee.wallet_sealed ? 'sealed' : 'no', tee.wallet_sealed ? 'ok' : '')}
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.shield} Key protection posture</h2>
+        ${(k.key_security.notes || []).map((n) => `<p style="font-size:12.5px;margin:6px 0">${ICONS.info} ${esc(n)}</p>`).join('') || '<p class="dim">no posture notes</p>'}
+      </div>
+      <div class="card"><h2>${ICONS.shield} TEE posture</h2>
+        <dl class="kv">
+          <dt>Compiled support</dt><dd>${tee.available ? '<span class="badge ok">available</span>' : '<span class="badge dim">not built</span>'}</dd>
+          <dt>Mode</dt><dd class="mono">${esc(tee.mode)}</dd>
+          <dt>Privacy mode</dt><dd>${tee.privacy_enabled ? '<span class="badge acc">enabled</span>' : 'off'}${tee.encryption_mode ? ' <span class="muted">' + esc(tee.encryption_mode) + '</span>' : ''}</dd>
+          <dt>Simulation allowed</dt><dd>${tee.allow_simulation ? '<span class="badge err">yes</span>' : '<span class="badge dim">no</span>'}</dd>
+          <dt>Startup attestation</dt><dd>${tee.attestation_verified ? '<span class="badge ok">verified</span>' : '<span class="badge warn">unverified</span>'}</dd>
+        </dl>
+        ${simWarn ? `<div class="restart-banner" style="margin-top:12px">${ICONS.alert}<span>NEO_TEE_ALLOW_SIMULATION is set — simulated attestation does not prove hardware isolation.</span></div>` : ''}
+      </div>
+    </div>
+    <div class="card"><h2>${ICONS.check} Recommendations</h2>
+      ${[
+        lvl === 'software' ? 'Move consensus/state-root signing off software keys: enable the TEE wallet (—features tee) or an HSM backend.' : null,
+        lvl === 'host-sealed' ? 'Host-sealed TEE keys are still hostage to the host administrator; strict SGX mode with the quote sidecar gives per-request attestation (docs/tee-sgx-quote-service.md).' : null,
+        !tee.available ? 'This build has no TEE support compiled in; production key sealing needs a tee/tee-sgx build.' : null,
+        'Wallet and key operations are read-only in this console on purpose — rotation belongs to the offline wallet tooling.',
+      ].filter(Boolean).map((r) => `<p style="font-size:12.5px;margin:6px 0">${ICONS.check} ${esc(r)}</p>`).join('')}
+    </div>`;
+}
+
+/* ============================ signers ============================ */
+function renderSigners() {
+  const r = S.signers;
+  if (!r) { $('#view').innerHTML = '<div class="empty">' + ICONS.signers + '<p>loading signer service…</p></div>'; return; }
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Service', r.enabled ? '<span class="badge ok">active</span>' : '<span class="badge dim">disabled</span>', '')}
+      ${tile('Default provider', esc(r.default_provider), r.enabled ? 'hl' : '')}
+      ${tile('Policy version', esc(r.policy_version), '')}
+      ${tile('Request timeout', r.request_timeout_ms ? fmtInt(r.request_timeout_ms) + '<small> ms</small>' : '—', '')}
+      ${tile('Security level', esc(r.security_level), r.security_level === 'software' ? 'warn' : 'ok')}
+      ${tile('Wallet backend', esc(r.backend), '')}
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.signers} Providers</h2>
+        ${r.providers.length ? `<div class="tbl-scroll"><table class="tbl"><thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th></tr></thead>
+        <tbody>${r.providers.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td><span class="badge acc">${esc(p.kind)}</span></td><td class="mono dim">${esc(p.endpoint || 'local')}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">' + ICONS.signers + '<p>no providers registered</p></div>'}
+      </div>
+      <div class="card"><h2>${ICONS.id} Node-local principals</h2>
+        <div class="tbl-scroll"><table class="tbl"><thead><tr><th>Principal</th><th>Scope</th><th>State</th></tr></thead>
+        <tbody>${r.principals.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td class="mono dim">${esc(p.scope)}</td><td>${p.enabled ? '<span class="badge ok">active</span>' : '<span class="badge dim">idle</span>'}</td></tr>`).join('')}</tbody></table></div>
+      </div>
+    </div>
+    <div class="card"><h2>${ICONS.check} Required purposes</h2>
+      <div class="chips">${r.required_purposes.length ? r.required_purposes.map((p) => `<span class="chip on">${esc(p)}</span>`).join('') : '<span class="chip off">none required</span>'}</div>
+      <p class="dim" style="font-size:12px;margin-top:10px">Purposes the default provider must satisfy before any principal can sign (consensus, state root, oracle response…).</p>
+    </div>`;
+}
+
+/* ============================ logs ============================ */
+async function refreshLogs() {
+  try { S.logs = await api('/api/logs'); renderLogs(); }
+  catch (e) { if (e.message !== 'unauthorized') toast('logs unavailable: ' + e.message, 'err'); }
+}
+function renderLogs() {
+  const L = S.logs;
+  if (!L || !L.path) {
+    $('#view').innerHTML = '<div class="empty">' + ICONS.logs + '<p>no log file is active — enable <span class="mono">[logging].file_enabled</span> in the profile</p></div>';
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const q = S.logQuery.toLowerCase();
+  let rows = (L.entries || []).filter((e) => {
+    const lvl = e.level || 'OTHER';
+    const on = lvl === 'ERROR' ? S.logFilter.ERROR : lvl === 'WARN' ? S.logFilter.WARN : lvl === 'INFO' ? S.logFilter.INFO : S.logFilter.OTHER;
+    if (!on) return false;
+    if (q && !(e.message.toLowerCase().includes(q) || (e.target || '').toLowerCase().includes(q))) return false;
+    return true;
+  });
+  const counts = { ERROR: 0, WARN: 0 };
+  (L.entries || []).forEach((e) => { if (counts[e.level] != null) counts[e.level]++; });
+  $('#view').innerHTML = `
+    <div class="logbar">
+      <span class="dim mono">${esc(L.path)}</span>
+      <span class="badge ${counts.ERROR ? 'err' : 'dim'}">${counts.ERROR} err</span>
+      <span class="badge ${counts.WARN ? 'warn' : 'dim'}">${counts.WARN} warn</span>
+      <span class="badge dim">${(L.entries || []).length} lines${L.truncated ? ' (tail truncated)' : ''}</span>
+      <div class="spacer" style="flex:1"></div>
+      <div class="grow search-ico" style="max-width:220px"><input type="text" id="log-q" placeholder="filter message/target…" value="${esc(S.logQuery)}"></div>
+    </div>
+    <div class="logbar">
+      ${['ERROR', 'WARN', 'INFO', 'OTHER'].map((lvl) => `<span class="lvl-chip ${S.logFilter[lvl] ? 'on-' + (lvl === 'ERROR' ? 'err' : lvl === 'WARN' ? 'warn' : lvl === 'INFO' ? 'info' : '') : ''}" data-lvl="${lvl}">${lvl}</span>`).join('')}
+      <label class="chip" style="cursor:pointer"><input type="checkbox" id="log-follow" ${S.logFollow ? 'checked' : ''} style="accent-color:var(--accent)"> follow</label>
+    </div>
+    <div class="log-panel" id="log-panel">
+      ${rows.map((e) => `<div class="log-line lv-${esc(e.level || 'RAW')}"><span class="ts">${esc(e.timestamp || '')}</span><span class="lv">${esc(e.level || '—')}</span><span class="tg">${esc(e.target)}</span><span class="msg">${esc(e.message)}</span></div>`).join('') || '<div class="empty">no entries match the filter</div>'}
+    </div>`;
+  const qEl = $('#log-q');
+  if (qEl) qEl.oninput = () => { S.logQuery = qEl.value; renderLogs(); };
+  const fEl = $('#log-follow');
+  if (fEl) fEl.onchange = () => { S.logFollow = fEl.checked; if (S.logFollow) scrollLog(); };
+  $$('.lvl-chip').forEach((c) => c.onclick = () => {
+    const lvl = c.dataset.lvl;
+    S.logFilter[lvl] = !S.logFilter[lvl];
+    renderLogs();
+  });
+  if (S.logFollow) scrollLog();
+}
+function scrollLog() { const p = $('#log-panel'); if (p) p.scrollTop = p.scrollHeight; }
+
+/* ============================ metrics ============================ */
+function renderMetrics() {
+  const text = S.metrics;
+  if (typeof text !== 'string') { $('#view').innerHTML = '<div class="empty">' + ICONS.metrics + '<p>metrics collection is not enabled on this node</p></div>'; return; }
+  const lines = text.split('\n');
+  const colored = lines.map((l) => {
+    if (!l || l.startsWith('#')) return esc(l);
+    const m = l.match(/^([a-z_:][a-z0-9_:]*(?:\{[^}]*\})?)\s+(.+)$/);
+    if (m) return '<b>' + esc(m[1]) + '</b> ' + esc(m[2]);
+    return esc(l);
+  }).join('\n');
+  const families = text.split('\n').filter((l) => l.startsWith('# HELP')).length;
+  $('#view').innerHTML = `
+    <div class="logbar"><span class="badge acc">${families} metric families</span><span class="badge dim">${lines.length} lines</span>
+    <div class="spacer" style="flex:1"></div><span class="dim" style="font-size:11.5px">Prometheus exposition</span></div>
+    <pre class="metrics-pre">${colored}</pre>`;
+}
+
+/* ============================ render/boot ============================ */
+function render() {
+  ({ overview: renderOverview, peers: renderPeers, config: renderConfig, identity: renderIdentity,
+     keys: renderKeys, security: renderSecurity, signers: renderSigners, logs: renderLogs, metrics: renderMetrics }[S.tab] || renderOverview)();
+}
+function boot() {
+  buildNav();
+  const hash = location.hash.replace('#', '');
+  switchTab(TABS.some((t) => t.id === hash) ? hash : 'overview');
+  schedulePoll();
+}
+async function init() {
+  if (S.token) {
+    try {
+      const res = await fetch('/api/overview', { headers: { 'Authorization': 'Bearer ' + S.token } });
+      if (res.ok) { $('#lock').classList.add('hidden'); $('#app').classList.remove('hidden'); boot(); return; }
+    } catch (e) { /* fall to lock */ }
+    sessionStorage.removeItem(TOKEN_KEY);
+    S.token = '';
+  }
+  $('#lock').classList.remove('hidden');
+  $('#lock-input').focus();
+}
+init();
 </script>
+
 </body>
 </html>

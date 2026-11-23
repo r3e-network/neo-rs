@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use crate::api::routes;
 use crate::state::{
-    AccountInfo, AdminServerConfig, AdminSources, ConfigSource, KeySecurity, KeysReport,
-    SignersReport, TeeReport, WalletInfo,
+    AccountInfo, AdminServerConfig, AdminSources, ConfigSource, KeySecurity, KeysReport, LogEntry,
+    LogsReport, PeerInfo, SignersReport, TeeReport, WalletInfo,
 };
 use zeroize::Zeroizing;
 
 const TEST_TOKEN: &str = "test-token-0123456789abcdef";
 
-fn test_sources(dir: &std::path::Path) -> AdminSources {
+async fn test_sources(dir: &std::path::Path) -> AdminSources {
     let profile = dir.join("neo_test.toml");
     std::fs::write(
         &profile,
@@ -19,6 +19,10 @@ fn test_sources(dir: &std::path::Path) -> AdminSources {
     )
     .expect("write profile");
 
+    build_test_sources(profile).await
+}
+
+async fn build_test_sources(profile: std::path::PathBuf) -> AdminSources {
     let keys: crate::state::KeysSource = Arc::new(|| KeysReport {
         wallet: Some(WalletInfo {
             kind: "nep6".to_string(),
@@ -38,6 +42,29 @@ fn test_sources(dir: &std::path::Path) -> AdminSources {
             notes: vec!["NEP-6 keys are decrypted in host memory".to_string()],
         },
     });
+
+    let logs: crate::state::LogsSource = Arc::new(|| LogsReport {
+        path: Some("logs/neo-node-test.log".to_string()),
+        entries: vec![LogEntry {
+            timestamp: Some("2026-11-23T08:00:00Z".to_string()),
+            level: "INFO".to_string(),
+            target: "neo::admin".to_string(),
+            message: "console test entry".to_string(),
+        }],
+        truncated: false,
+    });
+
+    let peers = crate::state::PeerTableStore::new();
+    peers
+        .update(vec![PeerInfo {
+            address: "10.0.0.9:10333".to_string(),
+            listen_port: 10333,
+            version: 3,
+            services: 1,
+            last_block_index: 42,
+            last_seen_unix: 1,
+        }])
+        .await;
 
     AdminSources {
         snapshot: crate::api::snapshot_store_for_testing(),
@@ -62,6 +89,8 @@ fn test_sources(dir: &std::path::Path) -> AdminSources {
             mode: "simulation".to_string(),
             ..TeeReport::default()
         },
+        peers: Some(peers),
+        logs: Some(logs),
         metrics: None,
     }
 }
@@ -73,7 +102,7 @@ fn auth_header() -> String {
 #[tokio::test]
 async fn ui_is_served_publicly_with_csp() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let state = test_state(dir.path());
+    let state = test_state(dir.path()).await;
     let routes = routes(state);
 
     let response = warp::test::request().path("/").reply(&routes).await;
@@ -84,19 +113,19 @@ async fn ui_is_served_publicly_with_csp() {
     assert!(!body.is_empty());
 }
 
-fn test_state(dir: &std::path::Path) -> Arc<crate::api::AdminState> {
+async fn test_state(dir: &std::path::Path) -> Arc<crate::api::AdminState> {
     // SAFETY of construction: the test state mirrors `serve_admin` without
     // the bind step.
     Arc::new(crate::api::AdminState::new_for_testing(
         TEST_TOKEN,
-        test_sources(dir),
+        test_sources(dir).await,
     ))
 }
 
 #[tokio::test]
 async fn healthz_is_public() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request().path("/healthz").reply(&routes).await;
     assert_eq!(response.status(), 200);
@@ -106,7 +135,7 @@ async fn healthz_is_public() {
 #[tokio::test]
 async fn api_requires_token() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .path("/api/overview")
@@ -125,7 +154,7 @@ async fn api_requires_token() {
 #[tokio::test]
 async fn overview_returns_snapshot_with_token() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .path("/api/overview")
@@ -142,7 +171,7 @@ async fn overview_returns_snapshot_with_token() {
 #[tokio::test]
 async fn config_view_masks_secrets_over_http() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .path("/api/config")
@@ -158,7 +187,7 @@ async fn config_view_masks_secrets_over_http() {
 #[tokio::test]
 async fn config_update_roundtrips_over_http() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .method("PUT")
@@ -181,7 +210,7 @@ async fn config_update_roundtrips_over_http() {
 #[tokio::test]
 async fn config_update_rejects_bad_body_with_400() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .method("PUT")
@@ -196,7 +225,7 @@ async fn config_update_rejects_bad_body_with_400() {
 #[tokio::test]
 async fn keys_signers_tee_reports_served() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     for (path, needle) in [
         ("/api/keys", "console-test"),
@@ -216,7 +245,7 @@ async fn keys_signers_tee_reports_served() {
 #[tokio::test]
 async fn metrics_absent_reports_503() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .path("/api/metrics")
@@ -227,9 +256,51 @@ async fn metrics_absent_reports_503() {
 }
 
 #[tokio::test]
+async fn peers_table_served_with_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    let response = warp::test::request()
+        .path("/api/peers")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 401);
+
+    let response = warp::test::request()
+        .path("/api/peers")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("peers json");
+    assert_eq!(body["available"], true);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["peers"][0]["address"], "10.0.0.9:10333");
+}
+
+#[tokio::test]
+async fn logs_tail_served_with_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    let response = warp::test::request().path("/api/logs").reply(&routes).await;
+    assert_eq!(response.status(), 401);
+
+    let response = warp::test::request()
+        .path("/api/logs")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("logs json");
+    assert_eq!(body["path"], "logs/neo-node-test.log");
+    assert_eq!(body["entries"][0]["message"], "console test entry");
+}
+
+#[tokio::test]
 async fn unknown_api_route_returns_404() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let routes = routes(test_state(dir.path()));
+    let routes = routes(test_state(dir.path()).await);
 
     let response = warp::test::request()
         .path("/api/definitely-not-a-route")

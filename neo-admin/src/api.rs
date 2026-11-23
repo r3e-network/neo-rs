@@ -176,13 +176,32 @@ fn api_routes(
         .and(state_filter.clone())
         .and_then(get_tee);
 
+    let peers = warp::path("api")
+        .and(warp::path("peers"))
+        .and(auth.clone())
+        .and(state_filter.clone())
+        .and_then(get_peers);
+
+    let logs = warp::path("api")
+        .and(warp::path("logs"))
+        .and(auth.clone())
+        .and(state_filter.clone())
+        .and_then(get_logs);
+
     let metrics = warp::path("api")
         .and(warp::path("metrics"))
         .and(auth)
         .and(state_filter)
         .and_then(get_metrics);
 
-    overview.or(config).or(keys).or(signers).or(tee).or(metrics)
+    overview
+        .or(config)
+        .or(keys)
+        .or(signers)
+        .or(tee)
+        .or(peers)
+        .or(logs)
+        .or(metrics)
 }
 
 async fn config_handler(
@@ -291,6 +310,36 @@ async fn get_tee(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::
     Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
 }
 
+async fn get_peers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
+    match state.sources.peers.as_ref() {
+        Some(store) => {
+            let peers = store.read().await;
+            Ok(json_ok(json!({
+                "available": true,
+                "count": peers.len(),
+                "peers": peers,
+            })))
+        }
+        None => Ok(json_error(
+            warp::http::StatusCode::SERVICE_UNAVAILABLE,
+            "peer table is not available on this node".to_string(),
+        )),
+    }
+}
+
+async fn get_logs(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
+    match state.sources.logs.as_ref() {
+        Some(logs) => {
+            let report = logs();
+            Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
+        }
+        None => Ok(json_error(
+            warp::http::StatusCode::SERVICE_UNAVAILABLE,
+            "log tail is not available on this node".to_string(),
+        )),
+    }
+}
+
 async fn get_metrics(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
     use warp::reply::Reply;
     match state.sources.metrics.as_ref() {
@@ -369,6 +418,7 @@ fn test_snapshot() -> crate::state::NodeSnapshot {
         block_height: 0,
         header_height: 0,
         header_lag: 0,
+        peer_lag: 0,
         peer_count: 0,
         mempool_verified: 0,
         mempool_unverified: 0,
@@ -385,5 +435,7 @@ fn test_snapshot() -> crate::state::NodeSnapshot {
         state_service_enabled: false,
         privacy_enabled: false,
         tee_enabled: false,
+        disk_free_gb: None,
+        disk_total_gb: None,
     }
 }
