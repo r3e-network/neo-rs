@@ -1,0 +1,47 @@
+[package]
+name = "neo-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Web-based admin console for the Neo N3 node daemon"
+
+[features]
+default = []
+
+[dependencies]
+# HTTP surface (same stack as the node health endpoint and RPC server).
+warp = "0.3"
+# Only `sync` is required: the console shares the caller's tokio runtime.
+tokio = { workspace = true, features = ["sync"] }
+
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# `toml` parses submitted documents during validation; `toml_edit` applies
+# per-key edits while preserving comments and formatting of the profile file.
+toml.workspace = true
+toml_edit = "0.22"
+
+# Constant-time token comparison over SHA-256 digests (validator pattern).
+sha2.workspace = true
+subtle.workspace = true
+
+thiserror.workspace = true
+tracing.workspace = true
+rand = { workspace = true }
+hex.workspace = true
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

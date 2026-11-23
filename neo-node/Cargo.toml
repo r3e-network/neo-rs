@@ -18,8 +18,12 @@ name = "neo-node"
 path = "src/main.rs"
 
 [features]
-default = []
+# Web-based admin console (dashboard, config editing, key/signer posture).
+# Opt-in at runtime via --admin-port; compiling it in by default keeps the
+# console one flag away for operators and under default CI gates.
+default = ["admin"]
 full = ["neo-storage/rocksdb"]
+admin = ["dep:neo-admin"]
 # Enable profiling support (metrics always available, full profiling on Unix with profiling-full)
 profiling = []
 # Full profiling with CPU profiler (Unix only, requires pprof)
@@ -78,6 +82,9 @@ neo-probe = { workspace = true }
 # `PrivacySection` sank into neo-tee::config and NodeConfig references it
 # unconditionally; the runtime/wallet modules stay behind the tee feature).
 neo-tee = { workspace = true }
+
+# Web-based admin console (default feature `admin`).
+neo-admin = { workspace = true, optional = true }
 
 # Phase 3 S6b: HSM runtime/wallet sank into neo-hsm (optional, hsm feature).
 # The former direct rpassword/hidapi/cryptoki deps moved with it; byteorder

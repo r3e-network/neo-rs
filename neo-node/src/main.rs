@@ -10,6 +10,9 @@
 
 mod ai_agent;
 mod ai_agent_host;
+// Web-based admin console (dashboard, config editing, key/signer posture).
+#[cfg(feature = "admin")]
+mod admin;
 mod cli;
 mod config;
 mod consensus;

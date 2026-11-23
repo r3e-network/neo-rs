@@ -1,0 +1,311 @@
+//! Shared data model: server configuration, injectable sources, and the
+//! JSON-shaped reports the console API serves.
+//!
+//! The crate is deliberately node-agnostic: every node-specific value is
+//! injected by the embedder (neo-node) through [`AdminSources`], so the
+//! console never links against node internals in the wrong direction.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
+use zeroize::Zeroizing;
+
+/// How old the dynamic snapshot may be before the API reports it stale.
+pub const SNAPSHOT_STALE_AFTER_SECS: u64 = 10;
+
+/// Configuration for one console instance.
+#[derive(Debug, Clone)]
+pub struct AdminServerConfig {
+    /// Address to bind. Loopback by default; non-loopback binds require a token.
+    pub bind: std::net::IpAddr,
+    /// Port to bind. The console is opt-in: the embedder decides whether to
+    /// start it at all.
+    pub port: u16,
+    /// Bearer token protecting every `/api/*` route.
+    ///
+    /// `None` is only allowed together with a loopback bind (an ephemeral
+    /// token is then generated at server construction and must be surfaced to
+    /// the operator by the embedder).
+    pub token: Option<Zeroizing<String>>,
+}
+
+/// Static token requirements enforced by [`validate_admin_config`].
+pub const MIN_STATIC_TOKEN_LEN: usize = 16;
+
+/// Validates the console configuration.
+///
+/// Non-loopback binds without a static token are rejected (fail closed), and
+/// static tokens must be at least [`MIN_STATIC_TOKEN_LEN`] characters so the
+/// constant-time comparison cannot be brute-forced through the endpoint.
+///
+/// # Errors
+///
+/// Returns [`crate::AdminError::InsecureConfiguration`] describing the violation.
+pub fn validate_admin_config(config: &AdminServerConfig) -> Result<(), crate::AdminError> {
+    if !config.bind.is_loopback() && config.token.is_none() {
+        return Err(crate::AdminError::InsecureConfiguration(
+            "remote admin bind requires NEO_ADMIN_TOKEN".to_string(),
+        ));
+    }
+    if let Some(token) = config.token.as_deref()
+        && token.len() < MIN_STATIC_TOKEN_LEN
+    {
+        return Err(crate::AdminError::InsecureConfiguration(format!(
+            "admin token must be at least {MIN_STATIC_TOKEN_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a candidate TOML document is a loadable node profile.
+///
+/// The embedder injects this (parse + cross-field validation with the same
+/// loader the node uses at boot). `None` disables pre-write validation, which
+/// the embedder should avoid in production.
+pub type ConfigValidator = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Read-only key and wallet status, refreshed on every request.
+pub type KeysSource = Arc<dyn Fn() -> KeysReport + Send + Sync>;
+
+/// Prometheus exposition passthrough, refreshed on every request.
+pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Where the console reads the profile file it edits.
+#[derive(Clone)]
+pub struct ConfigSource {
+    /// Path of the TOML profile the node booted from.
+    pub path: PathBuf,
+    /// Optional full-document validation applied before any write.
+    pub validator: Option<ConfigValidator>,
+}
+
+/// Everything the console needs from the embedder.
+pub struct AdminSources {
+    /// Shared node snapshot, refreshed by the embedder's status pump.
+    pub snapshot: NodeSnapshotStore,
+    /// TOML profile location and validator.
+    pub config: ConfigSource,
+    /// Live wallet / key material status (read-only).
+    pub keys: KeysSource,
+    /// Signer service topology, immutable after startup.
+    pub signers: SignersReport,
+    /// TEE posture, immutable after startup.
+    pub tee: TeeReport,
+    /// Optional Prometheus exposition.
+    pub metrics: Option<MetricsSource>,
+}
+
+/// Shared, lock-protected snapshot the embedder updates once per second.
+#[derive(Debug, Clone)]
+pub struct NodeSnapshotStore(pub(crate) Arc<RwLock<NodeSnapshot>>);
+
+impl NodeSnapshotStore {
+    /// Creates the store with the initial (mostly static) snapshot.
+    pub fn new(initial: NodeSnapshot) -> Self {
+        Self(Arc::new(RwLock::new(initial)))
+    }
+
+    /// Replaces the dynamic fields and stamps `updated_at_unix`.
+    pub async fn update_dynamic(
+        &self,
+        block_height: u32,
+        header_height: u32,
+        peer_count: u32,
+        mempool_verified: u32,
+        mempool_unverified: u32,
+        is_syncing: bool,
+        fast_sync: bool,
+    ) {
+        let mut snapshot = self.0.write().await;
+        snapshot.block_height = block_height;
+        snapshot.header_height = header_height;
+        snapshot.peer_count = peer_count;
+        snapshot.mempool_verified = mempool_verified;
+        snapshot.mempool_unverified = mempool_unverified;
+        snapshot.mempool_total = mempool_verified + mempool_unverified;
+        snapshot.is_syncing = is_syncing;
+        snapshot.fast_sync = fast_sync;
+        snapshot.updated_at_unix = unix_now();
+    }
+
+    /// Clones the current snapshot.
+    pub async fn read(&self) -> NodeSnapshot {
+        self.0.read().await.clone()
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One node status observation: static identity plus dynamic sync state.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NodeSnapshot {
+    /// Node daemon version.
+    pub version: String,
+    /// Human-readable network name (`mainnet` / `testnet` / `privatenet`...).
+    pub network_name: String,
+    /// Network magic formatted as `0x%08x`.
+    pub network_magic: String,
+    /// Unix second the node booted.
+    pub started_at_unix: u64,
+    /// Unix second the dynamic fields were last refreshed.
+    pub updated_at_unix: u64,
+    /// Persisted block index.
+    pub block_height: u32,
+    /// Highest known header index.
+    pub header_height: u32,
+    /// `header_height - block_height`.
+    pub header_lag: u32,
+    /// Connected peers.
+    pub peer_count: u32,
+    /// Verified mempool transactions.
+    pub mempool_verified: u32,
+    /// Unverified mempool transactions.
+    pub mempool_unverified: u32,
+    /// Total mempool occupancy.
+    pub mempool_total: u32,
+    /// The node considers itself behind the chain tip.
+    pub is_syncing: bool,
+    /// Fast-sync (accelerated catch-up) mode is active.
+    pub fast_sync: bool,
+    /// Execution mode (`canonical` / `fast-path` / ...).
+    pub execution_mode: String,
+    /// Storage directory, when persistent storage is configured.
+    pub storage_path: Option<String>,
+    /// Storage backend name (`memory` / `rocksdb`).
+    pub storage_backend: String,
+    /// Storage opened read-only.
+    pub storage_read_only: bool,
+    /// RPC server is enabled.
+    pub rpc_enabled: bool,
+    /// dBFT consensus auto-started.
+    pub consensus_enabled: bool,
+    /// Oracle service is enabled.
+    pub oracle_enabled: bool,
+    /// State root service is enabled.
+    pub state_service_enabled: bool,
+    /// TEE privacy mode is enabled.
+    pub privacy_enabled: bool,
+    /// A TEE runtime is active.
+    pub tee_enabled: bool,
+}
+
+/// Wallet and account status. Read-only: the console never handles key
+/// material, only its metadata.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct KeysReport {
+    /// Currently active wallet, when one is unlocked or sealed.
+    pub wallet: Option<WalletInfo>,
+    /// Key protection posture.
+    pub key_security: KeySecurity,
+}
+
+/// One wallet exposed to the node.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WalletInfo {
+    /// Backend kind: `nep6`, `tee`, or `hsm`.
+    pub kind: String,
+    /// Wallet name.
+    pub name: String,
+    /// Wallet file path, when file-backed.
+    pub path: Option<String>,
+    /// Number of accounts (may exceed `accounts.len()` when capped).
+    pub account_count: usize,
+    /// Accounts (capped; public metadata only).
+    pub accounts: Vec<AccountInfo>,
+}
+
+/// Public account metadata; no key material crosses this boundary.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountInfo {
+    /// Neo N3 address.
+    pub address: String,
+    /// Optional label.
+    pub label: Option<String>,
+    /// Account is the wallet default.
+    pub is_default: bool,
+    /// Key material is currently locked.
+    pub is_locked: bool,
+    /// The account owns signing material.
+    pub has_key: bool,
+}
+
+/// Key protection posture surfaced by the embedder.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct KeySecurity {
+    /// Signing security level: `software`, `host-sealed`, `hsm`, or `hardware`.
+    pub security_level: String,
+    /// Human-readable posture notes (advisory, no secrets).
+    pub notes: Vec<String>,
+}
+
+/// Signer service topology as resolved at startup.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SignersReport {
+    /// The unified signer service is active.
+    pub enabled: bool,
+    /// Provider answering by default.
+    pub default_provider: String,
+    /// Policy version bound to every request.
+    pub policy_version: String,
+    /// Provider round-trip budget.
+    pub request_timeout_ms: u64,
+    /// Signing security level of the active backend.
+    pub security_level: String,
+    /// Active wallet backend: `nep6`, `tee`, `hsm`, or `none`.
+    pub backend: String,
+    /// Purposes the default provider must support.
+    pub required_purposes: Vec<String>,
+    /// Registered providers.
+    pub providers: Vec<SignerProviderInfo>,
+    /// Node-local principals consuming the service.
+    pub principals: Vec<PrincipalInfo>,
+}
+
+/// One registered signer provider.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SignerProviderInfo {
+    /// Provider name.
+    pub name: String,
+    /// Provider kind (`local-wallet`, `mtls-remote`, ...).
+    pub kind: String,
+    /// Remote endpoint, when applicable.
+    pub endpoint: Option<String>,
+}
+
+/// One node-local principal of the signer service.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrincipalInfo {
+    /// Principal identifier.
+    pub name: String,
+    /// What it signs (`sign:state-root`, ...).
+    pub scope: String,
+    /// The consumer is active.
+    pub enabled: bool,
+}
+
+/// TEE posture as resolved at startup.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct TeeReport {
+    /// TEE support compiled into the binary.
+    pub available: bool,
+    /// Runtime mode: `hardware-sgx`, `simulation`, or `disabled`.
+    pub mode: String,
+    /// Privacy mode (encrypted mempool intake) enabled.
+    pub privacy_enabled: bool,
+    /// Configured encryption mode label.
+    pub encryption_mode: String,
+    /// Simulation was explicitly allowed.
+    pub allow_simulation: bool,
+    /// Attestation evidence verified at startup.
+    pub attestation_verified: bool,
+    /// A TEE-sealed wallet is the active signing backend.
+    pub wallet_sealed: bool,
+    /// Posture notes (advisory).
+    pub notes: Vec<String>,
+}

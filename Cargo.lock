@@ -2492,6 +2492,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-admin"
+version = "0.22.0"
+dependencies = [
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "tracing",
+ "warp",
+ "zeroize",
+]
+
+[[package]]
 name = "neo-ai-agent"
 version = "0.22.0"
 dependencies = [
@@ -2737,6 +2757,7 @@ dependencies = [
  "hyper 0.14.32",
  "mimalloc",
  "neo-actors",
+ "neo-admin",
  "neo-ai-agent",
  "neo-consensus",
  "neo-crypto",

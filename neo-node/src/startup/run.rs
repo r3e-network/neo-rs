@@ -662,6 +662,36 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         health_state.clone(),
     );
 
+    // Web admin console: opt-in via --admin-port / NEO_ADMIN_PORT. The facts
+    // struct carries feature-gated startup state the adapter cannot observe.
+    #[cfg(feature = "admin")]
+    {
+        #[cfg(feature = "tee")]
+        let tee_runtime_active = tee_runtime.is_some();
+        #[cfg(not(feature = "tee"))]
+        let tee_runtime_active = false;
+        crate::admin::start_admin_console_if_enabled(
+            &background_tasks,
+            &cli,
+            &node_config,
+            &protocol_settings,
+            system.clone(),
+            storage_path.clone(),
+            backend_name.clone(),
+            wallet_provider.clone(),
+            signer_runtime.clone(),
+            crate::admin::AdminNodeFacts {
+                tee_runtime_active,
+                tee_wallet_enabled,
+                hsm_wallet_enabled,
+                nep6_wallet_enabled,
+                oracle_enabled: oracle_service.is_some(),
+                state_service_enabled: state_service_auto_verify,
+                consensus_enabled: dbft_settings.is_some(),
+            },
+        );
+    }
+
     info!(target: "neo", "node running, press Ctrl+C to stop");
 
     if let Some(stop_height) = live_stop_height {

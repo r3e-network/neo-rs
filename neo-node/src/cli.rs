@@ -73,6 +73,28 @@ pub struct NodeCli {
     #[arg(long, short = 'd', env = "NEO_DAEMON")]
     pub daemon: bool,
 
+    /// Enable the web admin console on this port (loopback by default).
+    #[cfg(feature = "admin")]
+    #[arg(long, value_name = "PORT", env = "NEO_ADMIN_PORT")]
+    pub admin_port: Option<u16>,
+
+    /// Admin console bind address (loopback unless a token is configured).
+    #[cfg(feature = "admin")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "NEO_ADMIN_BIND",
+        default_value = "127.0.0.1"
+    )]
+    pub admin_bind: String,
+
+    /// Admin console bearer token; required for non-loopback binds. When
+    /// unset on a loopback bind, an ephemeral token is generated per boot and
+    /// logged once.
+    #[cfg(feature = "admin")]
+    #[arg(long, value_name = "TOKEN", env = "NEO_ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
+
     /// Override RPC bind address.
     #[arg(long, value_name = "ADDR", env = "NEO_RPC_BIND")]
     pub rpc_bind: Option<String>,

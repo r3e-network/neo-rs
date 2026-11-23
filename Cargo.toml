@@ -69,6 +69,8 @@ members = [
     "neo-node",
     # Independent fail-closed neo-cli / neo-go state validator and RPC gateway
     "neo-validator",
+    # Web-based admin console for the node daemon (dashboard, config, keys, signers)
+    "neo-admin",
 
     # === Integration Tests ===
     "tests",
@@ -176,6 +178,7 @@ neo-tee = { path = "neo-tee" }
 neo-hsm = { path = "neo-hsm" }
 neo-ai-agent = { path = "neo-ai-agent", version = "0.22.0" }
 neo-probe = { path = "neo-probe", version = "0.22.0" }
+neo-admin = { path = "neo-admin", version = "0.22.0" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node

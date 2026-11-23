@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>neo-rs Node Console</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel-2: #1c2129; --border: #30363d;
+    --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
+    --yellow: #d29922; --red: #f85149; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { display: flex; min-height: 100vh; }
+  #nav { width: 216px; flex: none; background: var(--panel); border-right: 1px solid var(--border); padding: 16px 0; display: flex; flex-direction: column; }
+  #nav .logo { padding: 4px 18px 16px; font-weight: 700; letter-spacing: .5px; }
+  #nav .logo small { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
+  #nav .item { display: block; padding: 8px 18px; color: var(--muted); text-decoration: none; border-left: 2px solid transparent; cursor: pointer; }
+  #nav .item:hover { color: var(--fg); background: var(--panel-2); }
+  #nav .item.active { color: var(--fg); border-left-color: var(--accent); background: var(--panel-2); }
+  #nav .foot { margin-top: auto; padding: 12px 18px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--border); }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #topbar { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  #topbar h1 { font-size: 16px; margin: 0; flex: 1; }
+  #conn { font-size: 12px; color: var(--muted); }
+  #conn .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; background: var(--red); }
+  #conn.ok .dot { background: var(--green); }
+  #tokenbox { display: none; }
+  #tokenbox input { width: 260px; }
+  #view { padding: 24px; overflow: auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card .v { font-size: 24px; font-family: var(--mono); margin-top: 4px; }
+  .card .l { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; background: var(--panel-2); }
+  tr:last-child td { border-bottom: none; }
+  td.mono { font-family: var(--mono); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+  .panel > h3 { margin: 0 0 12px; font-size: 14px; }
+  .panel > h3 .hint { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); }
+  .chip.on { color: var(--fg); border-color: var(--green); }
+  .chip.off { color: var(--muted); }
+  .chip.warn { color: var(--yellow); border-color: var(--yellow); }
+  .banner { border: 1px solid var(--yellow); background: rgba(210,153,34,.08); color: var(--fg); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
+  .banner.err { border-color: var(--red); background: rgba(248,81,73,.08); }
+  .banner.ok { border-color: var(--green); background: rgba(63,185,80,.08); }
+  .row { display: grid; grid-template-columns: 220px 1fr auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .row:last-child { border-bottom: none; }
+  .row .k { font-family: var(--mono); font-size: 13px; }
+  .row .k .t { color: var(--muted); font-size: 11px; margin-left: 6px; }
+  .row input[type=text], .row input[type=number], .row input[type=password] { width: 100%; max-width: 480px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-family: var(--mono); font-size: 13px; }
+  .row.changed input { border-color: var(--accent); }
+  .row .mask-note { color: var(--yellow); font-size: 11px; }
+  .btn { background: var(--panel-2); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+  .btn.primary { background: #1f6feb; border-color: #1f6feb; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .actions { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 12px 0; background: linear-gradient(transparent, var(--bg) 30%); }
+  pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; max-height: 60vh; font-size: 12px; }
+  #overlay { position: fixed; inset: 0; background: rgba(13,17,23,.9); display: none; align-items: center; justify-content: center; z-index: 10; }
+  #overlay .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 28px; width: 400px; }
+  #overlay .box h2 { margin-top: 0; font-size: 16px; }
+  #overlay .box input { width: 100%; margin: 12px 0; }
+  #toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; }
+  .msg { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 16px; margin-top: 8px; max-width: 420px; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,.4); }
+  .msg.err { border-left-color: var(--red); } .msg.ok { border-left-color: var(--green); }
+  .empty { color: var(--muted); padding: 18px; border: 1px dashed var(--border); border-radius: 8px; }
+  .kv { display: grid; grid-template-columns: 200px 1fr; gap: 6px 12px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: var(--mono); word-break: break-all; }
+  a { color: var(--accent); }
+  h2.view { font-size: 18px; margin: 0 0 16px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <nav id="nav">
+    <div class="logo">neo-rs<small>node console</small></div>
+    <a class="item" data-tab="overview">Overview</a>
+    <a class="item" data-tab="config">Configuration</a>
+    <a class="item" data-tab="identity">Identity</a>
+    <a class="item" data-tab="keys">Keys &amp; Wallets</a>
+    <a class="item" data-tab="security">Key Security</a>
+    <a class="item" data-tab="signers">Signers</a>
+    <a class="item" data-tab="metrics">Metrics</a>
+    <div class="foot" id="navfoot"></div>
+  </nav>
+  <main>
+    <header id="topbar">
+      <h1 id="title">Overview</h1>
+      <span id="conn"><span class="dot"></span><span id="connlabel">no token</span></span>
+      <span id="tokenbox"><input type="password" id="tokeninput" placeholder="admin token"></span>
+      <button class="btn" id="tokenbtn">Token</button>
+    </header>
+    <section id="view"></section>
+  </main>
+</div>
+<div id="overlay"><div class="box">
+  <h2>Admin token required</h2>
+  <p style="color:var(--muted);font-size:13px">This console is protected. Find the token in the node log
+  (ephemeral token, logged at startup) or the value of <span class="mono">NEO_ADMIN_TOKEN</span>.</p>
+  <input type="password" id="tokeninput2" placeholder="paste admin token">
+  <button class="btn primary" id="tokensubmit" style="width:100%">Unlock console</button>
+</div></div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const TOKEN_KEY = "neo_admin_token";
+const MASK = "********";
+let token = sessionStorage.getItem(TOKEN_KEY) || "";
+let timer = null;
+let lastConfig = null;   // /api/config payload
+let configEdits = {};    // "section.key" -> {kind, value}
+
+const $ = (sel, el) => (el || document).querySelector(sel);
+const $$ = (sel, el) => Array.from((el || document).querySelectorAll(sel));
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+const fmtUptime = (s) => s < 60 ? s + "s" : s < 3600 ? Math.floor(s/60) + "m " + (s%60) + "s" : s < 86400 ? Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m" : Math.floor(s/86400) + "d " + Math.floor((s%86400)/3600) + "h";
+
+function toast(text, cls) {
+  const el = document.createElement("div");
+  el.className = "msg " + (cls || "");
+  el.textContent = text;
+  $("#toast").appendChild(el);
+  setTimeout(() => el.remove(), 6000);
+}
+
+function showOverlay() { $("#overlay").style.display = "flex"; $("#tokeninput2").focus(); }
+function setToken(t) {
+  token = t; sessionStorage.setItem(TOKEN_KEY, t);
+  $("#overlay").style.display = "none";
+  if (t) { setConn(true, "connected"); renderTab(currentTab()); } else setConn(false, "no token");
+}
+function setConn(ok, label) { $("#conn").className = ok ? "ok" : ""; $("#connlabel").textContent = label; }
+
+async function api(path, opts) {
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (res.status === 401) { showOverlay(); setConn(false, "unauthorized"); throw new Error("unauthorized"); }
+  let body = null;
+  const ctype = res.headers.get("content-type") || "";
+  if (ctype.includes("application/json")) body = await res.json();
+  else body = await res.text();
+  if (!res.ok) throw Object.assign(new Error((body && body.error) || res.statusText), { body });
+  return body;
+}
+
+const TABS = {
+  overview:  { title: "Overview",       render: renderOverview, poll: 2000 },
+  config:    { title: "Configuration",  render: renderConfig },
+  identity:  { title: "Identity",       render: renderIdentity },
+  keys:      { title: "Keys & Wallets", render: renderKeys },
+  security:  { title: "Key Security",   render: renderSecurity },
+  signers:   { title: "Signers",        render: renderSigners },
+  metrics:   { title: "Metrics",        render: renderMetrics, poll: 5000 },
+};
+function currentTab() { return (location.hash || "#overview").slice(1); }
+function renderTab(name) {
+  if (!TABS[name]) name = "overview";
+  $$("#nav .item").forEach((el) => el.classList.toggle("active", el.dataset.tab === name));
+  $("#title").textContent = TABS[name].title;
+  if (timer) { clearInterval(timer); timer = null; }
+  TABS[name].render();
+  if (TABS[name].poll && token) {
+    timer = setInterval(() => { if (currentTab() === name) TABS[name].render(); }, TABS[name].poll);
+  }
+}
+$$("#nav .item").forEach((el) => el.addEventListener("click", () => { location.hash = el.dataset.tab; }));
+window.addEventListener("hashchange", () => renderTab(currentTab()));
+$("#tokenbtn").addEventListener("click", () => { $("#tokenbox").style.display = $("#tokenbox").style.display === "inline" ? "none" : "inline"; $("#tokeninput").focus(); });
+$("#tokeninput").addEventListener("change", (e) => setToken(e.target.value.trim()));
+$("#tokensubmit").addEventListener("click", () => setToken($("#tokeninput2").value.trim()));
+$("#tokeninput2").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#tokensubmit").click(); });
+
+/* ---------- Overview ---------- */
+async function renderOverview() {
+  const v = $("#view");
+  try {
+    const d = await api("/api/overview");
+    lastConfig = lastConfig || null;
+    setConn(true, "connected");
+    const s = d.snapshot;
+    const syncBadge = d.stale ? '<span class="chip warn">stale data</span>'
+      : s.is_syncing ? '<span class="chip on" style="border-color:var(--yellow);color:var(--yellow)">syncing</span>'
+      : '<span class="chip on">synced</span>';
+    v.innerHTML = `
+      <h2 class="view">Node Status</h2>
+      <div class="cards">
+        <div class="card"><div class="l">Block height</div><div class="v">${esc(s.block_height)}</div><div class="sub">persisted index</div></div>
+        <div class="card"><div class="l">Header height</div><div class="v">${esc(s.header_height)}</div><div class="sub">lag ${esc(s.header_lag)}</div></div>
+        <div class="card"><div class="l">Peers</div><div class="v">${esc(s.peer_count)}</div></div>
+        <div class="card"><div class="l">Mempool</div><div class="v">${esc(s.mempool_total)}</div><div class="sub">${esc(s.mempool_verified)} verified / ${esc(s.mempool_unverified)} unverified</div></div>
+        <div class="card"><div class="l">Uptime</div><div class="v" style="font-size:18px">${fmtUptime(d.uptime_secs)}</div></div>
+        <div class="card"><div class="l">Execution</div><div class="v" style="font-size:18px">${esc(s.execution_mode)}</div><div class="sub">${s.fast_sync ? "fast sync active" : "normal sync"}</div></div>
+      </div>
+      <div class="panel"><h3>Sync state ${syncBadge}</h3><div class="chips">
+        ${chip("RPC", s.rpc_enabled)} ${chip("Consensus", s.consensus_enabled)} ${chip("Oracle", s.oracle_enabled)}
+        ${chip("StateService", s.state_service_enabled)} ${chip("Privacy", s.privacy_enabled)} ${chip("TEE", s.tee_enabled)}
+      </div></div>
+      <table><tbody>
+        <tr><th>Field</th><th>Value</th></tr>
+        <tr><td>Node version</td><td class="mono">${esc(s.version)}</td></tr>
+        <tr><td>Network</td><td class="mono">${esc(s.network_name)} (${esc(s.network_magic)})</td></tr>
+        <tr><td>Storage</td><td class="mono">${esc(s.storage_path || "(in-memory)")} — ${esc(s.storage_backend)}${s.storage_read_only ? " (read-only)" : ""}</td></tr>
+        <tr><td>Snapshot age</td><td class="mono">${d.stale ? "stale (>10s)" : esc(d.server_time_unix - s.updated_at_unix) + "s"} / updated ${esc(s.updated_at_unix)}</td></tr>
+      </tbody></table>`;
+    $("#navfoot").textContent = "v" + s.version + " · " + s.network_name;
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+const chip = (name, on) => `<span class="chip ${on ? "on" : "off"}">${esc(name)} ${on ? "on" : "off"}</span>`;
+const errBox = (e) => `<div class="banner err">${esc(e.message || String(e))}</div>`;
+
+/* ---------- Configuration ---------- */
+async function renderConfig() {
+  const v = $("#view");
+  try {
+    const d = await api("/api/config");
+    lastConfig = d; configEdits = {};
+    const sections = Object.keys(d.tree).sort();
+    v.innerHTML = `
+      <h2 class="view">Configuration</h2>
+      <div class="banner" id="restartnote">Edits write the profile <span class="mono">${esc(d.path)}</span> after validation.
+      Every change requires a node restart to take effect — the node has no hot reload. A backup is kept at
+      <span class="mono">${esc(d.path)}.bak</span>. CLI/env overrides (NEO_*) take precedence at boot.</div>
+      <div id="resultbox"></div>
+      ${sections.map((sec) => sectionHtml(sec, d.tree[sec])).join("")}
+      <div class="actions">
+        <button class="btn primary" id="savebtn">Save changes</button>
+        <button class="btn" id="revertall">Revert all</button>
+        <span id="changecount" style="color:var(--muted);font-size:13px;align-self:center"></span>
+      </div>`;
+    $("#savebtn").addEventListener("click", saveConfig);
+    $("#revertall").addEventListener("click", () => renderConfig());
+    $$("#view .row input").forEach((input) => input.addEventListener("input", onFieldEdit));
+    updateChangeCount();
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+
+function sectionHtml(sec, fields) {
+  const rows = Object.keys(fields).sort().map((key) => {
+    const f = fields[key];
+    const id = sec + "." + key;
+    if (!f.editable) {
+      return `<div class="row"><div class="k">${esc(key)}<span class="t">${esc(f.type)} · read-only</span></div>
+        <div class="v mono" style="color:var(--muted)">${esc(displayValue(f))}</div><span></span></div>`;
+    }
+    let control;
+    if (f.type === "boolean") {
+      control = `<input type="checkbox" data-id="${esc(id)}" data-kind="boolean" ${f.value ? "checked" : ""}>`;
+    } else if (f.type === "integer" || f.type === "float") {
+      control = `<input type="number" data-id="${esc(id)}" data-kind="${f.type}" step="any" value="${esc(f.value)}">`;
+    } else if (f.type === "array") {
+      const joined = Array.isArray(f.value) ? f.value.join(", ") : String(f.value);
+      control = `<input type="text" data-id="${esc(id)}" data-kind="array" value="${esc(joined)}">`;
+    } else {
+      control = `<input type="text" data-id="${esc(id)}" data-kind="string" value="${esc(f.value)}">`;
+    }
+    const maskNote = f.masked ? '<div class="mask-note">secret — masked; clear and type a new value to replace</div>' : "";
+    return `<div class="row" data-id="${esc(id)}"><div class="k">${esc(key)}<span class="t">${esc(f.type)}${f.masked ? " · secret" : ""}</span>${maskNote}</div>
+      ${control}<button class="btn" data-revert="${esc(id)}" title="revert" style="visibility:hidden">↺</button></div>`;
+  }).join("");
+  return `<div class="panel"><h3>[${esc(sec)}]<span class="hint">${Object.keys(fields).length} keys</span></h3>${rows}</div>`;
+}
+const displayValue = (f) => Array.isArray(f.value) ? f.value.join(", ") : f.value;
+
+function onFieldEdit(e) {
+  const input = e.target;
+  const id = input.dataset.id;
+  const row = input.closest(".row");
+  const revert = row && row.querySelector("[data-revert]");
+  const orig = findOriginal(id);
+  const changed = input.type === "checkbox" ? input.checked !== orig : input.value !== String(orig === null ? "" : orig);
+  if (changed) {
+    row.classList.add("changed");
+    if (revert) revert.style.visibility = "visible";
+    configEdits[id] = input;
+  } else {
+    row.classList.remove("changed");
+    if (revert) revert.style.visibility = "hidden";
+    delete configEdits[id];
+  }
+  updateChangeCount();
+}
+function findOriginal(id) {
+  if (!lastConfig) return null;
+  const [sec, key] = id.split(".");
+  const f = lastConfig.tree[sec] && lastConfig.tree[sec][key];
+  if (!f) return null;
+  if (f.type === "boolean") return f.value;
+  if (f.type === "array") return Array.isArray(f.value) ? f.value.join(", ") : f.value;
+  return f.value;
+}
+function updateChangeCount() {
+  const n = Object.keys(configEdits).length;
+  const el = $("#changecount");
+  if (el) el.textContent = n ? n + " pending change" + (n > 1 ? "s" : "") : "";
+  const btn = $("#savebtn");
+  if (btn) btn.disabled = n === 0;
+}
+$$("#view").forEach(() => {}); // no-op; keep listeners delegated below
+document.addEventListener("click", (e) => {
+  const revert = e.target.closest && e.target.closest("[data-revert]");
+  if (!revert) return;
+  const id = revert.dataset.revert;
+  const row = revert.closest(".row");
+  const input = row && row.querySelector("input");
+  if (!input) return;
+  const orig = findOriginal(id);
+  if (input.type === "checkbox") input.checked = !!orig; else input.value = orig === null ? "" : orig;
+  row.classList.remove("changed");
+  revert.style.visibility = "hidden";
+  delete configEdits[id];
+  updateChangeCount();
+});
+
+function buildChanges() {
+  const changes = [];
+  for (const [id, input] of Object.entries(configEdits)) {
+    const [table, key] = id.split(".");
+    const f = lastConfig.tree[table][key];
+    let value;
+    switch (input.dataset.kind) {
+      case "boolean": value = input.checked; break;
+      case "integer": {
+        const n = parseInt(input.value, 10);
+        if (isNaN(n)) throw new Error(table + "." + key + ": not a valid integer");
+        value = n; break;
+      }
+      case "float": {
+        const n = parseFloat(input.value);
+        if (isNaN(n)) throw new Error(table + "." + key + ": not a valid number");
+        value = n; break;
+      }
+      case "array": {
+        const parts = input.value.split(",").map((s) => s.trim()).filter((s) => s !== "");
+        const origItems = Array.isArray(f.value) ? f.value : [];
+        value = parts.map((p, i) => typeof origItems[i] === "number" && !isNaN(Number(p)) ? Number(p) : p);
+        break;
+      }
+      default: value = input.value;
+    }
+    if (f.masked && value === MASK) continue; // unchanged masked placeholder
+    changes.push({ table, key, value });
+  }
+  return changes;
+}
+
+async function saveConfig() {
+  const box = $("#resultbox");
+  try {
+    const changes = buildChanges();
+    if (!changes.length) { toast("Nothing to save", ""); return; }
+    const report = await api("/api/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ changes }),
+    });
+    box.innerHTML = `<div class="banner ok">Saved ${report.applied.length} change${report.applied.length > 1 ? "s" : ""}:
+      <span class="mono">${esc(report.applied.join(", "))}</span>. Backup at <span class="mono">${esc(report.backup)}</span>.
+      <b>Restart the node to apply.</b></div>`;
+    toast("Configuration saved (restart required)", "ok");
+    renderConfig();
+  } catch (e) {
+    box.innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
+    toast(e.message, "err");
+  }
+}
+
+/* ---------- Identity ---------- */
+async function renderIdentity() {
+  const v = $("#view");
+  try {
+    const [d, cfg] = await Promise.all([api("/api/overview"), api("/api/config")]);
+    const s = d.snapshot;
+    const net = cfg.tree.network || {}, p2p = cfg.tree.p2p || {}, storage = cfg.tree.storage || {};
+    const seeds = p2p.seed_list && p2p.seed_list.value;
+    const seedList = Array.isArray(seeds) ? seeds : [];
+    v.innerHTML = `
+      <h2 class="view">Identity</h2>
+      <div class="panel"><h3>Network identity</h3><div class="kv">
+        <div class="k">Network</div><div class="v">${esc(s.network_name)}</div>
+        <div class="k">Network magic</div><div class="v">${esc(s.network_magic)}</div>
+        <div class="k">Node version</div><div class="v">${esc(s.version)}</div>
+        <div class="k">Listen port</div><div class="v">${esc(getKey(net, "listen_port") || getKey(p2p, "listen_port") || "(default 10333)")}</div>
+        <div class="k">Block time</div><div class="v">${esc(getKey(net, "block_time") || "(protocol default)")}</div>
+        <div class="k">Max txs / block</div><div class="v">${esc(getKey(net, "max_transactions_per_block") || "(protocol default)")}</div>
+        <div class="k">Mempool size</div><div class="v">${esc(getKey(p2p, "mempool_size") || getKey(net, "mempool_size") || "(protocol default)")}</div>
+        <div class="k">Seed nodes</div><div class="v">${seedList.length ? seedList.map(esc).join("<br>") : "(protocol defaults)"}</div>
+      </div></div>
+      <div class="panel"><h3>Data identity</h3><div class="kv">
+        <div class="k">Profile</div><div class="v">${esc(cfg.path)}</div>
+        <div class="k">Storage path</div><div class="v">${esc(s.storage_path || "(in-memory)")}</div>
+        <div class="k">Storage backend</div><div class="v">${esc(s.storage_backend)}${s.storage_read_only ? " (read-only)" : ""}</div>
+        <div class="k">Network meta</div><div class="v">${esc(s.storage_path || "") ? s.storage_path + "\\network.meta (checked at boot)" : "n/a for in-memory storage"}</div>
+      </div></div>
+      <div class="panel"><h3>Raw profile (masked)</h3><pre>${esc(cfg.raw_masked)}</pre></div>`;
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+function getKey(section, key) {
+  const f = section && section[key];
+  return f ? f.value : null;
+}
+
+/* ---------- Keys & Wallets ---------- */
+async function renderKeys() {
+  const v = $("#view");
+  try {
+    const d = await api("/api/keys");
+    let body;
+    if (d.wallet) {
+      const w = d.wallet;
+      const accounts = w.accounts.map((a) => `<tr>
+        <td class="mono">${esc(a.address)}</td><td>${esc(a.label || "")}</td>
+        <td>${a.is_default ? "✓" : ""}</td><td>${a.is_locked ? "locked" : "unlocked"}</td><td>${a.has_key ? "yes" : "no"}</td></tr>`).join("");
+      body = `
+        <div class="cards">
+          <div class="card"><div class="l">Wallet kind</div><div class="v" style="font-size:18px">${esc(w.kind)}</div></div>
+          <div class="card"><div class="l">Accounts</div><div class="v">${esc(w.account_count)}</div></div>
+          <div class="card"><div class="l">Security level</div><div class="v" style="font-size:18px">${esc(d.key_security.security_level || "software")}</div></div>
+        </div>
+        <div class="panel"><h3>Wallet</h3><div class="kv">
+          <div class="k">Name</div><div class="v">${esc(w.name)}</div>
+          <div class="k">Path</div><div class="v">${esc(w.path || "(not file-backed)")}</div>
+        </div></div>
+        <table><thead><tr><th>Address</th><th>Label</th><th>Default</th><th>Key state</th><th>Has key</th></tr></thead>
+        <tbody>${accounts || '<tr><td colspan="5" style="color:var(--muted)">no accounts</td></tr>'}</tbody></table>
+        ${w.account_count > w.accounts.length ? '<p style="color:var(--muted);font-size:12px">Listing capped at ' + w.accounts.length + ' accounts.</p>' : ""}`;
+    } else {
+      body = `<div class="empty">No wallet is active on this node. Unlock a NEP-6 wallet
+      (<span class="mono">--wallet</span> / <span class="mono">[unlock_wallet]</span>), enable the TEE-sealed wallet
+      (<span class="mono">--tee</span>) or an HSM wallet (<span class="mono">--hsm</span>) to expose key metadata here.
+      Private key material is never exposed by this console.</div>`;
+    }
+    const notes = (d.key_security.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+    v.innerHTML = `<h2 class="view">Keys &amp; Wallets</h2>` + body +
+      (notes ? `<div class="panel"><h3>Key security notes</h3><ul style="margin:0;padding-left:18px">${notes}</ul></div>` : "");
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+
+/* ---------- Key Security ---------- */
+async function renderSecurity() {
+  const v = $("#view");
+  try {
+    const [keys, tee] = await Promise.all([api("/api/keys"), api("/api/tee")]);
+    const level = keys.key_security.security_level || "software";
+    const levelTone = level === "hsm" || level === "hardware" ? "ok" : level === "host-sealed" ? "warn" : "err";
+    const mode = tee.mode || "disabled";
+    const notes = (tee.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+    v.innerHTML = `
+      <h2 class="view">Key Security</h2>
+      <div class="cards">
+        <div class="card"><div class="l">Signing security</div><div class="v" style="font-size:18px;color:${levelTone === "ok" ? "var(--green)" : levelTone === "warn" ? "var(--yellow)" : "var(--red)"}">${esc(level)}</div></div>
+        <div class="card"><div class="l">TEE mode</div><div class="v" style="font-size:18px">${esc(mode)}</div><div class="sub">${tee.available ? "compiled in" : "not compiled in (build with --features tee)"}</div></div>
+        <div class="card"><div class="l">Attestation</div><div class="v" style="font-size:18px">${tee.attestation_verified ? "verified" : "unverified"}</div></div>
+      </div>
+      <div class="panel"><h3>TEE posture</h3><div class="kv">
+        <div class="k">Privacy mode</div><div class="v">${tee.privacy_enabled ? "enabled (" + esc(tee.encryption_mode || "default") + ")" : "disabled"}</div>
+        <div class="k">Wallet sealing</div><div class="v">${tee.wallet_sealed ? "TEE-sealed wallet active" : "not sealed"}</div>
+        <div class="k">Simulation allowed</div><div class="v">${tee.allow_simulation ? "yes — software fallback is permitted" : "no"}</div>
+      </div>
+      ${tee.allow_simulation ? '<div class="banner">TEE simulation is allowed on this node. For production key security, disable simulation and run SGX hardware attestation (see docs/tee-sgx-quote-service.md).</div>' : ""}
+      ${notes ? `<ul style="padding-left:18px">${notes}</ul>` : ""}</div>
+      <div class="panel"><h3>Recommendations</h3><ul style="padding-left:18px">
+        <li>Prefer <span class="mono">hsm</span> or TEE-sealed signing over NEP-6 host wallets for operator keys.</li>
+        <li>Keep the admin console token and RPC credentials out of the profile file when possible (env overrides).</li>
+        <li>On SGX nodes, run the DCAP quote sidecar so per-request attestation stays fresh (R16).</li>
+      </ul></div>`;
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+
+/* ---------- Signers ---------- */
+async function renderSigners() {
+  const v = $("#view");
+  try {
+    const d = await api("/api/signers");
+    if (!d.enabled) {
+      v.innerHTML = `<h2 class="view">Signers</h2>
+      <div class="empty">The unified signer service is not configured. Add a <span class="mono">[signer_service]</span>
+      section (see neo-wallets signing config) or rely on the node-local default. Signers manage which principals
+      (RPC wallet, state root, oracle) may request signatures and with which providers.</div>`;
+      return;
+    }
+    const providers = d.providers.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td>${esc(p.kind)}</td><td class="mono">${esc(p.endpoint || "local")}</td></tr>`).join("");
+    const principals = d.principals.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td class="mono">${esc(p.scope)}</td><td>${p.enabled ? "✓ active" : "inactive"}</td></tr>`).join("");
+    v.innerHTML = `
+      <h2 class="view">Signers</h2>
+      <div class="cards">
+        <div class="card"><div class="l">Default provider</div><div class="v" style="font-size:18px">${esc(d.default_provider)}</div></div>
+        <div class="card"><div class="l">Policy version</div><div class="v" style="font-size:18px">${esc(d.policy_version)}</div></div>
+        <div class="card"><div class="l">Request timeout</div><div class="v" style="font-size:18px">${esc(d.request_timeout_ms)} ms</div></div>
+        <div class="card"><div class="l">Security level</div><div class="v" style="font-size:18px">${esc(d.security_level)}</div></div>
+        <div class="card"><div class="l">Wallet backend</div><div class="v" style="font-size:18px">${esc(d.backend)}</div></div>
+      </div>
+      <div class="panel"><h3>Required purposes</h3><div class="chips">
+        ${(d.required_purposes || []).map((p) => `<span class="chip on">${esc(p)}</span>`).join("") || '<span class="chip off">none declared</span>'}
+      </div></div>
+      <div class="panel"><h3>Providers</h3><table><thead><tr><th>Name</th><th>Kind</th><th>Endpoint</th></tr></thead>
+        <tbody>${providers || '<tr><td colspan="3" style="color:var(--muted)">none registered</td></tr>'}</tbody></table></div>
+      <div class="panel"><h3>Node-local principals</h3><table><thead><tr><th>Principal</th><th>Scope</th><th>State</th></tr></thead>
+        <tbody>${principals || '<tr><td colspan="3" style="color:var(--muted)">none</td></tr>'}</tbody></table></div>`;
+  } catch (e) { v.innerHTML = errBox(e); }
+}
+
+/* ---------- Metrics ---------- */
+async function renderMetrics() {
+  const v = $("#view");
+  try {
+    const text = await api("/api/metrics");
+    v.innerHTML = `<h2 class="view">Metrics</h2>
+    <p style="color:var(--muted);font-size:13px">Prometheus exposition (same series as the node health endpoint). Refreshes every 5s.</p>
+    <pre>${esc(text)}</pre>`;
+  } catch (e) {
+    v.innerHTML = `<h2 class="view">Metrics</h2>` + errBox(e);
+  }
+}
+
+/* ---------- boot ---------- */
+if (token) setConn(true, "connected"); else showOverlay();
+renderTab(currentTab());
+</script>
+</body>
+</html>
