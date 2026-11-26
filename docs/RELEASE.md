@@ -4,7 +4,7 @@ Steps to cut a production release for `neo-rs` (Rust Neo N3 node).
 
 ## Pre-flight
 - Bump versions in `Cargo.toml` (workspace/package) and update `CHANGELOG.md` with a dated entry.
-- Update compatibility statements in `README.md` and `CHANGELOG.md` for the target Neo N3 release (v3.10.2 for neo-rs v0.20.0; NeoVM stays v3.10.1).
+- Update compatibility statements in `README.md` and `CHANGELOG.md` for the target Neo N3 and NeoVM releases (v3.11.2 with NeoVM v3.11.3 for the current tree), and pin the four `scripts/verify-*-parity.py` baselines to the same tags.
 - Run: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Optionally build binaries locally: `cargo build --release --workspace`.
 

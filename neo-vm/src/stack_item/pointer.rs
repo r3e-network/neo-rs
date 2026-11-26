@@ -1,8 +1,9 @@
 //! Pointer stack item implementation for the Neo Virtual Machine.
 //!
 //! Mirrors `Neo.VM.Types.Pointer` by tracking both the script reference and
-//! the instruction position. Pointer equality therefore depends on the
-//! originating script identity in addition to the offset.
+//! the instruction position. Pointer equality depends on the script bytecode
+//! in addition to the offset: neo-vm v3.11.3 compares scripts by hash, so two
+//! copies of the same bytecode are the same script.
 
 use crate::StackItemType;
 use crate::script::Script;
@@ -71,7 +72,7 @@ impl Pointer {
 
 impl PartialEq for Pointer {
     fn eq(&self, other: &Self) -> bool {
-        self.position == other.position && Arc::ptr_eq(&self.script, &other.script)
+        self.position == other.position && self.script == other.script
     }
 }
 
@@ -79,7 +80,7 @@ impl Eq for Pointer {}
 
 impl Hash for Pointer {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.script) as usize).hash(state);
+        self.script.hash_code().hash(state);
         self.position.hash(state);
     }
 }
@@ -92,9 +93,7 @@ impl PartialOrd for Pointer {
 
 impl Ord for Pointer {
     fn cmp(&self, other: &Self) -> Ordering {
-        let self_addr = Arc::as_ptr(&self.script) as usize;
-        let other_addr = Arc::as_ptr(&other.script) as usize;
-        match self_addr.cmp(&other_addr) {
+        match self.script.as_bytes().cmp(other.script.as_bytes()) {
             Ordering::Equal => self.position.cmp(&other.position),
             ord => ord,
         }
@@ -105,26 +104,43 @@ impl Ord for Pointer {
 mod tests {
     use super::*;
 
+    /// neo-vm v3.11.3 `PointersCompareByScriptHash`: pointers into separate
+    /// copies of one script are equal and hash alike; another script or
+    /// another position is not.
     #[test]
-    fn pointer_equality_depends_on_script_identity() {
+    fn pointer_equality_compares_script_content() {
         let script_a = Arc::new(Script::new_relaxed(vec![0x01, 0x02]));
-        let script_b = Arc::new(Script::new_relaxed(vec![0x01, 0x02]));
+        let same_bytes = Arc::new(Script::new_relaxed(vec![0x01, 0x02]));
+        let different = Arc::new(Script::new_relaxed(vec![0x01, 0x03]));
 
-        let ptr_a1 = Pointer::new(Arc::clone(&script_a), 10);
-        let ptr_a2 = Pointer::new(Arc::clone(&script_a), 10);
-        let ptr_b = Pointer::new(script_b, 10);
+        let pointer = Pointer::new(Arc::clone(&script_a), 10);
+        let matching = Pointer::new(Arc::clone(&same_bytes), 10);
 
-        assert_eq!(ptr_a1, ptr_a2);
-        assert_ne!(ptr_a1, ptr_b);
+        assert_eq!(pointer, matching);
+        assert_eq!(
+            calculate_hash(&pointer),
+            calculate_hash(&matching),
+            "equal pointers must hash alike"
+        );
+        assert_ne!(pointer, Pointer::new(different, 10));
+        assert_ne!(pointer, Pointer::new(same_bytes, 11));
+    }
+
+    fn calculate_hash(pointer: &Pointer) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pointer.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[test]
-    fn pointer_ordering_uses_script_identity_then_position() {
+    fn pointer_ordering_uses_script_bytes_then_position() {
         let script = Arc::new(Script::new_relaxed(vec![0x01]));
+        let longer = Arc::new(Script::new_relaxed(vec![0x01, 0x02]));
         let ptr_1 = Pointer::new(Arc::clone(&script), 1);
         let ptr_2 = Pointer::new(Arc::clone(&script), 2);
 
         assert!(ptr_1 < ptr_2);
+        assert!(ptr_2 < Pointer::new(longer, 0));
     }
 
     #[test]

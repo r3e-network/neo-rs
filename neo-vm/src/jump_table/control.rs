@@ -1,7 +1,10 @@
 //! `JumpTable` Control operations implementation matching C# Neo.VM.JumpTable.Control
 
+use std::borrow::Cow;
+
 use crate::Instruction;
 use crate::OpCode;
+use crate::StackItem;
 use crate::VmState as VMState;
 use crate::error::{VmError, VmResult};
 use crate::execution_engine::ExecutionEngine;
@@ -298,7 +301,13 @@ pub fn calla(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResu
         .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
     let pointer_script = pointer.script_arc();
     let current_script = current_context.script_arc();
-    if !std::sync::Arc::ptr_eq(&pointer_script, &current_script) {
+    // v3.11.3 compares scripts by hash instead of by reference, so a pointer
+    // into a separate copy of the same bytecode is accepted. Bytes are
+    // compared here, which differs from the HASH160 comparison only on a
+    // hash collision.
+    if !std::sync::Arc::ptr_eq(&pointer_script, &current_script)
+        && pointer_script.as_bytes() != current_script.as_bytes()
+    {
         return Err(VmError::invalid_operation_msg(
             "Pointers can't be shared between scripts".to_string(),
         ));
@@ -323,9 +332,7 @@ pub fn abort(_engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmRes
 
 /// ABORTMSG - Abort execution with message
 pub fn abortmsg(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    let msg_item = engine.pop()?;
-    let msg_bytes = msg_item.into_bytes()?;
-    let msg = String::from_utf8_lossy(&msg_bytes).into_owned();
+    let (_, msg) = message_text(&engine.pop()?)?;
     Err(VmError::AbortMsg(msg))
 }
 
@@ -346,18 +353,37 @@ pub fn assert(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmRes
 /// ASSERTMSG - Assert condition with message
 pub fn assertmsg(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2 AssertMsg: r = Count; msgItem = Pop(); ...; on the success path
-    // collect the pops' ref delta and the message's span length.
+    // collect the pops' ref delta and the message's span length. v3.11.3 reads
+    // a `Null` message as zero length instead of faulting on its span.
     let r = engine.reference_count();
     let msg_item = engine.pop()?;
-    let msg_bytes = msg_item.into_bytes()?;
-    let msg_len = msg_bytes.len() as i64;
-    let msg = String::from_utf8_lossy(&msg_bytes).into_owned();
+    let (msg_len, msg) = message_text(&msg_item)?;
     if !engine.pop()?.as_boolean()? {
         return Err(VmError::AssertFailedMsg(msg));
     }
     engine.collect_ref_delta(r - engine.reference_count());
-    engine.collect_op_length(msg_len);
+    engine.collect_op_length(msg_len as i64);
     Ok(())
+}
+
+/// Reads the message of `ABORTMSG` / `ASSERTMSG` as C# `StackItem.GetString()`
+/// does, and returns its byte length for the run statistics (zero for `Null`).
+/// A byte string or buffer is decoded as strict UTF-8; any other type is an
+/// invalid cast that faults the engine.
+fn message_text(item: &StackItem) -> VmResult<(usize, String)> {
+    let bytes: Cow<'_, [u8]> = match item {
+        StackItem::Null => return Ok((0, String::new())),
+        StackItem::ByteString(value) => Cow::Borrowed(value.as_slice()),
+        StackItem::Buffer(buffer) => Cow::Owned(buffer.data()),
+        _ => {
+            return Err(VmError::invalid_type_simple(
+                "Cannot convert stack item to a message string",
+            ));
+        }
+    };
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| VmError::catchable_exception_msg("Message bytes are not valid UTF-8"))?;
+    Ok((bytes.len(), text))
 }
 
 /// THROW - Throw exception
@@ -551,5 +577,88 @@ mod ret_reference_tests {
             StackItem::from_array(vec![StackItem::from_int(7), StackItem::Null]),
             3,
         );
+    }
+}
+
+#[cfg(test)]
+mod v3_11_3_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::script::Script;
+    use crate::stack_item::Pointer;
+
+    /// Loads a script and pushes a pointer to a separate `Script` with the
+    /// given bytecode at position 1.
+    fn engine_with_pointer(script_bytes: &[u8]) -> ExecutionEngine {
+        let mut engine = ExecutionEngine::new(None);
+        engine
+            .load_script(Script::new_relaxed(script_bytes.to_vec()), -1, 0)
+            .expect("load script");
+        let target = Script::new_relaxed(script_bytes.to_vec());
+        engine
+            .push(StackItem::Pointer(Pointer::new(Arc::new(target), 1)))
+            .expect("push pointer");
+        engine
+    }
+
+    /// v3.11.3 compares scripts by hash: a pointer into another copy of the
+    /// same bytecode passes the `CALLA` check.
+    #[test]
+    fn calla_accepts_a_pointer_into_an_equal_script() {
+        let mut engine = engine_with_pointer(&[OpCode::NOP.byte(), OpCode::RET.byte()]);
+
+        calla(&mut engine, &Instruction::new(OpCode::CALLA, &[])).expect("equal scripts");
+
+        assert_eq!(engine.invocation_stack().len(), 2);
+        assert_eq!(
+            engine
+                .current_context()
+                .expect("callee context")
+                .instruction_pointer(),
+            1
+        );
+    }
+
+    /// neo-vm PR 620: a `Null` message is collected as zero length instead of
+    /// faulting on its span; a byte string is collected as its own length.
+    #[test]
+    fn assertmsg_collects_the_message_span_length() {
+        let mut engine = ExecutionEngine::new(None);
+        engine
+            .load_script(Script::new_relaxed(vec![OpCode::RET.byte()]), -1, 0)
+            .expect("load script");
+
+        for (message, expected) in [
+            (StackItem::Null, 0),
+            (StackItem::from_byte_string(b"reason".to_vec()), 6),
+        ] {
+            engine.push(StackItem::true_value()).expect("condition");
+            engine.push(message).expect("message");
+
+            assertmsg(&mut engine, &Instruction::new(OpCode::ASSERTMSG, &[])).expect("true");
+
+            assert_eq!(engine.run_stats().length(), expected);
+        }
+    }
+
+    #[test]
+    fn calla_rejects_a_pointer_into_a_different_script() {
+        let mut engine = engine_with_pointer(&[OpCode::NOP.byte(), OpCode::RET.byte()]);
+        let other = Script::new_relaxed(vec![OpCode::RET.byte(), OpCode::RET.byte()]);
+        engine
+            .push(StackItem::Pointer(Pointer::new(Arc::new(other), 1)))
+            .expect("push pointer");
+
+        let error = calla(&mut engine, &Instruction::new(OpCode::CALLA, &[]))
+            .expect_err("different scripts");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Pointers can't be shared between scripts"),
+            "{error}"
+        );
+        assert_eq!(engine.invocation_stack().len(), 1);
     }
 }

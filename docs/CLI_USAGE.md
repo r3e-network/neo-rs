@@ -1,6 +1,6 @@
 # neo-node Usage
 
-Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` v0.15.0 (Neo N3 v3.10.1).
+Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` (Neo N3 v3.11.2, NeoVM v3.11.3).
 
 > The former `neo-cli` client was merged into `neo-node`; use the node's JSON-RPC endpoint or an external RPC client.
 

@@ -118,6 +118,29 @@ TTL enforcement uses the Policy setting above.
   ArchivalNode wire formats, Signer rule rendering, overflow-safe height scans
   (Rust uses saturating arithmetic throughout), `OnPersistCompleted` release.
 
+## Post-v3.11.2 delta: neo-vm v3.11.3 and neo PR 4859
+
+The C# `neo` repository has no v3.11.3 release yet; the changes below are on
+`master-n3` (version prefix v3.11.3) and NeoVM shipped them in **v3.11.3**.
+They are not hardfork-gated upstream and apply to all heights here too.
+
+- `AssertMsg` / `AbortMsg` read their message the way `StackItem.GetString()`
+  does (`neo-vm/src/jump_table/control.rs`, `message_text`): byte strings and
+  buffers are decoded as strict UTF-8, `Null` is an empty message, and any
+  other type is an invalid cast that faults. A passing `ASSERTMSG` collects the
+  message's byte length in the run statistics, zero for `Null` (neo-vm PR 620).
+- `Script` equality, `Equals` and `GetHashCode` are content based
+  (`neo-vm/src/script.rs`, `neo-vm/src/stack_item/pointer.rs`). `Pointer`
+  equality compares position and script, and `CALLA` accepts a pointer into
+  another copy of the current script's bytecode but rejects a pointer into a
+  different script with "Pointers can't be shared between scripts" (neo-vm PR
+  621). Rust compares the script bytes instead of HASH160; the two differ only
+  on a hash collision.
+- `Message.DecompressPayload` applies a size limit before deserializing
+  (`neo-p2p/src/p2p/message/full.rs`): `MaxTransactionSize` for `Transaction`
+  payloads, `PayloadMaxSize` for every other command, to compressed and
+  uncompressed payloads alike (neo PR 4859).
+
 ## Deliberate Rust divergences (kept)
 
 - `TaskSession` caches full received blocks with a 64 MiB / 256-entry per-peer
@@ -147,3 +170,13 @@ TTL enforcement uses the Policy setting above.
   neo-smart-contract suites from the hardfork phases.
 - Version: workspace bumped 0.21.0 → 0.22.0 (root, fuzz, benches-package,
   tests manifests).
+- v3.11.3 delta: `neo-vm/tests/csharp_v3_11_3.rs` (6 tests) plus the
+  `v3_11_3_tests` unit tests in `jump_table/control.rs`, the `pointer.rs`
+  equality/ordering tests, and the two payload-limit tests in
+  `neo-p2p/src/p2p/message/full.rs`. `cargo test -p neo-vm -p neo-p2p`
+  (248 + 293 library tests) and neo-smart-contract, neo-native-contracts and
+  neo-protocol are green.
+- Surface parity: `scripts/verify-{native,syscall,p2p}-parity.py` compare
+  against C# v3.11.2 and `scripts/verify-opcode-parity.py` against neo-vm
+  v3.11.3: 12 native contracts (TemporaryStorage included), 43 syscalls with
+  hashes, 23 P2P commands and 196 opcodes, all at parity.

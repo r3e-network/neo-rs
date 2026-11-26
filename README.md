@@ -99,10 +99,11 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 │  neo-node (Node Daemon)                                     │
 ├─────────────────────────────────────────────────────────────┤
 │              Services & Infrastructure Layer                │
-│  neo-rpc │ neo-telemetry │ neo-tee │ neo-hsm                │
+│  neo-rpc │ neo-admin │ neo-tee │ neo-hsm                   │
 ├─────────────────────────────────────────────────────────────┤
 │                 VM & Protocol Layer                          │
-│  neo-vm │ neo-core │ neo-consensus │ neo-p2p                │
+│  neo-vm │ neo-smart-contract │ neo-ledger │ neo-p2p          │
+│  neo-native-contracts │ neo-consensus │ neo-system          │
 ├─────────────────────────────────────────────────────────────┤
 │                    Crypto Layer                             │
 │  neo-crypto                                                 │
@@ -116,6 +117,9 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 
 | neo-rs Version | Neo N3 Version | C# Reference                                                                                      |
 | -------------- | -------------- | ------------------------------------------------------------------------------------------------- |
+| Unreleased     | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (`ASSERTMSG`/`ABORTMSG` message semantics, content-based script equality for `CALLA`, P2P payload size limits) |
+| 0.22.0         | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) (HF_Iara / HF_Jackalope, TemporaryStorage, Huyao dynamic pricing) |
+| 0.21.0         | 3.10.2         | [v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2) |
 | 0.20.0         | 3.10.2         | [v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2) (multisig public-key check; NeoVM stays v3.10.1; Rust 1.99) |
 | 0.19.1         | 3.10.1         | [v3.10.1](https://github.com/neo-project/neo/releases/tag/v3.10.1) (packaging hotfix; execution replay through block 1,352,000) |
 | 0.19.0         | 3.10.1         | [`v3.10.1`](https://github.com/neo-project/neo/releases/tag/v3.10.1) (execution replay through block 1,352,000) |
@@ -123,11 +127,11 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 | 0.17.0         | 3.10.1         | [`v3.10.1`](https://github.com/neo-project/neo/releases/tag/v3.10.1) (presets & serialization validated) |
 | 0.4.x          | 3.8.2          | [`ede620e`](https://github.com/neo-project/neo/commit/ede620e5722c48e199a0f3f2ab482ae090c1b878) |
 
-The current tree targets C# Neo [v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2). v3.10.2 does not change block, transaction, or P2P bytes relative to v3.10.1; it requires every multisig classification path to decode public keys on secp256r1 (`docs/protocol/NEO_3.10.2.md`). NeoVM remains v3.10.1. This implementation maintains byte-for-byte serialization compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages. Validation status: serialization (block hash, size, header fields, byte round-trip) is verified against 27 real MainNet blocks captured from a live v3.10.1 seed, and the consensus protocol presets (network magic, ms-per-block, hardfork activations, standby committee) are reconciled field-by-field against live MainNet/TestNet nodes in CI. Execution replay is validated for 1,152,001 roots (blocks 200,000–1,352,000) and a separate 99,877-block from-genesis run; a single uninterrupted genesis-to-tip sync with state-root comparison is **not yet validated** — see `MAINNET-STATUS.md`.
+The current tree targets C# Neo [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3). The port map from the v3.10.2 baseline, including the post-v3.11.2 delta, is `docs/V3_11_2_ALIGNMENT.md`. CI diffs the native contract methods, syscalls, P2P commands and opcodes against those tags on every change (`scripts/verify-*-parity.py`). This implementation maintains byte-for-byte serialization compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages. Validation status: serialization (block hash, size, header fields, byte round-trip) is verified against 27 real MainNet blocks captured from a live v3.10.1 seed, and the consensus protocol presets (network magic, ms-per-block, hardfork activations, standby committee) are reconciled field-by-field against live MainNet/TestNet nodes in CI. Execution replay is validated for 1,152,001 roots (blocks 200,000–1,352,000) and a separate 99,877-block from-genesis run; a single uninterrupted genesis-to-tip sync with state-root comparison is **not yet validated** — see `MAINNET-STATUS.md`.
 
-### C# v3.10.1 Feature Parity
+### C# Feature Parity
 
-The following C# Neo v3.10.1 features are fully implemented:
+The following C# Neo features are fully implemented:
 
 | Feature | Status | Description |
 |---------|--------|-------------|
@@ -368,7 +372,7 @@ cargo test --workspace
 For faster iterations you can target a specific crate or test:
 
 ```bash
-cargo test -p neo-core
+cargo test -p neo-vm
 ```
 
 ## Neo v3.10.1 Consistency Validation

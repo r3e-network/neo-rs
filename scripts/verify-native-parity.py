@@ -11,7 +11,7 @@ node expose the same method with the same name?
 This script performs exactly that comparison, method by method, contract by contract,
 by parsing both sources directly:
 
-  * C#  (neo-project/neo @ master-n3): every ``[ContractMethod(...)]`` attribute.
+  * C#  (neo-project/neo @ ``CSHARP_REF``): every ``[ContractMethod(...)]`` attribute.
     The contract-facing name is resolved with the *actual* rule from
     ``ContractMethodMetadata.cs``::
 
@@ -61,13 +61,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-# The audit targets Neo N3 v3.10.2, so that tag is the baseline. Do NOT default to
-# master-n3: it is a moving development branch and has already diverged (e.g. it
-# removed NeoToken.getCandidates, which v3.10.2 still exposes), which would report
-# false "extra in Rust" diffs.
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.10.2")
+# The node targets Neo N3 v3.11.2, so that tag is the baseline. Do NOT default to
+# master-n3: it is a moving development branch and can expose methods the release
+# does not have, which would report false "missing in Rust" diffs.
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.2")
 
-RUST_NATIVE_DIR = REPO_ROOT / "neo-core" / "src" / "smart_contract" / "native"
+RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
 
 # contract key -> (C# source files, Rust method-table sources)
 # Multiple C# files are needed where the class is `partial` (CryptoLib) or where the
@@ -87,6 +86,7 @@ CONTRACTS: dict[str, tuple[list[str], list[str]]] = {
     "OracleContract": (["OracleContract.cs"], ["oracle_contract/metadata.rs"]),
     "Notary": (["Notary.cs"], ["notary/metadata.rs"]),
     "Treasury": (["Treasury.cs"], ["treasury.rs"]),
+    "TemporaryStorage": (["TemporaryStorage.cs"], ["temporary_storage.rs"]),
 }
 
 # Matches the declaration that owns a [ContractMethod] attribute. Group 1 is the name.

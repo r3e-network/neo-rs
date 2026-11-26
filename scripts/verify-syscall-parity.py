@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust interop-service (syscall) parity against the C# v3.10.2 reference.
+"""Verify Rust interop-service (syscall) parity against the C# v3.11.2 reference.
 
 Companion to `verify-native-parity.py`, which covers native contract methods. This
 script covers the other half of the execution surface: the `System.*` syscalls a
@@ -9,8 +9,8 @@ Two independent checks:
 
 1. **Registration parity.** C# registers syscalls with
    `ApplicationEngine.Register("System.X", ...)` (spread across the ApplicationEngine
-   partial classes). Rust registers them with `register_host_service("System.X", ...)`.
-   The two name sets must be identical.
+   partial classes). Rust registers them with `register_host_service("System.X", ...)`
+   or its hardfork-priced variants. The two name sets must be identical.
 
    Getting the Rust surface right matters: `neo-vm/src/host/syscall.rs` also contains a
    table of `"System.X" => 0xhash` entries, but that table only backs
@@ -50,11 +50,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.10.2")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.2")
 CSHARP_DIR = "src/Neo/SmartContract"
 
-# Register() is spread over the ApplicationEngine partial classes; Helper and
-# OpCodePrices register nothing but are included so a future move is not missed.
+# Register() is spread over the ApplicationEngine partial classes; Helper and the
+# two OpCodePrices partials register nothing but are included so a future move is
+# not missed.
 CSHARP_FILES = [
     "ApplicationEngine.cs",
     "ApplicationEngine.Contract.cs",
@@ -62,12 +63,14 @@ CSHARP_FILES = [
     "ApplicationEngine.Helper.cs",
     "ApplicationEngine.Iterator.cs",
     "ApplicationEngine.OpCodePrices.cs",
+    "ApplicationEngine.OpCodePricesV1.cs",
     "ApplicationEngine.Runtime.cs",
     "ApplicationEngine.Storage.cs",
 ]
 
-# Where Rust registers dispatchable syscalls.
-RUST_REGISTER_DIR = REPO_ROOT / "neo-core" / "src" / "smart_contract" / "application_engine"
+# Where Rust registers dispatchable syscalls, in nested modules (contract, crypto,
+# runtime, storage, state/registration, state/constructors).
+RUST_REGISTER_DIR = REPO_ROOT / "neo-smart-contract" / "src" / "application_engine"
 # Name -> hash table used for arg counts (also carries the hashes we verify).
 RUST_HASH_TABLE = REPO_ROOT / "neo-vm" / "src" / "host" / "syscall.rs"
 
@@ -100,10 +103,15 @@ def extract_csharp_syscalls(ref: str) -> set[str]:
 
 
 def extract_rust_syscalls() -> set[str]:
-    """Names passed to register_host_service (the real dispatch surface)."""
+    """Names passed to register_host_service[_hardfork] (the real dispatch surface)."""
     names: set[str] = set()
-    for path in sorted(RUST_REGISTER_DIR.glob("*.rs")):
-        names |= set(re.findall(r'register_host_service\(\s*"([^"]+)"', path.read_text(encoding="utf-8")))
+    for path in sorted(RUST_REGISTER_DIR.rglob("*.rs")):
+        names |= set(
+            re.findall(
+                r'register_host_service[a-z_]*\(\s*"([^"]+)"',
+                path.read_text(encoding="utf-8"),
+            )
+        )
     return names
 
 

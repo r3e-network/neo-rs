@@ -230,15 +230,28 @@ impl Message {
             return Ok(());
         }
 
+        // C# v3.11.3 checks the limit before a `Transaction` payload is
+        // inflated or deserialized: an oversized transaction is dropped here
+        // instead of being allocated first.
+        let max_length = if self.command == MessageCommand::Transaction {
+            neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE
+        } else {
+            PAYLOAD_MAX_SIZE
+        };
+
         if self.is_compressed() {
-            let decompressed =
-                neo_io_crate::decompress_lz4(&self.payload_compressed, PAYLOAD_MAX_SIZE).map_err(
-                    |err| {
-                        NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
-                    },
-                )?;
+            let decompressed = neo_io_crate::decompress_lz4(&self.payload_compressed, max_length)
+                .map_err(|err| {
+                NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
+            })?;
             self.payload_raw = decompressed;
         } else {
+            if self.payload_compressed.len() > max_length {
+                return Err(NetworkError::InvalidMessage(format!(
+                    "The {:?} payload size exceeds the maximum of {max_length} bytes.",
+                    self.command
+                )));
+            }
             self.payload_raw.clone_from(&self.payload_compressed);
         }
 
@@ -467,6 +480,54 @@ mod tests {
 
         assert_eq!(msg1.command, MessageCommand::Ping);
         assert_eq!(msg2.command, MessageCommand::Ping);
+    }
+
+    /// C# v3.11.3 `OversizedTransactionPayload_IsRejectedBeforeDeserialization`.
+    #[test]
+    fn oversized_transaction_payload_is_rejected_before_deserialization() {
+        let oversized = vec![0u8; neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE + 1];
+        for compressed in [false, true] {
+            let encoded = if compressed {
+                neo_io_crate::compress_lz4(&oversized).expect("compress")
+            } else {
+                oversized.clone()
+            };
+            let mut bytes = Vec::new();
+            bytes.push(if compressed {
+                MessageFlags::COMPRESSED.to_byte()
+            } else {
+                MessageFlags::NONE.to_byte()
+            });
+            bytes.push(MessageCommand::Transaction.to_byte());
+            neo_io_crate::var_int::write_var_bytes(&encoded, &mut bytes);
+            bytes.extend_from_slice(&encoded);
+
+            let mut reader = MemoryReader::new(&bytes);
+            let error = <Message as Serializable>::deserialize(&mut reader)
+                .expect_err("oversized transaction payload");
+            let message = error.to_string();
+            assert!(
+                if compressed {
+                    message.contains("decompress")
+                } else {
+                    message.contains("payload size exceeds the maximum")
+                },
+                "{message}"
+            );
+        }
+    }
+
+    /// The tighter limit applies to `Transaction` only: other commands keep the
+    /// payload maximum.
+    #[test]
+    fn block_payload_above_transaction_limit_is_accepted() {
+        let oversized = vec![0u8; neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE + 1];
+
+        let message =
+            Message::from_wire_parts(MessageFlags::NONE, MessageCommand::Block, &oversized)
+                .expect("block payload within the payload maximum");
+
+        assert_eq!(message.payload().len(), oversized.len());
     }
 
     #[test]

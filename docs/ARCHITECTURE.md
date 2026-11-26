@@ -2,7 +2,7 @@
 
 > **Version**: 0.21.0
 > **Last Updated**: 2026-11-20
-> **Target Compatibility**: Neo N3 v3.10.2 (NeoVM v3.10.1). See [docs/protocol/NEO_3.10.2.md](protocol/NEO_3.10.2.md).
+> **Target Compatibility**: Neo N3 v3.11.2 (NeoVM v3.11.3). See [V3_11_2_ALIGNMENT.md](V3_11_2_ALIGNMENT.md).
 
 This document provides comprehensive architecture documentation for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
 

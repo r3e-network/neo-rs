@@ -12,6 +12,13 @@
 - Tests keep documentation and deployment assets true to the code: the metrics reference must list exactly what the node exports, dashboards and alert rules may only query exported metrics, the monitoring stacks must be wired to each other, every shipped profile must load and validate, and the sample profile of `docs/DEPLOYMENT.md` must validate.
 - Consistent storage backups. `neo-node --backup-dir <new directory>` writes one RocksDB checkpoint per open store plus a `BACKUP_MANIFEST` and exits. A running node takes the same backup through its admin console (`GET /api/backup`, `POST /api/backup/start`, "back up now" on the Overview tab). `scripts/backup-rocksdb.sh` drives the console for cron jobs, `scripts/restore-backup.sh` and `make db-restore` put a backup back.
 - `.github/workflows/backup-drill.yml`: the checkpoint tests, the in-process restore drill, and an end-to-end run of the shipped scripts against a real binary (online backup, refused targets, restore, node boot on the restored stores, offline backup) on every change to the storage, node and admin crates and once a week.
+- `neo-vm/tests/csharp_v3_11_3.rs`: the v3.11.3 `ASSERTMSG` / `ABORTMSG` message semantics, plus unit tests for the collected message length and the `CALLA` script check.
+
+### Protocol — NeoVM v3.11.3
+- Target C# Neo N3 v3.11.2 with NeoVM v3.11.3 (was v3.11.2). Delta map: `docs/V3_11_2_ALIGNMENT.md`, section "Post-v3.11.2 delta".
+- `ASSERTMSG` and `ABORTMSG` read their message like C# `StackItem.GetString()`: byte strings and buffers are strict UTF-8, `Null` is an empty message, and any other type faults. A passing `ASSERTMSG` with a `Null` message no longer faults; it collects a zero message length.
+- `Script` and `Pointer` equality are content based, and `CALLA` accepts a pointer into another copy of the current script's bytecode. A pointer into a different script still faults.
+- A P2P `Transaction` payload above `MaxTransactionSize`, or any other payload above `PayloadMaxSize`, is rejected before it is decompressed or deserialized (neo PR 4859).
 
 ### Changed
 - **Metrics**: `neo_storage_free_gb` and `neo_storage_total_gb` are replaced by the base-unit gauges `neo_storage_free_bytes` and `neo_storage_total_bytes` (Prometheus naming rules; `promtool check metrics` rejected the old names). Dashboards, alert rules, docs and the benchmark scripts use the new names. Update external dashboards that query the old ones.
@@ -43,6 +50,8 @@
 - `.env` was not ignored by git, although compose reads the RPC credentials from it.
 - `docs/DEPLOYMENT.md` showed a sample profile the node rejects (unknown `address_version` key, RPC auth enabled without credentials); a test now validates it.
 - `neo-node` test targets did not compile without the default features: the profile tests use the configuration validator, which was only exported with the `admin` feature.
+- The `surface-parity` CI gate read Rust sources from the removed `neo-core` crate, so three of its four checks could not run. They read `neo-native-contracts`, `neo-smart-contract` (nested modules, hardfork-priced registrations) and `neo-primitives/src/macros/p2p_command.rs` now, cover the `TemporaryStorage` native contract, and compare against C# v3.11.2 and neo-vm v3.11.3 instead of v3.10.2 / v3.10.1.
+- README, CONTRIBUTING and the architecture, security, CLI and release docs stated the v3.10.x targets and a `neo-core` crate that no longer exists.
 - Several documents and scripts described components that do not exist in the repository (monitoring setup, sync toolkit, benchmark suite, testnet guide, package manifest, security checklist) and were rewritten against the code. `docs/PREFETCH_PIPELINE.md`, `docs/PIPELINE_ARCHITECTURE_DIAGRAM.md` and `docs/ACCOUNT_PREFETCH_CACHE.md` now state that they are design proposals, not implemented.
 
 ## [0.22.0] - 2026-11-22

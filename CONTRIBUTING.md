@@ -515,7 +515,7 @@ Located in `.github/workflows/`:
 
 - **Neo N3**: Neo blockchain version 3
 - **C# Parity**: Byte-for-byte compatibility with official C# implementation
-- **Protocol Version**: Currently targeting C# Neo v3.10.2. NeoVM stays v3.10.1. The only protocol delta from v3.10.1 is multisig public-key validation; see `docs/protocol/NEO_3.10.2.md`.
+- **Protocol Version**: Currently targeting C# Neo v3.11.2 with NeoVM v3.11.3. The port map from the v3.10.2 baseline is `docs/V3_11_2_ALIGNMENT.md`; the v3.10.2 multisig public-key check is in `docs/protocol/NEO_3.10.2.md`.
 - **Native Contracts**: Built-in smart contracts (GasToken, NeoToken, etc.)
 - **dBFT**: Delegated Byzantine Fault Tolerance consensus
 

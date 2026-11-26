@@ -72,6 +72,9 @@ enum InstructionCache {
 ///
 /// The hash code is computed eagerly at construction time to avoid any
 /// synchronisation overhead on the `hash()` / `hash_code()` accessors.
+///
+/// Two scripts are equal when their bytecode is equal (neo-vm v3.11.3 compares
+/// the HASH160 of both; bytes differ from that only on a hash collision).
 #[derive(Debug, Clone)]
 pub struct Script {
     /// Immutable script data shared by clones. The outer `Script` keeps a
@@ -90,7 +93,7 @@ pub struct Script {
 
 impl PartialEq for Script {
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self, other)
+        ptr::eq(self, other) || self.script == other.script
     }
 }
 
@@ -98,7 +101,7 @@ impl Eq for Script {}
 
 impl Hash for Script {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as *const Self).hash(state);
+        self.hash_code.hash(state);
     }
 }
 
