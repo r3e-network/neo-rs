@@ -27,6 +27,9 @@ use crate::p2p::error::P2PError as NetworkError;
 use crate::p2p::events::NetworkMessageRef;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
 use crate::p2p::payloads::inv_payload::InvPayload;
+use crate::p2p::peer_policy::{PeerContribution, PeerFault};
+use crate::p2p::ports::RelayOutcome;
+use crate::p2p::{InventoryType, VerifyResult};
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
 use neo_io_crate::{HashSetCache, IoResult};
@@ -273,13 +276,12 @@ impl RemoteNode {
 
     async fn on_version(&mut self, payload: VersionPayload, ctx: &mut ActorContext) -> ActorResult {
         if payload.network != self.settings.network {
-            let error = NetworkError::ProtocolViolation {
-                peer: self.endpoint,
-                violation: format!(
-                    "network magic mismatch (expected {:#X}, received {:#X})",
-                    self.settings.network, payload.network
-                ),
-            };
+            // A node on another network (mainnet dialing a testnet port) is
+            // misconfigured rather than hostile: drop it without scoring.
+            let error = NetworkError::ConnectionError(format!(
+                "network magic mismatch (expected {:#X}, received {:#X})",
+                self.settings.network, payload.network
+            ));
             return self.fail(ctx, error).await;
         }
 
@@ -368,10 +370,10 @@ impl RemoteNode {
                     endpoint = %self.endpoint,
                     "connection rejected by local node"
                 );
-                let error = NetworkError::ProtocolViolation {
-                    peer: self.endpoint,
-                    violation: "connection rejected by local node".to_string(),
-                };
+                // Refused by our own limits or policy: not the peer's fault.
+                let error = NetworkError::ConnectionError(
+                    "connection rejected by local node policy".to_string(),
+                );
                 return self.fail(ctx, error).await;
             }
             Err(_) => {
@@ -440,6 +442,11 @@ impl RemoteNode {
             error = %error,
             "remote node failure"
         );
+        // Only errors that evidence a fault the peer committed are scored;
+        // timeouts, resets and local refusals just end the session.
+        if let Some(fault) = error.peer_fault() {
+            self.record_fault(fault).await;
+        }
         if !self.inbound
             && let Some(parent) = ctx.parent()
             && let Err(err) = parent.tell(PeerCommand::ConnectionFailed {
@@ -448,6 +455,51 @@ impl RemoteNode {
         {
             error!(target: "neo", error = %err, "failed to notify parent about connection failure");
         }
+        ctx.stop_self()?;
+        Ok(())
+    }
+
+    /// Scores a fault committed by this peer; bans the address when its
+    /// reputation has fallen below the threshold.
+    async fn record_fault(&self, fault: PeerFault) {
+        self.local_node
+            .penalize(self.endpoint.ip(), fault, self.is_trusted)
+            .await;
+    }
+
+    /// Acts on the verification verdict of an inventory this node relayed.
+    ///
+    /// The system layer tells the verdict back to the actor that submitted the
+    /// inventory, so it arrives here with the peer already known. A block that
+    /// fails verification gets the peer scored and disconnected; the peer that
+    /// delivered a block that passed is credited.
+    async fn on_relay_outcome(
+        &mut self,
+        outcome: &RelayOutcome,
+        ctx: &mut ActorContext,
+    ) -> ActorResult {
+        if let Some(contribution) = relay_contribution(outcome.inventory_type, outcome.result) {
+            self.local_node
+                .reward(self.endpoint.ip(), contribution)
+                .await;
+            return Ok(());
+        }
+
+        let Some(fault) = relay_fault(outcome.inventory_type, outcome.result) else {
+            return Ok(());
+        };
+
+        warn!(
+            target: "neo",
+            endpoint = %self.endpoint,
+            inbound = self.inbound,
+            inventory_type = ?outcome.inventory_type,
+            hash = %outcome.hash,
+            block_index = ?outcome.block_index,
+            result = %outcome.result,
+            "peer relayed inventory that failed verification; disconnecting"
+        );
+        self.record_fault(fault).await;
         ctx.stop_self()?;
         Ok(())
     }
@@ -494,6 +546,10 @@ impl Actor for RemoteNode {
         message: Box<dyn std::any::Any + Send>,
         ctx: &mut ActorContext,
     ) -> ActorResult {
+        if let Some(outcome) = message.downcast_ref::<RelayOutcome>() {
+            return self.on_relay_outcome(outcome, ctx).await;
+        }
+
         let outcome = match message.downcast::<RemoteNodeCommand>() {
             Ok(command) => match *command {
                 RemoteNodeCommand::StartProtocol => self.start_protocol(ctx).await,
@@ -504,10 +560,9 @@ impl Actor for RemoteNode {
                     if self.handshake_complete {
                         return Ok(());
                     }
-                    let error = NetworkError::ProtocolViolation {
-                        peer: self.endpoint,
-                        violation: "handshake timeout".to_string(),
-                    };
+                    // A silent peer is more often slow or behind a bad link
+                    // than hostile; the session ends without a penalty.
+                    let error = NetworkError::timeout("handshake");
                     self.fail(ctx, error).await
                 }
                 RemoteNodeCommand::TimerTick => self.on_timer(ctx).await,
@@ -522,8 +577,11 @@ impl Actor for RemoteNode {
                         Ok(())
                     }
                 }
-                RemoteNodeCommand::Disconnect { reason } => {
+                RemoteNodeCommand::Disconnect { reason, fault } => {
                     debug!(target: "neo", endpoint = %self.endpoint, reason, "disconnecting remote node");
+                    if let Some(fault) = fault {
+                        self.record_fault(fault).await;
+                    }
                     ctx.stop_self()?;
                     Ok(())
                 }
@@ -627,9 +685,14 @@ pub enum RemoteNodeCommand {
         error: NetworkError,
     },
     /// Tears the connection down with the given reason.
+    ///
+    /// `fault` scores the peer when the disconnect is a consequence of
+    /// something it did; `None` for local, protocol-neutral reasons.
     Disconnect {
         /// Human-readable disconnect reason.
         reason: String,
+        /// The fault that caused the disconnect, if any.
+        fault: Option<PeerFault>,
     },
     /// The handshake deadline elapsed without completion.
     HandshakeTimeout,
@@ -655,6 +718,40 @@ fn current_unix_timestamp() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+/// Maps a verification verdict to the fault its sender committed, if any.
+///
+/// Only verdicts that judge the content count. Results caused by timing
+/// (`Expired`, `NotYetValid`), duplicates, or local conditions (`OutOfMemory`,
+/// `UnableToVerify`, `LocalFailure`) are not the sender's fault. Only blocks are
+/// scored: transaction verdicts come from the preverification router, which
+/// carries no reply address, so they never reach the peer's actor.
+fn relay_fault(inventory_type: InventoryType, result: VerifyResult) -> Option<PeerFault> {
+    let content_rejected = matches!(
+        result,
+        VerifyResult::Invalid
+            | VerifyResult::InvalidScript
+            | VerifyResult::InvalidAttribute
+            | VerifyResult::InvalidSignature
+            | VerifyResult::OverSize
+            | VerifyResult::PolicyFail
+    );
+    (content_rejected && inventory_type == InventoryType::Block).then_some(PeerFault::InvalidBlock)
+}
+
+/// Maps a verification verdict to the contribution its sender made, if any.
+///
+/// Only the first peer to deliver a block sees `Succeed`; the others are
+/// answered `AlreadyExists`, so a block is credited once. Verdicts for
+/// transactions and extensible payloads are not credited: they do not reach
+/// this actor with the sender known.
+fn relay_contribution(
+    inventory_type: InventoryType,
+    result: VerifyResult,
+) -> Option<PeerContribution> {
+    (inventory_type == InventoryType::Block && result == VerifyResult::Succeed)
+        .then_some(PeerContribution::ValidBlock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -663,7 +760,7 @@ mod tests {
     };
     use crate::p2p::events::{MessageReceivedHandler, NetworkMessageRef};
     use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
-    use crate::p2p::{MessageCommand, MessageFlags};
+    use crate::p2p::{InventoryType, MessageCommand, MessageFlags, VerifyResult};
     use crate::p2p::{
         local_node::RelayInventory,
         messages::{NetworkMessage, ProtocolMessage},
@@ -865,5 +962,89 @@ mod tests {
 
         let ping = RemoteNode::handshake_gate_decision(true, true, MessageCommand::Ping);
         assert!(matches!(ping, HandshakeGateDecision::AcceptProtocol));
+    }
+
+    #[test]
+    fn relay_fault_scores_blocks_rejected_on_their_content() {
+        use super::{PeerFault, relay_fault};
+
+        for result in [
+            VerifyResult::Invalid,
+            VerifyResult::InvalidScript,
+            VerifyResult::InvalidAttribute,
+            VerifyResult::InvalidSignature,
+            VerifyResult::OverSize,
+            VerifyResult::PolicyFail,
+        ] {
+            assert_eq!(
+                relay_fault(InventoryType::Block, result),
+                Some(PeerFault::InvalidBlock),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_contribution_credits_only_a_block_that_passed() {
+        use super::{PeerContribution, relay_contribution};
+
+        assert_eq!(
+            relay_contribution(InventoryType::Block, VerifyResult::Succeed),
+            Some(PeerContribution::ValidBlock)
+        );
+        for result in [
+            VerifyResult::AlreadyExists,
+            VerifyResult::AlreadyInPool,
+            VerifyResult::UnableToVerify,
+            VerifyResult::Invalid,
+            VerifyResult::LocalFailure,
+        ] {
+            assert_eq!(
+                relay_contribution(InventoryType::Block, result),
+                None,
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            relay_contribution(InventoryType::Transaction, VerifyResult::Succeed),
+            None
+        );
+        assert_eq!(
+            relay_contribution(InventoryType::Extensible, VerifyResult::Succeed),
+            None
+        );
+    }
+
+    #[test]
+    fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
+        use super::relay_fault;
+
+        for result in [
+            VerifyResult::Succeed,
+            VerifyResult::AlreadyExists,
+            VerifyResult::AlreadyInPool,
+            VerifyResult::OutOfMemory,
+            VerifyResult::UnableToVerify,
+            VerifyResult::Expired,
+            VerifyResult::NotYetValid,
+            VerifyResult::HasConflicts,
+            VerifyResult::Unknown,
+            VerifyResult::LocalFailure,
+        ] {
+            assert_eq!(
+                relay_fault(InventoryType::Block, result),
+                None,
+                "{result:?}"
+            );
+        }
+
+        assert_eq!(
+            relay_fault(InventoryType::Transaction, VerifyResult::Invalid),
+            None
+        );
+        assert_eq!(
+            relay_fault(InventoryType::Extensible, VerifyResult::Invalid),
+            None
+        );
     }
 }

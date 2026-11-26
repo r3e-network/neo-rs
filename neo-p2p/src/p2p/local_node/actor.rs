@@ -48,7 +48,8 @@ impl LocalNodeActor {
                 // Process any connect requests that arrived before Configure.
                 let deferred = std::mem::take(&mut self.deferred_connects);
                 for (endpoint, is_trusted) in deferred {
-                    if self.peer.begin_connect(endpoint, is_trusted)
+                    if !self.state.is_ip_banned(&endpoint.ip())
+                        && self.peer.begin_connect(endpoint, is_trusted)
                         && !self.state.is_pending(&endpoint)
                     {
                         self.state.track_pending(endpoint);
@@ -67,6 +68,14 @@ impl LocalNodeActor {
             } => {
                 if !self.peer.is_configured() {
                     self.deferred_connects.push((endpoint, is_trusted));
+                    return Ok(());
+                }
+                if self.state.is_ip_banned(&endpoint.ip()) {
+                    debug!(
+                        target: "neo",
+                        endpoint = %endpoint,
+                        "ignoring connect request to a banned address"
+                    );
                     return Ok(());
                 }
                 if self.peer.begin_connect(endpoint, is_trusted) {
@@ -146,11 +155,14 @@ impl LocalNodeActor {
                         snapshot.last_block_index,
                     );
 
-                    // SECURITY: Record successful handshake in reputation tracker
+                    // SECURITY: Bank handshake credit before any fault can be
+                    // attributed; the score still decays and is capped.
                     let tracker = self.state.reputation_tracker();
                     let ip = snapshot.remote_address.ip();
                     self.spawn_background(async move {
-                        tracker.record_contribution(ip, "handshake_success").await;
+                        tracker
+                            .record_contribution(ip, PeerContribution::HandshakeSuccess)
+                            .await;
                     });
 
                     let _ = reply.send(true);
@@ -168,27 +180,12 @@ impl LocalNodeActor {
                 Ok(())
             }
             PeerCommand::ConnectionFailed { endpoint } => {
+                // A failed dial or a handshake that did not complete is not
+                // evidence of misbehaviour (offline seed, slow network, local
+                // policy refusal), so it only releases the bookkeeping. Faults
+                // are scored where they are observed, in `RemoteNode::fail`.
                 self.peer.connection_failed(endpoint);
                 self.state.clear_pending(&endpoint);
-
-                // SECURITY: Record connection failure in reputation tracker
-                let tracker = self.state.reputation_tracker();
-                let state = Arc::clone(&self.state);
-                let ip = endpoint.ip();
-                self.spawn_background(async move {
-                    tracker.record_violation(ip, "handshake_failure").await;
-                    if tracker
-                        .is_misbehaving(ip, crate::p2p::DEFAULT_REPUTATION_THRESHOLD)
-                        .await
-                    {
-                        state.ban_peer(
-                            ip,
-                            std::time::Duration::from_secs(60 * 60),
-                            "peer reputation below threshold",
-                        );
-                    }
-                });
-
                 Ok(())
             }
             PeerCommand::ConnectionTerminated { actor } => self.handle_terminated(actor, ctx).await,
@@ -366,6 +363,9 @@ impl LocalNodeActor {
     }
 
     pub(super) async fn handle_peer_timer(&mut self, ctx: &mut ActorContext) -> ActorResult {
+        // Expired terms are dead weight; dropping them here bounds the list.
+        self.state.cleanup_expired_bans();
+
         let deficit = self.peer.connection_deficit();
         if deficit == 0 {
             return Ok(());
@@ -382,6 +382,14 @@ impl LocalNodeActor {
 
         let targets = self.peer.take_connect_targets(deficit);
         for endpoint in targets {
+            if self.state.is_ip_banned(&endpoint.ip()) {
+                debug!(
+                    target: "neo",
+                    endpoint = %endpoint,
+                    "skipping connect target with a banned address"
+                );
+                continue;
+            }
             if self.peer.begin_connect(endpoint, false) {
                 if self.state.is_pending(&endpoint) {
                     continue;

@@ -4,7 +4,7 @@ use super::block_validation::{
 };
 use super::peer_commands::disconnect as disconnect_peer;
 use super::{HEADER_TASK_HASH, TaskManager};
-use crate::p2p::payloads::Block;
+use crate::p2p::{PeerFault, payloads::Block};
 use neo_actors::ActorRef;
 use neo_primitives::{RelayError, UInt256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,7 +125,7 @@ impl TaskManager {
         // here, or a payload dropped upstream because another copy was taken.
         let mut supplied = block.is_none();
         let mut should_request = true;
-        let mut disconnect_reason = None;
+        let mut disconnect = None;
 
         if let Some(block_payload) = block {
             // Keep the fast-sync request pipeline full after each delivered block;
@@ -182,7 +182,7 @@ impl TaskManager {
                     if remove_cached {
                         entry.session.discard_received_block(index);
                     }
-                    disconnect_reason = Some(reason.reason().to_string());
+                    disconnect = Some((reason.reason().to_string(), reason.fault()));
                 }
             }
             // Later blocks evicted to make room are no longer held by this
@@ -233,8 +233,8 @@ impl TaskManager {
             self.retrack_index_task(index);
         }
 
-        if let Some(reason) = disconnect_reason {
-            if let Err(error) = disconnect_peer(&actor_ref, reason) {
+        if let Some((reason, fault)) = disconnect {
+            if let Err(error) = disconnect_peer(&actor_ref, reason, fault) {
                 warn!(
                     target: "neo",
                     actor = %actor_ref.path(),
@@ -291,7 +291,9 @@ impl TaskManager {
                         released = true;
                     }
                     PersistedBlockMatch::Mismatch => {
-                        to_disconnect.push(entry.actor.clone());
+                        // The peer's copy differs from the block the chain
+                        // committed at this height.
+                        to_disconnect.push((entry.actor.clone(), Some(PeerFault::InvalidBlock)));
                     }
                     PersistedBlockMatch::Unhashable(error) => {
                         warn!(
@@ -301,7 +303,8 @@ impl TaskManager {
                             %error,
                             "disconnecting peer after cached block hash failed during persistence match"
                         );
-                        to_disconnect.push(entry.actor.clone());
+                        // Our own copy could not be hashed: not the peer's fault.
+                        to_disconnect.push((entry.actor.clone(), None));
                     }
                 }
             }
@@ -319,8 +322,9 @@ impl TaskManager {
             }
         }
 
-        for actor in to_disconnect {
-            if let Err(error) = disconnect_peer(&actor, "persisted block hash mismatch".to_string())
+        for (actor, fault) in to_disconnect {
+            if let Err(error) =
+                disconnect_peer(&actor, "persisted block hash mismatch".to_string(), fault)
             {
                 warn!(
                     target: "neo",
@@ -361,7 +365,9 @@ impl TaskManager {
         //
         // Success case (Ok(())): Inventory validated and added, normal flow continues
         //
-        // Error cases track why relay failed for monitoring and peer reputation
+        // Error cases are logged for monitoring only. This result carries no
+        // peer, so no score can be taken from it; peer scoring happens where the
+        // sender is known (`RemoteNode::on_relay_outcome`).
 
         if let Err(error) = result {
             match error {
@@ -371,7 +377,6 @@ impl TaskManager {
                         message = %message,
                         "block validation failed from peer"
                     );
-                    // Future: Track validation failures per peer for reputation
                 }
                 RelayError::AlreadyExists { hash } => {
                     // Normal P2P behavior - multiple peers may send same block
@@ -387,7 +392,6 @@ impl TaskManager {
                         message = %message,
                         "invalid transaction from peer"
                     );
-                    // Future: Penalize peer for invalid transactions
                 }
                 RelayError::MempoolFull { current, max } => {
                     tracing::debug!(

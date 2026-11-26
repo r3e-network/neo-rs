@@ -10,6 +10,7 @@ use super::*;
 mod tests {
     use super::*;
     use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+    use crate::p2p::{DEFAULT_REPUTATION_THRESHOLD, PeerFault};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
@@ -214,6 +215,131 @@ mod tests {
         assert_eq!(node.cleanup_expired_bans(), 1);
         assert_eq!(node.cleanup_expired_bans(), 0);
         assert!(node.validate_inbound_connection(&remote).is_ok());
+    }
+
+    #[tokio::test]
+    async fn penalize_bans_an_address_once_its_reputation_drops_below_the_threshold() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let remote: SocketAddr = "198.51.100.20:20333".parse().unwrap();
+        let ip = remote.ip();
+
+        // One protocol violation (-50) is short of the -100 threshold.
+        assert!(!node.penalize(ip, PeerFault::ProtocolViolation, false).await);
+        assert!(!node.is_ip_banned(&ip));
+
+        assert!(node.penalize(ip, PeerFault::ProtocolViolation, false).await);
+        assert!(node.is_ip_banned(&ip));
+        assert_eq!(
+            node.validate_inbound_connection(&remote),
+            Err("peer is banned")
+        );
+        assert_eq!(node.active_ban_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn trusted_peers_are_scored_but_never_banned() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let ip: IpAddr = "198.51.100.21".parse().unwrap();
+
+        for _ in 0..3 {
+            assert!(!node.penalize(ip, PeerFault::InvalidBlock, true).await);
+        }
+
+        assert!(!node.is_ip_banned(&ip));
+        assert_eq!(node.active_ban_count(), 0);
+        assert!(
+            node.reputation_tracker()
+                .is_misbehaving(ip, DEFAULT_REPUTATION_THRESHOLD)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_credit_offsets_a_single_small_fault() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let ip: IpAddr = "198.51.100.22".parse().unwrap();
+
+        // A peer that completed the handshake keeps a small reserve, so one
+        // malformed message does not cost it the connection pool access.
+        node.reputation_tracker()
+            .record_contribution(ip, PeerContribution::HandshakeSuccess)
+            .await;
+        node.penalize(ip, PeerFault::InvalidMessage, false).await;
+        let reputation = node.reputation_tracker().get_reputation(ip).await;
+
+        assert_eq!(
+            reputation.score,
+            PeerContribution::HandshakeSuccess.reward() + PeerFault::InvalidMessage.penalty()
+        );
+        assert!(!node.is_ip_banned(&ip));
+    }
+
+    #[tokio::test]
+    async fn valid_blocks_work_an_address_back_from_a_fault() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let ip: IpAddr = "198.51.100.25".parse().unwrap();
+        let mapped: IpAddr = "::ffff:198.51.100.25".parse().unwrap();
+
+        node.penalize(ip, PeerFault::InvalidBlock, false).await;
+        for index in 0..10 {
+            // Half of the credit arrives under the IPv4-mapped form.
+            node.reward(
+                if index % 2 == 0 { mapped } else { ip },
+                PeerContribution::ValidBlock,
+            )
+            .await;
+        }
+        assert_eq!(
+            node.reputation_tracker().get_reputation(ip).await.score,
+            PeerFault::InvalidBlock.penalty() + 10 * PeerContribution::ValidBlock.reward()
+        );
+
+        // Without the credit a second invalid block would reach the threshold.
+        assert!(!node.penalize(ip, PeerFault::InvalidBlock, false).await);
+        assert!(!node.is_ip_banned(&ip));
+    }
+
+    #[test]
+    fn banned_address_is_rejected_by_the_handshake_policy() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(Arc::clone(&settings), 10333, "/agent".to_string());
+        let remote: SocketAddr = "198.51.100.23:20333".parse().unwrap();
+
+        let version =
+            VersionPayload::create(settings.network, 12345, "/peer".to_string(), Vec::new());
+        let snapshot = RemoteNodeSnapshot {
+            remote_address: remote,
+            remote_port: remote.port(),
+            listen_tcp_port: remote.port(),
+            last_block_index: 0,
+            version: version.version,
+            services: 0,
+            timestamp: 0,
+        };
+
+        assert!(node.allow_new_connection(&snapshot, &version));
+
+        node.ban_peer(remote.ip(), Duration::from_secs(60), "test ban");
+
+        assert!(!node.allow_new_connection(&snapshot, &version));
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_share_the_ban_of_their_ipv4_form() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let mapped: IpAddr = "::ffff:198.51.100.24".parse().unwrap();
+        let plain: IpAddr = "198.51.100.24".parse().unwrap();
+
+        node.ban_peer(mapped, Duration::from_secs(60), "test ban");
+
+        assert!(node.is_ip_banned(&plain));
+        assert!(node.unban_peer(&plain));
+        assert!(!node.is_ip_banned(&mapped));
     }
 
     #[test]

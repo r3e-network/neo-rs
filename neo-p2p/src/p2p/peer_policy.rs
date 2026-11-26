@@ -27,23 +27,92 @@ pub const DEFAULT_INBOUND_CONNECTION_BURST: usize = 20;
 /// Default reputation threshold below which a peer is considered misbehaving.
 pub const DEFAULT_REPUTATION_THRESHOLD: i32 = -100;
 
-/// Default ban duration for misbehaving peers (24 hours).
+/// Ban duration applied when a peer's reputation falls below the threshold.
+///
+/// Short on purpose: a misjudged peer is let back in within the hour, and a
+/// repeat offence escalates (see [`BanList::ban`]).
+pub const BASE_BAN_DURATION: Duration = Duration::from_secs(3600);
+
+/// Longest term an escalated ban can reach (24 hours).
 pub const DEFAULT_BAN_DURATION: Duration = Duration::from_secs(86400);
 
 /// Reputation score changes for various peer behaviors.
 pub mod reputation {
+    use std::time::Duration;
+
     /// Reputation penalty for protocol violations.
     pub const PROTOCOL_VIOLATION: i32 = -50;
     /// Reputation penalty for sending invalid data.
     pub const INVALID_DATA: i32 = -30;
-    /// Reputation penalty for connection failures.
-    pub const CONNECTION_FAILURE: i32 = -10;
+    /// Reputation penalty for relaying a block that fails verification.
+    pub const INVALID_BLOCK: i32 = -50;
     /// Reputation reward for successful handshake.
     pub const SUCCESSFUL_HANDSHAKE: i32 = 10;
     /// Reputation reward for valid block relay.
     pub const VALID_BLOCK_RELAY: i32 = 5;
     /// Reputation reward for valid transaction relay.
     pub const VALID_TRANSACTION_RELAY: i32 = 1;
+    /// Highest score a well-behaved peer can bank against later faults.
+    pub const MAX_SCORE: i32 = 100;
+    /// Idle time after which a score moves one point back toward zero.
+    pub const DECAY_INTERVAL: Duration = Duration::from_secs(600);
+}
+
+/// A fault that is attributable to the peer behind an address.
+///
+/// Only these lower a reputation score. Transport errors, timeouts and local
+/// policy refusals say nothing about the peer's intent and are never scored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerFault {
+    /// The peer broke a wire-level rule (message before handshake, wrong
+    /// payload type).
+    ProtocolViolation,
+    /// The peer sent data that could not be decoded.
+    InvalidMessage,
+    /// The peer relayed a block that failed verification.
+    InvalidBlock,
+}
+
+impl PeerFault {
+    /// Score change applied for this fault.
+    pub const fn penalty(self) -> i32 {
+        match self {
+            Self::ProtocolViolation => reputation::PROTOCOL_VIOLATION,
+            Self::InvalidMessage => reputation::INVALID_DATA,
+            Self::InvalidBlock => reputation::INVALID_BLOCK,
+        }
+    }
+
+    /// Short lowercase name used in ban reasons and logs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProtocolViolation => "protocol violation",
+            Self::InvalidMessage => "invalid message",
+            Self::InvalidBlock => "invalid block",
+        }
+    }
+}
+
+/// A useful action by a peer that raises its reputation score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerContribution {
+    /// Completed the version/verack handshake.
+    HandshakeSuccess,
+    /// Relayed a block that passed verification.
+    ValidBlock,
+    /// Relayed a transaction that passed verification.
+    ValidTransaction,
+}
+
+impl PeerContribution {
+    /// Score change applied for this contribution.
+    pub const fn reward(self) -> i32 {
+        match self {
+            Self::HandshakeSuccess => reputation::SUCCESSFUL_HANDSHAKE,
+            Self::ValidBlock => reputation::VALID_BLOCK_RELAY,
+            Self::ValidTransaction => reputation::VALID_TRANSACTION_RELAY,
+        }
+    }
 }
 
 /// Token bucket rate limiter for inbound connections.
@@ -168,23 +237,109 @@ impl PeerReputation {
         }
     }
 
-    /// Adjusts the reputation score by the given delta.
-    pub fn adjust_score(&mut self, delta: i32) {
-        self.score = self.score.saturating_add(delta);
-        if delta < 0 {
-            self.violations += 1;
+    /// Moves a score one point toward zero per [`reputation::DECAY_INTERVAL`] of
+    /// idle time, so neither a fault nor a credit is remembered forever.
+    fn decayed(score: i32, idle: Duration) -> i32 {
+        let steps = i32::try_from(idle.as_secs() / reputation::DECAY_INTERVAL.as_secs())
+            .unwrap_or(i32::MAX);
+        if score < 0 {
+            score.saturating_add(steps).min(0)
+        } else {
+            score.saturating_sub(steps).max(0)
         }
-        self.last_seen = Some(Instant::now());
     }
 
-    /// Returns true if the peer's reputation is below the threshold.
+    /// Adjusts the reputation score by the given delta, applying the decay
+    /// accumulated since the last change.
+    pub fn adjust_score(&mut self, delta: i32) {
+        self.adjust_score_at(delta, Instant::now());
+    }
+
+    fn adjust_score_at(&mut self, delta: i32, now: Instant) {
+        let idle = self
+            .last_seen
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        self.score = Self::decayed(self.score, idle);
+        if delta >= 0 {
+            // A long clean history must not let a peer absorb fault after fault.
+            self.score = self.score.saturating_add(delta).min(reputation::MAX_SCORE);
+        } else {
+            self.score = self.score.saturating_add(delta);
+            self.violations += 1;
+        }
+        self.last_seen = Some(now);
+    }
+
+    /// Returns true if the peer's reputation has reached the threshold.
+    ///
+    /// Two protocol violations (-50 each) on a fresh score reach -100 exactly,
+    /// so the comparison is inclusive.
     pub fn is_misbehaving(&self, threshold: i32) -> bool {
-        self.score < threshold
+        self.score <= threshold
     }
 
     /// Returns true if this is a new peer with no history.
     pub fn is_new(&self) -> bool {
         self.last_seen.is_none()
+    }
+}
+
+#[cfg(test)]
+mod peer_reputation_tests {
+    use super::{PeerReputation, reputation};
+    use std::time::{Duration, Instant};
+
+    fn reputation_seen_ago(score: i32, idle: Duration) -> PeerReputation {
+        let now = Instant::now();
+        PeerReputation {
+            score,
+            violations: u32::from(score < 0),
+            last_seen: Some(now.checked_sub(idle).expect("test clock retains history")),
+            first_seen: now,
+        }
+    }
+
+    #[test]
+    fn negative_score_recovers_toward_zero_over_time() {
+        let mut reputation = reputation_seen_ago(-50, reputation::DECAY_INTERVAL * 3);
+
+        reputation.adjust_score(0);
+
+        assert_eq!(reputation.score, -47);
+        assert_eq!(reputation.violations, 1, "decay is not a new violation");
+    }
+
+    #[test]
+    fn decay_never_crosses_zero() {
+        let mut negative = reputation_seen_ago(-2, reputation::DECAY_INTERVAL * 100);
+        let mut positive = reputation_seen_ago(5, reputation::DECAY_INTERVAL * 100);
+
+        negative.adjust_score(0);
+        positive.adjust_score(0);
+
+        assert_eq!(negative.score, 0);
+        assert_eq!(positive.score, 0);
+    }
+
+    #[test]
+    fn decay_is_applied_before_the_new_delta() {
+        // -40 decays to -39 over one interval, then the fault lands on top.
+        let mut reputation = reputation_seen_ago(-40, reputation::DECAY_INTERVAL);
+
+        reputation.adjust_score(-1);
+
+        assert_eq!(reputation.score, -40);
+    }
+
+    #[test]
+    fn positive_score_is_capped() {
+        let mut reputation = PeerReputation::new();
+
+        for _ in 0..20 {
+            reputation.adjust_score(reputation::SUCCESSFUL_HANDSHAKE);
+        }
+
+        assert_eq!(reputation.score, reputation::MAX_SCORE);
     }
 }
 
@@ -246,7 +401,22 @@ impl BanList {
     }
 
     /// Bans a peer for the specified duration.
+    ///
+    /// An address banned again after its previous term expired serves twice
+    /// that term, up to [`DEFAULT_BAN_DURATION`], so a peer that keeps
+    /// misbehaving is kept out progressively longer. A ban issued while one is
+    /// already active never shortens it.
     pub fn ban(&mut self, ip: IpAddr, duration: Duration, reason: impl Into<String>) {
+        let duration = match self.bans.get(&ip) {
+            Some(previous) if previous.is_expired() => duration.max(
+                previous
+                    .duration
+                    .saturating_mul(2)
+                    .min(DEFAULT_BAN_DURATION),
+            ),
+            Some(previous) => previous.duration.max(duration),
+            None => duration,
+        };
         let entry = BanEntry::new(ip, duration, reason);
         self.bans.insert(ip, entry);
     }
@@ -362,6 +532,51 @@ mod ban_list_tests {
         assert_eq!(active_bans[0].ip, active);
         assert_eq!(active_bans[0].reason, "active");
     }
+
+    fn expired_term(ip: IpAddr, duration: Duration) -> BanEntry {
+        BanEntry {
+            ip,
+            banned_at: Instant::now()
+                .checked_sub(duration + Duration::from_secs(1))
+                .expect("test clock retains the ban term"),
+            duration,
+            reason: "expired term".to_string(),
+        }
+    }
+
+    #[test]
+    fn ban_list_escalates_repeat_offences_up_to_the_cap() {
+        let mut bans = BanList::new();
+        let ip = test_ip(7);
+        let base = super::BASE_BAN_DURATION;
+
+        bans.ban(ip, base, "first");
+        assert_eq!(bans.get_ban(&ip).expect("active").duration, base);
+
+        bans.bans.insert(ip, expired_term(ip, base));
+        bans.ban(ip, base, "second");
+        assert_eq!(bans.get_ban(&ip).expect("active").duration, base * 2);
+
+        bans.bans.insert(ip, expired_term(ip, base * 64));
+        bans.ban(ip, base, "persistent");
+        assert_eq!(
+            bans.get_ban(&ip).expect("active").duration,
+            super::DEFAULT_BAN_DURATION
+        );
+    }
+
+    #[test]
+    fn ban_list_reban_while_active_never_shortens_the_term() {
+        let mut bans = BanList::new();
+        let ip = test_ip(8);
+        let base = super::BASE_BAN_DURATION;
+
+        bans.ban(ip, base, "first");
+        bans.ban(ip, Duration::from_secs(1), "again");
+
+        assert_eq!(bans.get_ban(&ip).expect("active").duration, base);
+        assert_eq!(bans.get_ban(&ip).expect("active").reason, "again");
+    }
 }
 
 /// Validates a peer endpoint before connection.
@@ -453,28 +668,18 @@ impl PeerReputationTracker {
         reputations.entry(ip).or_default().adjust_score(delta);
     }
 
-    /// Records a protocol violation for a peer.
-    pub async fn record_violation(&self, ip: IpAddr, violation_type: &str) {
-        let penalty = match violation_type {
-            "invalid_message" => reputation::INVALID_DATA,
-            "handshake_failure" => reputation::CONNECTION_FAILURE,
-            "protocol_violation" => reputation::PROTOCOL_VIOLATION,
-            _ => reputation::INVALID_DATA,
-        };
-        self.adjust_reputation(ip, penalty).await;
+    /// Records a fault committed by the peer behind `ip` and returns its
+    /// updated reputation.
+    pub async fn record_fault(&self, ip: IpAddr, fault: PeerFault) -> PeerReputation {
+        let mut reputations = self.reputations.write().await;
+        let reputation = reputations.entry(ip).or_default();
+        reputation.adjust_score(fault.penalty());
+        reputation.clone()
     }
 
     /// Records a successful contribution from a peer.
-    pub async fn record_contribution(&self, ip: IpAddr, contribution_type: &str) {
-        let reward = match contribution_type {
-            "handshake_success" => reputation::SUCCESSFUL_HANDSHAKE,
-            "valid_block" => reputation::VALID_BLOCK_RELAY,
-            "valid_transaction" => reputation::VALID_TRANSACTION_RELAY,
-            _ => 0,
-        };
-        if reward > 0 {
-            self.adjust_reputation(ip, reward).await;
-        }
+    pub async fn record_contribution(&self, ip: IpAddr, contribution: PeerContribution) {
+        self.adjust_reputation(ip, contribution.reward()).await;
     }
 
     /// Returns true if the peer is considered misbehaving.
@@ -493,5 +698,69 @@ impl PeerReputationTracker {
                 .is_none_or(|last| now.duration_since(last) < max_age)
         });
         before - reputations.len()
+    }
+}
+
+#[cfg(test)]
+mod peer_reputation_tracker_tests {
+    use super::{DEFAULT_REPUTATION_THRESHOLD, PeerContribution, PeerFault, PeerReputationTracker};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn peer_ip(octet: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet))
+    }
+
+    #[tokio::test]
+    async fn peer_crosses_the_threshold_only_after_enough_faults() {
+        let tracker = PeerReputationTracker::new();
+        let ip = peer_ip(1);
+
+        let reputation = tracker.record_fault(ip, PeerFault::ProtocolViolation).await;
+        assert_eq!(reputation.score, PeerFault::ProtocolViolation.penalty());
+        assert_eq!(reputation.violations, 1);
+        assert!(
+            !tracker
+                .is_misbehaving(ip, DEFAULT_REPUTATION_THRESHOLD)
+                .await
+        );
+
+        tracker.record_fault(ip, PeerFault::ProtocolViolation).await;
+        assert!(
+            tracker
+                .is_misbehaving(ip, DEFAULT_REPUTATION_THRESHOLD)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_credit_does_not_mask_repeated_faults() {
+        let tracker = PeerReputationTracker::new();
+        let ip = peer_ip(2);
+
+        tracker
+            .record_contribution(ip, PeerContribution::HandshakeSuccess)
+            .await;
+        for _ in 0..3 {
+            tracker.record_fault(ip, PeerFault::InvalidBlock).await;
+        }
+
+        assert!(
+            tracker
+                .is_misbehaving(ip, DEFAULT_REPUTATION_THRESHOLD)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn scores_are_tracked_per_address() {
+        let tracker = PeerReputationTracker::new();
+        let offender = peer_ip(3);
+        let bystander = peer_ip(4);
+
+        tracker
+            .record_fault(offender, PeerFault::InvalidMessage)
+            .await;
+
+        assert_eq!(tracker.get_reputation(bystander).await.score, 0);
     }
 }

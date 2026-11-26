@@ -83,9 +83,10 @@ pub use connection::PeerConnection;
 
 // Peer policy
 pub use peer_policy::{
-    BanEntry, BanList, DEFAULT_BAN_DURATION, DEFAULT_INBOUND_CONNECTION_BURST,
+    BASE_BAN_DURATION, BanEntry, BanList, DEFAULT_BAN_DURATION, DEFAULT_INBOUND_CONNECTION_BURST,
     DEFAULT_INBOUND_CONNECTION_RATE, DEFAULT_REPUTATION_THRESHOLD, InboundRateLimiter,
-    PeerReputation, PeerReputationTracker, reputation, validate_peer_endpoint,
+    PeerContribution, PeerFault, PeerReputation, PeerReputationTracker, reputation,
+    validate_peer_endpoint,
 };
 
 // Services

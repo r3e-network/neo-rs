@@ -23,7 +23,7 @@ reading the executing code.
 | Storage tuning (RocksDB) | Good | `neo-storage/.../rocksdb/provider.rs` |
 | RPC hardening | Good | body/batch/depth limits, rate limiter, gate, TLS |
 | Consensus (dBFT 2.0) | Good *(inferred)* | `neo-consensus/src/service/policy/*`, cluster tests |
-| P2P peer behaviour management | **Weak** | findings 1 and 2 |
+| P2P peer behaviour management | Weak (now fixed) | findings 1 and 2 |
 | Online backup and restore | **Weak** | finding 3 |
 | Release engineering | Weak (now fixed) | finding 4 |
 | Coverage visibility | **Missing** | finding 5 |
@@ -33,7 +33,10 @@ reading the executing code.
 
 ## Findings
 
-### 1. P0 — Misbehaving peers are never penalised
+### 1. P0 — Misbehaving peers are never penalised (fixed)
+
+State at the audited commit. The fix is described under *Reputation wiring*
+(below).
 
 `PeerReputationTracker` and `BanList` are fully implemented
 (`neo-p2p/src/p2p/peer_policy.rs`) but almost nothing feeds them:
@@ -57,7 +60,9 @@ geth scores every peer in the eth and snap subprotocols and disconnects or
 bans on protocol errors; reth evicts peers on request/response failures. The
 gap here is against geth and reth, not against neo-go, which is equally lax.
 
-### 2. P1 — Bans do not bind, and they bind the wrong peers
+### 2. P1 — Bans do not bind, and they bind the wrong peers (fixed)
+
+State at the audited commit:
 
 * `BanList::is_banned` is reached from one place only
   (`LocalNode::validate_inbound_connection`, `local_node/state.rs:701`).
@@ -122,54 +127,102 @@ tree. Six production files still exceed 1,000 lines; the largest is
 | `.github/workflows/quality.yml` | New: `cargo llvm-cov` workspace coverage with lcov artifact and best-effort Codecov upload; Miri on `neo-primitives` and `neo-json` |
 | `PRODUCTION_ROADMAP.md` | Replaced the stale plan with the prioritised backlog below |
 | `docs/full-node-audit-2026-11-26.md` | This document |
+| `neo-p2p/src/p2p/` (`peer_policy.rs`, `error.rs`, `remote_node.rs`, `local_node/`, `task_manager/`), `neo-system/.../block_processing.rs` | Peer faults are scored and bans enforced on every connection path; see *Reputation wiring* below |
 
-`ci.yml` was left untouched because it has uncommitted changes.
+`ci.yml` carried uncommitted changes during the first round and was left
+untouched.
 
-## Deferred: blocked by uncommitted work
+## Reputation wiring (findings 1 and 2, applied in the follow-up round)
 
-The standing policy excludes modified files from automated edits. The files
-below carry local changes, so the fixes are specified here instead of applied.
+The standing policy excludes modified files from automated edits, so the first
+round only specified this fix. It was applied once the tree was committed.
 
-### Reputation wiring (findings 1 and 2)
+* `peer_policy.rs`: `PeerFault { ProtocolViolation, InvalidMessage, InvalidBlock }`
+  and `PeerContribution { HandshakeSuccess, ValidBlock, ValidTransaction }`
+  replace the bare score constants. A score decays one point toward zero per
+  ten minutes of idleness, positive scores are capped at 100, and a repeated
+  offence doubles the ban term (one hour, up to 24 hours).
+* `P2PError::peer_fault` (`error.rs`) is the single classifier. Protocol
+  violations, malformed frames and payloads that fail to decode are scored;
+  connection failures, transport errors, timeouts and refusals by local policy
+  are not.
+* `RemoteNode::fail` scores the fault; `LocalNode::penalize` bans the address
+  when the score reaches -100. Trusted peers are scored but never banned.
+* The verification verdict of a relayed block travels back as `RelayOutcome`
+  to the remote node that sent it. A block rejected on its content is scored
+  as `InvalidBlock` and the session is closed. Neutral verdicts (duplicate,
+  expired, not yet valid, out of memory, unable to verify, conflicts, local
+  failure) are not scored. The first peer to deliver a block that passes
+  verification is credited, so a peer works its way back from an earlier fault.
+  Transactions are not scored: a transaction that fails verification says
+  nothing about whether the relaying peer authored it, and geth does not
+  penalise for them either.
+* Bans bind on every path: inbound accept (`validate_inbound_connection`),
+  handshake policy (`allow_new_connection`), deferred connects, `Connect`
+  commands and the peer timer. IPv4-mapped addresses share the ban of the IPv4
+  address, and expired bans are cleaned up by the peer timer.
+* No longer scored: outbound connection failures, handshake timeouts, a
+  network magic mismatch and a connection refused by local policy. A block that
+  arrives with no system context reports `LocalFailure` instead of `Invalid`.
 
-Files: `neo-p2p/src/p2p/remote_node.rs`,
-`neo-p2p/src/p2p/task_manager/completion_flow.rs`.
+Tests: fault classification table, decay, score cap, ban escalation, trusted
+peers never banned, banned address rejected by the handshake policy,
+IPv4-mapped ban sharing, `relay_fault` and `relay_contribution` tables,
+`IncomingBlockDisconnect::fault`, threshold reached by two protocol violations,
+valid blocks working an address back from a fault.
 
-1. `peer_policy.rs` (clean, can be done now): add
-   `PeerFault { ProtocolViolation, InvalidData, InvalidBlock, InvalidTransaction }`
-   and `PeerFault::of(&P2PError) -> Option<PeerFault>` that maps
-   `ProtocolViolation` and `InvalidMessage`/`ProtocolError` to faults and
-   returns `None` for `ConnectionError`, `Io`, `Timeout` and `Other`. Add a
-   pure `decayed(score, elapsed) -> i32` that moves a score one point toward
-   zero every ten minutes, applied in `adjust_score`.
-2. `remote_node.rs::fail`: one call before `ctx.stop_self()`:
-   `self.local_node.penalize(self.endpoint.ip(), PeerFault::of(&error), self.is_trusted)`.
-   Stop sending `ConnectionFailed` penalties from `actor.rs`.
-3. `LocalNode::penalize` (`state.rs`): record the violation, and when the
-   score is below the threshold ban for one hour, escalating to 24 hours on a
-   repeated offence. Trusted peers are scored but never banned.
-4. Enforce bans in `allow_new_connection` and in `take_connect_targets`, so
-   they bind outbound dials too.
-5. `completion_flow.rs::on_relay_result`: call `penalize` with
-   `InvalidBlock` / `InvalidTransaction` using the session's peer address.
+Verification: `cargo test -p neo-p2p` 291 passed, `cargo test -p neo-system`
+passed, `cargo clippy --workspace --all-targets -- -D warnings` clean,
+`cargo fmt --all --check` clean (Rust 1.100.0).
 
-Tests to add: fault classification table, decay monotonicity, trusted peers
-never banned, banned IP rejected on both inbound and outbound paths.
+Not done: the ban list and the scores are in memory and are lost on restart;
+request timeouts are not attributed to the peer that failed to answer, as
+geth's request lifecycle scoring does.
+
+## Quality lanes: first local run (Windows host, 2026-11-26)
+
+Both lanes of `quality.yml` were run on the development machine before the
+first CI run, with the pinned toolchain where the lane uses one.
+
+* Coverage (`cargo llvm-cov --workspace --lcov`): 174 test binaries, 5,639
+  tests passed, no failure. Line coverage is 73.9% (109,270 of 147,824 lines in
+  942 source files). The lowest crates are `neo-oracle` (41%), `tools` (48%)
+  and `neo-node` (51%); the best are `neo-rpc-client` (91%) and `neo-ai-agent`
+  (91%). The reputation code sits at `peer_policy.rs` 95.8%,
+  `local_node/state.rs` 88.3%, `remote_node.rs` 76.9%.
+* Miri (`cargo +nightly miri test -p neo-primitives -p neo-json`): 540 tests
+  passed, 0 failed, 11 ignored, about 60 minutes. No undefined behaviour was
+  reported. On Windows the run needs `MIRIFLAGS=-Zmiri-disable-isolation`:
+  proptest's failure persistence calls `GetCurrentDirectoryW`, which Miri
+  refuses under isolation. The CI runner is Linux, where the equivalent
+  `getcwd` call is supported, so the lane keeps full isolation there.
+* One flake seen once in three coverage runs and not reproduced:
+  `neo-storage` `durable_flush_persists_wal_disabled_writes_across_reopen`
+  failed to reopen its store (`Failed to rename ... CURRENT: Access is
+  denied`). It is a file-handle race on Windows in the test's reopen, not a
+  production path; it should be retried before a coverage floor gates CI.
+
+The coverage floor (roadmap item 3) is not set yet: platform-specific code
+moves the number between Windows and the Linux runner, so the floor should be
+chosen from the first Linux CI report, with 70% as the working estimate.
+
+## Specified, not yet applied
+
+These fixes were specified while their files carried local changes. The files
+are clean now; the specifications stand as the plan.
 
 ### Fuzz targets (finding 6)
 
-`fuzz/Cargo.toml` and `fuzz.yml` are modified locally. New targets need
-`[[bin]]` entries there and a matching matrix leg, otherwise they are built
-but never run. Recommended targets, in order: bounded VM execution over random
-opcodes with a gas cap, MPT trie insert and proof round-trip, RPC parameter
-conversion, storage key decode.
+New targets need a `[[bin]]` entry in `fuzz/Cargo.toml` and a matching matrix
+leg in `fuzz.yml`, otherwise they are built but never run. Recommended targets,
+in order: bounded VM execution over random opcodes with a gas cap, MPT trie
+insert and proof round-trip, RPC parameter conversion, storage key decode.
 
 ### Backup (finding 3)
 
-`Makefile` is clean but the script it calls is not. Recommended: a
-`neo-node db checkpoint` subcommand built on RocksDB `Checkpoint`, with
-`make db-backup` calling it, plus a nightly job that restores the checkpoint
-and opens it.
+Recommended: a `neo-node db checkpoint` subcommand built on RocksDB
+`Checkpoint`, with `make db-backup` calling it, plus a nightly job that
+restores the checkpoint and opens it.
 
 ## Backlog, in priority order
 
@@ -177,7 +230,8 @@ Each item names the reference implementation that proves it is worth doing.
 
 ### P1 — Safety and operability
 
-1. Reputation and ban wiring (above). *geth, reth.*
+1. Reputation and ban wiring: done (above). Next steps are a persistent ban
+   list and per-session request timeout scoring. *geth, reth.*
 2. Consistent online backup with restore verification. *geth `geth export`,
    solana snapshots.*
 3. Coverage baseline from the new lane, then `--fail-under-lines` so coverage

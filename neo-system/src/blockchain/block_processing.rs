@@ -18,7 +18,9 @@ impl Blockchain {
             span.record("hash", tracing::field::display(&hash));
         }
         let Some(context) = &self.system_context else {
-            return VerifyResult::Invalid;
+            // Nothing was judged: without a context the block cannot even be
+            // looked at, so the peer that sent it must not be blamed.
+            return VerifyResult::LocalFailure;
         };
 
         let block_index = block.index();

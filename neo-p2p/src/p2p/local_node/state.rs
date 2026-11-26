@@ -3,7 +3,10 @@
 //
 
 use super::*;
-use crate::p2p::{BanList, InboundRateLimiter, PeerReputationTracker};
+use crate::p2p::{
+    BASE_BAN_DURATION, BanList, DEFAULT_REPUTATION_THRESHOLD, InboundRateLimiter, PeerContribution,
+    PeerFault, PeerReputationTracker,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -415,6 +418,13 @@ impl LocalNode {
         }
 
         let remote_ip = Self::normalize_ip(snapshot.remote_address);
+
+        // A ban may have been issued after the TCP handshake, for faults found
+        // later in the session; it applies to the next attempt as well.
+        if self.is_ip_banned(&remote_ip) {
+            return false;
+        }
+
         let config = self.config();
         let peers = self.read_peers();
         // SECURITY: Accepted-but-unregistered (pre-Version) inbound connections
@@ -454,12 +464,15 @@ impl LocalNode {
     }
 
     fn normalize_ip(addr: SocketAddr) -> IpAddr {
-        match addr {
-            SocketAddr::V6(v6) => v6
-                .ip()
-                .to_ipv4()
-                .map_or_else(|| IpAddr::V6(*v6.ip()), IpAddr::V4),
-            SocketAddr::V4(v4) => IpAddr::V4(*v4.ip()),
+        Self::normalize_ip_addr(addr.ip())
+    }
+
+    /// Collapses IPv4-mapped IPv6 addresses so one host cannot hold separate
+    /// ban and reputation entries per address family.
+    fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4().map_or(ip, IpAddr::V4),
+            IpAddr::V4(_) => ip,
         }
     }
 
@@ -657,19 +670,53 @@ impl LocalNode {
 
     /// Checks if the given IP address is banned.
     pub fn is_ip_banned(&self, ip: &IpAddr) -> bool {
-        self.ban_list.read().is_banned(ip)
+        self.ban_list
+            .read()
+            .is_banned(&Self::normalize_ip_addr(*ip))
+    }
+
+    /// Records a fault committed by the peer behind `ip` and bans the address
+    /// once its reputation has reached [`DEFAULT_REPUTATION_THRESHOLD`].
+    ///
+    /// Trusted peers are scored like everyone else but never banned by this
+    /// path: an operator-pinned seed must not be silenced by a scoring mistake.
+    /// Returns true when the address was banned.
+    pub async fn penalize(&self, ip: IpAddr, fault: PeerFault, trusted: bool) -> bool {
+        let ip = Self::normalize_ip_addr(ip);
+        let reputation = self.reputation_tracker.record_fault(ip, fault).await;
+
+        if trusted || !reputation.is_misbehaving(DEFAULT_REPUTATION_THRESHOLD) {
+            return false;
+        }
+
+        self.ban_peer(
+            ip,
+            BASE_BAN_DURATION,
+            format!("reputation {} after {}", reputation.score, fault.label()),
+        );
+        true
+    }
+
+    /// Credits a contribution to the peer behind `ip`, so a peer that delivers
+    /// useful inventory works its way back from an earlier fault.
+    pub async fn reward(&self, ip: IpAddr, contribution: PeerContribution) {
+        let ip = Self::normalize_ip_addr(ip);
+        self.reputation_tracker
+            .record_contribution(ip, contribution)
+            .await;
     }
 
     /// Bans a peer for the specified duration with a reason.
     pub fn ban_peer(&self, ip: IpAddr, duration: Duration, reason: impl Into<String>) {
         let reason_str: String = reason.into();
+        let ip = Self::normalize_ip_addr(ip);
         warn!(target: "neo", ip = %ip, reason = %reason_str, "banning peer");
         self.ban_list.write().ban(ip, duration, reason_str);
     }
 
     /// Unbans a peer and returns true if they were banned.
     pub fn unban_peer(&self, ip: &IpAddr) -> bool {
-        self.ban_list.write().unban(ip)
+        self.ban_list.write().unban(&Self::normalize_ip_addr(*ip))
     }
 
     /// Returns the number of active bans.

@@ -18,7 +18,7 @@ node. The evidence behind every item is in
 
 | # | Item | Done when |
 |---|---|---|
-| 1 | Peer reputation and bans wired to protocol failures | A peer that sends malformed frames or invalid blocks is penalised, then banned; the ban holds on inbound and outbound paths; trusted peers are never auto-banned |
+| 1 | Peer reputation and bans wired to protocol failures (**done**) | A peer that sends malformed frames or invalid blocks is penalised, then banned; the ban holds on inbound and outbound paths; trusted peers are never auto-banned. Remaining: the ban list survives a restart |
 | 2 | Consistent online backup | `make db-backup` takes a RocksDB checkpoint of a running node; a nightly job restores it and opens the store |
 | 3 | Coverage floor | The coverage lane reports a number and fails below it |
 | 4 | UB detection | Miri passes on the foundation crates; an ASan lane runs the VM and codec tests on Linux |

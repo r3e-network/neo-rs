@@ -70,7 +70,7 @@ use crate::p2p::payloads::{
     transaction::Transaction,
 };
 use crate::p2p::services::PeerManagerService;
-use crate::p2p::{NetworkMessage, ProtocolMessage};
+use crate::p2p::{NetworkMessage, PeerContribution, ProtocolMessage};
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, Props, Terminated};
 use neo_io_crate::{BinaryWriter, Serializable};

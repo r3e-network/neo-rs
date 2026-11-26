@@ -1,3 +1,4 @@
+use crate::p2p::PeerFault;
 use crate::p2p::error::HashComputationError;
 use crate::p2p::payloads::block::Block;
 use neo_primitives::UInt256;
@@ -35,6 +36,18 @@ impl IncomingBlockDisconnect {
             Self::InvalidIncomingHash => "invalid block hash",
             Self::ConflictingBlock => "conflicting block received",
             Self::InvalidCachedHash => "invalid cached block hash",
+        }
+    }
+
+    /// The fault the sending peer committed, when the verdict is about the
+    /// block it sent rather than about the copy held on our side.
+    pub(super) fn fault(self) -> Option<PeerFault> {
+        match self {
+            // It arrived, so it was not unserializable garbage; it conflicts
+            // with another copy of the same height.
+            Self::ConflictingBlock => Some(PeerFault::InvalidBlock),
+            Self::InvalidIncomingHash => Some(PeerFault::InvalidMessage),
+            Self::InvalidCachedHash => None,
         }
     }
 }
@@ -209,5 +222,18 @@ mod tests {
             block_matches_hash(&block, &other),
             BlockHashMatch::DoesNotMatch
         );
+    }
+
+    #[test]
+    fn disconnect_fault_blames_the_peer_only_for_its_own_block() {
+        assert_eq!(
+            IncomingBlockDisconnect::ConflictingBlock.fault(),
+            Some(PeerFault::InvalidBlock)
+        );
+        assert_eq!(
+            IncomingBlockDisconnect::InvalidIncomingHash.fault(),
+            Some(PeerFault::InvalidMessage)
+        );
+        assert_eq!(IncomingBlockDisconnect::InvalidCachedHash.fault(), None);
     }
 }

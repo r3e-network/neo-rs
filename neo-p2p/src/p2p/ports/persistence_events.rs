@@ -41,9 +41,11 @@ pub struct PersistFailure {
 
 /// Outcome of relaying one inventory item.
 ///
-/// Mirrors `RelayResult`. The task manager only reacts when an
-/// [`InventoryType::Block`] relay comes back [`VerifyResult::Invalid`], to
-/// disconnect the peer that supplied a bad block.
+/// Mirrors `RelayResult`. The system layer tells it back to the actor that
+/// submitted the inventory (the remote node) and publishes it on the event
+/// stream. A [`InventoryType::Block`] relay rejected on its content gets the
+/// supplying peer scored and disconnected (`RemoteNode::on_relay_outcome`);
+/// the task manager ignores it because the event carries no peer.
 #[derive(Debug, Clone)]
 pub struct RelayOutcome {
     /// Type of inventory that was relayed.

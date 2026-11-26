@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use thiserror::Error;
 
+use crate::p2p::peer_policy::PeerFault;
+
 /// Errors that can occur during P2P operations.
 #[derive(Error, Debug, Clone)]
 pub enum P2PError {
@@ -117,6 +119,28 @@ impl P2PError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, P2PError::Timeout { .. })
     }
+
+    /// Returns the fault the peer committed, when the error is evidence of one.
+    ///
+    /// Transport errors, timeouts, local policy refusals and dropped channels
+    /// return `None`: they say nothing about the peer's intent, so the peer
+    /// must not be scored for them.
+    pub fn peer_fault(&self) -> Option<PeerFault> {
+        match self {
+            P2PError::ProtocolViolation { .. } => Some(PeerFault::ProtocolViolation),
+            // On the inbound path `Io` is a payload that could not be decoded
+            // (`deserialize_typed` reports it as `Io`); socket errors are
+            // reported as `ConnectionError` instead.
+            P2PError::InvalidMessage { .. }
+            | P2PError::ProtocolError { .. }
+            | P2PError::Io { .. } => Some(PeerFault::InvalidMessage),
+            P2PError::ConnectionFailed { .. }
+            | P2PError::ConnectionError(_)
+            | P2PError::PeerDisconnected { .. }
+            | P2PError::Timeout { .. }
+            | P2PError::Other { .. } => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for P2PError {
@@ -188,6 +212,8 @@ impl From<crate::p2p::protocol_message::P2PMessageError> for P2PError {
             crate::p2p::protocol_message::P2PMessageError::InvalidMessage(msg) => {
                 Self::InvalidMessage { message: msg }
             }
+            // `Io` here is a payload that failed to decode (see
+            // `deserialize_typed`), which is the sender's fault.
             crate::p2p::protocol_message::P2PMessageError::Io(msg) => Self::Io { message: msg },
         }
     }
@@ -195,3 +221,58 @@ impl From<crate::p2p::protocol_message::P2PMessageError> for P2PError {
 
 /// Result type for P2P operations.
 pub type P2PResult<T> = std::result::Result<T, P2PError>;
+
+#[cfg(test)]
+mod tests {
+    use super::{P2PError, PeerFault};
+    use std::net::SocketAddr;
+
+    fn peer() -> SocketAddr {
+        "192.0.2.1:20333".parse().expect("peer address")
+    }
+
+    #[test]
+    fn peer_fault_scores_only_peer_committed_errors() {
+        let scored = [
+            (
+                P2PError::protocol_violation(peer(), "message before handshake"),
+                PeerFault::ProtocolViolation,
+            ),
+            (
+                P2PError::invalid_message("truncated payload"),
+                PeerFault::InvalidMessage,
+            ),
+            (
+                P2PError::protocol_error("unexpected command"),
+                PeerFault::InvalidMessage,
+            ),
+            (
+                P2PError::io("payload deserialization failed"),
+                PeerFault::InvalidMessage,
+            ),
+        ];
+
+        for (error, fault) in scored {
+            assert_eq!(error.peer_fault(), Some(fault), "{error}");
+        }
+    }
+
+    #[test]
+    fn peer_fault_ignores_transport_and_local_conditions() {
+        let unscored = [
+            P2PError::connection_failed("dial refused"),
+            P2PError::ConnectionError("connection reset by peer".to_string()),
+            P2PError::PeerDisconnected {
+                peer_id: "192.0.2.1".to_string(),
+            },
+            P2PError::timeout("handshake"),
+            P2PError::Other {
+                message: "unknown".to_string(),
+            },
+        ];
+
+        for error in unscored {
+            assert_eq!(error.peer_fault(), None, "{error}");
+        }
+    }
+}

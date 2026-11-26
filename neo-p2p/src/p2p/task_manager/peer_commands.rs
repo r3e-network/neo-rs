@@ -1,5 +1,5 @@
 use crate::p2p::{
-    NetworkMessage, ProtocolMessage, RemoteNodeCommand,
+    NetworkMessage, PeerFault, ProtocolMessage, RemoteNodeCommand,
     payloads::{
         InventoryType, get_block_by_index_payload::GetBlockByIndexPayload, inv_payload::InvPayload,
     },
@@ -45,8 +45,13 @@ pub(super) fn send_mempool(actor: &ActorRef) -> ActorRuntimeResult<()> {
     send_protocol_message(actor, ProtocolMessage::Mempool)
 }
 
-pub(super) fn disconnect(actor: &ActorRef, reason: String) -> ActorRuntimeResult<()> {
-    actor.tell(RemoteNodeCommand::Disconnect { reason })
+/// Disconnects a peer. `fault` scores it when the reason is something it did.
+pub(super) fn disconnect(
+    actor: &ActorRef,
+    reason: String,
+    fault: Option<PeerFault>,
+) -> ActorRuntimeResult<()> {
+    actor.tell(RemoteNodeCommand::Disconnect { reason, fault })
 }
 
 fn send_protocol_message(actor: &ActorRef, message: ProtocolMessage) -> ActorRuntimeResult<()> {
