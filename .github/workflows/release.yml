@@ -17,6 +17,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # build provenance is signed with the job's OIDC token
+      id-token: write
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -39,10 +41,19 @@ jobs:
         \ >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"tags=${REGISTRY}/${IMAGE_NAME}:latest\"\
         \ >> \"$GITHUB_OUTPUT\"\nfi\n"
     - name: Build and push
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@v6
       with:
         context: .
         push: true
         tags: ${{ steps.prep.outputs.tags }}
         platforms: linux/amd64
-    timeout-minutes: 15
+        # The image is a cold fat-LTO build of the whole workspace plus the
+        # RocksDB C++ toolchain. Without layer caching it overran the previous
+        # 15-minute budget and the release silently never published.
+        cache-from: type=gha,scope=neo-rs-release
+        cache-to: type=gha,mode=max,scope=neo-rs-release
+        # SLSA build provenance and an SBOM are attached to the image as
+        # OCI attestations (`docker buildx imagetools inspect <ref>`).
+        provenance: true
+        sbom: true
+        timeout-minutes: 60
