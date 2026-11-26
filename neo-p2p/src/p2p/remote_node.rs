@@ -21,6 +21,7 @@ use super::{
     payloads::VersionPayload,
     peer::PeerCommand,
 };
+use crate::p2p::MessageCommand;
 use crate::p2p::P2PContext;
 use crate::p2p::error::P2PError as NetworkError;
 use crate::p2p::events::NetworkMessageRef;
@@ -93,6 +94,12 @@ pub struct RemoteNode {
     batch_stats: OutboundBatchStats,
     /// Indicates if the remote peer advertised FullNode capability.
     is_full_node: bool,
+    /// When this actor took over the connection; used in failure reports.
+    connected_at: Instant,
+    /// Messages read from the peer and handed to this actor.
+    messages_received: u64,
+    /// Command of the most recent message read from the peer.
+    last_received_command: Option<MessageCommand>,
 }
 
 impl RemoteNode {
@@ -186,6 +193,9 @@ impl RemoteNode {
             batch_generation: 0,
             batch_stats: OutboundBatchStats::default(),
             is_full_node: false,
+            connected_at: Instant::now(),
+            messages_received: 0,
+            last_received_command: None,
         }
     }
 
@@ -221,6 +231,8 @@ impl RemoteNode {
 
     async fn on_inbound(&mut self, message: NetworkMessage, ctx: &mut ActorContext) -> ActorResult {
         let command = message.command();
+        self.messages_received += 1;
+        self.last_received_command = Some(command);
         debug!(target: "neo", endpoint = %self.endpoint, ?command, "processing inbound message");
         if !self.dispatch_message_received(&message) {
             trace!(
@@ -414,7 +426,20 @@ impl RemoteNode {
     }
 
     async fn fail(&mut self, ctx: &mut ActorContext, error: NetworkError) -> ActorResult {
-        warn!(target: "neo", endpoint = %self.endpoint, error = %error, "remote node failure");
+        // What the peer did before closing says whether a failure is a refused
+        // handshake, a peer that dropped a working session, or a stall.
+        warn!(
+            target: "neo",
+            endpoint = %self.endpoint,
+            inbound = self.inbound,
+            handshake_complete = self.handshake_complete,
+            connected_for_ms = self.connected_at.elapsed().as_millis() as u64,
+            sent = self.batch_stats.messages_written,
+            received = self.messages_received,
+            last_received = ?self.last_received_command,
+            error = %error,
+            "remote node failure"
+        );
         if !self.inbound
             && let Some(parent) = ctx.parent()
             && let Err(err) = parent.tell(PeerCommand::ConnectionFailed {

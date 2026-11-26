@@ -28,7 +28,10 @@ use tracing::{debug, error, warn};
 /// Owns the concrete mempool/TEE ordering (the consensus crate only sees
 /// transaction summaries) and remembers the transactions it handed out so the
 /// actor can rebuild the selected block by hash.
-struct MempoolCandidateSource {
+///
+/// `pub(super)` reaches the sibling `tests` module, which exercises the
+/// fail-closed TEE ordering directly.
+pub(super) struct MempoolCandidateSource {
     system: Arc<neo_system::NeoSystem>,
     by_hash: HashMap<UInt256, Arc<Transaction>>,
 }
@@ -80,7 +83,7 @@ impl MempoolCandidateSource {
     /// isolation view. Network receive and external proposal paths never call
     /// this API.
     #[cfg(feature = "tee")]
-    fn tee_ordered_candidates(
+    pub(super) fn tee_ordered_candidates(
         runtime: &crate::tee_integration::TeeRuntime,
         pool: &std::sync::Arc<Mutex<neo_mempool::MemoryPool>>,
         limit: usize,

@@ -299,47 +299,71 @@ pub fn verify_header_with_cache(
     store_cache: &StoreCache,
     header_cache: &HeaderCache,
 ) -> bool {
+    let cached_prev = header_cache.last();
+    if cached_prev.is_none() {
+        debug!(
+            target: "neo",
+            index = header.index(),
+            "header_cache empty, falling back to full verification"
+        );
+    }
+    match cached_prev {
+        Some(prev_header) => verify_header_after(&prev_header, header, settings, store_cache),
+        None => verify_header(header, settings, store_cache),
+    }
+}
+
+/// Verifies `header` as the successor of `prev_header`.
+///
+/// This is the cached branch of [`verify_header_with_cache`] with the previous
+/// header supplied by the caller, so a run of headers can be checked as a
+/// chain without going through the shared cache: inside a run each header is
+/// the predecessor of the next. Only pass a header that is already known to be
+/// verified, or one that precedes `header` in a run whose first header is
+/// checked against the cache or the store.
+///
+/// Takes only shared references, so the headers of one run can be checked on
+/// several threads at once.
+pub fn verify_header_after(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+) -> bool {
     if let Err(error) = validate_self(header, settings) {
         log_self_validation_failure(header, settings, &error, true);
         return false;
     }
-    if let Some(mut prev_header) = header_cache.last() {
-        let prev_hash = match prev_header.try_hash() {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(target: "neo", index = header.index(), error = %error, "failed to hash cached previous header");
-                return false;
-            }
-        };
-        let prev_index = prev_header.index();
-        let prev_timestamp = prev_header.timestamp();
-        let script_hash = *prev_header.next_consensus();
-        debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "verifying header index {} against previous index {prev_index}", header.index());
-        debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "attempting validate_against_previous");
-        if let Err(reason) = validate_header_against_previous(
-            header,
-            settings,
-            prev_index,
-            &prev_hash,
-            prev_timestamp,
-        ) {
-            tracing::warn!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against cached previous");
+    let mut prev_header = prev_header.clone();
+    let prev_hash = match prev_header.try_hash() {
+        Ok(hash) => hash,
+        Err(error) => {
+            tracing::warn!(target: "neo", index = header.index(), error = %error, "failed to hash cached previous header");
             return false;
         }
-        debug!(target: "neo", index = header.index(), prev_index, %prev_hash, %script_hash, "verifying witness against script_hash: {script_hash}");
-        let verified = verify_header_witness_against_hash(
-            header,
-            settings,
-            store_cache.data_cache(),
-            &script_hash,
-            &header.witness,
-            HEADER_VERIFY_GAS,
-        );
-        if !verified {
-            tracing::warn!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, failed_check = "verify_witness_against_hash", "header witness verification failed against cached previous");
-        }
-        return verified;
+    };
+    let prev_index = prev_header.index();
+    let prev_timestamp = prev_header.timestamp();
+    let script_hash = *prev_header.next_consensus();
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "verifying header index {} against previous index {prev_index}", header.index());
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "attempting validate_against_previous");
+    if let Err(reason) =
+        validate_header_against_previous(header, settings, prev_index, &prev_hash, prev_timestamp)
+    {
+        tracing::warn!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against cached previous");
+        return false;
     }
-    tracing::warn!(target: "neo", index = header.index(), "header_cache empty, falling back to full verification");
-    verify_header(header, settings, store_cache)
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, %script_hash, "verifying witness against script_hash: {script_hash}");
+    let verified = verify_header_witness_against_hash(
+        header,
+        settings,
+        store_cache.data_cache(),
+        &script_hash,
+        &header.witness,
+        HEADER_VERIFY_GAS,
+    );
+    if !verified {
+        tracing::warn!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, failed_check = "verify_witness_against_hash", "header witness verification failed against cached previous");
+    }
+    verified
 }

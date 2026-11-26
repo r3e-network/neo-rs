@@ -25,7 +25,8 @@ pub use admission::{
 };
 pub use memory_pool::MemoryPool;
 pub use memory_pool::{
-    QuarantineConfig, QuarantineError, QuarantineExpiryReview, QuarantineMetadata,
+    DEFAULT_MAX_TRANSACTIONS_PER_SENDER, QuarantineConfig, QuarantineError, QuarantineExpiryReview,
+    QuarantineMetadata,
 };
 pub use new_transaction_event_args::NewTransactionEventArgs;
 pub use pool_item::PoolItem;

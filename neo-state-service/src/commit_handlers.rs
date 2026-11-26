@@ -33,7 +33,7 @@
 
 use super::context::StateCommitContext;
 use super::state_root::CURRENT_VERSION;
-use super::{StateRoot, ValidatedRootPersisted};
+use super::{PostPersistCommit, StateRoot, ValidatedRootPersisted};
 use crate::store::PREFIX_LOCAL_ROOT_INDEX;
 use neo_crypto::mpt_trie::{
     GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptStoreSnapshot, Trie,
@@ -247,6 +247,10 @@ pub struct StateServiceCommitHandlers {
     /// Fully resolved paths from the pending trie. This advances only together
     /// with `pending_state_root`, after the block snapshot accepts its writes.
     pending_root_node: Arc<Mutex<Option<neo_crypto::mpt_trie::Node>>>,
+    /// Contract storage changes staged by the committing phase. Consumed by
+    /// the committed phase together with the pending state root and cleared
+    /// by rollback, so an abandoned block never leaks its changeset.
+    pending_changes: Arc<Mutex<Option<Arc<Vec<(Vec<u8>, Option<Vec<u8>>)>>>>>,
     /// Content-addressed MPT node store shared by every trie this handler builds
     node_store: Arc<TrieNodeStore>,
     /// Bounded, store-scoped compact nodes reused across block boundaries.

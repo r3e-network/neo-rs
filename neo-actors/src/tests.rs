@@ -256,6 +256,25 @@ async fn event_stream_publish_delivers_messages() -> ActorRuntimeResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn subscriber_count_tracks_event_type_subscriptions() -> ActorRuntimeResult<()> {
+    let system = ActorSystem::new("actor-runtime-subscriber-count")?;
+    let event_stream = system.event_stream();
+    assert_eq!(event_stream.subscriber_count::<TestEvent>(), 0);
+
+    let probe = system.actor_of(Props::new(EventProbe::default), "probe")?;
+    event_stream.subscribe::<TestEvent>(probe.clone());
+    assert_eq!(event_stream.subscriber_count::<TestEvent>(), 1);
+    // Other event types stay unobserved.
+    assert_eq!(event_stream.subscriber_count::<CounterMsg>(), 0);
+
+    event_stream.unsubscribe::<TestEvent>(&probe);
+    assert_eq!(event_stream.subscriber_count::<TestEvent>(), 0);
+
+    system.shutdown().await?;
+    Ok(())
+}
+
 struct StopProbe {
     stopped: Option<oneshot::Sender<()>>,
 }

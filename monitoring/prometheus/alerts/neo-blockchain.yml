@@ -1,100 +1,99 @@
-# Neo N3 Blockchain Alerting Rules
+# Chain, network and execution alerts.
+#
+# Every `neo_*` series is exported by the node's `/metrics`; a neo-node unit
+# test (`monitoring_assets_only_reference_exported_metrics`) rejects a rule that
+# names one the node does not export.
+
 groups:
   - name: neo_blockchain
     interval: 30s
     rules:
-      # Block processing health
+      - alert: NodeMetricsDown
+        expr: up{job="neo-node"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: node
+        annotations:
+          summary: "Node metrics endpoint is unreachable"
+          description: "Prometheus could not scrape {{ $labels.instance }} for 2 minutes. The node is down or its metrics listener is not bound to an address the Prometheus container can reach."
+          runbook: "1. Check the node process. 2. curl http://127.0.0.1:9090/live on the host. 3. On Linux, see the note on host.docker.internal in monitoring/docker-compose.yml."
+
       - alert: BlockSyncStalled
-        expr: increase(neo_block_height[5m]) == 0
+        expr: increase(neo_block_height[10m]) == 0
         for: 5m
         labels:
           severity: critical
           component: blockchain
         annotations:
-          summary: "Block sync has stalled"
-          description: "Neo node {{ $labels.instance }} has not processed any new blocks in the last 5 minutes. Current height: {{ $value }}."
-          runbook: "1. Check if node is connected to peers. 2. Review logs for errors. 3. Verify consensus participation. 4. Check storage backend health."
+          summary: "No block persisted for 10 minutes"
+          description: "{{ $labels.instance }} has not persisted a block for 10 minutes; the network produces one every 15 seconds."
+          runbook: "Check neo_connections, then the node log for storage or verification errors."
 
-      # Header lag
       - alert: HighHeaderLag
-        expr: neo_header_lag > 100
-        for: 5m
+        expr: neo_header_height - neo_block_height > 300
+        for: 10m
         labels:
           severity: warning
           component: blockchain
         annotations:
-          summary: "Header lag exceeds 100 blocks"
-          description: "Neo node {{ $labels.instance }} has a header lag of {{ $value }} blocks, indicating slow block processing or network issues."
-          runbook: "Monitor block processing rate. Check system resources and network connectivity."
+          summary: "Block persistence is more than 300 blocks behind the headers"
+          description: "{{ $labels.instance }} lags the headers by {{ $value }} blocks; /healthz answers 503 at this point."
+          runbook: "Expected while importing a snapshot. Otherwise look at the MPT stage and native hook shares on the Latency dashboard."
 
-      # Mempool saturation
       - alert: MempoolSaturation
-        expr: neo_mempool_size > 5000
+        expr: neo_mempool_verified + neo_mempool_unverified > 5000
         for: 10m
         labels:
           severity: warning
           component: mempool
         annotations:
-          summary: "Mempool size exceeds 5000 transactions"
-          description: "Neo node {{ $labels.instance }} mempool has {{ $value }} transactions, which may indicate processing delays."
-          runbook: "Check transaction verification performance and block production rate."
+          summary: "Mempool holds more than 5000 transactions"
+          description: "{{ $labels.instance }} holds {{ $value }} transactions in its mempool."
+          runbook: "Check whether blocks are being persisted at the network rate; a full mempool usually follows a stalled node."
 
-      # State root validation lag
-      - alert: StateRootValidationLag
-        expr: neo_state_validated_lag > 50
+      - alert: FastPathVerificationMismatch
+        expr: increase(neo_fast_path_verification_mismatches_total[1h]) > 0
+        labels:
+          severity: warning
+          component: execution
+        annotations:
+          summary: "Direct and canonical execution diverged"
+          description: "{{ $value }} NEP-17 transfers in the last hour produced a different fingerprint on the fast path than on the canonical interpreter."
+          runbook: "Capture the block height from the log and report it; this is a correctness signal, not a capacity one."
+
+  - name: neo_network
+    interval: 30s
+    rules:
+      - alert: NoPeers
+        expr: neo_connections == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: network
+        annotations:
+          summary: "No connected peers"
+          description: "{{ $labels.instance }} has no P2P connections. The node is isolated."
+          runbook: "1. Check that the P2P port is reachable from outside. 2. Review seed nodes and firewall rules."
+
+      - alert: LowPeerCount
+        expr: neo_connections < 3
         for: 10m
         labels:
           severity: warning
-          component: state
+          component: network
         annotations:
-          summary: "State root validation lagging behind"
-          description: "Neo node {{ $labels.instance }} has a state root validation lag of {{ $value }} blocks."
-          runbook: "Check state root validation process and validator connectivity."
+          summary: "Fewer than 3 peers for 10 minutes"
+          description: "{{ $labels.instance }} is connected to {{ $value }} peers."
+          runbook: "Check network connectivity; a node below the consensus quorum cannot validate what it receives."
 
-      # VM execution failures
-      - alert: HighVMFaultRate
-        expr: rate(neo_vm_faults_total[5m]) > 10
-        for: 5m
-        labels:
-          severity: warning
-          component: vm
-        annotations:
-          summary: "High VM fault rate detected"
-          description: "Neo node {{ $labels.instance }} is experiencing {{ $value }} VM faults per second."
-          runbook: "Review smart contract executions and check for malicious or buggy contracts."
-
-      # Consensus participation
-      - alert: ConsensusViewChangesFrequent
-        expr: rate(neo_consensus_change_view_total[5m]) > 5
-        for: 5m
-        labels:
-          severity: warning
-          component: consensus
-        annotations:
-          summary: "Frequent consensus view changes"
-          description: "Neo node {{ $labels.instance }} is experiencing {{ $value }} view changes per second, indicating consensus instability."
-          runbook: "Check validator connectivity and network stability. Review consensus logs."
-
-      # Oracle service issues
-      - alert: OracleRequestBacklog
-        expr: neo_oracle_requests_pending > 100
+      - alert: P2PTimeoutsHigh
+        expr: rate(neo_timeouts_total[5m]) > 1
         for: 10m
         labels:
           severity: warning
-          component: oracle
+          component: network
         annotations:
-          summary: "Large oracle request backlog"
-          description: "Neo node {{ $labels.instance }} has {{ $value }} pending oracle requests."
-          runbook: "Check oracle service health and external data source availability."
-
-      # RPC rate limiting
-      - alert: HighRPCRateLimiting
-        expr: rate(neo_rpc_rate_limited_total[5m]) > 10
-        for: 5m
-        labels:
-          severity: warning
-          component: rpc
-        annotations:
-          summary: "High RPC rate limiting activity"
-          description: "Neo node {{ $labels.instance }} is rate limiting {{ $value }} requests per second."
-          runbook: "Review RPC rate limit configuration. Check for potential abuse or misconfigured clients."
+          summary: "More than one P2P timeout per second"
+          description: "{{ $labels.instance }} records {{ $value | printf \"%.2f\" }} connection timeouts per second."
+          runbook: "Look for an overloaded peer set, a saturated uplink or a blocked port."

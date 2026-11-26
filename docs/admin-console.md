@@ -11,15 +11,18 @@ The console covers node operation end to end:
 
 | Tab | Content |
 |-----|---------|
-| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity |
+| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity with active-role chips |
 | Peers | summary tiles (highest/average peer height) plus a sortable, searchable peer table (address, listen port, version, services, height, lag vs local, last seen) |
 | Configuration | the full node profile as editable typed fields with key search, per-field revert, pending-change tracking, a review-and-apply diff modal, and a raw masked-TOML view |
 | Identity | network identity (name, magic, listen port, seeds) and node data identity (storage, backend, build, profile path) |
-| Keys & Wallets | active wallet backend, accounts (address, label, default/locked/has-key state) — read-only |
-| Key Security | effective key security level (TEE/HSM/software), TEE posture with simulation warnings, recommendations |
-| Signers | unified signer service status (default provider, policy version, request timeout), purposes, providers and principal tables |
+| Node Roles | per-role cards (oracle incl. NeoFS sub-form, consensus, state service, RPC, signer service, AI agent) showing live running state vs profile configuration, with typed forms that write the matching TOML sections |
+| Keys & Wallets | active wallet backend, accounts (address, label, default/locked/has-key state), plus wallet actions: create a NEP-6 wallet, open/inspect an existing one, attach a wallet as the node wallet (`[unlock_wallet]`) |
+| Key Security | effective key security level (TEE/HSM/software), TEE posture with simulation warnings, RPC credential rotation, recommendations |
+| Signers | unified signer service status (default provider, policy version, request timeout), purposes, providers and principal tables, plus signer-service configuration bound to a wallet key |
+| AI Agent | diagnostics worker status (worker/sampler/mode/kill switch/model provider), runtime counters, `[diagnostics]` configuration incl. the optional model provider, a bounded audit-trail view, and deterministic on-demand diagnosis |
 | Logs | live tail of the node's log file with level chips, message/target search, follow mode and structured JSON parsing |
 | Metrics | Prometheus text exposition with syntax coloring |
+| Monitoring | telemetry overview: Better Stack log-forwarding status (counters, last success/error, deep link, non-secret configuration) and the `[telemetry.metrics]` Prometheus card |
 
 ## Enabling
 
@@ -30,6 +33,7 @@ The console is opt-in at runtime and disabled unless a port is given:
 | `--admin-port` / `NEO_ADMIN_PORT` | off | Binds the console on this port. Without it, no console starts. |
 | `--admin-bind` / `NEO_ADMIN_BIND` | `127.0.0.1` | Bind address. Non-loopback binds require a static token (fail-closed otherwise). |
 | `--admin-token` / `NEO_ADMIN_TOKEN` | none | Static bearer token. Must be at least 16 characters. |
+| `--admin-trusted-proxy` / `NEO_ADMIN_TRUSTED_PROXY` | none | Reverse proxy the console accepts requests from (see [Behind a reverse proxy](#behind-a-reverse-proxy)). |
 
 ```
 neo-node --admin-port 49340
@@ -42,6 +46,9 @@ The token is accepted once at the UI unlock screen and kept in browser
 
 - Bearer token on every `/api/*` call; the token digest (SHA-256) is held in
   memory and compared with a constant-time comparison.
+- `NEO_ADMIN_TOKEN` is hidden from `--help` output (`hide_env_values`), as are
+  the other secret environment overrides (`NEO_RPC_USER`, `NEO_RPC_PASS`,
+  `NEO_RPC_TLS_PASS`, `NEO_WALLET_PASSWORD`).
 - With no static token **and a loopback bind**, a 24-byte ephemeral token is
   generated per boot and logged once:
   `admin console: generated ephemeral token (loopback bind, valid for this boot only)`
@@ -49,17 +56,77 @@ The token is accepted once at the UI unlock screen and kept in browser
 - A non-loopback bind without a static token refuses to start.
 - `/` (the UI document) and `/healthz` are public; everything else under
   `/api/` requires the token. 401 carries no hints about the token.
+
+### Brute-force throttling
+
+Failed token attempts are throttled so online guessing is impractical (the
+policy is fixed — there are no knobs):
+
+- 3 failures from one source are tolerated (typos); the 4th failure opens an
+  exponential backoff window for that source (200 ms doubling, capped at 8 s).
+  While the window is open, the source is answered with `429` + `Retry-After`
+  **even with the correct token** — a throttled caller cannot be told apart
+  from an attacker. A successful login clears the window.
+- Token failures from **at least 32 distinct sources within 60 s** trip a
+  global circuit breaker: authentication is locked for 60 s for every
+  non-loopback caller — **even with the correct token**. One address alone
+  can never trip it, so a lone attacker cannot lock the operator out. The
+  lock keeps its schedule: attempts refused during a lock are not counted,
+  so a flood cannot push the expiry out. A caller reaching the console over
+  loopback is not held by the global lock (it is still subject to the
+  per-source backoff); anything that can reach loopback can already read the
+  token from the node log. The per-source table is bounded at 256 entries.
+- Reports are GET-only and actions are POST-only; anything else is `405`.
+- Request bodies on writing routes (`PUT /api/config`, all POST actions) are
+  capped at 64 KiB — larger bodies are refused with `413` before being read.
+- Every response — including 401/405/413 — carries `X-Content-Type-Options:
+  nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
+  `X-Frame-Options: DENY`; the UI document additionally carries the CSP below.
 - The UI document is served with a restrictive CSP (`default-src 'none'`,
-  inline style/script only, `connect-src 'self'`) plus `X-Content-Type-Options`
-  and a short cache window.
+  inline style/script only, `connect-src 'self'`).
+- Server data never lands inside an inline event handler: every node address,
+  path or key is rendered through `esc()` (incl. single quotes) and read by
+  delegated listeners from `data-*` attributes. The dashboard link is opened
+  only for `http:`/`https:` URLs (`noopener noreferrer`); anything else is
+  shown as text.
+
+## Behind a reverse proxy
+
+The console speaks plain HTTP, so anything beyond the host belongs behind a
+TLS terminating proxy. By default the console keys throttling on the TCP
+peer, which for a proxied console is the proxy itself: every client then
+shares one backoff window and a single attacker can hold the operator out of
+it. Declare the proxy to key on the real client instead:
+
+```
+neo-node --admin-port 49340 --admin-token "$NEO_ADMIN_TOKEN" \
+         --admin-trusted-proxy 127.0.0.1
+```
+
+- Only connections from that address are accepted; anything else gets `403`
+  before its token is looked at.
+- The client address is the **rightmost** `X-Forwarded-For` entry — the hop
+  the proxy appended, not what the client claims. Configure the proxy to
+  append the address it saw (`proxy_set_header X-Forwarded-For
+  $proxy_add_x_forwarded_for;`, or `$remote_addr` on the last hop).
+- A request from the proxy without a usable header is refused (`403`) rather
+  than folded into a shared window, so a forgotten header is noticed at once.
+- Without `--admin-trusted-proxy` forwarding headers are ignored.
+
+The bind address should still be loopback unless the proxy runs on another
+host; the non-loopback token requirement is unchanged.
 
 ## Configuration editing
 
 Editing goes through a deliberately narrow pipeline:
 
 1. `GET /api/config` returns the profile as a typed JSON tree; values whose
-   key names look secret (`*pass*`, `*secret*`, `*token*`, `*credential*`)
-   are masked as `********` and never leave the node.
+   key names look secret are masked as `********` and never leave the node.
+   The rule is recursive over tables, array-of-tables and inline tables, and
+   matches `pass`, `secret`, `token`, `credential`, `private`, `mnemonic`,
+   `api_key`, `access_key`, `signing_key`, `key_hex`, `epoch_key`, plus the
+   standalone words `key` and `wif` (so `[committee].epoch_key_hex` is masked
+   too; names containing `public` are kept).
 2. `PUT /api/config` accepts a list of `{table, key, value}` changes:
    - only **existing** keys can be changed (no new keys or sections);
    - the new value must match the existing TOML type;
@@ -73,7 +140,9 @@ Editing goes through a deliberately narrow pipeline:
    backend, protocol, hardened-RPC rules). An invalid edit never touches
    the profile.
 4. Writes preserve formatting and inline comments (toml_edit), write a
-   `<profile>.bak` backup, and land via temp-file + atomic rename.
+   `<profile>.bak` backup, and land via temp-file + atomic rename. The backup
+   and the replacement keep the profile's own permission bits (Unix); a
+   failed rename removes the temporary file.
 5. Every successful apply reports `restart_required: true` — the console
    changes the profile on disk, never live runtime state.
 
@@ -91,11 +160,71 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/peers` | token | Connected-peer table: address, listen port, version, services, reported height, last seen (503 when unavailable) |
 | GET | `/api/logs` | token | Bounded tail of the node's log file (last 256 KiB, ≤ 400 entries; 503 when file logging is off) |
 | GET | `/api/metrics` | token | Prometheus text exposition (503 when metrics are off) |
+| GET | `/api/roles` | token | Per-role live state vs profile configuration for the six node roles (oracle incl. NeoFS, consensus incl. `[dbft]` mirror, state service, RPC, signer service, AI agent) |
+| GET | `/api/monitoring` | token | Telemetry report: `[telemetry.metrics]` configuration plus Better Stack forwarder configuration and live status counters |
+| GET | `/api/ai-agent` | token | Diagnostics worker status snapshot, `[diagnostics]` configuration (incl. model provider metadata — never the credential), and a bounded audit-trail tail |
+| POST | `/api/wallet/create` | token | Create a NEP-6 wallet with a freshly generated key (NEP-2 encrypted on write; private key never displayed or logged) |
+| POST | `/api/wallet/open` | token | Open an existing NEP-6 wallet, verify the password, list public account metadata |
+| POST | `/api/wallet/attach` | token | Point `[unlock_wallet]` in the profile at a wallet file (password is never written; see below) |
+| POST | `/api/security/rotate-rpc-credentials` | token | Generate fresh `rpc.rpc_user`/`rpc.rpc_pass` via the OS RNG, enable RPC auth, write them to the profile (credentials shown once) |
+| POST | `/api/signers/configure` | token | Generate a full `[signer_service]` section bound to a wallet's default key-backed account, validated with the node's startup checks |
+| POST | `/api/roles/configure` | token | Write the TOML section for one role (`oracle`, `consensus`, `state_service`, `rpc`, `signer_service`, `ai_agent`) from a whitelisted field set; validated, `.bak` backup, atomic replace, restart required |
+| POST | `/api/telemetry/configure` | token | Write `[telemetry.metrics]` and the non-secret `[telemetry.betterstack]` fields (the source token itself is never written — it stays in the environment variable) |
+| POST | `/api/ai-agent/diagnose` | token | Run one deterministic on-demand diagnosis (consensus snapshot export + stall classification); no model call, no profile write, no restart required |
 
-Wallet and key operations are read-only by design; secret material, wallet
-files and HSM/TEE keys are never exposed through the console. Key rotation
-and TEE operations belong to their dedicated tools (`neo-wallets`,
-`neo-hsm`, `neo-tee`) and are surfaced here only as status.
+## Operator actions
+
+The action endpoints answer `{"ok": true, "data": …}` on success and
+`{"error": "message"}` with HTTP 400/503 otherwise. Actions run on the blocking
+pool (NEP-2 key derivation is deliberately slow) and embed only the node-side
+behavior — `neo-admin` itself stays node-agnostic via the injected
+`AdminActions`.
+
+Security invariants for every action:
+
+- **Private keys never leave the node.** `POST /api/wallet/create` generates
+  the key, NEP-2 encrypts it, and the file is written — the response contains
+  only address, script hash and compressed public key.
+- **Wallet passwords are never persisted.** `POST /api/wallet/attach` writes
+  `[unlock_wallet] path` + `is_active`, never a password. At boot the password
+  comes from `NEO_WALLET_PASSWORD` / `--wallet-password` (the profile field
+  also works, but is discouraged as it stores a secret on disk).
+- **Every profile write is validated first.** Attach, rotation and signer
+  configuration re-parse the merged profile with the node's own loader and
+  startup validation before anything is written; a `.bak` backup is kept and
+  the write is atomic. All actions report `restart_required: true` — they
+  change the profile on disk, never live runtime state.
+- **RPC credentials are shown exactly once.** Rotation returns the generated
+  pair in the response only; afterwards they exist only inside the profile.
+- **The signer configuration cannot brick the boot.** The generated section
+  is checked with the same `validate_service_config` gate the node runs at
+  startup, and the action refuses to run unless the profile already unlocks
+  the bound wallet (an enabled signer service without a wallet fails boot).
+- **Role and telemetry writes accept only known keys.** `POST
+  /api/roles/configure` and `POST /api/telemetry/configure` copy a fixed
+  per-role whitelist of fields into the profile with `toml_edit` (formatting
+  and comments preserved), create missing sections when needed, re-parse the
+  merged profile with the node's own loader and startup validation before
+  anything is written, and keep a `.bak` backup with an atomic replace. All
+  report `restart_required: true` — they change the profile on disk, never
+  live runtime state. The consensus role mirrors `enabled`/`auto_start` into
+  an existing `[dbft]` table (which takes precedence at boot) so the two
+  sections cannot drift apart.
+- **The Better Stack source token never touches the profile.** Only
+  non-secret `[telemetry.betterstack]` fields are writable from the console;
+  the token is read at startup from the environment variable named by
+  `source_token_env` (default `NEO_BETTERSTACK_TOKEN`). With forwarding
+  enabled and the variable missing or blank, the node refuses to boot
+  (fail-closed).
+- **On-demand diagnosis is deterministic and side-effect free.** `POST
+  /api/ai-agent/diagnose` runs one consensus snapshot export and the
+  deterministic stall classification — no model provider call, no node
+  mutation, no restart. The scheduled worker (and any configured model
+  provider) is untouched.
+
+Typical flow: create (or open) a wallet on the Keys & Wallets tab → "use as
+node wallet" → set `NEO_WALLET_PASSWORD` in the node environment → restart →
+configure the signer service on the Signers tab → restart.
 
 ## Architecture
 
@@ -113,18 +242,71 @@ closures, metrics provider). `neo-node/src/admin.rs` is the only adapter:
   (file logging enabled + file path or dated `neo-node-*.log`) and re-reads a
   bounded tail per request — JSON lines are parsed into structured entries;
 - wallet/signer/TEE reports are assembled from the live runtime handles
-  (`NodeWalletProvider`, `NodeSignerRuntime`, TEE facts passed at startup).
+  (`NodeWalletProvider`, `NodeSignerRuntime`, TEE facts passed at startup);
+- the roles report merges profile TOML state with the live facts passed at
+  startup (which services actually started), the monitoring report exposes
+  the Better Stack forwarder status Arc created by `init_tracing` alongside
+  the telemetry configuration, and the AI agent report serializes the live
+  `AiAgentRuntime` status plus a bounded tail of the durable
+  `diagnostics.audit_path` JSONL (same bounded-tail pattern as the log
+  source).
 
 The console runs as a `BackgroundTasks` entry ("admin console") and shuts
 down with the node's graceful shutdown sequence.
 
+The eight operator actions are injected as `AdminActions` closures by
+`neo-node/src/admin.rs`: wallet create/open against the protocol settings,
+attach/rotation against the profile path with the shared config validator,
+signer configuration built from the wallet's default key-backed account
+using the canonical encoding and algorithm constants from `neo-wallets`, role
+and telemetry writes against the profile with the same validator, and
+on-demand diagnosis against the live `AiAgentRuntime` handle.
+
 ## Test coverage
 
-- `cargo test -p neo-admin` — 25 tests: auth (401 without/wrong token),
-  route surface, CSP headers, masked config view over HTTP, PUT roundtrip
-  with validation, peers and logs endpoints, bad-body/unknown-path handling,
-  fail-closed config validation, plus `config_api` unit tests for masking,
-  type checks, null-removal, comment preservation and validator failure.
-- Feature combos: `cargo check -p neo-node --no-default-features`
-  (console compiled out), `--features tee`, `--features tee-sgx`
-  (console + TEE coexistence).
+- `cargo test -p neo-admin` — 53 tests:
+  - auth: 401 without/wrong token; brute-force throttling over HTTP (429 +
+    `Retry-After` after the grace, the correct token refused inside the
+    window) and at the state-machine level (a single-source flood never trips
+    the global lock, 32 distinct sources within the window do, stale failures
+    do not count, refusals during a lock cannot extend it, loopback is not
+    held by it, forwarding headers are ignored without a trusted proxy, only
+    the proxy may call once one is configured and the rightmost forwarded hop
+    is the client); a proxied route test (per-client isolation, forged
+    leftmost hop, 403 for connections that skip the proxy or arrive without
+    the header);
+  - method enforcement on report/action routes (405), oversized-body refusal
+    (413), global security headers on API responses, route surface, CSP
+    headers, PUT roundtrip with validation, peers and logs endpoints,
+    bad-body/unknown-path handling, action dispatch (auth, 503 when
+    unavailable, success/error/empty-body paths, and route-precedence
+    regression tests for `/api/signers/configure` and `/api/roles/configure`
+    vs `/api/roles`), fail-closed config validation;
+  - config view: recursive masking with extended secret names and the
+    placeholder refused, permission-preserving atomic writes, type checks,
+    null-removal, comment preservation and validator failure;
+  - UI guards embedded in the tests: no server data inside inline handlers,
+    http(s)-only links.
+- `cargo test -p neo-ai-agent` — 69 tests, including `status()` snapshot
+  serialization and deterministic `diagnose_now()` over the existing memory
+  audit-log fixtures.
+- `cargo test -p neo-node` — 174 tests (default `admin` build) including:
+  Better Stack forwarder unit tests (fail-closed on a missing/blank token,
+  NDJSON batching, drop counting on queue overflow, and a local HTTP server
+  asserting the POSTed `Authorization: Bearer` body), `[telemetry.betterstack]`
+  config parse/default/`deny_unknown_fields` tests, and admin adapter unit
+  tests for the role/telemetry/diagnose actions (section creation, `[dbft]`
+  mirroring, model-provider creation with runtime limits, whitelists,
+  unsupported value shapes, audit-tail parsing and caps).
+- `cargo test -p neo-node --no-default-features --features tee` — 177 tests
+  (the tee combo compiles the console out and covers the TEE-ordering
+  fail-closed paths).
+- Feature combos: `cargo clippy --all-targets` clean for default,
+  `--no-default-features` (console compiled out), `--features tee`, and
+  `--features tee-sgx`; `cargo fmt --all -- --check` clean.
+- Live verification: the console was unlocked against a running testnet
+  node and every new surface exercised in a real browser — overview role
+  chips, all six role cards with running badges, a role save with the
+  restart toast, the Monitoring Better Stack/metrics cards, the AI Agent
+  status/config/audit cards, and an on-demand diagnosis run with its verdict
+  panel.

@@ -415,6 +415,13 @@ pub(crate) fn validate_node_config(
     if rpc_hardened {
         info!("RPC server running in hardened mode (sensitive methods restricted)");
     }
+    // Same rule the run path enforces, so `--check-config` reports unusable
+    // credentials before a restart takes the node down.
+    if config.rpc.enabled
+        && let Some(problem) = config.rpc_auth_problem()
+    {
+        anyhow::bail!("{problem}");
+    }
 
     // Validate bind address
     if let Some(ref bind_addr) = rpc_config.bind_address
@@ -438,12 +445,22 @@ pub(crate) fn validate_node_config(
     }
 
     // Validate storage configuration
+    for warning in storage_size_warnings(&config.storage) {
+        warn!("{warning}");
+    }
     if storage_path.is_some() && backend.is_none() {
         warn!("Storage path specified but no backend selected, using default (memory)");
     }
 
     if backend.is_some() && storage_path.is_none() {
         warn!("Storage backend specified but no path given, using default location");
+    }
+
+    // Validate logging configuration
+    if logging_discards_everything(&config.logging) {
+        warn!(
+            "[logging] disables both the console and the file; the node will run without writing any log"
+        );
     }
 
     // Validate consensus configuration
@@ -520,6 +537,41 @@ pub(crate) fn validate_node_config(
     Ok(())
 }
 
+/// Largest `[storage]` size, in MiB, that is plausible as written.
+const PLAUSIBLE_STORAGE_MIB: u64 = 64 * 1024;
+
+/// Flags `[storage]` sizes that look like byte counts typed into a MiB field.
+///
+/// `cache_size`, `row_cache_size` and `write_buffer_size` are MiB. A profile
+/// that states a byte count instead asks for terabytes of memory; a memtable
+/// that large is never flushed, so the node just grows until it is killed. A
+/// warning rather than an error because a value this large is not invalid,
+/// only almost certainly not what was meant.
+fn storage_size_warnings(storage: &crate::config::StorageSection) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, mib) in [
+        ("cache_size", storage.cache_size),
+        ("row_cache_size", storage.row_cache_size.map(u64::from)),
+        ("write_buffer_size", storage.write_buffer_size),
+    ] {
+        if let Some(mib) = mib
+            && mib > PLAUSIBLE_STORAGE_MIB
+        {
+            warnings.push(format!(
+                "[storage] {name} = {mib} is read as MiB ({} TiB); the value looks like a byte count",
+                mib / (1024 * 1024)
+            ));
+        }
+    }
+    warnings
+}
+
+/// `[logging]` with logging active but neither sink enabled. The deployment
+/// template shipped exactly this for a while and ran without a single log line.
+fn logging_discards_everything(logging: &crate::config::LoggingSection) -> bool {
+    logging.active && !logging.console_output && !logging.file_enabled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +580,23 @@ mod tests {
     use neo_storage::types::StorageKey;
     use neo_system::NeoSystem;
     use std::path::PathBuf;
+
+    #[test]
+    fn logging_without_any_sink_is_flagged() {
+        let mut logging = crate::config::LoggingSection::default();
+        assert!(logging.console_output && !logging.file_enabled);
+        assert!(!logging_discards_everything(&logging));
+
+        logging.console_output = false;
+        assert!(logging_discards_everything(&logging));
+
+        // A file log, or logging switched off on purpose, is not a mistake.
+        logging.file_enabled = true;
+        assert!(!logging_discards_everything(&logging));
+        logging.file_enabled = false;
+        logging.active = false;
+        assert!(!logging_discards_everything(&logging));
+    }
 
     fn test_storage_config(path: PathBuf) -> StorageConfig {
         StorageConfig {
@@ -557,6 +626,42 @@ mod tests {
             .expect("written key must be readable")
             .to_value();
         assert_eq!(value, b"t11-value".to_vec());
+    }
+
+    #[test]
+    fn storage_size_warnings_flag_byte_counts_in_mib_fields() {
+        let mut storage = crate::config::StorageSection::default();
+        assert!(
+            storage_size_warnings(&storage).is_empty(),
+            "unset sizes are fine"
+        );
+
+        storage.cache_size = Some(2048);
+        storage.row_cache_size = Some(256);
+        storage.write_buffer_size = Some(256);
+        assert!(
+            storage_size_warnings(&storage).is_empty(),
+            "MiB values are fine"
+        );
+
+        // The byte counts a shipped profile once carried in these MiB fields.
+        storage.cache_size = Some(2_147_483_648);
+        storage.write_buffer_size = Some(268_435_456);
+        let warnings = storage_size_warnings(&storage);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("cache_size = 2147483648"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("write_buffer_size = 268435456"),
+            "{}",
+            warnings[1]
+        );
+
+        storage.row_cache_size = Some(u32::MAX);
+        assert_eq!(storage_size_warnings(&storage).len(), 3);
     }
 
     #[test]

@@ -113,6 +113,21 @@ impl StateServiceCommitHandlers {
         match self.persist_pending_state_root(index) {
             Ok(Some(state_root)) => {
                 self.announce_validated_root(context, index, &state_root);
+                // ExEx-style post-persist broadcast: everything the committed
+                // block changed about the state, published once and only when
+                // somebody listens. Best-effort by contract.
+                let changeset = self.pending_changes.lock().unwrap().take();
+                if let Some(context) = context
+                    && context.has_post_persist_subscribers()
+                {
+                    context.publish_post_persist_commit(PostPersistCommit {
+                        index,
+                        block_hash: block.hash(),
+                        state_root: state_root.root_hash,
+                        block: Arc::new(block.clone()),
+                        changeset: changeset.unwrap_or_default(),
+                    });
+                }
                 debug!(
                     target: "neo::state_service",
                     index,

@@ -350,7 +350,9 @@ impl Blockchain {
         }
 
         if persisted > 0 {
-            tracing::info!(
+            // Twenty lines a second while a backlog drains; the "block pipeline"
+            // report carries the rate at info level.
+            tracing::debug!(
                 target: "neo",
                 persisted,
                 current_height,

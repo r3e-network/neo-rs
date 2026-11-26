@@ -12,7 +12,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_crypto::Secp256r1Crypto;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Witness;
 use neo_vm::script::parse_single_signature_invocation;
@@ -84,14 +84,10 @@ pub fn verify_witness_multi_signature(
             .try_into()
             .map_err(|_| CoreError::invalid_data("Invalid signature length"))?;
 
-        let verified = Secp256r1Crypto::verify_prehash(
-            &Crypto::sha256(message),
-            &signature_bytes,
-            &public_keys[key_index],
-        )
-        .map_err(|e| CoreError::Cryptographic {
-            message: format!("ECDSA verification failed: {e}"),
-        })?;
+        let verified = Secp256r1Crypto::verify(message, &signature_bytes, &public_keys[key_index])
+            .map_err(|e| CoreError::Cryptographic {
+                message: format!("ECDSA verification failed: {e}"),
+            })?;
 
         if verified {
             sig_index += 1;
@@ -151,10 +147,11 @@ fn verify_ecdsa_signature(
         .try_into()
         .map_err(|_| CoreError::invalid_data("Invalid signature length"))?;
 
-    Secp256r1Crypto::verify_prehash(&Crypto::sha256(hash_data), &signature_bytes, public_key)
-        .map_err(|e| CoreError::Cryptographic {
+    Secp256r1Crypto::verify(hash_data, &signature_bytes, public_key).map_err(|e| {
+        CoreError::Cryptographic {
             message: format!("ECDSA verification failed: {e}"),
-        })
+        }
+    })
 }
 
 /// Computes script hash from public key (matches C# Contract.CreateSignatureContract exactly).
@@ -222,7 +219,7 @@ impl WitnessExt for Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::ECPoint;
+    use neo_crypto::{Crypto, ECPoint};
 
     #[test]
     fn test_witness_verify_multi_signature() {

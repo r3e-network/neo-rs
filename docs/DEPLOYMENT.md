@@ -1,8 +1,8 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 0.15.0
-> **Last Updated**: 2026-08-29
-> **Target Compatibility**: Neo N3 v3.10.2 (NeoVM v3.10.1)
+> **Version**: 0.22.0
+> **Last Updated**: 2026-11-24
+> **Target Compatibility**: Neo N3 v3.11.2
 
 Comprehensive deployment documentation for the Neo N3 Rust node implementation.
 
@@ -47,12 +47,18 @@ sudo apt-get install -y \
     cmake \
     make \
     pkg-config \
-    librocksdb-dev \
+    libsnappy-dev \
+    liblz4-dev \
+    libzstd-dev \
     libssl-dev \
     clang \
     git \
     curl
 ```
+
+RocksDB is compiled from source and linked statically; `librocksdb-dev` is not
+needed. The runtime needs `libssl3`, `libsnappy1v5`, `liblz4-1`, `libzstd1`,
+`zlib1g` and `libbz2-1.0`.
 
 **CentOS/RHEL:**
 ```bash
@@ -66,11 +72,9 @@ sudo yum install -y \
     clang \
     git \
     curl
-
-# Install RocksDB from source or EPEL
-sudo yum install -y epel-release
-sudo yum install -y rocksdb-devel
 ```
+
+No RocksDB package is required: it is built and linked statically.
 
 #### Rust Toolchain
 
@@ -257,10 +261,9 @@ Neo-rs uses TOML configuration files. Three bundled configs are provided:
 #### Configuration Sections
 
 ```toml
-# Network identity
+# Network identity (optional: the bundled configs and NEO_NETWORK already select it)
 [network]
 network_magic = 0x334F454E  # MainNet: 0x334F454E, TestNet: 0x3554334E
-address_version = 0x35
 
 # Storage backend
 [storage]
@@ -289,7 +292,9 @@ enabled = true
 port = 10332
 bind_address = "127.0.0.1"
 cors_enabled = false
-auth_enabled = true
+# Basic auth needs rpc_user and rpc_pass (or NEO_RPC_USER / NEO_RPC_PASS);
+# the node refuses to start with auth on and no credential set.
+auth_enabled = false
 max_gas_invoke = 50000000
 max_iterator_results = 100
 disabled_methods = ["openwallet"]
@@ -323,7 +328,7 @@ max_free_transactions_per_block = 20
 # Memory pool
 [mempool]
 max_transactions = 50000
-max_transactions_per_sender = 200
+max_transactions_per_sender = 20   # default; share of the pool one account may hold
 ```
 
 ### Environment Variables
@@ -350,8 +355,8 @@ All configuration options can be overridden via environment variables:
 | `NEO_BLOCK_TIME` | Block time in milliseconds | `15000` |
 | `NEO_LOG_LEVEL` | Log level | `info` |
 | `NEO_LOG_PATH` | Log file path | `/var/log/neo/node.log` |
-| `NEO_HEALTH_PORT` | Health check endpoint port | `8080` |
-| `NEO_HEALTH_MAX_HEADER_LAG` | Max header lag for healthy status | `20` |
+| `NEO_HEALTH_PORT` | Health and metrics listener port (`--health-port`) | `8080` |
+| `NEO_HEALTH_MAX_HEADER_LAG` | Header lag at which `/healthz` answers 503; `0` disables the check | `300` |
 | `NEO_STATE_ROOT` | Enable state root calculation | `1` |
 | `NEO_STATE_ROOT_PATH` | State root DB path | `/var/neo/stateroot` |
 | `RUST_LOG` | Rust logging directive | `info,neo_p2p=debug` |
@@ -484,11 +489,16 @@ NEO_PLUGINS_DIR=/data/Plugins
 # NEO_RPC_PORT=20332
 # NEO_LISTEN_PORT=20333
 
+# Health / metrics listener (`/live`, `/healthz`, `/metrics`): port and bind
+# address inside the container. The compose file publishes the port on host
+# loopback only because the routes are unauthenticated.
+# NEO_HEALTH_PORT=9090
+# NEO_HEALTH_BIND=0.0.0.0
+# Header lag at which /healthz answers 503 (0 disables the readiness limit)
+# NEO_HEALTH_MAX_HEADER_LAG=300
+
 # Logging
 RUST_LOG=info
-
-# Grafana password (for monitoring profile)
-GRAFANA_PASSWORD=admin
 ```
 
 ### Volume Mounts
@@ -534,33 +544,47 @@ volumes:
 | `NEO_RPC_PORT` | auto | RPC port override |
 | `NEO_LISTEN_PORT` | - | P2P port override |
 | `RUST_LOG` | `info` | Log level |
+| `NEO_HEALTH_PORT` | `9090` | Health / metrics listener port |
+| `NEO_HEALTH_BIND` | `0.0.0.0` | Health / metrics bind address (inside the container) |
+| `NEO_HEALTH_MAX_HEADER_LAG` | `300` | Header lag at which `/healthz` answers 503 (`0` disables the limit) |
 
-### Monitoring Profile (Grafana)
+### Monitoring Stack (Prometheus, Alertmanager, Grafana)
+
+The node compose file starts the node only. Metrics are served by the node on
+host loopback (`http://127.0.0.1:9090/metrics` with the default port) and a
+separate stack scrapes them:
 
 ```bash
-# Start with monitoring
-docker compose --profile monitoring up -d
+cd monitoring
+GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16) docker compose up -d
 
-# Or use make target
-make compose-monitor
+# Or from the repository root
+GRAFANA_ADMIN_PASSWORD=... make compose-monitor
 
-# Access Grafana at http://localhost:3000
-# Default credentials: admin/admin (or GRAFANA_PASSWORD from .env)
+# Grafana:      http://127.0.0.1:3000  (sign in with the password above)
+# Prometheus:   http://127.0.0.1:9091  (9090 is the node itself)
+# Alertmanager: http://127.0.0.1:9093
 ```
+
+Five dashboards (blockchain, latency, resources, throughput, cache) and the
+alert rules are provisioned automatically; the Alertmanager webhooks point at
+`alertmanager-webhook:5001`, a receiver you add to the stack. Details in
+[MONITORING.md](MONITORING.md).
 
 ### Docker Health Checks
 
-The container includes built-in health checks:
+The image health check probes the liveness route `/live` of the health listener
+(`http://127.0.0.1:8080/live` in the image's own entrypoint), not the RPC port,
+so a node that is still syncing reports `healthy`:
 
 ```bash
 # Check container health
 docker inspect --format='{{.State.Health.Status}}' neo-node
 
-# Manual health check
-curl -sf -X POST \
-    -H 'Content-Type: application/json' \
-    --data '{"jsonrpc":"2.0","id":1,"method":"getversion","params":[]}' \
-    http://localhost:20332
+# Manual probes: liveness (always 200 while the process runs) and readiness
+# (503 while the header lag exceeds the limit)
+docker exec neo-node curl -fsS http://127.0.0.1:8080/live
+docker exec neo-node curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 ---
@@ -586,7 +610,7 @@ Group=neo
 WorkingDirectory=/opt/neo
 
 # Binary and config
-ExecStart=/opt/neo/neo-node --config /opt/neo/neo_production_node.toml
+ExecStart=/opt/neo/neo-node --config /opt/neo/neo_production_node.toml --health-port 8080
 
 # Restart policy
 Restart=always
@@ -617,6 +641,10 @@ Enable and start:
 sudo systemctl daemon-reload
 sudo systemctl enable neo-node
 sudo systemctl start neo-node
+
+# Liveness and readiness (loopback only; 503 while the header lag is over the limit)
+curl -sf http://127.0.0.1:8080/live
+curl -sf http://127.0.0.1:8080/healthz
 ```
 
 #### Direct Execution
@@ -645,19 +673,29 @@ NEO_RPC_USER=admin NEO_RPC_PASS=$(openssl rand -hex 16) \
 
 #### Health Check Endpoints
 
-Enable health endpoints with `--health-port`:
+Enable the listener with `--health-port` (no listener is opened without it or
+without an enabled `[telemetry.metrics]` section):
 
 ```bash
 ./target/release/neo-node \
     --config neo_mainnet_node.toml \
-    --health-port 8080 \
-    --health-max-header-lag 20
+    --health-port 8080
+# optional: a tighter readiness limit than the default 300 blocks
+#   --health-max-header-lag 50
 ```
 
-Available endpoints:
-- `GET /healthz` - Liveness probe (returns 200 if node is running)
-- `GET /readyz` - Readiness probe (returns 200 if synced)
-- `GET /metrics` - Prometheus metrics
+The listener is unauthenticated and binds `127.0.0.1` by default; select
+another address with `--health-bind` / `NEO_HEALTH_BIND` (IP literals only).
+The node logs a warning whenever the bind is not loopback.
+
+Available endpoints (GET only):
+- `GET /live` - liveness: `200 {"live":true}` for as long as the process runs,
+  whatever the sync state. Use it for restart probes.
+- `GET /healthz` (aliases `GET /health`, `GET /ready`, `GET /readyz`) -
+  readiness: JSON with `healthy`, `current_height`, `header_height`, `lag`,
+  `max_lag`, `rpc_enabled`; `200` when healthy, `503` when the header lag
+  exceeds the ceiling. No filesystem paths are reported.
+- `GET /metrics` - Prometheus metrics, see [METRICS.md](METRICS.md)
 
 #### Status via JSON-RPC
 

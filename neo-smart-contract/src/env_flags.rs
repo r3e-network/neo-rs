@@ -1,7 +1,18 @@
+use std::sync::OnceLock;
+
 pub fn env_flag_enabled(name: &str, default: bool) -> bool {
     std::env::var(name)
         .ok()
         .map_or(default, |raw| parse_env_flag(&raw))
+}
+
+/// Whether native persistence profiling (`NEO_PERSIST_PROFILE`) is enabled.
+///
+/// Read once per process: the flag is checked for every persisted block and
+/// is only ever set before the node starts.
+pub fn persist_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("NEO_PERSIST_PROFILE", false))
 }
 
 fn parse_env_flag(value: &str) -> bool {

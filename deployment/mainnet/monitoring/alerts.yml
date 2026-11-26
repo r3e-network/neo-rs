@@ -1,0 +1,99 @@
+# Alerting rules for the mainnet deployment stack.
+#
+# Every series below is exported by the node (`GET /metrics`); a neo-node unit
+# test (`monitoring_assets_only_reference_exported_metrics`) rejects any rule
+# that names a metric the node does not export.
+
+groups:
+  - name: neo_node
+    interval: 30s
+    rules:
+      - alert: NeoNodeDown
+        expr: up{job="neo-node"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: node
+        annotations:
+          summary: "Node metrics endpoint is unreachable"
+          description: "Prometheus could not scrape {{ $labels.instance }} for 2 minutes. The node or its metrics listener is down."
+          runbook: "1. docker compose ps neo-node 2. docker compose logs --tail 200 neo-node 3. curl http://127.0.0.1:9090/live from inside the container."
+
+      - alert: BlockSyncStalled
+        expr: increase(neo_block_height[10m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: blockchain
+        annotations:
+          summary: "No block persisted for 10 minutes"
+          description: "{{ $labels.instance }} has not persisted a block for 10 minutes; MainNet produces one every 15 seconds."
+          runbook: "Check neo_connections, then the node log for storage or verification errors."
+
+      - alert: HeaderLagHigh
+        expr: neo_header_height - neo_block_height > 300
+        for: 10m
+        labels:
+          severity: warning
+          component: blockchain
+        annotations:
+          summary: "Block persistence is more than 300 blocks behind the headers"
+          description: "{{ $labels.instance }} lags the headers by {{ $value }} blocks; /healthz answers 503 at this point."
+          runbook: "Expected while importing a snapshot. Otherwise check disk latency (MPT stage share on the dashboard) and CPU."
+
+      - alert: FastPathVerificationMismatch
+        expr: increase(neo_fast_path_verification_mismatches_total[1h]) > 0
+        labels:
+          severity: warning
+          component: execution
+        annotations:
+          summary: "Direct and canonical execution diverged"
+          description: "{{ $value }} NEP-17 transfers in the last hour produced a different fingerprint on the fast path than on the canonical interpreter."
+          runbook: "Capture the block height from the log and report it; this is a correctness signal, not a capacity one."
+
+  - name: neo_node_resources
+    interval: 30s
+    rules:
+      - alert: NoPeers
+        expr: neo_connections == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: network
+        annotations:
+          summary: "No connected peers"
+          description: "{{ $labels.instance }} has no P2P connections. The node is isolated."
+          runbook: "1. Check that port 10333 is reachable from outside. 2. Review seed nodes and firewall rules. 3. neo_timeouts_total shows whether connections time out."
+
+      - alert: LowPeerCount
+        expr: neo_connections < 3
+        for: 10m
+        labels:
+          severity: warning
+          component: network
+        annotations:
+          summary: "Fewer than 3 peers for 10 minutes"
+          description: "{{ $labels.instance }} is connected to {{ $value }} peers."
+          runbook: "Check network connectivity; a node below the consensus quorum cannot validate what it receives."
+
+      - alert: DiskSpaceLow
+        expr: neo_storage_free_bytes / neo_storage_total_bytes < 0.20
+        for: 5m
+        labels:
+          severity: warning
+          component: storage
+        annotations:
+          summary: "Less than 20% free on the chain data volume"
+          description: "{{ $labels.instance }} has {{ $value | humanizePercentage }} of its storage volume free."
+          runbook: "Free space or enlarge the volume before RocksDB stops writing."
+
+      - alert: DiskSpaceCritical
+        expr: neo_storage_free_bytes / neo_storage_total_bytes < 0.10
+        for: 2m
+        labels:
+          severity: critical
+          component: storage
+        annotations:
+          summary: "Less than 10% free on the chain data volume"
+          description: "{{ $labels.instance }} has {{ $value | humanizePercentage }} of its storage volume free. Writes fail soon."
+          runbook: "Enlarge the volume now."

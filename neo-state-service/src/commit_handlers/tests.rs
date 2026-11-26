@@ -1,5 +1,6 @@
 use super::trie_stores::{BlockTrieNodeStore, STATE_ROOT_NODE_CACHE_CAPACITY};
 use super::*;
+use crate::services::StateStoreService;
 use neo_crypto::mpt_trie::{ProofCache, ProofCacheNamespace};
 use neo_protocol::execution::{ApplicationExecuted, Block, BlockHeader};
 use neo_storage::persistence::providers::memory_store::MemoryStore;
@@ -46,6 +47,16 @@ fn finish_commit(
         .merge_tracked_items(&snapshot.tracked_items());
     snapshot.commit();
     handlers.persist_pending_state_root(index).unwrap();
+}
+
+/// Makes the snapshot durable without consuming the pending root, mirroring
+/// the real pipeline where the committed handler finishes the root.
+fn commit_snapshot(handlers: &StateServiceCommitHandlers, snapshot: &PersistenceDataCache) {
+    handlers
+        .store_cache
+        .data_cache()
+        .merge_tracked_items(&snapshot.tracked_items());
+    snapshot.commit();
 }
 
 /// Writes everything the handler staged into the backing store, mirroring a
@@ -893,4 +904,150 @@ fn test_try_committing_handler() {
     let pending = handlers.pending_state_root.lock().unwrap();
     assert!(pending.is_some());
     assert_eq!(pending.as_ref().unwrap().index, 77);
+}
+
+/// Recording port for the post-persist broadcast contract.
+struct RecordingContext {
+    subscribers: bool,
+    events: Mutex<Vec<PostPersistCommit>>,
+}
+
+impl RecordingContext {
+    fn with_subscribers() -> Self {
+        Self {
+            subscribers: true,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn without_subscribers() -> Self {
+        Self {
+            subscribers: false,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn events(&self) -> Vec<PostPersistCommit> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl StateCommitContext for RecordingContext {
+    fn state_store(&self) -> Result<Option<Arc<dyn StateStoreService>>, StateServiceError> {
+        Ok(None)
+    }
+
+    fn publish_validated_root_persisted(&self, _event: ValidatedRootPersisted) {}
+
+    fn has_post_persist_subscribers(&self) -> bool {
+        self.subscribers
+    }
+
+    fn publish_post_persist_commit(&self, event: PostPersistCommit) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn block_at(index: u32) -> Block {
+    let mut block = Block::new(BlockHeader::default(), vec![]);
+    block.header.index = index;
+    block
+}
+
+#[test]
+fn committed_handler_broadcasts_block_root_and_changeset_to_subscribers() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+    let context = RecordingContext::with_subscribers();
+
+    let block = block_at(4);
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(4, &snapshot)
+        .expect("compute state root");
+    let root = pending_root(&handlers);
+    commit_snapshot(&handlers, &snapshot);
+
+    handlers.blockchain_committed_handler(Some(&context), &block);
+
+    let events = context.events();
+    assert_eq!(events.len(), 1, "exactly one broadcast per committed block");
+    let event = &events[0];
+    assert_eq!(event.index, 4);
+    assert_eq!(event.block_hash, block.hash());
+    assert_eq!(event.block.hash(), block.hash());
+    assert_eq!(event.block.index(), 4);
+    assert_eq!(event.state_root, root);
+    assert_eq!(event.changeset.len(), 1);
+    assert_eq!(event.changeset[0].1.as_deref(), Some(b"balance".as_slice()));
+    // Consumed: the changeset cannot leak into a later block's broadcast.
+    assert!(handlers.pending_changes.lock().unwrap().is_none());
+    handlers.blockchain_committed_handler(Some(&context), &block);
+    assert_eq!(context.events().len(), 1);
+}
+
+#[test]
+fn committed_handler_skips_the_broadcast_without_subscribers() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+    let context = RecordingContext::without_subscribers();
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(4, &snapshot)
+        .expect("compute state root");
+    commit_snapshot(&handlers, &snapshot);
+
+    handlers.blockchain_committed_handler(Some(&context), &block_at(4));
+
+    assert!(context.events().is_empty());
+    // Even without a subscriber the staged changeset is consumed.
+    assert!(handlers.pending_changes.lock().unwrap().is_none());
+}
+
+#[test]
+fn rollback_discards_the_staged_changeset() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(2, &snapshot)
+        .expect("compute state root");
+    assert!(handlers.pending_changes.lock().unwrap().is_some());
+
+    handlers.rollback().expect("rollback");
+
+    assert!(handlers.pending_changes.lock().unwrap().is_none());
+    assert!(handlers.pending_state_root.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_block_without_changes_broadcasts_an_empty_changeset() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    // The first block establishes the trie baseline.
+    let first = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(0, &first)
+        .expect("compute state root");
+    commit_snapshot(&handlers, &first);
+    handlers.blockchain_committed_handler(None, &block_at(0));
+
+    // The second block changes nothing: the root is kept and the broadcast
+    // carries an empty changeset.
+    let context = RecordingContext::with_subscribers();
+    let empty = empty_snapshot();
+    handlers
+        .commit_block(1, &empty)
+        .expect("empty block keeps the root");
+    let root = pending_root(&handlers);
+    commit_snapshot(&handlers, &empty);
+    handlers.blockchain_committed_handler(Some(&context), &block_at(1));
+
+    let events = context.events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].changeset.is_empty());
+    assert_eq!(events[0].state_root, root);
 }

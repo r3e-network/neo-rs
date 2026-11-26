@@ -179,32 +179,29 @@ impl ContractManifest {
 
     /// Validates the manifest.
     pub fn validate(&self) -> Result<()> {
-        self.validate_impl(false)
+        self.validate_impl()
     }
 
-    /// Validates the manifest with the permission-descriptor equality used
-    /// before `HF_Huyao`.
+    /// Validates the manifest with the permission-descriptor duplicate rule
+    /// used before `HF_Huyao`.
     ///
     /// C# v3.11.2 parses deploy/update manifests with
     /// `LegacyContractPermissionDescriptorComparer` until `HF_Huyao` is
-    /// active: any two descriptors that agree on wildcard-ness compare equal,
-    /// so at most one wildcard and one concrete (hash or group) permission or
-    /// trust entry is accepted. From `HF_Huyao` the descriptors are compared
-    /// by value instead. The deploy rule is consensus-visible: a manifest one
-    /// node accepts and the other rejects changes the resulting state.
+    /// active. Its `Equals` treats any two descriptors with the same
+    /// wildcard-ness as equal, but C# only calls it for entries whose
+    /// `GetHashCode` already matches (the duplicates are collected with
+    /// `ToDictionary`). Two wildcards share one hash code, while two
+    /// different concrete descriptors only meet through a 32-bit hash
+    /// collision, so before `HF_Huyao` the duplicate rule is value equality
+    /// as well. Comparing every pair with the wildcard test rejects every
+    /// manifest that lists two concrete contracts, including mainnet's first
+    /// deployment (tx `0x931d69ae...198fbc`), and makes the node state
+    /// diverge from the chain. The deploy rule is consensus-visible.
     pub fn validate_with_legacy_permission_descriptors(&self) -> Result<()> {
-        self.validate_impl(true)
+        self.validate_impl()
     }
 
-    fn validate_impl(&self, legacy_permission_descriptors: bool) -> Result<()> {
-        let descriptor_duplicates =
-            |a: &ContractPermissionDescriptor, b: &ContractPermissionDescriptor| {
-                if legacy_permission_descriptors {
-                    a.is_wildcard() == b.is_wildcard()
-                } else {
-                    a == b
-                }
-            };
+    fn validate_impl(&self) -> Result<()> {
         // Validate name
         if self.name.is_empty() {
             return Err(Error::invalid_data("Contract name cannot be empty"));
@@ -252,7 +249,7 @@ impl ContractManifest {
             permission.validate()?;
             if permission_contracts
                 .iter()
-                .any(|contract| descriptor_duplicates(contract, &permission.contract))
+                .any(|contract| contract == &permission.contract)
             {
                 return Err(Error::invalid_data(
                     "Duplicate permission contract in manifest",
@@ -264,10 +261,7 @@ impl ContractManifest {
         if let WildCardContainer::List(trusts) = &self.trusts {
             let mut seen_trusts = Vec::new();
             for trust in trusts {
-                if seen_trusts
-                    .iter()
-                    .any(|existing| descriptor_duplicates(existing, trust))
-                {
+                if seen_trusts.iter().any(|existing| existing == trust) {
                     return Err(Error::invalid_data("Duplicate trust entry in manifest"));
                 }
                 seen_trusts.push(trust.clone());
@@ -705,6 +699,87 @@ fn parse_extra_bytes(bytes: &[u8]) -> Option<Value> {
                 tracing::error!("Invalid JSON in manifest extra: {e}");
                 None
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod manifest_permission_duplicate_tests {
+    use super::*;
+    use crate::ContractMethodDescriptor;
+    use neo_primitives::ContractParameterType;
+
+    fn hash(seed: u8) -> UInt160 {
+        UInt160::from_bytes(&[seed; 20]).expect("hash")
+    }
+
+    fn for_contract(seed: u8, method: &str) -> ContractPermission {
+        ContractPermission::for_contract(
+            hash(seed),
+            WildCardContainer::create(vec![method.to_string()]),
+        )
+    }
+
+    fn trusted(seed: u8) -> ContractPermissionDescriptor {
+        ContractPermissionDescriptor::create_hash(hash(seed))
+    }
+
+    fn sample(name: &str) -> ContractManifest {
+        let mut manifest = ContractManifest::new(name.to_string());
+        manifest.abi.methods = vec![
+            ContractMethodDescriptor::new(
+                "get".to_string(),
+                Vec::new(),
+                ContractParameterType::Void,
+                0,
+                false,
+            )
+            .expect("method descriptor"),
+        ];
+        manifest
+    }
+
+    fn both_modes() -> [fn(&ContractManifest) -> Result<()>; 2] {
+        [
+            ContractManifest::validate,
+            ContractManifest::validate_with_legacy_permission_descriptors,
+        ]
+    }
+
+    /// Mainnet's first contract deployment (tx 0x931d69ae...198fbc) lists
+    /// several concrete contracts. Rejecting it made the node state diverge
+    /// from the chain and broke the fast sync at block 238,720.
+    #[test]
+    fn several_concrete_contracts_are_not_duplicates() {
+        let mut manifest = sample("CommitteeInfoContract");
+        manifest.permissions = (1..=4u8).map(|seed| for_contract(seed, "update")).collect();
+        manifest.trusts = WildCardContainer::create(vec![trusted(5), trusted(6)]);
+
+        for validate in both_modes() {
+            validate(&manifest).expect("distinct contracts and trusts are not duplicates");
+        }
+    }
+
+    #[test]
+    fn repeated_descriptor_is_rejected_in_both_modes() {
+        let repeated_permission = [for_contract(1, "update"), for_contract(1, "update")];
+        let wildcard = ContractPermission::default_wildcard();
+
+        for validate in both_modes() {
+            let mut manifest = sample("sample");
+            manifest.permissions = repeated_permission.to_vec();
+            assert!(validate(&manifest).is_err(), "repeated contract");
+
+            manifest.permissions = vec![wildcard.clone(), wildcard.clone()];
+            assert!(validate(&manifest).is_err(), "repeated wildcard");
+
+            manifest.trusts = WildCardContainer::create(vec![trusted(1), trusted(1)]);
+            assert!(validate(&manifest).is_err(), "repeated trust");
+
+            manifest.permissions = vec![wildcard.clone(), for_contract(1, "update")];
+            manifest.trusts =
+                WildCardContainer::create(vec![ContractPermissionDescriptor::Wildcard, trusted(1)]);
+            validate(&manifest).expect("wildcard and concrete descriptor differ");
         }
     }
 }

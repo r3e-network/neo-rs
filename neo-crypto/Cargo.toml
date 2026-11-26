@@ -33,6 +33,7 @@ num-traits = { workspace = true }
 
 # Elliptic curve cryptography
 p256 = { workspace = true }
+ring = { workspace = true }
 k256 = { workspace = true }
 ed25519-dalek = { workspace = true }
 secp256k1 = { workspace = true }

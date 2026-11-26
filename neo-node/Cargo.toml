@@ -22,8 +22,13 @@ path = "src/main.rs"
 # Opt-in at runtime via --admin-port; compiling it in by default keeps the
 # console one flag away for operators and under default CI gates.
 default = ["admin"]
-full = ["neo-storage/rocksdb"]
+full = ["neo-storage/rocksdb", "neofs-sync"]
 admin = ["dep:neo-admin"]
+# NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
+# neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
+# and prost are optional dependencies of neo-fs, so this mirrors the
+# oracle's `neofs-grpc` gate by activating `neo-fs/grpc`.
+neofs-sync = ["dep:neo-fs", "neo-fs/grpc"]
 # Enable profiling support (metrics always available, full profiling on Unix with profiling-full)
 profiling = []
 # Full profiling with CPU profiler (Unix only, requires pprof)
@@ -91,8 +96,17 @@ neo-admin = { workspace = true, optional = true }
 # was vestigial (zero usage) and dropped.
 neo-hsm = { workspace = true, optional = true }
 
+# NeoFS archive block sync (optional, `neofs-sync` feature): the ported
+# neo-go NeoFS helpers' client for the archive container bootstrap.
+neo-fs = { workspace = true, optional = true }
+
 # Oracle dependencies
 percent-encoding = "2.3"
+
+# NGD data-package fast sync: catalog fetch reuses reqwest; these cover the
+# package ZIP extraction and MD5 verification.
+zip = { workspace = true }
+md-5 = { workspace = true }
 
 # Logging
 env_logger = "0.10"
@@ -110,6 +124,8 @@ serde_yaml = "0.9"
 sha2.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 toml.workspace = true
+# Comment-preserving profile edits for the admin console's wallet/signer actions.
+toml_edit = "0.22"
 hex.workspace = true
 prometheus = { workspace = true }
 parking_lot = { workspace = true }
@@ -171,6 +187,7 @@ windows-sys = { version = "0.61", features = [
 neo-tee = { workspace = true, features = ["tee-sgx-sim"] }
 tempfile.workspace = true
 num-bigint = { workspace = true }
+toml.workspace = true
 
 [lints]
 workspace = true

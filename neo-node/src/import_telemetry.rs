@@ -528,6 +528,11 @@ mod tests {
             direct_halts: 7,
             direct_faults: 1,
             eligibility_declines: 3,
+            decline_engine_state: 1,
+            decline_native_unavailable: 0,
+            decline_participant_kind: 2,
+            decline_fixed_fee_whitelist: 0,
+            decline_instruction_budget: 0,
             canonical_fallbacks: 2,
             verification_mismatches: 1,
         };
@@ -536,6 +541,11 @@ mod tests {
             direct_halts: 9,
             direct_faults: 2,
             eligibility_declines: 3,
+            decline_engine_state: 1,
+            decline_native_unavailable: 0,
+            decline_participant_kind: 2,
+            decline_fixed_fee_whitelist: 0,
+            decline_instruction_budget: 0,
             canonical_fallbacks: 4,
             verification_mismatches: 1,
         };

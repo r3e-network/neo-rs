@@ -30,6 +30,39 @@ const HARDENED_DISABLED_METHODS: &[&str] = &[
     "startconsensus",
 ];
 
+/// Memtable (RocksDB `write_buffer_size`) auto-selected for a package import, in MiB.
+///
+/// The general default is a large memtable so that a long-running node flushes
+/// rarely. A bulk import is the opposite case: hash-keyed state rows land at
+/// random positions in the memtable's skip list, so every insert pays a cache
+/// miss per list level and the cost grows with the memtable size, and each
+/// checkpoint stalls on flushing whatever is accumulated. On a 240K-block
+/// package a 16 MiB memtable cut the wall time by about 12% against the general
+/// default (4-8 MiB were marginally faster still, at the price of two to three
+/// times the flush and compaction traffic).
+const IMPORT_MEMTABLE_MB: u64 = 16;
+
+/// Switches to the import memtable size when the node is about to import an NGD
+/// package (`--import-acc`, or the `--fast-sync` bootstrap, which imports one).
+///
+/// Only RocksDB has a memtable, and an operator value in `[storage]
+/// write_buffer_size` is always kept. Returns the applied size in MiB.
+pub(crate) fn apply_import_memtable_default(
+    cli: &NodeCli,
+    node_config: &mut NodeConfig,
+) -> Option<u64> {
+    let on_rocksdb = node_config
+        .storage_backend()
+        .is_some_and(|backend| backend.eq_ignore_ascii_case("rocksdb"));
+    let imports_package =
+        cli.import_acc.is_some() || cli.fast_sync || node_config.fast_sync.enabled;
+    if !on_rocksdb || !imports_package || node_config.storage.write_buffer_size.is_some() {
+        return None;
+    }
+    node_config.storage.write_buffer_size = Some(IMPORT_MEMTABLE_MB);
+    Some(IMPORT_MEMTABLE_MB)
+}
+
 pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     if let Some(path) = &cli.storage {
         node_config.storage.path = Some(path.to_string_lossy().to_string());
@@ -203,5 +236,65 @@ mod tests {
         assert_eq!(node_config.rpc.cors_enabled, Some(false));
         assert!(node_config.rpc.auth_enabled);
         assert!(node_config.rpc.allow_origins.is_empty());
+    }
+
+    fn rocksdb_config() -> NodeConfig {
+        let mut node_config = NodeConfig::default();
+        node_config.storage.backend = Some("RocksDB".to_string());
+        node_config
+    }
+
+    #[test]
+    fn import_acc_selects_the_import_memtable_size() {
+        let cli = NodeCli::parse_from(["neo-node", "--import-acc", "chain.acc"]);
+        let mut node_config = rocksdb_config();
+
+        assert_eq!(
+            apply_import_memtable_default(&cli, &mut node_config),
+            Some(16)
+        );
+        assert_eq!(
+            node_config.storage_config().write_buffer_size,
+            Some(16 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn fast_sync_selects_the_import_memtable_size() {
+        let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
+        let mut from_flag = rocksdb_config();
+        let cli_without_flag = NodeCli::parse_from(["neo-node"]);
+        let mut from_config = rocksdb_config();
+        from_config.fast_sync.enabled = true;
+
+        assert_eq!(
+            apply_import_memtable_default(&cli, &mut from_flag),
+            Some(16)
+        );
+        assert_eq!(
+            apply_import_memtable_default(&cli_without_flag, &mut from_config),
+            Some(16)
+        );
+    }
+
+    #[test]
+    fn import_memtable_default_leaves_other_setups_alone() {
+        // No import.
+        let mut node_config = rocksdb_config();
+        let cli = NodeCli::parse_from(["neo-node"]);
+        assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
+        assert_eq!(node_config.storage.write_buffer_size, None);
+
+        // An operator value wins over the import default.
+        let mut node_config = rocksdb_config();
+        node_config.storage.write_buffer_size = Some(96);
+        let cli = NodeCli::parse_from(["neo-node", "--import-acc", "chain.acc"]);
+        assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
+        assert_eq!(node_config.storage.write_buffer_size, Some(96));
+
+        // Only RocksDB has a memtable.
+        let mut node_config = NodeConfig::default();
+        assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
+        assert_eq!(node_config.storage.write_buffer_size, None);
     }
 }

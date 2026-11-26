@@ -181,6 +181,8 @@ mod tests {
     use neo_storage::persistence::PersistenceDataCache;
     use std::sync::Arc;
 
+    use super::super::governance::GAS_PER_BLOCK_MEMO_HITS;
+
     const PREFIX_CURRENT_BLOCK: u8 = 12;
     const TEST_GAS_LIMIT: i64 = 400_000_000;
 
@@ -210,6 +212,213 @@ mod tests {
         suffix.extend_from_slice(&index.to_be_bytes());
         let key = StorageKey::new(NeoToken::ID, suffix);
         snapshot.add(key, StorageItem::from_bytes(value.to_signed_bytes_le()));
+    }
+
+    /// Block `index` whose parent is `prev_hash`; the timestamp keeps hashes apart.
+    fn chain_block(index: u32, prev_hash: UInt256) -> neo_protocol::payloads::Block {
+        let mut header = neo_protocol::payloads::Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_timestamp(u64::from(index) + 1);
+        neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        }
+    }
+
+    fn gas_memo_hits() -> usize {
+        GAS_PER_BLOCK_MEMO_HITS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn five_gas() -> BigInt {
+        BigInt::from(5i64 * NeoToken::DATOSHI_FACTOR)
+    }
+
+    #[test]
+    fn gas_per_block_memo_serves_the_child_block_like_the_full_scan() {
+        let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+        let mut snapshot = PersistenceDataCache::new(false);
+        snapshot.set_store_token(0x1001);
+        let neo = NeoToken::new();
+
+        // Without any record the default applies; with one, that record does.
+        for (record_index, record_gas, expected) in [
+            (0, None, five_gas()),
+            (0, Some(five_gas()), five_gas()),
+            (
+                40,
+                Some(BigInt::from(7i64 * NeoToken::DATOSHI_FACTOR)),
+                BigInt::from(7i64 * NeoToken::DATOSHI_FACTOR),
+            ),
+        ] {
+            let parent = chain_block(100, UInt256::from([7u8; 32]));
+            let child = chain_block(101, neo_primitives::BlockLike::hash(&parent));
+            if let Some(gas) = record_gas.clone() {
+                seed_gas_per_block(&snapshot, record_index, gas);
+            }
+            let hits = gas_memo_hits();
+            assert_eq!(
+                neo.get_gas_per_block_for_block(&snapshot, &parent, 101),
+                expected
+            );
+            assert_eq!(gas_memo_hits(), hits, "the first resolution must scan");
+            assert_eq!(
+                neo.get_gas_per_block_for_block(&snapshot, &child, 102),
+                expected
+            );
+            assert_eq!(gas_memo_hits(), hits + 1, "the child must use the memo");
+            assert_eq!(
+                neo.get_gas_per_block_internal(&snapshot, 102),
+                expected,
+                "the full scan agrees"
+            );
+        }
+    }
+
+    #[test]
+    fn gas_per_block_memo_yields_to_a_record_added_for_the_child() {
+        let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+        let mut snapshot = PersistenceDataCache::new(false);
+        snapshot.set_store_token(0x1002);
+        seed_gas_per_block(&snapshot, 0, five_gas());
+        let neo = NeoToken::new();
+
+        let parent = chain_block(100, UInt256::from([7u8; 32]));
+        let child = chain_block(101, neo_primitives::BlockLike::hash(&parent));
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &parent, 101),
+            five_gas()
+        );
+
+        // A transaction of the child called setGasPerBlock.
+        let seven = BigInt::from(7i64 * NeoToken::DATOSHI_FACTOR);
+        seed_gas_per_block(&snapshot, 102, seven.clone());
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &child, 102),
+            seven
+        );
+        assert_eq!(gas_memo_hits(), hits);
+    }
+
+    #[test]
+    fn gas_per_block_memo_rejects_a_fork_and_a_changed_deciding_record() {
+        let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+        let mut snapshot = PersistenceDataCache::new(false);
+        snapshot.set_store_token(0x1003);
+        seed_gas_per_block(&snapshot, 0, five_gas());
+        let eight = BigInt::from(8i64 * NeoToken::DATOSHI_FACTOR);
+        let neo = NeoToken::new();
+
+        let parent = chain_block(100, UInt256::from([7u8; 32]));
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &parent, 101),
+            five_gas()
+        );
+
+        // Another branch holds a record the memoized scan never saw.
+        let fork = chain_block(101, UInt256::from([9u8; 32]));
+        seed_gas_per_block(&snapshot, 101, eight.clone());
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &fork, 102),
+            eight
+        );
+        assert_eq!(gas_memo_hits(), hits);
+
+        // The deciding record itself was rewritten.
+        let child = chain_block(101, neo_primitives::BlockLike::hash(&parent));
+        seed_gas_per_block(&snapshot, 0, eight.clone());
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &child, 102),
+            eight
+        );
+        assert_eq!(gas_memo_hits(), hits);
+    }
+
+    #[test]
+    fn gas_per_block_memo_requires_the_same_known_store() {
+        let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+        let mut first = PersistenceDataCache::new(false);
+        first.set_store_token(0x1004);
+        seed_gas_per_block(&first, 0, five_gas());
+        let second = first.clone();
+        let mut unknown = PersistenceDataCache::new(false);
+        unknown.set_store_token(0);
+        seed_gas_per_block(&unknown, 0, five_gas());
+        let mut other = PersistenceDataCache::new(false);
+        other.set_store_token(0x1005);
+        seed_gas_per_block(&other, 0, five_gas());
+        let neo = NeoToken::new();
+
+        let parent = chain_block(100, UInt256::from([7u8; 32]));
+        let child = chain_block(101, neo_primitives::BlockLike::hash(&parent));
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&first, &parent, 101),
+            five_gas()
+        );
+
+        // A clone of the store view keeps its identity.
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&second, &child, 102),
+            five_gas()
+        );
+        assert_eq!(gas_memo_hits(), hits + 1);
+
+        // Neither a store without identity nor a different one may use it.
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&unknown, &child, 102),
+            five_gas()
+        );
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&other, &child, 102),
+            five_gas()
+        );
+        assert_eq!(gas_memo_hits(), hits);
+
+        // A store without identity never feeds the memo either.
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&other, &parent, 101),
+            five_gas()
+        );
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&unknown, &parent, 101),
+            five_gas()
+        );
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&other, &child, 102),
+            five_gas()
+        );
+        assert_eq!(gas_memo_hits(), hits + 1);
+    }
+
+    #[test]
+    fn gas_per_block_memo_skips_a_ledger_index_ahead_of_the_block() {
+        let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+        let mut snapshot = PersistenceDataCache::new(false);
+        snapshot.set_store_token(0x1006);
+        seed_gas_per_block(&snapshot, 0, five_gas());
+        let neo = NeoToken::new();
+
+        // Headers ran ahead, so the requested index is not tied to the block.
+        let parent = chain_block(100, UInt256::from([7u8; 32]));
+        let child = chain_block(101, neo_primitives::BlockLike::hash(&parent));
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &parent, 104),
+            five_gas()
+        );
+
+        let eight = BigInt::from(8i64 * NeoToken::DATOSHI_FACTOR);
+        seed_gas_per_block(&snapshot, 102, eight.clone());
+        let hits = gas_memo_hits();
+        assert_eq!(
+            neo.get_gas_per_block_for_block(&snapshot, &child, 105),
+            eight
+        );
+        assert_eq!(gas_memo_hits(), hits);
     }
 
     #[test]

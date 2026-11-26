@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(windows)]
 use std::process::Command;
 
 /// Restrict `path` so only the current owner/user can access it.

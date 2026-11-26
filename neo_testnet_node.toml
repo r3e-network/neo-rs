@@ -10,9 +10,18 @@ backend = "rocksdb"
 data_dir = "./data/testnet"
 read_only = false
 cache_size = 2048
-write_buffer_size = 512
 max_open_files = 4000
 compression = "lz4"
+
+# One-shot bootstrap from an NGD data package before P2P start: downloads the
+# smallest matching package from the NGD sync catalog (MD5-verified, resumable
+# download), imports it with the accelerated importer, then joins the network
+# for the tail sync. Also enableable per run via `--fast-sync` (NEO_FAST_SYNC=1).
+# [fast_sync]
+# enabled = true
+# source_url = "https://sync.ngd.network/config.json"  # default; mirrors only
+# cache_dir = "./data/bootstrap"
+# keep_package = false
 
 [p2p]
 port = 20333
@@ -79,6 +88,20 @@ auto_start = false
 enabled = false
 port = 9090
 bind_address = "127.0.0.1"
+
+# Better Stack log forwarding (opt-in). The source token is never stored
+# here: set the environment variable named by source_token_env (default
+# NEO_BETTERSTACK_TOKEN) in the service unit / container. Fail-closed: with
+# enabled = true and the token missing or blank, the node refuses to boot.
+# [telemetry.betterstack]
+# enabled = false
+# source_token_env = "NEO_BETTERSTACK_TOKEN"
+# endpoint = "https://in.logbetterstack.com/"
+# level = "info"
+# batch_size = 256
+# flush_interval_ms = 2000
+# max_queue = 10000
+# dashboard_url = "https://logs.betterstack.com/"  # console deep link
 
 [logging]
 level = "info"

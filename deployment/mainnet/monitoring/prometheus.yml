@@ -1,5 +1,8 @@
-# Prometheus Configuration for Neo-RS Node Monitoring
-# Scrapes metrics from neo-node and system exporters
+# Prometheus configuration for the mainnet deployment stack
+# (deployment/mainnet/docker-compose.yml).
+#
+# Containers reach each other by service name: the node's metrics listener is
+# opened by the `[telemetry.metrics]` section of config/mainnet-docker.toml.
 
 global:
   scrape_interval: 15s
@@ -8,55 +11,19 @@ global:
     cluster: 'mainnet'
     environment: 'production'
 
-# Alertmanager configuration (optional)
-# alerting:
-#   alertmanagers:
-#     - static_configs:
-#         - targets:
-#           - 'localhost:9093'
+rule_files:
+  - '/etc/prometheus/alerts/*.yml'
 
-# Load alerting rules
-# rule_files:
-#   - "alerts/neo-node-alerts.yml"
+# Add an `alerting:` block with an Alertmanager service once there is one on the
+# monitoring network. Until then, firing alerts are listed at
+# http://127.0.0.1:9091/alerts.
 
 scrape_configs:
-  # Neo-RS Node Metrics
   - job_name: 'neo-node'
     static_configs:
-      - targets: ['localhost:9090']
+      - targets: ['neo-node:9090']
         labels:
           instance: 'neo-mainnet-1'
           service: 'neo-node'
-
-    # Scrape settings
     scrape_interval: 15s
     scrape_timeout: 10s
-
-    # Metric relabeling
-    metric_relabel_configs:
-      - source_labels: [__name__]
-        regex: 'neo_.*'
-        action: keep
-
-  # Node Exporter - System Metrics (optional)
-  - job_name: 'node-exporter'
-    static_configs:
-      - targets: ['localhost:9100']
-        labels:
-          instance: 'neo-mainnet-1'
-    scrape_interval: 30s
-
-  # Process Exporter - Neo-Node Process (optional)
-  - job_name: 'process-exporter'
-    static_configs:
-      - targets: ['localhost:9256']
-        labels:
-          instance: 'neo-mainnet-1'
-    scrape_interval: 30s
-
-# Storage configuration
-storage:
-  tsdb:
-    path: /var/lib/prometheus/data
-    retention.time: 30d
-    retention.size: 50GB

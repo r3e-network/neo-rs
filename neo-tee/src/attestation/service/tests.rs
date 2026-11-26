@@ -118,7 +118,8 @@ fn test_production_config_rejects_simulated() {
             assert_eq!(result, QuoteValidationResult::InvalidSignature);
         }
         Err(TeeError::FeatureNotEnabled(_)) => {
-            // In strict SGX mode we fail closed until real quote generation is integrated.
+            // tee-sgx builds: the test enclave is simulated and production
+            // config rejects simulated reports, so we fail closed here.
         }
         Err(other) => panic!("unexpected error: {other}"),
     }

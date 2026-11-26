@@ -17,7 +17,7 @@ use auth::build_neofs_auth;
 use http::normalize_neofs_endpoint;
 use neo_primitives::OracleResponseCode;
 use neo_wallets::KeyPair;
-use parse::parse_neofs_request;
+use parse::{parse_neofs_request, parse_neofs_request_neogo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NeoFsRange {
@@ -85,7 +85,11 @@ impl OracleNeoFsProtocol {
         url: &str,
         oracle_key: Option<&KeyPair>,
     ) -> (OracleResponseCode, String) {
-        let Ok(request) = parse_neofs_request(url) else {
+        // C# dialect first (parity with Neo.Plugins.OracleService); the
+        // ported neo-go dialect is the interop fallback for URLs produced
+        // by neo-go nodes.
+        let request = parse_neofs_request(url).or_else(|_| parse_neofs_request_neogo(url));
+        let Ok(request) = request else {
             return (OracleResponseCode::Error, String::new());
         };
         let Ok(endpoint) = normalize_neofs_endpoint(&settings.neofs_endpoint) else {

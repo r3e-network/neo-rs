@@ -13,9 +13,13 @@ mod ai_agent_host;
 // Web-based admin console (dashboard, config editing, key/signer posture).
 #[cfg(feature = "admin")]
 mod admin;
+// Better Stack log forwarding (feeds a second tracing fmt layer).
+mod betterstack;
 mod cli;
 mod config;
 mod consensus;
+// NGD data-package fast sync (automatic bootstrap before P2P start).
+mod fast_sync;
 mod health;
 #[cfg(feature = "hsm")]
 mod hsm_integration;
@@ -32,6 +36,10 @@ mod import_batching;
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod import_telemetry;
 mod migration;
+// NeoFS archive block sync (see neofs_sync.rs); the network code needs the
+// optional `neofs-sync` feature, the config section always exists.
+#[cfg(feature = "neofs-sync")]
+mod neofs_sync;
 #[cfg(not(feature = "full"))]
 #[allow(missing_docs)]
 mod import_acc {

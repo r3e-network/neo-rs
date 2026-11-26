@@ -15,7 +15,18 @@ use std::time::Duration;
 /// Every label key the acceleration surface is allowed to emit.
 const LABEL_SCHEMA: &[(&str, &[&str])] = &[
     ("outcome", &["halt", "fault"]),
-    ("reason", &["oversized", "budget"]),
+    (
+        "reason",
+        &[
+            "oversized",
+            "budget",
+            "engine_state",
+            "native_unavailable",
+            "participant_kind",
+            "fixed_fee_whitelist",
+            "instruction_budget",
+        ],
+    ),
     ("mode", &["canonical", "auto", "verify"]),
     ("component", &["read_cache", "write_buffer"]),
     (
@@ -46,6 +57,11 @@ fn populated_snapshot() -> AccelerationSnapshot {
         direct_halts: 9,
         direct_faults: 2,
         eligibility_declines: 4,
+        decline_engine_state: 1,
+        decline_native_unavailable: 0,
+        decline_participant_kind: 2,
+        decline_fixed_fee_whitelist: 1,
+        decline_instruction_budget: 0,
         canonical_fallbacks: 3,
         verification_mismatches: 1,
     };
@@ -160,12 +176,15 @@ fn update_metrics_exports_prometheus_format() {
 
 #[test]
 fn storage_metrics_work() {
-    update_storage_metrics(50.5, 100.0);
+    const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
+    update_storage_metrics(50 * BYTES_PER_GB, 100 * BYTES_PER_GB);
     let exported = gather_prometheus();
     let text = String::from_utf8(exported).unwrap();
 
-    assert!(text.contains("neo_storage_free_gb"));
-    assert!(text.contains("50."));
+    // Base unit bytes, as Prometheus expects: no unit in the name.
+    assert!(text.contains("\nneo_storage_free_bytes 53687091200\n"));
+    assert!(text.contains("\nneo_storage_total_bytes 107374182400\n"));
+    assert!(!text.contains("_gb"));
 }
 
 #[test]
@@ -200,12 +219,32 @@ fn native_hook_phase_table_is_bounded() {
 }
 
 #[test]
+fn fast_path_decline_reason_table_is_bounded() {
+    assert_eq!(
+        FastPathDeclineReason::ALL.len(),
+        FAST_PATH_DECLINE_REASON_COUNT
+    );
+    let mut labels: Vec<&str> = FastPathDeclineReason::ALL
+        .iter()
+        .map(|reason| reason.label())
+        .collect();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(
+        labels.len(),
+        FAST_PATH_DECLINE_REASON_COUNT,
+        "decline reason labels are unique"
+    );
+}
+
+#[test]
 fn acceleration_metric_names_are_stable() {
     let text = populated_snapshot().export_prometheus();
     for name in [
         "neo_fast_path_direct_attempts_total",
         "neo_fast_path_direct_outcomes_total",
         "neo_fast_path_eligibility_declines_total",
+        "neo_fast_path_eligibility_decline_reasons_total",
         "neo_fast_path_canonical_fallbacks_total",
         "neo_fast_path_verification_mismatches_total",
         "neo_fast_path_mode",
@@ -306,6 +345,34 @@ fn snapshot_maps_counters_to_samples() {
     assert_eq!(
         value_of(&text, "neo_fast_path_eligibility_declines_total"),
         4.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_fast_path_eligibility_decline_reasons_total{reason=\"engine_state\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_fast_path_eligibility_decline_reasons_total{reason=\"participant_kind\"}"
+        ),
+        2.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_fast_path_eligibility_decline_reasons_total{reason=\"fixed_fee_whitelist\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_fast_path_eligibility_decline_reasons_total{reason=\"instruction_budget\"}"
+        ),
+        0.0
     );
     assert_eq!(
         value_of(&text, "neo_fast_path_canonical_fallbacks_total"),
@@ -575,3 +642,442 @@ fn gather_prometheus_includes_acceleration_families() {
 }
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+use std::fs;
+
+// ---- Monitoring assets ------------------------------------------------------
+//
+// Nothing runs the dashboards and alert rules at build time: a panel that
+// queries a metric the node never exports renders "No data" forever, which is
+// indistinguishable from a healthy node. Every one of them queried such a
+// metric before these guards existed.
+
+const MONITORING_STACKS: &[(&str, &str)] = &[
+    ("monitoring", "monitoring/docker-compose.yml"),
+    (
+        "deployment/mainnet/monitoring",
+        "deployment/mainnet/docker-compose.yml",
+    ),
+];
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn read_workspace_file(relative: &str) -> String {
+    fs::read_to_string(workspace_root().join(relative))
+        .unwrap_or_else(|err| panic!("read {relative}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+/// Every file under a workspace directory, as `dir/sub/file.ext`.
+fn workspace_files(dir: &str) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let mut entries: Vec<std::path::PathBuf> = fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            if entry.is_dir() {
+                walk(root, &entry, out);
+            } else {
+                out.push(
+                    entry
+                        .strip_prefix(root)
+                        .expect("file under the workspace")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let root = workspace_root();
+    let mut out = Vec::new();
+    walk(&root, &root.join(dir), &mut out);
+    assert!(!out.is_empty(), "no files under {dir}");
+    out
+}
+
+/// The first `key: value` of a YAML document, read as text: the provisioning
+/// files are tiny and flat, so a line scan is enough to keep them honest.
+fn yaml_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            line.strip_prefix(key)
+                .map(|rest| rest.trim())
+                .filter(|rest| !rest.is_empty())
+        })
+        .map(|rest| rest.trim_matches(|c| c == '\'' || c == '"').to_string())
+}
+
+/// The datasource uid of every panel in a dashboard. Built-in entries such as
+/// the annotation list point at Grafana's own store and carry no query.
+fn datasource_references(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(datasource) = map.get("datasource") {
+                let uid = match datasource {
+                    serde_json::Value::String(name) => Some(name.clone()),
+                    serde_json::Value::Object(_) => datasource
+                        .get("uid")
+                        .and_then(|uid| uid.as_str())
+                        .map(str::to_string),
+                    serde_json::Value::Null => None,
+                    other => panic!("unsupported datasource reference {other}"),
+                };
+                if let Some(uid) = uid.filter(|uid| uid != "-- Grafana --") {
+                    out.push(uid);
+                }
+            }
+            for child in map.values() {
+                datasource_references(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                datasource_references(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The PromQL of a monitoring asset: `"expr"` members in dashboards and
+/// `expr:` lines in Prometheus rule files.
+fn promql_expressions(relative: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if relative.ends_with(".json") {
+        fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(expr)) = map.get("expr") {
+                        out.push(expr.clone());
+                    }
+                    for child in map.values() {
+                        collect(child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        collect(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let document = serde_json::from_str(text)
+            .unwrap_or_else(|err| panic!("{relative} is not valid JSON: {err}"));
+        collect(&document, &mut out);
+    } else {
+        out.extend(yaml_scalars(text, "expr:"));
+    }
+    out
+}
+
+#[test]
+fn monitoring_assets_only_reference_exported_metrics() {
+    let _guard = TEST_LOCK.lock();
+    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let families: std::collections::BTreeSet<&str> = exposition
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .map(|rest| rest.split(' ').next().expect("# TYPE <name> <kind>"))
+        .collect();
+
+    for (dir, _) in MONITORING_STACKS {
+        let assets: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| {
+                [".json", ".yml", ".yaml"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+            })
+            .collect();
+        let expressions: Vec<(String, String)> = assets
+            .iter()
+            .flat_map(|path| {
+                promql_expressions(path, &read_workspace_file(path))
+                    .into_iter()
+                    .map(|expr| (path.clone(), expr))
+            })
+            .collect();
+        assert!(
+            expressions.len() >= 8,
+            "{dir}: only {} PromQL expressions found",
+            expressions.len()
+        );
+
+        for (path, expr) in &expressions {
+            for identifier in expr
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|token| token.starts_with("neo_"))
+            {
+                assert!(
+                    families.contains(identifier),
+                    "{path}: `{expr}` queries {identifier}, which the node never exports"
+                );
+            }
+        }
+    }
+}
+
+/// Every `key: value` scalar of a YAML document, as text. A block scalar
+/// (`key: |`) continues over the more-indented lines that follow.
+fn yaml_scalars(text: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(value) = yaml_value(line, key) else {
+            continue;
+        };
+        if value != "|" && value != ">" {
+            out.push(value);
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let mut buffer = Vec::new();
+        while let Some(next) = lines
+            .next_if(|next| next.trim().is_empty() || next.len() - next.trim_start().len() > indent)
+        {
+            buffer.push(next.trim().to_string());
+        }
+        out.push(buffer.join(" "));
+    }
+    out
+}
+
+/// Bind mounts of a compose file as `(source relative to the compose file,
+/// container path)`; only the `./path:/container/path:ro` form is used.
+fn compose_mounts(compose: &str) -> Vec<(String, String)> {
+    compose
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .filter_map(|binding| {
+            let (source, target) = binding.split_once(':')?;
+            let source = source.strip_prefix("./")?;
+            let target = target.split(':').next().unwrap_or("");
+            Some((source.replace('\\', "/"), target.to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn monitoring_stacks_are_wired_together() {
+    for (dir, compose_path) in MONITORING_STACKS {
+        let compose = read_workspace_file(compose_path);
+        let compose_dir = compose_path
+            .rsplit_once('/')
+            .map_or(String::new(), |(dir, _)| format!("{dir}/"));
+        let mounts = compose_mounts(&compose);
+        assert!(mounts.len() >= 4, "{compose_path}: no bind mounts found");
+        // A `./source` that does not exist is an empty directory in the container.
+        for (source, target) in &mounts {
+            let path = workspace_root().join(format!("{compose_dir}{source}"));
+            assert!(
+                path.exists(),
+                "{compose_path}: mounts {source}, which does not exist, at {target}"
+            );
+        }
+        let mounted = |path: &str| {
+            mounts
+                .iter()
+                .any(|(source, _)| path == source || path.starts_with(&format!("{source}/")))
+        };
+
+        // Every asset must reach its container.
+        for path in workspace_files(dir).into_iter().filter(|path| {
+            path != compose_path
+                && [".yml", ".yaml", ".json"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+        }) {
+            let relative = path
+                .strip_prefix(compose_dir.as_str())
+                .unwrap_or(path.as_str());
+            assert!(mounted(relative), "{compose_path} never mounts {path}");
+        }
+
+        // Dashboards reference the provisioned datasource by uid, and a provider
+        // with a mounted path serves them.
+        let datasources = workspace_files(dir)
+            .into_iter()
+            .find(|path| read_workspace_file(path).contains("datasources:"))
+            .unwrap_or_else(|| panic!("{dir}: no Grafana datasource provisioning"));
+        let uid = yaml_value(&read_workspace_file(&datasources), "uid:")
+            .unwrap_or_else(|| panic!("{datasources}: the datasource needs a stable uid"));
+        assert_eq!(
+            uid, "prometheus",
+            "{datasources}: the dashboards reference uid `prometheus`"
+        );
+
+        let dashboards: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| path.ends_with(".json"))
+            .collect();
+        assert!(!dashboards.is_empty(), "{dir}: no dashboards");
+        let mut references = Vec::new();
+        for path in &dashboards {
+            let document: serde_json::Value = serde_json::from_str(&read_workspace_file(path))
+                .unwrap_or_else(|err| panic!("{path}: {err}"));
+            datasource_references(&document, &mut references);
+        }
+        assert!(
+            references.len() >= 8,
+            "{dir}: only {} panels reference a datasource",
+            references.len()
+        );
+        assert!(
+            references.iter().all(|reference| *reference == uid),
+            "{dir}: every panel must use the `{uid}` datasource, found {references:?}"
+        );
+
+        let provider = workspace_files(dir)
+            .into_iter()
+            .find(|path| read_workspace_file(path).contains("providers:"))
+            .unwrap_or_else(|| panic!("{dir}: no Grafana dashboard provider"));
+        let served_from = yaml_value(&read_workspace_file(&provider), "path:")
+            .unwrap_or_else(|| panic!("{provider}: no path:"))
+            .to_string();
+        let serves_dashboards = mounts.iter().any(|(source, target)| {
+            if *target != served_from && !target.starts_with(&format!("{served_from}/")) {
+                return false;
+            }
+            let source = format!("{compose_dir}{source}");
+            dashboards
+                .iter()
+                .any(|path| *path == source || path.starts_with(&format!("{source}/")))
+        });
+        assert!(
+            serves_dashboards,
+            "{compose_path}: nothing mounts the dashboards at {served_from} (see {provider})"
+        );
+
+        // The Prometheus container cannot reach the node through its own
+        // loopback interface, and Prometheus 3 removed the web console flags.
+        let prometheus_config: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| read_workspace_file(path).contains("scrape_configs:"))
+            .collect();
+        assert_eq!(prometheus_config.len(), 1, "{dir}: one Prometheus config");
+        let node_job = read_workspace_file(&prometheus_config[0])
+            .split("job_name:")
+            .find(|section| section.contains("neo-node"))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{}: no neo-node job", prometheus_config[0]));
+        assert!(
+            !node_job.contains("localhost"),
+            "{}: the neo-node job scrapes localhost inside the Prometheus container",
+            prometheus_config[0]
+        );
+        assert!(
+            !compose.contains("--web.console"),
+            "{compose_path}: --web.console.* was removed in Prometheus 3"
+        );
+        for line in compose
+            .lines()
+            .filter(|line| line.contains("GF_SECURITY_ADMIN_PASSWORD="))
+        {
+            assert!(
+                line.contains(":?"),
+                "{compose_path}: the Grafana password must come from the environment: {line}"
+            );
+        }
+    }
+}
+
+/// The inline code spans of a Markdown document, fenced blocks excluded.
+fn inline_code_spans(markdown: &str) -> Vec<String> {
+    let mut prose = String::new();
+    let mut fenced = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every `neo_*` family `docs/METRICS.md` names, with a `{a,b}` group expanded
+/// into one family per option. Label sets are documented in the table column,
+/// never as a brace suffix, so every brace group is a family group.
+fn documented_families(markdown: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for span in inline_code_spans(markdown) {
+        let Some(rest) = span.strip_prefix("neo_") else {
+            continue;
+        };
+        if !rest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || "_{},".contains(c))
+        {
+            continue;
+        }
+        let group = rest
+            .split_once('{')
+            .and_then(|(prefix, group)| Some((prefix, group.split_once('}')?)))
+            .map(|(prefix, (options, suffix))| {
+                options
+                    .split(',')
+                    .map(|option| format!("neo_{prefix}{option}{suffix}"))
+                    .collect::<Vec<_>>()
+            });
+        match group {
+            Some(expanded) => names.extend(expanded),
+            None => {
+                names.insert(format!("neo_{rest}"));
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn metrics_documentation_matches_the_exposition() {
+    let _guard = TEST_LOCK.lock();
+    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let families: std::collections::BTreeSet<String> = exposition
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .map(|rest| {
+            rest.split(' ')
+                .next()
+                .expect("# TYPE <name> <kind>")
+                .to_string()
+        })
+        .collect();
+    let documented = documented_families(&read_workspace_file("docs/METRICS.md"));
+    assert!(
+        documented.len() >= 50,
+        "docs/METRICS.md names only {} families",
+        documented.len()
+    );
+
+    for name in &documented {
+        assert!(
+            families.contains(name),
+            "docs/METRICS.md documents `{name}`, which the node never exports"
+        );
+    }
+    for name in &families {
+        assert!(
+            documented.contains(name),
+            "docs/METRICS.md does not document `{name}`"
+        );
+    }
+}

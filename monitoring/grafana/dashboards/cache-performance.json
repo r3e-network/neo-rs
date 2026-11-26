@@ -1,215 +1,222 @@
 {
-  "dashboard": {
-    "title": "Neo N3 - Cache Performance",
-    "tags": ["neo", "cache", "performance"],
-    "timezone": "browser",
-    "refresh": "10s",
-    "time": {
-      "from": "now-1h",
-      "to": "now"
-    },
-    "panels": [
+  "annotations": {
+    "list": [
       {
-        "id": 1,
-        "title": "Cache Hit Rate",
-        "type": "graph",
-        "gridPos": {"h": 10, "w": 24, "x": 0, "y": 0},
-        "targets": [
-          {
-            "expr": "neo_cache_hit_rate",
-            "legendFormat": "Hit Rate",
-            "refId": "A"
-          },
-          {
-            "expr": "0.80",
-            "legendFormat": "Warning Threshold",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "percentunit", "label": "Hit Rate", "min": 0, "max": 1},
-          {"format": "short"}
-        ],
-        "alert": {
-          "conditions": [
-            {
-              "evaluator": {"params": [0.80], "type": "lt"},
-              "query": {"params": ["A", "5m", "now"]},
-              "type": "query"
-            }
-          ],
-          "name": "Low cache hit rate alert",
-          "message": "Cache hit rate has dropped below 80%"
-        }
-      },
-      {
-        "id": 2,
-        "title": "Current Cache Hit Rate",
-        "type": "stat",
-        "gridPos": {"h": 6, "w": 12, "x": 0, "y": 10},
-        "targets": [
-          {
-            "expr": "neo_cache_hit_rate * 100",
-            "refId": "A"
-          }
-        ],
-        "options": {
-          "graphMode": "area",
-          "colorMode": "value",
-          "unit": "percent"
-        },
-        "thresholds": {
-          "mode": "absolute",
-          "steps": [
-            {"value": 0, "color": "red"},
-            {"value": 80, "color": "yellow"},
-            {"value": 90, "color": "green"}
-          ]
-        }
-      },
-      {
-        "id": 3,
-        "title": "Storage Cache Hit Rate (Calculated)",
-        "type": "stat",
-        "gridPos": {"h": 6, "w": 12, "x": 12, "y": 10},
-        "targets": [
-          {
-            "expr": "100 * neo_storage_cache_hits_total / (neo_storage_cache_hits_total + neo_storage_cache_misses_total)",
-            "refId": "A"
-          }
-        ],
-        "options": {
-          "graphMode": "area",
-          "colorMode": "value",
-          "unit": "percent"
-        },
-        "thresholds": {
-          "mode": "absolute",
-          "steps": [
-            {"value": 0, "color": "red"},
-            {"value": 80, "color": "yellow"},
-            {"value": 90, "color": "green"}
-          ]
-        }
-      },
-      {
-        "id": 4,
-        "title": "Cache Operations Rate",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
-        "targets": [
-          {
-            "expr": "rate(neo_storage_cache_hits_total[1m])",
-            "legendFormat": "Cache Hits/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "rate(neo_storage_cache_misses_total[1m])",
-            "legendFormat": "Cache Misses/sec",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Operations/sec"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 5,
-        "title": "Cumulative Cache Operations",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
-        "targets": [
-          {
-            "expr": "neo_storage_cache_hits_total",
-            "legendFormat": "Total Hits",
-            "refId": "A"
-          },
-          {
-            "expr": "neo_storage_cache_misses_total",
-            "legendFormat": "Total Misses",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "short", "label": "Count"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 6,
-        "title": "Cuckoo Hash Performance",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
-        "targets": [
-          {
-            "expr": "rate(neo_cuckoo_hash_lookups_total[1m])",
-            "legendFormat": "Successful Lookups/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "rate(neo_cuckoo_hash_lookups_miss_total[1m])",
-            "legendFormat": "Failed Lookups/sec",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Lookups/sec"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 7,
-        "title": "Cuckoo Hash Hit Rate",
-        "type": "stat",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
-        "targets": [
-          {
-            "expr": "100 * neo_cuckoo_hash_lookups_total / (neo_cuckoo_hash_lookups_total + neo_cuckoo_hash_lookups_miss_total)",
-            "refId": "A"
-          }
-        ],
-        "options": {
-          "graphMode": "area",
-          "colorMode": "value",
-          "unit": "percent"
-        },
-        "thresholds": {
-          "mode": "absolute",
-          "steps": [
-            {"value": 0, "color": "red"},
-            {"value": 70, "color": "yellow"},
-            {"value": 90, "color": "green"}
-          ]
-        }
-      },
-      {
-        "id": 8,
-        "title": "Storage I/O Rate",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 24, "x": 0, "y": 32},
-        "targets": [
-          {
-            "expr": "rate(neo_storage_reads_total[1m])",
-            "legendFormat": "Reads/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "rate(neo_storage_writes_total[1m])",
-            "legendFormat": "Writes/sec",
-            "refId": "B"
-          },
-          {
-            "expr": "rate(neo_storage_deletes_total[1m])",
-            "legendFormat": "Deletes/sec",
-            "refId": "C"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Operations/sec"},
-          {"format": "short"}
-        ]
+        "builtIn": 1,
+        "datasource": "-- Grafana --",
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
       }
     ]
-  }
+  },
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Block read cache hit ratio",
+      "description": "neo_storage_acceleration_enabled{component=\"read_cache\"} must be 1 for this to move.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.5 },
+              { "color": "green", "value": 0.8 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(neo_storage_read_cache_hits_total[5m]) / (rate(neo_storage_read_cache_hits_total[5m]) + rate(neo_storage_read_cache_misses_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "State-root node cache hit ratio",
+      "description": "neo_state_root_node_cache_enabled must be 1 for this to move.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.5 },
+              { "color": "green", "value": 0.8 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(neo_state_root_node_cache_hits_total[5m]) / (rate(neo_state_root_node_cache_hits_total[5m]) + rate(neo_state_root_node_cache_misses_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Read cache lookups per second",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 0 } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(neo_storage_read_cache_hits_total[5m]) + rate(neo_storage_read_cache_misses_total[5m])"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Resident read cache",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "bytes", "decimals": 2 } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "refId": "A", "expr": "neo_storage_read_cache_bytes" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Hit ratios",
+      "description": "Hits divided by lookups over 5 minutes.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(neo_storage_read_cache_hits_total[5m]) / (rate(neo_storage_read_cache_hits_total[5m]) + rate(neo_storage_read_cache_misses_total[5m]))",
+          "legendFormat": "block read cache"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(neo_state_root_node_cache_hits_total[5m]) / (rate(neo_state_root_node_cache_hits_total[5m]) + rate(neo_state_root_node_cache_misses_total[5m]))",
+          "legendFormat": "state-root node cache"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Read cache traffic",
+      "description": "Lookups per second: served, missed, evicted, admitted and dropped before a lookup by the bloom filter.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "min": 0 } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "rate(neo_storage_read_cache_hits_total[5m])", "legendFormat": "hits" },
+        { "refId": "B", "expr": "rate(neo_storage_read_cache_misses_total[5m])", "legendFormat": "misses" },
+        { "refId": "C", "expr": "rate(neo_storage_read_cache_evictions_total[5m])", "legendFormat": "evictions" },
+        { "refId": "D", "expr": "rate(neo_storage_read_cache_admissions_total[5m])", "legendFormat": "admissions" },
+        { "refId": "E", "expr": "rate(neo_storage_read_cache_bloom_negatives_total[5m])", "legendFormat": "bloom negatives" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Resident entries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_storage_read_cache_entries", "legendFormat": "read cache entries" },
+        { "refId": "B", "expr": "neo_state_root_node_cache_entries", "legendFormat": "state-root node entries" },
+        { "refId": "C", "expr": "neo_state_root_node_cache_capacity", "legendFormat": "state-root capacity" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Prefetch",
+      "description": "Values offered by prefetch per second and how many of those went on to serve a hit.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "min": 0 } },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "rate(neo_storage_read_cache_prefetches_total[5m])", "legendFormat": "prefetches" },
+        { "refId": "B", "expr": "rate(neo_storage_read_cache_prefetch_hits_total[5m])", "legendFormat": "prefetch hits" },
+        { "refId": "C", "expr": "rate(neo_storage_read_cache_prefetch_stale_skips_total[5m])", "legendFormat": "stale skips" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Warm state root",
+      "description": "Resolved nodes retained for the warm state root.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 12 },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes", "min": 0 },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "nodes" },
+            "properties": [{ "id": "unit", "value": "short" }]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "refId": "A", "expr": "neo_state_root_warm_root_nodes", "legendFormat": "nodes" },
+        { "refId": "B", "expr": "neo_state_root_warm_root_bytes", "legendFormat": "bytes" }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["neo", "performance", "cache"],
+  "templating": { "list": [] },
+  "time": { "from": "now-3h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Neo-RS Cache Performance",
+  "uid": "neo-rs-cache",
+  "version": 1,
+  "weekStart": ""
 }

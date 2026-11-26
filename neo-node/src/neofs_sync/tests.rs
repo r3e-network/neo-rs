@@ -1,0 +1,195 @@
+//! Unit tests for the NeoFS archive block sync.
+
+use super::{decode_block_object, index_objects, validate_config};
+use crate::config::NeoFsSyncSection;
+use neo_fs::grpc::{NeoFsObject, SearchResultItem};
+use neo_fs::{ContainerId, ObjectId};
+use neo_io::{BinaryWriter, Serializable};
+use neo_primitives::{UInt160, UInt256};
+use neo_protocol::payloads::block::Block;
+
+/// The SDK container vector (shared with the crate's identifier tests).
+const CONTAINER_ID: &str = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc";
+
+fn settings_with(addresses: &[&str], container_id: &str) -> NeoFsSyncSection {
+    NeoFsSyncSection {
+        addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
+        container_id: container_id.to_string(),
+        ..NeoFsSyncSection::default()
+    }
+}
+
+#[test]
+fn default_section_is_rejected_for_missing_addresses() {
+    let error = validate_config(&NeoFsSyncSection::default())
+        .expect_err("the default section must not be usable");
+    assert!(error.to_string().contains("addresses"), "{error}");
+}
+
+#[test]
+fn empty_container_id_is_rejected() {
+    let settings = settings_with(&["grpc://node1.frostfs.info:8080"], "");
+    let error = validate_config(&settings).expect_err("a missing container must be rejected");
+    assert!(error.to_string().contains("container_id"), "{error}");
+}
+
+#[test]
+fn invalid_container_id_is_rejected_with_sdk_wording() {
+    let settings = settings_with(&["grpc://node1.frostfs.info:8080"], "0notbase58");
+    let error = validate_config(&settings).expect_err("a non-base58 container must be rejected");
+    assert!(error.to_string().contains("decode base58:"), "{error}");
+}
+
+#[test]
+fn wrong_length_container_id_is_rejected() {
+    // Valid base58, 31 bytes (30 leading `1`s + `2`): SDK length error.
+    let settings = settings_with(
+        &["grpc://node1.frostfs.info:8080"],
+        "1111111111111111111111111111112",
+    );
+    let error = validate_config(&settings).expect_err("a wrong-length container must be rejected");
+    assert!(error.to_string().contains("invalid length 31"), "{error}");
+}
+
+#[test]
+fn zero_workers_is_rejected() {
+    let settings = NeoFsSyncSection {
+        workers: 0,
+        ..settings_with(&["grpc://node1.frostfs.info:8080"], CONTAINER_ID)
+    };
+    let error = validate_config(&settings).expect_err("a zero worker count must be rejected");
+    assert!(error.to_string().contains("workers"), "{error}");
+}
+
+#[test]
+fn valid_section_parses_the_container_id() {
+    let settings = settings_with(&["grpc://node1.frostfs.info:8080"], CONTAINER_ID);
+    let container = validate_config(&settings).expect("a complete section must validate");
+    assert_eq!(container.to_base58(), CONTAINER_ID);
+    assert_eq!(settings.block_attribute, "Block");
+    assert_eq!(settings.workers, 8);
+    assert_eq!(settings.search_page_size, 1000);
+    assert_eq!(settings.stop_at, 0);
+}
+
+#[test]
+fn section_deserializes_from_toml_and_rejects_unknown_fields() {
+    let section: NeoFsSyncSection = toml::from_str(
+        "enabled = true\n\
+         addresses = [\"grpc://node1.frostfs.info:8080\"]\n\
+         container_id = \"C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc\"\n\
+         block_attribute = \"Block\"\n\
+         workers = 4\n\
+         search_page_size = 500\n\
+         stop_at = 1000000\n",
+    )
+    .expect("a complete section must deserialize");
+    assert!(section.enabled);
+    assert_eq!(section.workers, 4);
+    assert_eq!(section.search_page_size, 500);
+    assert_eq!(section.stop_at, 1_000_000);
+
+    let error = toml::from_str::<NeoFsSyncSection>("bogus_field = 1\n")
+        .expect_err("unknown fields must be rejected");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+fn search_row(attribute: &str) -> SearchResultItem {
+    SearchResultItem {
+        id: ObjectId::from_raw(&[0xAA; 32]).expect("32-byte id"),
+        attributes: vec![attribute.to_string()],
+    }
+}
+
+#[test]
+fn index_objects_skips_stale_and_unparsable_rows() {
+    let page = vec![
+        search_row("40"),        // stale: below the start height
+        search_row("41"),        // kept
+        search_row("not-a-num"), // unparsable attribute: skipped
+        search_row("45"),        // above stop_at = 44: skipped
+    ];
+    let targets = index_objects(page, 41, 44);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].0, 41);
+}
+
+#[test]
+fn index_objects_caps_the_range_at_stop_at() {
+    let page = vec![search_row("41"), search_row("42"), search_row("43")];
+    let targets = index_objects(page, 41, 42);
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.iter().map(|(index, _)| *index).max(), Some(42));
+}
+
+#[test]
+fn index_objects_without_stop_at_keeps_everything_above_the_tip() {
+    let page = vec![search_row("100"), search_row("9999999")];
+    let targets = index_objects(page, 100, 0);
+    assert_eq!(targets.len(), 2);
+}
+
+fn serialized_block(index: u32, prev_hash: [u8; 32]) -> Vec<u8> {
+    let mut block = Block::new();
+    block.header.set_index(index);
+    block
+        .header
+        .set_prev_hash(UInt256::from_bytes(&prev_hash).expect("32-byte hash"));
+    block.header.set_merkle_root(UInt256::default());
+    block.header.set_next_consensus(UInt160::default());
+    let mut writer = BinaryWriter::new();
+    block.serialize(&mut writer).expect("serialize test block");
+    writer.into_bytes()
+}
+
+#[test]
+fn decodes_a_serialized_block_payload() {
+    let object = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: serialized_block(17, [0x11; 32]),
+    };
+    let decoded = decode_block_object(&object).expect("a serialized block must decode");
+    assert_eq!(decoded.index(), 17);
+    assert_eq!(
+        *decoded.prev_hash(),
+        UInt256::from_bytes(&[0x11; 32]).expect("32-byte hash")
+    );
+}
+
+#[test]
+fn decodes_a_block_payload_with_transactions() {
+    let object = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: serialized_block(0, [0x00; 32]),
+    };
+    let decoded = decode_block_object(&object).expect("a serialized block must decode");
+    assert_eq!(decoded.index(), 0);
+    assert!(decoded.transactions.is_empty());
+}
+
+#[test]
+fn rejects_a_garbage_payload() {
+    let object = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: vec![0xFF; 8],
+    };
+    let error = decode_block_object(&object).expect_err("garbage must not decode");
+    assert!(
+        error.to_string().contains("not a serialized block"),
+        "{error}"
+    );
+}
+
+#[test]
+fn container_ids_round_trip_through_the_section() {
+    let settings = settings_with(&["grpc://node1.frostfs.info:8080"], CONTAINER_ID);
+    let container = validate_config(&settings).expect("valid section");
+    let reparsed = ContainerId::from_base58(&container.to_base58()).expect("canonical base58 form");
+    assert_eq!(container, reparsed);
+}

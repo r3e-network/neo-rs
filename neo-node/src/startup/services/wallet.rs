@@ -118,9 +118,19 @@ pub(crate) fn resolve_wallet_config(
             .path
             .clone()
             .ok_or_else(|| anyhow::anyhow!("unlock_wallet.path must be set when enabled"))?;
-        let password =
-            node_config.unlock_wallet.password.clone().ok_or_else(|| {
-                anyhow::anyhow!("unlock_wallet.password must be set when enabled")
+        // The profile never stores the password for admin-console-attached
+        // wallets; operators supply it per boot via --wallet-password /
+        // NEO_WALLET_PASSWORD instead of persisting a secret to disk.
+        let password = node_config
+            .unlock_wallet
+            .password
+            .clone()
+            .or_else(|| cli.wallet_password.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unlock_wallet.password must be set when enabled (or provided \
+                     via --wallet-password / NEO_WALLET_PASSWORD)"
+                )
             })?;
         return Ok(Some((PathBuf::from(path), password)));
     }

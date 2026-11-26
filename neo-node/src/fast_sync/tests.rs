@@ -1,0 +1,360 @@
+//! Unit tests for the NGD data-package fast sync.
+
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use super::{
+    NgdCatalog, NgdNetworkPackages, download_attempt, download_package, extract_acc, file_md5_hex,
+    ngd_network_key, remove_package_files,
+};
+use md5::{Digest, Md5};
+use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use tempfile::TempDir;
+
+/// A minimal single-shot HTTP server speaking just enough of the protocol for
+/// the download tests: GET, optional `Range`, then 200/206/416 with
+/// `Content-Length`.
+///
+/// The thread serves `requests` connections and exits, so the tests never need
+/// to tear it down.
+struct TestHttpServer {
+    url: String,
+}
+
+impl TestHttpServer {
+    /// Serves `body`; a `Range: bytes=N-` request gets a 206 tail when
+    /// satisfiable and 416 otherwise.
+    fn serve(body: Arc<Vec<u8>>, requests: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(requests) {
+                let mut stream = stream;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read until end of the request head (GETs carry no body).
+                loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let range_start = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .and_then(|value| value.split('-').next())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+
+                let (status, served_from) = match range_start {
+                    Some(start) if start >= body.len() as u64 => ("416 Range Not Satisfiable", 0),
+                    Some(start) => ("206 Partial Content", start as usize),
+                    None => ("200 OK", 0),
+                };
+                let served = &body[served_from..];
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\
+                     Content-Range: bytes {}-{}/{}\r\n\r\n",
+                    served.len(),
+                    served_from,
+                    body.len().saturating_sub(1),
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(served);
+                let _ = stream.flush();
+                // Give the client a moment to read before the socket closes.
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/package.zip"),
+        }
+    }
+}
+
+fn md5_hex(bytes: &[u8]) -> String {
+    hex::encode(Md5::digest(bytes))
+}
+
+fn sample_catalog() -> NgdCatalog {
+    serde_json::from_value(serde_json::json!({
+        // Legacy N2 entry: must be ignored by the parser.
+        "mainnet": { "full": { "path": "legacy.zip", "md5": "OLD", "start": 0, "end": 9 } },
+        "n3mainnet": {
+            "full": {
+                "path": "https://sync.ngd.network/mainnet/full.zip",
+                "md5": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "start": 0,
+                "end": 10_000
+            },
+            "increment": [
+                {
+                    "path": "https://sync.ngd.network/mainnet/inc1.zip",
+                    "md5": "11111111111111111111111111111111",
+                    "start": 9_000,
+                    "end": 10_000
+                },
+                {
+                    "path": "https://sync.ngd.network/mainnet/inc2.zip",
+                    "md5": "22222222222222222222222222222222",
+                    "start": 9_500,
+                    "end": 10_000
+                }
+            ]
+        }
+    }))
+    .expect("sample catalog parses")
+}
+
+fn packages() -> NgdNetworkPackages {
+    let catalog = sample_catalog();
+    catalog
+        .network("n3mainnet")
+        .expect("mainnet packages")
+        .clone()
+}
+
+#[test]
+fn catalog_parses_live_shape_and_ignores_legacy_networks() {
+    let catalog = sample_catalog();
+    assert!(catalog.network("mainnet").is_none());
+    assert!(catalog.network("n3mainnet").is_some());
+    assert!(catalog.network("n3testnet").is_none());
+}
+
+#[test]
+fn catalog_requires_no_n3_networks() {
+    // An empty document (or one that only carries N2 packages) parses fine;
+    // the fast sync then fails closed with "no packages".
+    let catalog: NgdCatalog = serde_json::from_str("{}").expect("empty catalog parses");
+    assert!(catalog.network("n3mainnet").is_none());
+}
+
+#[test]
+fn tip_reports_highest_package_end() {
+    assert_eq!(packages().tip(), 10_000);
+}
+
+#[test]
+fn select_prefers_the_largest_fitting_increment() {
+    let packages = packages();
+    // Both increments cover 9_600; the one starting later is the smaller payload.
+    let selected = packages.select(9_600).expect("increment fits");
+    assert_eq!(selected.start, 9_500);
+    // Only the first increment covers 9_200.
+    assert_eq!(packages.select(9_200).expect("increment fits").start, 9_000);
+}
+
+#[test]
+fn select_falls_back_to_the_full_archive() {
+    let packages = packages();
+    // Fresh chain: no increment starts at or below height 0.
+    let selected = packages.select(0).expect("full archive fits");
+    assert_eq!(selected.start, 0);
+    assert_eq!(selected.path, "https://sync.ngd.network/mainnet/full.zip");
+}
+
+#[test]
+fn select_skips_unusable_increments() {
+    let mut catalog = sample_catalog();
+    let packages = catalog.n3mainnet.as_mut().expect("mainnet packages");
+    // Missing MD5: unusable, so the earlier increment stays the pick at 9_600.
+    packages.increment[1].md5 = String::new();
+    assert_eq!(packages.select(9_600).expect("increment fits").start, 9_000);
+}
+
+#[test]
+fn select_rejects_unusable_full_archive() {
+    let mut catalog = sample_catalog();
+    let packages = catalog.n3mainnet.as_mut().expect("mainnet packages");
+    packages.full.md5 = String::new();
+    // No increment covers height 0, and the full archive is unusable.
+    assert!(packages.select(0).is_none());
+}
+
+#[test]
+fn ngd_network_key_maps_magics() {
+    assert_eq!(ngd_network_key(MAINNET_MAGIC).unwrap(), "n3mainnet");
+    assert_eq!(ngd_network_key(TESTNET_MAGIC).unwrap(), "n3testnet");
+    assert!(ngd_network_key(0xdeadbeef).is_err());
+}
+
+#[test]
+fn file_md5_hex_matches_known_digest() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("hello.bin");
+    std::fs::write(&path, b"hello").expect("write fixture");
+    assert_eq!(
+        file_md5_hex(&path).unwrap(),
+        "5d41402abc4b2a76b9719d911017c592"
+    );
+}
+
+#[test]
+fn file_md5_hex_streams_large_files() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("large.bin");
+    // Larger than one MD5_CHUNK to exercise the streaming loop.
+    let payload = vec![0xa5u8; 5 * 1024 * 1024];
+    std::fs::write(&path, &payload).expect("write fixture");
+    let expected = md5_hex(&payload);
+    assert_eq!(file_md5_hex(&path).unwrap(), expected);
+}
+
+fn write_package_zip(dir: &Path, acc_bytes: &[u8]) -> std::path::PathBuf {
+    let zip_path = dir.join("package.zip");
+    let file = std::fs::File::create(&zip_path).expect("create zip");
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    // The NGD archives nest the payload; extraction must flatten it.
+    writer
+        .start_file("chain/data.acc", options)
+        .expect("start acc entry");
+    writer.write_all(acc_bytes).expect("write acc entry");
+    writer
+        .start_file("chain/README.txt", options)
+        .expect("start txt");
+    writer.write_all(b"readme").expect("write txt entry");
+    writer.finish().expect("finish zip");
+    zip_path
+}
+
+#[test]
+fn extract_acc_flattens_nested_entries() {
+    let dir = TempDir::new().expect("temp dir");
+    let zip_path = write_package_zip(dir.path(), b"acc payload");
+    let acc_path = extract_acc(&zip_path, dir.path()).expect("extract");
+    // The directory components of the archive entry are dropped.
+    assert_eq!(acc_path, dir.path().join("data.acc"));
+    let extracted = std::fs::read(&acc_path).expect("read extracted acc");
+    assert_eq!(extracted, b"acc payload");
+}
+
+#[test]
+fn extract_acc_rejects_archives_without_payload() {
+    let dir = TempDir::new().expect("temp dir");
+    let zip_path = dir.path().join("no-acc.zip");
+    let file = std::fs::File::create(&zip_path).expect("create zip");
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .start_file("README.txt", zip::write::SimpleFileOptions::default())
+        .expect("start entry");
+    writer.write_all(b"readme").expect("write entry");
+    writer.finish().expect("finish zip");
+    assert!(extract_acc(&zip_path, dir.path()).is_err());
+}
+
+#[test]
+fn remove_package_files_also_removes_the_offset_index() {
+    let dir = TempDir::new().expect("temp dir");
+    let zip_path = dir.path().join("package.zip");
+    let acc_path = dir.path().join("data.acc");
+    let offsets_path = dir.path().join("data.acc.offsets");
+    std::fs::write(&zip_path, b"zip").expect("write zip");
+    std::fs::write(&acc_path, b"acc").expect("write acc");
+    std::fs::write(&offsets_path, b"offsets").expect("write offsets");
+    remove_package_files(&zip_path, &acc_path);
+    assert!(!zip_path.exists());
+    assert!(!acc_path.exists());
+    assert!(!offsets_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_attempt_downloads_and_verifies() {
+    let dir = TempDir::new().expect("temp dir");
+    let body = b"0123456789abcdef".to_vec();
+    let digest = md5_hex(&body);
+    let server = TestHttpServer::serve(Arc::new(body.clone()), 1);
+    let dest = dir.path().join("package.zip");
+    let client = reqwest::Client::new();
+
+    download_attempt(&client, &server.url, &dest, &digest)
+        .await
+        .expect("download succeeds");
+    assert_eq!(std::fs::read(&dest).expect("read download"), body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_attempt_resumes_partial_files() {
+    let dir = TempDir::new().expect("temp dir");
+    let body: Vec<u8> = (0..64u8).cycle().take(4096).collect();
+    let digest = md5_hex(&body);
+    let server = TestHttpServer::serve(Arc::new(body.clone()), 1);
+    let dest = dir.path().join("package.zip");
+    // A partial file from an interrupted attempt: the first 1 KiB.
+    std::fs::write(&dest, &body[..1024]).expect("write partial");
+    let client = reqwest::Client::new();
+
+    download_attempt(&client, &server.url, &dest, &digest)
+        .await
+        .expect("resumed download succeeds");
+    assert_eq!(std::fs::read(&dest).expect("read download"), body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_attempt_deletes_corrupt_downloads() {
+    let dir = TempDir::new().expect("temp dir");
+    let server = TestHttpServer::serve(Arc::new(b"corrupt payload".to_vec()), 1);
+    let dest = dir.path().join("package.zip");
+    let client = reqwest::Client::new();
+
+    let error = download_attempt(
+        &client,
+        &server.url,
+        &dest,
+        "00000000000000000000000000000000",
+    )
+    .await
+    .expect_err("MD5 mismatch fails");
+    assert!(error.to_string().contains("MD5 mismatch"));
+    // A complete-but-corrupt file must not be kept for a (pointless) resume.
+    assert!(!dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_attempt_discards_file_on_unsatisfiable_range() {
+    let dir = TempDir::new().expect("temp dir");
+    let body = b"tiny".to_vec();
+    let server = TestHttpServer::serve(Arc::new(body), 1);
+    let dest = dir.path().join("package.zip");
+    // A stale partial file longer than the server's body: 416 territory.
+    std::fs::write(&dest, vec![0u8; 1024]).expect("write stale partial");
+    let client = reqwest::Client::new();
+
+    let error = download_attempt(
+        &client,
+        &server.url,
+        &dest,
+        "00000000000000000000000000000000",
+    )
+    .await
+    .expect_err("416 fails");
+    assert!(error.to_string().contains("range not satisfiable"));
+    assert!(!dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_package_reuses_verified_files_without_network() {
+    let dir = TempDir::new().expect("temp dir");
+    let body = b"verified package".to_vec();
+    let digest = md5_hex(&body);
+    let dest = dir.path().join("package.zip");
+    std::fs::write(&dest, &body).expect("write verified file");
+
+    // The URL never needs to resolve: an already-verified file short-circuits.
+    download_package("http://127.0.0.1:1/unreachable", &dest, &digest)
+        .await
+        .expect("verified file reused");
+    assert_eq!(std::fs::read(&dest).expect("read reused file"), body);
+}

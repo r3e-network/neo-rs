@@ -1,5 +1,13 @@
 # Account Prefetch Cache (Solana-Inspired)
 
+> **Status: design proposal, not implemented.** This repository contains no
+> `AccountPrefetchCache`, no `prefetch` cargo feature and no
+> `ENABLE_ACCOUNT_PREFETCH` variable; the build commands, tests, log lines and
+> `prefetch_*` metrics below do not exist. The hit rates and latency figures
+> are estimates from the proposal, not measurements of this node. The caches
+> the node does ship are documented in `docs/METRICS.md` ("Storage
+> acceleration").
+
 ## Overview
 
 This document describes the **Account Prefetch Cache** implementation - a high-performance cache layer inspired by Solana's Sealevel runtime that pre-fetches native contract account states before transaction execution, achieving **-10-15% latency reduction** according to Brian's research.

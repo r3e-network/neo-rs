@@ -41,6 +41,10 @@ pub struct RuntimeInner {
     pub peer_observed_at_unix_ms: AtomicU64,
     pub sampling_interval_ms: AtomicU64,
     pub sampling_changed: Notify,
+    /// Whether an enabled runtime also started with a configured model
+    /// provider. Purely informational for operator status reporting; the
+    /// provider itself stays on the scheduled worker path.
+    pub model_provider_configured: bool,
 }
 
 #[doc(hidden)]
@@ -179,6 +183,7 @@ impl AiAgentRuntime {
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 sampling_interval_ms: AtomicU64::new(section.sampling_interval_ms),
+                model_provider_configured: config.enabled && section.model_provider.is_some(),
                 config,
                 host,
                 evidence_ingress,

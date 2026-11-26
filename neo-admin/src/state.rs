@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
+// Re-exported for the action type below so embedders need no direct serde_json import.
+pub use serde_json::Value as JsonValue;
+
 /// How old the dynamic snapshot may be before the API reports it stale.
 pub const SNAPSHOT_STALE_AFTER_SECS: u64 = 10;
 
@@ -28,6 +31,13 @@ pub struct AdminServerConfig {
     /// token is then generated at server construction and must be surfaced to
     /// the operator by the embedder).
     pub token: Option<Zeroizing<String>>,
+    /// Reverse proxy every request must come through. `None` trusts the TCP
+    /// peer address.
+    ///
+    /// Set this when a TLS terminating proxy fronts the console: otherwise
+    /// all of its clients share one throttling window and a single attacker
+    /// can hold the operator out of it.
+    pub trusted_proxy: Option<std::net::IpAddr>,
 }
 
 /// Static token requirements enforced by [`validate_admin_config`].
@@ -46,6 +56,13 @@ pub fn validate_admin_config(config: &AdminServerConfig) -> Result<(), crate::Ad
     if !config.bind.is_loopback() && config.token.is_none() {
         return Err(crate::AdminError::InsecureConfiguration(
             "remote admin bind requires NEO_ADMIN_TOKEN".to_string(),
+        ));
+    }
+    if let Some(proxy) = config.trusted_proxy
+        && proxy.is_unspecified()
+    {
+        return Err(crate::AdminError::InsecureConfiguration(
+            "trusted proxy must be a single address, not an unspecified one".to_string(),
         ));
     }
     if let Some(token) = config.token.as_deref()
@@ -74,6 +91,50 @@ pub type LogsSource = Arc<dyn Fn() -> LogsReport + Send + Sync>;
 /// Prometheus exposition passthrough, refreshed on every request.
 pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// Embedder-shaped JSON report (node roles, monitoring, AI agent), refreshed
+/// on every request. The console stays node-agnostic: it only renders what
+/// the embedder serializes here.
+pub type JsonSource = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+
+/// One write-capable operator action invoked over HTTP.
+///
+/// Receives the request body as JSON and returns action-specific JSON data or
+/// a user-facing error string (rendered as HTTP 400). Actions run on the
+/// blocking pool; the embedder owns every node-specific side effect.
+pub type AdminAction = Arc<dyn Fn(JsonValue) -> Result<JsonValue, String> + Send + Sync>;
+
+/// Write-capable operator actions the embedder may expose. Every entry is
+/// optional: an embedder that does not support an action leaves it `None` and
+/// the corresponding endpoint answers 503 instead of fabricating success.
+#[derive(Clone, Default)]
+pub struct AdminActions {
+    /// Create a NEP-6 wallet file with a freshly generated key:
+    /// `{ "path", "password", "name"? }`.
+    pub create_wallet: Option<AdminAction>,
+    /// Open an existing wallet and list its accounts (password check):
+    /// `{ "path", "password" }`.
+    pub open_wallet: Option<AdminAction>,
+    /// Point `[unlock_wallet]` in the profile at a wallet file:
+    /// `{ "path" }`. Never writes a password.
+    pub attach_node_wallet: Option<AdminAction>,
+    /// Generate fresh RPC credentials into `rpc.rpc_user` / `rpc.rpc_pass`
+    /// (and enable `rpc.auth_enabled`): `{}`. Returns the new credentials once.
+    pub rotate_rpc_credentials: Option<AdminAction>,
+    /// Generate a `[signer_service]` section bound to a wallet account:
+    /// `{ "path", "password", "purposes": [..], "state_path"? }`.
+    pub configure_signer_service: Option<AdminAction>,
+    /// Write one node role's fields into the matching TOML section:
+    /// `{ "role": "oracle" | "consensus" | "state_service" | "rpc" |
+    /// "signer_service" | "ai_agent", ...fields }`.
+    pub configure_role: Option<AdminAction>,
+    /// Write `[telemetry.metrics]` and the non-secret Better Stack fields:
+    /// `{ "metrics": {...}?, "betterstack": {...}? }`.
+    pub configure_telemetry: Option<AdminAction>,
+    /// Run one deterministic on-demand AI diagnosis: `{}`. Returns the
+    /// report; no restart is required.
+    pub diagnose_ai_agent: Option<AdminAction>,
+}
+
 /// Where the console reads the profile file it edits.
 #[derive(Clone)]
 pub struct ConfigSource {
@@ -101,6 +162,15 @@ pub struct AdminSources {
     pub logs: Option<LogsSource>,
     /// Optional Prometheus exposition.
     pub metrics: Option<MetricsSource>,
+    /// Optional node roles report (per-role live + configured state).
+    pub roles: Option<JsonSource>,
+    /// Optional monitoring report (telemetry metrics + Better Stack status).
+    pub monitoring: Option<JsonSource>,
+    /// Optional AI agent report (status snapshot, config, audit tail).
+    pub ai_agent: Option<JsonSource>,
+    /// Write-capable operator actions (wallet management, credential
+    /// rotation, signer service configuration).
+    pub actions: AdminActions,
 }
 
 /// Shared, lock-protected snapshot the embedder updates once per second.

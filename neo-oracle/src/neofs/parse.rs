@@ -80,3 +80,30 @@ fn validate_neofs_id(value: &str, kind: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Fallback for the neo-go `neofs:` URI dialect, served by the ported
+/// `neo-fs` crate (`parseNeoFSURL` plus the `GetWithClient` command
+/// dispatch). The C#-parity parser above covers the URLs C# oracle nodes
+/// produce; neo-go additionally accepts a few forms (e.g. the
+/// trailing-slash payload request `neofs:<cid>/<oid>/`), treats the
+/// opaque part raw (no percent-decoding of ranges) and applies full
+/// `net/url` handling to query and fragment, so requests produced by
+/// neo-go nodes must resolve through its dialect too.
+pub(super) fn parse_neofs_request_neogo(url: &str) -> Result<NeoFsRequest, String> {
+    let parsed = neo_fs::parse_neofs_uri(url).map_err(|err| err.to_string())?;
+    let command = match neo_fs::resolve_command(&parsed.rest).map_err(|err| err.to_string())? {
+        neo_fs::UriCommand::Payload => NeoFsCommand::Payload,
+        neo_fs::UriCommand::Header => NeoFsCommand::Header,
+        neo_fs::UriCommand::Range { offset, length } => {
+            NeoFsCommand::Range(NeoFsRange { offset, length })
+        }
+        neo_fs::UriCommand::Hash { range } => {
+            NeoFsCommand::Hash(range.map(|(offset, length)| NeoFsRange { offset, length }))
+        }
+    };
+    Ok(NeoFsRequest {
+        container: parsed.address.container.to_base58(),
+        object: parsed.address.object.to_base58(),
+        command,
+    })
+}

@@ -3,11 +3,11 @@
 use crate::error::CryptoError;
 use crate::{Crypto, CryptoResult, ECCurve, ECPoint, HashAlgorithm};
 use core::convert::TryFrom;
+use ed25519_dalek::Signer as _;
 use ed25519_dalek::{
     Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
     VerifyingKey as Ed25519VerifyingKey,
 };
-use ed25519_dalek::{Signer as _, Verifier as _};
 use k256::elliptic_curve::PrimeField as K256PrimeField;
 use k256::elliptic_curve::group::prime::PrimeCurveAffine;
 use k256::elliptic_curve::ops::MulByGenerator;
@@ -26,6 +26,7 @@ use p256::{
         Signature, SigningKey, VerifyingKey,
         signature::hazmat::{PrehashSigner, PrehashVerifier},
     },
+    elliptic_curve::sec1::ToEncodedPoint,
 };
 use rand::{RngCore, rngs::OsRng};
 use secp256k1::{
@@ -380,21 +381,50 @@ impl Secp256r1Crypto {
         Ok(signature.to_bytes().into())
     }
 
+    /// Signs a 32-byte message prehash with secp256r1 without low-S
+    /// normalization, producing the raw RFC 6979 signature bytes.
+    ///
+    /// NeoFS deterministic signatures (nspcc `ECDSA_DETERMINISTIC_SHA256`,
+    /// scheme 2) are carried as the raw `r||s` bytes of the RFC 6979
+    /// signature — matching nspcc-dev/rfc6979 + neo-go's
+    /// `keys.PrivateKey.SignHash`, which do not normalize `s`.
+    pub fn sign_prehash_raw(
+        message_digest: &[u8; 32],
+        private_key: &[u8; 32],
+    ) -> CryptoResult<[u8; 64]> {
+        let signing_key = SigningKey::try_from(private_key.as_slice())
+            .map_err(|e| CryptoError::invalid_key(format!("Invalid private key: {e}")))?;
+        let signature: Signature = signing_key
+            .sign_prehash(message_digest)
+            .map_err(|e| CryptoError::invalid_signature(format!("Failed to sign: {e}")))?;
+        Ok(signature.to_bytes().into())
+    }
+
     /// Verifies a secp256r1 signature.
     ///
-    /// `message` is hashed with SHA-256 internally (matches the p256 crate
-    /// DigestVerifier trait). For Neo N3 protocol paths where the caller has
-    /// already produced a 32-byte SHA-256 digest, prefer [`verify_prehash`]
-    /// to avoid a second SHA-256 pass.
+    /// The key is decoded and checked with the same SEC1 decoder the rest of
+    /// this module uses, so an unusable key is still reported as an error and
+    /// not as a mere mismatch. The signature itself is checked by `ring`, which
+    /// needs the message rather than its digest: it hashes with SHA-256
+    /// internally, exactly like the p256 crate `DigestVerifier` trait.
+    ///
+    /// This and [`Self::verify_prehash`] accept the same `(message, signature,
+    /// key)` triples; `verify_prehash` is kept for callers that only hold a
+    /// digest.
     pub fn verify(message: &[u8], signature: &[u8; 64], public_key: &[u8]) -> CryptoResult<bool> {
         let public_key = P256PublicKey::from_sec1_bytes(public_key)
             .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-        let verifying_key = VerifyingKey::from(public_key);
+        // `ring` only reads uncompressed SEC1 points.
+        let encoded_point = ToEncodedPoint::to_encoded_point(&public_key, false);
 
         let signature = Signature::try_from(signature.as_slice())
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
 
-        Ok(verifying_key.verify(message, &signature).is_ok())
+        let key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            encoded_point.as_bytes(),
+        );
+        Ok(key.verify(message, &signature.to_bytes()).is_ok())
     }
 
     /// Verifies a secp256r1 signature over a 32-byte message prehash.
@@ -402,6 +432,10 @@ impl Secp256r1Crypto {
     /// This matches Neo N3 C# `ECDsa.VerifyHash` semantics: the caller is
     /// responsible for hashing the payload with SHA-256 before calling this
     /// function.  No additional hashing is performed internally.
+    ///
+    /// Callers that hold the message itself should prefer [`Self::verify`],
+    /// whose verifier checks the same signatures in about a quarter of the
+    /// time.
     pub fn verify_prehash(
         message_digest: &[u8; 32],
         signature: &[u8; 64],

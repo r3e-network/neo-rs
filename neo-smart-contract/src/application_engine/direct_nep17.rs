@@ -24,30 +24,60 @@ const NATIVE_METHOD_ENTRY_INSTRUCTIONS: u64 = 3;
 /// price can be reproduced from this constant.
 const TEMPLATE_PACKED_ITEMS: i32 = 4;
 
+/// The first engine-side eligibility gate that declined one parsed transfer.
+///
+/// The gates run in the order defined by `direct_transfer_decline_reason`, and
+/// every reason is a deliberate canonical fallback rather than an error: the
+/// canonical VM stays responsible for the outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectTransferDeclineReason {
+    /// The engine or invocation state cannot host a direct dispatch.
+    EngineState,
+    /// The target is not an active `NeoToken`/`GasToken` native contract.
+    NativeUnavailable,
+    /// A participant is a contract, or the snapshot could not prove it is a
+    /// plain account.
+    ParticipantKind,
+    /// A Faun fixed-fee whitelisting conflicts with direct dispatch.
+    FixedFeeWhitelist,
+    /// The remaining instruction budget cannot cover the entry template.
+    InstructionBudget,
+}
+
 impl ApplicationEngine {
     /// Returns whether direct native dispatch is applicable without changing
     /// storage or execution state. Any uncertainty selects the canonical VM.
     pub fn can_execute_direct_nep17_transfer(&mut self, params: &TransferParams) -> bool {
+        self.direct_transfer_decline_reason(params).is_none()
+    }
+
+    /// Returns the first engine-side eligibility check that declines `params`,
+    /// or `None` when direct native dispatch may run. Any uncertainty selects
+    /// the canonical VM, so the decline reasons are informational only.
+    pub fn direct_transfer_decline_reason(
+        &mut self,
+        params: &TransferParams,
+    ) -> Option<DirectTransferDeclineReason> {
         if self.state() != VMState::BREAK || self.vm_engine.engine().invocation_stack().len() != 1 {
-            return false;
+            return Some(DirectTransferDeclineReason::EngineState);
         }
-        let Ok(contract_hash) = UInt160::from_bytes(&params.contract_hash) else {
-            return false;
-        };
-        let Ok(sender) = UInt160::from_bytes(&params.from) else {
-            return false;
-        };
-        let Ok(recipient) = UInt160::from_bytes(&params.to) else {
-            return false;
+        let (Ok(contract_hash), Ok(sender), Ok(recipient)) = (
+            UInt160::from_bytes(&params.contract_hash),
+            UInt160::from_bytes(&params.from),
+            UInt160::from_bytes(&params.to),
+        ) else {
+            // The strict parser only emits 20-byte identities; malformed
+            // identities mean the engine state is unusable, so stay canonical.
+            return Some(DirectTransferDeclineReason::EngineState);
         };
         let block_height = self.current_block_index();
         let Some(native) = self.native_registry.get(&contract_hash) else {
-            return false;
+            return Some(DirectTransferDeclineReason::NativeUnavailable);
         };
         if !matches!(native.name(), "NeoToken" | "GasToken")
             || !native.is_active(&self.protocol_settings, block_height)
         {
-            return false;
+            return Some(DirectTransferDeclineReason::NativeUnavailable);
         }
         // Both transfer participants must be plain accounts. A contract
         // recipient can queue onNEP17Payment, and a contract sender can be
@@ -62,7 +92,7 @@ impl ApplicationEngine {
                 self.direct_transfer_contract_participant(participant),
                 Ok(false)
             ) {
-                return false;
+                return Some(DirectTransferDeclineReason::ParticipantKind);
             }
         }
         // Faun fixed-fee whitelisting changes both wrapper and native fees.
@@ -80,14 +110,17 @@ impl ApplicationEngine {
                 Ok(None)
             )
         {
-            return false;
+            return Some(DirectTransferDeclineReason::FixedFeeWhitelist);
         }
         // Canonical execution charges one instruction per entry step plus the
         // native method entry. When the remaining budget cannot cover them the
         // direct path would report a different instruction count, so the
         // canonical interpreter stays responsible for the outcome.
         let required = params.entry_instructions.len() as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
-        self.direct_transfer_instruction_budget() >= required
+        if self.direct_transfer_instruction_budget() < required {
+            return Some(DirectTransferDeclineReason::InstructionBudget);
+        }
+        None
     }
 
     /// Returns whether `hash` takes part in a transfer as a contract.

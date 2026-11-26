@@ -193,8 +193,8 @@ full-feature build is gated by the `node-full` CI job.
 
 ## Prerequisites
 
-- Rust (stable toolchain recommended)
-- RocksDB native library (required by the default storage provider). On Ubuntu/Debian: `sudo apt-get install librocksdb-dev`.
+- Rust 1.100.0 (pinned by `rust-toolchain.toml`; rustup selects it inside the repository)
+- A C++ build toolchain: the `rocksdb` crate compiles RocksDB from source and links it statically, so no system `librocksdb` is needed (the built binary has no `librocksdb` dependency). On Ubuntu/Debian: `sudo apt-get install build-essential clang cmake`; on Windows use the MSVC toolchain with Visual Studio Build Tools.
 
 ## Build
 
@@ -275,10 +275,12 @@ Environment overrides:
 - `NEO_STATE_ROOT` to enable state root calculation/validation (`--state-root`/`--stateroot`)
 - `NEO_STATE_ROOT_PATH` to choose the StateRoot DB path (defaults to `<storage>/StateRoot`)
 - `NEO_STATE_ROOT_FULL_STATE` to keep full historical state (enables old-root proofs; larger DB)
-- `NEO_HEALTH_PORT` to expose `/healthz` on localhost
-- `NEO_HEALTH_MAX_HEADER_LAG` to fail `/healthz` if header lag exceeds the threshold (defaults to 20; set to 0 to disable)
-- `/metrics` is available when the health server is enabled; scrape it with Prometheus.
-- `/readyz` is available when the health server is enabled (same contract as `/healthz`).
+- `NEO_HEALTH_PORT` to expose `/live`, `/healthz`, `/health` and `/metrics` on loopback
+- `NEO_HEALTH_BIND` to bind that listener to another address (loopback only by default; the routes are unauthenticated)
+- `NEO_HEALTH_MAX_HEADER_LAG` to fail `/healthz` if header lag exceeds the threshold (defaults to 300; set to 0 to disable)
+- `/live` is the liveness probe (always 200 while the process runs); `/healthz` (alias `/readyz`) is readiness and answers 503 while the header lag is over the limit.
+- `/metrics` in Prometheus text format is served on the same listener; the same listener is opened by `[telemetry.metrics] enabled = true` in the profile (default port 9090, loopback).
+- A ready-made Prometheus/Alertmanager/Grafana stack lives in `monitoring/` (see [Monitoring](docs/MONITORING.md)).
 
 Hardened RPC preset:
 
@@ -312,11 +314,12 @@ Key environment knobs:
 - `NEO_CONFIG`: custom config path if you bind-mount your own TOML.
 - `NEO_PLUGINS_DIR`: where plugin configs (e.g., RpcServer.json) are written; defaults to `/data/Plugins`.
 - `NEO_BACKEND`: storage backend passed to `--backend` (default `rocksdb` in Docker/compose).
-- `NEO_RPC_PORT`: if set, forces the RPC port (used by the health check). Otherwise the entrypoint will try to read the port from the TOML `[rpc]` section and fall back to network defaults.
+- `NEO_RPC_PORT`: override the RPC port (passed to the node as `--rpc-port`).
 - `NEO_LISTEN_PORT`: override the P2P listen port without editing the TOML.
+- `NEO_HEALTH_PORT` / `NEO_HEALTH_BIND`: port and bind address of the health and metrics listener (8080 and 127.0.0.1 by default). A caller that passes its own `--health-*` flag keeps full control.
 - Containers run as an unprivileged `neo` user with home at `/home/neo`; mount data under `/data` for persistence.
 
-Health checks hit `getversion` on the detected RPC port (parsed from the config when possible; otherwise 20332 for TestNet or 10332 for MainNet). See `docker-compose.yml` for a compose-based setup.
+The image health check probes the liveness route `/live` of the health listener, not the RPC port: RPC may be disabled or require credentials, which would mark a healthy node as unhealthy. See `docker-compose.yml` for a compose-based setup; it publishes the health listener on `127.0.0.1:9090`.
 
 ## Security
 
@@ -337,15 +340,18 @@ make compose-up   # start
 make compose-logs # tail logs
 make compose-down # stop/remove
 make compose-ps   # status
-make compose-monitor # start Grafana (monitoring profile)
 ```
 
-Optional monitoring (Grafana) is behind a compose profile:
+Monitoring (Prometheus, Alertmanager, Grafana) is a separate compose project that scrapes the node at `host.docker.internal:9090`:
 
 ```bash
-docker compose --profile monitoring up -d neo-monitor
-make compose-monitor  # equivalent
+cd monitoring
+GRAFANA_ADMIN_PASSWORD=... docker compose up -d
+# or from the repository root
+GRAFANA_ADMIN_PASSWORD=... make compose-monitor
 ```
+
+Grafana is served on `http://127.0.0.1:3000`, Prometheus on `127.0.0.1:9091` and Alertmanager on `127.0.0.1:9093`; five dashboards and the alert rules are provisioned automatically. See [docs/MONITORING.md](docs/MONITORING.md).
 
 Adjust `.env` or environment variables to switch to mainnet (`NEO_NETWORK=mainnet`), mount your own config (`NEO_CONFIG`), pick a backend (`NEO_BACKEND`), tweak ports, or change the storage location. The compose file also raises `nofile`/`nproc` limits for better production defaults.
 
@@ -407,7 +413,7 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 
 ## Production notes
 
-- Build with `--release` and ensure `librocksdb` is available on the host.
+- Build with `--release` (or the `production` profile). RocksDB is linked statically; the host only needs a C++ toolchain at build time and `libssl3`, `libsnappy`, `liblz4`, `libzstd`, `zlib` and `libbz2` at run time (see the runtime stage of `Dockerfile`).
 - Data directories carry `NETWORK_MAGIC` and `VERSION` markers; start a node only with matching binaries/configs for that path.
 - Read-only storage mode is available for offline checks (`NEO_STORAGE_READONLY=1` + `--check-storage/--check-all`); the node will refuse to start in read-only mode.
 - Point `--storage` and `--config` to durable volumes; back up RocksDB data regularly.

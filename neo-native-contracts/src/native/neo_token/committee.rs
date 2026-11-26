@@ -9,6 +9,28 @@ use super::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
+/// Process-wide decode memoization keyed by the complete current storage value.
+///
+/// The decode is a pure function of the bytes, so no chain identity, height,
+/// balance, or snapshot pointer is retained. It is shared by every `NeoToken`
+/// instance on purpose: `GasToken::on_persist` builds a fresh token for each
+/// block, and a per-instance memo would decompress the whole committee again on
+/// every non-empty block during sync.
+static COMMITTEE_DECODE_CACHE: parking_lot::RwLock<Option<CommitteeDecodeCache>> =
+    parking_lot::RwLock::new(None);
+
+struct CommitteeDecodeCache {
+    encoded: Vec<u8>,
+    committee: Vec<(ECPoint, BigInt)>,
+}
+
+/// Serializes cache inspection under test only: the test threads share the
+/// process-wide entry, so a test that asserts on it holds this lock across the
+/// call and the assertion. Reentrant because the decode path takes it too.
+#[cfg(test)]
+static COMMITTEE_DECODE_CACHE_TEST_LOCK: parking_lot::ReentrantMutex<()> =
+    parking_lot::ReentrantMutex::new(());
+
 fn committee_public_key_from_stack_value(value: &StackValue) -> Result<ECPoint, String> {
     let (StackValue::ByteString(bytes) | StackValue::Buffer(bytes)) = value else {
         return Err("committee entry public key must be byte array".to_string());
@@ -82,9 +104,11 @@ impl NeoToken {
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
         let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        #[cfg(test)]
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
         if let Some(item) = snapshot.try_get(&key) {
             let bytes = item.value_bytes();
-            if let Some(cache) = self.committee_decode_cache.read().as_ref()
+            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
                 && cache.encoded.as_slice() == bytes.as_ref()
             {
                 return Ok(cache.committee.clone());
@@ -94,7 +118,7 @@ impl NeoToken {
                 && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
                 && !values.is_empty()
             {
-                let mut cache = self.committee_decode_cache.write();
+                let mut cache = COMMITTEE_DECODE_CACHE.write();
                 *cache = Some(CommitteeDecodeCache {
                     encoded: bytes.into_owned(),
                     committee: values.clone(),
@@ -181,8 +205,7 @@ impl NeoToken {
 
         let committee_members_count = settings.committee_members_count();
         let turnout_low = &voters_count * BigInt::from(5i64) < BigInt::from(Self::TOTAL_SUPPLY);
-        let profiling =
-            neo_smart_contract::env_flags::env_flag_enabled("NEO_PERSIST_PROFILE", false);
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
 
         if turnout_low {
             let started = profiling.then(std::time::Instant::now);
@@ -282,8 +305,7 @@ impl NeoToken {
             standby_index.insert(pk.as_bytes().to_vec(), index);
         }
 
-        let profiling =
-            neo_smart_contract::env_flags::env_flag_enabled("NEO_PERSIST_PROFILE", false);
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
         let blocked_started = profiling.then(std::time::Instant::now);
         let policy = PolicyContract::new();
         let blocked_accounts = policy.blocked_accounts_snapshot(snapshot);
@@ -451,6 +473,7 @@ mod tests {
 
     #[test]
     fn committee_decode_cache_reuses_identical_bytes_and_invalidates_on_change() {
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
         let settings = ProtocolSettings::mainnet();
         let first = vec![(settings.standby_committee[0].clone(), BigInt::from(11))];
         let second = vec![(settings.standby_committee[1].clone(), BigInt::from(22))];
@@ -466,12 +489,7 @@ mod tests {
             first
         );
         assert_eq!(
-            token
-                .committee_decode_cache
-                .read()
-                .as_ref()
-                .unwrap()
-                .encoded,
+            COMMITTEE_DECODE_CACHE.read().as_ref().unwrap().encoded,
             first_encoded
         );
         assert_eq!(
@@ -489,18 +507,50 @@ mod tests {
             second
         );
         assert_eq!(
-            token
-                .committee_decode_cache
-                .read()
-                .as_ref()
-                .unwrap()
-                .encoded,
+            COMMITTEE_DECODE_CACHE.read().as_ref().unwrap().encoded,
             second_encoded
         );
     }
 
     #[test]
+    fn committee_decode_cache_is_shared_across_token_instances() {
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        let settings = ProtocolSettings::mainnet();
+        let committee = settings
+            .standby_committee
+            .iter()
+            .take(settings.committee_members_count())
+            .cloned()
+            .map(|pk| (pk, BigInt::from(7)))
+            .collect::<Vec<_>>();
+        let (snapshot, _) = snapshot_with_committee(&committee);
+
+        // `GasToken::on_persist` builds its own `NeoToken` per block, so the
+        // decode made through one instance must serve the next instance.
+        assert_eq!(
+            NeoToken::new()
+                .committee_from_cache_with_votes(&snapshot, &settings)
+                .expect("cold decode"),
+            committee
+        );
+        assert_eq!(
+            NeoToken::new()
+                .committee_from_cache_with_votes(&snapshot, &settings)
+                .expect("warm decode through a fresh instance"),
+            committee
+        );
+        assert_eq!(
+            COMMITTEE_DECODE_CACHE
+                .read()
+                .as_ref()
+                .map(|cache| cache.committee.clone()),
+            Some(committee)
+        );
+    }
+
+    #[test]
     fn committee_decode_cache_is_safe_across_independent_snapshots() {
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
         let mainnet = ProtocolSettings::mainnet();
         let testnet = ProtocolSettings::testnet();
         let committee = vec![(mainnet.standby_committee[0].clone(), BigInt::from(37))];
@@ -528,12 +578,7 @@ mod tests {
             committee
         );
         assert_eq!(
-            token
-                .committee_decode_cache
-                .read()
-                .as_ref()
-                .unwrap()
-                .encoded,
+            COMMITTEE_DECODE_CACHE.read().as_ref().unwrap().encoded,
             encoded
         );
     }

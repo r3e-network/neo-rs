@@ -13,7 +13,9 @@
 use crate::events::handlers::{CommittedHandler, CommittingHandler, CoreResult};
 use crate::neo_system::{NeoSystem, NeoSystemContext};
 use neo_state_service::commit_handlers::{StateServiceCommitHandlers, StateServiceError};
-use neo_state_service::{StateCommitContext, StateStoreService, ValidatedRootPersisted};
+use neo_state_service::{
+    PostPersistCommit, StateCommitContext, StateStoreService, ValidatedRootPersisted,
+};
 use neo_storage::persistence::PersistenceDataCache;
 use std::sync::Arc;
 
@@ -43,6 +45,17 @@ impl StateCommitContext for NeoSystemStateCommitContext<'_> {
     }
 
     fn publish_validated_root_persisted(&self, event: ValidatedRootPersisted) {
+        self.context().event_stream().publish(event);
+    }
+
+    fn has_post_persist_subscribers(&self) -> bool {
+        self.context()
+            .event_stream()
+            .subscriber_count::<PostPersistCommit>()
+            > 0
+    }
+
+    fn publish_post_persist_commit(&self, event: PostPersistCommit) {
         self.context().event_stream().publish(event);
     }
 }

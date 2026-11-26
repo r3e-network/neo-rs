@@ -1,12 +1,27 @@
-version: '3.8'
+# Monitoring stack for a node that runs outside this compose project: on the
+# Docker host, under systemd, or in docker-compose.yml at the repository root.
+#
+#   cd monitoring
+#   GRAFANA_ADMIN_PASSWORD=... docker compose up -d
+#
+# It scrapes the node's metrics listener at host.docker.internal:9090, which is
+# where the node listens when `[telemetry.metrics]` is enabled in its profile
+# or when it was started with `--health-port 9090`.
+#
+# Ports on 127.0.0.1 only: Prometheus 9091, Alertmanager 9093, Grafana 3000,
+# node-exporter 9100. 9090 is left free for the node itself.
+#
+# On a Linux host that binds the node to 127.0.0.1 only, `host.docker.internal`
+# resolves to the bridge gateway and cannot reach it: bind the listener to that
+# address as well, or change the target in prometheus/prometheus.yml.
 
 services:
   prometheus:
-    image: prom/prometheus:v2.45.0
+    image: prom/prometheus:v3.5.0
     container_name: neo-prometheus
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9091:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts:/etc/prometheus/alerts:ro
@@ -15,18 +30,18 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=30d'
-      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
-      - '--web.console.templates=/usr/share/prometheus/consoles'
       - '--web.enable-lifecycle'
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - neo-monitoring
 
   alertmanager:
-    image: prom/alertmanager:v0.26.0
+    image: prom/alertmanager:v0.28.1
     container_name: neo-alertmanager
     restart: unless-stopped
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager-data:/alertmanager
@@ -37,42 +52,43 @@ services:
       - neo-monitoring
 
   grafana:
-    image: grafana/grafana:10.0.0
+    image: grafana/grafana:11.5.3
     container_name: neo-grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
-      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
-      - ./grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
       - grafana-data:/var/lib/grafana
+      - ./grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=neo_admin_changeme
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD before starting the stack}
       - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_SERVER_ROOT_URL=http://localhost:3000
-      - GF_INSTALL_PLUGINS=grafana-piechart-panel
     networks:
       - neo-monitoring
     depends_on:
       - prometheus
 
-  # Optional: Node Exporter for system-level metrics
+  # Host CPU, memory and disk. `docker-compose.yml` starts the node with a
+  # memory limit that the container runtime enforces but the node cannot see,
+  # so its own metrics cannot report pressure.
   node-exporter:
-    image: prom/node-exporter:v1.6.0
+    image: prom/node-exporter:v1.8.2
     container_name: neo-node-exporter
     restart: unless-stopped
     ports:
-      - "9100:9100"
+      - "127.0.0.1:9100:9100"
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
-      - '--path.rootfs=/host'
+      - '--path.rootfs=/host/root'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
-      - /:/host:ro
+      - /:/host/root:ro
     networks:
       - neo-monitoring
 

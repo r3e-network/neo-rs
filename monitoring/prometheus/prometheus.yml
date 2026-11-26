@@ -1,4 +1,9 @@
-# Prometheus configuration for Neo N3 node monitoring
+# Prometheus configuration for monitoring/docker-compose.yml.
+#
+# The node runs outside the compose network, so it is scraped through the
+# Docker host. Every `neo_*` series comes from the node's `/metrics`; every
+# `node_*` series from node-exporter; `up` and `prometheus_*` from Prometheus.
+
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
@@ -6,35 +11,24 @@ global:
     cluster: 'neo-n3'
     environment: 'production'
 
-# Alertmanager configuration
 alerting:
   alertmanagers:
     - static_configs:
         - targets:
             - 'alertmanager:9093'
 
-# Load alerting rules
 rule_files:
-  - 'alerts/*.yml'
+  - '/etc/prometheus/alerts/*.yml'
 
-# Scrape configurations
 scrape_configs:
-  # Neo node metrics
   - job_name: 'neo-node'
     static_configs:
-      - targets: ['localhost:9090']
-    metric_relabel_configs:
-      # Keep all neo_ prefixed metrics
-      - source_labels: [__name__]
-        regex: 'neo_.*'
-        action: keep
+      - targets: ['host.docker.internal:9090']
 
-  # System metrics (if node_exporter is used)
   - job_name: 'node-exporter'
     static_configs:
-      - targets: ['localhost:9100']
+      - targets: ['node-exporter:9100']
 
-  # Prometheus self-monitoring
   - job_name: 'prometheus'
     static_configs:
       - targets: ['localhost:9090']

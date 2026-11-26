@@ -1873,6 +1873,66 @@ pub(crate) mod mpt_tests {
         }
     }
 
+    /// Builds a trie holding 3000 committed entries, reopened from its root.
+    fn seeded_three_thousand_key_trie(store: Arc<MockStore>, full_state: bool) -> Trie<MockStore> {
+        let mut trie = Trie::new_with_node_cache(store.clone(), None, full_state, None);
+        for index in 0..3000u32 {
+            trie.put(format!("{index:08x}").as_bytes(), &index.to_le_bytes())
+                .unwrap();
+        }
+        trie.commit_with_parallelism(true).unwrap();
+        let root = trie.root_hash();
+        drop(trie);
+        Trie::new_with_node_cache(store, root, full_state, None)
+    }
+
+    #[test]
+    fn updates_below_and_above_the_dirty_node_threshold_commit_identically() {
+        for full_state in [false, true] {
+            // 2 changed keys stay below the threshold, 400 cross it.
+            for changed in [2u32, 400] {
+                let serial_store = Arc::new(MockStore::new());
+                let scheduled_store = Arc::new(MockStore::new());
+                // The seeded trie exceeds the threshold, so its commit takes the
+                // parallel scheduling; each store holds the same base content.
+                let mut serial = seeded_three_thousand_key_trie(serial_store.clone(), full_state);
+                let mut scheduled =
+                    seeded_three_thousand_key_trie(scheduled_store.clone(), full_state);
+                for index in 0..changed {
+                    let key = format!("{index:08x}");
+                    let value = (index << 8 | 0x5a).to_le_bytes();
+                    serial.put(key.as_bytes(), &value).unwrap();
+                    scheduled.put(key.as_bytes(), &value).unwrap();
+                }
+                serial.commit_with_parallelism(false).unwrap();
+                scheduled.commit_with_parallelism(true).unwrap();
+                assert_eq!(
+                    serial.root_hash(),
+                    scheduled.root_hash(),
+                    "changed={changed} full_state={full_state}"
+                );
+                for index in 0..changed {
+                    let key = format!("{index:08x}");
+                    assert_eq!(
+                        serial.get(key.as_bytes()).unwrap(),
+                        scheduled.get(key.as_bytes()).unwrap(),
+                        "changed={changed} key={key} full_state={full_state}"
+                    );
+                }
+                assert_eq!(
+                    serial.get(b"ffffffff").unwrap(),
+                    scheduled.get(b"ffffffff").unwrap(),
+                    "untouched entry changed={changed} full_state={full_state}"
+                );
+                assert_eq!(
+                    serial_store.get_data(),
+                    scheduled_store.get_data(),
+                    "stored nodes differ changed={changed} full_state={full_state}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn opt_in_profile_observes_node_io_without_changing_the_root() {
         let store = Arc::new(MockStore::new());

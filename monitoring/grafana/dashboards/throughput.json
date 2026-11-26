@@ -1,187 +1,26 @@
 {
-  "dashboard": {
-    "title": "Neo N3 - Real-time Throughput",
-    "tags": ["neo", "blockchain", "throughput"],
-    "timezone": "browser",
-    "refresh": "5s",
-    "time": {
-      "from": "now-1h",
-      "to": "now"
-    },
-    "panels": [
-      {
-        "id": 1,
-        "title": "Blocks Per Second",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
-        "targets": [
-          {
-            "expr": "neo_blocks_per_second",
-            "legendFormat": "Blocks/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "700",
-            "legendFormat": "Warning Threshold",
-            "refId": "B"
-          },
-          {
-            "expr": "500",
-            "legendFormat": "Critical Threshold",
-            "refId": "C"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Blocks/sec"},
-          {"format": "short"}
-        ],
-        "alert": {
-          "conditions": [
-            {
-              "evaluator": {"params": [700], "type": "lt"},
-              "query": {"params": ["A", "5m", "now"]},
-              "type": "query"
-            }
-          ],
-          "name": "Blocks per second alert",
-          "message": "Block processing rate has dropped below 700 blocks/sec"
-        }
-      },
-      {
-        "id": 2,
-        "title": "Transactions Per Second",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
-        "targets": [
-          {
-            "expr": "neo_transactions_per_second",
-            "legendFormat": "Transactions/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "rate(neo_transactions_processed_total[1m])",
-            "legendFormat": "Processed (1m rate)",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Transactions/sec"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 3,
-        "title": "State Operations Per Second",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
-        "targets": [
-          {
-            "expr": "neo_state_operations_per_second",
-            "legendFormat": "State Ops/sec",
-            "refId": "A"
-          },
-          {
-            "expr": "rate(neo_storage_reads_total[1m]) + rate(neo_storage_writes_total[1m]) + rate(neo_storage_deletes_total[1m])",
-            "legendFormat": "Total Storage Ops (1m rate)",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "ops", "label": "Operations/sec"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 4,
-        "title": "Block Processing Rate (5m avg)",
-        "type": "stat",
-        "gridPos": {"h": 4, "w": 6, "x": 12, "y": 8},
-        "targets": [
-          {
-            "expr": "avg_over_time(neo_blocks_per_second[5m])",
-            "refId": "A"
-          }
-        ],
-        "options": {
-          "graphMode": "area",
-          "colorMode": "value",
-          "unit": "ops"
-        },
-        "thresholds": {
-          "mode": "absolute",
-          "steps": [
-            {"value": 0, "color": "red"},
-            {"value": 500, "color": "orange"},
-            {"value": 700, "color": "green"}
-          ]
-        }
-      },
-      {
-        "id": 5,
-        "title": "Total Blocks Processed",
-        "type": "stat",
-        "gridPos": {"h": 4, "w": 6, "x": 18, "y": 8},
-        "targets": [
-          {
-            "expr": "neo_blocks_processed_total",
-            "refId": "A"
-          }
-        ],
-        "options": {
-          "graphMode": "area",
-          "colorMode": "value",
-          "unit": "short"
-        }
-      },
-      {
-        "id": 6,
-        "title": "Mempool Size",
-        "type": "graph",
-        "gridPos": {"h": 6, "w": 12, "x": 0, "y": 16},
-        "targets": [
-          {
-            "expr": "neo_mempool_size",
-            "legendFormat": "Total Transactions",
-            "refId": "A"
-          },
-          {
-            "expr": "neo_mempool_verified_transactions",
-            "legendFormat": "Verified",
-            "refId": "B"
-          },
-          {
-            "expr": "neo_mempool_unverified_transactions",
-            "legendFormat": "Unverified",
-            "refId": "C"
-          }
-        ],
-        "yaxes": [
-          {"format": "short", "label": "Transactions"},
-          {"format": "short"}
-        ]
-      },
-      {
-        "id": 7,
-        "title": "Block Height Progress",
-        "type": "graph",
-        "gridPos": {"h": 6, "w": 12, "x": 12, "y": 16},
-        "targets": [
-          {
-            "expr": "neo_block_height",
-            "legendFormat": "Current Height",
-            "refId": "A"
-          },
-          {
-            "expr": "neo_header_height",
-            "legendFormat": "Header Height",
-            "refId": "B"
-          }
-        ],
-        "yaxes": [
-          {"format": "short", "label": "Block Height"},
-          {"format": "short"}
-        ]
-      }
-    ]
-  }
+  "uid": "neo-rs-throughput",
+  "title": "Neo Node - Throughput",
+  "tags": ["neo", "throughput"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "editable": false,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "annotations": { "list": [{ "builtIn": 1, "datasource": { "type": "grafana", "uid": "-- Grafana --" }, "enable": true, "hide": true, "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard" }] },
+  "templating": { "list": [] },
+  "panels": [
+    { "id": 1, "type": "stat", "title": "Blocks per second (5m)", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }, "fieldConfig": { "defaults": { "unit": "short", "decimals": 3, "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] }, "overrides": [] } }, "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto" }, "targets": [ { "refId": "A", "expr": "sum(increase(neo_block_height[5m])) / 300", "instant": true } ] },
+    { "id": 2, "type": "stat", "title": "Header lag", "description": "neo_header_height - neo_block_height. The health listener fails /healthz above 300 unless configured otherwise.", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }, "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 10 }, { "color": "red", "value": 300 } ] }, "overrides": [] } }, "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto" }, "targets": [ { "refId": "A", "expr": "neo_header_height - neo_block_height", "instant": true } ] },
+    { "id": 3, "type": "stat", "title": "Direct fast-path eligibility", "description": "Share of direct attempts that ran the native NEP-17 transfer instead of falling back to the VM.", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 }, "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 2, "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 0.9 } ] }, "overrides": [] } }, "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto" }, "targets": [ { "refId": "A", "expr": "sum(rate(neo_fast_path_direct_outcomes_total{outcome=\"halt\"}[5m])) / clamp_min(sum(rate(neo_fast_path_direct_attempts_total[5m])), 1e-10)", "instant": true } ] },
+    { "id": 4, "type": "stat", "title": "Read cache hit ratio (5m)", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 }, "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 2, "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 0.8 }, { "color": "green", "value": 0.95 } ] }, "overrides": [] } }, "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto" }, "targets": [ { "refId": "A", "expr": "sum(rate(neo_storage_read_cache_hits_total[5m])) / clamp_min(sum(rate(neo_storage_read_cache_hits_total[5m])) + sum(rate(neo_storage_read_cache_misses_total[5m])), 1e-10)", "instant": true } ] },
+    { "id": 5, "type": "timeseries", "title": "Block height", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 0, "drawStyle": "line", "lineWidth": 1 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "neo_block_height", "legendFormat": "block" }, { "refId": "B", "expr": "neo_header_height", "legendFormat": "header" }, { "refId": "C", "expr": "neo_verified_height", "legendFormat": "verified" } ] },
+    { "id": 6, "type": "timeseries", "title": "Write-buffer throughput", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [ { "matcher": { "id": "byName", "options": "bytes / s" }, "properties": [ { "id": "unit", "value": "Bps" }, { "id": "custom.axisPlacement", "value": "right" }, { "id": "custom.drawStyle", "value": "line" }, { "id": "custom.fillOpacity", "value": 0 } ] } ] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "rate(neo_storage_write_buffer_operations_written_total[5m])", "legendFormat": "operations / s" }, { "refId": "B", "expr": "rate(neo_storage_write_buffer_flushes_total[5m])", "legendFormat": "flushes / s" }, { "refId": "C", "expr": "rate(neo_storage_write_buffer_bytes_written_total[5m])", "legendFormat": "bytes / s" } ] },
+    { "id": 7, "type": "timeseries", "title": "Read cache traffic", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "rate(neo_storage_read_cache_hits_total[5m])", "legendFormat": "hits / s" }, { "refId": "B", "expr": "rate(neo_storage_read_cache_misses_total[5m])", "legendFormat": "misses / s" }, { "refId": "C", "expr": "rate(neo_storage_read_cache_prefetches_total[5m])", "legendFormat": "prefetches / s" }, { "refId": "D", "expr": "rate(neo_storage_read_cache_prefetch_hits_total[5m])", "legendFormat": "prefetch hits / s" } ] },
+    { "id": 8, "type": "timeseries", "title": "Read cache maintenance", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "rate(neo_storage_read_cache_admissions_total[5m])", "legendFormat": "admissions / s" }, { "refId": "B", "expr": "rate(neo_storage_read_cache_evictions_total[5m])", "legendFormat": "evictions / s" }, { "refId": "C", "expr": "rate(neo_storage_read_cache_rejected_total[5m])", "legendFormat": "rejected / s" }, { "refId": "D", "expr": "rate(neo_storage_read_cache_prefetch_stale_skips_total[5m])", "legendFormat": "stale prefetch skips / s" } ] },
+    { "id": 9, "type": "timeseries", "title": "Direct NEP-17 fast path", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "rate(neo_fast_path_direct_attempts_total[5m])", "legendFormat": "attempts / s" }, { "refId": "B", "expr": "sum by (outcome) (rate(neo_fast_path_direct_outcomes_total[5m]))", "legendFormat": "{{outcome}} / s" }, { "refId": "C", "expr": "rate(neo_fast_path_canonical_fallbacks_total[5m])", "legendFormat": "canonical fallbacks / s" } ] },
+    { "id": 10, "type": "timeseries", "title": "Why transfers were not eligible for the fast path", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "sum by (reason) (rate(neo_fast_path_eligibility_decline_reasons_total[5m]))", "legendFormat": "{{reason}} / s" } ] },
+    { "id": 11, "type": "timeseries", "title": "Speculative execution", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "rate(neo_parallel_speculative_blocks_total[5m])", "legendFormat": "speculative blocks / s" }, { "refId": "B", "expr": "rate(neo_parallel_speculative_transactions_total[5m])", "legendFormat": "speculative transactions / s" }, { "refId": "C", "expr": "rate(neo_parallel_reexecutions_total[5m])", "legendFormat": "re-executions / s" } ] },
+    { "id": 12, "type": "timeseries", "title": "Mempool and peers", "datasource": { "type": "prometheus", "uid": "prometheus" }, "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 }, "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 20 } }, "overrides": [ { "matcher": { "id": "byName", "options": "timeouts / s" }, "properties": [ { "id": "custom.axisPlacement", "value": "right" }, { "id": "custom.drawStyle", "value": "line" }, { "id": "custom.fillOpacity", "value": 0 } ] } ] }, "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }, "targets": [ { "refId": "A", "expr": "neo_mempool_verified", "legendFormat": "verified" }, { "refId": "B", "expr": "neo_mempool_unverified", "legendFormat": "unverified" }, { "refId": "C", "expr": "neo_connections", "legendFormat": "connections" }, { "refId": "D", "expr": "rate(neo_timeouts_total[5m])", "legendFormat": "timeouts / s" } ] }
+  ]
 }

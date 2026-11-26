@@ -55,6 +55,9 @@ body { background:var(--bg); color:var(--text); font-family:var(--sans); font-si
 .btn.ghost:hover { color:var(--text); background:var(--panel2); }
 .btn.sm { padding:5px 11px; font-size:12px; border-radius:var(--r-sm); }
 .btn.wide { width:100%; margin-top:14px; padding:11px; }
+.btn svg { width:14px; height:14px; flex:none; }
+.modal h3 svg { width:16px; height:16px; flex:none; }
+.restart-banner svg { width:15px; height:15px; flex:none; }
 
 /* ---------- app frame ---------- */
 .app { display:grid; grid-template-columns:224px 1fr; height:100vh; }
@@ -186,6 +189,18 @@ select:focus,input:focus { border-color:var(--accent); }
   background:var(--warn-soft); border:1px solid rgba(232,182,76,.35); border-radius:var(--r-md);
   color:var(--warn); font-size:12.5px; }
 
+/* ---------- action forms ---------- */
+.form-grid { display:grid; grid-template-columns:118px 1fr; gap:10px 14px; align-items:center; margin-bottom:4px; }
+.form-grid label { color:var(--muted); font-size:12px; }
+.form-grid input[type=text],.form-grid input[type=password] { width:100%; }
+.form-grid .full { grid-column:1 / -1; }
+.form-note { font-size:11px; color:var(--dim); margin-top:3px; }
+.purpose-check { display:inline-flex; align-items:center; gap:7px; padding:5px 13px; background:var(--panel2);
+  border:1px solid var(--border2); border-radius:20px; font-size:12px; color:var(--muted); cursor:pointer;
+  user-select:none; margin:3px 4px 3px 0; }
+.purpose-check:has(input:checked) { color:var(--ok); background:var(--ok-soft); border-color:rgba(63,207,142,.35); }
+.purpose-check input { accent-color:var(--accent); margin:0; }
+
 /* ---------- logs ---------- */
 .logbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
 .lvl-chip { padding:4px 11px; border-radius:6px; font-size:11px; font-weight:700; letter-spacing:.5px;
@@ -315,7 +330,10 @@ a.link { color:var(--accent); text-decoration:none; }
 /* ============================ helpers ============================ */
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
-const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* Only http(s) targets are ever turned into links; anything else (notably
+   `javascript:`) is rendered as plain text. */
+const safeUrl = (u) => { try { const p = new URL(String(u == null ? '' : u), location.href); return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : ''; } catch (e) { return ''; } };
 const fmtInt = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));
 const fmtGb = (g) => g == null ? '—' : (g >= 100 ? Math.round(g) + ' GiB' : g.toFixed(1) + ' GiB');
 function fmtUptime(s) {
@@ -365,6 +383,8 @@ const S = {
   logs: null, logFilter: { ERROR: true, WARN: true, INFO: true, OTHER: true },
   logQuery: '', logFollow: true,
   metrics: null,
+  roles: null, monitoring: null,
+  aiAgent: null, aiDiag: null,
 };
 
 async function api(path, opts) {
@@ -378,6 +398,19 @@ async function api(path, opts) {
   if (!res.ok) throw new Error((body && body.error) || `${res.status} ${res.statusText}`);
   return body === null ? text : body;
 }
+async function apiPost(path, body) {
+  const res = await api(path, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + S.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  /* action endpoints answer {ok, data} — anything else is a routing bug,
+     refuse to render it as a success */
+  if (!res || typeof res !== 'object' || res.ok !== true || res.data === undefined) {
+    throw new Error('unexpected action response from ' + path);
+  }
+  return res.data;
+}
 
 /* ============================ icons ============================ */
 const ICONS = {
@@ -390,6 +423,9 @@ const ICONS = {
   signers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18c3.5 0 4.5-2 8-2s4.5 2 8 2"/><path d="M5 13h8"/><path d="M5 9h6"/><path d="M14 15l6-6"/></svg>',
   logs:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16"/><path d="M4 10h10"/><path d="M4 15h13"/><circle cx="18" cy="10" r="1.6"/></svg>',
   metrics: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13l4-4 4 4 5-7 5 7"/><path d="M3 21h18"/></svg>',
+  roles:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="18" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M10.9 6.9L6.3 16.2M13.1 6.9l4.6 9.3M7.2 18h9.6"/></svg>',
+  agent:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="7.5" width="14" height="11.5" rx="2.5"/><path d="M12 7.5V4.5"/><circle cx="12" cy="3" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none"/><path d="M9.5 15.5h5"/></svg>',
+  stack:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5"/></svg>',
   check:   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#3fcf8e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7"/></svg>',
   alert:   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#ef6672" stroke-width="2" stroke-linecap="round"><path d="M12 8v5"/><circle cx="12" cy="16.6" r="1.1" fill="#ef6672" stroke="none"/><path d="M12 3l9.5 16.5h-19z" stroke-linejoin="round"/></svg>',
   info:    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#8fa1b8" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 11v5" stroke-linecap="round"/><circle cx="12" cy="8" r="1.1" fill="#8fa1b8" stroke="none"/></svg>',
@@ -426,6 +462,21 @@ $('#refresh-sel').addEventListener('change', () => { schedulePoll(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeModal();
 });
+
+/* Server-supplied values reach handlers through data-* attributes only, never
+   through strings spliced into inline handler code. */
+document.addEventListener('click', (e) => {
+  const copy = e.target.closest('[data-copy]');
+  if (copy) { copyText(copy.dataset.copy, e); return; }
+  const revert = e.target.closest('[data-revert-section]');
+  if (revert) configRevert(revert.dataset.revertSection, revert.dataset.revertKey);
+});
+function onConfigField(e) {
+  const el = e.target.closest('[data-cfg-section]');
+  if (el) configField(el.dataset.cfgSection, el.dataset.cfgKey, el.id);
+}
+document.addEventListener('input', onConfigField);
+document.addEventListener('change', onConfigField);
 
 /* ============================ charts ============================ */
 function lineChart(series, opts) {
@@ -474,11 +525,14 @@ const TABS = [
   { id: 'peers',    title: 'Peers',      icon: 'peers' },
   { id: 'config',   title: 'Configuration', icon: 'config' },
   { id: 'identity', title: 'Identity',  icon: 'id' },
+  { id: 'roles',    title: 'Node Roles', icon: 'roles' },
   { id: 'keys',     title: 'Keys & Wallets', icon: 'key' },
   { id: 'security', title: 'Key Security', icon: 'shield' },
   { id: 'signers',  title: 'Signers',    icon: 'signers' },
+  { id: 'ai-agent', title: 'AI Agent',   icon: 'agent' },
   { id: 'logs',     title: 'Logs',       icon: 'logs' },
   { id: 'metrics',  title: 'Metrics',    icon: 'metrics' },
+  { id: 'monitoring', title: 'Monitoring', icon: 'stack' },
 ];
 function buildNav() {
   const nav = $('#nav');
@@ -516,13 +570,16 @@ async function refresh() {
     S.samples.push({ t: snap.updated_at_unix, h: snap.block_height, hh: snap.header_height, p: snap.peer_count, m: snap.mempool_total });
     if (S.samples.length > 90) S.samples.shift();
     updateTopbar(ov);
-    if (S.tab === 'overview') renderOverview();
+    if (S.tab === 'overview') { S.roles = S.roles || await api('/api/roles').catch(() => null); renderOverview(); }
     if (S.tab === 'peers') await refreshPeers();
     if (S.tab === 'config' && !S.config) await refreshConfig(false);
     if (S.tab === 'identity' && !S.config) await refreshConfig(false);
     if (S.tab === 'keys' && !S.keys) { S.keys = await api('/api/keys'); renderKeys(); }
     if (S.tab === 'security') { let dirty = false; if (!S.keys) { S.keys = await api('/api/keys'); dirty = true; } if (!S.tee) { S.tee = await api('/api/tee'); dirty = true; } if (dirty) renderSecurity(); }
     if (S.tab === 'signers' && !S.signers) { S.signers = await api('/api/signers'); renderSigners(); }
+    if (S.tab === 'roles') { S.roles = await api('/api/roles'); renderRoles(); }
+    if (S.tab === 'monitoring') { S.monitoring = await api('/api/monitoring'); renderMonitoring(); }
+    if (S.tab === 'ai-agent') { S.aiAgent = await api('/api/ai-agent'); renderAiAgent(); }
     if (S.tab === 'logs') await refreshLogs();
     if (S.tab === 'metrics') { S.mCount = (S.mCount || 0) + 1; if (!S.metrics || S.mCount % 3 === 0) { S.metrics = await api('/api/metrics'); renderMetrics(); } }
   } catch (e) {
@@ -608,6 +665,7 @@ function renderOverview() {
           <dt>Storage</dt><dd class="mono">${esc(s.storage_path || 'in-memory')} <span class="muted">(${esc(s.storage_backend)})</span></dd>
           <dt>Sync state</dt><dd>${s.is_syncing ? (s.fast_sync ? 'catching up (fast sync)' : 'catching up') : 'at tip'}</dd>
           <dt>Snapshot age</dt><dd>${ago(s.updated_at_unix, ov.server_time_unix)}${ov.stale ? ' <span class="badge err">stale</span>' : ''}</dd>
+          ${roleChipsRow()}
         </dl>
       </div>
     </div>`;
@@ -658,7 +716,7 @@ function renderPeers() {
         ${rows.map((p) => {
           const lag = p.lag;
           return `<tr>
-            <td class="mono copy" title="copy" onclick="copyText('${esc(p.address)}', event)">${esc(p.address)}</td>
+            <td class="mono copy" title="copy" data-copy="${esc(p.address)}">${esc(p.address)}</td>
             <td class="mono">${p.listen_port}</td>
             <td class="mono">${p.version}</td>
             <td class="mono dim">0x${(p.services >>> 0).toString(16)}</td>
@@ -737,21 +795,21 @@ function renderConfig() {
       const changed = S.configChanges.has(key);
       let control = '';
       if (f.masked) {
-        control = `<input type="password" id="${cid}" placeholder="******** (unchanged)" autocomplete="off" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">` +
+        control = `<input type="password" id="${cid}" placeholder="******** (unchanged)" autocomplete="off" data-cfg-section="${esc(section)}" data-cfg-key="${esc(k)}">` +
           `<div class="cfg-note">secret — enter a new value to replace, leave blank to keep</div>`;
       } else if (f.type === 'boolean') {
-        control = `<select id="${cid}" onchange="configField('${esc(section)}','${esc(k)}','${cid}')"><option value="true"${f.value === true ? ' selected' : ''}>true</option><option value="false"${f.value === false ? ' selected' : ''}>false</option></select>`;
+        control = `<select id="${cid}" data-cfg-section="${esc(section)}" data-cfg-key="${esc(k)}"><option value="true"${f.value === true ? ' selected' : ''}>true</option><option value="false"${f.value === false ? ' selected' : ''}>false</option></select>`;
       } else if (f.type === 'integer' || f.type === 'float') {
-        control = `<input type="number" step="any" id="${cid}" value="${esc(f.value)}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">`;
+        control = `<input type="number" step="any" id="${cid}" value="${esc(f.value)}" data-cfg-section="${esc(section)}" data-cfg-key="${esc(k)}">`;
       } else if (f.type === 'array') {
-        control = `<input type="text" id="${cid}" class="mono" value="${esc(JSON.stringify(f.value))}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')" data-array="1"><div class="cfg-note">JSON array</div>`;
+        control = `<input type="text" id="${cid}" class="mono" value="${esc(JSON.stringify(f.value))}" data-cfg-section="${esc(section)}" data-cfg-key="${esc(k)}" data-array="1"><div class="cfg-note">JSON array</div>`;
       } else {
-        control = `<input type="text" id="${cid}" value="${esc(f.value)}" oninput="configField('${esc(section)}','${esc(k)}','${cid}')">`;
+        control = `<input type="text" id="${cid}" value="${esc(f.value)}" data-cfg-section="${esc(section)}" data-cfg-key="${esc(k)}">`;
       }
       html += `<div class="cfg-row${changed ? ' changed' : ''}">
         <div class="cfg-key">${esc(k)}<div class="cfg-note">${esc(f.type)}${f.masked ? ' · secret' : ''}</div></div>
         <div>${control}</div>
-        <div>${changed ? `<button class="btn sm ghost" title="revert" onclick="configRevert('${esc(section)}','${esc(k)}')">↺</button>` : ''}</div>
+        <div>${changed ? `<button class="btn sm ghost" title="revert" data-revert-section="${esc(section)}" data-revert-key="${esc(k)}">↺</button>` : ''}</div>
       </div>`;
     }
     html += '</div>';
@@ -857,7 +915,7 @@ function renderIdentity() {
           <dt>Storage path</dt><dd class="mono">${esc(s.storage_path || 'in-memory')}</dd>
           <dt>Storage backend</dt><dd class="mono">${esc(s.storage_backend)}${s.storage_read_only ? ' <span class="badge warn">read-only</span>' : ''}</dd>
           <dt>Execution mode</dt><dd class="mono">${esc(s.execution_mode)}</dd>
-          <dt>Profile</dt><dd class="mono copy" title="copy" onclick="copyText('${esc(cfg.path)}', event)">${esc(cfg.path)}</dd>
+          <dt>Profile</dt><dd class="mono copy" title="copy" data-copy="${esc(cfg.path)}">${esc(cfg.path)}</dd>
         </dl>
       </div>
     </div>
@@ -869,22 +927,32 @@ function renderKeys() {
   const k = S.keys;
   if (!k) { $('#view').innerHTML = '<div class="empty">' + ICONS.key + '<p>loading wallet…</p></div>'; return; }
   const w = k.wallet;
+  const tools = `
+    <div class="card"><h2>${ICONS.key} Wallet actions</h2>
+      <div class="chips" style="gap:9px">
+        <button class="btn sm primary" onclick="walletCreateModal()">${ICONS.key} create wallet</button>
+        <button class="btn sm" onclick="walletOpenModal()">open existing wallet</button>
+        ${w ? `<button class="btn sm" onclick="walletAttachModal()">attach node wallet</button>` : ''}
+      </div>
+      <p class="dim" style="font-size:11.5px;margin-top:10px">Creating a wallet generates a fresh key pair on the node and NEP-2 encrypts it before the file is written; the private key is never displayed or logged. Attaching a wallet writes <span class="mono">[unlock_wallet]</span> to the profile — the password itself is supplied at boot via <span class="mono">NEO_WALLET_PASSWORD</span>.</p>
+    </div>`;
   if (!w) {
     $('#view').innerHTML = `
+      ${tools}
       <div class="card"><h2>${ICONS.key} Active wallet</h2>
         <div class="empty">${ICONS.key}<p>No signing wallet is active on this node.<br>
-        <span class="dim">Open a wallet via <span class="mono">[wallet]</span> in the node profile, or enable the TEE/HSM wallet backends.<br>
-        Key operations stay read-only in the console: rotate keys with the wallet tooling, not over HTTP.</span></p></div>
+        <span class="dim">Create one above, open an existing NEP-6 file, or enable the TEE/HSM wallet backends in the profile.</span></p></div>
       </div>`;
     return;
   }
   $('#view').innerHTML = `
+    ${tools}
     <div class="grid two">
       <div class="card"><h2>${ICONS.key} Wallet</h2>
         <dl class="kv">
           <dt>Backend</dt><dd><span class="badge acc">${esc(w.kind)}</span></dd>
           <dt>Name</dt><dd>${esc(w.name)}</dd>
-          <dt>File</dt><dd class="mono copy" title="copy" onclick="copyText('${esc(w.path || '')}', event)">${esc(w.path || '—')}</dd>
+          <dt>File</dt><dd class="mono copy" title="copy" data-copy="${esc(w.path || '')}">${esc(w.path || '—')}</dd>
           <dt>Accounts</dt><dd><b>${fmtInt(w.account_count)}</b> <span class="dim">(${w.accounts.length} shown)</span></dd>
         </dl>
       </div>
@@ -896,13 +964,131 @@ function renderKeys() {
     <div class="card"><h2>${ICONS.id} Accounts</h2>
       <div class="tbl-scroll"><table class="tbl"><thead><tr><th>Address</th><th>Label</th><th>Default</th><th>Locked</th><th>Has key</th></tr></thead>
       <tbody>${w.accounts.map((a) => `<tr>
-        <td class="mono copy" title="copy" onclick="copyText('${esc(a.address)}', event)">${esc(a.address)}</td>
+        <td class="mono copy" title="copy" data-copy="${esc(a.address)}">${esc(a.address)}</td>
         <td>${esc(a.label || '—')}</td>
         <td>${a.is_default ? '<span class="badge ok">default</span>' : ''}</td>
         <td>${a.is_locked ? '<span class="badge warn">locked</span>' : '<span class="badge dim">unlocked</span>'}</td>
         <td>${a.has_key ? '<span class="badge acc">key</span>' : '<span class="badge dim">watch-only</span>'}</td>
       </tr>`).join('')}</tbody></table></div>
     </div>`;
+}
+
+/* ============================ wallet actions ============================ */
+function walletCreateModal() {
+  openModal(`
+    <h3>${ICONS.key} Create a wallet</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">A fresh key pair is generated on the node, NEP-2 encrypted with your password, and written to a new NEP-6 file. The private key is never displayed or logged.</p>
+    <div class="form-grid">
+      <label>Wallet file</label><div><input type="text" id="wc-path" class="mono" placeholder="wallets/consensus.json" value="wallets/consensus.json"><div class="form-note">path on the node, relative to its working directory</div></div>
+      <label>Wallet name</label><input type="text" id="wc-name" placeholder="optional label">
+      <label>Password</label><input type="password" id="wc-pass" autocomplete="new-password" placeholder="min 8 characters">
+      <label>Confirm</label><input type="password" id="wc-pass2" autocomplete="new-password">
+    </div>
+    <div id="wc-err" class="lock-err"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn primary" id="wc-go">create wallet</button>
+    </div>`);
+  $('#wc-go').onclick = async () => {
+    const path = $('#wc-path').value.trim();
+    const name = $('#wc-name').value.trim();
+    const pass = $('#wc-pass').value;
+    const err = $('#wc-err');
+    err.textContent = '';
+    if (!path) { err.textContent = 'a wallet file path is required'; return; }
+    if (pass.length < 8) { err.textContent = 'password must be at least 8 characters'; return; }
+    if (pass !== $('#wc-pass2').value) { err.textContent = 'passwords do not match'; return; }
+    $('#wc-go').disabled = true;
+    try {
+      const data = await apiPost('/api/wallet/create', { path, name: name || undefined, password: pass });
+      closeModal();
+      walletResultModal('Wallet created', data);
+    } catch (e) {
+      err.textContent = e.message;
+      $('#wc-go').disabled = false;
+    }
+  };
+}
+function walletOpenModal() {
+  openModal(`
+    <h3>${ICONS.key} Open a wallet</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">Verifies the password against every NEP-2 account and lists the public metadata. Only addresses and public keys are shown.</p>
+    <div class="form-grid">
+      <label>Wallet file</label><input type="text" id="wo-path" class="mono" placeholder="wallets/consensus.json">
+      <label>Password</label><input type="password" id="wo-pass" autocomplete="off">
+    </div>
+    <div id="wo-err" class="lock-err"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn primary" id="wo-go">open wallet</button>
+    </div>`);
+  $('#wo-go').onclick = async () => {
+    const path = $('#wo-path').value.trim();
+    const pass = $('#wo-pass').value;
+    const err = $('#wo-err');
+    err.textContent = '';
+    if (!path || !pass) { err.textContent = 'path and password are required'; return; }
+    $('#wo-go').disabled = true;
+    try {
+      const data = await apiPost('/api/wallet/open', { path, password: pass });
+      closeModal();
+      walletResultModal('Wallet opened', data);
+    } catch (e) {
+      err.textContent = e.message;
+      $('#wo-go').disabled = false;
+    }
+  };
+}
+function walletResultModal(title, data) {
+  const accounts = data.accounts || [];
+  openModal(`
+    <h3>${ICONS.check} ${esc(title)}</h3>
+    <dl class="kv">
+      <dt>File</dt><dd class="mono copy" title="copy" data-copy="${esc(data.path)}">${esc(data.path)}</dd>
+      <dt>Name</dt><dd>${esc(data.name || '—')}</dd>
+    </dl>
+    <div class="tbl-scroll" style="margin-top:12px"><table class="tbl"><thead><tr><th>Address</th><th>Public key</th><th>Default</th></tr></thead>
+    <tbody>${accounts.map((a) => `<tr>
+      <td class="mono copy" title="copy" data-copy="${esc(a.address)}">${esc(a.address)}</td>
+      <td class="mono dim copy" title="copy" data-copy="${esc(a.public_key_hex || '')}">${esc(a.public_key_hex || '—')}</td>
+      <td>${a.is_default ? '<span class="badge ok">default</span>' : ''}</td>
+    </tr>`).join('')}</tbody></table></div>
+    ${title === 'Wallet created' ? `<div class="restart-banner" style="margin-top:14px">${ICONS.alert}<span>The private key exists only inside the NEP-2 encrypted file — it cannot be recovered without the password.</span></div>` : ''}
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">close</button>
+      <button class="btn primary" id="wr-attach">use as node wallet</button>
+    </div>`);
+  $('#wr-attach').onclick = () => walletAttachModal(data.path);
+}
+function walletAttachModal(path) {
+  path = path || (S.keys && S.keys.wallet && S.keys.wallet.path) || '';
+  openModal(`
+    <h3>${ICONS.config} Use as node wallet</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">Writes <span class="mono">[unlock_wallet]</span> into the profile pointing at this file and marks it active. The profile keeps no password — supply it at boot via <span class="mono">NEO_WALLET_PASSWORD</span> or <span class="mono">--wallet-password</span>.</p>
+    <div class="form-grid">
+      <label>Wallet file</label><input type="text" id="wa-path" class="mono" value="${esc(path)}">
+    </div>
+    <div id="wa-err" class="lock-err"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn primary" id="wa-go">write profile</button>
+    </div>`);
+  $('#wa-go').onclick = async () => {
+    const target = $('#wa-path').value.trim();
+    const err = $('#wa-err');
+    err.textContent = '';
+    if (!target) { err.textContent = 'a wallet file path is required'; return; }
+    $('#wa-go').disabled = true;
+    try {
+      const report = await apiPost('/api/wallet/attach', { path: target });
+      closeModal();
+      toast('attached: ' + (report.applied || []).join(', ') + ' — restart required', 'ok');
+      await refreshConfig(true);
+    } catch (e) {
+      err.textContent = e.message;
+      $('#wa-go').disabled = false;
+    }
+  };
 }
 
 /* ============================ key security ============================ */
@@ -934,14 +1120,58 @@ function renderSecurity() {
         ${simWarn ? `<div class="restart-banner" style="margin-top:12px">${ICONS.alert}<span>NEO_TEE_ALLOW_SIMULATION is set — simulated attestation does not prove hardware isolation.</span></div>` : ''}
       </div>
     </div>
+    <div class="card"><h2>${ICONS.shield} RPC access control</h2>
+      <p class="dim" style="font-size:12.5px;margin-bottom:12px">Generates a new RPC user/password with the OS RNG, enables <span class="mono">rpc.auth_enabled</span>, and writes them into the profile (validated with the node's loader, previous profile kept as <span class="mono">.bak</span>). The new credentials are shown exactly once.</p>
+      <button class="btn primary" id="rotate-rpc">${ICONS.key} rotate RPC credentials</button>
+    </div>
     <div class="card"><h2>${ICONS.check} Recommendations</h2>
       ${[
         lvl === 'software' ? 'Move consensus/state-root signing off software keys: enable the TEE wallet (—features tee) or an HSM backend.' : null,
         lvl === 'host-sealed' ? 'Host-sealed TEE keys are still hostage to the host administrator; strict SGX mode with the quote sidecar gives per-request attestation (docs/tee-sgx-quote-service.md).' : null,
         !tee.available ? 'This build has no TEE support compiled in; production key sealing needs a tee/tee-sgx build.' : null,
-        'Wallet and key operations are read-only in this console on purpose — rotation belongs to the offline wallet tooling.',
+        'Rotate the RPC credentials periodically from this tab; private wallet keys never leave the node — the console only writes encrypted NEP-6 files.',
       ].filter(Boolean).map((r) => `<p style="font-size:12.5px;margin:6px 0">${ICONS.check} ${esc(r)}</p>`).join('')}
     </div>`;
+  const rotateBtn = $('#rotate-rpc');
+  if (rotateBtn) rotateBtn.onclick = rotateRpcModal;
+}
+function rotateRpcModal() {
+  openModal(`
+    <h3>${ICONS.shield} Rotate RPC credentials</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">Generates a new <span class="mono">rpc.rpc_user</span> / <span class="mono">rpc.rpc_pass</span> pair, enables RPC authentication, and rewrites the profile. The credentials are displayed once; afterwards they only exist inside the profile on the node. RPC clients must be updated before the next restart.</p>
+    <div id="rr-err" class="lock-err"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn danger" id="rr-go">generate & write</button>
+    </div>`);
+  $('#rr-go').onclick = async () => {
+    $('#rr-go').disabled = true;
+    try {
+      const creds = await apiPost('/api/security/rotate-rpc-credentials');
+      closeModal();
+      credentialsModal(creds);
+    } catch (e) {
+      $('#rr-err').textContent = e.message;
+      $('#rr-go').disabled = false;
+    }
+  };
+}
+function credentialsModal(creds) {
+  openModal(`
+    <h3>${ICONS.key} New RPC credentials</h3>
+    <div class="restart-banner">${ICONS.alert}<span>Shown once — copy them now. RPC clients must use the new credentials after the next node restart.</span></div>
+    <dl class="kv">
+      <dt>User</dt><dd class="mono copy" title="copy" data-copy="${esc(creds.user)}">${esc(creds.user)}</dd>
+      <dt>Password</dt><dd class="mono copy" title="copy" data-copy="${esc(creds.password)}">${esc(creds.password)}</dd>
+      <dt>Profile backup</dt><dd class="mono dim">${esc(creds.backup || '—')}</dd>
+    </dl>
+    <div class="foot">
+      <button class="btn copy" id="cred-copy" data-copy="${esc(creds.user)}:${esc(creds.password)}">copy both</button>
+      <button class="btn primary" onclick="closeModal()">done</button>
+    </div>`);
+  toast('RPC credentials rotated — restart required', 'ok');
+  /* the profile changed on disk — drop the cached config view */
+  refreshConfig(true);
 }
 
 /* ============================ signers ============================ */
@@ -971,7 +1201,75 @@ function renderSigners() {
     <div class="card"><h2>${ICONS.check} Required purposes</h2>
       <div class="chips">${r.required_purposes.length ? r.required_purposes.map((p) => `<span class="chip on">${esc(p)}</span>`).join('') : '<span class="chip off">none required</span>'}</div>
       <p class="dim" style="font-size:12px;margin-top:10px">Purposes the default provider must satisfy before any principal can sign (consensus, state root, oracle response…).</p>
+    </div>
+    <div class="card"><h2>${ICONS.signers} Service configuration</h2>
+      <p class="dim" style="font-size:12.5px;margin-bottom:12px">Generates a complete <span class="mono">[signer_service]</span> section bound to the default key-backed account of a NEP-6 wallet, with a local <span class="mono">nep6</span> provider. The node's own startup validator checks the generated section before anything is written. The profile must already unlock this wallet (<span class="mono">[unlock_wallet]</span> — see Keys &amp; Wallets).</p>
+      <button class="btn primary" id="signer-configure">${ICONS.signers} configure signer service</button>
     </div>`;
+  const cfgBtn = $('#signer-configure');
+  if (cfgBtn) cfgBtn.onclick = signerConfigureModal;
+}
+function signerConfigureModal() {
+  const PURPOSES = ['transaction', 'consensus', 'oracle_response', 'state_root'];
+  openModal(`
+    <h3>${ICONS.signers} Configure signer service</h3>
+    <p class="muted" style="font-size:12.5px;margin-bottom:14px">Opens the wallet to resolve its default key-backed account, generates the <span class="mono">[signer_service]</span> section bound to that key, validates it with the node's startup checks, and writes it to the profile (previous profile kept as <span class="mono">.bak</span>).</p>
+    <div class="form-grid">
+      <label>Wallet file</label><input type="text" id="sg-path" class="mono" placeholder="wallets/consensus.json" value="${esc((S.keys && S.keys.wallet && S.keys.wallet.path) || '')}">
+      <label>Wallet password</label><input type="password" id="sg-pass" autocomplete="off">
+      <label>State file</label><div><input type="text" id="sg-state" class="mono" value="./data/signer-state.jsonl"><div class="form-note">request audit trail, relative to the node working directory</div></div>
+    </div>
+    <div style="margin-top:12px">
+      <div class="muted" style="font-size:12px;margin-bottom:6px">Purposes this provider signs for</div>
+      <div>${PURPOSES.map((p, i) => `<label class="purpose-check"><input type="checkbox" data-purpose="${esc(p)}"${i === 0 ? ' checked' : ''}>${esc(p)}</label>`).join('')}</div>
+    </div>
+    <div id="sg-err" class="lock-err"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeModal()">cancel</button>
+      <button class="btn primary" id="sg-go">generate & validate</button>
+    </div>`);
+  $('#sg-go').onclick = async () => {
+    const path = $('#sg-path').value.trim();
+    const pass = $('#sg-pass').value;
+    const state = $('#sg-state').value.trim();
+    const purposes = $$('.purpose-check input').filter((c) => c.checked).map((c) => c.dataset.purpose);
+    const err = $('#sg-err');
+    err.textContent = '';
+    if (!path || !pass) { err.textContent = 'wallet path and password are required'; return; }
+    if (!purposes.length) { err.textContent = 'select at least one signing purpose'; return; }
+    $('#sg-go').disabled = true;
+    try {
+      const data = await apiPost('/api/signers/configure', {
+        path, password: pass, purposes,
+        state_path: state || undefined,
+      });
+      closeModal();
+      signerResultModal(data);
+    } catch (e) {
+      err.textContent = e.message;
+      $('#sg-go').disabled = false;
+    }
+  };
+}
+function signerResultModal(data) {
+  const acc = data.account || {};
+  openModal(`
+    <h3>${ICONS.check} Signer service configured</h3>
+    <dl class="kv">
+      <dt>Provider</dt><dd><span class="badge acc">${esc(data.provider)}</span> <span class="muted mono">nep6</span></dd>
+      <dt>Bound account</dt><dd class="mono copy" title="copy" data-copy="${esc(acc.address || '')}">${esc(acc.address || '—')}</dd>
+      <dt>Public key</dt><dd class="mono copy" title="copy" data-copy="${esc(acc.public_key_hex || '')}">${esc(acc.public_key_hex || '—')}</dd>
+      <dt>State file</dt><dd class="mono">${esc(data.state_path)}</dd>
+      <dt>Purposes</dt><dd>${(data.purposes || []).map((p) => `<span class="chip on">${esc(p)}</span>`).join(' ')}</dd>
+      <dt>Profile backup</dt><dd class="mono dim">${esc(data.backup || '—')}</dd>
+    </dl>
+    <div class="restart-banner" style="margin-top:14px">${ICONS.alert}<span>The service starts on the next boot with the wallet unlocked via <span class="mono">NEO_WALLET_PASSWORD</span> — set it in the node environment now.</span></div>
+    <div class="foot">
+      <button class="btn primary" onclick="closeModal()">done</button>
+    </div>`);
+  toast('signer service configured — restart required', 'ok');
+  /* the profile changed on disk — drop the cached config view */
+  refreshConfig(true);
 }
 
 /* ============================ logs ============================ */
@@ -1043,10 +1341,402 @@ function renderMetrics() {
     <pre class="metrics-pre">${colored}</pre>`;
 }
 
+/* ============================ roles ============================ */
+const ROLE_LABELS = {
+  oracle: 'Oracle', consensus: 'Consensus', state_service: 'State service',
+  rpc: 'RPC', signer_service: 'Signer service', ai_agent: 'AI agent',
+};
+function roleLabel(id) { return ROLE_LABELS[id] || id; }
+function roleById(id) { return ((S.roles && S.roles.roles) || []).find((r) => r.id === id) || null; }
+function roleChipsRow() {
+  if (!S.roles || S.roles.error) return '';
+  const active = (S.roles.roles || []).filter((r) => r.running);
+  const chips = active.length
+    ? active.map((r) => `<span class="chip on">${esc(roleLabel(r.id))}</span>`).join('')
+    : '<span class="chip off">no active roles</span>';
+  return `<dt>Active roles</dt><dd><div class="chips">${chips}</div></dd>`;
+}
+function boolSel(id, on) {
+  return `<select id="${id}"><option value="true"${on ? ' selected' : ''}>true</option><option value="false"${on ? '' : ' selected'}>false</option></select>`;
+}
+function selVal(id) { const el = document.getElementById(id); return el ? el.value : ''; }
+
+const ROLE_CARDS = [
+  { id: 'oracle', title: 'Oracle node', icon: 'roles',
+    note: 'Writes [oracle_service] (plus [oracle_service.neofs] from the NeoFS sub-form). Oracle responses are signed with the node wallet.',
+    groups: [
+      { prefix: '', fields: [
+        { key: 'enabled', label: 'Enabled', type: 'bool' },
+        { key: 'nodes', label: 'Oracle nodes', type: 'strarray', hint: 'JSON array of oracle node URLs' },
+      ] },
+      { prefix: 'neofs', title: '[oracle_service.neofs]', fields: [
+        { key: 'endpoint', label: 'Endpoint', type: 'text', placeholder: 'http://localhost:8080' },
+        { key: 'timeout', label: 'Timeout (s)', type: 'int' },
+        { key: 'auto_sign_bearer', label: 'Auto-sign bearer', type: 'bool' },
+      ] },
+    ] },
+  { id: 'consensus', title: 'Consensus node', icon: 'roles',
+    note: 'Writes [consensus]; when the profile carries [dbft] (which takes precedence at boot) the values are mirrored there so a stale section cannot override them.',
+    groups: [
+      { prefix: '', fields: [
+        { key: 'enabled', label: 'Enabled', type: 'bool' },
+        { key: 'auto_start', label: 'Auto-start', type: 'bool' },
+      ] },
+    ] },
+  { id: 'state_service', title: 'State service', icon: 'roles',
+    note: 'Writes [state_service]. State-root verification signs with the node wallet.',
+    groups: [
+      { prefix: '', fields: [
+        { key: 'enabled', label: 'Enabled', type: 'bool' },
+        { key: 'full_state', label: 'Full state', type: 'bool' },
+        { key: 'auto_verify', label: 'Auto-verify', type: 'bool' },
+      ] },
+    ] },
+  { id: 'rpc', title: 'RPC node', icon: 'roles',
+    note: 'Writes [rpc].enabled only — the full listener settings live on the Configuration tab and credentials on Key Security.',
+    groups: [
+      { prefix: '', fields: [ { key: 'enabled', label: 'Enabled', type: 'bool' } ] },
+    ] },
+  { id: 'signer_service', title: 'Signer service', icon: 'roles',
+    note: 'Writes [signer_service].enabled only — generate a complete validated section on the Signers tab.',
+    groups: [
+      { prefix: '', fields: [ { key: 'enabled', label: 'Enabled', type: 'bool' } ] },
+    ] },
+  { id: 'ai_agent', title: 'AI agent', icon: 'roles',
+    note: 'Writes [diagnostics].enabled only — worker tuning and the model provider live on the AI Agent tab.',
+    groups: [
+      { prefix: '', fields: [ { key: 'enabled', label: 'Enabled', type: 'bool' } ] },
+    ] },
+];
+
+function renderRoles() {
+  const R = S.roles;
+  if (!R) { $('#view').innerHTML = '<div class="empty">' + ICONS.roles + '<p>loading roles…</p></div>'; return; }
+  if (R.error) { $('#view').innerHTML = '<div class="empty">' + ICONS.roles + '<p>' + esc(R.error) + '</p></div>'; return; }
+  const cards = ROLE_CARDS.map((card) => {
+    const role = roleById(card.id);
+    const running = !!(role && role.running);
+    const cfg = (role && role.config) || {};
+    const cfgEnabled = cfg.enabled === true;
+    const drift = running === cfgEnabled ? '' :
+      `<div class="restart-banner" style="margin-top:10px">${ICONS.alert}<span>${cfgEnabled
+        ? 'Enabled in the profile — starts on the next restart.'
+        : 'Disabled in the profile — stops on the next restart.'}</span></div>`;
+    const groups = card.groups.map((g) => {
+      const rows = g.fields.map((f) => {
+        const fid = `rf-${card.id}-${g.prefix || 'root'}-${f.key}`;
+        const val = (g.prefix ? (cfg[g.prefix] || {}) : cfg)[f.key];
+        let control;
+        if (f.type === 'bool') control = boolSel(fid, val === true);
+        else if (f.type === 'int') control = `<input type="number" step="1" id="${fid}" value="${val == null ? '' : esc(val)}">`;
+        else if (f.type === 'strarray') control = `<input type="text" id="${fid}" class="mono" value="${Array.isArray(val) && val.length ? esc(JSON.stringify(val)) : ''}" placeholder="[]">`;
+        else control = `<input type="text" id="${fid}" class="mono" value="${val == null ? '' : esc(val)}"${f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : ''}>`;
+        return `<label>${esc(f.label)}</label><div>${control}${f.hint ? `<div class="form-note">${esc(f.hint)}</div>` : ''}</div>`;
+      }).join('');
+      return `${g.title ? `<div class="muted mono" style="font-size:11px;margin:10px 0 4px">${esc(g.title)}</div>` : ''}<div class="form-grid">${rows}</div>`;
+    }).join('');
+    return `<div class="card">
+      <h2>${ICONS[card.icon]} ${esc(card.title)} ${running ? '<span class="badge ok">running</span>' : '<span class="badge dim">stopped</span>'}</h2>
+      <p class="dim" style="font-size:12px;margin:2px 0 10px">${esc(card.note)}</p>
+      ${groups}${drift}
+      <div style="display:flex;justify-content:flex-end;margin-top:12px">
+        <button class="btn primary" data-role="${esc(card.id)}">save role</button>
+      </div>
+    </div>`;
+  }).join('');
+  $('#view').innerHTML = `
+    <div class="restart-banner">${ICONS.alert}<span>Role writes go through the same validate / <span class="mono">.bak</span> backup / atomic-replace path as every console action and take effect on the next restart.</span></div>
+    <div class="grid two">${cards}</div>`;
+  $$('#view button[data-role]').forEach((btn) => { btn.onclick = () => saveRole(btn.dataset.role); });
+}
+
+async function saveRole(id) {
+  const card = ROLE_CARDS.find((c) => c.id === id);
+  if (!card) return;
+  const params = { role: id };
+  const problems = [];
+  for (const g of card.groups) {
+    const target = g.prefix ? {} : params;
+    for (const f of g.fields) {
+      const el = document.getElementById(`rf-${id}-${g.prefix || 'root'}-${f.key}`);
+      if (!el) continue;
+      const raw = String(el.value).trim();
+      if (f.type === 'bool') { target[f.key] = el.value === 'true'; continue; }
+      if (!raw) continue; /* untouched optional fields keep their profile value */
+      if (f.type === 'int') {
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 0) { problems.push(`${f.label} must be a non-negative integer`); continue; }
+        target[f.key] = n;
+      } else if (f.type === 'strarray') {
+        let arr;
+        try { arr = JSON.parse(raw); } catch (e) { problems.push(`${f.label} must be a JSON array like ["url"]`); continue; }
+        if (!Array.isArray(arr) || arr.some((x) => typeof x !== 'string')) { problems.push(`${f.label} must be an array of strings`); continue; }
+        target[f.key] = arr;
+      } else {
+        target[f.key] = raw;
+      }
+    }
+    if (g.prefix && Object.keys(target).length) params[g.prefix] = target;
+  }
+  if (problems.length) { toast(problems[0], 'err'); return; }
+  try {
+    const report = await apiPost('/api/roles/configure', params);
+    toast('saved: ' + (report.applied || []).join(', ') + ' — restart required', 'ok');
+    S.roles = await api('/api/roles');
+    renderRoles();
+    refreshConfig(true);
+  } catch (e) {
+    toast('save rejected: ' + e.message, 'err');
+  }
+}
+
+/* ============================ monitoring ============================ */
+function renderMonitoring() {
+  const M = S.monitoring;
+  if (!M) { $('#view').innerHTML = '<div class="empty">' + ICONS.stack + '<p>loading telemetry…</p></div>'; return; }
+  if (M.error) { $('#view').innerHTML = '<div class="empty">' + ICONS.stack + '<p>' + esc(M.error) + '</p></div>'; return; }
+  const metrics = M.metrics || {};
+  const bs = M.betterstack || {};
+  const cfg = bs.config || {};
+  const st = bs.status || {};
+  const lastOk = st.last_success_unix_ms ? ago(Math.floor(st.last_success_unix_ms / 1000)) : 'never';
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Log forwarding', st.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge dim">off</span>', '')}
+      ${tile('Sent lines', fmtInt(st.sent_lines), '')}
+      ${tile('Dropped lines', fmtInt(st.dropped_lines), st.dropped_lines ? 'warn' : '')}
+      ${tile('Send errors', fmtInt(st.send_errors), st.send_errors ? 'err' : '')}
+      ${tile('Batches', fmtInt(st.batches), '')}
+      ${tile('Last success', esc(lastOk), '')}
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.stack} Better Stack forwarding</h2>
+        ${cfg.dashboard_url ? `<p style="font-size:12.5px;margin:2px 0 8px">${safeUrl(cfg.dashboard_url) ? `<a class="link" href="${esc(safeUrl(cfg.dashboard_url))}" target="_blank" rel="noopener noreferrer">${esc(cfg.dashboard_url)}</a>` : `<span class="link" title="not an http(s) URL — shown as text">${esc(cfg.dashboard_url)}</span>`}</p>` : ''}
+        <dl class="kv">
+          <dt>Last error</dt><dd class="mono">${st.last_error ? esc(st.last_error) : '<span class="dim">none</span>'}</dd>
+          <dt>Token env var</dt><dd class="mono">${esc(cfg.source_token_env || 'NEO_BETTERSTACK_TOKEN')}</dd>
+        </dl>
+        <p class="dim" style="font-size:11.5px;margin:8px 0 12px">The source token itself never appears here — it is read once at startup from the environment variable above. Fail-closed: with forwarding enabled and the variable missing or blank, the node refuses to boot.</p>
+        <div class="form-grid">
+          <label>Enabled</label>${boolSel('bs-enabled', cfg.enabled === true)}
+          <label>Token env var</label><input type="text" id="bs-token-env" class="mono" value="${esc(cfg.source_token_env || '')}">
+          <label>Endpoint</label><input type="text" id="bs-endpoint" class="mono" value="${esc(cfg.endpoint || '')}">
+          <label>Level</label><input type="text" id="bs-level" class="mono" value="${esc(cfg.level || '')}">
+          <label>Dashboard URL</label><input type="text" id="bs-dashboard" class="mono" value="${esc(cfg.dashboard_url || '')}">
+          <label>Batch size</label><input type="number" step="1" id="bs-batch" value="${cfg.batch_size == null ? '' : esc(cfg.batch_size)}">
+          <label>Flush (ms)</label><input type="number" step="1" id="bs-flush" value="${cfg.flush_interval_ms == null ? '' : esc(cfg.flush_interval_ms)}">
+          <label>Max queue</label><input type="number" step="1" id="bs-queue" value="${cfg.max_queue == null ? '' : esc(cfg.max_queue)}">
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button class="btn primary" id="bs-save">save forwarding config</button>
+        </div>
+      </div>
+      <div class="card"><h2>${ICONS.metrics} Prometheus metrics</h2>
+        <p class="dim" style="font-size:12px;margin:2px 0 10px">Writes <span class="mono">[telemetry.metrics]</span> — the exposition lives on the Metrics tab and its own port.</p>
+        <div class="form-grid">
+          <label>Enabled</label>${boolSel('tm-enabled', metrics.enabled === true)}
+          <label>Port</label><input type="number" step="1" id="tm-port" value="${metrics.port == null ? '' : esc(metrics.port)}">
+          <label>Bind address</label><input type="text" id="tm-bind" class="mono" value="${esc(metrics.bind_address || '')}">
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button class="btn primary" id="tm-save">save metrics config</button>
+        </div>
+      </div>
+    </div>`;
+  const bsBtn = $('#bs-save'); if (bsBtn) bsBtn.onclick = () => saveTelemetry('betterstack');
+  const tmBtn = $('#tm-save'); if (tmBtn) tmBtn.onclick = () => saveTelemetry('metrics');
+}
+
+async function saveTelemetry(kind) {
+  const params = {};
+  if (kind === 'metrics') {
+    const metrics = { enabled: selVal('tm-enabled') === 'true' };
+    const port = document.getElementById('tm-port').value.trim();
+    if (port) {
+      const n = Number(port);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) { toast('metrics port must be 1–65535', 'err'); return; }
+      metrics.port = n;
+    }
+    const bind = document.getElementById('tm-bind').value.trim();
+    if (bind) metrics.bind_address = bind;
+    params.metrics = metrics;
+  } else {
+    const bs = { enabled: selVal('bs-enabled') === 'true' };
+    [['bs-token-env', 'source_token_env'], ['bs-endpoint', 'endpoint'], ['bs-level', 'level'], ['bs-dashboard', 'dashboard_url']].forEach(([el, key]) => {
+      const v = document.getElementById(el).value.trim();
+      if (v) bs[key] = v;
+    });
+    const problems = [];
+    [['bs-batch', 'batch_size'], ['bs-flush', 'flush_interval_ms'], ['bs-queue', 'max_queue']].forEach(([el, key]) => {
+      const v = document.getElementById(el).value.trim();
+      if (!v) return;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0) { problems.push(key + ' must be a positive integer'); return; }
+      bs[key] = n;
+    });
+    if (problems.length) { toast(problems[0], 'err'); return; }
+    params.betterstack = bs;
+  }
+  try {
+    const report = await apiPost('/api/telemetry/configure', params);
+    toast('saved: ' + (report.applied || []).join(', ') + ' — restart required', 'ok');
+    S.monitoring = await api('/api/monitoring');
+    renderMonitoring();
+    refreshConfig(true);
+  } catch (e) {
+    toast('save rejected: ' + e.message, 'err');
+  }
+}
+
+/* ============================ ai agent ============================ */
+function renderAiAgent() {
+  const A = S.aiAgent;
+  if (!A) { $('#view').innerHTML = '<div class="empty">' + ICONS.agent + '<p>loading diagnostics runtime…</p></div>'; return; }
+  if (A.error) { $('#view').innerHTML = '<div class="empty">' + ICONS.agent + '<p>' + esc(A.error) + '</p></div>'; return; }
+  const st = A.status || {};
+  const cfg = A.config || {};
+  const mp = cfg.model_provider;
+  const queue = st.evidence_queue || {};
+  const audit = A.audit || {};
+  const auditEntries = audit.entries || [];
+  $('#view').innerHTML = `
+    <div class="grid stats">
+      ${tile('Worker', st.worker_running ? '<span class="badge ok">running</span>' : '<span class="badge dim">stopped</span>', '')}
+      ${tile('Sampler', st.sampler_running ? '<span class="badge ok">running</span>' : '<span class="badge dim">stopped</span>', '')}
+      ${tile('Mode', st.observe_only ? 'observe-only' : 'operational', st.observe_only ? '' : 'warn')}
+      ${tile('Kill switch', st.kill_switch ? '<span class="badge err">engaged</span>' : '<span class="badge dim">off</span>', '')}
+      ${tile('Model provider', st.model_provider_configured ? 'configured' : 'none', '')}
+      ${tile('Sampling', st.sampling_interval_ms ? fmtInt(st.sampling_interval_ms) + '<small> ms</small>' : '—', '')}
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>${ICONS.agent} Runtime status</h2>
+        <dl class="kv">
+          <dt>Last progress</dt><dd>${st.last_progress_unix_ms ? ago(Math.floor(st.last_progress_unix_ms / 1000)) : '—'}</dd>
+          <dt>Local height</dt><dd class="mono">${fmtInt(st.last_observed_local_height)}</dd>
+          <dt>Events</dt><dd class="mono">${fmtInt(st.received_events)} received / ${fmtInt(st.analyzed_events)} analyzed</dd>
+          <dt>Sampling ticks</dt><dd class="mono">${fmtInt(st.sampling_ticks)}</dd>
+          <dt>Evidence queue</dt><dd class="mono">${fmtInt(queue.enqueued)} enqueued / ${fmtInt(queue.dropped_full)} dropped-full / ${fmtInt(queue.dropped_closed)} dropped-closed <span class="dim">(cap ${fmtInt(queue.capacity)})</span></dd>
+          <dt>Peer observation</dt><dd>${st.peer_observation_available ? `<span class="badge ok">live</span> <span class="mono">${fmtInt(st.observed_peer_count)} peers · height ${fmtInt(st.observed_peer_height)}</span>` : '<span class="badge dim">unavailable</span>'}</dd>
+          <dt>Audit append failures</dt><dd class="mono">${fmtInt(st.audit_append_failures)}</dd>
+        </dl>
+      </div>
+      <div class="card"><h2>${ICONS.config} Configuration <span class="badge dim mono">[diagnostics]</span></h2>
+        <p class="dim" style="font-size:12px;margin:2px 0 10px">The worker is deliberately capability-limited; observe-only evaluates and audits actions without executing them. Writes take effect on the next restart.</p>
+        <div class="form-grid">
+          <label>Enabled</label>${boolSel('ai-enabled', cfg.enabled === true)}
+          <label>Observe only</label>${boolSel('ai-observe', cfg.observe_only !== false)}
+          <label>Kill switch</label>${boolSel('ai-kill', cfg.kill_switch === true)}
+          <label>Sampling (ms)</label><input type="number" step="1" id="ai-sampling" value="${cfg.sampling_interval_ms == null ? '' : esc(cfg.sampling_interval_ms)}">
+        </div>
+        <div class="muted mono" style="font-size:11px;margin:12px 0 4px">[diagnostics.model_provider] — optional</div>
+        <div class="form-grid">
+          <label>Kind</label><div><select id="ai-mp-kind">
+            <option value="ollama"${mp && mp.kind === 'ollama' ? ' selected' : ''}>ollama</option>
+            <option value="open_ai_compatible"${mp && mp.kind === 'open_ai_compatible' ? ' selected' : ''}>open_ai_compatible</option>
+            <option value="anthropic"${mp && mp.kind === 'anthropic' ? ' selected' : ''}>anthropic</option>
+          </select><div class="form-note">advisory model for the scheduled worker only — on-demand diagnosis is deterministic</div></div>
+          <label>Endpoint</label><input type="text" id="ai-mp-endpoint" class="mono" value="${mp ? esc(mp.endpoint || '') : ''}" placeholder="http://localhost:11434">
+          <label>Model</label><input type="text" id="ai-mp-model" class="mono" value="${mp ? esc(mp.model || '') : ''}" placeholder="llama3">
+          <label>Credential env</label><input type="text" id="ai-mp-cred" class="mono" value="${mp && mp.credential_env ? esc(mp.credential_env) : ''}" placeholder="NEO_DIAGNOSTICS_TOKEN">
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button class="btn primary" id="ai-save">save configuration</button>
+        </div>
+      </div>
+    </div>
+    <div class="card"><h2>${ICONS.gauge} On-demand diagnosis</h2>
+      <p class="dim" style="font-size:12px;margin:2px 0 12px">Runs one consensus snapshot export and the deterministic stall classification. No model call, no node mutation, no restart needed.</p>
+      <div style="display:flex;gap:10px;align-items:center">
+        <button class="btn primary" id="diag-run">${ICONS.gauge} run diagnosis now</button>
+        <span class="dim" id="diag-state">${S.aiDiag ? 'last run ' + ago(Math.floor(S.aiDiag.observed_at_unix_ms / 1000)) : 'never run'}</span>
+      </div>
+      <div id="diag-result" style="margin-top:12px">${diagnosisHtml(S.aiDiag)}</div>
+    </div>
+    <div class="card"><h2>${ICONS.logs} Audit trail <span class="badge dim">${auditEntries.length} events${audit.truncated ? ' · tail truncated' : ''}</span></h2>
+      <p class="dim mono" style="font-size:11.5px;margin:2px 0 8px">${esc(audit.path || '—')}</p>
+      <div class="log-panel" style="height:auto;max-height:380px">
+        ${auditEntries.length ? auditEntries.slice().reverse().map((e) => `<div class="log-line"><span class="msg mono" style="overflow-wrap:anywhere">${esc(JSON.stringify(e))}</span></div>`).join('') : '<div class="empty"><p>no audit events recorded yet</p></div>'}
+      </div>
+    </div>`;
+  const saveBtn = $('#ai-save'); if (saveBtn) saveBtn.onclick = saveAiAgentConfig;
+  const diagBtn = $('#diag-run'); if (diagBtn) diagBtn.onclick = runDiagnosis;
+}
+
+function diagnosisHtml(d) {
+  if (!d) return '';
+  const det = d.detection || {};
+  let verdict;
+  if (det.status === 'healthy') {
+    verdict = `<span class="badge ok">healthy</span> <span class="mono">local ${fmtInt(det.local_height)} · network ${fmtInt(det.network_height)}</span>`;
+  } else if (det.status === 'stalled') {
+    verdict = `<span class="badge err">stalled · ${esc(det.level || '')}</span> <span class="mono">local ${fmtInt(det.local_height)} · network ${fmtInt(det.network_height)} · no progress ${(det.no_progress_ms / 1000).toFixed(1)}s</span>`;
+  } else if (det.status === 'unknown') {
+    verdict = `<span class="badge warn">unknown</span> <span class="mono">${esc(String(det.reason || '').replace(/_/g, ' '))}</span>`;
+  } else {
+    verdict = '<span class="badge dim">no verdict</span>';
+  }
+  const obs = d.observation || {};
+  return `<div class="kv" style="font-size:12.5px">
+    <dt>Verdict</dt><dd>${verdict}</dd>
+    <dt>Observation</dt><dd class="mono">view ${fmtInt(obs.view_number)} · validators ${fmtInt(obs.active_validators)}/${fmtInt(obs.expected_validators)} · peers ${fmtInt(obs.connected_peers)} · local ${fmtInt(obs.local_height)} · network ${obs.network_height == null ? '—' : fmtInt(obs.network_height)}</dd>
+    <dt>Evidence export</dt><dd class="mono">${esc(d.evidence_export || '—')}</dd>
+  </div>`;
+}
+
+async function runDiagnosis() {
+  const btn = $('#diag-run');
+  if (btn) { btn.disabled = true; btn.textContent = 'running…'; }
+  try {
+    S.aiDiag = await apiPost('/api/ai-agent/diagnose');
+    toast('diagnosis complete', 'ok');
+    S.aiAgent = await api('/api/ai-agent');
+    renderAiAgent();
+  } catch (e) {
+    toast('diagnosis failed: ' + e.message, 'err');
+    if (btn) { btn.disabled = false; btn.innerHTML = ICONS.gauge + ' run diagnosis now'; }
+  }
+}
+
+async function saveAiAgentConfig() {
+  const params = { role: 'ai_agent' };
+  params.enabled = selVal('ai-enabled') === 'true';
+  params.observe_only = selVal('ai-observe') === 'true';
+  params.kill_switch = selVal('ai-kill') === 'true';
+  const sampling = document.getElementById('ai-sampling').value.trim();
+  if (sampling) {
+    const n = Number(sampling);
+    if (!Number.isInteger(n) || n < 100) { toast('sampling interval must be an integer ≥ 100 ms', 'err'); return; }
+    params.sampling_interval_ms = n;
+  }
+  const endpoint = document.getElementById('ai-mp-endpoint').value.trim();
+  const model = document.getElementById('ai-mp-model').value.trim();
+  const cred = document.getElementById('ai-mp-cred').value.trim();
+  const filled = [endpoint, model].filter(Boolean).length;
+  if (filled === 2) {
+    const provider = { kind: selVal('ai-mp-kind'), endpoint, model };
+    if (cred) provider.credential_env = cred;
+    params.model_provider = provider;
+  } else if (filled > 0) {
+    toast('the model provider needs both endpoint and model', 'err');
+    return;
+  }
+  try {
+    const report = await apiPost('/api/roles/configure', params);
+    toast('saved: ' + (report.applied || []).join(', ') + ' — restart required', 'ok');
+    S.aiAgent = await api('/api/ai-agent');
+    renderAiAgent();
+    S.roles = null; /* role cards cache the diagnostics flag */
+    refreshConfig(true);
+  } catch (e) {
+    toast('save rejected: ' + e.message, 'err');
+  }
+}
+
 /* ============================ render/boot ============================ */
 function render() {
   ({ overview: renderOverview, peers: renderPeers, config: renderConfig, identity: renderIdentity,
-     keys: renderKeys, security: renderSecurity, signers: renderSigners, logs: renderLogs, metrics: renderMetrics }[S.tab] || renderOverview)();
+     keys: renderKeys, security: renderSecurity, signers: renderSigners, logs: renderLogs, metrics: renderMetrics,
+     roles: renderRoles, monitoring: renderMonitoring, 'ai-agent': renderAiAgent }[S.tab] || renderOverview)();
 }
 function boot() {
   buildNav();

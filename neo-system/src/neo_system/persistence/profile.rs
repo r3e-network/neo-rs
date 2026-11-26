@@ -113,6 +113,16 @@ pub struct FastPathStatsSnapshot {
     pub direct_faults: u64,
     /// Parsed transfers rejected by the engine-side eligibility checks.
     pub eligibility_declines: u64,
+    /// Declines reported by the engine-state gate.
+    pub decline_engine_state: u64,
+    /// Declines reported by the active-native-contract gate.
+    pub decline_native_unavailable: u64,
+    /// Declines reported by the plain-account participant gate.
+    pub decline_participant_kind: u64,
+    /// Declines reported by the fixed-fee whitelist gate.
+    pub decline_fixed_fee_whitelist: u64,
+    /// Declines reported by the instruction-budget gate.
+    pub decline_instruction_budget: u64,
     /// Verify-mode executions that fell back to the canonical interpreter.
     pub canonical_fallbacks: u64,
     /// Dual executions whose fingerprints diverged.
@@ -147,6 +157,11 @@ pub struct ParallelExecutionSnapshot {
 pub struct ExecutionStats {
     direct_transfers: AtomicU64,
     fast_path_declines: AtomicU64,
+    decline_engine_state: AtomicU64,
+    decline_native_unavailable: AtomicU64,
+    decline_participant_kind: AtomicU64,
+    decline_fixed_fee_whitelist: AtomicU64,
+    decline_instruction_budget: AtomicU64,
     direct_halts: AtomicU64,
     direct_faults: AtomicU64,
     canonical_fallbacks: AtomicU64,
@@ -175,6 +190,11 @@ impl Default for ExecutionStats {
         Self {
             direct_transfers: AtomicU64::default(),
             fast_path_declines: AtomicU64::default(),
+            decline_engine_state: AtomicU64::default(),
+            decline_native_unavailable: AtomicU64::default(),
+            decline_participant_kind: AtomicU64::default(),
+            decline_fixed_fee_whitelist: AtomicU64::default(),
+            decline_instruction_budget: AtomicU64::default(),
             direct_halts: AtomicU64::default(),
             direct_faults: AtomicU64::default(),
             canonical_fallbacks: AtomicU64::default(),
@@ -218,6 +238,11 @@ impl ExecutionStats {
             direct_halts: self.direct_halts.load(Ordering::Relaxed),
             direct_faults: self.direct_faults.load(Ordering::Relaxed),
             eligibility_declines: self.fast_path_declines.load(Ordering::Relaxed),
+            decline_engine_state: self.decline_engine_state.load(Ordering::Relaxed),
+            decline_native_unavailable: self.decline_native_unavailable.load(Ordering::Relaxed),
+            decline_participant_kind: self.decline_participant_kind.load(Ordering::Relaxed),
+            decline_fixed_fee_whitelist: self.decline_fixed_fee_whitelist.load(Ordering::Relaxed),
+            decline_instruction_budget: self.decline_instruction_budget.load(Ordering::Relaxed),
             canonical_fallbacks: self.canonical_fallbacks.load(Ordering::Relaxed),
             verification_mismatches: self.verification_mismatches.load(Ordering::Relaxed),
         }
@@ -478,8 +503,16 @@ impl ExecutionStrategyObserver for ExecutionStats {
         self.bump_direct_transfer_attempt();
     }
 
-    fn record_fast_path_decline(&self) {
+    fn record_fast_path_decline(&self, reason: DirectTransferDeclineReason) {
         self.fast_path_declines.fetch_add(1, Ordering::Relaxed);
+        let counter = match reason {
+            DirectTransferDeclineReason::EngineState => &self.decline_engine_state,
+            DirectTransferDeclineReason::NativeUnavailable => &self.decline_native_unavailable,
+            DirectTransferDeclineReason::ParticipantKind => &self.decline_participant_kind,
+            DirectTransferDeclineReason::FixedFeeWhitelist => &self.decline_fixed_fee_whitelist,
+            DirectTransferDeclineReason::InstructionBudget => &self.decline_instruction_budget,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 

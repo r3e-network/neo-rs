@@ -97,8 +97,8 @@ Key options:
 | Network | `--network-magic`, `--listen-port`, `--seed`, `--max-connections`, `--min-connections`, `--max-connections-per-address`, `--broadcast-history-limit`, `--disable-compression`, `--block-time` |
 | RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
-| Health & sync | `--health-port`, `--health-max-header-lag` |
-| Import | `--import-acc`, `--import-only` |
+| Health & sync | `--health-port`, `--health-bind` (default `127.0.0.1`; the routes are unauthenticated), `--health-max-header-lag` |
+| Import | `--import-acc`, `--import-only`, `--fast-sync` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet | `--wallet`, `--wallet-password` |
@@ -108,6 +108,8 @@ Environment variables:
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).
 - Run `neo-node --help` to see the exact env var attached to each flag.
 - During `--import-acc`, `neo-node` auto-selects `NEO_ROCKSDB_BATCH_PROFILE=high_throughput` unless you set `NEO_ROCKSDB_BATCH_PROFILE` explicitly.
+- `--import-acc` and `--fast-sync` also default the RocksDB memtable to `write_buffer_size = 16` (MiB) unless `[storage] write_buffer_size` is set.
+- `--fast-sync` (or `[fast_sync] enabled = true`) additionally defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512`; see [fast-sync.md](fast-sync.md).
 
 ## Interacting with a running node
 

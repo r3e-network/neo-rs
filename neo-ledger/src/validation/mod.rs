@@ -16,8 +16,8 @@ pub use block::{
     verify_block_proposal_policy, verify_block_with_cache, verify_execution_block_integrity,
 };
 pub use header::{
-    HEADER_VERIFY_GAS, validate_header_against_previous, verify_header, verify_header_with_cache,
-    verify_header_witness_against_hash,
+    HEADER_VERIFY_GAS, validate_header_against_previous, verify_header, verify_header_after,
+    verify_header_with_cache, verify_header_witness_against_hash,
 };
 pub use header_cache::{HeaderCache, HeaderCacheIter, MAX_HEADERS};
 pub use resolver::{

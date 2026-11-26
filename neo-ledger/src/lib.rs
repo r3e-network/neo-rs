@@ -63,7 +63,7 @@ pub use validation::{
     validate_timestamp_bounds, validate_timestamp_progression, validate_transaction_count,
     validate_transaction_count_raw, validate_wire_transaction_count_raw, validate_witness_scripts,
     verify_attribute, verify_block, verify_block_integrity, verify_block_proposal_policy,
-    verify_block_with_cache, verify_execution_block_integrity, verify_header,
+    verify_block_with_cache, verify_execution_block_integrity, verify_header, verify_header_after,
     verify_header_with_cache, verify_header_witness_against_hash, verify_standard_witness,
     verify_transaction, verify_transaction_state_dependent,
     verify_transaction_state_dependent_at_height, verify_transaction_state_independent,

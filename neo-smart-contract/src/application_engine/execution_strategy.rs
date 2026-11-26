@@ -23,6 +23,7 @@
 //! direct-dispatch counter.
 
 use super::ApplicationEngine;
+use super::DirectTransferDeclineReason;
 use super::fast_path::Nep17Parser;
 use neo_primitives::UInt160;
 use neo_vm::StackItem;
@@ -150,8 +151,9 @@ pub trait ExecutionStrategyObserver: Send + Sync {
     /// engine-side check (call flags, invoking state, native registration,
     /// activity, participant kind, or fixed-fee whitelisting) reaches this
     /// call. Scripts that were never transfer candidates do not: they were not
-    /// declined, they were simply not eligible candidates at all.
-    fn record_fast_path_decline(&self);
+    /// declined, they were simply not eligible candidates at all. `reason`
+    /// carries the first gate that declined the transfer.
+    fn record_fast_path_decline(&self, reason: DirectTransferDeclineReason);
 }
 
 /// Builds the isolated canonical engine used to verify a direct dispatch.
@@ -353,13 +355,15 @@ fn eligible_transfer<'a>(
     request: &'a ExecutionRequest<'_>,
 ) -> Option<&'a TransferParams> {
     let params = request.transfer?;
-    if engine.can_execute_direct_nep17_transfer(params) {
-        return Some(params);
+    match engine.direct_transfer_decline_reason(params) {
+        None => Some(params),
+        Some(reason) => {
+            if let Some(observer) = request.observer {
+                observer.record_fast_path_decline(reason);
+            }
+            None
+        }
     }
-    if let Some(observer) = request.observer {
-        observer.record_fast_path_decline();
-    }
-    None
 }
 
 /// `ExecutionMode::Auto`: direct dispatch when eligible, canonical otherwise.

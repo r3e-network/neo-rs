@@ -92,8 +92,21 @@ pub struct NodeCli {
     /// unset on a loopback bind, an ephemeral token is generated per boot and
     /// logged once.
     #[cfg(feature = "admin")]
-    #[arg(long, value_name = "TOKEN", env = "NEO_ADMIN_TOKEN")]
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "NEO_ADMIN_TOKEN",
+        hide_env_values = true
+    )]
     pub admin_token: Option<String>,
+
+    /// Reverse proxy the admin console accepts requests from (it must append
+    /// `X-Forwarded-For`). Other connections are refused; set this when a TLS
+    /// terminating proxy fronts the console so clients are throttled
+    /// individually.
+    #[cfg(feature = "admin")]
+    #[arg(long, value_name = "ADDR", env = "NEO_ADMIN_TRUSTED_PROXY")]
+    pub admin_trusted_proxy: Option<std::net::IpAddr>,
 
     /// Override RPC bind address.
     #[arg(long, value_name = "ADDR", env = "NEO_RPC_BIND")]
@@ -108,11 +121,21 @@ pub struct NodeCli {
     pub rpc_disable_cors: bool,
 
     /// Override RPC basic auth username.
-    #[arg(long, value_name = "USER", env = "NEO_RPC_USER")]
+    #[arg(
+        long,
+        value_name = "USER",
+        env = "NEO_RPC_USER",
+        hide_env_values = true
+    )]
     pub rpc_user: Option<String>,
 
     /// Override RPC basic auth password.
-    #[arg(long, value_name = "PASS", env = "NEO_RPC_PASS")]
+    #[arg(
+        long,
+        value_name = "PASS",
+        env = "NEO_RPC_PASS",
+        hide_env_values = true
+    )]
     pub rpc_pass: Option<String>,
 
     /// Override RPC TLS certificate path.
@@ -120,7 +143,12 @@ pub struct NodeCli {
     pub rpc_tls_cert: Option<String>,
 
     /// Override RPC TLS certificate password.
-    #[arg(long, value_name = "PASS", env = "NEO_RPC_TLS_PASS")]
+    #[arg(
+        long,
+        value_name = "PASS",
+        env = "NEO_RPC_TLS_PASS",
+        hide_env_values = true
+    )]
     pub rpc_tls_cert_password: Option<String>,
 
     /// Override logging path.
@@ -230,11 +258,47 @@ pub struct NodeCli {
     #[arg(long, requires = "import_acc")]
     pub import_only: bool,
 
-    /// Enable a lightweight health check server (HTTP on localhost) reporting readiness.
+    /// Bootstrap the chain from an NGD data package before networking.
+    ///
+    /// Equivalent to `[fast_sync] enabled = true` in the profile: the node
+    /// downloads the smallest matching package from the NGD sync catalog
+    /// (MD5-verified, resumable), imports it with the accelerated importer,
+    /// and then joins the network for the tail sync. An explicit
+    /// `--import-acc` path takes precedence.
+    #[arg(long, env = "NEO_FAST_SYNC")]
+    pub fast_sync: bool,
+
+    /// Bootstrap the chain from a NeoFS archive container before networking.
+    ///
+    /// Equivalent to `[neofs_sync] enabled = true` in the profile: the node
+    /// streams the container's block objects (one serialized block per
+    /// object, indexed by a numeric attribute) through the regular import
+    /// path, then joins the network for the tail sync. An explicit
+    /// `--import-acc` path takes precedence. Requires the `neofs-sync`
+    /// build feature.
+    #[arg(long, env = "NEO_NEOFS_SYNC")]
+    pub neofs_sync: bool,
+
+    /// Enable the health and metrics HTTP listener (`/live`, `/healthz`, `/readyz`,
+    /// `/health`, `/ready`, `/metrics`) on this port. Also opened by an enabled
+    /// `[telemetry.metrics]` section.
     #[arg(long, value_name = "PORT", env = "NEO_HEALTH_PORT")]
     pub health_port: Option<u16>,
 
-    /// Fail healthz when header lag exceeds this value (blocks). Defaults to 20 when not set; use 0 to disable the check.
+    /// Address for the health and metrics listener (loopback only by default).
+    ///
+    /// The routes are unauthenticated: bind another address only for a trusted
+    /// scraper that cannot reach the node over loopback.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "NEO_HEALTH_BIND",
+        default_value_t = crate::health::DEFAULT_BIND.to_string()
+    )]
+    pub health_bind: String,
+
+    /// Fail /healthz, /readyz (and the /health, /ready aliases) when the header lag
+    /// exceeds this value (blocks). Defaults to 300; 0 disables the check.
     #[arg(long, value_name = "BLOCKS", env = "NEO_HEALTH_MAX_HEADER_LAG")]
     pub health_max_header_lag: Option<u32>,
 
@@ -255,7 +319,12 @@ pub struct NodeCli {
     pub wallet: Option<PathBuf>,
 
     /// Password for the NEP-6 wallet file.
-    #[arg(long, value_name = "PASSWORD", env = "NEO_WALLET_PASSWORD")]
+    #[arg(
+        long,
+        value_name = "PASSWORD",
+        env = "NEO_WALLET_PASSWORD",
+        hide_env_values = true
+    )]
     pub wallet_password: Option<String>,
 
     /// Migrate from neo-cli or neo-go data directory.
@@ -282,4 +351,106 @@ pub struct NodeCli {
     /// Skip storage migration, only import configuration.
     #[arg(long, requires = "migrate_from")]
     pub migrate_config_only: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn looks_secret(text: &str) -> bool {
+        ["pass", "secret", "token", "credential"]
+            .iter()
+            .any(|fragment| text.to_lowercase().contains(fragment))
+    }
+
+    #[test]
+    fn secret_arguments_hide_their_environment_values() {
+        // `--help` prints `[env: NAME=value]` unless the value is hidden, so
+        // anyone able to run the binary would read credentials out of the
+        // environment it was started from.
+        let command = NodeCli::command();
+        let mut guarded = 0;
+        for argument in command.get_arguments() {
+            let Some(variable) = argument.get_env() else {
+                continue;
+            };
+            let variable = variable.to_string_lossy();
+            let name = argument.get_long().unwrap_or_default();
+            if !looks_secret(&variable) && !looks_secret(name) {
+                continue;
+            }
+            assert!(
+                argument.is_hide_env_values_set(),
+                "--{name} ({variable}) prints its environment value into --help"
+            );
+            assert!(
+                !argument.is_hide_env_set(),
+                "--{name} should still name its variable so operators can find it"
+            );
+            guarded += 1;
+        }
+        assert!(
+            guarded >= 4,
+            "expected the RPC, TLS and wallet credentials to be scanned, found {guarded}"
+        );
+    }
+
+    #[test]
+    fn health_listener_defaults_to_loopback() {
+        let cli = NodeCli::parse_from(["neo-node"]);
+        assert_eq!(cli.health_port, None);
+        assert_eq!(cli.health_bind, "127.0.0.1");
+        let bind = crate::health::resolve_bind(&cli.health_bind, 9090).expect("default bind");
+        assert!(bind.ip().is_loopback());
+
+        let cli = NodeCli::parse_from([
+            "neo-node",
+            "--health-port",
+            "9090",
+            "--health-bind",
+            "0.0.0.0",
+        ]);
+        assert_eq!(cli.health_port, Some(9090));
+        assert_eq!(cli.health_bind, "0.0.0.0");
+        assert!(
+            !crate::health::resolve_bind(&cli.health_bind, 9090)
+                .expect("any")
+                .ip()
+                .is_loopback()
+        );
+        // A host name is reported instead of resolved or silently widened.
+        assert!(crate::health::resolve_bind("localhost", 9090).is_err());
+    }
+
+    #[test]
+    fn empty_environment_values_behave_as_unset() {
+        // Compose files and orchestrators hand variables through as `NAME=`
+        // when nothing is configured (docker-compose.yml does it for
+        // NEO_RPC_PORT and NEO_LISTEN_PORT). That must not turn into an empty
+        // value or a parse error.
+        let variable = "NEO_CLAP_EMPTY_VALUE_PROBE";
+        let mut command = clap::Command::new("probe").arg(
+            clap::Arg::new("port")
+                .long("port")
+                .env(variable)
+                .value_parser(clap::value_parser!(u16)),
+        );
+
+        let unset = command.clone().try_get_matches_from(["probe"]);
+        assert!(unset.is_ok());
+
+        // SAFETY: the variable is private to this test.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var(variable, "");
+        }
+        let empty = command.try_get_matches_from(["probe"]);
+        // SAFETY: the variable is private to this test.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var(variable);
+        }
+        empty.unwrap_or_else(|err| panic!("an empty environment value must be ignored: {err}"));
+    }
 }

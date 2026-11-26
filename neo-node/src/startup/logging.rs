@@ -4,11 +4,72 @@ use super::tasks::BackgroundTasks;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::metrics::AccelerationSnapshot;
-use neo_system::NeoSystem;
+use neo_system::{ExecutionProfileSnapshot, NeoSystem};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use sysinfo::{DiskExt, System, SystemExt};
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// Per-interval deltas of the opt-in persistence stage timings.
+///
+/// Stage times are wall-clock sums, so a stage can exceed the interval when
+/// the measured work overlaps another stage it nests (see
+/// `ExecutionProfileSnapshot`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct PersistProfileDelta {
+    pub(crate) blocks: u64,
+    pub(crate) snapshot_open_ms: u64,
+    pub(crate) transaction_hash_ms: u64,
+    pub(crate) on_persist_ms: u64,
+    pub(crate) transaction_loop_ms: u64,
+    pub(crate) post_persist_ms: u64,
+    pub(crate) participant_precommit_ms: u64,
+    pub(crate) state_change_extraction_ms: u64,
+    pub(crate) mpt_ms: u64,
+    pub(crate) store_commit_ms: u64,
+    pub(crate) store_change_application_ms: u64,
+    pub(crate) store_write_batch_build_ms: u64,
+    pub(crate) store_database_write_ms: u64,
+    pub(crate) runtime_update_ms: u64,
+    pub(crate) post_commit_ms: u64,
+}
+
+/// Difference between two persistence profile samples.
+///
+/// Returns `None` when no block was profiled between the samples or when the
+/// second sample does not continue the first (profiling was toggled, which
+/// restarts the sample).
+pub(crate) fn persist_profile_delta(
+    previous: &ExecutionProfileSnapshot,
+    current: &ExecutionProfileSnapshot,
+) -> Option<PersistProfileDelta> {
+    let blocks = current.blocks.checked_sub(previous.blocks)?;
+    if blocks == 0 {
+        return None;
+    }
+    let millis = |stage: fn(&ExecutionProfileSnapshot) -> Duration| {
+        let delta = stage(current).saturating_sub(stage(previous));
+        u64::try_from(delta.as_millis()).unwrap_or(u64::MAX)
+    };
+    Some(PersistProfileDelta {
+        blocks,
+        snapshot_open_ms: millis(|profile| profile.snapshot_open),
+        transaction_hash_ms: millis(|profile| profile.transaction_hash),
+        on_persist_ms: millis(|profile| profile.on_persist),
+        transaction_loop_ms: millis(|profile| profile.transaction_loop),
+        post_persist_ms: millis(|profile| profile.post_persist),
+        participant_precommit_ms: millis(|profile| profile.participant_precommit),
+        state_change_extraction_ms: millis(|profile| profile.state_change_extraction),
+        mpt_ms: millis(|profile| profile.mpt),
+        store_commit_ms: millis(|profile| profile.store_commit),
+        store_change_application_ms: millis(|profile| profile.store_change_application),
+        store_write_batch_build_ms: millis(|profile| profile.store_write_batch_build),
+        store_database_write_ms: millis(|profile| profile.store_database_write),
+        runtime_update_ms: millis(|profile| profile.runtime_update),
+        post_commit_ms: millis(|profile| profile.post_commit),
+    })
+}
 
 pub(crate) fn start_health_endpoint_if_enabled(
     tasks: &BackgroundTasks,
@@ -16,34 +77,63 @@ pub(crate) fn start_health_endpoint_if_enabled(
     node_config: &NodeConfig,
     health_state: Arc<RwLock<crate::health::HealthState>>,
 ) {
-    let Some(health_port) = cli.health_port else {
-        return;
-    };
+    // `--health-port` and an enabled `[telemetry.metrics]` section each name a
+    // listener. The profile section used to be parsed and displayed but never
+    // opened, so the documented Prometheus endpoint did not exist.
+    let metrics = node_config
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.metrics.as_ref())
+        .filter(|metrics| metrics.enabled)
+        .map(|metrics| {
+            (
+                metrics
+                    .bind_address
+                    .clone()
+                    .unwrap_or_else(|| crate::health::DEFAULT_BIND.to_string()),
+                metrics.port.unwrap_or(crate::health::DEFAULT_METRICS_PORT),
+            )
+        });
+    let cli_listener = cli.health_port.map(|port| (cli.health_bind.clone(), port));
 
-    let max_lag = cli
-        .health_max_header_lag
-        .unwrap_or(crate::health::DEFAULT_MAX_HEADER_LAG);
-    let storage_for_health = node_config.storage_path();
+    let max_lag = crate::health::max_header_lag(cli.health_max_header_lag);
     let rpc_enabled_for_health = node_config.rpc.enabled;
-    let shutdown = tasks.cancellation_token();
 
-    tasks.spawn("health endpoint", async move {
-        if let Err(e) = crate::health::serve_health_with_state(
-            health_port,
-            max_lag,
-            storage_for_health,
-            rpc_enabled_for_health,
-            health_state,
-            async move {
-                shutdown.cancelled().await;
-            },
-        )
-        .await
-        {
-            error!(target: "neo", error = %e, "health endpoint failed");
+    for (address, port) in crate::health::listener_addresses(cli_listener, metrics) {
+        let bind = match crate::health::resolve_bind(&address, port) {
+            Ok(bind) => bind,
+            Err(error) => {
+                error!(target: "neo", %error, "health endpoint not started");
+                continue;
+            }
+        };
+        if !bind.ip().is_loopback() {
+            // The routes are unauthenticated and expose chain activity metrics.
+            warn!(
+                target: "neo",
+                %bind,
+                "health and metrics endpoint accepts connections from other hosts; prefer 127.0.0.1"
+            );
         }
-    });
-    info!(target: "neo", port = health_port, "health endpoint started");
+
+        let health_state = health_state.clone();
+        let shutdown = tasks.cancellation_token();
+        tasks.spawn("health endpoint", async move {
+            if let Err(e) = crate::health::serve_health_with_state(
+                bind,
+                max_lag,
+                rpc_enabled_for_health,
+                health_state,
+                async move {
+                    shutdown.cancelled().await;
+                },
+            )
+            .await
+            {
+                error!(target: "neo", error = %e, "health endpoint failed");
+            }
+        });
+    }
 }
 
 pub(crate) fn spawn_metrics_pump(
@@ -62,6 +152,8 @@ pub(crate) fn spawn_metrics_pump(
         const FAST_SYNC_ENABLE_LAG: u32 = 5_000;
         const FAST_SYNC_DISABLE_LAG: u32 = 500;
         let mut fast_sync_enabled = metrics_system.context().is_fast_sync_mode();
+        let mut previous_profile: Option<ExecutionProfileSnapshot> = None;
+        let mut profile_reported_at = Instant::now();
         loop {
             tokio::select! {
                 () = tokio::time::sleep(tick) => {}
@@ -133,10 +225,9 @@ pub(crate) fn spawn_metrics_pump(
                     .filter(|disk| storage_path.starts_with(disk.mount_point()))
                     .max_by_key(|disk| disk.mount_point().as_os_str().len())
                 {
-                    const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
                     crate::metrics::update_storage_metrics(
-                        disk.available_space() as f64 / BYTES_PER_GB,
-                        disk.total_space() as f64 / BYTES_PER_GB,
+                        disk.available_space(),
+                        disk.total_space(),
                     );
                 }
             }
@@ -150,6 +241,44 @@ pub(crate) fn spawn_metrics_pump(
             crate::metrics::update_acceleration_metrics(collect_acceleration_snapshot(
                 &metrics_system,
             ));
+
+            // Enabled with `[execution] profiling`: where the persisting
+            // thread spent the last seconds. Only live samples are reported.
+            let profile = metrics_system.execution_stats().profile_snapshot();
+            if profile.enabled {
+                let now = Instant::now();
+                if now.duration_since(profile_reported_at) >= Duration::from_secs(5)
+                    && let Some(previous) = &previous_profile
+                    && let Some(delta) = persist_profile_delta(previous, &profile)
+                {
+                    let interval = now.duration_since(profile_reported_at);
+                    profile_reported_at = now;
+                    info!(
+                        target: "neo",
+                        height = block_height,
+                        interval_ms = interval.as_millis() as u64,
+                        blocks = delta.blocks,
+                        snapshot_open_ms = delta.snapshot_open_ms,
+                        hash_ms = delta.transaction_hash_ms,
+                        on_persist_ms = delta.on_persist_ms,
+                        tx_loop_ms = delta.transaction_loop_ms,
+                        post_persist_ms = delta.post_persist_ms,
+                        precommit_ms = delta.participant_precommit_ms,
+                        change_extraction_ms = delta.state_change_extraction_ms,
+                        mpt_ms = delta.mpt_ms,
+                        store_commit_ms = delta.store_commit_ms,
+                        change_application_ms = delta.store_change_application_ms,
+                        batch_build_ms = delta.store_write_batch_build_ms,
+                        db_write_ms = delta.store_database_write_ms,
+                        runtime_update_ms = delta.runtime_update_ms,
+                        post_commit_ms = delta.post_commit_ms,
+                        "block persist profile"
+                    );
+                }
+                previous_profile = Some(profile);
+            } else {
+                previous_profile = None;
+            }
 
             // Honest metrics: every reported value is backed by a real data
             // source. No verified-height tracker exists in this build, so the
@@ -168,6 +297,10 @@ pub(crate) fn spawn_metrics_pump(
 
             {
                 let mut state = pump_health_state.write().await;
+                // Readiness compares the header height with the persisted
+                // height. Leaving `current_height` at its default reported a
+                // fully synced node as lagging behind genesis forever.
+                state.current_height = block_height;
                 state.block_height = block_height;
                 state.header_height = header_height;
                 state.peer_count = peer_count as u32;
@@ -218,6 +351,48 @@ mod tests {
     use super::*;
     use neo_protocol::ProtocolSettings;
     use std::time::Duration;
+
+    #[test]
+    fn persist_profile_delta_reports_only_the_blocks_between_two_samples() {
+        let previous = ExecutionProfileSnapshot {
+            enabled: true,
+            blocks: 10,
+            store_commit: Duration::from_millis(20),
+            on_persist: Duration::from_millis(5),
+            ..ExecutionProfileSnapshot::default()
+        };
+        let current = ExecutionProfileSnapshot {
+            enabled: true,
+            blocks: 35,
+            store_commit: Duration::from_millis(70),
+            on_persist: Duration::from_millis(17),
+            mpt: Duration::from_millis(3),
+            ..ExecutionProfileSnapshot::default()
+        };
+
+        let delta = persist_profile_delta(&previous, &current).expect("blocks were profiled");
+
+        assert_eq!(delta.blocks, 25);
+        assert_eq!(delta.store_commit_ms, 50);
+        assert_eq!(delta.on_persist_ms, 12);
+        assert_eq!(delta.mpt_ms, 3);
+        assert_eq!(delta.transaction_loop_ms, 0);
+    }
+
+    #[test]
+    fn persist_profile_delta_skips_idle_and_restarted_samples() {
+        let sample = ExecutionProfileSnapshot {
+            enabled: true,
+            blocks: 10,
+            ..ExecutionProfileSnapshot::default()
+        };
+
+        // No block since the previous sample.
+        assert_eq!(persist_profile_delta(&sample, &sample), None);
+        // Profiling was toggled: the new sample restarted from zero.
+        let restarted = ExecutionProfileSnapshot::default();
+        assert_eq!(persist_profile_delta(&sample, &restarted), None);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn metrics_pump_exits_on_background_shutdown() {

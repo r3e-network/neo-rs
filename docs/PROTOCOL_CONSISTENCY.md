@@ -66,9 +66,11 @@ Resulting architecture:
 Runner: `scripts/mainnet-full-validation.sh campaign` (dense) and `… verify`
 (sampled); reports under `outputs/` via `scripts/mainnet_gate_report.py`. A
 dense run that aborts exits non-zero and writes only `.campaign-aborted`; a
-success marker is written **only** on a clean full pass. Known expected-stop
-heights: 5107 (`CommitteeInfoContract.setInfo`), 21373 (GasToken fee-burn),
-980196, 1465790.
+success marker is written **only** on a clean full pass. The former expected-stop
+heights (5107 `CommitteeInfoContract.setInfo`, 21373 GasToken fee-burn, 980196,
+1465790) all **matched** in the 2026-11-20 contiguous persisted-root sweep
+[0, 13,141,250] (`reports/mainnet-replay-root-sweep`); see
+`docs/protocol-consistency/STATUS.md`.
 
 ## API / tooling reference
 
@@ -78,8 +80,8 @@ heights: 5107 (`CommitteeInfoContract.setInfo`), 21373 (GasToken fee-burn),
 | `scripts/compare-local-csharp-rust-stateroots.py` | Batch RPC compare local Rust vs C# |
 | `scripts/continuous-stateroot-validation.py` | Fail-closed continuous compare while syncing |
 | `scripts/verify-protocol-consistency.py` | Orchestrator: golden refresh, compare, report |
-| `neo-core/tests/mainnet_state_roots_vs_csharp.rs` | Bulk DB vs jsonl (ignored without data) |
-| `neo-core/tests/mainnet_block_*_repro.rs` | Single-height divergence reproducers |
+| `tools/state-root-diff` (`state-root-sweep` bin) | Offline persisted-root sweep: replay DB vs `reference_stateroots.jsonl`, fail-closed, read-only |
+| `neo-vm/tests/vm_vector_regression.rs` | Always-on `cargo test` gate replaying the VM differential corpus (99 diff + 708 chain vectors), pinned census + determinism |
 
 ### Environment
 
@@ -235,7 +237,11 @@ python scripts/continuous-stateroot-validation.py --once \
 
 ## Current status (authoritative)
 
-See `docs/protocol-consistency/STATUS.md`. Partial historical windows were
-validated in past plans; **tip-level equivalence is not currently proven**, and
-known single-height divergences remain documented in `mainnet_block_*_repro.rs`
-comments until fixed and re-verified.
+See `docs/protocol-consistency/STATUS.md`. The contiguous persisted-root sweep
+(2026-11-20) verified **[0, 13,141,250]** with zero mismatches (offline, read-only
+DB; `reports/mainnet-replay-root-sweep`), retiring the former single-height
+divergences whose `neo-core` reproducers were removed with that crate.
+**Tip-level / 100% equivalence is still not proven**: the behaviour lane
+(applog compare) stopped at 44538, the sweep is offline persisted-root equality
+rather than fresh two-RPC provenance, `H` is below the live tip, and post-Huyao
+semantics are not config-activated in the replay presets.

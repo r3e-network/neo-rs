@@ -85,26 +85,21 @@ impl AttestationService {
             ));
         }
 
-        let evidence = self._enclave.sgx_evidence().ok_or_else(|| {
-            TeeError::FeatureNotEnabled(
-                "strict SGX mode requires verified quote evidence during enclave initialization"
-                    .to_string(),
-            )
-        })?;
+        // R16: the returned evidence is always hardware-verified for exactly
+        // this request's report data — either the init-time quote already
+        // binds it, or a fresh DCAP-verified quote was produced for it via the
+        // operator quote service. Initialization evidence is never
+        // re-presented as a proof for a different request.
+        let evidence = self._enclave.attest_fresh_evidence(&report_data)?;
+        Ok(Self::report_from_verified_evidence(evidence))
+    }
 
-        if evidence.report_data != report_data {
-            // R16: the verified quote is bound to the report data captured at
-            // enclave initialization. Returning it for a different request
-            // would present initialization evidence as if it proved THIS
-            // request (attest_key/attest_ordering payloads) — refuse instead.
-            return Err(TeeError::AttestationFailed(
-                "requested report_data does not match the verified SGX quote report_data; \
-                 strict-mode evidence cannot be reused as a proof for this request"
-                    .to_string(),
-            ));
-        }
-
-        Ok(AttestationReport {
+    /// Build a strict-mode report from hardware-verified quote evidence.
+    #[cfg(feature = "tee-sgx")]
+    fn report_from_verified_evidence(
+        evidence: crate::sgx::VerifiedSgxEvidence,
+    ) -> AttestationReport {
+        AttestationReport {
             version: 1,
             report_type: ReportType::Remote,
             mrenclave: evidence.mrenclave,
@@ -123,7 +118,7 @@ impl AttestationService {
             },
             raw_report: evidence.quote.clone(),
             quote: Some(evidence.quote),
-        })
+        }
     }
 
     #[cfg(not(feature = "tee-sgx"))]

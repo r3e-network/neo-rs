@@ -3,8 +3,8 @@
 //! The VM owns only the semantics-free pieces: the fast-path error vocabulary
 //! ([`FastPathError`]) and a generic bytecode cursor ([`InstructionCursor`]).
 //! Application-level fast-path decisions - recognizing the NEP-17 transfer
-//! template, classifying transactions, and direct native dispatch - live with
-//! the application engine in `neo-smart-contract`.
+//! template and direct native dispatch - live with the application engine in
+//! `neo-smart-contract`.
 //!
 //! ## Safety
 //!

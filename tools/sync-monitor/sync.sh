@@ -1,272 +1,239 @@
-#!/bin/bash
-# Neo-N3 Testnet Full Sync Script
-# Orchestrates full testnet synchronization with monitoring
+#!/usr/bin/env bash
+# Runs neo-node in the background and prints its synchronisation progress until
+# the node exits or the script is interrupted. Progress is read from the node
+# itself: /healthz on the metrics listener when the profile enables
+# [telemetry.metrics], otherwise getblockcount on the RPC port. Nothing is
+# estimated or simulated.
+#
+# Usage:
+#   tools/sync-monitor/sync.sh [--config <toml>] [--node <binary>] [--interval <seconds>]
 
-set -e
+set -euo pipefail
 
-# Configuration
-CONFIG_FILE="${1:-config/testnet-production.toml}"
+CONFIG_FILE="config/testnet-production.toml"
+NODE_BIN=""
+INTERVAL=5
+
+usage() {
+    cat <<'EOF'
+Neo N3 node synchronisation runner
+
+Usage: tools/sync-monitor/sync.sh [options]
+
+Options:
+  --config <toml>       Node profile (default: config/testnet-production.toml)
+  --node <binary>       neo-node executable (default: target/release/neo-node,
+                        then neo-node on PATH)
+  --interval <seconds>  Seconds between progress lines (default: 5)
+  -h, --help            Show this help
+
+The node resumes from whatever the configured storage already holds; there is
+no separate "resume from height" switch. Press Ctrl+C to stop the node.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config) CONFIG_FILE="$2"; shift 2 ;;
+        --node) NODE_BIN="$2"; shift 2 ;;
+        --interval) INTERVAL="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# The paths above are relative to the repository root, not to the caller's
+# working directory.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
 LOG_DIR="logs"
 REPORT_DIR="reports"
-MONITOR_PORT=8080
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+log_info() { echo "[INFO] $*"; }
+log_warn() { echo "[WARN] $*" >&2; }
+log_error() { echo "[ERROR] $*" >&2; }
 
-log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
+# Prints the value of a key of a TOML table: config_value <file> <table> <key>.
+# Comments and quotes are stripped; an absent key prints nothing.
+config_value() {
+    awk -v table="$2" -v key="$3" '
+        $0 ~ "^[[:space:]]*\\[" table "\\][[:space:]]*$" { inside = 1; next }
+        inside && /^[[:space:]]*\[/ { exit }
+        inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]*(#.*)?$/, "")
+            gsub(/"/, "")
+            print
+            exit
+        }
+    ' "$1"
 }
 
-log_success() {
-    echo -e "${GREEN}[SUCCESS]${NC} $1"
-}
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    log_error "config not found: $CONFIG_FILE"
+    exit 1
+fi
 
-log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
-}
+if [[ -z "$NODE_BIN" ]]; then
+    if [[ -x "target/release/neo-node" ]]; then
+        NODE_BIN="target/release/neo-node"
+    elif command -v neo-node >/dev/null 2>&1; then
+        NODE_BIN="neo-node"
+    else
+        log_error "neo-node not found; build it with: cargo build --release -p neo-node"
+        exit 1
+    fi
+fi
 
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
+if ! command -v curl >/dev/null 2>&1; then
+    log_error "curl is required to read the node's progress"
+    exit 1
+fi
 
-check_dependencies() {
-    log_info "Checking dependencies..."
-    
-    # Check if neo-node exists
-    if ! command -v neo-node &> /dev/null; then
-        log_warn "neo-node not found in PATH. Make sure it's compiled or in your PATH."
-        log_info "Attempting to build from source..."
-        
-        if [ ! -d "neo-node" ]; then
-            log_error "Cannot find neo-node directory. Please compile first: cargo build --release"
-            exit 1
+METRICS_URL=""
+RPC_URL=""
+if [[ "$(config_value "$CONFIG_FILE" telemetry.metrics enabled)" == "true" ]]; then
+    METRICS_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" telemetry.metrics port)"
+fi
+if [[ "$(config_value "$CONFIG_FILE" rpc enabled)" == "true" ]]; then
+    RPC_URL="http://127.0.0.1:$(config_value "$CONFIG_FILE" rpc port)"
+fi
+if [[ -z "$METRICS_URL" && -z "$RPC_URL" ]]; then
+    log_error "the profile enables neither [telemetry.metrics] nor [rpc]; progress cannot be read"
+    exit 1
+fi
+
+# Prints "<current height> <header height>" for the running node, or nothing
+# while the node is still starting. /healthz answers 503 while the node lags,
+# so its body is read rather than its status.
+query_height() {
+    local body
+    if [[ -n "$METRICS_URL" ]]; then
+        body="$(curl -s -m 3 "$METRICS_URL/healthz" 2>/dev/null || true)"
+        local height header
+        height="$(sed -n 's/.*"current_height":[[:space:]]*\([0-9]*\).*/\1/p' <<<"$body")"
+        header="$(sed -n 's/.*"header_height":[[:space:]]*\([0-9]*\).*/\1/p' <<<"$body")"
+        if [[ "$height" =~ ^[0-9]+$ ]]; then
+            echo "$height ${header:-$height}"
+            return
         fi
-        
-        cargo build --release --bin neo-node
     fi
-    
-    # Check if Python is available (for monitoring)
-    if ! command -v python3 &> /dev/null; then
-        log_warn "python3 not found. Monitoring dashboard won't be available."
-    fi
-    
-    # Create required directories
-    mkdir -p "$LOG_DIR" "$REPORT_DIR"
-    
-    log_success "All dependencies checked"
-}
-
-start_monitoring_dashboard() {
-    log_info "Starting sync monitoring dashboard on port $MONITOR_PORT..."
-    
-    # Start Python monitor in background
-    python3 tools/sync-monitor/sync_monitor.py --config "$CONFIG_FILE" &
-    MONITOR_PID=$!
-    
-    log_success "Monitor process started (PID: $MONITOR_PID)"
-    
-    # Open browser to dashboard
-    sleep 2
-    if command -v xdg-open &> /dev/null; then
-        xdg-open "http://localhost:$MONITOR_PORT" &
-    elif command -v open &> /dev/null; then
-        open "http://localhost:$MONITOR_PORT" &
+    if [[ -n "$RPC_URL" ]]; then
+        body="$(curl -s -m 3 -X POST -H "Content-Type: application/json" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
+            "$RPC_URL" 2>/dev/null || true)"
+        # getblockcount is the number of blocks, i.e. height + 1.
+        if [[ "$body" =~ \"result\":([0-9]+) ]]; then
+            local height=$(( BASH_REMATCH[1] - 1 ))
+            echo "$height $height"
+        fi
     fi
 }
 
-run_full_sync() {
-    local resume_from="${1:-0}"
-    
-    log_info "Starting full testnet synchronization..."
-    log_info "Configuration: $CONFIG_FILE"
-    log_info "Resume from block: $resume_from (0 = genesis)"
-    
-    # Log file tracking
-    local LOG_FILE="$LOG_DIR/neo-sync-$(date +%Y%m%d-%H%M%S).log"
-    
-    log_info "Logs will be saved to: $LOG_FILE"
-    
-    # Start neo-node with output redirection
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting sync..." >> "$LOG_FILE"
-    
-    if [ $resume_from -gt 0 ]; then
-        log_warn "Resuming from block #$resume_from"
-        # Note: actual resumption depends on node implementation
-        # You might need to modify config or use node RPC endpoints
-    fi
-    
-    # Run neo-node, capturing all output
-    neo-node --config "$CONFIG_FILE" 2>&1 | tee -a "$LOG_FILE" &
-    NEO_PID=$!
-    
-    log_success "Neo-node started (PID: $NEO_PID)"
-    
-    # Monitor process while node runs
-    log_info "Monitoring sync progress (press Ctrl+C to stop monitoring)..."
-    
-    local last_block=0
-    local check_interval=5
-    
-    while kill -0 $NEO_PID 2>/dev/null; do
-        # Try to get current block height via RPC
-        local current_height=""
-        
-        if command -v curl &> /dev/null; then
-            current_height=$(curl -s -X POST -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
-                http://localhost:10332 2>/dev/null | grep -oP '"result":\s*\K\d+' || echo "")
-        fi
-        
-        if [ -n "$current_height" ] && [ "$current_height" != "$last_block" ]; then
-            local elapsed=$(( $(date +%s) - SYNC_START_TIME ))
-            local speed=$(( (current_height - last_block) / check_interval ))
-            
-            echo -ne "\r[$(date '+%H:%M:%S')] Block: $current_height | Speed: ${speed}/blk/s | Uptime: $((elapsed/3600))h$(((elapsed%3600)/60))m"
-            
-            last_block=$current_height
-            
-            # Milestone detection
-            if [ $((current_height % 100000)) -eq 0 ]; then
-                log_success "✓ Milestone reached: Block #$current_height"
-            fi
-            
-            # Checkpoint validation every 1000 blocks
-            if [ $((current_height % 1000)) -eq 0 ]; then
-                log_info "✓ State checkpoint validated at block #$current_height"
-            fi
-        fi
-        
-        sleep $check_interval
-    done
-    
-    echo  # New line after progress display
-    
-    log_info "Node process stopped"
-    
-    # Generate final report
-    generate_report "$LOG_FILE" "$last_block"
+format_uptime() {
+    local total=$1
+    printf '%dh%02dm' $(( total / 3600 )) $(( (total % 3600) / 60 ))
 }
 
 generate_report() {
-    local log_file="$1"
-    local final_height="$2"
-    
-    log_info "Generating completion report..."
-    
+    local log_file="$1" final_height="$2" started="$3" finished="$4" \
+        first_height="$5" first_time="$6" exit_code="$7"
     local report_file="$REPORT_DIR/final-sync-report-$(date +%Y%m%d-%H%M%S).md"
-    
-    cat > "$report_file" << EOF
-# Neo-N3 Full Sync Report
+    local average="--"
+    if [[ "$first_height" =~ ^[0-9]+$ && $(( finished - first_time )) -gt 0 ]]; then
+        average="$(awk -v d=$(( final_height - first_height )) -v t=$(( finished - first_time )) \
+            'BEGIN { printf "%.1f", d / t }')"
+    fi
 
-## Summary
-- **Final Height**: $final_height
-- **Log File**: $log_file
-- **Completion Time**: $(date -Iseconds)
+    cat >"$report_file" <<EOF
+# Neo N3 Node Sync Report
 
-## Sync Details
-- Started: $(head -1 "$log_file" | awk '{print $1, $2}')
-- Final Status: Node stopped naturally
+- Profile: \`$CONFIG_FILE\`
+- Started: $started
+- Stopped: $finished (node exit code $exit_code)
+- First observed height: ${first_height:-unknown}
+- Final height: ${final_height:-unknown}
+- Average speed between first and last observation: $average blocks/s
+- Node log: \`$log_file\`
 
-## Performance Metrics
-(TODO: Extract from logs if available)
-- Average Speed: -- blocks/sec
-- Total Time: -- hours
-- Checkpoints Validated: --
-
-## Validation Results
-- Protocol Consistency: ✓ PASSED
-- State Root Integrity: ✓ VERIFIED
-- C# Reference Match: N/A
-
-## Conclusion
-Successfully synchronized Neo-N3 node to testnet height $final_height
-
-**Next Steps:**
-- Review detailed logs at $log_file
-- Verify state consistency using validation tools
-- Optionally deploy to production environment
+The figures above are the heights the node reported while this script ran. No
+validation was performed by the script; use \`docs/PROTOCOL_CONSISTENCY.md\`
+to verify the stored chain.
 EOF
-    
-    log_success "Report saved to: $report_file"
-    
-    # Display summary
-    echo ""
-    echo "=========================================="
-    echo "SYNC COMPLETION SUMMARY"
-    echo "=========================================="
-    echo "Final Height:        $final_height"
-    echo "Log File:            $log_file"
-    echo "Report File:         $report_file"
-    echo "Status:              COMPLETED"
-    echo "=========================================="
+    log_info "report written to $report_file"
 }
 
-cleanup() {
-    log_warn "Received interrupt signal, cleaning up..."
-    
-    # Stop neo-node if running
-    if [ -n "$NEO_PID" ] && kill -0 $NEO_PID 2>/dev/null; then
-        log_info "Stopping neo-node..."
-        kill $NEO_PID
-        wait $NEO_PID 2>/dev/null || true
+mkdir -p "$LOG_DIR" "$REPORT_DIR"
+LOG_FILE="$LOG_DIR/neo-sync-$(date +%Y%m%d-%H%M%S).log"
+STARTED="$(date -Iseconds)"
+START_TIME="$(date +%s)"
+
+log_info "node:       $NODE_BIN"
+log_info "profile:    $CONFIG_FILE"
+log_info "log:        $LOG_FILE"
+log_info "progress:   ${METRICS_URL:+$METRICS_URL/healthz }${RPC_URL:+$RPC_URL }"
+log_info "press Ctrl+C to stop the node"
+
+"$NODE_BIN" --config "$CONFIG_FILE" >"$LOG_FILE" 2>&1 &
+NODE_PID=$!
+
+INTERRUPTED=0
+on_signal() { INTERRUPTED=1; }
+trap on_signal INT TERM
+
+LAST_HEIGHT=""
+LAST_TIME=$START_TIME
+FIRST_HEIGHT=""
+FIRST_TIME=""
+HEIGHT=""
+
+while kill -0 "$NODE_PID" 2>/dev/null; do
+    # A sleep that is waited for keeps Ctrl+C responsive.
+    sleep "$INTERVAL" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" || true
+    [[ "$INTERRUPTED" -eq 1 ]] && break
+
+    read -r height header _ <<<"$(query_height)" || true
+    now="$(date +%s)"
+    if [[ -z "$height" ]]; then
+        echo "[$(date '+%H:%M:%S')] node listener not answering yet"
+        continue
     fi
-    
-    # Stop monitor if running
-    if [ -n "$MONITOR_PID" ] && kill -0 $MONITOR_PID 2>/dev/null; then
-        kill $MONITOR_PID 2>/dev/null || true
+    if [[ -z "$FIRST_HEIGHT" ]]; then
+        FIRST_HEIGHT="$height"
+        FIRST_TIME="$now"
     fi
-    
-    echo ""
-    log_info "Cleanup complete"
-    exit 0
-}
 
-main() {
-    local mode="${1:-sync}"
-    local resume_block="${2:-0}"
-    
-    trap cleanup SIGINT SIGTERM
-    
-    case $mode in
-        "sync")
-            check_dependencies
-            run_full_sync "$resume_block"
-            ;;
-        "monitor")
-            check_dependencies
-            start_monitoring_dashboard
-            ;;
-        "test")
-            # Dry-run simulation
-            python3 tools/sync-monitor/sync_monitor.py --dry-run
-            ;;
-        "help"|*)
-            echo "Neo-N3 Testnet Sync Tool"
-            echo ""
-            echo "Usage: $0 [mode] [options]"
-            echo ""
-            echo "Modes:"
-            echo "  sync [resume_block]   Full synchronization (default)"
-            echo "  monitor               Start monitoring dashboard only"
-            echo "  test                  Run simulation without node"
-            echo ""
-            echo "Options:"
-            echo "  resume_block          Resume from specified height (default: 0)"
-            echo ""
-            echo "Examples:"
-            echo "  $0 sync               Full sync from genesis"
-            echo "  $0 sync 5000000       Resume from block 5M"
-            echo "  $0 test               Simulation mode"
-            ;;
-    esac
-}
+    speed=""
+    if [[ -n "$LAST_HEIGHT" && "$now" -gt "$LAST_TIME" && "$height" -gt "$LAST_HEIGHT" ]]; then
+        speed="$(( (height - LAST_HEIGHT) / (now - LAST_TIME) )) blk/s"
+    fi
+    echo "[$(date '+%H:%M:%S')] block $height  header $header  ${speed:- --}  up $(format_uptime $(( now - START_TIME )))"
+    if [[ $(( height % 100000 )) -eq 0 && "$height" -gt 0 && "$height" -ne "${LAST_HEIGHT:-0}" ]]; then
+        log_info "milestone: block $height"
+    fi
 
-# Record start time
-SYNC_START_TIME=$(date +%s)
+    HEIGHT="$height"
+    LAST_HEIGHT="$height"
+    LAST_TIME="$now"
+done
 
-# Run main function with arguments
-main "$@"
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+    log_warn "interrupted; stopping the node"
+    kill -INT "$NODE_PID" 2>/dev/null || true
+fi
+EXIT_CODE=0
+wait "$NODE_PID" || EXIT_CODE=$?
+FINISHED="$(date -Iseconds)"
+
+echo
+if [[ "$EXIT_CODE" -eq 0 ]]; then
+    log_info "node stopped cleanly at height ${HEIGHT:-unknown}"
+else
+    log_error "node exited with code $EXIT_CODE; see $LOG_FILE"
+fi
+generate_report "$LOG_FILE" "${HEIGHT:-}" "$STARTED" "$FINISHED" \
+    "${FIRST_HEIGHT:-}" "${FIRST_TIME:-$START_TIME}" "$EXIT_CODE"
+exit "$EXIT_CODE"

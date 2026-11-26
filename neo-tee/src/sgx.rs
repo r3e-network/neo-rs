@@ -32,6 +32,12 @@ pub(crate) const ENV_SGX_SEALING_KEY_HEX: &str = "NEO_TEE_SGX_SEALING_KEY_HEX";
 pub(crate) const ENV_SGX_ALLOW_NON_TERMINAL_QV: &str = "NEO_TEE_SGX_ALLOW_NON_TERMINAL_QV";
 pub(crate) const ENV_SGX_ALLOW_EXPIRED_COLLATERAL: &str = "NEO_TEE_SGX_ALLOW_EXPIRED_COLLATERAL";
 pub(crate) const ENV_SGX_QV_LIB_PATH: &str = "NEO_TEE_SGX_QV_LIB_PATH";
+// Operator-side quote service handshake (see `sgx_quote_service` and
+// `docs/tee-sgx-quote-service.md`): enables per-request fresh quotes in
+// strict mode by delegating generation to a DCAP-capable sidecar.
+pub(crate) const ENV_SGX_QUOTE_SERVICE: &str = "NEO_TEE_SGX_QUOTE_SERVICE";
+pub(crate) const ENV_SGX_QUOTE_TIMEOUT_MS: &str = "NEO_TEE_SGX_QUOTE_TIMEOUT_MS";
+pub(crate) const ENV_SGX_QUOTE_POLL_MS: &str = "NEO_TEE_SGX_QUOTE_POLL_MS";
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedSgxEvidence {
@@ -79,14 +85,66 @@ pub(crate) fn verify_runtime_evidence(
     ensure_hardware_prerequisites()?;
 
     let quote = load_quote_bytes(sealed_data_path)?;
-    let parsed_quote = Quote::from_bytes(&quote).ok_or_else(|| {
+    let evidence = verify_quote_evidence(
+        &quote,
+        expected_mrenclave,
+        expected_mrsigner,
+        min_isv_svn,
+        allow_debug_in_production,
+    )?;
+
+    let sealing_key = load_sealing_key(sealed_data_path)?;
+    let expected_key_binding = derive_key_binding_digest(&sealing_key);
+    if evidence.report_data[..32] != expected_key_binding {
+        return Err(TeeError::enclave_init_error(
+            EnclaveInitError::HardwareUnavailable,
+            "SGX quote report_data does not match the configured sealing key binding",
+        ));
+    }
+
+    info!(
+        target: "neo::tee",
+        isv_prod_id = evidence.isv_prod_id,
+        isv_svn = evidence.isv_svn,
+        "verified SGX quote and sealing key binding in strict mode"
+    );
+
+    Ok(VerifiedSgxRuntimeMaterial {
+        evidence,
+        sealing_key,
+    })
+}
+
+pub(crate) fn verify_quote_signature(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
+    let outcome = verify_quote_with_dcap(quote)?;
+    enforce_dcap_policy(
+        outcome,
+        read_bool_env(ENV_SGX_ALLOW_NON_TERMINAL_QV),
+        read_bool_env(ENV_SGX_ALLOW_EXPIRED_COLLATERAL),
+    )?;
+    Ok(outcome)
+}
+
+/// Parse, DCAP-verify and identity-check a standalone quote (strict mode).
+///
+/// Shared by init-time evidence loading and the per-request quote service
+/// handshake: the same signature, collateral and identity policy applies to
+/// every quote the enclave accepts, regardless of when it arrived.
+pub(crate) fn verify_quote_evidence(
+    quote: &[u8],
+    expected_mrenclave: Option<[u8; 32]>,
+    expected_mrsigner: Option<[u8; 32]>,
+    min_isv_svn: u16,
+    allow_debug_in_production: bool,
+) -> TeeResult<VerifiedSgxEvidence> {
+    let parsed_quote = Quote::from_bytes(quote).ok_or_else(|| {
         TeeError::enclave_init_error(
             EnclaveInitError::HardwareUnavailable,
             "failed to parse SGX quote from configured evidence source",
         )
     })?;
 
-    let outcome = verify_quote_with_dcap(&quote)?;
+    let outcome = verify_quote_with_dcap(quote)?;
     enforce_dcap_policy(
         outcome,
         read_bool_env(ENV_SGX_ALLOW_NON_TERMINAL_QV),
@@ -125,45 +183,16 @@ pub(crate) fn verify_runtime_evidence(
         ));
     }
 
-    let sealing_key = load_sealing_key(sealed_data_path)?;
-    let expected_key_binding = derive_key_binding_digest(&sealing_key);
-    if parsed_quote.report_data[..32] != expected_key_binding {
-        return Err(TeeError::enclave_init_error(
-            EnclaveInitError::HardwareUnavailable,
-            "SGX quote report_data does not match the configured sealing key binding",
-        ));
-    }
-
-    info!(
-        target: "neo::tee",
-        isv_prod_id = parsed_quote.isv_prod_id,
-        isv_svn = parsed_quote.isv_svn,
-        "verified SGX quote and sealing key binding in strict mode"
-    );
-
-    Ok(VerifiedSgxRuntimeMaterial {
-        evidence: VerifiedSgxEvidence {
-            quote,
-            mrenclave: parsed_quote.mrenclave,
-            mrsigner: parsed_quote.mrsigner,
-            isv_prod_id: parsed_quote.isv_prod_id,
-            isv_svn: parsed_quote.isv_svn,
-            report_data: parsed_quote.report_data,
-            cpu_svn: parsed_quote.cpu_svn,
-            attributes: parsed_quote.attributes,
-        },
-        sealing_key,
+    Ok(VerifiedSgxEvidence {
+        quote: quote.to_vec(),
+        mrenclave: parsed_quote.mrenclave,
+        mrsigner: parsed_quote.mrsigner,
+        isv_prod_id: parsed_quote.isv_prod_id,
+        isv_svn: parsed_quote.isv_svn,
+        report_data: parsed_quote.report_data,
+        cpu_svn: parsed_quote.cpu_svn,
+        attributes: parsed_quote.attributes,
     })
-}
-
-pub(crate) fn verify_quote_signature(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
-    let outcome = verify_quote_with_dcap(quote)?;
-    enforce_dcap_policy(
-        outcome,
-        read_bool_env(ENV_SGX_ALLOW_NON_TERMINAL_QV),
-        read_bool_env(ENV_SGX_ALLOW_EXPIRED_COLLATERAL),
-    )?;
-    Ok(outcome)
 }
 
 pub(crate) fn report_data_from_user_data(user_data: &[u8]) -> [u8; 64] {
@@ -498,7 +527,7 @@ fn qv_error_description(error: u32) -> &'static str {
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())

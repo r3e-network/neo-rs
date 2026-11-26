@@ -85,4 +85,8 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for PersistenceDataCache {
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         self.find(key_prefix, direction)
     }
+
+    fn store_token(&self) -> usize {
+        self.store_token
+    }
 }

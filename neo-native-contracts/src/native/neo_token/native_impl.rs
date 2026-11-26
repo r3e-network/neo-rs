@@ -130,8 +130,7 @@ impl NativeContract for NeoToken {
             return Ok(());
         }
 
-        let profiling =
-            neo_smart_contract::env_flags::env_flag_enabled("NEO_PERSIST_PROFILE", false);
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
         let snapshot = engine.snapshot_cache();
         let old_committee_started = profiling.then(std::time::Instant::now);
         let old_committee =
@@ -195,8 +194,7 @@ impl NativeContract for NeoToken {
     /// Matches C# NeoToken.PostPersistAsync.
     fn post_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         let block = engine.get_persisting_block()?;
-        let profiling =
-            neo_smart_contract::env_flags::env_flag_enabled("NEO_PERSIST_PROFILE", false);
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
         let elapsed_ns = |started: Option<std::time::Instant>| {
             started.map_or(0, |value| {
                 value.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
@@ -227,8 +225,11 @@ impl NativeContract for NeoToken {
         let current_index = ledger
             .current_index(snapshot.as_ref())
             .unwrap_or(block.index());
-        let gas_per_block =
-            self.get_gas_per_block_internal(snapshot.as_ref(), current_index.saturating_add(1));
+        let gas_per_block = self.get_gas_per_block_for_block(
+            snapshot.as_ref(),
+            &block,
+            current_index.saturating_add(1),
+        );
         let gas_ns = elapsed_ns(gas_started);
 
         // Use safe arithmetic for committee reward calculation

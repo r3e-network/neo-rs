@@ -251,11 +251,7 @@ impl RemoteNode {
         // multiple sessions are never silently filtered here.
         // DON'T consume known_hashes so the block can be re-processed later
         // when current_height advances and the block falls within the window.
-        let max_ahead = if self.system.is_fast_sync_mode() {
-            BLOCK_INDEX_LOOKAHEAD
-        } else {
-            MAX_HASHES_COUNT as u32
-        };
+        let max_ahead = BLOCK_INDEX_LOOKAHEAD;
         if block_idx > current_height.saturating_add(max_ahead) {
             // C# v3.11.2 `OnInventoryReceived`: out-of-window blocks are not
             // forwarded, but the task manager was already notified above so a

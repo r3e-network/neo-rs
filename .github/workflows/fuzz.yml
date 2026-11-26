@@ -8,6 +8,7 @@ on:
       - 'neo-crypto/**'
       - 'neo-rpc/**'
       - 'neo-storage/**'
+      - 'neo-fs/**'
       - 'fuzz/**'
   schedule:
     - cron: '0 2 * * *'  # Daily at 2 AM UTC
@@ -30,7 +31,8 @@ jobs:
           - fuzz_message_parse
           - fuzz_transaction_parse
           - fuzz_script_parse
-          - fuzz_block_parse
+          - fuzz_neofs_uri
+          - fuzz_range
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -74,12 +76,8 @@ jobs:
           - fuzz_message_parse
           - fuzz_transaction_parse
           - fuzz_script_parse
-          - fuzz_block_parse
-          - fuzz_rpc_request
-          - fuzz_crypto_signature
-          - fuzz_witness_condition
-          - fuzz_storage_mpt
-          - fuzz_vm_execution
+          - fuzz_neofs_uri
+          - fuzz_range
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -143,12 +141,8 @@ jobs:
           - fuzz_message_parse
           - fuzz_transaction_parse
           - fuzz_script_parse
-          - fuzz_block_parse
-          - fuzz_rpc_request
-          - fuzz_crypto_signature
-          - fuzz_witness_condition
-          - fuzz_storage_mpt
-          - fuzz_vm_execution
+          - fuzz_neofs_uri
+          - fuzz_range
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

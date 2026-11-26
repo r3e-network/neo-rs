@@ -5,6 +5,7 @@ use crate::persistence::seek_direction::SeekDirection;
 use crate::persistence::storage::StorageConfig;
 use crate::persistence::store::Store;
 use crate::persistence::store_provider::StoreProvider;
+use crate::persistence::store_snapshot::StoreSnapshot;
 use crate::persistence::write_batch_buffer::WriteBatchConfig;
 use crate::persistence::write_store::WriteStore;
 use crate::types::{StorageItem, StorageKey};
@@ -258,6 +259,40 @@ fn backward_prefix_find_returns_expected_rows_in_store_and_snapshot_views() {
         .map(|(k, _)| k.to_array())
         .collect();
     assert_eq!(snapshot_keys, expected);
+}
+
+#[test]
+fn snapshots_of_one_store_share_their_store_token() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = StorageConfig {
+        path: tmp.path().join("rocksdb-store-token"),
+        ..Default::default()
+    };
+    let store = RocksDBStoreProvider::new(cfg.clone())
+        .get_store("")
+        .expect("rocksdb store");
+
+    let first: Arc<dyn StoreSnapshot> = store.snapshot();
+    let second = store.snapshot();
+    assert_ne!(first.store_token(), 0);
+    assert_eq!(first.store_token(), second.store_token());
+    assert_eq!(
+        StoreCache::new_from_snapshot(second)
+            .data_cache()
+            .store_token(),
+        first.store_token()
+    );
+
+    let other = RocksDBStoreProvider::new(StorageConfig {
+        path: tmp.path().join("rocksdb-store-token-other"),
+        ..cfg
+    })
+    .get_store("")
+    .expect("other rocksdb store");
+    assert_ne!(
+        store.snapshot().store_token(),
+        other.snapshot().store_token()
+    );
 }
 
 #[test]

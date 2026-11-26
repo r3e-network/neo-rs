@@ -192,6 +192,12 @@ jobs:
     - name: Fuzz message parse (60s)
       working-directory: fuzz
       run: cargo fuzz run fuzz_message_parse --release -- -max_total_time=60 -rss_limit_mb=2560
+    - name: Fuzz neofs uri parse (60s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_neofs_uri --release -- -max_total_time=60 -rss_limit_mb=2560
+    - name: Fuzz neofs range parse (60s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_range --release -- -max_total_time=60 -rss_limit_mb=2560
     - name: Upload crash artifacts
       if: failure()
       uses: actions/upload-artifact@v4

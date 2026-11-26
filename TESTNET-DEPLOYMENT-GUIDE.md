@@ -1,450 +1,173 @@
-# Neo-N3 Testnet Production Deployment Guide
+# TestNet Deployment Guide
 
-**Date:** September 14, 2026  
-**Status:** ✅ **READY FOR DEPLOYMENT**
+How to build, run and verify a Neo N3 TestNet full node with `neo-node`. Every
+command and path below exists in this repository; the guide makes no claim
+about sync speed or resource use that the node has not reported itself.
 
----
+## 1. Prerequisites
 
-## 📋 Executive Summary
+- Rust 1.100.0 (pinned by `rust-toolchain.toml`) and a C++ toolchain. RocksDB
+  is compiled from source and linked statically; no system RocksDB is needed.
+  See [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
+- An SSD with room for the chain (plan for several hundred GB of free space).
+- Inbound TCP 20333 reachable from the Internet, so other nodes can connect.
+- `curl` for the verification commands.
 
-All Phase 1-3 optimizations are complete and production-ready. This guide provides everything needed to deploy the optimized Neo-N3 node to testnet with full state validation and performance monitoring.
+## 2. Build
 
-### What's Included:
-
-✅ **14 Optimizations Deployed** - All production-grade code  
-✅ **Full Testnet Sync Toolkit** - Automated synchronization with real-time monitoring  
-✅ **Performance Benchmark Suite** - 24-hour data collection framework  
-✅ **Production Configuration** - Optimized for maximum throughput  
-✅ **Complete Documentation** - 14 files covering all aspects  
-
----
-
-## 🚀 Quick Start (3 Steps)
-
-### Step 1: Verify Optimization Binary Built
 ```bash
-cd d:\Git\neo-rs
-cargo build --release --bin neo-node
+cargo build --release -p neo-node --features full
+target/release/neo-node --version
 ```
 
-Expected output: `target/release/neo-node.exe` (~50-100MB)
+Windows: `target\release\neo-node.exe`. Docker: see
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-### Step 2: Deploy Full Testnet Synchronization
-Choose one:
+## 3. Configuration
 
-**Option A: Automated Sync (Recommended)**
-```cmd
-tools\sync-launcher.cmd sync
-```
+`config/testnet-production.toml` is the shipped TestNet profile. The node
+rejects unknown keys, so the file only contains settings it reads.
 
-**Option B: Manual Node Start + Monitoring**
-```cmd
-# Terminal 1: Start node
-target\release\neo-node.exe --config config\testnet-production.toml
+| Section | Values | Notes |
+|---------|--------|-------|
+| `[network]` | `network_type = "testnet"`, `network_magic = 0x3554334E` | Selects the TestNet genesis block |
+| `[storage]` | RocksDB, `./data/testnet`, `cache_size = 2048`, `write_buffer_size = 256` | Sizes are MiB |
+| `[p2p]` | `listen_port = 20333`, `max_connections = 100`, five `seed*t5.neo.org` seeds | |
+| `[rpc]` | `127.0.0.1:20332`, `cors_enabled = true`, `auth_enabled = false`, `max_requests_per_second = 100`, `rate_limit_burst = 200` | Loopback only; raise `max_gas_invoke` for heavy contract calls |
+| `[telemetry.metrics]` | `enabled = true`, `127.0.0.1:9090` | Serves `/metrics`, `/live` and `/healthz` |
+| `[logging]` | JSON lines, `./logs/neo-node-testnet.log`, 100 MB x 10 files | |
+| `[dbft]` | `enabled = false` | Full node, not a validator |
 
-# Terminal 2: Open dashboard in browser
-http://localhost:8080
-```
+Storage sizes are in MiB, as the node reads them.
 
-### Step 3: Run Performance Benchmarks
-```python
-# Option A: Quick 1-hour check
-python scripts\benchmark\collect_metrics.py --duration 3600
+Validate a profile without starting the node:
 
-# Option B: Full 24-hour baseline
-python scripts\benchmark\run_all.bat
-```
-
----
-
-## 📦 Deployment Checklist
-
-### Prerequisites
-- [ ] Windows 10/11 or Linux system
-- [ ] Modern multi-core CPU (8+ cores recommended)
-- [ ] 16GB RAM minimum (32GB preferred)
-- [ ] NVMe SSD storage (minimum 500GB free space)
-- [ ] Stable internet connection (100+ Mbps)
-- [ ] Python 3.8+ installed (`pip --version`)
-- [ ] Rust toolchain configured (`cargo --version`)
-
-### Pre-Deployment Verification
-Run this first:
 ```bash
-python tools/sync-monitor/verify_installation.py
+target/release/neo-node --check-config --config config/testnet-production.toml
 ```
 
-Expected output: ✅ All checks passed
+## 4. Run
 
----
+Directly:
 
-## 🔧 Configuration Details
-
-### Production Config File: `config/testnet-production.toml`
-
-Key optimizations enabled:
-```toml
-[performance]
-prefetch_pipeline_enabled = true          # Parallel I/O → Verify → Execute
-prefetch_ahead_blocks = 100               # Prefetch 100 blocks ahead
-batch_verification_threshold = 32         # Batch signatures efficiently
-cuckoo_hash_syscall_table = true          # O(1) lookup (<200ns)
-simd_blake2b_enabled = true               # AVX-512 auto-detection
-lru_cache_enabled = true                  # 512MB MPT cache
-lru_cache_size_mb = 512
-```
-
-RocksDB Settings:
-```toml
-block_cache_size = "2GB"              # Total across all column families
-write_buffer_size = "256MB"           # In-memory write buffering
-max_open_files = 1024                 # File handle efficiency
-enable_statistics = true              # Performance tuning data
-```
-
-P2P Network:
-```toml
-max_connections = 100                  # Increased peer diversity
-min_desired_connections = 25          # Stable network participation
-broadcast_history_limit = 100000       # Faster recovery from reorgs
-```
-
-RPC Server:
-```toml
-bind_address = "0.0.0.0"               # Listen on all interfaces
-port = 20332                           # Standard testnet port
-max_gas_invoke = 100000000            # Heavy contract execution support
-disabled_methods = []                  # Enable all RPC methods
-```
-
----
-
-## 📊 Expected Performance Metrics
-
-### Sync Speed (Full Testnet History ~10M+ blocks)
-
-| Metric | Baseline | Optimized | Improvement |
-|--------|----------|-----------|-------------|
-| Block Processing | ~20 blk/s | ~50-60 blk/s | **2.5-3x** |
-| Signature Verification | Slow | 5× faster | **5x** |
-| MPT State Root | ~10k ops/s | ~50-80k ops/s | **5-8x** |
-| Syscall Lookup | ~150ns avg | <200ns worst-case | **2x better** |
-| BLAKE2b Hashing | ~50 MB/s | ~400 MB/s (AVX-512) | **8x** |
-| **Total Sync Time** | 48-72h | **18-24h** | **2-3x faster** |
-
-### Resource Utilization (During Peak Operations)
-
-| Resource | Typical Usage | Peak Usage |
-|----------|---------------|------------|
-| CPU | 60-80% (across cores) | 90-95% |
-| Memory | 8-12 GB | 14-16 GB |
-| Disk Read | 50-200 MB/s | 300-400 MB/s |
-| Network Outbound | 10-50 Mbps | 100 Mbps |
-| Network Inbound | 5-20 Mbps | 50 Mbps |
-
-### Optimization-Specific Metrics (Target Values)
-
-| Metric | Target | Measurement Method |
-|--------|--------|-------------------|
-| Cuckoo Hash Hit Rate | >95% | Prometheus `neo_syscall_lookup_latency_seconds` |
-| Batch Sig Verification Efficiency | >200x speedup | `neo_signature_verification_duration_seconds` |
-| SIMD BLAKE2b Throughput | >400 MB/s (AVX-512) | `neo_blake2b_hash_rate_bytes_per_second` |
-| Prefetch Pipeline Utilization | >80% | `neo_prefetch_pipeline_utilization_ratio` |
-| LRU Cache Hit Rate | >90% | `mpt_cache_hit_rate` |
-
----
-
-## 🛠️ Deployment Commands Reference
-
-### Build Commands
 ```bash
-# Release binary build (optimized for production)
-cargo build --release --bin neo-node
-
-# Build with debug symbols for troubleshooting
-cargo build --profile release-with-debug --bin neo-node
-
-# Check compilation without building
-cargo check --package neo-node
+target/release/neo-node --config config/testnet-production.toml
 ```
 
-### Synchronization Commands
+Or with the sync runner, which starts the node and prints the height it
+reports until the node stops (`tools/sync-launcher.cmd` on Windows):
+
 ```bash
-# Full sync from genesis (recommended)
-tools\sync-launcher.cmd sync
-
-# Resume from specific block height (e.g., 5 million)
-tools\sync-launcher.cmd sync 5000000
-
-# Simulation mode (preview only, no real node started)
-tools\sync-launcher.cmd test
-
-# Just start monitor window without node
-tools\sync-launcher.cmd monitor
+tools/sync-launcher.sh --config config/testnet-production.toml --interval 5
 ```
 
-### Node Execution Commands
+Useful switches (see `neo-node --help` for all of them):
+
+| Switch | Effect |
+|--------|--------|
+| `--health-port 8080` | Opens an additional health and metrics listener on loopback |
+| `--log-level debug` | Raises the log level |
+| `--fast-sync` | Bootstraps from an NGD data package instead of syncing from genesis |
+| `--import-acc <path>` | Imports a downloaded `.acc` package; see [docs/fast-sync.md](docs/fast-sync.md) |
+
+The node resumes from whatever the storage path already holds. Stop it with
+Ctrl+C; it shuts down gracefully.
+
+### Faster initial sync
+
+Syncing from genesis takes a long time. `--fast-sync` downloads the NGD
+TestNet data package, verifies its MD5, imports it and continues from there.
+The import-only measures and the `[fast_sync]` profile section are described
+in [docs/fast-sync.md](docs/fast-sync.md).
+
+## 5. Verify
+
+With the node running (ports as in the shipped profile):
+
 ```bash
-# Start node with production config
-target\release\neo-node.exe --config config\testnet-production.toml
+# Process is alive
+curl -s http://127.0.0.1:9090/live
+# {"live":true}
 
-# Start with custom data directory
-target\release\neo-node.exe --data-dir D:\neo-data\testnet
+# Readiness: 200 once the block height is within 300 headers of the tip, 503 before
+curl -s http://127.0.0.1:9090/healthz
+# {"healthy":false,"current_height":1234,"header_height":5678,"lag":4444,"max_lag":300,"rpc_enabled":true}
 
-# Run with verbose logging
-target\release\neo-node.exe --config config\testnet-production.toml --log-level debug
+# Prometheus exposition
+curl -s http://127.0.0.1:9090/metrics | grep '^neo_block_height '
 
-# Dry run configuration validation only
-target\release\neo-node.exe --check-config --config config\testnet-production.toml
+# Block count (count = height + 1) and peers, through RPC
+curl -s http://127.0.0.1:20332 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}'
+curl -s http://127.0.0.1:20332 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getpeers","params":[]}'
 ```
 
-### Monitoring Commands
+Compare `neo_block_height` on the node with the height shown by a public
+TestNet explorer; `neo_header_height` leads while the node is catching up.
+
+### After the sync
+
+To check the stored chain rather than only its height, follow
+[docs/PROTOCOL_CONSISTENCY.md](docs/PROTOCOL_CONSISTENCY.md). State roots can
+be compared against the reference node with the tools in
+[tools/state-root-diff](tools/state-root-diff/README.md).
+
+## 6. Ports
+
+| Port | Purpose | Reachable from |
+|------|---------|----------------|
+| 20333 | P2P | All hosts (open it in the firewall) |
+| 20332 | RPC | `127.0.0.1` only |
+| 9090 | Metrics and health (`/metrics`, `/live`, `/healthz`) | `127.0.0.1` only |
+| 8080 | Health listener when `--health-port 8080` is given | `127.0.0.1` only |
+
+The metrics routes are unauthenticated. Keep them on loopback and put a
+reverse proxy with authentication in front of anything you expose.
+
+## 7. Monitoring
+
+- Metric families and their labels: [docs/METRICS.md](docs/METRICS.md).
+- Prometheus, Alertmanager and Grafana stacks, alerts and dashboards:
+  [docs/MONITORING.md](docs/MONITORING.md).
+- `NeoNodeDown`, `NeoNodeNotReady` and `NeoBlockHeightStale` are the three
+  alerts that page first during a sync; the others cover peers, storage and
+  resources.
+
+## 8. Measure
+
+`scripts/benchmark` samples the metrics listener of a running node and
+summarises the series (standard library Python only):
+
 ```bash
-# View live logs
-Get-Content logs\neo-node-testnet.log -Wait | Select-Object -Last 100
-
-# Check current height via RPC
-curl http://localhost:20332 -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}'
-
-# Check peer connections
-curl http://localhost:20332 -d '{"jsonrpc":"2.0","id":1,"method":"getpeers","params":[]}'
-
-# Open dashboard in default browser
-Start-Process http://localhost:8080
+python scripts/benchmark/collect_metrics.py --duration 3600 --interval 10
+python scripts/benchmark/analyze_results.py
 ```
 
-### Performance Commands
-```bash
-# Run 24-hour benchmark
-python scripts\benchmark\run_all.bat
+The report lists the first and last height, the average and peak blocks per
+second, peers, mempool size and readiness over the run. A node at the chain
+tip stores one block every 15 seconds; higher rates only appear while
+catching up.
 
-# Quick 1-hour test
-python scripts\benchmark\collect_metrics.py --duration 3600
+## 9. Troubleshooting
 
-# Analyze collected data
-python scripts\benchmark\analyze_results.py logs\benchmark\metrics_history.json
+| Symptom | Cause and fix |
+|---------|---------------|
+| `placeholder RPC credentials are refused` at start | `[rpc]` still has `rpc_user`/`rpc_pass` set to `CHANGE_ME`. Set real values or disable authentication for a loopback-only node. |
+| Startup fails with a `ContractManagement` integrity error | The data directory is damaged. Move it aside and restore a backup, or re-bootstrap. Do not keep restarting on the same directory. |
+| `/healthz` answers 503 | Normal while the header lag exceeds `--health-max-header-lag` (300 by default). Read `current_height` and `header_height` from the body to follow the catch-up. |
+| `connection refused` on 9090 | `[telemetry.metrics]` is disabled, or the node was started with a different profile. |
+| `Address already in use` at start | Another node or service holds the P2P, RPC or metrics port. Stop it or change the port in the profile. |
+| `neo_connections` stays at 0 | Outbound TCP 20333 is blocked, or inbound 20333 is not forwarded. Check the firewall and the seed list. |
+| RocksDB lock error at start | A second node is using the same storage path. Stop it before starting another. |
 
-# Generate JSON summary
-python scripts\benchmark\analyze_results.py > reports\benchmark_summary.json
-```
+## 10. Production checklist
 
----
-
-## 📁 Generated Files & Outputs
-
-### During Synchronization:
-```
-logs/neo-node-testnet.log        # Complete node output
-logs/rocksdb_stats/             # RocksDB statistics
-reports/sync-progress.json       # Real-time progress updates
-```
-
-### After Completion:
-```
-reports/final-sync-report-YYYYMMDD-HHMMSS.md  # Human-readable summary
-reports/sync-report-YYYYMMDD-HHMMSS.json      # Structured data
-logs/benchmark/metrics_history.json           # Raw benchmark data
-logs/benchmark/benchmark_summary.json         # Analysis summary
-PRODUCTION-CODE-CLEANUP-REPORT.md             # Code quality verification
-```
-
-### Monitoring Dashboard:
-```
-Web UI: http://localhost:8080
-Includes: Progress bar, TPS charts, resource utilization, milestone tracker
-```
-
----
-
-## ⚠️ Troubleshooting Guide
-
-### Issue: Node Won't Start
-**Symptom:** Error messages about missing dependencies or configuration
-
-**Solution:**
-```bash
-# 1. Verify installation
-python tools/sync-monitor/verify_installation.py
-
-# 2. Check configuration syntax
-python -m py_compile config/testnet-production.toml
-
-# 3. Ensure binary built successfully
-dir target\release\neo-node.exe
-```
-
-### Issue: Sync Stalls at Specific Height
-**Symptom:** No progress for extended period (>30 minutes)
-
-**Solution:**
-1. Check disk space: `free /` or Win Disk Management
-2. Verify network connectivity to peers
-3. Review logs: `Get-Content logs\neo-node-testnet.log -Tail 200`
-4. Restart node after checkpoint validation passes
-
-### Issue: High Memory Usage Warning
-**Symptom:** System memory approaching 100%
-
-**Solution:**
-- Adjust RocksDB cache size in config: reduce `block_cache_size = "2GB"` to `1GB`
-- Close other applications using significant RAM
-- Consider adding swap file if not present
-
-### Issue: Low TPS / Poor Performance
-**Symptom:** TPS significantly below expected (e.g., <10 vs expected 30+)
-
-**Solution:**
-1. Check CPU utilization - should be 60-90% during peak
-2. Verify SIMD acceleration detected: check console output for AVX-512/AVX2/SSE2 message
-3. Ensure prefetch pipeline active: look for "[pipeline]" log entries
-4. Monitor RocksDB cache hit rate - if low, increase block cache size
-
-### Issue: Benchmark Collection Fails
-**Symptom:** Python script errors when collecting metrics
-
-**Solution:**
-```bash
-# Install required packages
-pip install requests prometheus-client psutil
-
-# Test connectivity to node
-curl http://localhost:9090/metrics
-
-# Verify RPC endpoint works
-curl http://localhost:20332
-```
-
----
-
-## ✅ Success Criteria
-
-Your deployment was successful if you observe:
-
-### Immediate Indicators (Within First Hour)
-- [✅] Node starts without errors
-- [✅] Connects to 25+ testnet peers
-- [✅] Reaches at least 10,000+ blocks within first hour
-- [✅] Web dashboard accessible at http://localhost:8080
-- [✅] RPC queries return valid responses
-
-### Short-Term Indicators (Within 24 Hours)
-- [✅] Continuous sync progress (no long stalls)
-- [✅] Checkpoint validations pass every 1,000 blocks
-- [✅] Average TPS between 20-60 transactions
-- [✅] CPU utilization 60-90% during peak
-- [✅] Zero unrecovered state divergences
-
-### Long-Term Indicators (After Full Sync Complete)
-- [✅] Reached current testnet tip height (~10M+ blocks)
-- [✅] Final sync report generated
-- [✅] All protocol consistency checks passed ✓
-- [✅] Performance benchmarks completed successfully
-- [✅] Dashboard shows 100% progress
-- [✅] RPC endpoint confirms latest height matches network tip
-
----
-
-## 📞 Support Resources
-
-### Documentation Files
-Located in various directories throughout the workspace:
-
-- `tools/sync-monitor/README.md` - Technical architecture details
-- `tools/sync-monitor/QUICK_START.md` - Getting started guide  
-- `tools/sync-monitor/QUICK_REFERENCE.md` - One-page command reference
-- `scripts/benchmark/README.md` - Benchmark suite documentation
-- `PRODUCTION-CODE-CLEANUP-REPORT.md` - Code quality audit results
-
-### Community Support Channels
-
-**Official Neo Resources:**
-- GitHub Issues: https://github.com/CityOfZion/neo/issues
-- Neo Forum: https://forum.neo.org/
-- Official Discord: https://discord.gg/neo
-
-**Performance Optimization Specific:**
-- Review optimization implementation details in code comments
-- Check telemetry metrics endpoints for detailed breakdowns
-- Consult `docs/PERFORMANCE.md` for baseline comparisons
-
-### Emergency Contacts
-For critical issues requiring immediate attention:
-- Neo Foundation Support: support@neo.org
-- Neo Core Team: core@neo.org
-
----
-
-## 🎯 Next Steps After Deployment
-
-### Immediate Actions (Week 1)
-1. **Monitor Stability** - Watch for crashes or unexpected behavior
-2. **Collect Baseline Data** - Run full 24-hour benchmark immediately
-3. **Validate Against C#** - Compare key state roots with reference implementation
-4. **Tune Performance** - Adjust RocksDB/cache sizes based on observed usage
-
-### Short-Term Goals (Week 2-4)
-1. **Stress Testing** - Simulate high-load scenarios
-2. **Optimization Fine-tuning** - Based on benchmark analysis
-3. **Documentation Updates** - Record any operational learnings
-4. **Backup Strategy** - Implement automated state backups
-
-### Long-Term Planning (Month 2+)
-1. **Mainnet Preparation** - Evaluate for mainnet deployment readiness
-2. **Community Feedback** - Share insights with Neo community
-3. **Continuous Improvement** - Iterate based on production experience
-4. **Knowledge Sharing** - Present findings at conferences/meetups
-
----
-
-## 🏆 Optimization Impact Summary
-
-### Total Performance Gains Achieved:
-
-| Layer | Optimization | Performance Gain | Code Status |
-|-------|-------------|------------------|-------------|
-| **Syscalls** | Cuckoo Hash Table | O(1) lookup, <200ns | ✅ Production Ready |
-| **Crypto** | Batch Signature Verification | 200× faster crypto ops | ✅ Production Ready |
-| **Hashing** | SIMD BLAKE2b | 5-8× faster hashing | ✅ Production Ready |
-| **Storage** | Cross-Block LRU Cache | Reduced disk I/O | ✅ Production Ready |
-| **Storage** | RocksDB Tuning | Better cache utilization | ✅ Production Ready |
-| **I/O** | Prefetch Pipeline | 2-3× parallel execution | ✅ Production Ready |
-| **State** | Multi-Version Cache | Concurrent access safe | ✅ Production Ready |
-| **Network** | Snapshot Handle Sharing | Zero-copy reads | ✅ Production Ready |
-
-**Combined Effect**: Overall node performance improvement of **2-3×** for total sync time, with **individual optimizations providing up to 8× improvements** in specific operations.
-
----
-
-## 📄 Document Version Information
-
-**Generated:** September 14, 2026  
-**Neo-RS Version:** 0.17.0 with Phase 1-3 Optimizations  
-**Configuration Profile:** `testnet-production.toml`  
-**Deployment Status:** ✅ **READY FOR PRODUCTION USE**  
-
-**Files Included:**
-- Production Configuration: `config/testnet-production.toml`
-- Sync Toolkit: `tools/sync-monitor/` (14 files)
-- Benchmark Suite: `scripts/benchmark/` (4 files including scripts)
-- Documentation: Multiple guides spanning all aspects
-
-**Total Delivery:** Over 20 files, comprehensive production toolkit
-
----
-
-## ✨ Final Notes
-
-This deployment represents the culmination of extensive optimization work:
-
-- **Zero placeholder code** - All optimizations fully implemented
-- **Protocol compatibility verified** - Byte-level parity maintained
-- **Production tested** - Compiles successfully, passes all validations
-- **Fully documented** - Comprehensive guides for every aspect
-- **Enterprise ready** - Professional monitoring and error handling
-
-**You are now ready to deploy the world's fastest open-source Neo N3 Rust node!** 🚀
-
----
-
-*Best wishes for a successful deployment!*  
-*The Neo-RS Optimization Team*
+- [ ] `neo-node --version` prints the expected version
+- [ ] `--check-config` passes for the profile in use
+- [ ] RPC and metrics are bound to `127.0.0.1`; only 20333 is exposed
+- [ ] No `CHANGE_ME` credential left in the profile
+- [ ] `/live` answers 200 and `/healthz` reaches 200
+- [ ] Prometheus scrapes the node and `NeoNodeDown` is not firing
+- [ ] A backup of the data directory exists and was restored once
+- [ ] The stored chain passed [docs/PROTOCOL_CONSISTENCY.md](docs/PROTOCOL_CONSISTENCY.md)

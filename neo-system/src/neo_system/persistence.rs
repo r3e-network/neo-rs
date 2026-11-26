@@ -34,7 +34,8 @@ use neo_smart_contract::application_engine::execution_strategy::{
     parse_fast_path_candidate,
 };
 use neo_smart_contract::application_engine::{
-    ApplicationEngine, EngineNativeServices, LedgerTransactionStates, TEST_MODE_GAS,
+    ApplicationEngine, DirectTransferDeclineReason, EngineNativeServices, LedgerTransactionStates,
+    TEST_MODE_GAS,
 };
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_storage::persistence::data_cache::DataCacheConfig;
@@ -528,8 +529,23 @@ impl NativeEnginePort for SystemEnginePort {
 
 impl ApplicationEnginePort for SystemEnginePort {
     fn load_script(&mut self, script: Vec<u8>) -> Result<(), LedgerError> {
-        self.transfer = parse_fast_path_candidate(&script);
-        self.script = Some(script.clone());
+        // Only the accelerated strategies consume the parsed transfer candidate,
+        // and only Verify re-reads the script bytes for its isolated canonical
+        // run, so Canonical mode skips both materializations entirely.
+        match self.execution_mode {
+            ExecutionMode::Canonical => {
+                self.transfer = None;
+                self.script = None;
+            }
+            ExecutionMode::Auto => {
+                self.transfer = parse_fast_path_candidate(&script);
+                self.script = None;
+            }
+            ExecutionMode::Verify => {
+                self.transfer = parse_fast_path_candidate(&script);
+                self.script = Some(script.clone());
+            }
+        }
         self.verification_error = None;
         self.engine
             .load_script(script, CallFlags::ALL, None)

@@ -1,199 +1,172 @@
-#!/bin/bash
-# Neo-N3 Monitoring Verification Script
-# Quick sanity check for all monitoring components
+#!/usr/bin/env bash
+# Sanity check of the node's metrics listener and of the monitoring stack
+# (Prometheus, Alertmanager, Grafana). Works for the compose stacks and for the
+# native install of scripts/setup-monitoring.sh; see docs/MONITORING.md.
+#
+#   scripts/verify-monitoring.sh
+#   NODE_URL=http://10.0.0.5:9090 PROMETHEUS_URL=http://127.0.0.1:9091 scripts/verify-monitoring.sh
 
-set -e
+set -u
+
+NODE_URL="${NODE_URL:-http://127.0.0.1:9090}"
+PROMETHEUS_URL="${PROMETHEUS_URL:-http://127.0.0.1:9091}"
+ALERTMANAGER_URL="${ALERTMANAGER_URL:-http://127.0.0.1:9093}"
+GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
+# "user:password" for the Grafana checks that need a session (optional).
+GRAFANA_AUTH="${GRAFANA_AUTH:-}"
+
+GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+check_count=0; pass_count=0; warn_count=0; fail_count=0
+
+check_step() { check_count=$((check_count + 1)); printf '[%d] %s... ' "$check_count" "$1"; }
+success() { echo -e "${GREEN}ok${NC}${1:+  ($1)}"; pass_count=$((pass_count + 1)); }
+warning() { echo -e "${YELLOW}warning${NC}  ($1)"; warn_count=$((warn_count + 1)); }
+error() { echo -e "${RED}failed${NC}  ($1)"; fail_count=$((fail_count + 1)); }
+
+http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null || echo "000"; }
+json() { command -v jq >/dev/null && jq -r "$@" 2>/dev/null; }
 
 echo "======================================"
-echo "Neo-N3 Monitoring Verification"
+echo "Neo N3 monitoring verification"
+echo "  node:        ${NODE_URL}"
+echo "  prometheus:  ${PROMETHEUS_URL}"
+echo "  alertmanager:${ALERTMANAGER_URL}"
+echo "  grafana:     ${GRAFANA_URL}"
 echo "======================================"
 echo ""
 
-# Colors
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
+# --- Node --------------------------------------------------------------------
 
-check_count=0
-pass_count=0
-fail_count=0
-
-check_step() {
-    check_count=$((check_count + 1))
-    echo -n "[${check_count}] $1... "
-}
-
-success() {
-    echo -e "${GREEN}✓${NC}"
-    pass_count=$((pass_count + 1))
-}
-
-warning() {
-    echo -e "${YELLOW}⚠${NC} ($1)"
-    pass_count=$((pass_count + 1))
-}
-
-error() {
-    echo -e "${RED}✗${NC} ($1)"
-    fail_count=$((fail_count + 1))
-}
-
-# Test 1: Check if node metrics endpoint is accessible
-check_step "Node metrics endpoint (port 9090)"
-if curl -s http://127.0.0.1:9090/metrics > /dev/null 2>&1; then
+check_step "Node liveness (${NODE_URL}/live)"
+if [[ "$(http_code "${NODE_URL}/live")" == "200" ]]; then
     success
 else
-    error "Metrics endpoint not responding"
+    error "nothing is listening; start the node with [telemetry.metrics] enabled or --health-port"
 fi
 
-# Test 2: Verify health endpoint returns JSON
-check_step "Health endpoint (/healthz)"
-HEALTH_RESPONSE=$(curl -s http://127.0.0.1:9090/healthz)
-if [ $? -eq 0 ] && echo "$HEALTH_RESPONSE" | grep -q "status"; then
-    success
-    # Extract status
-    STATUS=$(echo "$HEALTH_RESPONSE" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | cut -d'"' -f4)
-    echo "      Status: $STATUS"
-else
-    error "Health endpoint not returning valid JSON"
-fi
-
-# Test 3: Verify readiness endpoint
-check_step "Readiness endpoint (/ready)"
-READY_RESPONSE=$(curl -s http://127.0.0.1:9090/ready)
-if [ $? -eq 0 ] && echo "$READY_RESPONSE" | grep -q "status"; then
-    success
-else
-    error "Readiness endpoint not responding"
-fi
-
-# Test 4: Check for essential metrics
-check_step "Essential blockchain metrics"
-METRICS_OUTPUT=$(curl -s http://127.0.0.1:9090/metrics)
-
-REQUIRED_METRICS=(
-    "neo_sync_current_height"
-    "neo_sync_tip_height"
-    "neo_peer_count"
-    "neo_header_lag"
-)
-
-missing_metrics=()
-for metric in "${REQUIRED_METRICS[@]}"; do
-    if ! echo "$METRICS_OUTPUT" | grep -q "$metric"; then
-        missing_metrics+=("$metric")
-    fi
+check_step "Node readiness (/healthz, aliases /ready and /readyz)"
+readiness="$(http_code "${NODE_URL}/healthz")"
+for alias in ready readyz; do
+    [[ "$(http_code "${NODE_URL}/${alias}")" == "$readiness" ]] \
+        || error "/${alias} does not answer like /healthz"
 done
-
-if [ ${#missing_metrics[@]} -eq 0 ]; then
-    success
+health="$(curl -s --max-time 5 "${NODE_URL}/healthz" 2>/dev/null || true)"
+if [[ "$readiness" == "200" ]]; then
+    success "block $(json '.current_height' <<<"$health"), lag $(json '.lag' <<<"$health")"
+elif [[ "$readiness" == "503" ]]; then
+    warning "not ready: header lag $(json '.lag' <<<"$health") is over the limit (expected while syncing)"
 else
-    error "Missing metrics: ${missing_metrics[*]}"
+    error "HTTP ${readiness}"
 fi
 
-# Test 5: Check optimization metrics
-check_step "Optimization metrics (Phase 1-3)"
-OPT_METRICS=(
-    "cuckoo_hash_lookups_total"
-    "simdd_blake2b_throughput_bytes_per_second"
-    "batch_signatures_verified_total"
-    "prefetch_stage_latencies_bucket"
+check_step "Node metrics exposition"
+metrics="$(curl -s --max-time 10 "${NODE_URL}/metrics" 2>/dev/null || true)"
+required=(
+    neo_node_info neo_block_height neo_header_height neo_verified_height
+    neo_mempool_verified neo_mempool_unverified neo_connections neo_timeouts_total
+    neo_storage_free_bytes neo_storage_total_bytes neo_fast_path_mode
+    neo_storage_read_cache_hits_total neo_mpt_stage_seconds_total
 )
-
-missing_opt=()
-for metric in "${OPT_METRICS[@]}"; do
-    if ! echo "$METRICS_OUTPUT" | grep -q "$metric"; then
-        missing_opt+=("$metric")
-    fi
+missing=()
+for family in "${required[@]}"; do
+    grep -q "^# TYPE ${family} " <<<"$metrics" || missing+=("$family")
 done
-
-if [ ${#missing_opt[@]} -eq 0 ]; then
-    success
+if [[ ${#missing[@]} -eq 0 ]]; then
+    success "$(grep -c '^# TYPE ' <<<"$metrics") families"
 else
-    warning "Some opt metrics missing: ${missing_opt[*]}"
+    error "missing ${missing[*]}"
 fi
 
-# Test 6: Parse health response for optimization status
-check_step "Health endpoint optimization flags"
-HAS_CUCKOO=$(echo "$HEALTH_RESPONSE" | grep -c "cuckoo_hash" || true)
-HAS_BATCH=$(echo "$HEALTH_RESPONSE" | grep -c "batch_verification" || true)
-HAS_SIMD=$(echo "$HEALTH_RESPONSE" | grep -c "simd_blake2b" || true)
-HAS_PREFETCH=$(echo "$HEALTH_RESPONSE" | grep -c "prefetch_pipeline" || true)
-
-if [ $HAS_CUCKOO -gt 0 ] && [ $HAS_BATCH -gt 0 ] && [ $HAS_SIMD -gt 0 ] && [ $HAS_PREFETCH -gt 0 ]; then
-    success
-else
-    error "Missing optimization status flags in health response"
+if grep -q '^# TYPE neo_block_height ' <<<"$metrics"; then
+    check_step "Chain progress"
+    block="$(awk '/^neo_block_height /{print $2}' <<<"$metrics")"
+    header="$(awk '/^neo_header_height /{print $2}' <<<"$metrics")"
+    peers="$(awk '/^neo_connections /{print $2}' <<<"$metrics")"
+    echo ""
+    echo "      block ${block}, header ${header}, peers ${peers}"
+    if [[ "${block:-0}" -gt 0 ]]; then success; else warning "block height is 0 (fresh node)"; fi
 fi
 
-# Test 7: Check sync progress metrics
-check_step "Sync progress metrics"
-if echo "$METRICS_OUTPUT" | grep -q "neo_fast_sync_enabled"; then
-    FAST_SYNC=$(echo "$METRICS_OUTPUT" | grep "neo_fast_sync_enabled" | head -1 | awk '{print $NF}')
-    echo "      Fast Sync Enabled: $FAST_SYNC"
-    success
-else
-    warning "Fast sync flag not found (may not be active)"
-fi
+# --- Prometheus --------------------------------------------------------------
 
-# Test 8: Verify CPU and memory metrics exist
-check_step "System resource metrics"
-HAS_CPU=$(echo "$METRICS_OUTPUT" | grep -c "cpu_usage_ratio" || true)
-HAS_MEM=$(echo "$METRICS_OUTPUT" | grep -c "memory_usage_bytes" || true)
+check_step "Prometheus is healthy (${PROMETHEUS_URL})"
+if [[ "$(http_code "${PROMETHEUS_URL}/-/healthy")" == "200" ]]; then success; else error "not answering"; fi
 
-if [ $HAS_CPU -gt 0 ] && [ $HAS_MEM -gt 0 ]; then
-    success
-else
-    error "Missing system resource metrics"
-fi
+if command -v jq >/dev/null; then
+    check_step "Prometheus scrapes the node (job neo-node)"
+    targets="$(curl -s --max-time 5 "${PROMETHEUS_URL}/api/v1/targets?state=active" 2>/dev/null || true)"
+    node_health="$(json '.data.activeTargets[] | select(.job=="neo-node") | .health' <<<"$targets" | head -1)"
+    node_target="$(json '.data.activeTargets[] | select(.job=="neo-node") | .labels.instance' <<<"$targets" | head -1)"
+    case "$node_health" in
+        up) success "$node_target" ;;
+        down) error "${node_target}: $(json '.data.activeTargets[] | select(.job=="neo-node") | .lastError' <<<"$targets" | head -1)" ;;
+        *) error "no neo-node target; is this the stack from monitoring/?" ;;
+    esac
 
-# Test 9: Parse block height from metrics
-check_step "Extract current block height"
-BLOCK_HEIGHT=$(echo "$METRICS_OUTPUT" | grep "neo_sync_current_height" | head -1 | awk '{print $NF}')
-if [ -n "$BLOCK_HEIGHT" ] && [ "$BLOCK_HEIGHT" != "0" ]; then
-    echo "      Current Block Height: $BLOCK_HEIGHT"
-    success
-else
-    warning "Block height not set or at genesis"
-fi
-
-# Test 10: Extract peer count
-check_step "Extract peer connection count"
-PEER_COUNT=$(echo "$METRICS_OUTPUT" | grep "neo_peer_count" | head -1 | awk '{print $NF}')
-if [ -n "$PEER_COUNT" ]; then
-    echo "      Connected Peers: $PEER_COUNT"
-    if [ "$PEER_COUNT" -ge 25 ]; then
-        success
+    check_step "Alert rules are loaded"
+    rules="$(curl -s --max-time 5 "${PROMETHEUS_URL}/api/v1/rules?type=alert" 2>/dev/null || true)"
+    alert_count="$(json '[.data.groups[].rules[]] | length' <<<"$rules")"
+    if [[ "${alert_count:-0}" -ge 15 ]]; then
+        success "${alert_count} rules in $(json '.data.groups | length' <<<"$rules") groups"
     else
-        warning "Peer count below recommended minimum (25)"
+        error "expected 15 rules, found ${alert_count:-0}"
+    fi
+
+    check_step "Alertmanager is linked and healthy"
+    linked="$(curl -s --max-time 5 "${PROMETHEUS_URL}/api/v1/alertmanagers" 2>/dev/null || true)"
+    if json -e '.data.activeAlertmanagers | length > 0' <<<"$linked" >/dev/null 2>&1; then
+        if [[ "$(http_code "${ALERTMANAGER_URL}/-/healthy")" == "200" ]]; then
+            success
+        else
+            error "Alertmanager is not answering on ${ALERTMANAGER_URL}"
+        fi
+    else
+        error "Prometheus has no active Alertmanager"
     fi
 else
-    error "Could not extract peer count"
+    check_step "Prometheus scrape target, rules and Alertmanager link"
+    warning "jq is not installed; check ${PROMETHEUS_URL}/targets by hand"
 fi
 
-# Summary
-echo ""
-echo "======================================"
-echo "Verification Summary"
-echo "======================================"
-echo -e "Total Checks: ${check_count}"
-echo -e "${GREEN}Passed: ${pass_count}${NC}"
-echo -e "${RED}Failed: ${fail_count}${NC}"
-echo ""
-
-if [ $fail_count -eq 0 ]; then
-    echo -e "${GREEN}All critical checks passed!${NC}"
-    echo ""
-    echo "Next steps:"
-    echo "1. Review Grafana dashboard at http://localhost:3000"
-    echo "2. Configure alerts based on your environment"
-    echo "3. Set up notification channels (email, Slack)"
-    echo "4. See docs/MONITORING.md for detailed operations guide"
-    exit 0
+check_step "Alertmanager configuration (${ALERTMANAGER_URL})"
+if command -v jq >/dev/null && [[ "$(http_code "${ALERTMANAGER_URL}/-/healthy")" == "200" ]]; then
+    receivers="$(curl -s --max-time 5 "${ALERTMANAGER_URL}/api/v2/status" 2>/dev/null || true)"
+    count="$(json '.config.originalReceivers | length' <<<"$receivers")"
+    if [[ "${count:-0}" -ge 3 ]]; then success "${count} receivers"; else error "expected 3 receivers, found ${count:-0}"; fi
 else
-    echo -e "${RED}Some checks failed. Please review the errors above.${NC}"
-    echo ""
-    echo "For troubleshooting, see docs/MONITORING.md"
-    exit 1
+    warning "skipped (needs jq and a reachable Alertmanager)"
 fi
+
+# --- Grafana -----------------------------------------------------------------
+
+check_step "Grafana is healthy (${GRAFANA_URL})"
+grafana_code="$(http_code "${GRAFANA_URL}/api/health")"
+if [[ "$grafana_code" == "200" ]]; then success; else error "HTTP ${grafana_code}"; fi
+
+if [[ -n "$GRAFANA_AUTH" ]] && command -v jq >/dev/null; then
+    check_step "Grafana datasource and dashboards"
+    dashboards="$(curl -s --max-time 5 -u "$GRAFANA_AUTH" "${GRAFANA_URL}/api/search?type=dash-db" 2>/dev/null || true)"
+    count="$(json 'length' <<<"$dashboards")"
+    if [[ "${count:-0}" -ge 5 ]]; then success "${count} dashboards"; else error "expected 5 dashboards, found ${count:-0}"; fi
+else
+    check_step "Grafana datasource and dashboards"
+    warning "skipped (set GRAFANA_AUTH=user:password)"
+fi
+
+# --- Summary -----------------------------------------------------------------
+
+echo ""
+echo "======================================"
+echo "Verification summary"
+echo "======================================"
+echo -e "checks: ${check_count}  ${GREEN}passed: ${pass_count}${NC}  ${YELLOW}warnings: ${warn_count}${NC}  ${RED}failed: ${fail_count}${NC}"
+echo ""
+if [[ $fail_count -eq 0 ]]; then
+    echo "Next steps:"
+    echo "1. Open Grafana at ${GRAFANA_URL} (folder \"Neo N3\")"
+    echo "2. Point the Alertmanager webhooks at your relay"
+    echo "3. See docs/MONITORING.md for thresholds and troubleshooting"
+    exit 0
+fi
+echo "See the troubleshooting table in docs/MONITORING.md"
+exit 1

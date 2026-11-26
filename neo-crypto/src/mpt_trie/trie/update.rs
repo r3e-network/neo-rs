@@ -1,4 +1,11 @@
 use super::*;
+
+/// Minimum number of dirty nodes before dirty-subtree hashing is spread over
+/// the rayon pool. A typical per-block change set dirties a few dozen nodes
+/// (one hash each), which is cheaper to hash on the calling thread than the
+/// cost of waking pool threads; larger updates keep the parallel scheduling.
+pub(crate) const PARALLEL_HASH_MIN_DIRTY_NODES: usize = 128;
+
 impl<S> Trie<S>
 where
     S: MptStoreSnapshot,
@@ -12,13 +19,38 @@ where
         if !self.root.is_dirty() {
             return Ok(());
         }
-        if parallel_hash {
+        let dirty_nodes = Self::count_dirty_nodes(&self.root);
+        if parallel_hash && dirty_nodes >= PARALLEL_HASH_MIN_DIRTY_NODES {
             Self::parallel_hash_subtrees(&self.root, self.profile.as_deref())?;
         } else {
             Self::serial_hash_subtrees(&self.root, self.profile.as_deref())?;
         }
         let _ = Self::flush_dirty_node(&mut self.cache, &mut self.root, self.profile.as_deref())?;
         Ok(())
+    }
+
+    /// Counts the dirty nodes reachable from `node`, i.e. the number of hashes
+    /// a flush pass has to compute.
+    fn count_dirty_nodes(node: &Node) -> usize {
+        if !node.is_dirty() {
+            return 0;
+        }
+        match node.node_type {
+            NodeType::ExtensionNode => {
+                1 + node
+                    .next
+                    .as_ref()
+                    .map_or(0, |next| Self::count_dirty_nodes(next))
+            }
+            NodeType::BranchNode => {
+                1 + node
+                    .children
+                    .iter()
+                    .map(|child| Self::count_dirty_nodes(child))
+                    .sum::<usize>()
+            }
+            _ => 1,
+        }
     }
 
     /// Commits pending cache changes to the underlying store.
@@ -32,8 +64,9 @@ where
     }
 
     /// Commits with explicit control over dirty-subtree hash scheduling.
-    /// The resulting nodes and root are identical; small updates can avoid
-    /// parallel dispatcher overhead without changing larger updates.
+    /// The resulting nodes and root are identical; updates below
+    /// [`PARALLEL_HASH_MIN_DIRTY_NODES`] dirty nodes are hashed serially even
+    /// when `parallel_hash` is set.
     pub fn commit_with_parallelism(&mut self, parallel_hash: bool) -> MptResult<()> {
         let profile = self.profile.clone();
         let _timer = MptProfileTimer::new(profile.as_deref(), MptProfileStage::Commit);

@@ -720,12 +720,15 @@ fn fast_path_counters_classify_each_outcome_once() {
 fn fast_path_declines_are_counted_from_the_observer_port() {
     let stats = ExecutionStats::default();
 
-    stats.record_fast_path_decline();
-    stats.record_fast_path_decline();
+    stats.record_fast_path_decline(DirectTransferDeclineReason::ParticipantKind);
+    stats.record_fast_path_decline(DirectTransferDeclineReason::InstructionBudget);
     stats.record_direct_transfer_attempt();
 
     let snapshot = stats.fast_path_snapshot();
     assert_eq!(snapshot.eligibility_declines, 2);
+    assert_eq!(snapshot.decline_participant_kind, 1);
+    assert_eq!(snapshot.decline_instruction_budget, 1);
+    assert_eq!(snapshot.decline_engine_state, 0);
     assert_eq!(snapshot.direct_attempts, 1);
     assert_eq!(stats.direct_transfer_count(), 1);
 }
@@ -816,4 +819,98 @@ fn persistence_stage_nesting_names_every_overlapping_stage() {
             "PERSISTENCE_STAGE_NESTING lost the {relation} relation"
         );
     }
+}
+
+/// Records `PostPersistCommit` broadcasts from the runtime event stream.
+struct PostPersistProbe {
+    events: Arc<std::sync::Mutex<Vec<crate::state_service::PostPersistCommit>>>,
+}
+
+#[async_trait::async_trait]
+impl neo_actors::Actor for PostPersistProbe {
+    async fn handle(
+        &mut self,
+        message: Box<dyn Any + Send>,
+        _ctx: &mut neo_actors::ActorContext,
+    ) -> neo_actors::ActorResult {
+        if let Some(event) = message.downcast_ref::<crate::state_service::PostPersistCommit>() {
+            self.events.lock().unwrap().push(event.clone());
+        }
+        Ok(())
+    }
+}
+
+/// End-to-end ExEx-style post-persist broadcast: a block with storage changes
+/// publishes (block, state root, changeset) exactly once to event-stream
+/// subscribers once the block commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
+    use neo_actors::{ActorSystem, Props};
+
+    let settings = ProtocolSettings::testnet();
+    let system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        None,
+        None,
+        Some(state_service_settings(&settings)),
+    )
+    .expect("system");
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let subscribers = ActorSystem::new("post-persist-subscribers").expect("actor system");
+    let probe = subscribers
+        .actor_of(
+            Props::new(move || PostPersistProbe {
+                events: Arc::clone(&recorded),
+            }),
+            "post-persist-probe",
+        )
+        .expect("probe actor");
+    system
+        .event_stream()
+        .subscribe::<crate::state_service::PostPersistCommit>(probe);
+
+    let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x42; 20]).expect("recipient");
+    let block = transfer_block(&system, sender, recipient, 1_000, sender);
+    let block_hash = block.hash().expect("block hash");
+    system
+        .persist_block_with_receipts_and_execution_mode(
+            Block::from(&block),
+            ExecutionMode::Canonical,
+        )
+        .expect("successful transfer");
+
+    // The broadcast is published during persistence but the subscriber actor
+    // drains its mailbox asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while events.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // A duplicate would sit queued behind the first delivery: let the mailbox
+    // drain before counting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let received = events.lock().unwrap().clone();
+
+    assert_eq!(
+        received.len(),
+        1,
+        "exactly one broadcast per committed block"
+    );
+    let event = &received[0];
+    assert_eq!(event.index, 1);
+    assert_eq!(event.block_hash, block_hash);
+    assert_eq!(event.block.hash(), block_hash);
+    assert_eq!(event.block.index(), 1);
+    assert!(
+        !event.changeset.is_empty(),
+        "a transfer must change storage"
+    );
+    let handlers = system.state_commit_handlers().expect("state handlers");
+    let root = handlers.get_state_root(1).expect("persisted root");
+    assert_eq!(event.state_root, root.root_hash);
+
+    system.shutdown().await.expect("shutdown");
+    subscribers.shutdown().await.expect("subscriber shutdown");
 }

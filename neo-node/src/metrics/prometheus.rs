@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use neo_system::ExecutionMode;
 
 use super::acceleration::{AccelerationSnapshot, acceleration_snapshot};
-use super::enums::{FastPathOutcome, MptStage, NativeHookPhase, RejectedInsert};
+use super::enums::{
+    FastPathDeclineReason, FastPathOutcome, MptStage, NativeHookPhase, RejectedInsert,
+};
 use super::telemetry;
 
 impl AccelerationSnapshot {
@@ -156,6 +158,21 @@ impl AccelerationSnapshot {
             "",
             self.fast_path.eligibility_declines,
         );
+
+        header(
+            out,
+            "neo_fast_path_eligibility_decline_reasons_total",
+            "counter",
+            "Parsed transfers rejected by each engine-side eligibility check",
+        );
+        for reason in FastPathDeclineReason::ALL {
+            sample(
+                out,
+                "neo_fast_path_eligibility_decline_reasons_total",
+                &format!("{{reason=\"{}\"}}", reason.label()),
+                reason.count(&self.fast_path),
+            );
+        }
 
         header(
             out,

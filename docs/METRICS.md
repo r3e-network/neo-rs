@@ -1,63 +1,180 @@
-# Metrics & Health
+# Metrics and health endpoints
 
-`neo-node` can expose a small HTTP server (bound to localhost) that serves:
+`neo-node` exposes one unauthenticated HTTP listener that serves health and
+Prometheus metrics. Because nothing gates the routes, it binds `127.0.0.1` by
+default and reports only values a scraper needs (no filesystem paths, no keys).
 
-- `GET /healthz` (JSON)
-- `GET /readyz` (JSON)
-- `GET /metrics` (Prometheus text format)
+## Enabling the listener
 
-Enable it with `--health-port <port>` (or `NEO_HEALTH_PORT=<port>`).
+Either of the following opens it:
 
-## Current Status (v0.7.x)
+- a command line flag / environment variable: `--health-port <port>` or
+  `NEO_HEALTH_PORT=<port>`;
+- a profile section:
 
-`neo-node` periodically updates health and Prometheus gauges from the live `NeoSystem`
-(block/header height, peers, mempool size, state root ingest stats, and timeout counters).
+  ```toml
+  [telemetry.metrics]
+  enabled = true
+  port = 9090
+  bind_address = "127.0.0.1"
+  ```
 
-Code references:
+Related settings:
 
-- Health server: `neo-node/src/health.rs`
-- Metric definitions + exporter: `neo-node/src/metrics.rs`
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `--health-bind` / `NEO_HEALTH_BIND` | `127.0.0.1` | Bind address (must be an IP literal) |
+| `[telemetry.metrics] port` | `9090` | Port when the section does not set one |
+| `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` | `300` | Header lag at which readiness fails; `0` disables the check |
 
-## Prometheus Metrics
+When the flag and the profile name different sockets, both listeners open: a
+container can keep its health check on a private port while a scraper reaches
+the profile's. Bind another address only for a trusted scraper that cannot
+reach the node over loopback.
 
-All metrics are registered via the `prometheus` crate and exposed at `GET /metrics`.
+## Routes
 
-### Chain / Sync
+| Route | Kind | Response |
+|-------|------|----------|
+| `GET /live` | Liveness | `200 {"live":true}` for as long as the process runs |
+| `GET /healthz`, `GET /readyz` | Readiness | JSON document; `503` while the header lag exceeds the limit |
+| `GET /health`, `GET /ready` | Readiness aliases | Same document as `/healthz` |
+| `GET /metrics` | Metrics | Prometheus text format, `version=0.0.4` |
 
-- `neo_header_height`: Highest header seen.
-- `neo_block_height`: Highest block persisted.
-- `neo_header_lag`: Header lag in blocks.
-- `neo_mempool_size`: Mempool size (transactions).
-- `neo_peer_count`: Connected peer count.
+Use `/live` for restart probes and `/healthz` (or `/readyz`) for load balancer
+and orchestration readiness. A restart probe pointed at `/healthz` would
+recycle a node for the whole time it is still synchronising.
 
-### P2P Timeouts
+Readiness document:
 
-- `neo_p2p_timeouts_handshake`: Handshake timeouts.
-- `neo_p2p_timeouts_read`: Read timeouts.
-- `neo_p2p_timeouts_write`: Write timeouts.
+```json
+{
+  "healthy": true,
+  "current_height": 1234567,
+  "header_height": 1234567,
+  "lag": 0,
+  "max_lag": 300,
+  "rpc_enabled": true
+}
+```
 
-### Storage / Disk
-
-- `neo_storage_free_bytes`: Free bytes on the disk hosting the configured storage path.
-- `neo_storage_total_bytes`: Total bytes on the disk hosting the configured storage path.
-
-### State Root (StateService)
-
-- `neo_state_local_root_index`: Current local state root index (block height) when known; `-1` when unknown.
-- `neo_state_validated_root_index`: Current validated state root index when known; `-1` when unknown.
-- `neo_state_validated_lag`: Local vs validated lag; `-1` when unknown.
-- `neo_state_roots_accepted_total`: Total accepted state roots since process start (gauge).
-- `neo_state_roots_rejected_total`: Total rejected state roots since process start (gauge).
-- `neo_state_roots_accepted`: Counter of accepted state roots since process start.
-- `neo_state_roots_rejected`: Counter of rejected state roots since process start.
-
-## Quick Checks
+`max_lag` is `null` when the lag check is disabled. Every route is GET only.
 
 ```bash
-# health/readiness JSON (default bind: 127.0.0.1:<health_port>)
-curl -s http://127.0.0.1:3030/healthz | jq .
-curl -s http://127.0.0.1:3030/readyz  | jq .
-
-# prometheus scrape
-curl -s http://127.0.0.1:3030/metrics | head
+curl -s http://127.0.0.1:9090/live
+curl -s http://127.0.0.1:9090/healthz | jq .
+curl -s http://127.0.0.1:9090/metrics | head
 ```
+
+## Metric families
+
+The exposition is written by hand (`neo-node/src/metrics/prometheus.rs` and
+`telemetry.rs`); no metrics library is involved. Every label set is bounded by
+construction, so the exposition cannot grow with chain activity.
+
+### Node and chain
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `neo_node_info` | gauge | Constant `1`; carries the node name and version as the labels `name` and `version` |
+| `neo_block_height` | gauge | Highest block persisted |
+| `neo_header_height` | gauge | Highest header seen |
+| `neo_verified_height` | gauge | Highest block verified by the header sync |
+| `neo_mempool_verified` | gauge | Verified transactions in the mempool |
+| `neo_mempool_unverified` | gauge | Unverified transactions in the mempool |
+| `neo_connections` | gauge | Active P2P connections |
+| `neo_timeouts_total` | counter | P2P timeouts since process start |
+| `neo_storage_free_bytes` | gauge | Free space on the volume holding the configured storage path |
+| `neo_storage_total_bytes` | gauge | Size of that volume |
+
+Free share of that volume:
+
+```promql
+neo_storage_free_bytes / neo_storage_total_bytes
+```
+
+### Execution fast path
+
+Direct native NEP-17 dispatch (`[execution] mode = "auto"` or `"verify"`).
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `neo_fast_path_mode` | gauge | `mode` = `canonical`, `auto`, `verify` | `1` for the active execution mode |
+| `neo_fast_path_direct_attempts_total` | counter | | Direct dispatches that ran, including faulted ones |
+| `neo_fast_path_direct_outcomes_total` | counter | `outcome` = `halt`, `fault` | Direct dispatches by final VM state |
+| `neo_fast_path_eligibility_declines_total` | counter | | Parsed transfers rejected by the eligibility checks |
+| `neo_fast_path_eligibility_decline_reasons_total` | counter | `reason` = `engine_state`, `native_unavailable`, `participant_kind`, `fixed_fee_whitelist`, `instruction_budget` | Declines per check |
+| `neo_fast_path_canonical_fallbacks_total` | counter | | Verify-mode executions that fell back to the canonical interpreter |
+| `neo_fast_path_verification_mismatches_total` | counter | | Dual executions whose direct and canonical fingerprints diverged; any increase is a correctness signal |
+
+### Speculative parallel execution
+
+`[execution] parallel_enabled = true`.
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `neo_parallel_speculative_blocks_total` | counter | | Blocks whose transactions ran speculatively |
+| `neo_parallel_speculative_transactions_total` | counter | | Speculative runs, including those later discarded |
+| `neo_parallel_conflicts_total` | counter | | Speculative runs rejected by ordered validation |
+| `neo_parallel_reexecutions_total` | counter | | Transactions re-executed serially after a conflict |
+| `neo_parallel_serial_fallbacks_total` | counter | | Blocks routed to the serial loop while parallel execution was enabled |
+| `neo_parallel_seconds_total` | counter | `phase` = `speculative`, `serial` | Wall-clock seconds in the scheduler |
+
+### Storage acceleration
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `neo_storage_acceleration_enabled` | gauge | `component` = `read_cache`, `write_buffer` | Whether the active store runs the component and reports telemetry |
+| `neo_storage_read_cache_{hits,misses,evictions,admissions}_total` | counter | | Read cache lookups and entries |
+| `neo_storage_read_cache_rejected_total` | counter | `reason` = `oversized`, `budget` | Inserts rejected by the admission checks |
+| `neo_storage_read_cache_{prefetches,prefetch_hits,prefetch_stale_skips}_total` | counter | | Speculative values offered by prefetch |
+| `neo_storage_read_cache_{bloom_checks,bloom_negatives}_total` | counter | | Bloom filter probes, and probes that proved a key absent |
+| `neo_storage_read_cache_{entries,bytes}` | gauge | | Resident entries and payload bytes |
+| `neo_storage_write_buffer_{flushes,operations_written,bytes_written}_total` | counter | | Write-batch buffer flushes |
+| `neo_storage_write_buffer_flush_seconds_total` | counter | | Cumulative flush time |
+| `neo_storage_write_buffer_flush_timeouts_total` | counter | | Flushes triggered by the delay timeout |
+| `neo_storage_write_buffer_pending_{operations,bytes}` | gauge | | Buffered and not yet flushed |
+| `neo_state_root_node_cache_enabled` | gauge | | Whether the state-root node cache is active |
+| `neo_state_root_node_cache_{hits,misses}_total` | counter | | State-root MPT node lookups |
+| `neo_state_root_node_cache_{entries,capacity}` | gauge | | Resident and configured entries |
+| `neo_state_root_warm_root_{nodes,bytes}` | gauge | | Nodes and bytes retained for the warm state root |
+
+### Profiling timers
+
+These only advance with `[execution] profiling = true`;
+`neo_execution_profiling_enabled` tells a dashboard whether they are live.
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `neo_execution_profiling_enabled` | gauge | | `1` when profiling is accumulating |
+| `neo_mpt_stage_seconds_total` | counter | `stage` = `update`, `commit`, `root_hash`, `hash`, `serialization`, `hash256`, `node_cache`, `node_read`, `node_deserialize`, `node_encode`, `node_write` | MPT persistence time per stage |
+| `neo_native_hook_seconds_total` | counter | `phase` = `on_persist`, `post_persist` | Native hook time per block phase |
+| `neo_native_hook_empty_block_seconds_total` | counter | `phase` | The empty-block subset of the above |
+
+The stages and phases nest (`update` contains the others), so compare shares
+rather than summing them.
+
+## Useful queries
+
+```promql
+# Sync lag in blocks (same value `/healthz` reports as `lag`)
+neo_header_height - neo_block_height
+
+# Blocks persisted per minute
+rate(neo_block_height[5m]) * 60
+
+# Read cache hit ratio over the last 5 minutes
+rate(neo_storage_read_cache_hits_total[5m])
+  / (rate(neo_storage_read_cache_hits_total[5m])
+     + rate(neo_storage_read_cache_misses_total[5m]))
+
+# Share of wall-clock time per MPT stage (profiling must be on)
+rate(neo_mpt_stage_seconds_total[5m])
+```
+
+## Guards
+
+`neo-node/src/metrics/tests.rs` keeps the documentation honest: every metric
+name above is compared with the exported exposition, and every PromQL
+expression in `monitoring/` (dashboards and alert rules) must reference a
+family the node exports.

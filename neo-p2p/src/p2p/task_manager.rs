@@ -60,11 +60,29 @@ use peer_commands::send_mempool;
 
 pub use handle::TaskManagerHandle;
 
-/// Interval for task manager housekeeping. A short interval prevents a missing
-/// frontier block from stalling execution for most of the ordinary task timeout.
-const TIMER_INTERVAL: Duration = Duration::from_secs(5);
+/// Interval for task manager housekeeping.
+///
+/// A missing frontier block costs its whole duration until it is re-requested,
+/// and the pass itself only walks the per-peer task maps, so it runs every
+/// second instead of making a slow peer stall the chain for several ticks.
+const TIMER_INTERVAL: Duration = Duration::from_secs(1);
 /// Timeout applied to in-flight inventory requests.
 const TASK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a peer may stay silent while it holds block requests.
+///
+/// A peer answers requests strictly in order, so a request that waits behind
+/// an answer still streaming is not lost; only a peer that delivers nothing
+/// at all for this long has dropped what it was asked. Its heights are then
+/// released so the next round asks for them again instead of waiting for
+/// `TASK_TIMEOUT`.
+const BLOCK_INDEX_ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+/// Pause after a peer fell silent with block requests (`BLOCK_INDEX_ANSWER_TIMEOUT`).
+///
+/// A silent peer would be given the lowest free heights again at once, and the
+/// chain waits for whoever holds them. The pause doubles with every strike in
+/// a row up to `UNRESPONSIVE_MAX_BACKOFF`; any block the peer delivers ends it.
+const UNRESPONSIVE_BACKOFF: Duration = Duration::from_secs(15);
+const UNRESPONSIVE_MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A healthy persistence pipeline advances many times per second. Reopen only
 /// its exact frontier after ten seconds; other in-flight tasks keep TASK_TIMEOUT.
 const PERSISTENCE_FRONTIER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,19 +97,105 @@ const MAX_CONCURRENT_TASKS: u32 = 3;
 /// Requesting more leaves phantom index tasks for blocks the peer will never
 /// send, and can repeatedly pin the sliding window at exactly 500 persisted blocks.
 const MAX_BLOCK_INDEX_BATCH: u32 = MAX_HASHES_COUNT as u32;
-/// Maximum heights assigned to one peer in a single request and pipeline round.
+/// Maximum heights assigned to one peer in a single request.
 ///
-/// Keeping this below the 256-block receive-cache bound prevents one peer from
-/// owning a response that its own cache cannot retain. Smaller ranges also let
-/// several peers share the global lookahead window instead of idling behind one
-/// slow or lossy connection.
+/// Peers stream the answer as fast as they can, so one request already fills
+/// the connection; smaller ranges let several peers share a window instead of
+/// idling behind one slow or lossy connection. The request round also leaves
+/// every other provider's run to that provider, so consecutive runs near the
+/// frontier are served by different peers.
 const BLOCK_INDEX_REQUEST_BATCH: u32 = 100;
-/// Number of batch windows to keep in flight globally.
+/// Heights one peer may have requested or be holding for persistence.
 ///
-/// One protocol-sized batch bounds how far downloads run ahead of persistence.
-/// A wider window (previously 10) requested far more blocks than per-peer receive
-/// buffers can hold; dropped heights were completed and then requested again.
-const BLOCK_INDEX_WINDOW_MULTIPLIER: u32 = 1;
+/// In-flight heights are what bounds the download rate: blocks per second are
+/// at most in-flight divided by the request round trip (about 0.5-1 s on a
+/// wide-area link). A pipeline of 200 let a node with two useful peers keep
+/// only the frontier span in flight and capped it near 500 blocks/s. This keeps
+/// the global window reachable with a few peers; `TaskSession::MAX_RECEIVED_BLOCKS`
+/// and its byte budget bound what one peer can pin in memory.
+///
+/// It is an upper bound, not a target: a peer holds few block requests at a
+/// time (`BLOCK_INDEX_MAX_QUEUED_REQUESTS`), so the answer of a request
+/// arrives within seconds, not after a whole queue, and a peer that delivers
+/// slowly owes no more than `BLOCK_INDEX_PIPELINE_SECONDS` of work.
+const BLOCK_INDEX_PEER_PIPELINE: u32 = 1000;
+/// Seconds of work a peer may owe at the pace it delivers at.
+///
+/// A peer answers strictly in order, so a height it is asked for now comes
+/// after everything it owes. On public testnet every peer owed up to the
+/// whole pipeline whatever its pace, and a frontier height hedged onto the
+/// fastest queue still waited 10-20 s behind it, while the node held thousands
+/// of later blocks. Bounding the debt by time keeps every queue short at the
+/// peer's own pace and hands the rest to the peers that answer sooner.
+const BLOCK_INDEX_PIPELINE_SECONDS: f64 = 8.0;
+/// Heights a peer may owe however slowly it delivers.
+///
+/// A slow peer is still kept busy, and one that has just been asked shows its
+/// pace on the ticks that follow. Below this a peer's requests were answered
+/// one by one and it idled between them.
+const BLOCK_INDEX_MIN_PIPELINE: u32 = 200;
+/// Block requests a peer may have waiting at once.
+///
+/// A peer answers in order, and a busy peer streams an answer for several
+/// seconds. Its next request should wait at the peer, ready to be answered the
+/// moment the stream ends, instead of being sent after the first block of the
+/// previous one has crossed the network: that gap idled every busy peer for a
+/// round trip per request. A longer queue only delays each answer behind the
+/// ones before it.
+const BLOCK_INDEX_MAX_QUEUED_REQUESTS: usize = 2;
+/// Shortest run of free heights worth a request while blocks are in flight.
+///
+/// Persistence frees window slots one block at a time. Requesting each slot
+/// as it frees turns the steady state into a per-block request/response cycle
+/// bound by round-trip time; waiting for a run amortizes one round trip over
+/// many blocks. Must not exceed `BLOCK_INDEX_PEER_PIPELINE`.
+const BLOCK_INDEX_MIN_REQUEST_RUN: u32 = 16;
+/// A free height this close to the persistence frontier is requested at once.
+///
+/// Such a height is a hole left by a timeout or a dropped peer. It blocks the
+/// heights behind it, so it must not wait for run coalescing, and it is outside
+/// the per-peer pipeline: a peer whose pipeline is full of later blocks must
+/// still be able to fill a frontier hole. A request inside the span is never
+/// dropped for being slow: it gets another source instead (see
+/// `FRONTIER_REDUNDANT_DELAY`).
+const BLOCK_INDEX_URGENT_SPAN: u32 = 256;
+/// Height range behind a stalled frontier that gets a second source.
+///
+/// Every other download is wasted until the next height arrives, so the
+/// heights the slow source was asked for are requested again as whole runs.
+/// The span covers more than one protocol batch: a peer that stalls leaves a
+/// whole run unanswered, and re-requesting only its head made the chain crawl
+/// at one request per tick. It is re-requested only while the frontier height
+/// itself is missing, so a chain that advances spends nothing on it.
+const BLOCK_INDEX_REDUNDANT_SPAN: u32 = 128;
+/// How long every source of a height behind the frontier may have had it
+/// before another peer is asked for it, up to `MAX_CONCURRENT_TASKS` sources.
+///
+/// Peers answer strictly in the order asked and nothing asked can be taken
+/// back, so a slow source is never abandoned: its answer still counts when it
+/// arrives. Dropping the request and re-asking elsewhere only put the height
+/// at the back of another queue, and once every queue was deeper than the
+/// timeout the frontier could not be answered at all while the re-requests
+/// piled up on the peers.
+const FRONTIER_REDUNDANT_DELAY: Duration = Duration::from_millis(1500);
+/// How long both sources of a height behind the frontier may have had it
+/// before it gets a third.
+///
+/// Two sources cover a slow or a lost request. A third only multiplies what
+/// the peers upload for the same heights, and a run of large blocks is
+/// bounded by exactly that: every connection is then better spent on a
+/// height nobody is sending.
+const FRONTIER_EXTRA_SOURCE_DELAY: Duration = BLOCK_INDEX_ANSWER_TIMEOUT;
+/// Number of protocol batches to keep in flight globally.
+///
+/// The rate is the heights still unanswered divided by the answer time, and
+/// most of a window that is only a few thousand high ends up holding blocks
+/// that wait for persistence. Four thousand heights kept about 500-900 in
+/// flight and the chain near 600-900 blocks/s with a dozen peers. Holding
+/// more heights than a full set of peer pipelines lets the in-flight part
+/// grow with it; memory stays bounded by the per-peer block budgets and by
+/// the unverified block cache.
+const BLOCK_INDEX_WINDOW_MULTIPLIER: u32 = 32;
 /// How far ahead of the persisted height block downloads and fast-sync
 /// forwarding may run. Remote nodes must use this same span so a requested
 /// block is not discarded as too far ahead.
@@ -129,8 +233,23 @@ pub struct TaskManager {
     last_persisted_at: std::time::Instant,
     global_inv_tasks: TaskCounter<UInt256>,
     global_index_tasks: TaskCounter<u32>,
+    /// Download counters reported by, and reset after, each timer tick.
+    tick: TickStats,
     timer_interval: Duration,
     task_timeout: Duration,
+    answer_timeout: Duration,
+}
+
+/// Download counters for one timer interval.
+#[derive(Default)]
+struct TickStats {
+    /// Height reported by the previous tick; `None` until the first one.
+    persisted_index: Option<u32>,
+    requests: u32,
+    requested_heights: u32,
+    latency_sum: Duration,
+    latency_count: u32,
+    latency_max: Duration,
 }
 
 impl Default for TaskManager {
@@ -150,9 +269,11 @@ impl TaskManager {
             last_seen_persisted_index: 0,
             last_persisted_at: std::time::Instant::now(),
             global_inv_tasks: TaskCounter::with_capacity(256),
-            global_index_tasks: TaskCounter::with_capacity(256),
+            global_index_tasks: TaskCounter::with_capacity(BLOCK_INDEX_LOOKAHEAD as usize),
+            tick: TickStats::default(),
             timer_interval: TIMER_INTERVAL,
             task_timeout: TASK_TIMEOUT,
+            answer_timeout: BLOCK_INDEX_ANSWER_TIMEOUT,
         }
     }
 

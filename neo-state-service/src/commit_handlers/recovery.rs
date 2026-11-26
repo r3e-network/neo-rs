@@ -165,10 +165,11 @@ impl StateServiceCommitHandlers {
             "rolling back pending state root"
         );
 
-        // Discard both representations of the speculative block. The committed
+        // Discard every representation of the speculative block. The committed
         // hash and warm root remain untouched and still describe durable state.
         *self.pending_state_root.lock().unwrap() = None;
         *self.pending_root_node.lock().unwrap() = None;
+        *self.pending_changes.lock().unwrap() = None;
 
         Ok(())
     }

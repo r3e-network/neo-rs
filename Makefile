@@ -43,7 +43,7 @@ help:
 	@echo ""
 	@echo "$(YELLOW)Docker:$(NC)"
 	@echo "  make docker         - Build Docker image"
-	@echo "  make docker-run     - Run Docker container (expects image to exist)"
+	@echo "  make docker-run     - Run Docker container (expects image to exist; RPC and health on host loopback)"
 	@echo "  make docker-stop    - Stop Docker container"
 	@echo "  make docker-logs    - View Docker logs"
 	@echo "  make docker-clean   - Remove Docker image"
@@ -53,7 +53,7 @@ help:
 	@echo "  make compose-down   - Stop docker-compose stack"
 	@echo "  make compose-logs   - Tail neo-node logs from docker-compose"
 	@echo "  make compose-ps     - Show docker-compose container status"
-	@echo "  make compose-monitor - Start Grafana (monitoring profile)"
+	@echo "  make compose-monitor - Start Prometheus, Alertmanager and Grafana (monitoring/docker-compose.yml)"
 	@echo ""
 	@echo "$(YELLOW)Development:$(NC)"
 	@echo "  make test           - Run all tests"
@@ -143,8 +143,8 @@ docker-run:
 	$(DOCKER) run -d \
 		--name neo-rust-node \
 		-p 20333:20333 \
-		-p 20334:20334 \
-		-p 20332:20332 \
+		-p 127.0.0.1:20332:20332 \
+		-p 127.0.0.1:8080:8080 \
 		-v $(PWD)/$(DATA_DIR):/data \
 		$(DOCKER_IMAGE):$(DOCKER_TAG)
 	@echo "$(GREEN)Container started: neo-rust-node$(NC)"
@@ -318,5 +318,12 @@ compose-ps:
 
 .PHONY: compose-monitor
 compose-monitor:
-	@echo "$(GREEN)Starting monitoring stack (Grafana profile)...$(NC)"
-	docker compose --profile monitoring up -d neo-monitor
+	@echo "$(GREEN)Starting monitoring stack...$(NC)"
+	@test -n "$(GRAFANA_ADMIN_PASSWORD)" -o -s monitoring/.env || { echo "export GRAFANA_ADMIN_PASSWORD or cp monitoring/.env.example monitoring/.env first"; exit 1; }
+	docker compose -f monitoring/docker-compose.yml up -d
+	@echo "Grafana: http://127.0.0.1:3000  Prometheus: http://127.0.0.1:9091  Alertmanager: http://127.0.0.1:9093"
+
+.PHONY: compose-monitor-down
+compose-monitor-down:
+	@echo "$(YELLOW)Stopping monitoring stack...$(NC)"
+	docker compose -f monitoring/docker-compose.yml down

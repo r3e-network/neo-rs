@@ -53,6 +53,7 @@ impl PersistenceDataCache {
             commit_apply: None,
             generation_source: None,
             observed_generation: AtomicU64::new(0),
+            store_token: 0,
         }
     }
 
@@ -184,6 +185,9 @@ impl PersistenceDataCache {
         };
         let mut overlay =
             Self::new_with_config(false, Some(store_get), Some(store_find), overlay_config);
+        // The overlay reads through its parent, so it is still a view of the
+        // same backing store.
+        overlay.store_token = self.store_token;
         overlay.commit_apply = Some(Arc::new(move |items: &[(StorageKey, Trackable)]| {
             commit_parent.merge_tracked_items(items);
         }));
@@ -283,6 +287,7 @@ impl PersistenceDataCache {
             commit_apply: None,
             generation_source: self.generation_source.as_ref().map(Arc::clone),
             observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
+            store_token: self.store_token,
         }
     }
 }

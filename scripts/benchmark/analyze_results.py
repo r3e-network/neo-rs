@@ -1,270 +1,188 @@
 #!/usr/bin/env python3
-"""Analyze Neo-N3 benchmark results from collected metrics.
+"""Summarises a metrics series written by collect_metrics.py.
 
-This script processes benchmark data collected by collect_metrics.py and generates
-comprehensive performance analysis reports.
+All figures are computed from the recorded samples: the heights the node
+reported, the peers it was connected to and the readiness answers it gave.
+Nothing is estimated beyond the differences between consecutive samples.
 
 Usage:
-    python scripts/benchmark/analyze_results.py [output_file]
-    
-Args:
-    output_file: Path to metrics_history.json (default: logs/benchmark/metrics_history.json)
+    python scripts/benchmark/analyze_results.py
+    python scripts/benchmark/analyze_results.py logs/benchmark/metrics_history.json --json
 
-Features:
-    - Calculate TPS statistics (average, peak, stddev)
-    - Analyze sync progress and block processing rates
-    - Check optimization instrumentation status
-    - Generate formatted text report
-    - Export JSON summary for further processing
+Writes benchmark_summary.json next to the input file and prints a report
+(or the same summary as JSON with --json).
 """
 
+import argparse
 import json
 import statistics
 import sys
 from datetime import datetime
 from pathlib import Path
 
-
-def load_samples(filepath):
-    """Load benchmark samples from JSON file."""
-    with open(filepath, "r", encoding="utf-8") as f:
-        return json.load(f)
+DEFAULT_INPUT = Path("logs/benchmark/metrics_history.json")
 
 
-def calculate_tps_metrics(samples):
-    """Calculate transaction throughput statistics from samples.
-    
-    Args:
-        samples: List of metric samples from benchmark
-        
-    Returns:
-        dict: Statistics including avg, peak, min, stddev TPS
-    """
-    tps_values = []
-    heights = []
-    
-    for i, sample in enumerate(samples[1:], 1):
-        prev_sample = samples[i - 1]
-        
-        # Get height changes
-        curr_height = sample["blockchain"]["height"]
-        prev_height = prev_sample["blockchain"]["height"]
-        
-        if curr_height > prev_height:
-            # Calculate time delta
-            curr_ts = datetime.fromisoformat(sample["timestamp"])
-            prev_ts = datetime.fromisoformat(prev_sample["timestamp"])
-            time_delta = (curr_ts - prev_ts).total_seconds()
-            
-            # Avoid division by zero
-            if time_delta <= 0:
-                continue
-            
-            heights.append(curr_height)
-            
-            # Extract transaction counts if available
-            curr_tx_samples = sample["prometheus"].get("neo_transactions_processed_total", [])
-            prev_tx_samples = prev_sample["prometheus"].get("neo_transactions_processed_total", [])
-            
-            curr_tx = sum(m["value"] for m in curr_tx_samples) if curr_tx_samples else 0
-            prev_tx = sum(m["value"] for m in prev_tx_samples) if prev_tx_samples else 0
-            
-            tx_delta = curr_tx - prev_tx
-            
-            if time_delta > 0 and tx_delta >= 0:
-                tps = tx_delta / time_delta
-                tps_values.append(tps)
-    
-    if not tps_values:
-        return {
-            "avg_tps": 0,
-            "peak_tps": 0,
-            "min_tps": 0,
-            "stddev_tps": 0,
-            "total_blocks": 0,
-            "sample_count": len(samples)
-        }
-    
-    return {
-        "avg_tps": statistics.mean(tps_values),
-        "peak_tps": max(tps_values),
-        "min_tps": min(tps_values),
-        "stddev_tps": statistics.stdev(tps_values) if len(tps_values) > 1 else 0,
-        "total_blocks": max(heights) - min(heights) if heights else 0,
-        "sample_count": len(samples),
-        "tps_values": tps_values,
-        "height_range": (min(heights), max(heights)) if heights else (0, 0)
-    }
+def load(path):
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != 2:
+        raise ValueError(f"{path} is not a schema 2 series written by collect_metrics.py")
+    return document
 
 
-def check_optimization_instrumentation(samples):
-    """Check which optimizations have proper instrumentation.
-    
-    Args:
-        samples: Latest sample from benchmark
-        
-    Returns:
-        dict: Optimization name mapped to availability status
-    """
-    latest_prom = samples[-1]["prometheus"] if samples else {}
-    
-    optimizations = {
-        "Cuckoo Hash Lookup Latency": ["neo_syscall_lookup_latency_seconds", "syscall_lookup_duration"],
-        "Batch Signature Verification": ["neo_signature_verification_duration_seconds", "ecdsa_verify_time"],
-        "SIMD BLAKE2b Hash Rate": ["neo_blake2b_hash_rate_bytes_per_second", "blake2b_throughput"],
-        "Prefetch Pipeline Utilization": ["neo_prefetch_pipeline_utilization_ratio", "pipeline_stage_latency"],
-        "RocksDB Cache Efficiency": ["rocksdb_cache_hit_rate", "block_cache_efficiency"],
-        "LRU Cache Performance": ["mpt_cache_hit_rate", "lru_hit_ratio"]
-    }
-    
-    results = {}
-    for opt_name, expected_metrics in optimizations.items():
-        found = any(
-            any(metric.lower() in key.lower() 
-                for key in latest_prom.keys())
-            for metric in expected_metrics
-        )
-        results[opt_name] = {
-            "status": "✅ INSTRUMENTED" if found else "⚠️ NOT AVAILABLE",
-            "expected_metrics": expected_metrics,
-            "found_any": found
-        }
-    
-    return results
+def parse_time(value):
+    return datetime.fromisoformat(value)
 
 
-def generate_report(metrics_stats, instrumented):
-    """Generate formatted text report."""
-    print("\n" + "="*78)
-    print(" " * 25 + "NEO-N3 PERFORMANCE BENCHMARK REPORT")
-    print(" " * 30 + f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("="*78)
-    
-    print(f"\n{'METRIC':<50} {'VALUE':>25}")
-    print("-"*78)
-    print(f"{'Total Samples Collected':<50} {metrics_stats['sample_count']:>25,}")
-    print(f"{'Blocks Processed During Benchmark':<50} {metrics_stats['total_blocks']:>25,}")
-    print(f"{'Height Range':<50} [{metrics_stats['height_range'][0]}, {metrics_stats['height_range'][1]}]")
-    print()
-    print(f"{'Throughput Metrics':<50} {'':>25}")
-    print(f"  Average TPS:                          {metrics_stats['avg_tps']:>25,.2f}")
-    print(f"  Peak TPS:                             {metrics_stats['peak_tps']:>25,.2f}")
-    print(f"  Minimum TPS:                          {metrics_stats['min_tps']:>25,.2f}")
-    print(f"  Standard Deviation:                   {metrics_stats['stddev_tps']:>25,.2f}")
-    
-    # Coefficient of variation (normalized stddev)
-    if metrics_stats['avg_tps'] > 0:
-        cv = (metrics_stats['stddev_tps'] / metrics_stats['avg_tps']) * 100
-        print(f"  Variability (CV):                     {cv:>24.2f}%")
-    
-    print("\n" + "-"*78)
-    print("  OPTIMIZATION METRICS STATUS")
-    print("-"*78)
-    
-    for opt_name, info in instrumented.items():
-        print(f"  {opt_name:<50} {info['status']:>25}")
-    
-    # Summary section
-    print("\n" + "="*78)
-    print("  SUMMARY & RECOMMENDATIONS")
-    print("="*78)
-    
-    if metrics_stats['avg_tps'] > 0:
-        print(f"\n✓ Throughput: Node processed blocks at average {metrics_stats['avg_tps']:.2f} TPS")
-        print(f"  Peak performance reached {metrics_stats['peak_tps']:.2f} TPS")
-        
-        if metrics_stats['stddev_tps'] < metrics_stats['avg_tps'] * 0.3:
-            print(f"  ✓ Stable performance (low variability)")
-        else:
-            print(f"  ⚠ Higher than normal variability detected")
-    
-    # Optimization coverage check
-    optimized_count = sum(1 for v in instrumented.values() if v["found_any"])
-    total_opts = len(instrumented)
-    
-    print(f"\n✓ Optimization Instrumentation: {optimized_count}/{total_opts} active")
-    
-    if optimized_count < total_opts * 0.5:
-        print("\n⚠ PARTIAL COVERAGE WARNING:")
-        print("  Several key optimizations lack detailed metrics instrumentation.")
-        print("  Consider adding counters to neo-telemetry for complete visibility.")
-    
-    print("\n" + "="*78)
-    print("  END OF REPORT")
-    print("="*78 + "\n")
+def field_series(samples, field):
+    """Returns [(sample, value)] for the samples that report the field."""
+    return [(sample, sample[field]) for sample in samples if sample.get(field) is not None]
 
 
-def export_json_summary(samples, filepath=None):
-    """Export analysis results as JSON for downstream tools."""
-    metrics_stats = calculate_tps_metrics(samples)
-    instrumented = check_optimization_instrumentation(samples)
-    
+def summarize(document):
+    samples = document.get("samples", [])
+    heights = field_series(samples, "block_height")
     summary = {
-        "generated_at": datetime.now().isoformat(),
-        "sample_count": len(samples),
-        "throughput": metrics_stats,
-        "optimizations": {k: v["status"] for k, v in instrumented.items()},
-        "last_block_height": samples[-1]["blockchain"]["height"] if samples else 0,
-        "last_peer_count": samples[-1]["blockchain"]["peers"] if samples else 0
+        "metrics_url": document.get("metrics_url"),
+        "started": document.get("started"),
+        "finished": document.get("finished"),
+        "interrupted": bool(document.get("interrupted")),
+        "samples": len(samples),
+        "samples_with_metrics": sum(1 for sample in samples if sample.get("metrics_ok")),
     }
-    
-    if filepath is None:
-        output_dir = Path("logs/benchmark")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        filepath = output_dir / "benchmark_summary.json"
-    
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-    
-    return filepath, summary
+
+    if len(heights) >= 2:
+        (first_sample, first), (last_sample, last) = heights[0], heights[-1]
+        seconds = (parse_time(last_sample["timestamp"]) - parse_time(first_sample["timestamp"])).total_seconds()
+        summary["first_height"] = first
+        summary["last_height"] = last
+        summary["observed_seconds"] = round(seconds, 1)
+        summary["average_blocks_per_second"] = round((last - first) / seconds, 4) if seconds > 0 else None
+
+        # Speed of every interval between consecutive samples.
+        speeds = []
+        without_progress = 0
+        for (previous_sample, previous), (sample, current) in zip(heights, heights[1:]):
+            delta = (parse_time(sample["timestamp"]) - parse_time(previous_sample["timestamp"])).total_seconds()
+            if delta <= 0:
+                continue
+            if current > previous:
+                speeds.append((current - previous) / delta)
+            elif current == previous:
+                without_progress += 1
+        summary["peak_blocks_per_second"] = round(max(speeds), 4) if speeds else 0.0
+        summary["intervals_without_progress"] = without_progress
+        summary["intervals_with_progress"] = len(speeds)
+
+    for field, name in (("connections", "peers"), ("storage_free_bytes", "storage_free_bytes")):
+        values = [value for _, value in field_series(samples, field)]
+        if values:
+            summary[name] = {"min": min(values), "max": max(values), "mean": round(statistics.mean(values))}
+
+    mempool = [
+        (sample["mempool_verified"] or 0) + (sample["mempool_unverified"] or 0)
+        for sample in samples
+        if sample.get("mempool_verified") is not None
+    ]
+    if mempool:
+        summary["mempool"] = {"min": min(mempool), "max": max(mempool), "mean": round(statistics.mean(mempool), 1)}
+
+    health = [bool(sample["healthy"]) for sample in samples if sample.get("healthy") is not None]
+    if health:
+        summary["ready_samples"] = sum(health)
+        summary["not_ready_samples"] = len(health) - sum(health)
+
+    timeouts = [value for _, value in field_series(samples, "timeouts_total")]
+    if len(timeouts) >= 2:
+        summary["peer_timeouts_added"] = int(timeouts[-1] - timeouts[0])
+    return summary
+
+
+def print_report(summary):
+    def show(label, value):
+        print(f"  {label:<36} {value}")
+
+    print("=" * 70)
+    print("neo-node metrics summary")
+    print("=" * 70)
+    show("Node", summary["metrics_url"] or "-")
+    show("Started", summary["started"] or "-")
+    show("Finished", summary["finished"] or "-")
+    show("Samples", f"{summary['samples']} ({summary['samples_with_metrics']} with metrics)")
+    if summary["interrupted"]:
+        print("  (run interrupted early)")
+
+    if "first_height" in summary:
+        show("First height", f"{summary['first_height']:,}")
+        show("Last height", f"{summary['last_height']:,}")
+        show("Observed span", f"{summary['observed_seconds']}s")
+        show("Average speed", f"{summary['average_blocks_per_second']} blocks/s")
+        show("Peak interval speed", f"{summary['peak_blocks_per_second']} blocks/s")
+        show(
+            "Intervals with / without progress",
+            f"{summary['intervals_with_progress']} / {summary['intervals_without_progress']}",
+        )
+        print()
+        print("  A node at the chain tip stores one block every 15 seconds (about 0.067 blocks/s);")
+        print("  higher speeds are only seen while catching up.")
+    else:
+        print("  Fewer than two samples report a block height; no speed can be computed.")
+
+    print()
+    gib = 1024 ** 3
+    for name, label, scale in (
+        ("peers", "peers (min / mean / max)", 1),
+        ("mempool", "mempool (min / mean / max)", 1),
+        ("storage_free_bytes", "storage free GiB (min / mean / max)", gib),
+    ):
+        if name in summary:
+            values = summary[name]
+            mean = values["mean"] / scale
+            show(label, f"{values['min'] / scale:g} / {mean:g} / {values['max'] / scale:g}")
+    if "ready_samples" in summary:
+        show("Readiness (ready / not ready)", f"{summary['ready_samples']} / {summary['not_ready_samples']}")
+    if "peer_timeouts_added" in summary:
+        show("Peer timeouts added", summary["peer_timeouts_added"])
+    print("=" * 70)
 
 
 def main():
-    """Main entry point."""
-    # Parse arguments
-    if len(sys.argv) > 1:
-        input_file = sys.argv[1]
-    else:
-        input_file = "logs/benchmark/metrics_history.json"
-    
-    # Validate input file exists
-    if not Path(input_file).exists():
-        print(f"[ERROR] Input file not found: {input_file}", file=sys.stderr)
-        print("[INFO] Run collect_metrics.py first to gather benchmark data", file=sys.stderr)
-        sys.exit(1)
-    
-    print(f"Loading benchmark data from: {input_file}")
-    
+    parser = argparse.ArgumentParser(
+        description="Summarise a metrics series written by collect_metrics.py",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  python scripts/benchmark/analyze_results.py\n"
+        "  python scripts/benchmark/analyze_results.py logs/benchmark/metrics_history.json --json\n",
+    )
+    parser.add_argument("input", nargs="?", type=Path, default=DEFAULT_INPUT, help=f"Input file (default: {DEFAULT_INPUT})")
+    parser.add_argument("--json", action="store_true", help="Print the summary as JSON instead of a report")
+    parser.add_argument("--no-write", action="store_true", help="Do not write benchmark_summary.json")
+    args = parser.parse_args()
+
     try:
-        samples = load_samples(input_file)
-    except json.JSONDecodeError as e:
-        print(f"[ERROR] Invalid JSON in input file: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    if not samples:
-        print("[ERROR] No samples collected", file=sys.stderr)
-        sys.exit(1)
-    
-    # Perform analysis
-    print("\nAnalyzing benchmark data...")
-    
-    metrics_stats = calculate_tps_metrics(samples)
-    instrumented = check_optimization_instrumentation(samples)
-    
-    # Generate text report
-    generate_report(metrics_stats, instrumented)
-    
-    # Export JSON summary
-    json_path, summary = export_json_summary(samples)
-    print(f"\n📄 JSON summary saved to: {json_path}")
-    
-    # Exit codes
-    if metrics_stats['avg_tps'] == 0:
-        print("\n⚠ WARNING: No throughput data available - node may not be processing transactions")
-        sys.exit(2)
-    
-    sys.exit(0)
+        document = load(args.input)
+    except (OSError, ValueError) as error:
+        print(f"[ERROR] {error}", file=sys.stderr)
+        return 1
+
+    summary = summarize(document)
+    output = args.input.parent / "benchmark_summary.json"
+    if not args.no_write:
+        try:
+            output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        except OSError as error:
+            print(f"[ERROR] cannot write {output}: {error}", file=sys.stderr)
+            return 1
+        summary["summary_file"] = str(output)
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print_report(summary)
+        if not args.no_write:
+            print(f"\n[INFO] summary written to {output.absolute()}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

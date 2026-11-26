@@ -178,6 +178,215 @@ fn writes_rpc_config_with_restricted_permissions() {
     remove_env_var("NEO_PLUGINS_DIR");
 }
 
+/// Every profile shipped in the repository must load, and must either pass
+/// startup validation or fail it only for the credential placeholder it
+/// deliberately ships: the node rejects unknown keys, so one stale table makes a
+/// documented deployment path (`deployment/mainnet/scripts/install.sh` uses
+/// `mainnet-production.toml`) unusable.
+#[test]
+fn shipped_profiles_load_and_validate() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+
+    let mut profiles = Vec::new();
+    for dir in ["config", "deployment/mainnet/config"] {
+        let mut found: Vec<std::path::PathBuf> = fs::read_dir(root.join(dir))
+            .unwrap_or_else(|err| panic!("read {dir}: {err}"))
+            .map(|entry| entry.expect("directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        found.sort();
+        assert!(!found.is_empty(), "no profiles found in {dir}");
+        profiles.extend(found);
+    }
+    profiles.extend(
+        [
+            "neo_mainnet_node.toml",
+            "neo_production_node.toml",
+            "neo_testnet_node.toml",
+        ]
+        .map(|name| root.join(name)),
+    );
+    assert!(
+        profiles.len() >= 15,
+        "only {} profiles found",
+        profiles.len()
+    );
+
+    // Deployment templates that deliberately ship the credential placeholder.
+    // They must load and fail validation with exactly that one problem, so the
+    // node never starts an authenticated RPC server under a known login.
+    let credential_templates = [
+        "deployment/mainnet/config/mainnet-production.toml",
+        "deployment/mainnet/config/mainnet-docker.toml",
+    ];
+
+    for path in &profiles {
+        let name = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let cfg = NodeConfig::load(path).unwrap_or_else(|err| panic!("{name} must load: {err:#}"));
+        let validated = crate::startup::validate_node_config(
+            &cfg,
+            cfg.storage_path().as_deref(),
+            cfg.storage_backend(),
+            &cfg.protocol_settings(),
+            false,
+        );
+        if credential_templates.contains(&name.as_str()) {
+            let err =
+                validated.expect_err(&format!("{name} ships CHANGE_ME and must not validate"));
+            assert!(
+                format!("{err:#}").contains("placeholder CHANGE_ME"),
+                "{name}: unexpected error: {err:#}"
+            );
+            continue;
+        }
+        validated.unwrap_or_else(|err| panic!("{name} must validate: {err:#}"));
+    }
+}
+
+/// The profile `docs/DEPLOYMENT.md` shows under "Configuration Sections" must
+/// load and pass startup validation: the node rejects unknown keys, and a
+/// reader who copies the sample could not start the node.
+#[test]
+fn deployment_guide_sample_profile_validates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let guide =
+        fs::read_to_string(root.join("docs/DEPLOYMENT.md")).expect("read docs/DEPLOYMENT.md");
+
+    let sample = guide
+        .split("```toml")
+        .skip(1)
+        .map(|block| block.split("```").next().unwrap_or(""))
+        .find(|block| block.contains("[storage]") && block.contains("[rpc]"))
+        .expect("docs/DEPLOYMENT.md no longer shows a complete profile");
+
+    let cfg: NodeConfig = toml::from_str(sample).unwrap_or_else(|err| {
+        panic!("the sample profile of docs/DEPLOYMENT.md must load: {err:#}")
+    });
+    crate::startup::validate_node_config(
+        &cfg,
+        cfg.storage_path().as_deref(),
+        cfg.storage_backend(),
+        &cfg.protocol_settings(),
+        false,
+    )
+    .unwrap_or_else(|err| {
+        panic!("the sample profile of docs/DEPLOYMENT.md must validate: {err:#}")
+    });
+}
+
+#[test]
+fn rpc_auth_rejects_blank_and_template_credentials() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let tmp = TempDir::new().expect("temp dir");
+    set_env_var("NEO_PLUGINS_DIR", tmp.path());
+
+    let config = |user: &str, pass: &str| {
+        toml::from_str::<NodeConfig>(&format!(
+            r#"
+            [rpc]
+            enabled = true
+            auth_enabled = true
+            rpc_user = "{user}"
+            rpc_pass = "{pass}"
+            "#
+        ))
+        .expect("config should parse")
+    };
+    let settings = ProtocolSettings::mainnet();
+
+    for (user, pass, expected) in [
+        ("neo", "", "non-blank"),
+        ("", "secret", "non-blank"),
+        ("neo", "CHANGE_ME", "placeholder CHANGE_ME"),
+        ("neo", " change_me ", "placeholder CHANGE_ME"),
+    ] {
+        let err = config(user, pass)
+            .write_rpc_server_plugin_config(&settings)
+            .expect_err("unusable credentials must be refused");
+        assert!(
+            format!("{err:#}").contains(expected),
+            "{user}/{pass:?}: unexpected error: {err:#}"
+        );
+        let err =
+            crate::startup::validate_node_config(&config(user, pass), None, None, &settings, false)
+                .expect_err("--check-config must report the same problem");
+        assert!(format!("{err:#}").contains(expected));
+    }
+
+    // A real credential, and auth switched off with the placeholder still in
+    // the file, are both fine.
+    config("neo", "s3cret")
+        .write_rpc_server_plugin_config(&settings)
+        .expect("real credentials are accepted")
+        .expect("path returned");
+    let mut disabled = config("neo", "CHANGE_ME");
+    disabled.rpc.auth_enabled = false;
+    crate::startup::validate_node_config(&disabled, None, None, &settings, false)
+        .expect("auth off makes the placeholder harmless");
+
+    remove_env_var("NEO_PLUGINS_DIR");
+}
+
+/// The `[rpc]` rate-limit keys are forwarded to the RPC server plugin config
+/// exactly as written, including `0` (which disables a limiter).
+#[test]
+fn rpc_rate_limits_reach_the_server_config() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let tmp = TempDir::new().expect("temp dir");
+    set_env_var("NEO_PLUGINS_DIR", tmp.path());
+
+    let server_entry = |config: &NodeConfig| {
+        let path = config
+            .write_rpc_server_plugin_config(&ProtocolSettings::mainnet())
+            .expect("write rpc config")
+            .expect("path returned");
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("contents"))
+                .expect("valid json");
+        json["PluginConfiguration"]["Servers"][0].clone()
+    };
+
+    let cfg: NodeConfig = toml::from_str(
+        r#"
+        [rpc]
+        enabled = true
+        max_requests_per_second = 0
+        rate_limit_burst = 500
+        admission_requests_per_second = 40
+        admission_burst = 80
+        "#,
+    )
+    .expect("rate limit keys should parse");
+    let entry = server_entry(&cfg);
+    assert_eq!(entry["max_requests_per_second"], 0);
+    assert_eq!(entry["rate_limit_burst"], 500);
+    assert_eq!(entry["admission_requests_per_second"], 40);
+    assert_eq!(entry["admission_burst"], 80);
+
+    // Unset keys are left out so the RPC server keeps its own defaults.
+    let mut defaults = NodeConfig::default();
+    defaults.rpc.enabled = true;
+    let entry = server_entry(&defaults);
+    for key in [
+        "max_requests_per_second",
+        "rate_limit_burst",
+        "admission_requests_per_second",
+        "admission_burst",
+    ] {
+        assert!(entry.get(key).is_none(), "{key} must stay unset");
+    }
+
+    remove_env_var("NEO_PLUGINS_DIR");
+}
+
 #[test]
 fn bundled_mainnet_config_parses() {
     let cfg: NodeConfig = toml::from_str(include_str!("../../../neo_mainnet_node.toml"))
@@ -468,4 +677,292 @@ fn storage_rejects_unknown_row_cache_field() {
     .expect_err("a misspelled row cache key should be rejected");
     let msg = err.to_string().to_ascii_lowercase();
     assert!(msg.contains("unknown"), "unexpected error message: {msg}");
+}
+
+/// Better Stack forwarding defaults are safe: off, standard endpoint, and
+/// no secret field exists in the schema.
+#[test]
+fn betterstack_section_defaults_are_safe() {
+    let default = BetterStackSection::default();
+    assert!(!default.enabled);
+    assert_eq!(default.source_token_env, "NEO_BETTERSTACK_TOKEN");
+    assert_eq!(default.endpoint, "https://in.logbetterstack.com/");
+    assert_eq!(default.level, "info");
+    assert_eq!(default.batch_size, 256);
+    assert_eq!(default.flush_interval_ms, 2_000);
+    assert_eq!(default.max_queue, 10_000);
+    assert!(default.dashboard_url.is_none());
+}
+
+/// A fully-specified `[telemetry.betterstack]` table parses, and the section
+/// stays optional (absent telemetry keeps the defaults).
+#[test]
+fn betterstack_section_parses_and_is_optional() {
+    let cfg: NodeConfig = toml::from_str(
+        r#"
+        [telemetry.betterstack]
+        enabled = true
+        source_token_env = "NEO_MY_BS_TOKEN"
+        endpoint = "https://in.logbetterstack.example/"
+        level = "warn"
+        batch_size = 64
+        flush_interval_ms = 500
+        max_queue = 128
+        dashboard_url = "https://app.betterstack.example/team/1/logs"
+        "#,
+    )
+    .expect("betterstack section should parse");
+
+    let section = cfg
+        .telemetry
+        .and_then(|telemetry| telemetry.betterstack)
+        .expect("betterstack section present");
+    assert!(section.enabled);
+    assert_eq!(section.source_token_env, "NEO_MY_BS_TOKEN");
+    assert_eq!(section.level, "warn");
+    assert_eq!(section.batch_size, 64);
+    assert_eq!(
+        section.dashboard_url.as_deref(),
+        Some("https://app.betterstack.example/team/1/logs")
+    );
+
+    let without_telemetry: NodeConfig = toml::from_str(
+        r#"[network]
+network_type = "TestNet""#,
+    )
+    .expect("config without telemetry parses");
+    assert!(without_telemetry.telemetry.is_none());
+}
+
+/// A secret-looking field must fail closed: the token only ever comes from
+/// the environment.
+#[test]
+fn betterstack_rejects_unknown_fields() {
+    let err = toml::from_str::<NodeConfig>(
+        r#"
+        [telemetry.betterstack]
+        source_token = "leaked-secret"
+        "#,
+    )
+    .expect_err("a secret field must not exist in the schema");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(msg.contains("unknown"), "unexpected error message: {msg}");
+}
+
+// ---- Container images ------------------------------------------------------
+//
+// The images are only built by the release workflow, so nothing else notices
+// when they stop tracking the workspace: the root Dockerfile listed three
+// crates that no longer exist and missed thirteen that do.
+
+fn read_workspace_file(relative: &str) -> String {
+    let path = workspace_root().join(relative);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {relative}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+/// Workspace members as written in Cargo.toml (`tools/validation-diff`, ...).
+fn workspace_members() -> Vec<String> {
+    let manifest = read_workspace_file("Cargo.toml");
+    let mut members = Vec::new();
+    let mut in_members = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if !in_members {
+            in_members = line.starts_with("members") && line.ends_with('[');
+            continue;
+        }
+        if line.starts_with(']') {
+            break;
+        }
+        if let Some(member) = line
+            .strip_prefix('"')
+            .and_then(|rest| rest.split('"').next())
+            .filter(|member| !member.is_empty())
+        {
+            members.push(member.replace('\\', "/"));
+        }
+    }
+    assert!(members.len() >= 25, "parsed {} members", members.len());
+    members
+}
+
+/// Directories a Dockerfile copies into the build (`COPY neo-node/ neo-node/`).
+/// The last token of a `COPY` line is the destination and is skipped.
+fn copied_directories(dockerfile: &str) -> std::collections::BTreeSet<String> {
+    dockerfile
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("COPY "))
+        .filter_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            tokens.split_last().map(|(_, sources)| sources.to_vec())
+        })
+        .flatten()
+        .filter(|token| token.ends_with('/') && !token.starts_with("--"))
+        .map(|dir| dir.trim_end_matches('/').to_string())
+        .collect()
+}
+
+/// The builder stage: from the base image up to and including the compile.
+fn builder_stage(dockerfile: &str) -> Vec<&str> {
+    let end = dockerfile
+        .lines()
+        .position(|line| line.starts_with("RUN cargo build"))
+        .unwrap_or_else(|| panic!("no cargo build in:\n{dockerfile}"));
+    let start = dockerfile
+        .lines()
+        .position(|line| line.starts_with("FROM "))
+        .unwrap_or_else(|| panic!("no FROM in:\n{dockerfile}"));
+    dockerfile
+        .lines()
+        .skip(start)
+        .take(end + 1 - start)
+        .collect()
+}
+
+#[test]
+fn dockerfiles_copy_every_workspace_member() {
+    // `scripts/` holds the container entrypoint, not a crate.
+    let mut expected: std::collections::BTreeSet<String> = workspace_members()
+        .iter()
+        .map(|member| member.split('/').next().unwrap_or(member).to_string())
+        .collect();
+    expected.insert("scripts".to_string());
+
+    for dockerfile in ["Dockerfile", "deployment/mainnet/Dockerfile"] {
+        let copied = copied_directories(&read_workspace_file(dockerfile));
+        assert_eq!(
+            copied, expected,
+            "{dockerfile}: copied directories must match the workspace members"
+        );
+        for dir in &copied {
+            assert!(
+                workspace_root().join(dir).is_dir(),
+                "{dockerfile} copies {dir}/, which does not exist"
+            );
+        }
+    }
+}
+
+#[test]
+fn dockerfiles_match_the_pinned_toolchain() {
+    let channel = read_workspace_file("rust-toolchain.toml")
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("channel = "))
+        .next()
+        .unwrap_or_else(|| panic!("no channel in rust-toolchain.toml"))
+        .trim_matches('"')
+        .to_string();
+    assert!(
+        channel.split('.').count() == 3,
+        "rust-toolchain.toml must pin an exact version, found {channel}"
+    );
+
+    for dockerfile in ["Dockerfile", "deployment/mainnet/Dockerfile"] {
+        let text = read_workspace_file(dockerfile);
+        let bases: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("FROM "))
+            .map(|line| line.split_whitespace().nth(1).expect("FROM <image>"))
+            .collect();
+        assert!(bases.len() >= 2, "{dockerfile}: builder and runtime stages");
+        assert_eq!(
+            bases[0],
+            format!("rust:{channel}-bookworm"),
+            "{dockerfile}: the builder must use the pinned toolchain"
+        );
+        let distro = bases[0].rsplit('-').next().expect("builder distro");
+        assert!(
+            bases[1..]
+                .iter()
+                .any(|base| *base == format!("debian:{distro}-slim")),
+            "{dockerfile}: the runtime must run on the builder's distro ({distro}), found {}",
+            bases[1..].join(", ")
+        );
+    }
+}
+
+#[test]
+fn deployment_image_shares_the_root_build() {
+    // deployment/mainnet/Dockerfile documents that its builder stage is
+    // instruction-for-instruction the root one, so one cached compile serves
+    // both images.
+    assert_eq!(
+        builder_stage(&read_workspace_file("Dockerfile")),
+        builder_stage(&read_workspace_file("deployment/mainnet/Dockerfile")),
+        "builder stages drifted apart"
+    );
+}
+
+/// Every leaf of a TOML document as `table.key = value` entries.
+fn flatten_toml(
+    value: &toml::Value,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, String>,
+) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_toml(child, &path, out);
+            }
+        }
+        leaf => {
+            out.insert(prefix.to_string(), leaf.to_string());
+        }
+    }
+}
+
+#[test]
+fn docker_profile_only_changes_container_settings() {
+    let parse = |name: &str| {
+        let mut flat = std::collections::BTreeMap::new();
+        flatten_toml(
+            &read_workspace_file(name)
+                .parse::<toml::Value>()
+                .unwrap_or_else(|err| panic!("{name}: {err}")),
+            "",
+            &mut flat,
+        );
+        flat
+    };
+    let production = parse("deployment/mainnet/config/mainnet-production.toml");
+    let docker = parse("deployment/mainnet/config/mainnet-docker.toml");
+
+    let mut changed: Vec<String> = production
+        .keys()
+        .chain(docker.keys())
+        .filter(|key| production.get(*key) != docker.get(*key))
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+
+    assert_eq!(
+        changed,
+        [
+            "logging.console_output",
+            "logging.file_enabled",
+            "logging.file_path",
+            "logging.max_file_size",
+            "logging.max_files",
+            "rpc.bind_address",
+            "telemetry.metrics.bind_address",
+        ],
+        "mainnet-docker.toml must stay a copy of mainnet-production.toml"
+    );
+    assert_eq!(docker["rpc.bind_address"], "\"0.0.0.0\"");
+    assert_eq!(docker["telemetry.metrics.bind_address"], "\"0.0.0.0\"");
 }

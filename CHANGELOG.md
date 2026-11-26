@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Web admin console for the node daemon ([docs/admin-console.md](docs/admin-console.md)): dashboard with live charts, node roles, peer table, log viewer, configuration editing with a diff to review before applying, and the signer / TEE posture.
+- Health listener routes: `/live` (liveness, 200 while the process runs) and `/ready`, `/readyz` (aliases of `/healthz`). The container health check probes `/live`, so a node that is still syncing reports `healthy`.
+- `[rpc]` accepts `max_requests_per_second`, `rate_limit_burst`, `admission_requests_per_second` and `admission_burst` and forwards them to the RPC server, so its per-IP limiters are configurable from the node profile.
+- Startup warns when a `[storage]` size in a MiB field looks like a byte count, and when `[logging]` disables both the console and the file sink.
+- [docs/METRICS.md](docs/METRICS.md): every exported metric with type, labels and PromQL examples. [docs/MONITORING.md](docs/MONITORING.md) describes the Prometheus / Alertmanager / Grafana stack.
+- `tools/sync-monitor/sync.ps1` (block sync progress and rate on Windows), `monitoring/.env.example` and `deployment/mainnet/.env.example`.
+- Tests keep documentation and deployment assets true to the code: the metrics reference must list exactly what the node exports, dashboards and alert rules may only query exported metrics, the monitoring stacks must be wired to each other, every shipped profile must load and validate, and the sample profile of `docs/DEPLOYMENT.md` must validate.
+
+### Changed
+- **Metrics**: `neo_storage_free_gb` and `neo_storage_total_gb` are replaced by the base-unit gauges `neo_storage_free_bytes` and `neo_storage_total_bytes` (Prometheus naming rules; `promtool check metrics` rejected the old names). Dashboards, alert rules, docs and the benchmark scripts use the new names. Update external dashboards that query the old ones.
+- Package imports (`--import-acc`, `--fast-sync`) default the RocksDB memtable to 16 MiB while `[storage] write_buffer_size` is unset: a 240K-block package imports in 19.6 s instead of 22.3 s on the same machine. Set the key to override.
+- The node refuses to start with the `CHANGE_ME` placeholder as an RPC credential. `deployment/mainnet/config/mainnet-production.toml` and `mainnet-docker.toml` ship it on purpose: set a real password before starting.
+- `docker-compose.yml` publishes RPC on host loopback by default (`NEO_RPC_BIND`; RPC is unauthenticated unless credentials are set) and passes `NEO_HEALTH_BIND` and `NEO_HEALTH_MAX_HEADER_LAG` to the container (lag default 300, the node's own value; the file had 20).
+- `deployment/mainnet/scripts/install.sh` starts the node with `--health-port 8080`, so the systemd unit's probes have a listener.
+- **Initial block sync**: requested heights stay tracked until their block is persisted instead of being released on arrival, so a fast peer can no longer retire its tasks early and take the whole request window. The task manager timer runs every second and logs one `task_manager timer tick` line per second while blocks arrive in bulk (blocks per second, request latency, held blocks, in-flight heights).
+- **Initial block sync**: the download window is 16,000 heights instead of 4,000, and a frontier height that is still unanswered after 1 s gets a second source (was 2 s). On public testnet the node went from about 75-105 blocks/s to about 1,400 blocks/s while a dozen peers stay connected.
+
+### Fixed
+- Initial block sync stalled on a single missing height: one slow peer owned the frontier height, every peer pipeline was full of later blocks, and the node waited for the 60 s task timeout or the persistence recovery. A height within 256 of the frontier that is not answered in 4 s is now re-requested from another peer after 1 s, and a peer with a full pipeline can still be asked for a frontier hole.
+- Each persisted block freed one slot and triggered a one-height request round trip on every session. Refills are now coalesced into runs of at least 16 heights, a persisted block releases exactly its own height instead of filtering every task on every session, and only the peers that waited for that height run a request round; the others are scheduled by the one-second timer.
+- A peer's advertised height was overwritten with the last index of every `Headers` answer it gave. While the node asks for an old header range that index is far below the peer's real height, so each peer that answered one header request stopped receiving block requests as soon as the chain passed the end of that range. On public testnet this left a node that had started with sixteen peers downloading from one peer after about 230,000 blocks. The height now only ever grows.
+- A peer could only have 200 heights requested or waiting for persistence, so the download rate was capped at 200 × peers per round trip: with two useful peers the node held only the 256 heights nearest the chain tip in flight and stayed near 500 blocks/s. The per-peer pipeline is now 1000 heights and the per-peer receive buffer that holds answered blocks grew with it.
+- `/healthz` reported `current_height: 0` and `lag` as the header height while the node was persisting blocks; it now reports the persisted height.
+- The block reader task of a peer could busy-loop on a pending read while initial block sync was saturating the runtime; it yields now.
+- Root `Dockerfile`: the `COPY` list named crates that do not exist and omitted newer ones, so the image could not be built. The entrypoint script had CRLF line endings (now normalized in the image as well).
+- `[telemetry.metrics] enabled = true` did not open a listener.
+- The image health check probed the RPC port (`getversion`) and reported a syncing node as unhealthy.
+- Dashboards and alert rules queried metrics the node does not export.
+- `.env` was not ignored by git, although compose reads the RPC credentials from it.
+- `docs/DEPLOYMENT.md` showed a sample profile the node rejects (unknown `address_version` key, RPC auth enabled without credentials); a test now validates it.
+- Several documents and scripts described components that do not exist in the repository (monitoring setup, sync toolkit, benchmark suite, testnet guide, package manifest, security checklist) and were rewritten against the code. `docs/PREFETCH_PIPELINE.md`, `docs/PIPELINE_ARCHITECTURE_DIAGRAM.md` and `docs/ACCOUNT_PREFETCH_CACHE.md` now state that they are design proposals, not implemented.
+
 ## [0.22.0] - 2026-11-22
 
 ### Protocol — C# v3.11.2 alignment
@@ -54,8 +89,6 @@
 
 ### Removed
 - neo-vm: removed the unused `memory::arena_pool` module (`ArenaMemoryPool`, `ArenaAllocation`, `ArenaAwareExecutionEngine`) and the `bumpalo` dependency. Its safe API allowed use-after-reset and leaked arena-allocated heap buffers; nothing in the workspace used it.
-
-## [Unreleased]
 
 ## [0.20.0] - 2026-10-29
 

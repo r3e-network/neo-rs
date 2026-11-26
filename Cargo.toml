@@ -52,6 +52,8 @@ members = [
     "neo-wallets",
     # Oracle service for external data
     "neo-oracle",
+    # NeoFS storage network client (neofs URI, RFC 6979 signing, object API)
+    "neo-fs",
 
     # dBFT 2.0 consensus engine
     "neo-consensus",
@@ -173,6 +175,7 @@ neo-state-service = { path = "neo-state-service" }
 neo-system = { path = "neo-system" }
 neo-wallets = { path = "neo-wallets" }
 neo-oracle = { path = "neo-oracle" }
+neo-fs = { path = "neo-fs" }
 neo-consensus = { path = "neo-consensus" }
 neo-tee = { path = "neo-tee" }
 neo-hsm = { path = "neo-hsm" }
@@ -224,6 +227,8 @@ secp256k1 = { version = "0.28", features = ["recovery", "global-context"] }
 ed25519-dalek = { version = "=2.1.1", features = ["rand_core"] }
 k256 = { version = "0.13", features = ["ecdsa", "sha256"] }
 p256 = { version = "0.13", features = ["ecdsa", "sha256"] }
+# secp256r1 signature verification backend (already linked through rustls)
+ring = "0.17"
 
 # BLS12-381 cryptography
 # portable feature: Pure Rust fallback for platforms without assembly support (Windows MSVC)
@@ -273,6 +278,11 @@ quick-xml = "=0.26.0"
 # Low-level networking
 socket2 = "0.5"
 
+# === Archives and checksums ===
+# NGD data-package fast sync: ZIP extraction and MD5 package verification.
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+md-5 = "0.10"
+
 # === Utilities ===
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -303,6 +313,12 @@ subtle = "2.5"
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 
 # Profiles
+# Release keeps overflow checks off on purpose (reviewed 2026-11): with
+# `panic = "abort"` an overflow would take the whole node down, the VM already
+# faults on semantic overflow itself (checked/wrapping ops per opcode), and the
+# measured cost of the flag is +4% (vm_add_loop_1000) to +35% (vm_nop_5000)
+# with +22% on ApplicationEngine construction. The dev and test profiles run
+# with the checks on, so any overflow on a tested path panics there.
 [profile.release]
 opt-level = 3
 lto = "fat"

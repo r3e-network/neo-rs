@@ -7,9 +7,9 @@
 //! over `NeoSystemContext`. Embedders without a runtime context pass `None`
 //! and retain the post-commit fallback in `StateRootStore::accept_local_root`.
 
-use super::ValidatedRootPersisted;
 use super::commit_handlers::StateServiceError;
 use super::services::StateStoreService;
+use super::{PostPersistCommit, ValidatedRootPersisted};
 use std::sync::Arc;
 
 /// Runtime services required by the state-root commit pipeline.
@@ -19,4 +19,19 @@ pub trait StateCommitContext: Send + Sync {
 
     /// Publishes the validated-root-persisted event on the runtime event stream.
     fn publish_validated_root_persisted(&self, event: ValidatedRootPersisted);
+
+    /// Returns whether any runtime subscriber listens for post-persist commits,
+    /// so publishers can skip event construction when nobody listens. The
+    /// default assumes none.
+    fn has_post_persist_subscribers(&self) -> bool {
+        false
+    }
+
+    /// Broadcasts the post-persist commit observation (block, state root,
+    /// changeset) on the runtime event stream. Best-effort by contract: it
+    /// must never block and never affect the canonical result. The default is
+    /// a no-op.
+    fn publish_post_persist_commit(&self, event: PostPersistCommit) {
+        let _ = event;
+    }
 }

@@ -1,5 +1,5 @@
 use super::resolver::LedgerWitnessHashResolver;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_crypto::Secp256r1Crypto;
 use neo_native_contracts::{ContractManagement, composition::standard_native_services};
 use neo_primitives::{
     CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, Verifiable,
@@ -42,12 +42,8 @@ pub fn verify_standard_witness(
         };
         let mut signature_bytes = [0u8; 64];
         signature_bytes.copy_from_slice(signature);
-        let verified = Secp256r1Crypto::verify_prehash(
-            &Crypto::sha256(sign_data),
-            &signature_bytes,
-            public_key,
-        )
-        .map_err(|_| VerifyResult::Invalid)?;
+        let verified = Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key)
+            .map_err(|_| VerifyResult::Invalid)?;
         if !verified {
             return Err(VerifyResult::InvalidSignature);
         }
@@ -71,9 +67,7 @@ pub fn verify_standard_witness(
         return Err(VerifyResult::Invalid);
     }
     let total_keys = public_keys.len();
-    // Every ordered slot verifies against the same prehash, so hash the signing
-    // bytes once instead of re-hashing them for each candidate public key.
-    let sign_hash = Crypto::sha256(sign_data);
+    // Every ordered slot is checked against the same signing bytes.
     let mut sig_index = 0usize;
     let mut key_index = 0usize;
     while sig_index < m && key_index < total_keys {
@@ -84,7 +78,7 @@ pub fn verify_standard_witness(
         let mut signature_bytes = [0u8; 64];
         signature_bytes.copy_from_slice(signature);
         let verified =
-            Secp256r1Crypto::verify_prehash(&sign_hash, &signature_bytes, &public_keys[key_index])
+            Secp256r1Crypto::verify(sign_data, &signature_bytes, &public_keys[key_index])
                 .map_err(|_| VerifyResult::Invalid)?;
         if verified {
             sig_index += 1;
@@ -215,7 +209,7 @@ pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Secp256r1Crypto;
+    use neo_crypto::{Crypto, Secp256r1Crypto};
     use neo_protocol::witness::Witness;
     use neo_smart_contract::helper::Helper;
     use neo_vm::OpCode;

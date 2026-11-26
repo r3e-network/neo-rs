@@ -18,6 +18,10 @@ pub mod services;
 mod state_root;
 mod store;
 
+use std::sync::Arc;
+
+use neo_primitives::UInt256;
+
 #[cfg(feature = "state-verifier")]
 pub mod state_verification;
 
@@ -50,6 +54,37 @@ pub use state_verification::{
 #[derive(Debug, Clone)]
 pub struct ValidatedRootPersisted {
     pub index: u32,
+}
+
+/// ExEx-style post-persist observation of a committed block.
+///
+/// Carries everything the committed block changed about the state — the block,
+/// the new MPT root, and the contract storage changeset — so subscribers can
+/// react without re-reading the store. Publication is best-effort: it never
+/// blocks persistence and never affects the canonical result.
+///
+/// # Durability
+///
+/// The event is published once the block is canonical in this process, right
+/// after the commit pipeline's store step returned. That is a durability barrier
+/// for a regular one-block commit, but not for the coalesced empty-block import,
+/// which writes one physical transaction for a whole batch: its events arrive
+/// before that transaction is committed. A consumer that must never run ahead of
+/// storage therefore re-derives its position from `index` against the store
+/// after a restart.
+#[derive(Clone, Debug)]
+pub struct PostPersistCommit {
+    /// Height of the committed block.
+    pub index: u32,
+    /// Hash of the committed block.
+    pub block_hash: UInt256,
+    /// State root after the block's changes.
+    pub state_root: UInt256,
+    /// The committed block.
+    pub block: Arc<neo_protocol::execution::Block>,
+    /// Contract storage changes the block applied, in trie key order.
+    /// `None` marks a deletion.
+    pub changeset: Arc<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
 }
 
 /// State service settings for state root computation and verification.

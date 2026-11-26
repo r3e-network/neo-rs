@@ -255,6 +255,7 @@ mod actions;
 mod evidence;
 mod hosts;
 mod probe;
+mod status;
 mod validation;
 mod worker;
 mod workers;
@@ -263,6 +264,7 @@ pub use evidence::{EvidenceRegistry, QuarantineConfig, QuarantineMetadata};
 pub use hosts::{
     ChainHost, ExecutionObservationHost, MempoolHost, ProbeHost, RuntimeConfig, RuntimeHost,
 };
+pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats};
 pub use worker::{
     NodeModelProvider, RuntimeInner, WorkerEvent, WorkerInput, WorkerState, build_model_provider,
 };

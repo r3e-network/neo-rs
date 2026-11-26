@@ -1,14 +1,16 @@
 //! Differential tests for direct native NEP-17 dispatch versus the canonical VM.
 
-use neo_native_contracts::{GasToken, NativeContract};
+use neo_native_contracts::native::NativeHelpers;
+use neo_native_contracts::{GasToken, NativeContract, NeoToken};
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::{Block, BlockHeader};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::signer::Signer;
 use neo_smart_contract::application_engine::{
-    ApplicationEngine, EngineNativeServices, NativeStateReader, Nep17Parser, TEST_MODE_GAS,
-    TransferParams,
+    ApplicationEngine, CanonicalVerificationSource, EngineNativeServices, ExecutionMode,
+    ExecutionRequest, ExecutionStrategy, NativeStateReader, Nep17Parser, TEST_MODE_GAS,
+    TransferParams, execute_application_script,
 };
 use neo_smart_contract::{ContractState, CoreError, CoreResult};
 use neo_storage::persistence::PersistenceDataCache;
@@ -85,6 +87,33 @@ fn make_engine(
         snapshot,
         neo_native_contracts::composition::default_native_services(),
     )
+}
+
+/// Genesis bootstrap settings: `ProtocolSettings::default()` ships an empty
+/// standby committee, so only a populated network profile mints the genesis
+/// supply through `NeoToken::initialize`.
+fn genesis_settings() -> ProtocolSettings {
+    ProtocolSettings::mainnet()
+}
+
+fn make_engine_with_settings(
+    container: Option<Arc<dyn Verifiable>>,
+    snapshot: Arc<PersistenceDataCache>,
+    settings: ProtocolSettings,
+) -> ApplicationEngine {
+    ApplicationEngine::new_with_shared_block(
+        TriggerType::Application,
+        container,
+        snapshot,
+        Some(Arc::new(
+            neo_protocol::execution::conversions::convert_ledger_block(block()),
+        )),
+        settings,
+        TEST_MODE_GAS,
+        None,
+        neo_native_contracts::composition::default_native_services(),
+    )
+    .expect("application engine")
 }
 
 fn funded_snapshot(gas: &GasToken, account: UInt160, amount: i64) -> Arc<PersistenceDataCache> {
@@ -451,5 +480,187 @@ fn instruction_limit_is_respected_in_direct_dispatch() {
         starved
             .fault_exception()
             .is_some_and(|message| message.contains("Instruction limit exceeded"))
+    );
+}
+
+/// Computes the standby BFT address that `NeoToken::initialize` funds with the
+/// whole genesis supply, mirroring the mainnet bootstrap mint.
+fn bft_account() -> UInt160 {
+    NativeHelpers::get_bft_address(&genesis_settings().standby_validators())
+}
+
+fn neo_funded_snapshot() -> Arc<PersistenceDataCache> {
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut engine = make_engine_with_settings(None, Arc::clone(&snapshot), genesis_settings());
+    NeoToken::new()
+        .initialize(&mut engine)
+        .expect("seed genesis NEO onto the standby BFT account");
+    snapshot
+}
+
+#[test]
+fn successful_neo_transfer_has_exact_receipt_and_storage_parity() {
+    let neo = NeoToken::new();
+    let from = bft_account();
+    let to = UInt160::from_bytes(&[18; 20]).unwrap();
+    let script = transfer_script(neo.hash(), from, to, 100);
+    let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+    let snapshot = neo_funded_snapshot();
+    let (canonical, _) = assert_direct_matches_canonical(
+        &params,
+        &script,
+        transaction(&script, from),
+        Arc::clone(&snapshot),
+    );
+    assert_eq!(canonical.state, VmState::HALT);
+    assert!(canonical.notifications.contains("Transfer"));
+    // The differential executions forked the snapshot, so the base snapshot
+    // must still hold the untouched genesis balances.
+    assert_eq!(
+        neo.balance_of_snapshot(snapshot.as_ref(), &from)
+            .expect("sender NEO balance"),
+        BigInt::from(100_000_000)
+    );
+    assert_eq!(
+        neo.balance_of_snapshot(snapshot.as_ref(), &to)
+            .expect("recipient NEO balance"),
+        BigInt::from(0)
+    );
+}
+
+#[test]
+fn zero_and_self_neo_transfers_match_canonical() {
+    let neo = NeoToken::new();
+    let from = bft_account();
+    let to = UInt160::from_bytes(&[19; 20]).unwrap();
+    for (recipient, amount) in [(to, 0), (from, 25)] {
+        let script = transfer_script(neo.hash(), from, recipient, amount);
+        let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+        let snapshot = neo_funded_snapshot();
+        let (canonical, _) =
+            assert_direct_matches_canonical(&params, &script, transaction(&script, from), snapshot);
+        assert_eq!(canonical.state, VmState::HALT);
+    }
+}
+
+/// Runs the stored script against an isolated fork of the base snapshot,
+/// standing in for the ledger's `VerificationContext`.
+struct ForkedCanonicalSource {
+    snapshot: Arc<PersistenceDataCache>,
+    script: Vec<u8>,
+    witness: UInt160,
+}
+
+impl CanonicalVerificationSource for ForkedCanonicalSource {
+    fn execute_canonical(&self, _script: &[u8]) -> Result<ApplicationEngine, String> {
+        // The fork must keep the transaction context: the native transfer
+        // verifies the sender witness, and a containerless fork would fault
+        // the canonical side before any parity comparison could run.
+        let mut engine = make_engine(
+            Some(transaction(&self.script, self.witness)),
+            Arc::new(self.snapshot.fork_isolated()),
+        );
+        engine
+            .load_script(self.script.clone(), CallFlags::ALL, None)
+            .map_err(|error| error.to_string())?;
+        engine.execute_allow_fault();
+        Ok(engine)
+    }
+}
+
+fn verify_request<'a>(
+    params: &'a TransferParams,
+    script: &'a [u8],
+    source: Option<&'a ForkedCanonicalSource>,
+) -> ExecutionRequest<'a> {
+    ExecutionRequest::new(ExecutionMode::Verify)
+        .with_transfer(Some(params))
+        .with_script(Some(script))
+        .with_canonical_source(source.map(|value| value as &dyn CanonicalVerificationSource))
+}
+
+fn engine_ready_for_verify(
+    script: &[u8],
+    witness: UInt160,
+    snapshot: Arc<PersistenceDataCache>,
+) -> ApplicationEngine {
+    let mut engine = make_engine(Some(transaction(script, witness)), snapshot);
+    engine
+        .load_script(script.to_vec(), CallFlags::ALL, None)
+        .unwrap();
+    engine
+}
+
+#[test]
+fn verify_mode_confirms_parity_when_both_sides_agree() {
+    let gas = GasToken::new();
+    let from = UInt160::from_bytes(&[20; 20]).unwrap();
+    let to = UInt160::from_bytes(&[21; 20]).unwrap();
+    let script = transfer_script(gas.hash(), from, to, 1000);
+    let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+    let snapshot = funded_snapshot(&gas, from, 10_000);
+    let source = ForkedCanonicalSource {
+        snapshot: Arc::clone(&snapshot),
+        script: script.clone(),
+        witness: from,
+    };
+    let mut engine = engine_ready_for_verify(&script, from, snapshot);
+    let report = execute_application_script(
+        &mut engine,
+        &verify_request(&params, &script, Some(&source)),
+    );
+    assert_eq!(report.state, VmState::HALT);
+    assert_eq!(report.state, engine.state());
+    assert_eq!(report.strategy, ExecutionStrategy::DirectTransfer);
+    assert_eq!(report.verification_error, None);
+}
+
+#[test]
+fn verify_mode_surfaces_divergence_between_strategies() {
+    let gas = GasToken::new();
+    let from = UInt160::from_bytes(&[22; 20]).unwrap();
+    let to = UInt160::from_bytes(&[23; 20]).unwrap();
+    let script = transfer_script(gas.hash(), from, to, 1000);
+    let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+    let snapshot = funded_snapshot(&gas, from, 10_000);
+    // The isolated canonical run transfers one datooshi more, so its
+    // fingerprint can never match the direct receipt.
+    let divergent = transfer_script(gas.hash(), from, to, 1001);
+    let source = ForkedCanonicalSource {
+        snapshot: Arc::clone(&snapshot),
+        script: divergent,
+        witness: from,
+    };
+    let mut engine = engine_ready_for_verify(&script, from, snapshot);
+    let report = execute_application_script(
+        &mut engine,
+        &verify_request(&params, &script, Some(&source)),
+    );
+    // The direct receipt is kept verbatim; the mismatch is reported, not retried.
+    assert_eq!(report.strategy, ExecutionStrategy::DirectTransfer);
+    assert_eq!(report.state, VmState::HALT);
+    assert_eq!(report.state, engine.state());
+    let message = report
+        .verification_error
+        .expect("divergence must be reported");
+    assert!(message.contains("divergence"));
+    assert_eq!(engine.fault_exception(), None);
+}
+
+#[test]
+fn verify_mode_falls_back_without_isolated_context() {
+    let gas = GasToken::new();
+    let from = UInt160::from_bytes(&[24; 20]).unwrap();
+    let to = UInt160::from_bytes(&[25; 20]).unwrap();
+    let script = transfer_script(gas.hash(), from, to, 1000);
+    let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+    let snapshot = funded_snapshot(&gas, from, 10_000);
+    let mut engine = engine_ready_for_verify(&script, from, snapshot);
+    let report = execute_application_script(&mut engine, &verify_request(&params, &script, None));
+    assert_eq!(report.strategy, ExecutionStrategy::Canonical);
+    assert_eq!(report.state, VmState::HALT);
+    assert_eq!(
+        report.verification_error.as_deref(),
+        Some("missing isolated verification context")
     );
 }

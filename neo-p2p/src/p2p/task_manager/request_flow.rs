@@ -1,10 +1,13 @@
 use super::peer_commands::{send_get_blocks_by_index, send_get_data_groups, send_get_headers};
 use super::scheduling::{
-    AvailableInventoryPlan, block_index_window_limit, effective_header_height,
-    plan_available_inventory_tasks, plan_block_index_request, plan_header_request,
+    AvailableInventoryPlan, BlockIndexRequestPlan, block_index_window_limit,
+    effective_header_height, plan_available_inventory_tasks, plan_block_index_runs,
+    plan_header_request,
 };
 use super::{
-    BLOCK_INDEX_REQUEST_BATCH, HEADER_TASK_HASH, SessionEntry, TaskManager, request_mempool_once,
+    BLOCK_INDEX_MAX_QUEUED_REQUESTS, BLOCK_INDEX_MIN_PIPELINE, BLOCK_INDEX_MIN_REQUEST_RUN,
+    BLOCK_INDEX_PEER_PIPELINE, BLOCK_INDEX_PIPELINE_SECONDS, BLOCK_INDEX_URGENT_SPAN,
+    HEADER_TASK_HASH, SessionEntry, TaskManager, request_mempool_once,
 };
 use crate::p2p::payloads::{
     InventoryType,
@@ -49,7 +52,7 @@ impl TaskManager {
             .max(self.last_seen_persisted_index);
 
         trace!(
-            target: "neo",
+            target: "neo::task_manager",
             actor = %actor.path(),
             current_height = current_height,
             peer_height = session.last_block_index,
@@ -137,41 +140,65 @@ impl TaskManager {
             // header fetches so block download is not starved by long header sync.
         }
 
+        // A peer that fell silent sits out its pause, and a peer keeps at most
+        // `BLOCK_INDEX_MAX_QUEUED_REQUESTS` requests: it answers in order, so a
+        // longer queue only delays each answer behind the ones before it.
+        if session.is_unresponsive()
+            || session.queued_request_count() >= BLOCK_INDEX_MAX_QUEUED_REQUESTS
+        {
+            request_mempool_once(&actor, session);
+            return;
+        }
+
         // A full buffer of later blocks must not pin the next height. Drop the
         // highest retained block so this peer can be asked for the persist
         // frontier again; otherwise the index tasks time out and are never
         // replaced.
         let next_height = current_height.saturating_add(1);
         let buffer_can_take_next = session.reserve_received_block_slot_for(next_height);
-        // Completed downloads stay in `received_block` until persistence. Count
-        // both sides of that handoff so a fast peer cannot keep replacing its
-        // completed tasks and monopolize the whole global window.
-        let peer_pipeline_len = session
-            .index_tasks
-            .len()
-            .saturating_add(session.received_block.len());
-        let peer_pipeline_remaining =
-            (BLOCK_INDEX_REQUEST_BATCH as usize).saturating_sub(peer_pipeline_len) as u32;
-        if current_height < session.last_block_index
-            && buffer_can_take_next
-            && peer_pipeline_remaining > 0
-        {
-            let plan = plan_block_index_request(
-                current_height,
-                session.last_block_index,
-                &self.global_index_tasks,
+        Self::release_evicted_received(session, self);
+        // Requested heights stay tracked until the block is persisted, so this
+        // covers completed downloads waiting in `received_block` as well. A
+        // fast peer cannot keep replacing its completed tasks and monopolize
+        // the whole global window. What a peer may owe is a few seconds of work
+        // at its own pace, so that a height it is asked for is answered soon
+        // whatever else it was asked for first. A full pipeline still leaves
+        // room for the heights that shield the frontier: they are bounded by
+        // the span, and a peer busy with later blocks must be able to fill a
+        // frontier hole.
+        let span_end = next_height.saturating_add(BLOCK_INDEX_URGENT_SPAN);
+        let pipeline_remaining = session
+            .pipeline_capacity(
+                BLOCK_INDEX_PIPELINE_SECONDS,
+                BLOCK_INDEX_MIN_PIPELINE,
+                BLOCK_INDEX_PEER_PIPELINE,
             )
-            .map(|mut plan| {
-                plan.count = plan.count.min(peer_pipeline_remaining);
-                plan
-            });
+            .saturating_sub(session.index_tasks.len() as u32);
+        if current_height < session.last_block_index && buffer_can_take_next {
+            let nothing_in_flight = self.global_index_tasks.is_empty();
+            // Only a peer with room for a worth-while run scans past the span.
+            // Anything deeper would be shorter than the minimum anyway, and
+            // this keeps the cost of the per-persistence request round
+            // independent of the window size.
+            let pipeline_full = pipeline_remaining < BLOCK_INDEX_MIN_REQUEST_RUN;
+            let scan_height = if pipeline_full {
+                span_end.saturating_sub(1)
+            } else {
+                session.last_block_index
+            };
+            let runs: Vec<BlockIndexRequestPlan> =
+                plan_block_index_runs(current_height, scan_height, |index| {
+                    self.global_index_tasks.is_tracked(&index)
+                })
+                .collect();
 
-            if self.global_index_tasks.is_empty() {
-                tracing::info!(
-                    target: "neo",
+            if nothing_in_flight {
+                tracing::debug!(
+                    target: "neo::task_manager",
                     actor = %actor.path(),
-                    start_height = plan
-                        .map_or_else(|| current_height.saturating_add(1), |plan| plan.start_height),
+                    start_height = runs
+                        .first()
+                        .map_or(next_height, |run| run.start_height),
                     limit_height = block_index_window_limit(current_height),
                     peer_height = session.last_block_index,
                     current_height = current_height,
@@ -179,20 +206,90 @@ impl TaskManager {
                 );
             }
 
-            if let Some(plan) = plan {
+            // Persistence frees one window slot per block. Asking for each slot
+            // as it frees makes every block its own round trip; wait until a
+            // run worth a request has accumulated instead. With nothing in
+            // flight, or when the free height is about to become the frontier,
+            // any length is worth asking for. A peer with a full pipeline
+            // only asks inside the span, whatever the number of free heights
+            // there: they are the holes that block the whole chain.
+            let min_run = if nothing_in_flight {
+                1
+            } else {
+                BLOCK_INDEX_MIN_REQUEST_RUN
+            };
+            let mut remaining = pipeline_remaining;
+            let mut requests = Vec::new();
+            // Peers answer in the order asked, so the next height to persist is
+            // always the lowest one requested. Every round hands a peer the
+            // lowest free heights it can take, and the heights are marked as
+            // taken at once, so consecutive peers of a round get consecutive
+            // runs and the frontier advances at their combined speed.
+            for run in runs {
+                let shields_frontier = run.start_height < span_end;
+                if !shields_frontier && remaining < min_run {
+                    break;
+                }
+                if run.count < min_run && !shields_frontier {
+                    continue;
+                }
+                let outside_pipeline = shields_frontier && pipeline_full;
+                let count = if outside_pipeline {
+                    run.count
+                } else {
+                    run.count.min(remaining)
+                };
+                // A peer's last free slots must not split a run that another
+                // peer is about to take as a whole. Only the next height
+                // itself is worth a short cut: it blocks the chain; any other
+                // waits for more free heights.
+                if count < run.count && count < min_run && run.start_height != next_height {
+                    continue;
+                }
+                requests.push(BlockIndexRequestPlan {
+                    start_height: run.start_height,
+                    count,
+                });
+                if !outside_pipeline {
+                    remaining -= count;
+                }
+            }
+
+            let mut sent_requests = 0u32;
+            let mut granted_heights = Vec::new();
+            for request in requests {
                 let mut granted = 0u32;
-                for offset in 0..plan.count {
-                    let index = plan.start_height + offset;
+                for offset in 0..request.count {
+                    let index = request.start_height + offset;
                     if self.increment_index_task(index) {
                         session.register_index_task(index);
                         granted += 1;
                     }
                 }
+                if granted == 0 {
+                    continue;
+                }
 
-                if granted > 0 {
-                    if let Err(error) =
-                        send_get_blocks_by_index(&actor, plan.start_height, granted as i16)
-                    {
+                match send_get_blocks_by_index(&actor, request.start_height, granted as i16) {
+                    Ok(()) => {
+                        sent_requests += 1;
+                        granted_heights
+                            .extend(request.start_height..request.start_height + granted);
+                        // The next request is sent by the round that follows
+                        // the first block of this one, within the queue limit.
+                        session.note_index_request(request.start_height, granted);
+                        tracing::debug!(
+                            target: "neo::task_manager",
+                            actor = %actor.path(),
+                            start_height = request.start_height,
+                            count = granted,
+                            peer_height = session.last_block_index,
+                            current_height = current_height,
+                            "requesting blocks by index"
+                        );
+                        break;
+                    }
+                    Err(error) => {
                         warn!(
                             target: "neo",
                             actor = %actor.path(),
@@ -200,13 +297,20 @@ impl TaskManager {
                             "failed to request blocks by index from peer"
                         );
                         for offset in 0..granted {
-                            let index = plan.start_height + offset;
+                            let index = request.start_height + offset;
                             self.decrement_index_task(index);
                             session.complete_index_task(index);
                         }
+                        // A closed peer mailbox fails every send alike.
+                        break;
                     }
-                    return;
                 }
+            }
+
+            self.tick.requests += sent_requests;
+            self.tick.requested_heights += granted_heights.len() as u32;
+            if sent_requests > 0 {
+                return;
             }
         }
 

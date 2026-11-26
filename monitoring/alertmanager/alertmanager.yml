@@ -1,7 +1,15 @@
+# Alertmanager configuration for monitoring/docker-compose.yml.
+#
+# The webhooks point at `alertmanager-webhook`, a host on the compose network
+# that this stack does not start. Either add a service with that name (a relay
+# to Slack, PagerDuty, e-mail, ...) or replace the URLs below with your own
+# receiver and restart the stack. `localhost` would be the Alertmanager
+# container itself, so it is never a valid target here.
+
 route:
   group_by: ['alertname', 'cluster', 'service']
   group_wait: 10s
-  group_interval: 10s
+  group_interval: 5m
   repeat_interval: 12h
   receiver: 'neo-team'
   routes:
@@ -16,34 +24,18 @@ route:
 receivers:
   - name: 'neo-team'
     webhook_configs:
-      - url: 'http://localhost:5001/alerts'
+      - url: 'http://alertmanager-webhook:5001/neo'
         send_resolved: true
 
   - name: 'neo-critical'
-    # Configure your critical alert channels here
-    # Examples: PagerDuty, Slack, email, etc.
     webhook_configs:
-      - url: 'http://localhost:5001/critical'
+      - url: 'http://alertmanager-webhook:5001/neo/critical'
         send_resolved: true
-    # email_configs:
-    #   - to: 'oncall@neo.org'
-    #     from: 'alerts@neo.org'
-    #     smarthost: 'smtp.example.com:587'
-    #     auth_username: 'alerts@neo.org'
-    #     auth_password: 'password'
-    #     headers:
-    #       Subject: '[CRITICAL] Neo N3 Alert: {{ .GroupLabels.alertname }}'
 
   - name: 'neo-warning'
-    # Configure your warning alert channels here
     webhook_configs:
-      - url: 'http://localhost:5001/warning'
+      - url: 'http://alertmanager-webhook:5001/neo/warning'
         send_resolved: true
-    # slack_configs:
-    #   - api_url: 'https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK'
-    #     channel: '#neo-alerts'
-    #     title: '[WARNING] {{ .GroupLabels.alertname }}'
-    #     text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
 
 inhibit_rules:
   - source_match:

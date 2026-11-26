@@ -96,7 +96,18 @@ fi
 export NEO_RPC_PORT="${RPC_PORT}"
 echo "${RPC_PORT}" > /tmp/neo_rpc_port || true
 
-ARGS=(--config "${CONFIG}" --storage "${STORAGE}")
+# Health and metrics listener, used by the image health check. It stays on
+# loopback unless NEO_HEALTH_BIND says otherwise (docker-compose.yml sets
+# 0.0.0.0 and publishes the port on host loopback only).
+HEALTH_PORT="${NEO_HEALTH_PORT:-8080}"
+HEALTH_BIND="${NEO_HEALTH_BIND:-127.0.0.1}"
+
+ARGS=(--config "${CONFIG}" --storage "${STORAGE}" --health-bind "${HEALTH_BIND}" --health-port "${HEALTH_PORT}")
+
+# A caller that passes its own health flags keeps full control of the listener.
+case " $* " in
+  *" --health-"*) ARGS=(--config "${CONFIG}" --storage "${STORAGE}") ;;
+esac
 
 if [[ -n "${BACKEND}" ]]; then
   ARGS+=(--backend "${BACKEND}")
@@ -105,6 +116,6 @@ if [[ -n "${LISTEN_PORT}" ]]; then
   ARGS+=(--listen-port "${LISTEN_PORT}")
 fi
 
-echo "neo-node starting with config=${CONFIG}, storage=${STORAGE}, backend=${BACKEND:-<default>}, listen_port=${LISTEN_PORT:-<config>}, plugins_dir=${PLUGINS_DIR}, rpc_port=${RPC_PORT}"
+echo "neo-node starting with config=${CONFIG}, storage=${STORAGE}, backend=${BACKEND:-<default>}, listen_port=${LISTEN_PORT:-<config>}, plugins_dir=${PLUGINS_DIR}, rpc_port=${RPC_PORT}, health_port=${HEALTH_PORT}, health_bind=${HEALTH_BIND}"
 
 exec neo-node "${ARGS[@]}" "$@"

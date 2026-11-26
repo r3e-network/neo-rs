@@ -309,7 +309,24 @@ impl Nep6Wallet {
         let file = self.to_file(password)?;
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| WalletError::Other(format!("failed to serialize wallet: {e}")))?;
-        fs::write(path, json)?;
+        // The file holds NEP-2 keys (offline-attackable) and possibly an
+        // unencrypted key when no password was given: create it owner-only
+        // instead of with the umask default, and narrow an existing file.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options.open(path)?;
+        std::io::Write::write_all(&mut handle, json.as_bytes())?;
+        drop(handle);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 
@@ -983,5 +1000,38 @@ mod tests {
         assert!(factory.handle("wallet.json"));
         assert!(factory.handle("WALLET.JSON"));
         assert!(!factory.handle("wallet.db3"));
+    }
+
+    /// A wallet file holds attackable key material: it must never be readable
+    /// beyond the owner, not even when it replaced a wider-mode file.
+    #[cfg(unix)]
+    #[test]
+    fn wallet_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("neo-wallets-nep6-mode-{}.json", std::process::id()));
+        let path_str = path.to_string_lossy().to_string();
+        let mode = || {
+            fs::metadata(&path)
+                .expect("wallet file")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let wallet = Nep6Wallet::create(Some("mode".into()), Some(path_str.clone()), settings());
+        let key = KeyPair::generate().unwrap();
+        wallet.create_account(key.private_key()).unwrap();
+        wallet.unlock("pw").unwrap();
+        wallet.save().unwrap();
+        assert_eq!(mode(), 0o600, "a fresh wallet must be owner-only");
+
+        // A file left world-readable by an older release is narrowed on
+        // the next save.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        wallet.save().unwrap();
+        assert_eq!(mode(), 0o600, "save must narrow an existing wallet");
+
+        let _ = fs::remove_file(&path);
     }
 }

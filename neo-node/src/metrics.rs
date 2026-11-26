@@ -65,7 +65,7 @@ pub fn update_timeout_metrics(_peer_count: usize, timeout_count: usize) {
     telemetry().update_timeouts(timeout_count as u64);
 }
 
-/// Updates storage metrics
-pub fn update_storage_metrics(free_gb: f64, total_gb: f64) {
-    telemetry().update_storage(free_gb, total_gb);
+/// Updates the storage gauges of the volume holding the node's data directory
+pub fn update_storage_metrics(free_bytes: u64, total_bytes: u64) {
+    telemetry().update_storage(free_bytes, total_bytes);
 }

@@ -1,4 +1,4 @@
-use neo_system::ExecutionProfileSnapshot;
+use neo_system::{ExecutionProfileSnapshot, FastPathStatsSnapshot};
 
 /// Direct-dispatch outcome buckets. Exactly two values, so the label is bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,60 @@ impl FastPathOutcome {
         match self {
             Self::Halt => "halt",
             Self::Fault => "fault",
+        }
+    }
+}
+
+/// Engine-side eligibility gates that decline one parsed NEP-17 transfer.
+///
+/// The gate set is fixed by `DirectTransferDeclineReason`, so the `reason`
+/// label is bounded by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastPathDeclineReason {
+    /// The engine or invocation state cannot host a direct dispatch.
+    EngineState,
+    /// The target is not an active NeoToken/GasToken native contract.
+    NativeUnavailable,
+    /// A participant is a contract, or the snapshot could not prove it plain.
+    ParticipantKind,
+    /// A Faun fixed-fee whitelisting conflicts with direct dispatch.
+    FixedFeeWhitelist,
+    /// The remaining instruction budget cannot cover the entry template.
+    InstructionBudget,
+}
+
+/// Number of exported decline reasons. Bounded by construction.
+pub const FAST_PATH_DECLINE_REASON_COUNT: usize = 5;
+
+impl FastPathDeclineReason {
+    /// Every exported reason, in exposition order.
+    pub const ALL: [Self; FAST_PATH_DECLINE_REASON_COUNT] = [
+        Self::EngineState,
+        Self::NativeUnavailable,
+        Self::ParticipantKind,
+        Self::FixedFeeWhitelist,
+        Self::InstructionBudget,
+    ];
+
+    /// Label value for `neo_fast_path_eligibility_decline_reasons_total`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EngineState => "engine_state",
+            Self::NativeUnavailable => "native_unavailable",
+            Self::ParticipantKind => "participant_kind",
+            Self::FixedFeeWhitelist => "fixed_fee_whitelist",
+            Self::InstructionBudget => "instruction_budget",
+        }
+    }
+
+    /// Reads this reason's accumulated decline count.
+    pub fn count(self, fast_path: &FastPathStatsSnapshot) -> u64 {
+        match self {
+            Self::EngineState => fast_path.decline_engine_state,
+            Self::NativeUnavailable => fast_path.decline_native_unavailable,
+            Self::ParticipantKind => fast_path.decline_participant_kind,
+            Self::FixedFeeWhitelist => fast_path.decline_fixed_fee_whitelist,
+            Self::InstructionBudget => fast_path.decline_instruction_budget,
         }
     }
 }

@@ -68,6 +68,31 @@ impl MemoryPool {
                 .count()
     }
 
+    /// Returns `true` when `sender` has at least `threshold` transactions in
+    /// the pool. Equivalent to
+    /// `sender_transaction_count(sender) >= threshold`, but the scan stops as
+    /// soon as the threshold is proven, which bounds the cost of the default
+    /// per-sender cap on the admission path.
+    pub(crate) fn sender_transaction_count_reaches(
+        &self,
+        sender: &UInt160,
+        threshold: usize,
+    ) -> bool {
+        if threshold == 0 {
+            return true;
+        }
+        let mut seen = 0;
+        for item in self.verified.values().chain(self.unverified.values()) {
+            if item.transaction.sender() == Some(*sender) {
+                seen += 1;
+                if seen >= threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     fn lowest_fee_item(&self) -> Option<&PoolItem> {
         let verified = self.verified.lowest();

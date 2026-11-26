@@ -102,40 +102,49 @@ pub(super) fn block_index_window_limit(current_height: u32) -> u32 {
         .saturating_add(MAX_BLOCK_INDEX_BATCH.saturating_mul(BLOCK_INDEX_WINDOW_MULTIPLIER))
 }
 
-pub(super) fn plan_block_index_request(
+/// Lists, in ascending order, the free runs of the download window.
+///
+/// A height is free when `is_taken` says no session has requested it or is
+/// holding its received block. Each run is contiguous, because
+/// `GetBlockByIndex` asks for one range, and is capped at the per-request
+/// batch; a longer free run continues with the next item.
+pub(super) fn plan_block_index_runs<F>(
     current_height: u32,
     peer_height: u32,
-    global_index_tasks: &TaskCounter<u32>,
-) -> Option<BlockIndexRequestPlan> {
-    if current_height >= peer_height {
-        return None;
-    }
-
-    let mut start_height = current_height.saturating_add(1);
-    while global_index_tasks.is_tracked(&start_height) {
-        start_height = start_height.saturating_add(1);
-        if start_height > peer_height {
-            break;
+    mut is_taken: F,
+) -> impl Iterator<Item = BlockIndexRequestPlan>
+where
+    F: FnMut(u32) -> bool,
+{
+    let first = current_height.saturating_add(1);
+    let limit_height = block_index_window_limit(current_height).min(peer_height.saturating_add(1));
+    let mut cursor = first;
+    std::iter::from_fn(move || {
+        while cursor < limit_height && is_taken(cursor) {
+            cursor = cursor.saturating_add(1);
         }
-    }
+        if cursor >= limit_height {
+            return None;
+        }
 
-    let limit_height = block_index_window_limit(current_height);
-    if start_height > peer_height || start_height >= limit_height {
-        return None;
-    }
+        let start_height = cursor;
+        while cursor < limit_height && !is_taken(cursor) {
+            cursor = cursor.saturating_add(1);
+        }
 
-    let mut end_height = start_height;
-    while end_height < peer_height
-        && end_height + 1 < limit_height
-        && !global_index_tasks.is_tracked(&(end_height + 1))
-    {
-        end_height += 1;
-    }
+        let count = cursor - start_height;
+        if count > BLOCK_INDEX_REQUEST_BATCH {
+            cursor = start_height + BLOCK_INDEX_REQUEST_BATCH;
+            return Some(BlockIndexRequestPlan {
+                start_height,
+                count: BLOCK_INDEX_REQUEST_BATCH,
+            });
+        }
 
-    let count = (end_height - start_height + 1).min(BLOCK_INDEX_REQUEST_BATCH);
-    Some(BlockIndexRequestPlan {
-        start_height,
-        count,
+        Some(BlockIndexRequestPlan {
+            start_height,
+            count,
+        })
     })
 }
 
@@ -226,17 +235,31 @@ mod tests {
         assert!(in_flight.try_increment(7));
         assert!(in_flight.try_increment(10));
 
-        let plan = plan_block_index_request(5, 12, &in_flight).expect("block request plan");
+        let plans: Vec<_> =
+            plan_block_index_runs(5, 12, |index| in_flight.is_tracked(&index)).collect();
 
-        assert_eq!(plan.start_height, 8);
-        assert_eq!(plan.count, 2);
+        assert_eq!(
+            plans,
+            vec![
+                BlockIndexRequestPlan {
+                    start_height: 8,
+                    count: 2,
+                },
+                BlockIndexRequestPlan {
+                    start_height: 11,
+                    count: 2,
+                },
+            ]
+        );
     }
 
     #[test]
     fn block_index_plan_respects_peer_and_protocol_batch_limits() {
         let in_flight = TaskCounter::with_capacity(0);
 
-        let plan = plan_block_index_request(0, 20_000, &in_flight).expect("block request plan");
+        let plan = plan_block_index_runs(0, 20_000, |index| in_flight.is_tracked(&index))
+            .next()
+            .expect("block request plan");
 
         assert_eq!(plan.start_height, 1);
         assert_eq!(plan.count, BLOCK_INDEX_REQUEST_BATCH);
@@ -246,14 +269,40 @@ mod tests {
     }
 
     #[test]
+    fn block_index_plan_covers_exactly_the_window_in_protocol_batches() {
+        let nothing_tracked = |_| false;
+
+        let plans: Vec<_> = plan_block_index_runs(0, u32::MAX, nothing_tracked).collect();
+
+        assert_eq!(
+            plans.iter().map(|plan| plan.count).sum::<u32>(),
+            BLOCK_INDEX_WINDOW_MULTIPLIER * MAX_BLOCK_INDEX_BATCH
+        );
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.count == BLOCK_INDEX_REQUEST_BATCH)
+        );
+        assert!(
+            plans
+                .windows(2)
+                .all(|pair| pair[0].start_height + pair[0].count == pair[1].start_height)
+        );
+    }
+
+    #[test]
     fn block_index_plan_leaves_following_range_for_another_peer() {
         let mut in_flight = TaskCounter::with_capacity(BLOCK_INDEX_REQUEST_BATCH as usize);
-        let first = plan_block_index_request(0, 20_000, &in_flight).expect("first request plan");
+        let first = plan_block_index_runs(0, 20_000, |index| in_flight.is_tracked(&index))
+            .next()
+            .expect("first request plan");
         for index in first.start_height..first.start_height + first.count {
             assert!(in_flight.try_increment(index));
         }
 
-        let second = plan_block_index_request(0, 20_000, &in_flight).expect("second request plan");
+        let second = plan_block_index_runs(0, 20_000, |index| in_flight.is_tracked(&index))
+            .next()
+            .expect("second request plan");
 
         assert_eq!(first.start_height, 1);
         assert_eq!(second.start_height, first.start_height + first.count);
@@ -263,11 +312,31 @@ mod tests {
     #[test]
     fn block_index_plan_returns_none_when_window_is_already_full() {
         let mut in_flight = TaskCounter::with_capacity(10_000);
-        for index in 1..10_000 {
+        for index in 1..=block_index_window_limit(0) {
             assert!(in_flight.try_increment(index));
         }
 
-        assert!(plan_block_index_request(0, 20_000, &in_flight).is_none());
+        assert!(
+            plan_block_index_runs(0, 20_000, |index| in_flight.is_tracked(&index))
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn block_index_plan_returns_none_for_a_peer_at_or_behind_our_height() {
+        let nothing_tracked = |_| false;
+
+        assert!(
+            plan_block_index_runs(10, 10, nothing_tracked)
+                .next()
+                .is_none()
+        );
+        assert!(
+            plan_block_index_runs(10, 4, nothing_tracked)
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

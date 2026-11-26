@@ -34,6 +34,20 @@ impl Actor for Blockchain {
         envelope: Box<dyn Any + Send>,
         ctx: &mut ActorContext,
     ) -> ActorResult {
+        let started = std::time::Instant::now();
+        let result = self.dispatch(envelope, ctx).await;
+        self.pipeline_perf.handled(started.elapsed());
+        self.pipeline_perf.report_due(self.ledger.current_height());
+        result
+    }
+}
+
+impl Blockchain {
+    async fn dispatch(
+        &mut self,
+        envelope: Box<dyn Any + Send>,
+        ctx: &mut ActorContext,
+    ) -> ActorResult {
         // `Box::downcast` consumes the envelope; the failed cast returns it by
         // value, so the system envelope is probed from the `Err` arm.
         match envelope.downcast::<BlockchainCommand>() {

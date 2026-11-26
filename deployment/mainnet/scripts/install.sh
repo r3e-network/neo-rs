@@ -135,7 +135,7 @@ Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_GROUP
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/bin/$BINARY_NAME --config $INSTALL_DIR/config/mainnet-production.toml
+ExecStart=$INSTALL_DIR/bin/$BINARY_NAME --config $INSTALL_DIR/config/mainnet-production.toml --health-port 8080
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -164,6 +164,7 @@ EOF
     systemctl enable neo-node
 
     log_info "Systemd service installed ✓"
+    log_info "Liveness / readiness probes: curl -sf http://127.0.0.1:8080/live  (or /healthz)"
 }
 
 configure_firewall() {
@@ -208,6 +209,7 @@ print_next_steps() {
     echo "4. Check status:"
     echo "   sudo systemctl status neo-node"
     echo "   sudo journalctl -u neo-node -f"
+    echo "   curl -sf http://127.0.0.1:8080/live; curl -sf http://127.0.0.1:8080/healthz"
     echo ""
     echo "5. Verify synchronization:"
     echo "   curl http://localhost:10332 -u username:password -d '{\"jsonrpc\":\"2.0\",\"method\":\"getblockcount\",\"params\":[],\"id\":1}'"

@@ -16,6 +16,33 @@ use crate::native::security_fixes::{
 use neo_primitives::FindOptions;
 use neo_smart_contract::iterators::StorageIterator;
 
+/// Outcome of the last GAS-per-block resolution, kept for the next block.
+struct GasPerBlockMemo {
+    /// Identity of the store the records were read from; `0` is never memoized.
+    store_token: usize,
+    /// Hash of the block whose post-persist resolved the records.
+    block_hash: neo_primitives::UInt256,
+    /// Index the scan covered (records at or below it).
+    resolved_index: u32,
+    /// Index of the record that decided the value; `0` when the default applied.
+    record_index: u32,
+    /// Value of that record; `None` when the default applied.
+    record_gas: Option<BigInt>,
+}
+
+static GAS_PER_BLOCK_MEMO: parking_lot::RwLock<Option<GasPerBlockMemo>> =
+    parking_lot::RwLock::new(None);
+
+/// Hits served from the memo, so tests can prove which path ran.
+#[cfg(test)]
+pub(super) static GAS_PER_BLOCK_MEMO_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Serializes tests that assert on the process-wide memo.
+#[cfg(test)]
+pub(super) static GAS_PER_BLOCK_MEMO_TEST_LOCK: parking_lot::Mutex<()> =
+    parking_lot::Mutex::new(());
+
 impl NeoToken {
     /// unclaimedGas invoke wrapper
     pub(super) fn unclaimed_gas_invoke(
@@ -241,8 +268,7 @@ impl NeoToken {
     {
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_CANDIDATE);
         let mut candidates = Vec::new();
-        let profiling =
-            neo_smart_contract::env_flags::env_flag_enabled("NEO_PERSIST_PROFILE", false);
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
         let blocked_started = profiling.then(std::time::Instant::now);
         let policy = PolicyContract::new();
         let blocked_accounts = policy.blocked_accounts_snapshot(snapshot);
@@ -271,8 +297,12 @@ impl NeoToken {
                 continue;
             }
 
-            let candidate_account = Contract::create_signature_contract(pk.clone()).script_hash();
-            if has_blocked_accounts && blocked_accounts.contains(&candidate_account) {
+            // Only the blocked-account filter needs the account hash, and that
+            // list is empty outside governance attacks; skip the hash otherwise.
+            if has_blocked_accounts
+                && blocked_accounts
+                    .contains(&Contract::create_signature_contract(pk.clone()).script_hash())
+            {
                 continue;
             }
 
@@ -373,6 +403,78 @@ impl NeoToken {
         records
             .first()
             .map_or_else(|| BigInt::from(5_00000000i64), |(_, gas)| gas.clone()) // Default 5 GAS per block
+    }
+
+    /// Storage key of the GAS-per-block record written for `index`.
+    fn gas_per_block_key(index: u32) -> StorageKey {
+        StorageKey::create_with_bytes(Self::ID, Self::PREFIX_GAS_PER_BLOCK, &index.to_be_bytes())
+    }
+
+    /// GAS per block for the post-persist step of `block`; `index` is the record
+    /// index that applies to it, as passed to [`Self::get_gas_per_block_internal`].
+    ///
+    /// `setGasPerBlock` only writes the record of the persisting block, so a
+    /// chain normally resolves to the same record for many blocks. The last
+    /// resolution is kept process-wide and the reverse scan (a RocksDB iterator
+    /// per block) is skipped when the caller proves it continues that
+    /// resolution:
+    ///
+    /// * the same store, and `block` directly extends the memoized block;
+    /// * `index` is exactly one past the memoized range and no higher than the
+    ///   record `block` itself can write, so every lower record was covered by
+    ///   the memoized scan;
+    /// * no record exists at `index`, and the record that decided the memoized
+    ///   value still holds that value.
+    ///
+    /// Anything else, or a store without identity, takes the full scan.
+    pub(super) fn get_gas_per_block_for_block<S>(
+        &self,
+        snapshot: &S,
+        block: &neo_protocol::payloads::Block,
+        index: u32,
+    ) -> BigInt
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let store_token = snapshot.store_token();
+        let mut decided = None;
+        if store_token != 0 {
+            let memo = GAS_PER_BLOCK_MEMO.read();
+            if let Some(memo) = memo.as_ref()
+                && memo.store_token == store_token
+                && memo.block_hash == *block.prev_hash()
+                && index == memo.resolved_index.wrapping_add(1)
+                && index <= block.index().saturating_add(1)
+                && snapshot.try_get(&Self::gas_per_block_key(index)).is_none()
+                && snapshot
+                    .try_get(&Self::gas_per_block_key(memo.record_index))
+                    .map(|item| item.to_bigint())
+                    == memo.record_gas
+            {
+                decided = Some((memo.record_index, memo.record_gas.clone()));
+                #[cfg(test)]
+                GAS_PER_BLOCK_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let (record_index, record_gas) = decided.unwrap_or_else(|| {
+            self.get_sorted_gas_records(snapshot, index)
+                .into_iter()
+                .next()
+                .map_or((0, None), |(index, gas)| (index, Some(gas)))
+        });
+        if store_token != 0 {
+            *GAS_PER_BLOCK_MEMO.write() = Some(GasPerBlockMemo {
+                store_token,
+                // The block hash is its header hash; hashing the header alone
+                // avoids cloning the transaction list.
+                block_hash: neo_primitives::Verifiable::hash(&block.header)
+                    .unwrap_or_else(|_| neo_primitives::UInt256::zero()),
+                resolved_index: index,
+                record_index,
+                record_gas: record_gas.clone(),
+            });
+        }
+        record_gas.unwrap_or_else(|| BigInt::from(5_00000000i64))
     }
 
     /// getRegisterPrice - returns current candidate registration price

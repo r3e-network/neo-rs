@@ -1,4 +1,5 @@
 use super::controller::WalletConsensusSigner;
+use super::proposal::MempoolCandidateSource;
 use super::*;
 use neo_consensus::{ConsensusMessageType, ConsensusSigner};
 use neo_crypto::{Crypto, Secp256r1Crypto};

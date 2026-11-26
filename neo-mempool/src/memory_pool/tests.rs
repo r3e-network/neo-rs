@@ -319,6 +319,76 @@ fn max_transactions_per_sender_allows_conflict_replacement() {
     assert_eq!(pool.sender_transaction_count(&sender), 1);
 }
 
+/// The per-sender cap is on unless an embedder opts out: one account must not
+/// be able to fill the pool and evict everyone else's transactions.
+#[test]
+fn default_per_sender_cap_keeps_one_account_from_filling_the_pool() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 50,
+        ..Default::default()
+    };
+    let mut pool = test_balance_pool(&settings);
+    let snapshot = PersistenceDataCache::new(false);
+    let cap = crate::memory_pool::DEFAULT_MAX_TRANSACTIONS_PER_SENDER;
+    assert_eq!(pool.max_transactions_per_sender(), Some(cap));
+    assert!(cap < settings.memory_pool_max_transactions as usize);
+
+    let (feeder, other) = (7u8, 8u8);
+    // Distinct, small fees keep every transaction unique and within the
+    // test balance while the verification context sums them per sender.
+    let fee_unit = 1_0000_0000i64 / 100;
+    for fee in 1..=cap as i64 {
+        add_succeed(
+            &mut pool,
+            signed_tx(&settings, feeder, fee * fee_unit),
+            &snapshot,
+            &settings,
+        );
+    }
+    let feeder_sender = signed_tx(&settings, feeder, fee_unit)
+        .sender()
+        .expect("sender");
+    assert_eq!(pool.sender_transaction_count(&feeder_sender), cap);
+
+    // One past the cap is a policy failure, not a pool-full condition.
+    assert_add_result(
+        &mut pool,
+        signed_tx(&settings, feeder, 1_000 * fee_unit),
+        &snapshot,
+        &settings,
+        VerifyResult::PolicyFail,
+    );
+    assert_eq!(pool.count(), cap);
+
+    // Other accounts are unaffected by the feeder's quota.
+    add_succeed(
+        &mut pool,
+        signed_tx(&settings, other, fee_unit),
+        &snapshot,
+        &settings,
+    );
+    assert_eq!(pool.count(), cap + 1);
+
+    // The early-exit predicate agrees with the exact count at every boundary.
+    for threshold in 0..=cap + 2 {
+        assert_eq!(
+            pool.sender_transaction_count_reaches(&feeder_sender, threshold),
+            pool.sender_transaction_count(&feeder_sender) >= threshold,
+            "threshold {threshold}"
+        );
+    }
+
+    // An operator can still lift the cap explicitly.
+    pool.set_max_transactions_per_sender(None);
+    add_succeed(
+        &mut pool,
+        signed_tx(&settings, feeder, 2_000 * fee_unit),
+        &snapshot,
+        &settings,
+    );
+    assert_eq!(pool.sender_transaction_count(&feeder_sender), cap + 1);
+}
+
 #[test]
 fn conflict_replacement_emits_conflict_reason() {
     let settings = ProtocolSettings {

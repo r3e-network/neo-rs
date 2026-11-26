@@ -19,14 +19,17 @@
 - [x] **Wallet methods disabled**: `["openwallet", "closewallet", ...]`
 - [ ] **ACTION REQUIRED: Set RPC credentials**
   - Edit `/opt/neo-node/config/mainnet-production.toml`
-  - Change `username = "CHANGE_ME"` and `password = "CHANGE_ME"`
+  - Change `rpc_user = "CHANGE_ME"` and `rpc_pass = "CHANGE_ME"`
   - Use strong, randomly generated credentials
 - [ ] **ACTION REQUIRED: Configure firewall**
   ```bash
   # UFW (Ubuntu/Debian)
   sudo ufw allow 10333/tcp comment 'Neo P2P'
   sudo ufw deny 10332/tcp comment 'Neo RPC - use reverse proxy'
-  sudo ufw deny 9090/tcp comment 'Prometheus - internal only'
+  sudo ufw deny 9090/tcp comment 'Neo node metrics and health - internal only'
+  sudo ufw deny 9091/tcp comment 'Prometheus UI - internal only'
+  sudo ufw deny 9093/tcp comment 'Alertmanager - internal only'
+  sudo ufw deny 3000/tcp comment 'Grafana - internal only'
   
   # Firewalld (RHEL/CentOS)
   sudo firewall-cmd --permanent --add-port=10333/tcp
@@ -101,7 +104,7 @@
 
 ## API Security
 - [x] **Request size limits**: 10MB max request size
-- [x] **Batch request limits**: 50 requests per batch
+- [x] **Batch request limits**: 1024 requests per batch (RPC server default; not a profile key)
 - [x] **Gas invoke limits**: 50,000,000 max gas
 - [x] **Iterator limits**: 100 max results
 - [ ] **RECOMMENDED: Additional API protection**
@@ -114,7 +117,7 @@
 - [x] **Burst capacity**: 200 requests
 - [x] **Connection limits**: 100 max P2P connections
 - [x] **Peer limits**: 3 max peers per IP
-- [x] **Blacklisting**: Auto-ban after 10 violations
+- [x] **Blacklisting**: built-in peer reputation ban (24 hours); not a profile key
 - [ ] **RECOMMENDED: External DDoS protection**
   - Cloudflare or similar CDN (for RPC if public)
   - Hardware firewall with DDoS mitigation

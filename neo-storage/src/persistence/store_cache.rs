@@ -119,13 +119,15 @@ impl StoreCache {
                 .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
                 .collect::<Vec<(StorageKey, StorageItem)>>()
         });
+        let mut data_cache = PersistenceDataCache::new_with_config(
+            false,
+            Some(snapshot_get),
+            Some(snapshot_find),
+            config,
+        );
+        data_cache.set_store_token(snapshot.store_token());
         Self {
-            data_cache: PersistenceDataCache::new_with_config(
-                false,
-                Some(snapshot_get),
-                Some(snapshot_find),
-                config,
-            ),
+            data_cache,
             commit_profiler: None,
             store: None,
             snapshot: Some(snapshot),
@@ -285,6 +287,10 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for StoreCache {
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         self.data_cache.find(key_prefix, direction)
     }
+
+    fn store_token(&self) -> usize {
+        self.data_cache.store_token()
+    }
 }
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for Arc<StoreCache> {
@@ -298,5 +304,9 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for Arc<StoreCache> {
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         (**self).find(key_prefix, direction)
+    }
+
+    fn store_token(&self) -> usize {
+        (**self).store_token()
     }
 }

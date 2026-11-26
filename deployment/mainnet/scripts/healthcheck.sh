@@ -8,6 +8,7 @@ RPC_URL="${RPC_URL:-http://localhost:10332}"
 RPC_USER="${RPC_USER:-}"
 RPC_PASS="${RPC_PASS:-}"
 METRICS_URL="${METRICS_URL:-http://localhost:9090/metrics}"
+HEALTH_URL="${HEALTH_URL:-http://localhost:8080}"
 
 # Colors
 RED='\033[0;31m'
@@ -158,6 +159,29 @@ check_system_resources() {
     fi
 }
 
+check_health() {
+    echo ""
+    echo -e "${BLUE}=== Health Listener ($HEALTH_URL) ===${NC}"
+
+    # /live answers 200 for as long as the process runs; /healthz (alias /readyz)
+    # answers 503 while the header lag exceeds the configured ceiling.
+    if curl -sf "$HEALTH_URL/live" > /dev/null 2>&1; then
+        echo -e "${GREEN}✓${NC} Process is alive (/live)"
+    else
+        echo -e "${YELLOW}⚠${NC} Health listener not accessible (start the node with --health-port <port>)"
+        return 0
+    fi
+
+    local readiness
+    readiness=$(curl -s -o /dev/null -w '%{http_code}' "$HEALTH_URL/healthz" 2>/dev/null || echo "000")
+    if [[ "$readiness" == "200" ]]; then
+        echo -e "${GREEN}✓${NC} Node is ready (/healthz)"
+    else
+        echo -e "${YELLOW}⚠${NC} Node is not ready (/healthz answered $readiness): header lag is over the limit"
+        curl -s "$HEALTH_URL/healthz" 2>/dev/null | jq -c '{current_height,header_height,lag,max_lag}' 2>/dev/null || true
+    fi
+}
+
 check_metrics() {
     echo ""
     echo -e "${BLUE}=== Metrics Endpoint ===${NC}"
@@ -171,11 +195,9 @@ check_metrics() {
 
         echo ""
         echo "Key Metrics:"
-        echo "$metrics" | grep "^neo_blockchain_height" | head -1 || true
-        echo "$metrics" | grep "^neo_p2p_peer_count" | head -1 || true
-        echo "$metrics" | grep "^neo_rpc_requests_total" | head -1 || true
+        echo "$metrics" | grep -E '^neo_(block_height|header_height|connections|mempool_verified|timeouts_total) ' || true
     else
-        echo -e "${YELLOW}⚠${NC} Metrics endpoint not accessible"
+        echo -e "${YELLOW}⚠${NC} Metrics endpoint not accessible (enable [telemetry.metrics] in the profile)"
     fi
 }
 
@@ -212,6 +234,7 @@ main() {
     check_peers || true
     check_mempool || true
     check_system_resources || true
+    check_health || true
     check_metrics || true
     check_logs || true
     summary

@@ -1,0 +1,46 @@
+[package]
+name = "neo-fs"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+description = "NeoFS storage network client for Neo N3 nodes (URI addressing, signing, gRPC object API)"
+license = "MIT"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Internal crates (registered in workspace.dependencies)
+neo-crypto = { workspace = true }
+
+# Third-party (registered in workspace.dependencies)
+hex = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "macros", "sync"] }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+# NeoFS gRPC transport (optional). No [workspace.dependencies] entries for
+# tonic/prost; kept inline like neo-oracle does.
+tonic = { version = "0.13", features = ["transport", "tls-ring", "tls-webpki-roots"], optional = true }
+prost = { version = "0.13", optional = true }
+
+[dev-dependencies]
+# Digest-based test vectors
+sha2 = { workspace = true }
+
+[build-dependencies]
+# Only used when the `grpc` feature is enabled (build.rs checks
+# CARGO_FEATURE_GRPC). Cargo does not support feature-gating build-deps, so
+# they are always compiled.
+tonic-build = "0.13"
+protoc-bin-vendored = "3.0"
+
+[features]
+default = []
+# gRPC object API against NeoFS storage nodes (neo.fs.v2 protobufs).
+grpc = ["dep:tonic", "dep:prost"]
+# Aggregate gate so `neo-fs` participates in the workspace-wide
+# `--features full` build and the per-crate acceptance check.
+full = ["grpc"]

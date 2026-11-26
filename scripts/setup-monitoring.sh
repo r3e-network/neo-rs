@@ -1,420 +1,275 @@
-#!/bin/bash
-# Neo-N3 Production Monitoring Setup Script
-# Automated deployment of Prometheus, Alertmanager, and Grafana
+#!/usr/bin/env bash
+# Native (systemd) installation of the monitoring stack that monitoring/ contains.
+#
+# Renders the repository's Prometheus, Alertmanager and Grafana configuration
+# for a node running on this host, installs the three services and starts them.
+# For a node in Docker prefer `monitoring/docker-compose.yml`, which needs no
+# rendering. See docs/MONITORING.md.
+#
+#   sudo scripts/setup-monitoring.sh [--force] [--skip-grafana]
+#
+# --force        replace an existing /etc/prometheus or /etc/alertmanager
+# --skip-grafana install Prometheus and Alertmanager only
 
-set -e
+set -euo pipefail
 
-echo "======================================"
-echo "Neo-N3 Production Monitoring Setup"
-echo "======================================"
-echo ""
+PROMETHEUS_VERSION="3.5.0"
+ALERTMANAGER_VERSION="0.28.1"
 
-# Configuration
-PROMETHEUS_VERSION="2.47.0"
-ALERTMANAGER_VERSION="0.26.0"
-GRAFANA_VERSION="10.0.0"
-BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_DIR="${BASE_DIR}/config/prometheus"
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MONITORING_DIR="${BASE_DIR}/monitoring"
+PROM_PORT="${PROMETHEUS_PORT:-9091}"      # 9090 belongs to the node
+ALERTMANAGER_PORT="${ALERTMANAGER_PORT:-9093}"
+NODE_METRICS="${NODE_METRICS_TARGET:-127.0.0.1:9090}"
+WEBHOOK_BASE="${ALERT_WEBHOOK_BASE:-http://127.0.0.1:5001}"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+FORCE=0
+INSTALL_GRAFANA=1
+for arg in "$@"; do
+    case "$arg" in
+        --force) FORCE=1 ;;
+        --skip-grafana) INSTALL_GRAFANA=0 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 
-# Logging functions
-log_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
-}
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
+log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
-log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
-}
-
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# Check prerequisites
 check_prerequisites() {
-    log_info "Checking prerequisites..."
-    
-    local missing_tools=()
-    
-    # Check for required tools
-    if ! command -v wget &> /dev/null; then
-        missing_tools+=("wget")
-    fi
-    
-    if ! command -v tar &> /dev/null; then
-        missing_tools+=("tar")
-    fi
-    
-    if [ ${#missing_tools[@]} -gt 0 ]; then
-        log_error "Missing required tools: ${missing_tools[*]}"
-        log_error "Please install them and try again"
-        return 1
-    fi
-    
-    log_info "All prerequisites satisfied"
-    return 0
-}
-
-# Create directories
-create_directories() {
-    log_info "Creating directories..."
-    
-    local dirs=(
-        "/var/lib/prometheus"
-        "/var/lib/alertmanager"
-        "/etc/prometheus"
-        "/etc/alertmanager"
-        "/var/log/prometheus"
-        "/var/log/alertmanager"
-    )
-    
-    for dir in "${dirs[@]}"; do
-        if [ ! -d "$dir" ]; then
-            mkdir -p "$dir"
-            log_info "Created directory: $dir"
-        fi
+    [[ $EUID -eq 0 ]] || log_error "run as root (systemd units live under /etc)"
+    [[ -d /run/systemd/system ]] || log_error "systemd is not running on this host"
+    [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] \
+        || log_error "the release archives are fetched for linux/amd64 only"
+    local tool
+    for tool in curl tar; do
+        command -v "$tool" >/dev/null || log_error "missing tool: $tool"
     done
+    for file in prometheus/prometheus.yml alertmanager/alertmanager.yml grafana/datasources.yml grafana/dashboards.yml; do
+        [[ -f "${MONITORING_DIR}/${file}" ]] || log_error "${MONITORING_DIR}/${file} is missing"
+    done
+    log_info "prerequisites satisfied"
 }
 
-# Download Prometheus
-download_prometheus() {
-    log_info "Downloading Prometheus v${PROMETHEUS_VERSION}..."
-    
-    local url="https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
-    local temp_file="/tmp/prometheus-${PROMETHEUS_VERSION}.tar.gz"
-    
-    if [ ! -f "$temp_file" ]; then
-        wget -O "$temp_file" "$url" || {
-            log_error "Failed to download Prometheus"
-            return 1
-        }
-    else
-        log_info "Prometheus archive already exists"
+download() {
+    local name="$1" version="$2" url="$3" dest="/usr/local/bin"
+    local marker="${dest}/.${name}-${version}"
+    if [[ -x "${dest}/${name}" && -f "${marker}" ]]; then
+        log_info "${name} ${version} already installed"
+        return
     fi
-    
-    # Extract
-    tar xzf "$temp_file" -C /tmp
-    log_info "Extracted Prometheus"
-    
-    # Copy binaries
-    cp /tmp/prometheus-${PROMETHEUS_VERSION}.linux-amd64/prometheus /usr/local/bin/
-    cp /tmp/prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool /usr/local/bin/
-    
-    log_info "Installed Prometheus"
-}
-
-# Configure Prometheus
-configure_prometheus() {
-    log_info "Configuring Prometheus..."
-    
-    # Copy config file
-    cp "${CONFIG_DIR}/prometheus.yml" /etc/prometheus/prometheus.yml
-    
-    # Verify configuration
-    if command -v promtool &> /dev/null; then
-        log_info "Validating Prometheus configuration..."
-        promtool check config /etc/prometheus/prometheus.yml || {
-            log_error "Invalid Prometheus configuration"
-            return 1
-        }
+    local archive="/tmp/${name}-${version}.tar.gz"
+    if [[ ! -f "$archive" ]]; then
+        log_info "downloading ${name} v${version}"
+        curl -fsSL --retry 3 -o "$archive" "$url" || log_error "failed to download ${name}"
     fi
-    
-    log_info "Prometheus configured successfully"
-}
-
-# Download Alertmanager
-download_alertmanager() {
-    log_info "Downloading Alertmanager v${ALERTMANAGER_VERSION}..."
-    
-    local url="https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz"
-    local temp_file="/tmp/alertmanager-${ALERTMANAGER_VERSION}.tar.gz"
-    
-    if [ ! -f "$temp_file" ]; then
-        wget -O "$temp_file" "$url" || {
-            log_error "Failed to download Alertmanager"
-            return 1
-        }
-    else
-        log_info "Alertmanager archive already exists"
+    tar -xzf "$archive" -C /tmp
+    install -m 0755 "/tmp/${name}-${version}.linux-amd64/${name}" "${dest}/${name}"
+    if [[ -f "/tmp/${name}-${version}.linux-amd64/amtool" ]]; then
+        install -m 0755 "/tmp/${name}-${version}.linux-amd64/amtool" "${dest}/amtool"
     fi
-    
-    # Extract
-    tar xzf "$temp_file" -C /tmp
-    log_info "Extracted Alertmanager"
-    
-    # Copy binaries
-    cp /tmp/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/alertmanager /usr/local/bin/
-    cp /tmp/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/amtool /usr/local/bin/
-    
-    log_info "Installed Alertmanager"
+    # One marker per binary: the version last installed wins.
+    rm -f "${dest}"/."${name}"-[0-9]*
+    touch "$marker"
+    log_info "${name} v${version} installed"
 }
 
-# Configure Alertmanager
-configure_alertmanager() {
-    log_info "Configuring Alertmanager..."
-    
-    # Create template directories
-    mkdir -p /etc/alertmanager/html_templates
-    mkdir -p /etc/alertmanager/alerts
-    
-    # Copy config file
-    cp "${CONFIG_DIR}/alertmanager.yml" /etc/alertmanager/alertmanager.yml
-    
-    log_info "Alertmanager configured successfully"
-}
+install_prometheus() {
+    download prometheus "$PROMETHEUS_VERSION" \
+        "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
 
-# Create systemd services
-create_systemd_services() {
-    log_info "Creating systemd services..."
-    
-    # Prometheus service
-    cat > /etc/systemd/system/prometheus.service <<EOF
+    if [[ -d /etc/prometheus && $FORCE -eq 0 ]]; then
+        log_error "/etc/prometheus exists; pass --force to replace it"
+    fi
+    install -d -m 0755 /etc/prometheus/alerts
+    install -d -m 0755 /etc/default
+
+    # The compose file scrapes the node through host.docker.internal and puts the
+    # Prometheus UI on its own port inside the container; on the host the node is
+    # on loopback and already owns 9090.
+    sed -e "s/host\.docker\.internal:9090/${NODE_METRICS}/" \
+        -e "s/'alertmanager:9093'/'127.0.0.1:${ALERTMANAGER_PORT}'/" \
+        "${MONITORING_DIR}/prometheus/prometheus.yml" > /etc/prometheus/prometheus.yml
+    install -m 0644 "${MONITORING_DIR}"/prometheus/alerts/*.yml /etc/prometheus/alerts/
+
+    cat > /etc/default/prometheus <<EOF
+PROMETHEUS_ARGS="--config.file=/etc/prometheus/prometheus.yml \\
+ --storage.tsdb.path=/var/lib/prometheus \\
+ --storage.tsdb.retention.time=30d \\
+ --web.listen-address=127.0.0.1:${PROM_PORT} \\
+ --web.enable-lifecycle"
+EOF
+
+    cat > /etc/systemd/system/prometheus.service <<'EOF'
 [Unit]
-Description=Prometheus Metrics Collector
-After=network.target
+Description=Prometheus metrics collector for the Neo node
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-User=root
-ExecStart=/usr/local/bin/prometheus \
-    --config.file=/etc/prometheus/prometheus.yml \
-    --storage.tsdb.path=/var/lib/prometheus \
-    --web.enable-lifecycle \
-    --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
+Type=simple
+DynamicUser=yes
+StateDirectory=prometheus
+EnvironmentFile=/etc/default/prometheus
+ExecStart=/usr/local/bin/prometheus $PROMETHEUS_ARGS
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    
-    # Alertmanager service
+
+    /usr/local/bin/promtool check config /etc/prometheus/prometheus.yml
+    log_info "Prometheus configured (UI on 127.0.0.1:${PROM_PORT})"
+}
+
+install_alertmanager() {
+    download alertmanager "$ALERTMANAGER_VERSION" \
+        "https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz"
+
+    if [[ -d /etc/alertmanager && $FORCE -eq 0 ]]; then
+        log_error "/etc/alertmanager exists; pass --force to replace it"
+    fi
+    install -d -m 0755 /etc/alertmanager
+    # `alertmanager-webhook` is a compose-network host; on a bare host the relay
+    # is expected on loopback unless ALERT_WEBHOOK_BASE says otherwise.
+    sed -e "s#http://alertmanager-webhook:5001#${WEBHOOK_BASE}#g" \
+        "${MONITORING_DIR}/alertmanager/alertmanager.yml" > /etc/alertmanager/alertmanager.yml
+
     cat > /etc/systemd/system/alertmanager.service <<EOF
 [Unit]
-Description=Prometheus Alertmanager
-After=network.target
+Description=Alertmanager for the Neo node
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-User=root
-Environment="SMTP_PASSWORD=${SMTP_PASSWORD:-}"
-Environment="SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}"
-ExecStart=/usr/local/bin/alertmanager \
-    --config.file=/etc/alertmanager/alertmanager.yml \
-    --storage.path=/var/lib/alertmanager
+Type=simple
+DynamicUser=yes
+StateDirectory=alertmanager
+ExecStart=/usr/local/bin/alertmanager \\
+ --config.file=/etc/alertmanager/alertmanager.yml \\
+ --storage.path=/var/lib/alertmanager \\
+ --web.listen-address=127.0.0.1:${ALERTMANAGER_PORT}
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    
-    # Reload systemd
-    systemctl daemon-reload
-    
-    log_info "Systemd services created"
+    /usr/local/bin/amtool check-config /etc/alertmanager/alertmanager.yml
+    log_info "Alertmanager configured (UI on 127.0.0.1:${ALERTMANAGER_PORT})"
 }
 
-# Start services
-start_services() {
-    log_info "Starting monitoring services..."
-    
-    # Start Prometheus
-    systemctl enable prometheus
-    systemctl start prometheus
-    sleep 2
-    
-    if systemctl is-active --quiet prometheus; then
-        log_info "Prometheus started successfully"
-    else
-        log_error "Failed to start Prometheus"
-        return 1
-    fi
-    
-    # Start Alertmanager
-    systemctl enable alertmanager
-    systemctl start alertmanager
-    sleep 2
-    
-    if systemctl is-active --quiet alertmanager; then
-        log_info "Alertmanager started successfully"
-    else
-        log_error "Failed to start Alertmanager"
-        return 1
-    fi
-}
-
-# Install Grafana (optional)
 install_grafana() {
-    log_info "Installing Grafana..."
-    
-    case "$(uname -s)" in
-        Linux)
-            case "$(uname -m)" in
-                x86_64)
-                    # Add Grafana repository
-                    wget -q -O - https://packages.grafana.com/gpg.key | sudo apt-key add -
-                    echo "deb https://packages.grafana.com/oss/deb stable main" | sudo tee -a /etc/apt/sources.list.d/grafana.list
-                    sudo apt-get update
-                    sudo apt-get install -y grafana || {
-                        log_warn "Grafana installation failed, but this is optional"
-                        return 1
-                    }
-                    
-                    # Enable and start Grafana
-                    systemctl enable grafana-server
-                    systemctl start grafana-server
-                    
-                    log_info "Grafana installed and started"
-                    ;;
-                *)
-                    log_warn "Unsupported architecture for automatic Grafana installation"
-                    return 1
-                    ;;
-            esac
-            ;;
-        *)
-            log_warn "Automated Grafana installation only supported on Linux x86_64"
-            return 1
-            ;;
-    esac
-}
-
-# Import Grafana dashboard
-import_grafana_dashboard() {
-    log_info "Importing Grafana dashboard..."
-    
-    if [ ! -f "${BASE_DIR}/config/grafana/neo-node-dashboard.json" ]; then
-        log_warn "Grafana dashboard file not found, skipping import"
+    if ! command -v apt-get >/dev/null; then
+        log_warn "Grafana needs apt; install it from https://grafana.com/grafana/download and copy the provisioning files from ${MONITORING_DIR}/grafana"
         return 0
     fi
-    
-    # Wait for Grafana to be ready
-    for i in {1..30}; do
-        if curl -s http://localhost:3000/api/health > /dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-    done
-    
-    # Import dashboard via API
-    curl -X POST http://localhost:3000/api/dashboards/db \
-        -H "Content-Type: application/json" \
-        -d @${BASE_DIR}/config/grafana/neo-node-dashboard.json \
-        -u admin:admin 2>/dev/null || {
-        log_warn "Dashboard import failed manually via UI"
-        return 0
-    }
-    
-    log_info "Grafana dashboard imported"
+    if ! command -v grafana-server >/dev/null && [[ ! -x /usr/sbin/grafana-server ]]; then
+        log_info "installing Grafana from packages.grafana.com (stable)"
+        install -d -m 0755 /etc/apt/keyrings
+        curl -fsSL https://packages.grafana.com/gpg.key | gpg --dearmor -o /etc/apt/keyrings/grafana.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://packages.grafana.com/oss/deb stable main" \
+            > /etc/apt/sources.list.d/grafana.list
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq grafana \
+            || { log_warn "Grafana installation failed; Prometheus and Alertmanager are unaffected"; return 0; }
+    fi
+
+    # Same provisioning files as the container stack; only the Prometheus URL differs.
+    install -d -m 0755 /etc/grafana/provisioning/datasources /etc/grafana/provisioning/dashboards
+    sed -e "s#http://prometheus:9090#http://127.0.0.1:${PROM_PORT}#" \
+        "${MONITORING_DIR}/grafana/datasources.yml" > /etc/grafana/provisioning/datasources/neo.yml
+    install -m 0644 "${MONITORING_DIR}/grafana/dashboards.yml" /etc/grafana/provisioning/dashboards/neo.yml
+
+    install -d -o grafana -g grafana -m 0750 /var/lib/grafana/dashboards
+    install -o grafana -g grafana -m 0640 "${MONITORING_DIR}"/grafana/dashboards/*.json /var/lib/grafana/dashboards/
+
+    # No default password: generate one and keep it root-readable only.
+    if ! grep -q '^GF_SECURITY_ADMIN_PASSWORD=' /etc/default/grafana-server 2>/dev/null; then
+        local password
+        password="$(openssl rand -hex 16 2>/dev/null || head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')"
+        cat > /etc/default/grafana-server <<EOF
+GF_SECURITY_ADMIN_USER=admin
+GF_SECURITY_ADMIN_PASSWORD=${password}
+GF_USERS_ALLOW_SIGN_UP=false
+GF_SERVER_HTTP_ADDR=127.0.0.1
+EOF
+        chmod 0600 /etc/default/grafana-server
+    fi
+    mkdir -p /etc/systemd/system/grafana-server.service.d
+    printf '[Service]\nEnvironmentFile=/etc/default/grafana-server\n' \
+        > /etc/systemd/system/grafana-server.service.d/neo.conf
+    log_info "Grafana configured (UI on 127.0.0.1:3000; password in /etc/default/grafana-server)"
 }
 
-# Test connectivity
+start_services() {
+    systemctl daemon-reload
+    systemctl enable --now prometheus alertmanager
+    if [[ $INSTALL_GRAFANA -eq 1 ]] && systemctl list-unit-files grafana-server.service >/dev/null 2>&1; then
+        systemctl enable --now grafana-server
+    fi
+    sleep 3
+    systemctl is-active --quiet prometheus || log_error "prometheus did not start: journalctl -u prometheus"
+    systemctl is-active --quiet alertmanager || log_error "alertmanager did not start: journalctl -u alertmanager"
+    log_info "services started"
+}
+
 test_connectivity() {
-    log_info "Testing service connectivity..."
-    
-    # Test Prometheus
-    if curl -s http://localhost:9090/api/v1/status > /dev/null 2>&1; then
-        log_info "✓ Prometheus is accessible"
+    curl -sf "http://127.0.0.1:${PROM_PORT}/-/healthy" >/dev/null || log_error "Prometheus is not answering on ${PROM_PORT}"
+    log_info "Prometheus is answering on 127.0.0.1:${PROM_PORT}"
+    curl -sf "http://127.0.0.1:${ALERTMANAGER_PORT}/-/healthy" >/dev/null || log_error "Alertmanager is not answering on ${ALERTMANAGER_PORT}"
+    log_info "Alertmanager is answering on 127.0.0.1:${ALERTMANAGER_PORT}"
+    curl -sf "http://127.0.0.1:${PROM_PORT}/api/v1/targets?state=active" \
+        | grep -q "\"job\":\"neo-node\"" || log_error "the neo-node job is missing from the rendered configuration"
+    if curl -sf "http://${NODE_METRICS}/live" >/dev/null; then
+        log_info "the node's metrics listener at ${NODE_METRICS} is reachable"
     else
-        log_error "✗ Prometheus is not accessible"
-        return 1
+        log_warn "nothing is listening at ${NODE_METRICS}; start the node with [telemetry.metrics] enabled or --health-port"
     fi
-    
-    # Test Alertmanager
-    if curl -s http://localhost:9093/api/v1/status > /dev/null 2>&1; then
-        log_info "✓ Alertmanager is accessible"
-    else
-        log_warn "✗ Alertmanager is not accessible"
-    fi
-    
-    # Test Grafana (if installed)
-    if curl -s http://localhost:3000/api/health > /dev/null 2>&1; then
-        log_info "✓ Grafana is accessible"
-    else
-        log_info "○ Grafana not installed (optional)"
+    if [[ $INSTALL_GRAFANA -eq 1 ]] && curl -sf http://127.0.0.1:3000/api/health >/dev/null; then
+        log_info "Grafana is answering on 127.0.0.1:3000"
     fi
 }
 
-# Display next steps
 display_next_steps() {
-    log_info ""
-    log_info "============================================"
-    log_info "Setup Complete!"
-    log_info "============================================"
-    log_info ""
-    log_info "Services running:"
-    log_info "  • Prometheus:      http://localhost:9090"
-    log_info "  • Alertmanager:    http://localhost:9093"
-    log_info "  • Grafana (opt):   http://localhost:3000"
-    log_info ""
-    log_info "Neo-N3 Node endpoints:"
-    log_info "  • Metrics:         http://127.0.0.1:9090/metrics"
-    log_info "  • Health:          http://127.0.0.1:9090/healthz"
-    log_info "  • Ready:           http://127.0.0.1:9090/ready"
-    log_info ""
-    log_info "Next steps:"
-    log_info "1. Review and customize config/prometheus/alertmanager.yml"
-    log_info "2. Set environment variables for notifications:"
-    log_info "   export SMTP_PASSWORD='your-password'"
-    log_info "   export SLACK_WEBHOOK_URL='your-webhook-url'"
-    log_info "3. If using Grafana, login with admin/admin"
-    log_info "4. Import dashboard from config/grafana/"
-    log_info ""
-    log_info "For documentation, see: docs/MONITORING.md"
-    log_info ""
+    echo ""
+    log_info "setup complete"
+    log_info "  Prometheus:    http://127.0.0.1:${PROM_PORT}"
+    log_info "  Alertmanager:  http://127.0.0.1:${ALERTMANAGER_PORT}"
+    [[ $INSTALL_GRAFANA -eq 1 ]] && log_info "  Grafana:       http://127.0.0.1:3000 (admin / password in /etc/default/grafana-server)"
+    echo ""
+    log_info "next steps:"
+    log_info "  1. Point the Alertmanager webhooks at your relay: /etc/alertmanager/alertmanager.yml"
+    log_info "     (they currently target ${WEBHOOK_BASE}/neo)"
+    log_info "  2. Edit thresholds in /etc/prometheus/alerts/*.yml, then: curl -X POST http://127.0.0.1:${PROM_PORT}/-/reload"
+    log_info "  3. Run scripts/verify-monitoring.sh"
 }
 
-# Main execution
 main() {
-    log_info "Starting Neo-N3 Production Monitoring Setup"
-    log_info ""
-    
-    # Parse arguments
-    local skip_grafana=false
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --skip-grafana)
-                skip_grafana=true
-                shift
-                ;;
-            --help|-h)
-                echo "Usage: $0 [--skip-grafana]"
-                echo ""
-                echo "Options:"
-                echo "  --skip-grafana    Skip Grafana installation (optional)"
-                exit 0
-                ;;
-            *)
-                log_error "Unknown option: $1"
-                exit 1
-                ;;
-        esac
-    done
-    
-    # Execute setup steps
-    check_prerequisites || exit 1
-    create_directories
-    download_prometheus
-    configure_prometheus
-    download_alertmanager
-    configure_alertmanager
-    create_systemd_services
-    start_services
-    
-    if [ "$skip_grafana" = false ]; then
-        install_grafana || true
-        import_grafana_dashboard || true
+    echo "======================================"
+    echo "Neo N3 monitoring (native systemd)"
+    echo "======================================"
+    check_prerequisites
+    install_prometheus
+    install_alertmanager
+    if [[ $INSTALL_GRAFANA -eq 1 ]]; then
+        install_grafana
     fi
-    
+    start_services
     test_connectivity
     display_next_steps
-    
-    log_info "Monitoring setup completed successfully!"
 }
 
-# Run main
-main "$@"
+main

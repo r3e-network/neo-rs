@@ -48,6 +48,11 @@ pub struct NodeConfig {
     pub diagnostics: Option<DiagnosticsSection>,
     /// Strictly opt-in encrypted-mempool privacy mode configuration.
     pub privacy: Option<PrivacySection>,
+    /// One-shot bootstrap from an NGD data package (see `fast_sync.rs`).
+    pub fast_sync: FastSyncSection,
+    /// One-shot bootstrap from a NeoFS archive container (see
+    /// `neofs_sync.rs`; requires the `neofs-sync` build feature).
+    pub neofs_sync: NeoFsSyncSection,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -211,6 +216,21 @@ pub struct RpcSection {
     pub max_connections: Option<usize>,
     #[serde(alias = "MaxRequestBodySize")]
     pub max_request_body_size: Option<usize>,
+    /// Maximum requests per second per client IP; `0` disables the limiter.
+    /// Unset keeps the RPC server default.
+    #[serde(alias = "MaxRequestsPerSecond")]
+    pub max_requests_per_second: Option<u32>,
+    /// Burst capacity of the per-method limiter; `0` uses
+    /// `max_requests_per_second`. Unset keeps the RPC server default.
+    #[serde(alias = "RateLimitBurst")]
+    pub rate_limit_burst: Option<u32>,
+    /// HTTP requests admitted per peer IP per second before the body is read.
+    /// Unset derives it from `max_requests_per_second`; `0` disables it.
+    #[serde(alias = "AdmissionRequestsPerSecond")]
+    pub admission_requests_per_second: Option<u32>,
+    /// Burst capacity of the admission limiter; unset or `0` derives it.
+    #[serde(alias = "AdmissionBurst")]
+    pub admission_burst: Option<u32>,
     #[serde(alias = "MaxGasInvoke")]
     pub max_gas_invoke: Option<f64>,
     #[serde(alias = "MaxFee")]
@@ -476,6 +496,8 @@ pub struct ConsensusSection {
 pub struct TelemetrySection {
     /// Metrics configuration
     pub metrics: Option<TelemetryMetricsSection>,
+    /// Better Stack log forwarding configuration
+    pub betterstack: Option<BetterStackSection>,
 }
 
 /// Telemetry metrics configuration
@@ -490,6 +512,49 @@ pub struct TelemetryMetricsSection {
     pub bind_address: Option<String>,
 }
 
+/// Better Stack log forwarding configuration (`[telemetry.betterstack]`).
+///
+/// The ingestion source token is deliberately absent from this section: it
+/// is read once at startup from the environment variable named by
+/// `source_token_env`, so no secret ever lands in the profile file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BetterStackSection {
+    /// Enables log forwarding to Better Stack. Off by default.
+    pub enabled: bool,
+    /// Environment variable holding the ingestion source token.
+    pub source_token_env: String,
+    /// Better Stack ingestion endpoint. Override only for mirrors or tests.
+    pub endpoint: String,
+    /// Minimum severity forwarded. The effective level is the intersection
+    /// with the global `logging.level` filter.
+    pub level: String,
+    /// Lines buffered before a flush is forced.
+    pub batch_size: usize,
+    /// Maximum delay before a partial batch is flushed.
+    pub flush_interval_ms: u64,
+    /// Bound of the in-memory line queue; overflow drops lines (counted).
+    pub max_queue: usize,
+    /// Better Stack dashboard URL surfaced in the admin console as a deep
+    /// link when set.
+    pub dashboard_url: Option<String>,
+}
+
+impl Default for BetterStackSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source_token_env: "NEO_BETTERSTACK_TOKEN".to_string(),
+            endpoint: "https://in.logbetterstack.com/".to_string(),
+            level: "info".to_string(),
+            batch_size: 256,
+            flush_interval_ms: 2_000,
+            max_queue: 10_000,
+            dashboard_url: None,
+        }
+    }
+}
+
 /// Mempool configuration section
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -498,4 +563,78 @@ pub struct MempoolSection {
     pub max_transactions: Option<usize>,
     /// Maximum transactions per sender
     pub max_transactions_per_sender: Option<usize>,
+}
+
+/// One-shot chain bootstrap from an NGD data package.
+///
+/// When enabled, the node fetches the NGD sync catalog, picks the smallest
+/// package its local chain can resume from, downloads it with resume + MD5
+/// verification, imports it through the (already accelerated) `.acc`
+/// importer, and then joins the network normally for the tail sync.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FastSyncSection {
+    /// Enables the automatic package bootstrap. Off by default.
+    pub enabled: bool,
+    /// NGD sync catalog URL. Override only for mirrors or testing.
+    pub source_url: String,
+    /// Directory the package archive and extracted `.acc` land in.
+    pub cache_dir: String,
+    /// Keep the package archive after a successful import instead of
+    /// deleting it. The full mainnet package is several GiB.
+    pub keep_package: bool,
+}
+
+impl Default for FastSyncSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source_url: "https://sync.ngd.network/config.json".to_string(),
+            cache_dir: "./data/bootstrap".to_string(),
+            keep_package: false,
+        }
+    }
+}
+
+/// One-shot chain bootstrap from a NeoFS archive container.
+///
+/// When enabled, the node streams the container's block objects into the
+/// regular import path before joining the network: one serialized block per
+/// object, indexed by a numeric attribute and guarded by a container-level
+/// `Magic` attribute (the neo-go blockfetcher container layout). The
+/// network code requires the `neofs-sync` build feature.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NeoFsSyncSection {
+    /// Enables the automatic archive bootstrap. Off by default.
+    pub enabled: bool,
+    /// NeoFS storage node gRPC endpoints, e.g.
+    /// `grpc://node1.frostfs.info:8080`.
+    pub addresses: Vec<String>,
+    /// Base58 container ID holding the block archive objects.
+    pub container_id: String,
+    /// Numeric attribute naming each block's height. The container itself
+    /// must carry the `Magic` attribute with the decimal network magic.
+    pub block_attribute: String,
+    /// Concurrent object downloads. Applied blocks stay strictly ordered.
+    pub workers: usize,
+    /// Objects per SearchV2 page (clamped to the NeoFS maximum of 1000).
+    pub search_page_size: u32,
+    /// Highest block to fetch; 0 fetches the archive tip.
+    pub stop_at: u32,
+}
+
+impl Default for NeoFsSyncSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            addresses: Vec::new(),
+            container_id: String::new(),
+            // neo-go `DefaultBlockAttribute`.
+            block_attribute: "Block".to_string(),
+            workers: 8,
+            search_page_size: 1000,
+            stop_at: 0,
+        }
+    }
 }

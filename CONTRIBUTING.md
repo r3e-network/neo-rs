@@ -38,16 +38,17 @@ Thanks for helping improve the Neo Rust node implementation. This guide will hel
   it selects the pinned toolchain automatically inside the repository. See
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) for the toolchain and lint policy.
 
-- **RocksDB**: Development headers required for storage backend:
+- **C++ toolchain**: the `rocksdb` crate compiles RocksDB from source and links
+  it statically; no system RocksDB is needed.
   ```bash
   # Debian/Ubuntu
-  sudo apt-get install librocksdb-dev
+  sudo apt-get install build-essential clang cmake
 
   # macOS
-  brew install rocksdb
+  xcode-select --install
 
-  # Windows
-  # See https://github.com/rust-rocksdb/rust-rocksdb#windows
+  # Windows: Visual Studio Build Tools with the C++ workload (MSVC).
+  # MinGW is not supported by librocksdb-sys.
   ```
 
 - **Git**: For version control

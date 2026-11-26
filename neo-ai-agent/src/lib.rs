@@ -65,11 +65,11 @@ pub use provider::{
     ProviderError, ProviderKind, RuntimeLimits,
 };
 pub use runtime::{
-    ActionResult, AiAgentRuntime, ChainBlockHash, ChainHost, EvidenceSubmitResult,
-    ExecutionObservation, ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion,
-    ProbeControl, ProbeHost, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
-    QuarantineConfig, QuarantineMetadata, RuntimeHost,
-    TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
+    ActionResult, AiAgentRuntime, AiAgentStatusSnapshot, ChainBlockHash, ChainHost,
+    DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult, ExecutionObservation,
+    ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion, ProbeControl,
+    ProbeHost, ProbeSession, ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig,
+    QuarantineMetadata, RuntimeHost, TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, UnsignedTransaction,
 };
 #[doc(hidden)]

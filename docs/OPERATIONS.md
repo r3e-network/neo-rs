@@ -37,6 +37,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - Shortcut: `neo-node --check-all --config <path>` runs both checks.
 - For bundled configs, `make preflight` runs `--check-all` against MainNet and TestNet samples.
 - For `--import-acc` bootstrap runs, the node defaults to `NEO_ROCKSDB_BATCH_PROFILE=high_throughput` (unless you set `NEO_ROCKSDB_BATCH_PROFILE` explicitly).
+- `--fast-sync` (or `[fast_sync] enabled = true`) bootstraps from NGD data packages automatically — download, MD5 verify, import, acceleration — see [fast-sync.md](fast-sync.md).
 - Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `10000` blocks). Lower values reduce recovery loss window after crashes at the cost of throughput.
 - With `--storage <path>`, each import checkpoint flush now verifies persisted height/hash from a fresh read-only on-disk RocksDB view; import aborts immediately on mismatch.
 - During import progress logs, `local_view_height` is the in-process view and can be ahead of on-disk state between flush checkpoints.
@@ -46,10 +47,9 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - For keys that do not exist at a given root, the parity script treats both remote `unknown storage item` and local missing key as `<none>` and reports parity success.
 - Run storage-parity checks against a quiesced DB (for example after `--import-only` exits). The script now blocks when a live `neo-node` writer is detected on the same storage path; override only for debugging with `NEO_VERIFY_ALLOW_LIVE_DB=1`.
 - When exposing RPC, prefer `--rpc-hardened` with `NEO_RPC_USER/NEO_RPC_PASS` to enforce auth, disable CORS, and keep risky methods disabled.
-- Use `--health-port` (or `NEO_HEALTH_PORT`) to expose a localhost `/healthz` endpoint for liveness.
-- Set `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 20; set 0 to disable) so `/healthz` returns 503 if headers are far ahead of persisted blocks (sync lag).
+- Start with `--health-port` (or `NEO_HEALTH_PORT`) to open the loopback health and metrics listener; the bind is `127.0.0.1` unless `--health-bind`/`NEO_HEALTH_BIND` says otherwise (the node warns on a non-loopback bind — the routes are unauthenticated).
+- `GET /live` is the liveness probe (always `200` while the process runs). `GET /healthz` (aliases `/health`, `/ready`, `/readyz`) is the readiness probe: it returns 503 while the header lag is over `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 300; set 0 to disable). Never use `/healthz` as a restart probe, or a syncing node is recycled.
 - For offline verification, you can open storage in read-only mode with `NEO_STORAGE_READONLY=1` and `--check-storage/--check-all`; the node will not start normally in read-only mode.
-- `/readyz` is available alongside `/healthz` when the health server is enabled (same checks).
 - For continuous state-root parity against official Neo RPC seeds, run:
   `python3 scripts/continuous-stateroot-validation.py --local-config neo_mainnet_node.toml`
 - Override the local RPC explicitly when needed:
@@ -91,15 +91,57 @@ Practical checks and routines for running the `neo-node` daemon in production.
   - auto success: `TEE auto mode: runtime initialized successfully`
 
 ## Monitoring hints
-- Expose node RPC locally and scrape basic liveness via the health probe above.
+- Start the node with `--health-port <port>` (loopback by default): `/live` is the liveness probe, `/healthz` (alias `/readyz`) answers 503 while the header lag is over `NEO_HEALTH_MAX_HEADER_LAG` (default 300), `/metrics` serves the Prometheus exposition.
 - Track:
-  - Block height and header height
-  - Peer counts and connection churn
-  - Mempool size
-  - RocksDB disk usage and IOPS
+  - `neo_block_height` and `neo_header_height` (their difference is the sync lag)
+  - `neo_connections` and `neo_timeouts_total` for peer churn
+  - `neo_mempool_verified` / `neo_mempool_unverified`
+  - `neo_storage_free_bytes` / `neo_storage_total_bytes` for the RocksDB volume
   - Process memory and FD count (`nofile` should allow >= 65535)
-- Use the optional Grafana compose profile (`make compose-monitor` or `docker compose --profile monitoring up -d neo-monitor`) as a starting point; wire in dashboards that show height lag and peer counts.
-- See `docs/MONITORING.md` for signals/alerts to implement.
+- `make compose-monitor` (or `GRAFANA_ADMIN_PASSWORD=... docker compose -f monitoring/docker-compose.yml up -d`) starts the ready-made Prometheus/Alertmanager/Grafana stack in `monitoring/`; it scrapes `host.docker.internal:9090` and provisions five dashboards and the alert rules.
+- See `docs/MONITORING.md` for ports, the alert list and troubleshooting.
+
+## Better Stack log forwarding
+
+Opt-in log shipping to [Better Stack](https://betterstack.com) via `[telemetry.betterstack]`:
+
+```toml
+[telemetry.betterstack]
+enabled = true
+# source_token_env = "NEO_BETTERSTACK_TOKEN"        # default; names the env var
+# endpoint = "https://in.logbetterstack.com/"        # default
+# level = "info"                                     # minimum level forwarded
+# batch_size = 256                                   # lines per POST
+# flush_interval_ms = 2000                           # max latency per batch
+# max_queue = 10000                                  # bounded queue; oldest dropped
+# dashboard_url = "https://logs.betterstack.com/..." # console deep link
+```
+
+- **The source token never lives in the TOML.** Set the environment variable
+  named by `source_token_env` (default `NEO_BETTERSTACK_TOKEN`) in the
+  service unit / container; the node reads it once at startup.
+- **Fail-closed:** with `enabled = true` and the variable missing or blank,
+  the node refuses to boot rather than silently dropping logs. Leave
+  `enabled = false` (the default) on nodes that should not ship logs.
+- Lines are batched as NDJSON and POSTed with
+  `Authorization: Bearer <token>`; the queue is bounded (`max_queue`) and
+  overflow drops the oldest lines and counts them — a stalled sink never
+  blocks node threads.
+- Check live counters (sent/dropped lines, send errors, batches, last
+  success/error) on the admin console **Monitoring** tab or via
+  `GET /api/monitoring`.
+
+## AI agent (diagnostics) operations
+
+- `[diagnostics]` enables the capability-limited diagnostics worker;
+  `observe_only = true` evaluates and audits actions without executing them.
+- The durable hash-chained audit trail lives at `diagnostics.audit_path`
+  (JSONL); its bounded tail is visible on the admin console **AI Agent** tab.
+- The model provider credential is supplied via the environment variable
+  named by `diagnostics.model_provider.credential_env` — never in the profile.
+- `POST /api/ai-agent/diagnose` ("run diagnosis now" in the console) is
+  deterministic — one consensus snapshot export plus stall classification,
+  no model call and no restart — safe to run at any time.
 
 ## Continuous State Root Validation
 Continuous state root validation is handled by the scripts in `scripts/`. The Python validator `scripts/continuous-stateroot-validation.py` continuously compares every local root returned by `getstateroot` to an official Neo RPC snapshot (defaults to `http://seed1.neo.org:10332`) and writes a JSON status file (default `--output /tmp/stateroot-validation.json`) containing `total_compared`, `total_mismatched`, `rate_per_second`, and the last 100 mismatches. Run it with `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:10332 --reference http://seed1.neo.org:10332 --batch 500 --workers 8 --output /tmp/stateroot-validation.json`. The validator will pause when the local node lags, report progress to stdout, and stop automatically if more than 10 mismatches are detected so you can inspect the JSON and log output for the first divergence.

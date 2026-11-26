@@ -3,11 +3,15 @@
 use crate::error::{EnclaveInitError, TeeError, TeeResult};
 #[cfg(feature = "tee-sgx")]
 use crate::sgx::VerifiedSgxEvidence;
+#[cfg(feature = "tee-sgx")]
+use crate::sgx_quote_service::{self, QuoteServiceConfig};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "tee-sgx", test, feature = "tee-sgx-sim"))]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "tee-sgx")]
+use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Enclave configuration
@@ -132,6 +136,25 @@ pub struct InitResult {
     pub hardware_attestation_available: bool,
 }
 
+/// Per-request quote cache bounds (strict hardware mode only).
+///
+/// A small bounded cache of per-request verified quotes. Each entry exists
+/// so a repeated attestation of the same report data (e.g. the fixed privacy
+/// submission literal) does not hit the operator quote service every time;
+/// entries expire so renewed DCAP verification happens periodically.
+#[cfg(feature = "tee-sgx")]
+const QUOTE_CACHE_MAX_ENTRIES: usize = 8;
+#[cfg(feature = "tee-sgx")]
+const QUOTE_CACHE_TTL_SECS: u64 = 60;
+
+/// Cache entry for one verified per-request quote.
+#[cfg(feature = "tee-sgx")]
+struct QuoteCacheEntry {
+    report_data: [u8; 64],
+    evidence: VerifiedSgxEvidence,
+    created: Instant,
+}
+
 /// TEE Enclave runtime
 pub struct TeeEnclave {
     config: EnclaveConfig,
@@ -145,6 +168,10 @@ pub struct TeeEnclave {
     /// Verified SGX quote evidence (strict hardware mode only).
     #[cfg(feature = "tee-sgx")]
     sgx_evidence: RwLock<Option<VerifiedSgxEvidence>>,
+    /// Verified per-request quotes from the operator quote service
+    /// (strict hardware mode only).
+    #[cfg(feature = "tee-sgx")]
+    quote_cache: RwLock<Vec<QuoteCacheEntry>>,
 }
 
 impl TeeEnclave {
@@ -158,6 +185,8 @@ impl TeeEnclave {
             init_error: RwLock::new(None),
             #[cfg(feature = "tee-sgx")]
             sgx_evidence: RwLock::new(None),
+            #[cfg(feature = "tee-sgx")]
+            quote_cache: RwLock::new(Vec::new()),
         }
     }
 
@@ -405,6 +434,140 @@ impl TeeEnclave {
             .ok_or(TeeError::EnclaveNotInitialized)
     }
 
+    /// Obtain hardware-verified SGX evidence for a specific `report_data`.
+    ///
+    /// Order of attempts (all fail closed, none downgrade):
+    /// 1. init-time evidence when its report data already matches (R16);
+    /// 2. an unexpired cached quote verified earlier for this report data;
+    /// 3. the operator quote service handshake (`NEO_TEE_SGX_QUOTE_SERVICE=1`):
+    ///    publish the report data, wait for a fresh quote, then DCAP-verify it
+    ///    and bind its identity to the init-time enclave evidence.
+    ///
+    /// R16 is preserved: a returned evidence always carries hardware-verified
+    /// report data equal to the request — initialization evidence is never
+    /// re-presented as proof of a different request.
+    #[cfg(feature = "tee-sgx")]
+    pub(crate) fn attest_fresh_evidence(
+        &self,
+        report_data: &[u8; 64],
+    ) -> TeeResult<VerifiedSgxEvidence> {
+        let init = self.sgx_evidence().ok_or_else(|| {
+            TeeError::AttestationFailed(
+                "strict SGX mode requires verified initialization evidence before \
+                 per-request attestation"
+                    .to_string(),
+            )
+        })?;
+        if init.report_data == *report_data {
+            return Ok(init);
+        }
+
+        if let Some(cached) = self.cached_quote(report_data) {
+            return Ok(cached);
+        }
+
+        if !sgx_quote_service::enabled_from_env() {
+            return Err(TeeError::AttestationFailed(
+                "per-request SGX attestation requires an operator quote service: \
+                 set NEO_TEE_SGX_QUOTE_SERVICE=1 and run a DCAP quote generator sidecar \
+                 (see docs/tee-sgx-quote-service.md)"
+                    .to_string(),
+            ));
+        }
+
+        let service = QuoteServiceConfig::from_env(&self.config.sealed_data_path);
+        sgx_quote_service::write_quote_request(&service, report_data)?;
+        let previous_quote = self
+            .quote_cache
+            .read()
+            .iter()
+            .find(|entry| entry.report_data == *report_data)
+            .map(|entry| entry.evidence.quote.clone());
+        let quote = sgx_quote_service::poll_for_matching_quote(
+            &service,
+            report_data,
+            previous_quote.as_deref(),
+        )?;
+
+        let evidence = crate::sgx::verify_quote_evidence(
+            &quote,
+            self.config.expected_mrenclave,
+            self.config.expected_mrsigner,
+            self.config.min_isv_svn,
+            self.config.allow_debug_in_production,
+        )?;
+        Self::verify_fresh_quote_identity(&init, &evidence)?;
+
+        let mut cache = self.quote_cache.write();
+        cache.retain(|entry| {
+            entry.report_data != *report_data
+                && entry.created.elapsed().as_secs() < QUOTE_CACHE_TTL_SECS
+        });
+        cache.push(QuoteCacheEntry {
+            report_data: *report_data,
+            evidence: evidence.clone(),
+            created: Instant::now(),
+        });
+        while cache.len() > QUOTE_CACHE_MAX_ENTRIES {
+            cache.remove(0);
+        }
+        drop(cache);
+
+        info!(
+            target: "neo::tee",
+            "verified fresh SGX quote via operator quote service for per-request attestation"
+        );
+
+        Ok(evidence)
+    }
+
+    /// Bind a fresh quote to the enclave identity proven at initialization.
+    ///
+    /// DCAP already proved the quote is authentic; this additionally proves
+    /// it describes the *same enclave* the runtime booted with, so a sidecar
+    /// cannot satisfy requests with quotes for a different (possibly
+    /// lower-security or debug) enclave.
+    #[cfg(feature = "tee-sgx")]
+    fn verify_fresh_quote_identity(
+        init: &VerifiedSgxEvidence,
+        fresh: &VerifiedSgxEvidence,
+    ) -> TeeResult<()> {
+        if fresh.mrenclave != init.mrenclave {
+            return Err(TeeError::mrenclave_mismatch(
+                &init.mrenclave,
+                &fresh.mrenclave,
+            ));
+        }
+        if fresh.mrsigner != init.mrsigner {
+            return Err(TeeError::mrsigner_mismatch(&init.mrsigner, &fresh.mrsigner));
+        }
+        if fresh.isv_prod_id != init.isv_prod_id {
+            return Err(TeeError::AttestationFailed(format!(
+                "fresh SGX quote ISV product ID {} does not match initialized enclave {}",
+                fresh.isv_prod_id, init.isv_prod_id
+            )));
+        }
+        if fresh.isv_svn < init.isv_svn {
+            return Err(TeeError::AttestationFailed(format!(
+                "fresh SGX quote ISV SVN {} is below the initialized enclave SVN {}",
+                fresh.isv_svn, init.isv_svn
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tee-sgx")]
+    fn cached_quote(&self, report_data: &[u8; 64]) -> Option<VerifiedSgxEvidence> {
+        self.quote_cache
+            .read()
+            .iter()
+            .find(|entry| {
+                entry.report_data == *report_data
+                    && entry.created.elapsed().as_secs() < QUOTE_CACHE_TTL_SECS
+            })
+            .map(|entry| entry.evidence.clone())
+    }
+
     /// Increment and return the monotonic counter
     pub fn increment_counter(&self) -> TeeResult<u64> {
         if !self.is_ready() {
@@ -447,6 +610,7 @@ impl TeeEnclave {
         #[cfg(feature = "tee-sgx")]
         {
             *self.sgx_evidence.write() = None;
+            self.quote_cache.write().clear();
         }
 
         *state = EnclaveState::Uninitialized;

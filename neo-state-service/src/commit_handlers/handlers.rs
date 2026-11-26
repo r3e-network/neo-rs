@@ -21,6 +21,7 @@ impl StateServiceCommitHandlers {
             state_root_enabled,
             pending_state_root: Arc::new(Mutex::new(None)),
             pending_root_node: Arc::new(Mutex::new(None)),
+            pending_changes: Arc::new(Mutex::new(None)),
             node_cache: Arc::new(Mutex::new(state_root_enabled.then(|| {
                 Arc::new(GlobalNodeCache::with_capacity(
                     NonZeroUsize::new(STATE_ROOT_NODE_CACHE_CAPACITY)
@@ -172,6 +173,10 @@ impl StateServiceCommitHandlers {
         // adjacent updates can then reuse the path resolved by the previous put.
         // Keys are unique and MPT updates are order-independent for the final root.
         changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        // Share the sorted changes instead of copying them: the trie consumes
+        // them by reference and the committed phase publishes the same buffer.
+        let changes = Arc::new(changes);
+        *self.pending_changes.lock().unwrap() = Some(Arc::clone(&changes));
         let change_extraction = extraction_started.map(|started| started.elapsed());
         let mpt_started = profile_sink.as_ref().map(|_| Instant::now());
         let (root_hash, root_node) =

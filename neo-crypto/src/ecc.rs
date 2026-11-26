@@ -39,6 +39,25 @@ use std::hash::{Hash, Hasher};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+/// Upper bound on the number of distinct validated secp256r1 public keys kept in
+/// [`VALIDATED_P256_POINTS`].
+const VALIDATED_P256_POINT_CAP: usize = 16_384;
+
+/// Compressed secp256r1 encodings that already passed the on-curve check.
+///
+/// Decoding a stored public key (committee candidates, voter targets, account
+/// states) is a pure function of its bytes, so a key seen before can skip the
+/// curve arithmetic. Only positive results are kept, and the set is cleared once
+/// it reaches [`VALIDATED_P256_POINT_CAP`] so that untrusted inputs cannot grow it
+/// without bound.
+static VALIDATED_P256_POINTS: std::sync::OnceLock<
+    parking_lot::RwLock<std::collections::HashSet<Box<[u8]>>>,
+> = std::sync::OnceLock::new();
+
+fn validated_p256_points() -> &'static parking_lot::RwLock<std::collections::HashSet<Box<[u8]>>> {
+    VALIDATED_P256_POINTS.get_or_init(|| parking_lot::RwLock::new(std::collections::HashSet::new()))
+}
+
 /// Supported elliptic curves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ECCurve {
@@ -159,8 +178,12 @@ impl ECPoint {
     pub fn from_bytes_with_curve(curve: ECCurve, data: &[u8]) -> CryptoResult<Self> {
         match curve {
             ECCurve::Secp256r1 => {
+                if let Some(point) = Self::validated_p256_point(data) {
+                    return Ok(point);
+                }
                 let affine = Self::parse_p256_point(data)?;
                 let compressed = affine.to_encoded_point(true);
+                Self::remember_validated_p256_point(compressed.as_bytes());
                 Self::new_unchecked(curve, compressed.as_bytes().to_vec())
             }
             ECCurve::Secp256k1 => {
@@ -430,6 +453,26 @@ impl ECPoint {
         }
     }
 
+    /// Returns the point for a compressed secp256r1 encoding that already passed
+    /// the on-curve check, or `None` when `data` has to be validated.
+    fn validated_p256_point(data: &[u8]) -> Option<Self> {
+        if data.len() != ECCurve::Secp256r1.compressed_size()
+            || !validated_p256_points().read().contains(data)
+        {
+            return None;
+        }
+        Self::new_unchecked(ECCurve::Secp256r1, data.to_vec()).ok()
+    }
+
+    /// Records a compressed secp256r1 encoding that was just validated.
+    fn remember_validated_p256_point(compressed: &[u8]) {
+        let mut validated = validated_p256_points().write();
+        if validated.len() >= VALIDATED_P256_POINT_CAP {
+            validated.clear();
+        }
+        validated.insert(compressed.to_vec().into_boxed_slice());
+    }
+
     fn parse_p256_point(data: &[u8]) -> CryptoResult<P256AffinePoint> {
         if data.len() != ECCurve::Secp256r1.compressed_size()
             && data.len() != ECCurve::Secp256r1.uncompressed_size()
@@ -520,6 +563,31 @@ impl PartialOrd for ECPoint {
 //
 // For robustness/determinism in Rust, we define an order across curves by comparing
 // the curve first, then applying the C# ordering within the curve.
+//
+// Both short-Weierstrass curves are stored compressed (`0x02|0x03 || X`). That
+// form settles every comparison with distinct X (big-endian bytes) and every
+// comparison of a point with itself, without a scalar decomposition. Equal X
+// with different tags is the pair (x, y) and (x, p - y): the compressed form
+// carries only the parity of Y, not its magnitude, so that case returns `None`
+// and the decompressing path decides. Sorting validators and candidates does
+// thousands of these comparisons per block and the equal-X pair almost never
+// occurs.
+fn compare_compressed_short_weierstrass(left: &[u8], right: &[u8]) -> Option<Ordering> {
+    if left.len() != 33 || right.len() != 33 {
+        return None;
+    }
+    let (left_tag, left_x) = left.split_first()?;
+    let (right_tag, right_x) = right.split_first()?;
+    if !matches!((*left_tag, *right_tag), (0x02..=0x03, 0x02..=0x03)) {
+        return None;
+    }
+    match left_x.cmp(right_x) {
+        Ordering::Equal if left_tag == right_tag => Some(Ordering::Equal),
+        Ordering::Equal => None,
+        ordering => Some(ordering),
+    }
+}
+
 impl Ord for ECPoint {
     fn cmp(&self, other: &Self) -> Ordering {
         match self.curve.cmp(&other.curve) {
@@ -536,6 +604,11 @@ impl Ord for ECPoint {
 
         match self.curve {
             ECCurve::Secp256r1 => {
+                if let Some(ordering) =
+                    compare_compressed_short_weierstrass(&self.data, &other.data)
+                {
+                    return ordering;
+                }
                 let left = Self::parse_p256_point(&self.data)
                     .expect("validated secp256r1 points must remain parseable");
                 let right = Self::parse_p256_point(&other.data)
@@ -556,6 +629,11 @@ impl Ord for ECPoint {
                 left_y.cmp(right_y)
             }
             ECCurve::Secp256k1 => {
+                if let Some(ordering) =
+                    compare_compressed_short_weierstrass(&self.data, &other.data)
+                {
+                    return ordering;
+                }
                 let left = Self::parse_k256_point(&self.data)
                     .expect("validated secp256k1 points must remain parseable");
                 let right = Self::parse_k256_point(&other.data)
@@ -730,6 +808,79 @@ mod tests {
         assert_eq!(ECCurve::Ed25519.uncompressed_size(), 32);
     }
 
+    static VALIDATED_P256_POINTS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
+    fn validated_p256_point_is_reused_and_matches_the_decoded_form() {
+        let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
+        validated_p256_points().write().clear();
+        let signing_key = p256_signing_key();
+        let affine = *signing_key.verifying_key().as_affine();
+        let uncompressed = affine.to_encoded_point(false);
+        let compressed = affine.to_encoded_point(true);
+
+        // The first decode validates the uncompressed form and stores its
+        // compressed encoding.
+        let first = ECPoint::new(ECCurve::Secp256r1, uncompressed.as_bytes().to_vec()).unwrap();
+        assert_eq!(first.as_bytes(), compressed.as_bytes());
+        assert!(
+            validated_p256_points()
+                .read()
+                .contains(compressed.as_bytes())
+        );
+
+        // Both input forms now take the remembered path and decode identically.
+        for raw in [
+            uncompressed.as_bytes().to_vec(),
+            compressed.as_bytes().to_vec(),
+        ] {
+            let point = ECPoint::new(ECCurve::Secp256r1, raw).unwrap();
+            assert_eq!(point, first);
+            assert_eq!(point.as_bytes(), compressed.as_bytes());
+            assert!(point.is_on_curve());
+        }
+    }
+
+    #[test]
+    fn invalid_p256_points_are_never_remembered() {
+        let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
+        validated_p256_points().write().clear();
+        let valid = p256_signing_key()
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        // The tag is kept but X is replaced by a value with no curve point.
+        let mut invalid = valid.clone();
+        invalid[1..].fill(0xFF);
+
+        assert!(ECPoint::new(ECCurve::Secp256r1, invalid.clone()).is_err());
+        assert!(ECPoint::new(ECCurve::Secp256r1, invalid.clone()).is_err());
+        assert!(!validated_p256_points().read().contains(invalid.as_slice()));
+
+        let mut bad_tag = valid.clone();
+        bad_tag[0] = 0x04;
+        assert!(ECPoint::new(ECCurve::Secp256r1, bad_tag.clone()).is_err());
+        assert!(!validated_p256_points().read().contains(bad_tag.as_slice()));
+    }
+
+    #[test]
+    fn validated_p256_point_set_stays_bounded() {
+        let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
+        validated_p256_points().write().clear();
+        let mut bytes = [0u8; 32];
+        for scalar_value in 1..=(VALIDATED_P256_POINT_CAP as u32 + 3) {
+            bytes[28..].copy_from_slice(&scalar_value.to_be_bytes());
+            let compressed = P256SigningKey::from_bytes(&p256::FieldBytes::from(bytes))
+                .unwrap()
+                .verifying_key()
+                .to_encoded_point(true);
+            let point = ECPoint::new(ECCurve::Secp256r1, compressed.as_bytes().to_vec()).unwrap();
+            assert_eq!(point.as_bytes(), compressed.as_bytes());
+            assert!(validated_p256_points().read().len() <= VALIDATED_P256_POINT_CAP);
+        }
+    }
+
     #[test]
     fn test_ec_point_creation() {
         let signing_key = p256_signing_key();
@@ -820,6 +971,78 @@ mod tests {
         assert_eq!(
             point1.cmp(&point2),
             point1.as_bytes().cmp(point2.as_bytes())
+        );
+    }
+
+    #[test]
+    fn test_ec_point_ordering_matches_x_then_y_for_negated_pairs() {
+        // Every pair (x, y) and (x, p - y) shares X and differs only in the tag,
+        // which is the one case the compressed form cannot order on its own.
+        let mut points = Vec::new();
+        for scalar_value in 1..=40u8 {
+            let signing_key =
+                P256SigningKey::from_bytes(&p256::FieldBytes::from(scalar(scalar_value))).unwrap();
+            let affine = *signing_key.verifying_key().as_affine();
+            for candidate in [affine, -affine] {
+                let uncompressed = candidate.to_encoded_point(false);
+                let raw = uncompressed.as_bytes().to_vec();
+                let point = ECPoint::new(ECCurve::Secp256r1, raw.clone()).unwrap();
+                points.push((point, raw));
+            }
+        }
+        assert!(points.windows(2).any(|pair| {
+            pair[0].1[1..33] == pair[1].1[1..33] && pair[0].0.cmp(&pair[1].0) != Ordering::Equal
+        }));
+
+        for (left, left_raw) in &points {
+            for (right, right_raw) in &points {
+                let reference = left_raw[1..33]
+                    .cmp(&right_raw[1..33])
+                    .then_with(|| left_raw[33..65].cmp(&right_raw[33..65]));
+                assert_eq!(left.cmp(right), reference, "{left:?} vs {right:?}");
+            }
+        }
+
+        let infinity = ECPoint::infinity(ECCurve::Secp256r1);
+        assert_eq!(infinity.cmp(&points[0].0), Ordering::Less);
+        assert_eq!(infinity.cmp(&infinity), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_compressed_ordering_defers_what_it_cannot_decide() {
+        let key = |value: u8| {
+            P256SigningKey::from_bytes(&p256::FieldBytes::from(scalar(value)))
+                .unwrap()
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .to_vec()
+        };
+        let first = key(1);
+        let second = key(2);
+        let negated = {
+            let mut bytes = first.clone();
+            bytes[0] ^= 0x01;
+            bytes
+        };
+
+        assert_eq!(
+            compare_compressed_short_weierstrass(&first, &second),
+            Some(first[1..].cmp(&second[1..]))
+        );
+        assert_eq!(
+            compare_compressed_short_weierstrass(&first, &first),
+            Some(Ordering::Equal)
+        );
+        // Same X, different parity: only the decompressing comparison knows Y.
+        assert_eq!(compare_compressed_short_weierstrass(&first, &negated), None);
+        // Infinity and non-canonical storage forms are never decided here.
+        assert_eq!(compare_compressed_short_weierstrass(&[0x00], &[0x00]), None);
+        let mut uncompressed_prefix = first.clone();
+        uncompressed_prefix[0] = 0x04;
+        assert_eq!(
+            compare_compressed_short_weierstrass(&uncompressed_prefix, &first),
+            None
         );
     }
 

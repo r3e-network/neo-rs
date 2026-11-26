@@ -1,5 +1,6 @@
-version: '3.8'
-
+# Node only. Metrics are served on host loopback at ${NEO_HEALTH_PORT:-9090}
+# (`/live`, `/healthz`, `/metrics`); run monitoring/docker-compose.yml next to
+# it for Prometheus, Alertmanager and Grafana.
 services:
   neo-node:
     build:
@@ -11,18 +12,22 @@ services:
     container_name: neo-rust-node
     restart: unless-stopped
     
-    # Port mappings for both networks
+    # Port mappings for both networks. RPC is unauthenticated unless credentials
+    # are configured, so it is published on host loopback; set NEO_RPC_BIND to
+    # 0.0.0.0 only in front of a reverse proxy that adds authentication.
     ports:
       # TestNet P2P
       - "20333:20333"
       # TestNet RPC
-      - "20332:20332"
+      - "${NEO_RPC_BIND:-127.0.0.1}:20332:20332"
       # MainNet P2P (when using mainnet)
       - "10333:10333"
       # MainNet RPC (when using mainnet)
-      - "10332:10332"
-      # Health/metrics port (if enabled via NEO_HEALTH_PORT)
-      - "${NEO_HEALTH_PORT:-8080}:${NEO_HEALTH_PORT:-8080}"
+      - "${NEO_RPC_BIND:-127.0.0.1}:10332:10332"
+      # Health and metrics listener (`/live`, `/healthz`, `/metrics`). Published on
+      # host loopback only: the routes are unauthenticated. Inside the compose
+      # network it is reachable as neo-node:9090.
+      - "127.0.0.1:${NEO_HEALTH_PORT:-9090}:${NEO_HEALTH_PORT:-9090}"
     
     # Volume mounts for persistence
     volumes:
@@ -42,21 +47,25 @@ services:
       - NEO_PLUGINS_DIR=${NEO_PLUGINS_DIR:-/data/Plugins}
       - NEO_RPC_PORT=${NEO_RPC_PORT:-}
       - NEO_LISTEN_PORT=${NEO_LISTEN_PORT:-}
-      - NEO_HEALTH_PORT=${NEO_HEALTH_PORT:-}
-      - NEO_HEALTH_MAX_HEADER_LAG=${NEO_HEALTH_MAX_HEADER_LAG:-20}
+      # 0.0.0.0 inside the container so other services on the compose network can
+      # scrape it; the port mapping above keeps it off the host's interfaces.
+      - NEO_HEALTH_BIND=${NEO_HEALTH_BIND:-0.0.0.0}
+      - NEO_HEALTH_PORT=${NEO_HEALTH_PORT:-9090}
+      # Header lag at which /healthz answers 503 (the node's own default is 300).
+      - NEO_HEALTH_MAX_HEADER_LAG=${NEO_HEALTH_MAX_HEADER_LAG:-300}
       - RUST_LOG=${RUST_LOG:-info}
       # Optional: RPC credentials
       - NEO_RPC_USER=${NEO_RPC_USER:-}
       - NEO_RPC_PASS=${NEO_RPC_PASS:-}
     
-    # Health check using JSON-RPC getversion
+    # Liveness of the health listener; /healthz on the same port is readiness.
     healthcheck:
       test:
         [
           "CMD",
           "/bin/sh",
           "-c",
-          "port_file=/tmp/neo_rpc_port; if [ -f \"$port_file\" ]; then port=$(cat \"$port_file\"); else port=${NEO_RPC_PORT:-}; fi; if [ -z \"$port\" ]; then port=20332; case \"${NEO_NETWORK:-testnet}\" in [Mm]ain*) port=10332 ;; esac; fi; curl -sf -X POST -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getversion\",\"params\":[]}' http://127.0.0.1:$${port}",
+          "curl -fsS http://127.0.0.1:$${NEO_HEALTH_PORT:-9090}/live",
         ]
       interval: 30s
       timeout: 10s
@@ -112,66 +121,10 @@ services:
         labels: "service,environment"
         env: "NEO_NETWORK"
 
-  # Optional: Prometheus for metrics collection
-  prometheus:
-    image: prom/prometheus:latest
-    container_name: neo-prometheus
-    restart: unless-stopped
-    profiles:
-      - monitoring
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--storage.tsdb.retention.time=15d'
-      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
-      - '--web.console.templates=/usr/share/prometheus/consoles'
-      - '--web.enable-lifecycle'
-    networks:
-      - neo-network
-    depends_on:
-      - neo-node
-
-  # Optional: Grafana dashboard
-  neo-monitor:
-    image: grafana/grafana:latest
-    container_name: neo-monitor
-    restart: unless-stopped
-    profiles:
-      - monitoring
-    ports:
-      - "3000:3000"
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ./config/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
-      - ./config/grafana/datasources:/etc/grafana/provisioning/datasources:ro
-    environment:
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
-      - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3000}
-      - GF_AUTH_ANONYMOUS_ENABLED=false
-    networks:
-      - neo-network
-    depends_on:
-      - prometheus
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
 volumes:
   neo-data:
     driver: local
   neo-logs:
-    driver: local
-  prometheus-data:
-    driver: local
-  grafana-data:
     driver: local
 
 networks:

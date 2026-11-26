@@ -325,6 +325,34 @@ impl NodeConfig {
         load_dbft_plugin_settings(protocol_settings.network)
     }
 
+    /// Why an authenticated RPC server cannot be started with the configured
+    /// credentials, or `None` when they are usable. Startup and `--check-config`
+    /// both report it, so a template is rejected before any port is opened.
+    pub(crate) fn rpc_auth_problem(&self) -> Option<String> {
+        if !self.rpc.auth_enabled {
+            return None;
+        }
+        let credential = |value: &Option<zeroize::Zeroizing<String>>| -> String {
+            value
+                .as_deref()
+                .map_or_else(String::new, |secret| secret.trim().to_string())
+        };
+        let user = credential(&self.rpc.rpc_user);
+        let password = credential(&self.rpc.rpc_pass);
+        if user.is_empty() || password.is_empty() {
+            return Some("rpc.auth_enabled requires non-blank rpc_user and rpc_pass".into());
+        }
+        // The deployment templates ship this placeholder; starting with it would
+        // expose an authenticated endpoint under a publicly known login.
+        if password.eq_ignore_ascii_case("change_me") {
+            return Some(
+                "rpc.rpc_pass is still the template placeholder CHANGE_ME; set a real credential "
+                    .into(),
+            );
+        }
+        None
+    }
+
     /// Writes the RPC server configuration JSON consumed by the RpcServer plugin.
     pub fn write_rpc_server_plugin_config(
         &self,
@@ -334,19 +362,8 @@ impl NodeConfig {
             return Ok(None);
         }
 
-        if self.rpc.auth_enabled
-            && (self
-                .rpc
-                .rpc_user
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-                || self
-                    .rpc
-                    .rpc_pass
-                    .as_deref()
-                    .is_none_or(|value| value.trim().is_empty()))
-        {
-            bail!("rpc.auth_enabled requires non-blank rpc_user and rpc_pass");
+        if let Some(problem) = self.rpc_auth_problem() {
+            bail!("{problem}");
         }
 
         let config_dir = config_directory();
@@ -430,6 +447,20 @@ impl NodeConfig {
         );
         if let Some(body_size) = self.rpc.max_request_body_size {
             server.insert("max_request_body_size".into(), json!(body_size));
+        }
+        // Forwarded only when set so the RPC server keeps its own defaults.
+        for (key, value) in [
+            ("max_requests_per_second", self.rpc.max_requests_per_second),
+            ("rate_limit_burst", self.rpc.rate_limit_burst),
+            (
+                "admission_requests_per_second",
+                self.rpc.admission_requests_per_second,
+            ),
+            ("admission_burst", self.rpc.admission_burst),
+        ] {
+            if let Some(value) = value {
+                server.insert(key.into(), json!(value));
+            }
         }
         if let Some(max_gas) = self.rpc.max_gas_invoke {
             let rounded = max_gas.round().max(0.0) as i64;

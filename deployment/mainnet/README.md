@@ -21,7 +21,8 @@ cargo build --profile production --features "full" --package neo-node --target x
 ## Configuration Highlights
 - **RPC**: localhost:10332 (authentication required)
 - **P2P**: 0.0.0.0:10333
-- **Metrics**: localhost:9090
+- **Metrics**: `http://127.0.0.1:9090/metrics` (`[telemetry.metrics]`)
+- **Health**: `http://127.0.0.1:8080/live` (liveness), `/healthz` (readiness; `--health-port 8080` in the service unit)
 - **Data**: /opt/neo-node/data/mainnet
 - **Logs**: /opt/neo-node/logs/
 
@@ -31,14 +32,16 @@ cargo build --profile production --features "full" --package neo-node --target x
 - [x] Rate limiting: 100 req/s
 - [x] Wallet methods disabled
 - [x] Debug symbols stripped
+- [x] Liveness (`/live`) and readiness (`/healthz`) probes on loopback port 8080
 - [ ] Configure firewall (allow 10333, block 10332 externally)
 - [ ] Set file permissions (700 for data, 600 for config)
 - [ ] Run as non-root user (neo:neo)
 - [ ] Enable systemd hardening
 
 ## Monitoring
-- **Prometheus**: http://localhost:9090
-- **Grafana Dashboard**: Import `monitoring/neo-node-dashboard.json`
+- **Node metrics**: `http://127.0.0.1:9090/metrics` (loopback only)
+- **Docker deployment**: `docker compose up -d` starts Prometheus (`127.0.0.1:9091`), Alertmanager (`127.0.0.1:9093`) and Grafana (`127.0.0.1:3000`) with `monitoring/neo-node-dashboard.json` and `monitoring/alerts.yml` provisioned. Set `GRAFANA_ADMIN_PASSWORD` in `.env` first.
+- **Native deployment**: point a Prometheus at `127.0.0.1:9090`, or use the stack in `monitoring/` at the repository root (see `docs/MONITORING.md`).
 - **Health Check**: `./scripts/healthcheck.sh`
 - **Logs**: `journalctl -u neo-node -f`
 

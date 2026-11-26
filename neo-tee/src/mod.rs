@@ -14,6 +14,12 @@
 //! This is NOT hardware-enforced execution and NOT hardware-backed
 //! anti-rollback — deployments must not represent it as such.
 //!
+//! Per-request fresh quotes cannot be minted in-process (EREPORT is
+//! enclave-only and no enclave binary ships in this crate): strict mode
+//! delegates generation to an operator-side DCAP quote generator through the
+//! opt-in `NEO_TEE_SGX_QUOTE_SERVICE=1` handshake and fully re-verifies every
+//! returned quote; see `docs/tee-sgx-quote-service.md`.
+//!
 //! # Features
 //!
 //! `integration` is enabled by default; every SGX-related feature is off, so a
@@ -69,6 +75,8 @@ pub mod mempool;
 pub mod runtime;
 #[cfg(feature = "tee-sgx")]
 pub(crate) mod sgx;
+#[cfg(feature = "tee-sgx")]
+pub(crate) mod sgx_quote_service;
 pub mod wallet;
 #[cfg(feature = "integration")]
 pub mod wallet_adapter;

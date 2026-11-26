@@ -8,19 +8,48 @@
 //! 3. masked secret placeholders are never written back,
 //! 4. the full document is validated by the embedder's loader before write,
 //! 5. the previous file is kept as `<profile>.bak` and the new file is
-//!    written atomically (temp file + rename).
+//!    written atomically (temp file + rename), both with the profile's own
+//!    permission bits so the copies are never more readable than the original.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Placeholder shown for secret values; never accepted as a write value.
 pub const SECRET_MASK: &str = "********";
 
+/// Key fragments that always denote a secret value.
+const SECRET_FRAGMENTS: &[&str] = &[
+    "pass",
+    "secret",
+    "token",
+    "credential",
+    "private",
+    "mnemonic",
+    "api_key",
+    "access_key",
+    "signing_key",
+    "key_hex",
+    "epoch_key",
+];
+
+/// Whole key words that denote key material unless the key says it is public.
+const SECRET_WORDS: &[&str] = &["key", "wif"];
+
 /// Returns `true` when a key name denotes a secret that must be masked.
 fn is_secret_key(key: &str) -> bool {
     let lowered = key.to_lowercase();
-    ["pass", "secret", "token", "credential"]
+    if SECRET_FRAGMENTS
         .iter()
         .any(|fragment| lowered.contains(fragment))
+    {
+        return true;
+    }
+    // Bare `key`/`wif` words (e.g. `hsm_key`) are secrets too, but plurals
+    // such as `max_scan_keys` are limits and anything `public` is not.
+    !lowered.contains("public")
+        && lowered
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| SECRET_WORDS.contains(&word))
 }
 
 /// One requested edit: `table.key` set to a JSON scalar (or array of
@@ -67,6 +96,10 @@ pub fn load_config_view(path: &Path) -> Result<ConfigView, String> {
         .parse()
         .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
 
+    // Mask first, at every depth, so both the raw text and the descriptors
+    // below are derived from already-redacted values.
+    mask_table(document.as_table_mut());
+
     let mut tree = serde_json::Map::new();
     for (name, item) in document.as_table_mut().iter_mut() {
         let Some(table) = item.as_table_mut() else {
@@ -76,11 +109,6 @@ pub fn load_config_view(path: &Path) -> Result<ConfigView, String> {
         for (key, value) in table.iter_mut() {
             if let Some(value) = value.as_value_mut() {
                 let masked = is_secret_key(key.get());
-                if masked {
-                    let decor = value.decor().clone();
-                    *value = toml_edit::Value::from(SECRET_MASK);
-                    *value.decor_mut() = decor;
-                }
                 section.insert(key.to_string(), describe_value(value, masked));
             }
         }
@@ -91,6 +119,37 @@ pub fn load_config_view(path: &Path) -> Result<ConfigView, String> {
         tree,
         raw_masked: document.to_string(),
     })
+}
+
+/// Replaces every secret value under `table` with [`SECRET_MASK`],
+/// descending into nested tables, arrays of tables, and inline tables.
+fn mask_table(table: &mut toml_edit::Table) {
+    for (key, item) in table.iter_mut() {
+        match item {
+            toml_edit::Item::Value(value) => mask_value(key.get(), value),
+            toml_edit::Item::Table(nested) => mask_table(nested),
+            toml_edit::Item::ArrayOfTables(array) => {
+                for nested in array.iter_mut() {
+                    mask_table(nested);
+                }
+            }
+            toml_edit::Item::None => {}
+        }
+    }
+}
+
+fn mask_value(key: &str, value: &mut toml_edit::Value) {
+    if !is_secret_key(key) {
+        if let toml_edit::Value::InlineTable(table) = value {
+            for (nested_key, nested) in table.iter_mut() {
+                mask_value(nested_key.get(), nested);
+            }
+        }
+        return;
+    }
+    let decor = value.decor().clone();
+    *value = toml_edit::Value::from(SECRET_MASK);
+    *value.decor_mut() = decor;
 }
 
 /// Builds the per-key descriptor consumed by the UI.
@@ -227,8 +286,29 @@ pub fn apply_config_changes(
     }
 
     let updated = document.to_string();
+    let mut report = persist_document(path, &original, &updated, validator)?;
+    report.applied = applied;
+    Ok(report)
+}
+
+/// Validates, backs up, and atomically replaces the profile.
+///
+/// Shared by the console's own edit path and by embedder operator actions
+/// (wallet wiring, credential rotation) that modify the document directly.
+/// `original` is the pre-edit text kept as `<profile>.bak`.
+///
+/// # Errors
+///
+/// Returns an error string when validation or any I/O step fails; the file on
+/// disk is unchanged in that case.
+pub fn persist_document(
+    path: &Path,
+    original: &str,
+    updated: &str,
+    validator: Option<&crate::state::ConfigValidator>,
+) -> Result<ApplyReport, String> {
     if let Some(validator) = validator
-        && let Err(message) = validator(&updated)
+        && let Err(message) = validator(updated)
     {
         return Err(format!(
             "configuration rejected by the node loader: {message}"
@@ -237,40 +317,96 @@ pub fn apply_config_changes(
 
     // Backup, then atomic replace: write a temp file in the same directory
     // and rename over the profile. `std::fs::rename` replaces existing
-    // destinations on both Unix and Windows.
+    // destinations on both Unix and Windows. Both copies carry the secrets
+    // of the profile, so they inherit its permission bits.
+    let mode = profile_mode(path);
     let backup = backup_path(path);
-    std::fs::write(&backup, &original)
+    write_like_profile(&backup, original, mode)
         .map_err(|err| format!("failed to write backup {}: {err}", backup.display()))?;
     let temp = sibling_temp_path(path);
-    std::fs::write(&temp, &updated)
+    write_like_profile(&temp, updated, mode)
         .map_err(|err| format!("failed to write {}: {err}", temp.display()))?;
-    std::fs::rename(&temp, path)
-        .map_err(|err| format!("failed to replace {}: {err}", path.display()))?;
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("failed to replace {}: {err}", path.display()));
+    }
 
     tracing::info!(
         target: "neo::admin",
         profile = %path.display(),
-        applied = applied.len(),
         "node profile updated via admin console"
     );
 
     Ok(ApplyReport {
-        applied,
+        applied: Vec::new(),
         backup: backup.display().to_string(),
         restart_required: true,
     })
 }
 
-fn backup_path(path: &Path) -> std::path::PathBuf {
+fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".bak");
     path.with_file_name(name)
 }
 
-fn sibling_temp_path(path: &Path) -> std::path::PathBuf {
+fn sibling_temp_path(path: &Path) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    // Unique per process and per write: a second in-flight edit must not
+    // truncate the temp file the first one is about to rename into place.
+    let suffix = format!(
+        ".{}.{}.admin-tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".admin-tmp");
+    name.push(&suffix);
     path.with_file_name(name)
+}
+
+/// Permission bits of the profile, used for its backup and temp copies.
+#[cfg(unix)]
+fn profile_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn profile_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Writes `text` to `target` with the profile's permission bits.
+///
+/// On Unix the file is created with those bits (owner-only when they cannot
+/// be read) instead of the process umask, and a pre-existing file with a
+/// wider mode is narrowed back.
+fn write_like_profile(target: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode.unwrap_or(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = options.open(target)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            target,
+            std::fs::Permissions::from_mode(mode.unwrap_or(0o600)),
+        )?;
+    }
+    Ok(())
 }
 
 fn toml_kind(value: &toml_edit::Value) -> &'static str {
@@ -535,5 +671,149 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("reread");
         assert!(text.contains("# operator note"));
         assert!(text.contains("# inline note"));
+    }
+
+    #[test]
+    fn nested_tables_and_extended_secret_names_are_masked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_profile(
+            dir.path(),
+            concat!(
+                "[privacy]\ncommittee_epoch_key_hex = \"deadbeef\"\n",
+                "[oracle]\nenabled = true\n[oracle.storage]\naccess_key = \"ak\"\npublic_key = \"pk\"\n",
+                "[[oracle.feeds]]\nname = \"n\"\napi_key = \"sk\"\n",
+                "[rpc]\nserver_private_key_path = \"/keys/rpc.pem\"\n",
+                "max_scan_keys = 7\nseed_list = [\"seed1\"]\nbearer_signature_key = \"sig\"\n",
+            ),
+        );
+
+        let view = load_config_view(&path).expect("view");
+        for secret in ["deadbeef", "\"ak\"", "\"sk\"", "/keys/rpc.pem", "\"sig\""] {
+            assert!(!view.raw_masked.contains(secret), "raw view leaks {secret}");
+        }
+        assert!(
+            view.raw_masked
+                .contains("committee_epoch_key_hex = \"********\"")
+        );
+        assert!(view.raw_masked.contains("access_key = \"********\""));
+        assert!(view.raw_masked.contains("api_key = \"********\""));
+        // Limits, public values, and plain host lists stay readable.
+        for visible in [
+            "public_key = \"pk\"",
+            "max_scan_keys = 7",
+            "seed_list = [\"seed1\"]",
+            "enabled = true",
+            "name = \"n\"",
+        ] {
+            assert!(view.raw_masked.contains(visible), "over-masked: {visible}");
+        }
+        for (table, key) in [
+            ("privacy", "committee_epoch_key_hex"),
+            ("rpc", "server_private_key_path"),
+            ("rpc", "bearer_signature_key"),
+        ] {
+            assert_eq!(view.tree[table][key]["masked"], true, "{table}.{key}");
+            assert_eq!(view.tree[table][key]["value"], SECRET_MASK);
+        }
+        assert_eq!(view.tree["rpc"]["max_scan_keys"]["masked"], false);
+        assert_eq!(view.tree["rpc"]["max_scan_keys"]["value"], 7);
+    }
+
+    #[test]
+    fn apply_refuses_the_masked_placeholder_for_extended_secret_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_profile(
+            dir.path(),
+            "[privacy]\ncommittee_epoch_key_hex = \"deadbeef\"\n",
+        );
+
+        let err = apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: "privacy".into(),
+                key: "committee_epoch_key_hex".into(),
+                value: serde_json::json!(SECRET_MASK),
+            }],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("masked placeholder"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("deadbeef"));
+    }
+
+    #[test]
+    fn apply_leaves_no_temp_file_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_profile(dir.path(), "[rpc]\nport = 10332\n");
+
+        let report = apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: "rpc".into(),
+                key: "port".into(),
+                value: serde_json::json!(20332),
+            }],
+            None,
+        )
+        .expect("apply");
+
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        entries.sort();
+        let mut expected = vec![path.clone(), PathBuf::from(&report.backup)];
+        expected.sort();
+        assert_eq!(entries, expected, "only the profile and its backup remain");
+
+        // Distinct temp names per write: concurrent edits cannot truncate
+        // each other's staging file.
+        assert_ne!(sibling_temp_path(&path), sibling_temp_path(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_keeps_the_profile_mode_on_backup_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_profile(dir.path(), "[rpc]\nrpc_pass = \"hunter2\"\nport = 10332\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod profile");
+        // A backup left by an older release may still be world-readable.
+        let stale_backup = backup_path(&path);
+        std::fs::write(&stale_backup, "stale").expect("stale backup");
+        std::fs::set_permissions(&stale_backup, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod stale backup");
+
+        let report = apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: "rpc".into(),
+                key: "port".into(),
+                value: serde_json::json!(20332),
+            }],
+            None,
+        )
+        .expect("apply");
+
+        let mode = |file: &Path| {
+            std::fs::metadata(file)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&path), 0o600, "replacement widened the profile");
+        assert_eq!(
+            mode(Path::new(&report.backup)),
+            0o600,
+            "backup must not be more readable than the profile"
+        );
+        assert!(
+            std::fs::read_to_string(&report.backup)
+                .unwrap()
+                .contains("hunter2"),
+            "backup holds the secret and therefore needs the narrow mode"
+        );
     }
 }

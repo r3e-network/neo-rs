@@ -257,7 +257,9 @@ impl SignerProvider for WalletSignerProvider {
     }
 }
 
-fn validate_service_config(config: &SignerServiceSection) -> Result<()> {
+pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<()> {
+    // Also exercised by the admin console before persisting a generated
+    // `[signer_service]` section, so the profile cannot become unbootable.
     if config.state_path.trim().is_empty()
         || config.policy_version.trim().is_empty()
         || config.request_timeout_ms == 0

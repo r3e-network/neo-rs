@@ -99,4 +99,13 @@ where
     fn get(&self, key: &TKey) -> Option<TValue> {
         self.try_get(key)
     }
+
+    /// Stable identity of the backing store.
+    ///
+    /// Two views over the same store return the same value; `0` means the
+    /// identity is unknown (in-memory caches, test doubles). Only memoization
+    /// across calls should rely on it, and only after re-checking state.
+    fn store_token(&self) -> usize {
+        0
+    }
 }

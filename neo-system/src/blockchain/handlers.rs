@@ -3,49 +3,7 @@
 //
 
 use super::*;
-use neo_ledger::HeaderCache;
-use neo_protocol::execution::BlockHeader;
-
-/// Verifies a block header against the header cache or store.
-///
-/// This function implements the complete header verification logic used during
-/// block header synchronization. It validates:
-/// - Self-consistency (primary index within bounds)
-/// - Continuity (correct index, prev_hash, and timestamp against the previous header)
-/// - Witness verification (cryptographic signature validation against next_consensus)
-///
-/// The verification first attempts to use the cached previous header for efficiency.
-/// If the header cache is empty, it falls back to full verification against the store.
-///
-/// # Reference
-/// C# implementation: neo/Blockchain.cs `Header.Verify()` delegation path
-///
-/// # Arguments
-/// * `header` - The execution block header to verify
-/// * `settings` - Protocol settings (validator count, timing rules)
-/// * `store_cache` - Store snapshot for reading previous blocks
-/// * `header_cache` - Header cache holding recently synchronized headers
-///
-/// # Returns
-/// `true` if the header passes all validation checks, `false` otherwise.
-fn verify_header_with_cache(
-    header: &BlockHeader,
-    settings: &ProtocolSettings,
-    store_cache: &StoreCache,
-    header_cache: &HeaderCache,
-) -> bool {
-    // Convert execution BlockHeader to payload Header for neo-ledger validation
-    let payload_header =
-        neo_protocol::execution::conversions::convert_ledger_header(header.clone());
-
-    // Use neo_ledger's comprehensive header verification with cache support
-    // This handles:
-    // 1. Self-validation (primary index bounds check)
-    // 2. Validation against previous header (index, prev_hash, timestamp progression)
-    // 3. Witness verification (cryptographic signature against next_consensus script hash)
-    // 4. Automatic fallback to store-based verification when cache is empty
-    neo_ledger::verify_header_with_cache(&payload_header, settings, store_cache, header_cache)
-}
+use rayon::prelude::*;
 
 impl Blockchain {
     fn has_header_backlog(&self, context: &NeoSystemContext) -> bool {
@@ -116,6 +74,12 @@ impl Blockchain {
     }
 
     pub(super) async fn handle_persist_completed(&self, persist: PersistCompleted) {
+        let started = std::time::Instant::now();
+        self.complete_persist(persist).await;
+        self.pipeline_perf.completed(started.elapsed());
+    }
+
+    async fn complete_persist(&self, persist: PersistCompleted) {
         let PersistCompleted { block } = persist;
         let index = block.index();
         let hash = match Self::try_block_hash(block.as_ref()) {
@@ -224,36 +188,71 @@ impl Blockchain {
         let store_cache = context.store_cache();
         let settings = context.settings();
         let current_height = context.ledger().current_height();
-        let mut header_height = header_cache
+        let header_height = header_cache
             .last()
             .map_or(current_height, |header| header.index());
 
-        for block in headers.into_iter() {
+        // Collect the contiguous run that extends the header chain. Each header
+        // is the predecessor of the next one, so the whole run can be verified
+        // before any of it enters the cache.
+        let mut run: Vec<Header> = Vec::with_capacity(headers.len());
+        for block in headers {
             let header = block.to_payload_block().header;
             let index = header.index();
-            if index <= header_height {
+            let expected = run
+                .last()
+                .map_or(header_height, |previous| previous.index())
+                .saturating_add(1);
+            // Headers already known are skipped; a gap waits for the missing ones.
+            if index < expected {
                 continue;
             }
-
-            if index != header_height + 1 {
+            if index > expected {
                 break;
             }
+            run.push(header);
+        }
+        if run.is_empty() {
+            return;
+        }
 
-            let block_header: BlockHeader = header.clone().into();
-            if !verify_header_with_cache(
-                &block_header,
-                settings.as_ref(),
-                &store_cache,
-                &header_cache,
-            ) {
+        let started = std::time::Instant::now();
+        // Witness verification is one signature check per header and does not
+        // depend on its neighbours, so the run is spread over the thread pool.
+        // The first header is checked against the cached tip (or the store when
+        // the cache is empty), the rest against the header before them.
+        let cached_prev = header_cache.last();
+        if cached_prev.is_none() {
+            tracing::debug!(
+                target: "neo",
+                index = run[0].index(),
+                "header_cache empty, falling back to full verification"
+            );
+        }
+        let settings = settings.as_ref();
+        let verified: Vec<bool> = run
+            .par_iter()
+            .enumerate()
+            .map(|(position, header)| match position.checked_sub(1) {
+                Some(previous) => {
+                    neo_ledger::verify_header_after(&run[previous], header, settings, &store_cache)
+                }
+                None => match &cached_prev {
+                    Some(previous) => {
+                        neo_ledger::verify_header_after(previous, header, settings, &store_cache)
+                    }
+                    None => neo_ledger::verify_header(header, settings, &store_cache),
+                },
+            })
+            .collect();
+        self.pipeline_perf.headers(started.elapsed());
+
+        // The chain only grows up to the first header that failed, exactly as
+        // if the run had been verified one header at a time.
+        for (header, ok) in run.into_iter().zip(verified) {
+            if !ok || !header_cache.add(header) {
                 break;
             }
-
-            if !header_cache.add(header.clone()) {
-                break;
-            }
-
-            header_height = index;
         }
     }
 

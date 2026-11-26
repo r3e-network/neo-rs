@@ -123,3 +123,55 @@ fn store_cache_profiling_observes_commit_without_changing_data() {
         b"two"
     );
 }
+
+#[test]
+fn pending_writes_commit_in_ascending_key_order_without_losing_operations() {
+    let mut pending: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+    pending.insert(b"c".to_vec(), None);
+    pending.insert(b"a".to_vec(), Some(b"one".to_vec()));
+    pending.insert(b"b".to_vec(), Some(b"two".to_vec()));
+    pending.insert(b"\xffz".to_vec(), None);
+
+    let ordered = snapshot::ordered_pending_writes(&pending);
+    let keys: Vec<&[u8]> = ordered.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(keys, [b"a".as_slice(), b"b", b"c", b"\xffz"]);
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|(_, value)| value.as_deref())
+            .collect::<Vec<_>>(),
+        [Some(b"one".as_slice()), Some(b"two".as_slice()), None, None]
+    );
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("ordered-commit"),
+        ..StorageConfig::default()
+    };
+    let store = RocksDbStore::open(
+        &config,
+        WriteBatchConfig::default(),
+        &Some(ReadCacheConfig::default()),
+        false,
+        false,
+    )
+    .unwrap();
+    let mut snapshot = store.snapshot();
+    {
+        let snapshot = Arc::get_mut(&mut snapshot).unwrap();
+        snapshot.put(b"b".to_vec(), b"seed".to_vec()).unwrap();
+        snapshot.put(b"c".to_vec(), b"gone".to_vec()).unwrap();
+        snapshot.try_commit().unwrap();
+    }
+    let mut snapshot = store.snapshot();
+    {
+        let snapshot = Arc::get_mut(&mut snapshot).unwrap();
+        snapshot.delete(b"c".to_vec()).unwrap();
+        snapshot.put(b"a".to_vec(), b"one".to_vec()).unwrap();
+        snapshot.put(b"b".to_vec(), b"two".to_vec()).unwrap();
+        snapshot.try_commit().unwrap();
+    }
+    assert_eq!(store.try_get(&b"a".to_vec()).unwrap(), b"one");
+    assert_eq!(store.try_get(&b"b".to_vec()).unwrap(), b"two");
+    assert!(store.try_get(&b"c".to_vec()).is_none());
+}

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tokio::task::yield_now;
 use tracing::{debug, warn};
 
-/// Pause between stepwise reads so queued writers acquire the connection lock
-/// between read steps (R11).
+/// Pause between stepwise reads while no bytes have arrived, so queued writers
+/// acquire the connection lock between read steps (R11).
 const RECEIVE_STEP_YIELD: Duration = Duration::from_millis(1);
 
 fn should_retry_read_timeout(handshake_done: bool) -> bool {
@@ -97,9 +97,13 @@ impl RemoteNode {
                                 Ok(ReceiveStep::Message(message)) => {
                                     return Ok((message, done));
                                 }
-                                Ok(ReceiveStep::Pending | ReceiveStep::Idle) => {
-                                    // Yield the lock window to writers before
-                                    // the next read step.
+                                // The lock is already released here, so queued
+                                // writers get their turn either way. Bytes that
+                                // arrived are decoded at once: sleeping first
+                                // taxed every streamed block with a full
+                                // millisecond.
+                                Ok(ReceiveStep::Pending) => yield_now().await,
+                                Ok(ReceiveStep::Idle) => {
                                     tokio::time::sleep(RECEIVE_STEP_YIELD).await;
                                 }
                                 // Preserve the mode that selected this read's deadline. The

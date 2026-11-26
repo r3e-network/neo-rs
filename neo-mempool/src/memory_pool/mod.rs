@@ -58,6 +58,12 @@ fn has_common_signer(left: &[Signer], right: &[Signer]) -> bool {
 /// Allow a reverified transaction to be rebroadcast if it has been this many block times since last broadcast.
 const _BLOCKS_TILL_REBROADCAST: i32 = 10;
 
+/// C# `MemoryPool.CapacityPerSender`: transactions one account may have in the
+/// pool at once. Applied by every new pool unless the embedder overrides it,
+/// so a single account cannot fill (or evict better-paying transactions from)
+/// the pool.
+pub const DEFAULT_MAX_TRANSACTIONS_PER_SENDER: usize = 20;
+
 /// Used to cache verified transactions before being written into the block.
 type TransactionAddedCallback = dyn Fn(&MemoryPool, &Transaction) + Send + Sync;
 type TransactionRemovedCallback = dyn Fn(&MemoryPool, &TransactionRemovedEventArgs) + Send + Sync;
@@ -146,14 +152,15 @@ impl MemoryPool {
             #[cfg(test)]
             proposal_last_scan_count: 0,
             capacity,
-            max_transactions_per_sender: None,
+            max_transactions_per_sender: Some(DEFAULT_MAX_TRANSACTIONS_PER_SENDER),
         }
     }
 
     /// Sets an optional per-sender transaction limit.
     ///
     /// When configured, transactions from the same sender beyond this limit are rejected
-    /// with [`VerifyResult::PolicyFail`].
+    /// with [`VerifyResult::PolicyFail`]. Passing `None` removes the cap, which lets one
+    /// account fill the whole pool.
     pub fn set_max_transactions_per_sender(&mut self, limit: Option<usize>) {
         self.max_transactions_per_sender = limit;
     }
@@ -322,10 +329,12 @@ impl MemoryPool {
                 .iter()
                 .filter(|item| item.transaction.sender() == Some(sender))
                 .count();
-            let sender_tx_count = self
-                .sender_transaction_count(&sender)
-                .saturating_sub(replaced_from_same_sender);
-            if sender_tx_count >= limit {
+            // Same predicate as `sender_transaction_count - replaced >= limit`,
+            // but it stops scanning once the sender is proven over the cap.
+            if self.sender_transaction_count_reaches(
+                &sender,
+                replaced_from_same_sender.saturating_add(limit),
+            ) {
                 return VerifyResult::PolicyFail;
             }
         }

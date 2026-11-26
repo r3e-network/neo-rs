@@ -1,5 +1,6 @@
 use super::TaskManager;
 use crate::p2p::P2PContext;
+use crate::p2p::sessions::task_session::TaskSession;
 use neo_actors::ActorContext;
 use neo_ledger::{PersistCompleted, PersistFailed};
 use neo_primitives::UInt256;
@@ -42,9 +43,28 @@ impl TaskManager {
         self.global_inv_tasks.remove(hash);
     }
 
-    /// Fully releases an index task, mirroring C# `globalIndexTasks.Remove(index)`.
-    pub(super) fn release_index_task(&mut self, index: u32) {
+    /// Releases the index tasks of blocks a session dropped without persisting
+    /// them, so other peers can be asked for those heights again.
+    pub(super) fn release_evicted_received(session: &mut TaskSession, manager: &mut Self) {
+        for index in session.drain_evicted_received_blocks() {
+            if session.complete_index_task(index) {
+                manager.decrement_index_task(index);
+            }
+        }
+    }
+
+    /// Re-counts an index task from the sessions that still track it.
+    ///
+    /// A received block keeps its height tracked until it is persisted. When
+    /// a duplicate of that block arrives from another peer, only that peer's
+    /// entry is released; the global count is rebuilt from what remains.
+    pub(super) fn retrack_index_task(&mut self, index: u32) {
         self.global_index_tasks.remove(&index);
+        for entry in self.sessions.values() {
+            if entry.session.index_tasks.contains_key(&index) {
+                self.global_index_tasks.try_increment(index);
+            }
+        }
     }
 
     pub(super) fn forget_hash(&mut self, hash: &UInt256) {

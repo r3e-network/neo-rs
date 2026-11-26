@@ -31,6 +31,23 @@ pub struct RocksDbSnapshot {
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
 }
 
+/// Pending writes ordered by key, ascending.
+///
+/// A `WriteBatch` reaches the memtable in batch order. The memtable keeps a
+/// search hint (its "splice") that is reused only while each key lands in the
+/// same gap of the skip list as the previous one, so an ordered batch inserts
+/// neighbouring rows - storage keys share their contract-id prefix - without
+/// re-searching the list. Hash-keyed rows (MPT nodes) stay randomly distributed
+/// and gain nothing from the order. Keys are unique in the map, so the order
+/// cannot change which value wins.
+pub(super) fn ordered_pending_writes(
+    pending: &HashMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Vec<(&Vec<u8>, &Option<Vec<u8>>)> {
+    let mut ordered: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = pending.iter().collect();
+    ordered.sort_unstable_by_key(|(left, _)| *left);
+    ordered
+}
+
 impl RocksDbSnapshot {
     pub(super) fn new(
         db: Arc<DB>,
@@ -193,7 +210,8 @@ impl RocksDbSnapshot {
                 StoreCommitStage::WriteBatchBuild,
             );
             let mut batch = WriteBatch::default();
-            for (key, value) in self.pending_changes.get_mut().iter() {
+            let pending = self.pending_changes.get_mut();
+            for (key, value) in ordered_pending_writes(pending) {
                 match value {
                     Some(val) => batch.put(key, val),
                     None => batch.delete(key),
@@ -262,6 +280,13 @@ impl Drop for RocksDbSnapshot {
 }
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbSnapshot {
+    // Every snapshot of a store shares its `db` handle, so views over one
+    // database agree on the token while distinct databases never collide. The
+    // store handle itself is re-created per snapshot and cannot identify it.
+    fn store_token(&self) -> usize {
+        Arc::as_ptr(&self.db) as usize
+    }
+
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
         if let Some(change) = self.pending_change(key.as_slice()) {
             return change;

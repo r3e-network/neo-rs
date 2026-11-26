@@ -1,6 +1,5 @@
 # Neo N3 TestNet Production Node Configuration
-# Optimized for performance: Cuckoo Hash, Batch Signatures, SIMD BLAKE2b
-# Version: 0.17.0 with full Phase 1-3 optimizations
+# Storage sizes are in MiB, as the node reads them.
 
 [network]
 network_type = "testnet"  # Must be set for correct genesis block
@@ -8,10 +7,10 @@ network_magic = 0x3554334E  # TestNet magic number
 
 [storage]
 path = "./data/testnet"
-Engine = "lmdb"
+backend = "rocksdb"
 max_open_files = 1024
-cache_size = 2147483648
-write_buffer_size = 268435456
+cache_size = 2048        # MiB block cache
+write_buffer_size = 256  # MiB memtable
 
 [p2p]
 listen_port = 20333
@@ -46,11 +45,8 @@ rate_limit_burst = 200          # Burst capacity for short spikes
 enabled = false  # Full node mode (not validator)
 auto_start = false
 
-# Optimizations are compile-time features (see neo-node Cargo.toml)
-# - cuckoo_hash_syscall_table
-# - batch_signature_verification  
-# - simd_blake2b
-# - prefetch_pipeline
+# The execution engine is selected in [execution] (mode, profiling,
+# parallel_enabled), not by cargo features; see the other profiles for examples.
 
 [telemetry]
 [telemetry.metrics]
@@ -61,15 +57,8 @@ bind_address = "127.0.0.1"
 [blockchain]
 block_time = 15000
 
-# Wave 3: VM Object Pool & Memory Optimization
-# Reduces allocator pressure by reusing expensive-to-allocate structures across transactions
-[performance.object_pool]
-enabled = true                        # Enable pooled ApplicationEngine instances
-application_engine_pool_size = 64     # Maximum concurrent pooled engines (tune based on TPS)
-datacache_bucket_size = 1024          # Pre-allocate storage cache buckets
-pooled_vector_max_capacity = 64       # Max notifications/logs per tx
-interop_handler_cache_size = 256      # Native syscall handlers pre-cache
-adaptive_sizing_enabled = true        # Auto-adjust pool sizes based on utilization metrics
+# VM object pooling is not a profile setting: the node has no [performance]
+# section and rejects unknown keys.
 
 [logging]
 level = "info"

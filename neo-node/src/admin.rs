@@ -7,24 +7,30 @@
 //! and the signer/TEE posture resolved at startup.
 
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ai_agent::AiAgentRuntime;
+use crate::betterstack::{BetterStackStatus, BetterStackStatusReport};
 use crate::cli::NodeCli;
 use crate::config::{NodeConfig, SignerProviderKind};
 use crate::signing_provider::NodeSignerRuntime;
 use crate::startup::BackgroundTasks;
 use crate::wallet_provider::NodeWalletProvider;
+use neo_admin::config_api::{ConfigChange, apply_config_changes, persist_document};
 use neo_admin::{
-    AccountInfo, AdminServerConfig, AdminSources, ConfigSource, DynamicStatus, KeySecurity,
-    KeysReport, KeysSource, LogEntry, LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore,
-    PeerInfo, PeerTableStore, PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport,
-    WalletInfo,
+    AccountInfo, AdminActions, AdminServerConfig, AdminSources, ConfigSource, ConfigValidator,
+    DynamicStatus, JsonSource, JsonValue, KeySecurity, KeysReport, KeysSource, LogEntry,
+    LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTableStore,
+    PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
 };
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_protocol::ProtocolSettings;
 use neo_system::NeoSystem;
-use neo_wallets::WalletProvider;
+use neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256;
+use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _, WalletProvider};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use zeroize::Zeroizing;
@@ -44,6 +50,25 @@ const LOG_TAIL_BYTES: u64 = 256 * 1024;
 /// Log tail entry cap.
 const LOG_TAIL_ENTRIES: usize = 400;
 
+/// Diagnostics audit trail read budget: the console never pulls the whole
+/// durable JSONL audit log into memory.
+const AUDIT_TAIL_BYTES: u64 = 256 * 1024;
+
+/// Diagnostics audit trail entry cap.
+const AUDIT_TAIL_ENTRIES: usize = 200;
+
+/// Minimum wallet password length enforced by wallet creation through the
+/// console. NEP-2 accepts anything, but a trivial password would defeat the
+/// encrypted wallet file's purpose.
+const MIN_WALLET_PASSWORD_LEN: usize = 8;
+
+/// Default signer service journal location when the operator picks none.
+const DEFAULT_SIGNER_STATE_PATH: &str = "./data/signer-state.jsonl";
+
+/// Purposes the console may bind to a generated signer configuration.
+const ALLOWED_SIGN_PURPOSES: [&str; 4] =
+    ["transaction", "consensus", "oracle_response", "state_root"];
+
 /// Startup facts the console cannot observe on its own (feature-gated state).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AdminNodeFacts {
@@ -61,6 +86,12 @@ pub(crate) struct AdminNodeFacts {
     pub state_service_enabled: bool,
     /// dBFT consensus auto-started.
     pub consensus_enabled: bool,
+    /// The RPC server is listening.
+    pub rpc_live: bool,
+    /// The signer service runtime is active.
+    pub signer_live: bool,
+    /// The AI diagnostics worker was enabled at startup.
+    pub ai_agent_enabled: bool,
 }
 
 impl AdminNodeFacts {
@@ -128,6 +159,8 @@ pub(crate) fn start_admin_console_if_enabled(
     backend_name: Option<String>,
     wallet_provider: Option<Arc<NodeWalletProvider>>,
     signer_runtime: Option<Arc<NodeSignerRuntime>>,
+    ai_agent_runtime: Arc<AiAgentRuntime>,
+    betterstack_status: Option<Arc<BetterStackStatus>>,
     facts: AdminNodeFacts,
 ) {
     let Some(port) = cli.admin_port else {
@@ -158,6 +191,7 @@ pub(crate) fn start_admin_console_if_enabled(
         bind,
         port,
         token: cli.admin_token.clone().map(Zeroizing::new),
+        trusted_proxy: cli.admin_trusted_proxy,
     };
 
     let snapshot_store = NodeSnapshotStore::new(initial_snapshot(
@@ -178,16 +212,18 @@ pub(crate) fn start_admin_console_if_enabled(
         peer_store.clone(),
     );
 
+    let validator = profile_validator(
+        protocol_settings,
+        storage_path,
+        backend_name,
+        cli.rpc_hardened,
+    );
+
     let sources = AdminSources {
         snapshot: snapshot_store,
         config: ConfigSource {
             path: cli.config.clone(),
-            validator: Some(profile_validator(
-                protocol_settings,
-                storage_path,
-                backend_name,
-                cli.rpc_hardened,
-            )),
+            validator: Some(validator.clone()),
         },
         keys: keys_source(wallet_provider, &facts),
         signers: signers_report(node_config, signer_runtime.as_deref(), &facts),
@@ -197,6 +233,10 @@ pub(crate) fn start_admin_console_if_enabled(
         metrics: Some(Arc::new(|| {
             String::from_utf8_lossy(&crate::metrics::gather_prometheus()).into_owned()
         })),
+        roles: Some(roles_source(&cli.config, protocol_settings.network, facts)),
+        monitoring: Some(monitoring_source(&cli.config, betterstack_status)),
+        ai_agent: Some(ai_agent_source(&cli.config, ai_agent_runtime.clone())),
+        actions: admin_actions(cli, protocol_settings, validator, &ai_agent_runtime),
     };
 
     let shutdown = tasks.cancellation_token();
@@ -699,5 +739,1306 @@ fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
         attestation_verified: facts.tee_runtime_active,
         wallet_sealed: facts.tee_wallet_enabled,
         notes,
+    }
+}
+
+/// Operator actions served by the console: NEP-6 wallet creation and
+/// inspection, `[unlock_wallet]` wiring, RPC credential rotation, signer
+/// service configuration, role/telemetry section writes, and on-demand AI
+/// diagnostics. Every profile write reuses the console's
+/// validate/backup/atomic-replace path, so a failed action never leaves a
+/// half-written profile behind.
+fn admin_actions(
+    cli: &NodeCli,
+    protocol_settings: &ProtocolSettings,
+    validator: ConfigValidator,
+    ai_agent_runtime: &Arc<AiAgentRuntime>,
+) -> AdminActions {
+    let settings = Arc::new(protocol_settings.clone());
+    let profile = cli.config.clone();
+    let attach_validator = validator;
+    let rotate_validator = attach_validator.clone();
+    let signer_validator = rotate_validator.clone();
+    let role_validator = signer_validator.clone();
+    let telemetry_validator = role_validator.clone();
+    AdminActions {
+        create_wallet: Some(Arc::new({
+            let settings = settings.clone();
+            move |params: JsonValue| create_wallet_action(params, &settings)
+        })),
+        open_wallet: Some(Arc::new({
+            let settings = settings.clone();
+            move |params: JsonValue| open_wallet_action(params, &settings)
+        })),
+        attach_node_wallet: Some(Arc::new({
+            let profile = profile.clone();
+            move |params: JsonValue| attach_node_wallet_action(params, &profile, &attach_validator)
+        })),
+        rotate_rpc_credentials: Some(Arc::new({
+            let profile = profile.clone();
+            move |_params: JsonValue| rotate_rpc_credentials_action(&profile, &rotate_validator)
+        })),
+        configure_signer_service: Some(Arc::new({
+            let settings = settings.clone();
+            let profile = profile.clone();
+            move |params: JsonValue| {
+                configure_signer_service_action(params, &settings, &profile, &signer_validator)
+            }
+        })),
+        configure_role: Some(Arc::new({
+            let profile = profile.clone();
+            move |params: JsonValue| configure_role_action(params, &profile, &role_validator)
+        })),
+        configure_telemetry: Some(Arc::new({
+            let profile = profile.clone();
+            move |params: JsonValue| {
+                configure_telemetry_action(params, &profile, &telemetry_validator)
+            }
+        })),
+        diagnose_ai_agent: Some(Arc::new({
+            let runtime = ai_agent_runtime.clone();
+            // Captured while `run` is inside the runtime: the action body
+            // executes on the console's blocking dispatch thread.
+            let handle = tokio::runtime::Handle::current();
+            move |_params: JsonValue| {
+                let report = handle
+                    .block_on(runtime.diagnose_now())
+                    .map_err(|err| format!("diagnosis failed: {err}"))?;
+                serde_json::to_value(&report)
+                    .map_err(|err| format!("failed to serialize the diagnosis report: {err}"))
+            }
+        })),
+    }
+}
+
+fn required_str(params: &JsonValue, key: &str) -> Result<String, String> {
+    params
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("'{key}' is required"))
+}
+
+/// Creates a NEP-6 wallet file with a freshly generated key. The private key
+/// exists only inside this action: it is NEP-2 encrypted before the file is
+/// written and never returned, logged, or persisted anywhere else.
+fn create_wallet_action(
+    params: JsonValue,
+    settings: &Arc<ProtocolSettings>,
+) -> Result<JsonValue, String> {
+    let path = required_str(&params, "path")?;
+    let password = Zeroizing::new(required_str(&params, "password")?);
+    if password.len() < MIN_WALLET_PASSWORD_LEN {
+        return Err(format!(
+            "password must be at least {MIN_WALLET_PASSWORD_LEN} characters"
+        ));
+    }
+    let path_buf = Path::new(&path).to_path_buf();
+    if path_buf.exists() {
+        return Err(format!("wallet file already exists: {path}"));
+    }
+    if let Some(parent) = path_buf.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create wallet directory: {err}"))?;
+    }
+    let name = params
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path_buf
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "wallet".to_string())
+        });
+
+    let wallet = Nep6Wallet::create(Some(name.clone()), Some(path.clone()), settings.clone());
+    let key = KeyPair::generate().map_err(|err| format!("key generation failed: {err}"))?;
+    let account = wallet
+        .import_wif(&key.to_wif())
+        .map_err(|err| format!("account creation failed: {err}"))?;
+    wallet
+        .set_default_account(&account.script_hash())
+        .map_err(|err| format!("default account selection failed: {err}"))?;
+    // Persist with NEP-2 encryption before reporting success: an unsaved
+    // wallet holding raw key material would otherwise vanish on drop.
+    wallet
+        .export(&path, password.as_str())
+        .map_err(|err| format!("failed to write wallet file: {err}"))?;
+
+    info!(
+        target: "neo::admin",
+        wallet = %path,
+        "admin console created a NEP-6 wallet"
+    );
+    Ok(json!({
+        "path": path,
+        "name": name,
+        "accounts": [{
+            "address": account.address(),
+            "script_hash": account.script_hash().to_string(),
+            "public_key_hex": hex::encode(key.compressed_public_key()),
+            "is_default": true,
+        }],
+        "note": "the private key was NEP-2 encrypted into the file and never displayed or logged",
+    }))
+}
+
+/// Opens an existing NEP-6 wallet, verifying the password against every
+/// encrypted account, and lists the public account metadata.
+fn open_wallet_action(
+    params: JsonValue,
+    settings: &Arc<ProtocolSettings>,
+) -> Result<JsonValue, String> {
+    let path = required_str(&params, "path")?;
+    let password = Zeroizing::new(required_str(&params, "password")?);
+    let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
+        .map_err(|err| format!("failed to open wallet: {err}"))?;
+    let accounts: Vec<JsonValue> = wallet
+        .get_accounts()
+        .into_iter()
+        .take(ACCOUNT_LISTING_CAP)
+        .map(|account| {
+            let public_key_hex = account
+                .contract()
+                .filter(|contract| contract.script.len() >= 35)
+                .map(|contract| hex::encode(&contract.script[2..35]));
+            json!({
+                "address": account.address(),
+                "script_hash": account.script_hash().to_string(),
+                "label": account.label(),
+                "is_default": account.is_default(),
+                "has_key": account.has_key(),
+                "public_key_hex": public_key_hex,
+            })
+        })
+        .collect();
+    let count = accounts.len();
+    Ok(json!({
+        "path": path,
+        "name": wallet.name().to_string(),
+        "account_count": count,
+        "accounts": accounts,
+    }))
+}
+
+/// Points `[unlock_wallet]` in the profile at a wallet file. The wallet
+/// password is deliberately never written: operators supply it at boot via
+/// `NEO_WALLET_PASSWORD` / `--wallet-password`.
+fn attach_node_wallet_action(
+    params: JsonValue,
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    let path = required_str(&params, "path")?;
+    if !Path::new(&path).exists() {
+        return Err(format!("wallet file not found: {path}"));
+    }
+    let original = read_profile(profile)?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|err| format!("failed to parse profile: {err}"))?;
+    let root = document.as_table_mut();
+    if root.get("unlock_wallet").is_none() {
+        root.insert(
+            "unlock_wallet",
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
+    }
+    let table = root
+        .get_mut("unlock_wallet")
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| "'unlock_wallet' is not a table".to_string())?;
+    table.insert("path", toml_edit::value(path.clone()));
+    table.insert("is_active", toml_edit::value(true));
+
+    let updated = document.to_string();
+    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    Ok(json!({
+        "applied": ["unlock_wallet.path", "unlock_wallet.is_active"],
+        "backup": report.backup,
+        "restart_required": true,
+        "note": "the wallet password is not stored in the profile; provide it at boot via NEO_WALLET_PASSWORD or --wallet-password",
+    }))
+}
+
+/// Generates fresh RPC credentials and writes them into `rpc.rpc_user` /
+/// `rpc.rpc_pass`, enabling `rpc.auth_enabled`. The new credentials are
+/// returned once; the previous profile is preserved as the `.bak` backup.
+fn rotate_rpc_credentials_action(
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    use rand::RngCore;
+    let mut user_bytes = [0u8; 6];
+    let mut pass_bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut user_bytes);
+    rand::rngs::OsRng.fill_bytes(&mut pass_bytes);
+    let user = format!("neo-{}", hex::encode(user_bytes));
+    let password = Zeroizing::new(hex::encode(pass_bytes));
+
+    let original = read_profile(profile)?;
+    let document: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|err| format!("failed to parse profile: {err}"))?;
+    let rpc = document
+        .as_table()
+        .get("rpc")
+        .and_then(toml_edit::Item::as_table)
+        .ok_or_else(|| "'rpc' section is missing from the profile".to_string())?;
+    if !rpc.contains_key("rpc_user") || !rpc.contains_key("rpc_pass") {
+        return Err(
+            "rpc.rpc_user / rpc.rpc_pass must exist in the profile before rotation".to_string(),
+        );
+    }
+
+    let mut changes = vec![
+        ConfigChange {
+            table: "rpc".to_string(),
+            key: "rpc_user".to_string(),
+            value: json!(user),
+        },
+        ConfigChange {
+            table: "rpc".to_string(),
+            key: "rpc_pass".to_string(),
+            value: json!(password.as_str()),
+        },
+    ];
+    if rpc.contains_key("auth_enabled") {
+        changes.push(ConfigChange {
+            table: "rpc".to_string(),
+            key: "auth_enabled".to_string(),
+            value: json!(true),
+        });
+    }
+    let report = apply_config_changes(profile, &changes, Some(validator))?;
+
+    info!(
+        target: "neo::admin",
+        "admin console rotated the RPC credentials"
+    );
+    Ok(json!({
+        "user": user,
+        "password": password.as_str(),
+        "applied": report.applied,
+        "backup": report.backup,
+        "restart_required": true,
+        "note": "credentials are shown here only; the previous profile is preserved in the .bak backup",
+    }))
+}
+
+/// Generates a complete `[signer_service]` section bound to the wallet's
+/// default key-backed account, validated with the node's own startup checks
+/// before the profile is written. Refuses to run when the profile does not
+/// unlock the wallet: an enabled signer service without a wallet would fail
+/// the next boot.
+fn configure_signer_service_action(
+    params: JsonValue,
+    settings: &Arc<ProtocolSettings>,
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    let path = required_str(&params, "path")?;
+    let password = Zeroizing::new(required_str(&params, "password")?);
+    let purposes = parse_purposes(&params)?;
+    let state_path = params
+        .get("state_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string());
+
+    let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
+        .map_err(|err| format!("failed to open wallet: {err}"))?;
+    let account = wallet
+        .get_default_account()
+        .filter(|account| account.has_key())
+        .or_else(|| {
+            wallet
+                .get_accounts()
+                .into_iter()
+                .find(|account| account.has_key())
+        })
+        .ok_or_else(|| "the wallet has no key-backed account to bind".to_string())?;
+    let contract = account
+        .contract()
+        .ok_or_else(|| "the account carries no signature contract".to_string())?;
+    if contract.script.len() < 35 {
+        return Err("the account contract is not a standard signature contract".to_string());
+    }
+    let public_key_hex = hex::encode(&contract.script[2..35]);
+    let script_hash = account.script_hash().to_string();
+
+    // The node unlocks its wallet before the signer service initializes, so
+    // the profile must already point `[unlock_wallet]` at this wallet.
+    let original = read_profile(profile)?;
+    let probe: NodeConfig =
+        toml::from_str(&original).map_err(|err| format!("failed to parse profile: {err}"))?;
+    let attached = probe
+        .unlock_wallet
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "attach the node wallet first: [unlock_wallet] has no path in the profile".to_string()
+        })?;
+    if !wallet_paths_match(Path::new(&path), Path::new(attached)) {
+        return Err(format!(
+            "the profile unlocks '{attached}' but this action bound '{path}'; attach this wallet first"
+        ));
+    }
+
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|err| format!("failed to parse profile: {err}"))?;
+    document.as_table_mut().remove("signer_service");
+
+    let encoding = crate::signing_provider::NEO_SIGN_DATA_ENCODING.to_string();
+    let algorithm = ALGORITHM_ECDSA_P256_SHA256.to_string();
+    let mut section = toml_edit::Table::new();
+    section.insert("enabled", toml_edit::value(true));
+    section.insert("state_path", toml_edit::value(state_path.clone()));
+    section.insert("policy_version", toml_edit::value("node-signing-v1"));
+    section.insert("request_timeout_ms", toml_edit::value(5_000i64));
+    section.insert("max_fee_units", toml_edit::value(1_000i64));
+    section.insert("quota_limit_units", toml_edit::value(1_000i64));
+    section.insert("quota_window_ms", toml_edit::value(60_000i64));
+    section.insert("required_purposes", toml_str_array(&purposes));
+    section.insert(
+        "required_canonical_encodings",
+        toml_str_array(std::slice::from_ref(&encoding)),
+    );
+    section.insert(
+        "required_algorithms",
+        toml_str_array(std::slice::from_ref(&algorithm)),
+    );
+    section.insert("required_security_level", toml_edit::value("software"));
+
+    let mut provider = toml_edit::Table::new();
+    provider.insert("id", toml_edit::value("local-nep6"));
+    provider.insert("type", toml_edit::value("nep6"));
+    provider.insert("enabled", toml_edit::value(true));
+    provider.insert("default", toml_edit::value(true));
+    provider.insert("security_level", toml_edit::value("software"));
+    provider.insert("purposes", toml_str_array(&purposes));
+    provider.insert("canonical_encodings", toml_str_array(&[encoding]));
+    provider.insert("algorithms", toml_str_array(&[algorithm]));
+
+    let mut key_table = toml_edit::Table::new();
+    key_table.insert("key_id", toml_edit::value("wallet-default"));
+    key_table.insert("version", toml_edit::value(1i64));
+    key_table.insert("public_key_hex", toml_edit::value(public_key_hex.clone()));
+    key_table.insert("account", toml_edit::value(script_hash.clone()));
+    key_table.insert("purposes", toml_str_array(&purposes));
+    let mut keys = toml_edit::ArrayOfTables::new();
+    keys.push(key_table);
+    provider.insert("keys", toml_edit::Item::ArrayOfTables(keys));
+
+    let mut providers = toml_edit::ArrayOfTables::new();
+    providers.push(provider);
+    section.insert("providers", toml_edit::Item::ArrayOfTables(providers));
+    document
+        .as_table_mut()
+        .insert("signer_service", toml_edit::Item::Table(section));
+
+    let updated = document.to_string();
+    // Re-parse with the node's loader and run the same startup validator the
+    // boot path uses, so an invalid template can never reach the profile.
+    let config: NodeConfig = toml::from_str(&updated)
+        .map_err(|err| format!("generated signer section failed to parse: {err}"))?;
+    let section = config
+        .signer_service
+        .as_ref()
+        .ok_or_else(|| "generated signer section is missing".to_string())?;
+    crate::signing_provider::validate_service_config(section)
+        .map_err(|err| format!("generated signer configuration is invalid: {err}"))?;
+
+    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    Ok(json!({
+        "applied": ["signer_service"],
+        "backup": report.backup,
+        "restart_required": true,
+        "provider": "local-nep6",
+        "state_path": state_path,
+        "purposes": purposes,
+        "account": {
+            "address": account.address(),
+            "script_hash": script_hash,
+            "public_key_hex": public_key_hex,
+        },
+        "note": "the signer service starts on the next boot with the node wallet unlocked via NEO_WALLET_PASSWORD",
+    }))
+}
+
+/// Parses the purposes requested for a generated signer configuration,
+/// restricting them to the known single-sig wallet purposes.
+fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
+    let requested: Vec<String> = params
+        .get("purposes")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["transaction".to_string()]);
+    if requested.is_empty() {
+        return Err("at least one signing purpose is required".to_string());
+    }
+    for purpose in &requested {
+        if !ALLOWED_SIGN_PURPOSES.contains(&purpose.as_str()) {
+            return Err(format!(
+                "purpose '{purpose}' is not supported here; allowed: {ALLOWED_SIGN_PURPOSES:?}"
+            ));
+        }
+    }
+    Ok(requested)
+}
+
+fn read_profile(profile: &Path) -> Result<String, String> {
+    std::fs::read_to_string(profile)
+        .map_err(|err| format!("failed to read {}: {err}", profile.display()))
+}
+
+/// Builds a TOML string-array item (toml_edit has no `From<Vec<String>>`).
+fn toml_str_array(values: &[String]) -> toml_edit::Item {
+    let mut array = toml_edit::Array::new();
+    for value in values {
+        array.push(value.as_str());
+    }
+    toml_edit::Item::Value(toml_edit::Value::Array(array))
+}
+
+/// Compares two wallet path references the way an operator would: canonical
+/// when both exist, normalized text otherwise.
+fn wallet_paths_match(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => {
+            let normalize = |path: &Path| {
+                path.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_lowercase()
+            };
+            normalize(left) == normalize(right)
+        }
+    }
+}
+
+/// Roles report source: one card per node role with the profile section
+/// values plus the startup facts of what is actually running. The profile is
+/// re-parsed on every request, so a saved-but-not-yet-restarted change shows
+/// up as config drift rather than being hidden.
+fn roles_source(profile: &Path, network: u32, facts: AdminNodeFacts) -> JsonSource {
+    let profile = profile.to_path_buf();
+    let network = network_name(network).to_string();
+    Arc::new(move || match load_profile(&profile) {
+        Ok(config) => roles_report(&config, &network, facts),
+        Err(message) => json!({ "error": message }),
+    })
+}
+
+fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeFacts) -> JsonValue {
+    let oracle = config.oracle_service.clone().unwrap_or_default();
+    let neofs = oracle.neofs.clone().unwrap_or_default();
+    let consensus = config.consensus.clone().unwrap_or_default();
+    let dbft = config.dbft.clone().unwrap_or_default();
+    let state_service = config.state_service.clone().unwrap_or_default();
+    let diagnostics = config.diagnostics.clone().unwrap_or_default();
+    json!({
+        "network": network,
+        "roles": [
+            {
+                "id": "oracle",
+                "running": facts.oracle_enabled,
+                "config": {
+                    "enabled": oracle.enabled,
+                    "nodes": oracle.nodes,
+                    "neofs": {
+                        "endpoint": neofs.endpoint,
+                        "timeout": neofs.timeout,
+                        "auto_sign_bearer": neofs.auto_sign_bearer,
+                    },
+                },
+            },
+            {
+                "id": "consensus",
+                "running": facts.consensus_enabled,
+                "config": {
+                    "enabled": consensus.enabled,
+                    "auto_start": consensus.auto_start,
+                    // [dbft] takes precedence over [consensus] at boot; both
+                    // are surfaced so the card can keep them consistent.
+                    "dbft": {
+                        "present": config.dbft.is_some(),
+                        "enabled": dbft.enabled,
+                        "auto_start": dbft.auto_start,
+                    },
+                },
+            },
+            {
+                "id": "state_service",
+                "running": facts.state_service_enabled,
+                "config": {
+                    "enabled": state_service.enabled,
+                    "full_state": state_service.full_state,
+                    "auto_verify": state_service.auto_verify,
+                },
+            },
+            {
+                "id": "rpc",
+                "running": facts.rpc_live,
+                "config": { "enabled": config.rpc.enabled },
+            },
+            {
+                "id": "signer_service",
+                "running": facts.signer_live,
+                "config": {
+                    "enabled": config
+                        .signer_service
+                        .as_ref()
+                        .is_some_and(|section| section.enabled),
+                },
+            },
+            {
+                "id": "ai_agent",
+                "running": facts.ai_agent_enabled,
+                "config": { "enabled": diagnostics.enabled },
+            },
+        ],
+    })
+}
+
+/// Monitoring report source: telemetry metrics configuration plus the
+/// Better Stack forwarding configuration and live health counters. Only the
+/// name of the environment variable holding the token is ever exposed.
+fn monitoring_source(
+    profile: &Path,
+    betterstack_status: Option<Arc<BetterStackStatus>>,
+) -> JsonSource {
+    let profile = profile.to_path_buf();
+    Arc::new(move || {
+        let telemetry = load_profile(&profile)
+            .ok()
+            .and_then(|config| config.telemetry)
+            .unwrap_or_default();
+        let metrics = telemetry.metrics.clone().unwrap_or_default();
+        let betterstack = telemetry.betterstack.clone().unwrap_or_default();
+        let status = betterstack_status
+            .as_ref()
+            .map(|status| status.report())
+            .unwrap_or(BetterStackStatusReport {
+                enabled: false,
+                sent_lines: 0,
+                dropped_lines: 0,
+                send_errors: 0,
+                batches: 0,
+                last_success_unix_ms: 0,
+                last_error: None,
+            });
+        json!({
+            "metrics": {
+                "enabled": metrics.enabled,
+                "port": metrics.port,
+                "bind_address": metrics.bind_address,
+            },
+            "betterstack": {
+                "config": {
+                    "enabled": betterstack.enabled,
+                    "source_token_env": betterstack.source_token_env,
+                    "endpoint": betterstack.endpoint,
+                    "level": betterstack.level,
+                    "batch_size": betterstack.batch_size,
+                    "flush_interval_ms": betterstack.flush_interval_ms,
+                    "max_queue": betterstack.max_queue,
+                    "dashboard_url": betterstack.dashboard_url,
+                },
+                "status": serde_json::to_value(status).unwrap_or_default(),
+            },
+        })
+    })
+}
+
+/// AI agent report source: live worker status, the `[diagnostics]`
+/// configuration re-parsed per request, and a bounded tail of the durable
+/// audit trail.
+fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> JsonSource {
+    let profile = profile.to_path_buf();
+    Arc::new(move || {
+        let diagnostics = load_profile(&profile)
+            .ok()
+            .and_then(|config| config.diagnostics)
+            .unwrap_or_default();
+        let model_provider = diagnostics.model_provider.as_ref().map(|provider| {
+            json!({
+                "kind": serde_json::to_value(provider.kind).unwrap_or_default(),
+                "endpoint": provider.endpoint.to_string(),
+                "model": provider.model,
+                "credential_env": provider
+                    .credential_env
+                    .as_ref()
+                    .map(|credential| credential.name()),
+            })
+        });
+        json!({
+            "status": serde_json::to_value(runtime.status()).unwrap_or_default(),
+            "config": {
+                "enabled": diagnostics.enabled,
+                "observe_only": diagnostics.observe_only,
+                "kill_switch": diagnostics.kill_switch,
+                "audit_enabled": diagnostics.audit_enabled,
+                "audit_path": diagnostics.audit_path,
+                "sampling_interval_ms": diagnostics.sampling_interval_ms,
+                "model_provider": model_provider,
+            },
+            "audit": read_audit_tail(&diagnostics.audit_path),
+        })
+    })
+}
+
+/// Reads the last [`AUDIT_TAIL_BYTES`] of the durable diagnostics audit
+/// JSONL, returning at most [`AUDIT_TAIL_ENTRIES`] parsed events. A missing
+/// or unreadable file surfaces as an empty tail, never as a fabricated one.
+fn read_audit_tail(path: &str) -> JsonValue {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let empty = || json!({ "path": path, "entries": [], "truncated": false });
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return empty();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = len.saturating_sub(AUDIT_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return empty();
+    }
+    let mut text = String::new();
+    if file
+        .take(AUDIT_TAIL_BYTES)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return empty();
+    }
+
+    // Drop the first partial line when the window starts mid-line.
+    let lines: Vec<&str> = if start > 0 {
+        match text.split_once('\n') {
+            Some((_, rest)) => rest.lines().collect(),
+            None => Vec::new(),
+        }
+    } else {
+        text.lines().collect()
+    };
+    let skipped_by_cap = lines.len().saturating_sub(AUDIT_TAIL_ENTRIES);
+    let entries: Vec<JsonValue> = lines[skipped_by_cap..]
+        .iter()
+        .map(|line| {
+            serde_json::from_str::<JsonValue>(line.trim())
+                .unwrap_or_else(|_| json!({ "raw": line.trim() }))
+        })
+        .collect();
+    json!({
+        "path": path,
+        "entries": entries,
+        "truncated": start > 0 || skipped_by_cap > 0,
+    })
+}
+
+/// Parses the profile with the node's own loader; report sources call this
+/// per request so saved changes are reflected without a restart.
+fn load_profile(profile: &Path) -> Result<NodeConfig, String> {
+    let text = read_profile(profile)?;
+    toml::from_str(&text).map_err(|err| format!("failed to parse profile: {err}"))
+}
+
+/// Writes a node-role TOML section from a whitelisted set of fields. Section
+/// tables are created when missing, so a card can enable a role the profile
+/// never mentioned; every write goes through the validate/backup/atomic
+/// replace path and takes effect on the next restart.
+fn configure_role_action(
+    params: JsonValue,
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    let role = required_str(&params, "role")?;
+    let original = read_profile(profile)?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|err| format!("failed to parse profile: {err}"))?;
+    let root = document.as_table_mut();
+    let mut applied: Vec<String> = Vec::new();
+
+    match role.as_str() {
+        "oracle" => {
+            let oracle = ensure_table(root, "oracle_service")?;
+            apply_fields(
+                oracle,
+                &params,
+                &["enabled", "nodes"],
+                "oracle_service",
+                &mut applied,
+            )?;
+            if let Some(neofs) = params.get("neofs") {
+                let oracle = ensure_table(root, "oracle_service")?;
+                let neofs_table = ensure_table(oracle, "neofs")?;
+                apply_fields(
+                    neofs_table,
+                    neofs,
+                    &["endpoint", "timeout", "auto_sign_bearer"],
+                    "oracle_service.neofs",
+                    &mut applied,
+                )?;
+            }
+        }
+        "consensus" => {
+            let consensus = ensure_table(root, "consensus")?;
+            apply_fields(
+                consensus,
+                &params,
+                &["enabled", "auto_start"],
+                "consensus",
+                &mut applied,
+            )?;
+            // [dbft] wins over [consensus] at boot: mirror the values there
+            // whenever the profile carries the section, so the operator's
+            // choice cannot be silently overridden by a stale [dbft].
+            if root.get("dbft").is_some() {
+                let dbft = ensure_table(root, "dbft")?;
+                apply_fields(
+                    dbft,
+                    &params,
+                    &["enabled", "auto_start"],
+                    "dbft",
+                    &mut applied,
+                )?;
+            }
+        }
+        "state_service" => {
+            let table = ensure_table(root, "state_service")?;
+            apply_fields(
+                table,
+                &params,
+                &["enabled", "full_state", "auto_verify"],
+                "state_service",
+                &mut applied,
+            )?;
+        }
+        "rpc" => {
+            let table = ensure_table(root, "rpc")?;
+            apply_fields(table, &params, &["enabled"], "rpc", &mut applied)?;
+        }
+        "signer_service" => {
+            let table = ensure_table(root, "signer_service")?;
+            apply_fields(table, &params, &["enabled"], "signer_service", &mut applied)?;
+        }
+        "ai_agent" => {
+            // A fresh [diagnostics.model_provider] must carry the fields the
+            // section cannot default; partial updates of an existing one are
+            // fine.
+            if let Some(model) = params.get("model_provider") {
+                let provider_exists = root
+                    .get("diagnostics")
+                    .and_then(toml_edit::Item::as_table)
+                    .is_some_and(|table| table.contains_key("model_provider"));
+                if !provider_exists {
+                    for key in ["kind", "endpoint", "model"] {
+                        let present = model
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(|value| !value.trim().is_empty())
+                            .unwrap_or(false);
+                        if !present {
+                            return Err(format!(
+                                "diagnostics.model_provider.{key} is required when creating the model provider"
+                            ));
+                        }
+                    }
+                }
+            }
+            let diagnostics = ensure_table(root, "diagnostics")?;
+            apply_fields(
+                diagnostics,
+                &params,
+                &[
+                    "enabled",
+                    "observe_only",
+                    "kill_switch",
+                    "audit_enabled",
+                    "sampling_interval_ms",
+                ],
+                "diagnostics",
+                &mut applied,
+            )?;
+            if let Some(model) = params.get("model_provider") {
+                let diagnostics = ensure_table(root, "diagnostics")?;
+                let creating = !diagnostics.contains_key("model_provider");
+                let provider_table = ensure_table(diagnostics, "model_provider")?;
+                apply_fields(
+                    provider_table,
+                    model,
+                    &["kind", "endpoint", "model", "credential_env"],
+                    "diagnostics.model_provider",
+                    &mut applied,
+                )?;
+                if creating {
+                    insert_default_model_limits(provider_table);
+                    applied.push("diagnostics.model_provider.limits".to_string());
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unknown role '{role}'; allowed: oracle, consensus, state_service, rpc, signer_service, ai_agent"
+            ));
+        }
+    }
+
+    if applied.is_empty() {
+        return Err("no supported fields were provided for this role".to_string());
+    }
+    let updated = document.to_string();
+    // Re-parse with the node's loader so an invalid write never reaches the
+    // profile; persist_document re-validates through the validator as well.
+    load_profile_text(&updated)?;
+    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    info!(
+        target: "neo::admin",
+        role = %role,
+        "admin console updated a role section"
+    );
+    Ok(json!({
+        "applied": applied,
+        "backup": report.backup,
+        "restart_required": true,
+    }))
+}
+
+/// Writes `[telemetry.metrics]` and the non-secret `[telemetry.betterstack]`
+/// fields. The ingestion token is deliberately not writable here: it lives
+/// only in the environment variable named by `source_token_env`.
+fn configure_telemetry_action(
+    params: JsonValue,
+    profile: &Path,
+    validator: &ConfigValidator,
+) -> Result<JsonValue, String> {
+    let original = read_profile(profile)?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|err| format!("failed to parse profile: {err}"))?;
+    let root = document.as_table_mut();
+    let mut applied: Vec<String> = Vec::new();
+
+    if let Some(metrics) = params.get("metrics") {
+        let telemetry = ensure_table(root, "telemetry")?;
+        let metrics_table = ensure_table(telemetry, "metrics")?;
+        apply_fields(
+            metrics_table,
+            metrics,
+            &["enabled", "port", "bind_address"],
+            "telemetry.metrics",
+            &mut applied,
+        )?;
+    }
+    if let Some(betterstack) = params.get("betterstack") {
+        let telemetry = ensure_table(root, "telemetry")?;
+        let betterstack_table = ensure_table(telemetry, "betterstack")?;
+        apply_fields(
+            betterstack_table,
+            betterstack,
+            &[
+                "enabled",
+                "source_token_env",
+                "endpoint",
+                "level",
+                "batch_size",
+                "flush_interval_ms",
+                "max_queue",
+                "dashboard_url",
+            ],
+            "telemetry.betterstack",
+            &mut applied,
+        )?;
+    }
+    if applied.is_empty() {
+        return Err(
+            "no supported telemetry fields were provided; expected 'metrics' and/or 'betterstack' objects"
+                .to_string(),
+        );
+    }
+
+    let updated = document.to_string();
+    load_profile_text(&updated)?;
+    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    info!(target: "neo::admin", "admin console updated the telemetry sections");
+    Ok(json!({
+        "applied": applied,
+        "backup": report.backup,
+        "restart_required": true,
+        "note": "the Better Stack source token stays in the environment variable named by source_token_env; it is never written to the profile",
+    }))
+}
+
+/// Parses updated profile text with the node's loader.
+fn load_profile_text(updated: &str) -> Result<NodeConfig, String> {
+    toml::from_str(updated).map_err(|err| format!("updated profile failed to parse: {err}"))
+}
+
+/// Returns the named sub-table, creating it when the profile does not carry
+/// the section yet (a role card can enable a section the profile omitted).
+fn ensure_table<'a>(
+    parent: &'a mut toml_edit::Table,
+    name: &str,
+) -> Result<&'a mut toml_edit::Table, String> {
+    if parent.get(name).is_none() {
+        parent.insert(name, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    parent
+        .get_mut(name)
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| format!("'{name}' is not a table"))
+}
+
+/// Copies the whitelisted fields from a JSON object into a TOML table.
+/// Supported shapes: booleans, integers, strings, and string arrays (the only
+/// array shape any role or telemetry section uses).
+fn apply_fields(
+    table: &mut toml_edit::Table,
+    fields: &JsonValue,
+    allowed: &[&str],
+    prefix: &str,
+    applied: &mut Vec<String>,
+) -> Result<(), String> {
+    let object = fields
+        .as_object()
+        .ok_or_else(|| format!("'{prefix}' fields must be a JSON object"))?;
+    for key in allowed {
+        let Some(value) = object.get(*key) else {
+            continue;
+        };
+        let item = json_to_toml_item(value)
+            .ok_or_else(|| format!("'{prefix}.{key}' has an unsupported value type"))?;
+        table.insert(key, item);
+        applied.push(format!("{prefix}.{key}"));
+    }
+    Ok(())
+}
+
+/// Converts one console JSON value into a TOML item, rejecting shapes the
+/// role and telemetry sections cannot hold (floats, nested objects,
+/// mixed-type arrays).
+fn json_to_toml_item(value: &JsonValue) -> Option<toml_edit::Item> {
+    match value {
+        JsonValue::Bool(flag) => Some(toml_edit::value(*flag)),
+        JsonValue::String(text) => Some(toml_edit::value(text.as_str())),
+        JsonValue::Number(number) => number.as_i64().map(toml_edit::value),
+        JsonValue::Array(values) => {
+            let mut array = toml_edit::Array::new();
+            for value in values {
+                array.push(value.as_str()?);
+            }
+            Some(toml_edit::Item::Value(toml_edit::Value::Array(array)))
+        }
+        _ => None,
+    }
+}
+
+/// Fills a freshly created provider's `limits` sub-table with the crate
+/// defaults. The section requires the table to exist; the values match the
+/// defaults an omitted limit would produce.
+fn insert_default_model_limits(provider: &mut toml_edit::Table) {
+    let mut circuit_breaker = toml_edit::Table::new();
+    circuit_breaker.insert("failure_threshold", toml_edit::value(3i64));
+    circuit_breaker.insert("open_for_ms", toml_edit::value(30_000i64));
+    let mut limits = toml_edit::Table::new();
+    limits.insert("request_timeout_ms", toml_edit::value(15_000i64));
+    limits.insert("max_concurrency", toml_edit::value(2i64));
+    limits.insert("request_budget", toml_edit::value(100i64));
+    limits.insert("token_budget", toml_edit::value(100_000i64));
+    limits.insert("max_retries", toml_edit::value(2i64));
+    limits.insert("retry_backoff_ms", toml_edit::value(100i64));
+    limits.insert("circuit_breaker", toml_edit::Item::Table(circuit_breaker));
+    provider.insert("limits", toml_edit::Item::Table(limits));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_validator() -> ConfigValidator {
+        Arc::new(|text: &str| {
+            toml::from_str::<NodeConfig>(text)
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    fn write_profile(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
+        let profile = dir.join("neo_test.toml");
+        std::fs::write(&profile, text).expect("write profile");
+        profile
+    }
+
+    #[test]
+    fn configure_role_action_creates_missing_sections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        let result = configure_role_action(
+            json!({
+                "role": "oracle",
+                "enabled": true,
+                "nodes": ["https://neo.org"],
+                "neofs": {
+                    "endpoint": "http://localhost:8080",
+                    "timeout": 30,
+                    "auto_sign_bearer": true,
+                },
+            }),
+            &profile,
+            &test_validator(),
+        )
+        .expect("configure oracle role");
+
+        assert_eq!(result["restart_required"], true);
+        let applied: Vec<&str> = result["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(applied.contains(&"oracle_service.enabled"));
+        assert!(applied.contains(&"oracle_service.neofs.endpoint"));
+
+        let text = std::fs::read_to_string(&profile).expect("reread");
+        let config: NodeConfig = toml::from_str(&text).expect("reparsed profile");
+        let oracle = config.oracle_service.expect("oracle section");
+        assert!(oracle.enabled);
+        assert_eq!(oracle.nodes, vec!["https://neo.org".to_string()]);
+        let neofs = oracle.neofs.expect("neofs section");
+        assert_eq!(neofs.endpoint.as_deref(), Some("http://localhost:8080"));
+        assert_eq!(neofs.timeout, Some(30));
+        assert_eq!(neofs.auto_sign_bearer, Some(true));
+    }
+
+    #[test]
+    fn configure_role_action_mirrors_dbft_when_present() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(
+            dir.path(),
+            "[consensus]\nenabled = true\n\n[dbft]\nenabled = false\nauto_start = false\n",
+        );
+
+        configure_role_action(
+            json!({ "role": "consensus", "enabled": false, "auto_start": true }),
+            &profile,
+            &test_validator(),
+        )
+        .expect("configure consensus role");
+
+        let text = std::fs::read_to_string(&profile).expect("reread");
+        let config: NodeConfig = toml::from_str(&text).expect("reparsed profile");
+        assert!(!config.consensus.expect("consensus section").enabled);
+        let dbft = config.dbft.expect("dbft section");
+        assert!(!dbft.enabled);
+        assert_eq!(dbft.auto_start, Some(true));
+    }
+
+    #[test]
+    fn configure_role_action_rejects_unknown_role_and_empty_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+        let validator = test_validator();
+
+        let error = configure_role_action(json!({ "role": "neofs" }), &profile, &validator)
+            .expect_err("unknown role");
+        assert!(error.contains("unknown role"));
+
+        let error = configure_role_action(json!({ "role": "rpc" }), &profile, &validator)
+            .expect_err("no fields");
+        assert!(error.contains("no supported fields"));
+    }
+
+    #[test]
+    fn configure_role_action_rejects_unsupported_value_shapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        let error = configure_role_action(
+            json!({ "role": "rpc", "enabled": { "nested": true } }),
+            &profile,
+            &test_validator(),
+        )
+        .expect_err("unsupported type");
+        assert!(error.contains("unsupported value type"));
+    }
+
+    #[test]
+    fn configure_role_action_ai_agent_creates_model_provider_with_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        configure_role_action(
+            json!({
+                "role": "ai_agent",
+                "enabled": true,
+                "observe_only": false,
+                "sampling_interval_ms": 2000,
+                "model_provider": {
+                    "kind": "ollama",
+                    "endpoint": "http://localhost:11434",
+                    "model": "llama3",
+                    "credential_env": "NEO_TEST_DIAGNOSTICS_TOKEN",
+                },
+            }),
+            &profile,
+            &test_validator(),
+        )
+        .expect("configure ai agent role");
+
+        let text = std::fs::read_to_string(&profile).expect("reread");
+        let config: NodeConfig = toml::from_str(&text).expect("reparsed profile");
+        let diagnostics = config.diagnostics.expect("diagnostics section");
+        assert!(diagnostics.enabled);
+        assert!(!diagnostics.observe_only);
+        assert_eq!(diagnostics.sampling_interval_ms, 2000);
+        let provider = diagnostics.model_provider.expect("model provider");
+        assert_eq!(format!("{:?}", provider.kind), "Ollama");
+        assert_eq!(provider.endpoint.as_str(), "http://localhost:11434/");
+        assert_eq!(provider.model, "llama3");
+        assert_eq!(provider.limits.request_timeout_ms, 15_000);
+    }
+
+    #[test]
+    fn configure_role_action_ai_agent_model_provider_requires_core_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        let error = configure_role_action(
+            json!({
+                "role": "ai_agent",
+                "enabled": true,
+                "model_provider": { "model": "llama3" },
+            }),
+            &profile,
+            &test_validator(),
+        )
+        .expect_err("missing kind");
+        assert!(error.contains("diagnostics.model_provider.kind"));
+    }
+
+    #[test]
+    fn configure_telemetry_action_writes_metrics_and_betterstack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        let result = configure_telemetry_action(
+            json!({
+                "metrics": { "enabled": true, "port": 4080, "bind_address": "127.0.0.1" },
+                "betterstack": {
+                    "enabled": true,
+                    "source_token_env": "NEO_BS_TOKEN",
+                    "level": "debug",
+                    "batch_size": 128,
+                    "dashboard_url": "https://logs.betterstack.com",
+                },
+            }),
+            &profile,
+            &test_validator(),
+        )
+        .expect("configure telemetry");
+
+        assert_eq!(result["restart_required"], true);
+        let text = std::fs::read_to_string(&profile).expect("reread");
+        let config: NodeConfig = toml::from_str(&text).expect("reparsed profile");
+        let telemetry = config.telemetry.expect("telemetry section");
+        let metrics = telemetry.metrics.expect("metrics section");
+        assert!(metrics.enabled);
+        assert_eq!(metrics.port, Some(4080));
+        let betterstack = telemetry.betterstack.expect("betterstack section");
+        assert!(betterstack.enabled);
+        assert_eq!(betterstack.source_token_env, "NEO_BS_TOKEN");
+        assert_eq!(betterstack.level, "debug");
+        assert_eq!(betterstack.batch_size, 128);
+        // Non-secret default fields the action did not touch stay default.
+        assert_eq!(betterstack.flush_interval_ms, 2_000);
+    }
+
+    #[test]
+    fn configure_telemetry_action_rejects_empty_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
+
+        let error = configure_telemetry_action(json!({}), &profile, &test_validator())
+            .expect_err("empty body");
+        assert!(error.contains("no supported telemetry fields"));
+    }
+
+    #[test]
+    fn roles_report_reflects_profile_and_facts() {
+        let config: NodeConfig = toml::from_str(
+            "[rpc]\nenabled = true\n\n[oracle_service]\nenabled = true\nnodes = [\"https://neo.org\"]\n\n[diagnostics]\nenabled = true\n",
+        )
+        .expect("profile");
+        let facts = AdminNodeFacts {
+            oracle_enabled: true,
+            consensus_enabled: false,
+            rpc_live: true,
+            ..AdminNodeFacts::default()
+        };
+
+        let report = roles_report(&config, "mainnet", facts);
+        assert_eq!(report["network"], "mainnet");
+        let roles = report["roles"].as_array().expect("roles array");
+        let find = |id: &str| {
+            roles
+                .iter()
+                .find(|role| role["id"] == id)
+                .unwrap_or_else(|| panic!("missing role {id}"))
+        };
+        assert_eq!(find("oracle")["running"], true);
+        assert_eq!(find("oracle")["config"]["enabled"], true);
+        assert_eq!(
+            find("oracle")["config"]["neofs"]["endpoint"],
+            serde_json::json!(null)
+        );
+        assert_eq!(find("consensus")["running"], false);
+        assert_eq!(find("rpc")["running"], true);
+        assert_eq!(find("rpc")["config"]["enabled"], true);
+        assert_eq!(find("ai_agent")["config"]["enabled"], true);
+        // Signer service absent from the profile: config disabled, not running.
+        assert_eq!(find("signer_service")["config"]["enabled"], false);
+    }
+
+    #[test]
+    fn read_audit_tail_parses_jsonl_and_caps_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut text = String::new();
+        for index in 0..(AUDIT_TAIL_ENTRIES + 20) {
+            text.push_str(&format!("{{\"seq\":{index},\"kind\":\"worker_event\"}}\n"));
+        }
+        std::fs::write(&path, text).expect("write audit log");
+
+        let tail = read_audit_tail(&path.to_string_lossy());
+        assert_eq!(tail["path"], path.to_string_lossy().to_string());
+        assert_eq!(tail["truncated"], true);
+        let entries = tail["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), AUDIT_TAIL_ENTRIES);
+        assert_eq!(entries[0]["seq"], 20);
+        assert_eq!(entries[0]["kind"], "worker_event");
+    }
+
+    #[test]
+    fn read_audit_tail_missing_file_is_empty_not_fabricated() {
+        let tail = read_audit_tail("definitely-missing-audit-file.jsonl");
+        assert_eq!(tail["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(tail["truncated"], false);
     }
 }

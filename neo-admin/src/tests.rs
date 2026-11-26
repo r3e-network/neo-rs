@@ -92,11 +92,167 @@ async fn build_test_sources(profile: std::path::PathBuf) -> AdminSources {
         peers: Some(peers),
         logs: Some(logs),
         metrics: None,
+        roles: None,
+        monitoring: None,
+        ai_agent: None,
+        actions: crate::state::AdminActions::default(),
     }
 }
 
 fn auth_header() -> String {
     format!("Bearer {TEST_TOKEN}")
+}
+
+#[tokio::test]
+async fn wallet_actions_require_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state(dir.path()).await;
+    let routes = routes(state);
+
+    for path in [
+        "/api/wallet/create",
+        "/api/wallet/open",
+        "/api/wallet/attach",
+        "/api/security/rotate-rpc-credentials",
+        "/api/signers/configure",
+        "/api/roles/configure",
+        "/api/telemetry/configure",
+        "/api/ai-agent/diagnose",
+    ] {
+        let response = warp::test::request()
+            .method("POST")
+            .path(path)
+            .body("{}")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 401, "unauthenticated POST {path}");
+    }
+}
+
+#[tokio::test]
+async fn unavailable_action_answers_503() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state(dir.path()).await;
+    let routes = routes(state);
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(body["error"].as_str().unwrap().contains("not available"));
+}
+
+#[tokio::test]
+async fn action_success_error_and_bad_body_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sources = build_test_sources(dir.path().join("neo_test.toml")).await;
+    let mut state = crate::api::AdminState::new_for_testing(TEST_TOKEN, sources);
+    // The rotation action succeeds and echoes the generated credentials.
+    state.sources.actions.rotate_rpc_credentials =
+        Some(Arc::new(|params: crate::state::JsonValue| {
+            Ok(serde_json::json!({ "user": params["echo"], "password": "generated" }))
+        }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body("{ \"echo\": \"neo-op\" }")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["user"], "neo-op");
+
+    // An empty body is treated as `{}`.
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body("")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+
+    // A malformed body is rejected before the action runs.
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body("not-json")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 400);
+
+    // An action error renders as HTTP 400 with the embedder's message.
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.actions.rotate_rpc_credentials = Some(Arc::new(|_: crate::state::JsonValue| {
+        Err("rotation refused: rpc section missing".to_string())
+    }));
+    let error_routes = crate::api::routes(Arc::new(state));
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&error_routes)
+        .await;
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("rpc section missing")
+    );
+}
+
+#[tokio::test]
+async fn signers_configure_route_is_not_shadowed_by_report() {
+    // Regression: `/api/signers` lacked `path::end()` and prefix-matched
+    // `/api/signers/configure`, so the report handler swallowed the action.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.actions.configure_signer_service =
+        Some(Arc::new(|_: crate::state::JsonValue| {
+            Ok(serde_json::json!({ "provider": "local-nep6", "account": {} }))
+        }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/signers/configure")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["provider"], "local-nep6");
+
+    // The plain report route still answers with the SignersReport shape.
+    let response = warp::test::request()
+        .path("/api/signers")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["default_provider"], "local-wallet");
 }
 
 #[tokio::test]
@@ -319,6 +475,7 @@ fn validate_admin_config_fails_closed() {
         bind: remote,
         port: 4934,
         token: None,
+        trusted_proxy: None,
     };
     assert!(crate::validate_admin_config(&config).is_err());
 
@@ -326,6 +483,7 @@ fn validate_admin_config_fails_closed() {
         bind: remote,
         port: 4934,
         token: Some(Zeroizing::new("short".to_string())),
+        trusted_proxy: None,
     };
     assert!(crate::validate_admin_config(&short_token).is_err());
 
@@ -333,6 +491,501 @@ fn validate_admin_config_fails_closed() {
         bind: remote,
         port: 4934,
         token: Some(Zeroizing::new(TEST_TOKEN.to_string())),
+        trusted_proxy: None,
     };
     assert!(crate::validate_admin_config(&ok).is_ok());
+
+    // A trusted proxy is a single address; an unspecified one would match
+    // nobody or everybody depending on the stack, so it is refused.
+    let wildcard_proxy = AdminServerConfig {
+        trusted_proxy: Some("0.0.0.0".parse().expect("ip")),
+        ..ok.clone()
+    };
+    assert!(crate::validate_admin_config(&wildcard_proxy).is_err());
+    let proxied = AdminServerConfig {
+        trusted_proxy: Some("127.0.0.1".parse().expect("ip")),
+        ..ok.clone()
+    };
+    assert!(crate::validate_admin_config(&proxied).is_ok());
+}
+
+#[tokio::test]
+async fn trusted_proxy_isolates_clients_and_refuses_direct_connections() {
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(crate::api::AdminState {
+        auth: Arc::new(
+            crate::auth::AdminAuth::new(TEST_TOKEN)
+                .with_trusted_proxy("127.0.0.1".parse().expect("ip")),
+        ),
+        sources: test_sources(dir.path()).await,
+    });
+    let proxied = routes(state);
+    let proxy: SocketAddr = "127.0.0.1:5000".parse().expect("proxy");
+    let call = |client: &'static str, token: &'static str| {
+        warp::test::request()
+            .path("/api/overview")
+            .remote_addr(proxy)
+            .header("x-forwarded-for", client)
+            .header("authorization", format!("Bearer {token}"))
+    };
+
+    // One client behind the proxy exhausts its grace and lands in backoff.
+    for _ in 0..4 {
+        call("198.51.100.7", "wrong").reply(&proxied).await;
+    }
+    let locked = call("198.51.100.7", TEST_TOKEN).reply(&proxied).await;
+    assert_eq!(
+        locked.status().as_u16(),
+        429,
+        "a throttled client stays throttled"
+    );
+
+    // Another client of the same proxy is keyed separately and gets in.
+    let other = call("198.51.100.8", TEST_TOKEN).reply(&proxied).await;
+    assert_eq!(other.status().as_u16(), 200, "{other:?}");
+
+    // A forged leftmost hop does not move the attacker to a fresh identity.
+    let forged = warp::test::request()
+        .path("/api/overview")
+        .remote_addr(proxy)
+        .header("x-forwarded-for", "198.51.100.9, 198.51.100.7")
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .reply(&proxied)
+        .await;
+    assert_eq!(forged.status().as_u16(), 429, "the proxy's hop decides");
+
+    // Anything that bypasses the proxy is refused before its token is read,
+    // and so is a proxy that forgot the header.
+    let direct = warp::test::request()
+        .path("/api/overview")
+        .remote_addr("203.0.113.5:5000".parse::<SocketAddr>().expect("addr"))
+        .header("x-forwarded-for", "198.51.100.8")
+        .header("authorization", auth_header())
+        .reply(&proxied)
+        .await;
+    assert_eq!(
+        direct.status().as_u16(),
+        403,
+        "a connection that skipped the proxy"
+    );
+    let silent_proxy = warp::test::request()
+        .path("/api/overview")
+        .remote_addr(proxy)
+        .header("authorization", auth_header())
+        .reply(&proxied)
+        .await;
+    assert_eq!(silent_proxy.status().as_u16(), 403);
+
+    // Without a trusted proxy the header is just another header.
+    let plain = routes(test_state(dir.path()).await);
+    let spoofed = warp::test::request()
+        .path("/api/overview")
+        .header("x-forwarded-for", "198.51.100.7")
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .reply(&plain)
+        .await;
+    assert_eq!(spoofed.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn roles_monitoring_and_ai_agent_reports_absent_answer_503() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    for path in ["/api/roles", "/api/monitoring", "/api/ai-agent"] {
+        let response = warp::test::request()
+            .path(path)
+            .header("authorization", auth_header())
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 503, "{path}");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+        assert!(body["error"].as_str().unwrap().contains("not available"));
+    }
+}
+
+#[tokio::test]
+async fn roles_monitoring_and_ai_agent_reports_served_with_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.roles = Some(Arc::new(|| {
+        serde_json::json!({
+            "roles": {
+                "oracle": { "configured": true, "live": true },
+                "consensus": { "configured": false, "live": false },
+            }
+        })
+    }));
+    state.sources.monitoring = Some(Arc::new(|| {
+        serde_json::json!({
+            "metrics": { "enabled": true },
+            "betterstack": { "enabled": false, "sent_lines": 0 },
+        })
+    }));
+    state.sources.ai_agent = Some(Arc::new(|| {
+        serde_json::json!({
+            "status": { "enabled": false, "observe_only": true },
+            "config": {},
+            "audit": { "entries": [] },
+        })
+    }));
+    let routes = routes(Arc::new(state));
+
+    // Reports require the token.
+    let response = warp::test::request()
+        .path("/api/roles")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 401);
+
+    for (path, needle) in [
+        ("/api/roles", "\"oracle\""),
+        ("/api/monitoring", "betterstack"),
+        ("/api/ai-agent", "\"observe_only\":true"),
+    ] {
+        let response = warp::test::request()
+            .path(path)
+            .header("authorization", auth_header())
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 200, "{path}");
+        let text = String::from_utf8_lossy(response.body()).to_string();
+        assert!(text.contains(needle), "{path} missing {needle} in {text}");
+    }
+}
+
+#[tokio::test]
+async fn roles_configure_route_is_not_shadowed_by_report() {
+    // Same regression class as `/api/signers/configure`: the GET report
+    // route must never prefix-match the deeper POST action route.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.roles = Some(Arc::new(
+        || serde_json::json!({ "roles": { "oracle": { "configured": true } } }),
+    ));
+    state.sources.actions.configure_role = Some(Arc::new(|params: crate::state::JsonValue| {
+        Ok(serde_json::json!({
+            "role": params["role"],
+            "applied": ["oracle_service.enabled"],
+            "restart_required": true,
+        }))
+    }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/roles/configure")
+        .header("authorization", auth_header())
+        .body("{ \"role\": \"oracle\" }")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["role"], "oracle");
+
+    // The plain report route still answers.
+    let response = warp::test::request()
+        .path("/api/roles")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(body["roles"]["oracle"]["configured"].as_bool().unwrap());
+}
+
+#[tokio::test]
+async fn telemetry_configure_and_ai_agent_diagnose_dispatch_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.actions.configure_telemetry = Some(Arc::new(|_: crate::state::JsonValue| {
+        Ok(serde_json::json!({ "applied": ["telemetry.metrics.port"], "restart_required": true }))
+    }));
+    state.sources.actions.diagnose_ai_agent = Some(Arc::new(|_: crate::state::JsonValue| {
+        Err("diagnostics is disabled on this node".to_string())
+    }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/telemetry/configure")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["data"]["applied"][0], "telemetry.metrics.port");
+
+    // An action error (e.g. disabled diagnostics) renders as HTTP 400.
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/ai-agent/diagnose")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(body["error"].as_str().unwrap().contains("disabled"));
+}
+
+#[tokio::test]
+async fn auth_failures_engage_throttle_with_429() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    // Three failures stay inside the grace period and answer 401.
+    for attempt in 0..3 {
+        let response = warp::test::request()
+            .path("/api/overview")
+            .header("authorization", "Bearer wrong-token")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 401, "attempt {attempt}");
+    }
+
+    // The fourth failure enters the backoff window: 429 plus Retry-After.
+    let response = warp::test::request()
+        .path("/api/overview")
+        .header("authorization", "Bearer wrong-token")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 429);
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!retry_after.is_empty(), "429 must carry retry-after");
+    let retry_after: u64 = retry_after.parse().expect("numeric retry-after");
+    assert!(retry_after >= 1, "retry-after is ceilinged to seconds");
+
+    // While the window is open even the correct token is refused.
+    let response = warp::test::request()
+        .path("/api/overview")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 429);
+}
+
+#[tokio::test]
+async fn auth_flood_locks_the_console_globally() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    // A sustained guessing flood trips the global circuit breaker.
+    for _ in 0..60 {
+        let response = warp::test::request()
+            .path("/api/overview")
+            .header("authorization", "Bearer wrong-token")
+            .reply(&routes)
+            .await;
+        assert!(matches!(response.status().as_u16(), 401 | 429));
+    }
+
+    // Even the correct token is refused while the global lock holds.
+    let response = warp::test::request()
+        .path("/api/overview")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 429);
+    assert!(response.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn action_and_report_routes_enforce_methods() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    // Actions are POST-only: a GET with a valid token cannot trigger them.
+    for path in [
+        "/api/wallet/create",
+        "/api/security/rotate-rpc-credentials",
+        "/api/roles/configure",
+        "/api/ai-agent/diagnose",
+    ] {
+        let response = warp::test::request()
+            .path(path)
+            .header("authorization", auth_header())
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 405, "GET {path}");
+    }
+
+    // Reports are GET-only: POST cannot reach the handlers.
+    for path in ["/api/overview", "/api/keys", "/api/roles", "/api/ai-agent"] {
+        let response = warp::test::request()
+            .method("POST")
+            .path(path)
+            .header("authorization", auth_header())
+            .body("{}")
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), 405, "POST {path}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_refused_with_413() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    // Declared over the cap on an action route: rejected with 413 before
+    // the action source is ever consulted.
+    let oversized = "a".repeat(65 * 1024);
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/security/rotate-rpc-credentials")
+        .header("authorization", auth_header())
+        .body(oversized.as_str())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 413);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(body["error"].as_str().unwrap().contains("exceeds"));
+
+    // Same cap on the config PUT route.
+    let response = warp::test::request()
+        .method("PUT")
+        .path("/api/config")
+        .header("authorization", auth_header())
+        .body(oversized)
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 413);
+}
+
+#[tokio::test]
+async fn api_responses_carry_security_headers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let routes = routes(test_state(dir.path()).await);
+
+    let response = warp::test::request()
+        .path("/api/overview")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let headers = response.headers();
+    assert_eq!(
+        headers.get("x-content-type-options").unwrap(),
+        "nosniff",
+        "API responses must opt out of content sniffing"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "no-store",
+        "node data must not be cached by intermediaries"
+    );
+    assert_eq!(
+        headers.get("referrer-policy").unwrap(),
+        "no-referrer",
+        "API responses must not leak the console URL"
+    );
+    assert_eq!(
+        headers.get("x-frame-options").unwrap(),
+        "DENY",
+        "API responses must not be framed"
+    );
+
+    // Unauthenticated responses get the same treatment.
+    let response = warp::test::request()
+        .path("/api/overview")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+}
+
+#[test]
+fn ui_never_splices_server_data_into_inline_handlers() {
+    // A value spliced into `onclick="...'${esc(x)}'..."` lands inside JS
+    // source, where HTML entity escaping does not protect it. Server data
+    // must travel in data-* attributes read by delegated listeners instead.
+    let mut checked = 0;
+    for (index, line) in crate::api::INDEX_HTML.lines().enumerate() {
+        for attribute in [
+            "onclick=\"",
+            "oninput=\"",
+            "onchange=\"",
+            "onsubmit=\"",
+            "onload=\"",
+            "onerror=\"",
+        ] {
+            let Some(start) = line.find(attribute) else {
+                continue;
+            };
+            let value = &line[start + attribute.len()..];
+            let value = value.split('"').next().unwrap_or_default();
+            assert!(
+                !value.contains("${"),
+                "line {} interpolates data into an inline handler: {line}",
+                index + 1
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "expected the remaining static handlers to be scanned"
+    );
+
+    // The delegated handlers and the data attributes they read are in place.
+    for needle in [
+        "document.addEventListener('click'",
+        "document.addEventListener('input'",
+        "document.addEventListener('change'",
+        "data-copy=\"",
+        "data-cfg-section=\"",
+        "data-revert-section=\"",
+    ] {
+        assert!(
+            crate::api::INDEX_HTML.contains(needle),
+            "console UI lost `{needle}`"
+        );
+    }
+    assert!(
+        crate::api::INDEX_HTML.matches("data-copy=\"").count() >= 12,
+        "copyable values must all be wired through data-copy"
+    );
+}
+
+#[test]
+fn ui_links_only_open_http_targets() {
+    // Every `href="${...}"` must go through safeUrl so a `javascript:`
+    // value stored in the profile cannot run in the console origin.
+    let html = crate::api::INDEX_HTML;
+    let mut hrefs = 0;
+    let mut rest = html;
+    while let Some(start) = rest.find("href=\"${") {
+        let value = &rest[start + 6..];
+        let value = value.split('\"').next().unwrap_or_default();
+        assert!(
+            value.contains("safeUrl("),
+            "dynamic href bypasses safeUrl: {value}"
+        );
+        hrefs += 1;
+        rest = &rest[start + 6..];
+    }
+    assert!(
+        hrefs > 0,
+        "expected at least one dynamic link to be scanned"
+    );
+    assert!(html.contains("p.protocol === 'http:' || p.protocol === 'https:'"));
 }

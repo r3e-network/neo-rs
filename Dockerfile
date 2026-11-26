@@ -29,22 +29,39 @@ ENV LIBCLANG_PATH=/usr/lib/llvm-14/lib
 WORKDIR /app
 
 # Copy manifests and workspace crates (kept explicit for better Docker layer caching).
+# The list mirrors `[workspace] members` in Cargo.toml; a neo-node unit test
+# (`dockerfiles_copy_every_workspace_member`) fails when the two drift apart.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY neo-primitives/ neo-primitives/
-COPY neo-config/ neo-config/
 COPY neo-crypto/ neo-crypto/
 COPY neo-storage/ neo-storage/
 COPY neo-io/ neo-io/
 COPY neo-json/ neo-json/
 COPY neo-vm/ neo-vm/
-COPY neo-core/ neo-core/
+COPY neo-protocol/ neo-protocol/
+COPY neo-native-contracts/ neo-native-contracts/
+COPY neo-actors/ neo-actors/
+COPY neo-ledger/ neo-ledger/
+COPY neo-smart-contract/ neo-smart-contract/
 COPY neo-p2p/ neo-p2p/
+COPY neo-mempool/ neo-mempool/
+COPY neo-state-service/ neo-state-service/
+COPY neo-rpc-client/ neo-rpc-client/
+COPY neo-rpc-server/ neo-rpc-server/
 COPY neo-rpc/ neo-rpc/
+COPY neo-system/ neo-system/
+COPY neo-wallets/ neo-wallets/
+COPY neo-oracle/ neo-oracle/
+COPY neo-fs/ neo-fs/
 COPY neo-consensus/ neo-consensus/
 COPY neo-tee/ neo-tee/
 COPY neo-hsm/ neo-hsm/
-COPY neo-telemetry/ neo-telemetry/
+COPY neo-signer-server/ neo-signer-server/
+COPY neo-ai-agent/ neo-ai-agent/
+COPY neo-probe/ neo-probe/
 COPY neo-node/ neo-node/
+COPY neo-validator/ neo-validator/
+COPY neo-admin/ neo-admin/
 COPY tests/ tests/
 COPY benches-package/ benches-package/
 COPY tools/ tools/
@@ -87,7 +104,12 @@ COPY neo_mainnet_node.toml /etc/neo/neo_mainnet_node.toml
 COPY neo_testnet_node.toml /etc/neo/neo_testnet_node.toml
 COPY neo_production_node.toml /etc/neo/neo_production_node.toml
 COPY scripts/docker-entrypoint.sh /usr/local/bin/neo-entrypoint.sh
-RUN chmod +x /usr/local/bin/neo-entrypoint.sh && chown -R neo:neo /etc/neo
+# `.gitattributes` pins `*.sh` to LF, but a working tree checked out before that
+# rule (or with core.autocrlf) hands Docker a CRLF file, and the kernel then
+# looks for an interpreter named `bash\r`. Strip the carriage returns here so
+# the image does not depend on the checkout configuration.
+RUN sed -i 's/\r$//' /usr/local/bin/neo-entrypoint.sh \
+    && chmod +x /usr/local/bin/neo-entrypoint.sh && chown -R neo:neo /etc/neo
 
 # Set up volumes
 VOLUME ["/data"]
@@ -104,10 +126,16 @@ EXPOSE 20332 20333
 EXPOSE 10332 10333
 # Private network ports
 EXPOSE 30332 30333
+# Health and metrics listener of the entrypoint (loopback inside the container
+# unless NEO_HEALTH_BIND says otherwise)
+EXPOSE 8080
 
-# Health check - JSON-RPC getversion on the configured RPC port
+# Health check - liveness of the private listener the entrypoint starts on
+# loopback (`NEO_HEALTH_PORT`, 8080 by default). The RPC port is not probed:
+# RPC may be disabled or require credentials, which would mark a healthy node
+# as unhealthy.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD ["sh", "-c", "port_file=/tmp/neo_rpc_port; if [ -f \"$port_file\" ]; then port=$(cat \"$port_file\"); else port=${NEO_RPC_PORT:-}; fi; if [ -z \"$port\" ]; then port=20332; case \"${NEO_NETWORK:-testnet}\" in [Mm]ain*) port=10332 ;; esac; fi; curl -sf -X POST -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getversion\",\"params\":[]}' http://127.0.0.1:${port} >/dev/null"]
+    CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${NEO_HEALTH_PORT:-8080}/live >/dev/null"]
 
 # Environment variables
 ENV NEO_NETWORK=testnet \

@@ -78,20 +78,10 @@ rate_limit_burst = 200
 ```toml
 [mempool]
 max_transactions = 50000  # Larger for mainnet workload
-
-[performance.predictive_prefetch]
-enabled = true
-prediction_window_blocks = 10
-hot_keys_per_block = 800
-prefetch_batch_size = 200
-prefetch_worker_threads = 4
-
-[performance.tiered_cache]
-tier0_capacity = 512
-tier1_capacity = 100000
-tier2_max_prefixes = 5000000
-tier3_lru_size_mb = 512  # 512MB cache
 ```
+
+The node rejects unknown keys, and it has no `[performance]` section: predictive prefetch and the tiered MPT cache are not part of its configuration schema. The prefetcher that does exist is `[storage.prefetch]`, and it ships disabled.
+
 
 #### Monitoring Configuration
 ```toml
@@ -150,12 +140,14 @@ max_files = 10
 - Validates system requirements
 - Creates directory structure
 - Sets file permissions
-- Installs systemd service (Linux)
+- Installs systemd service (Linux) with `--health-port 8080` (loopback liveness `/live` and readiness `/healthz`)
 
 #### Health Check: `healthcheck.sh`
 - Monitors node synchronization status
 - Checks block height
 - Validates peer connections
+- Probes `/live` and `/healthz` on the health listener
+- Samples the Prometheus metrics endpoint
 - Monitors resource usage
 
 #### Backup Script: `backup.sh`
@@ -212,18 +204,18 @@ max_files = 10
 
 #### Software Requirements
 - **OS**: Linux (Ubuntu 22.04+, Debian 12+) or Windows Server 2022+
-- **Rust**: 1.99+ (for building from source)
+- **Rust**: 1.100.0, pinned by `rust-toolchain.toml` (for building from source)
 - **C++ Compiler**: 
   - Linux: GCC 11+ or Clang 15+
   - Windows: MSVC 2022+ (MinGW has RocksDB issues)
-- **System Libraries**: OpenSSL 3.0+, librocksdb-dev
+- **System Libraries**: build: OpenSSL 3.0 headers, clang, cmake. RocksDB is compiled from source and linked statically. Runtime: `libssl3`, `libsnappy1v5`, `liblz4-1`, `libzstd1`, `zlib1g`, `libbz2-1.0`
 
 ### 8. Build Instructions
 
 #### Linux Production Build
 ```bash
 # Install dependencies
-sudo apt-get install -y build-essential libssl-dev librocksdb-dev clang
+sudo apt-get install -y build-essential clang cmake libsnappy-dev liblz4-dev libzstd-dev libssl-dev
 
 # Build production binary
 cargo build --profile production --features "full" --package neo-node
@@ -249,18 +241,8 @@ cargo build --profile production --features "full" --package neo-node --target x
 ```
 
 #### Cross-Platform Build (Docker)
-```dockerfile
-FROM rust:1.99.1-bookworm as builder
-RUN apt-get update && apt-get install -y librocksdb-dev clang
-WORKDIR /build
-COPY . .
-RUN cargo build --profile production --features "full" --package neo-node
 
-FROM debian:bullseye-slim
-RUN apt-get update && apt-get install -y librocksdb6.11 ca-certificates
-COPY --from=builder /build/target/production/neo-node /usr/local/bin/
-ENTRYPOINT ["/usr/local/bin/neo-node"]
-```
+Use `deployment/mainnet/Dockerfile` (multi-stage: `rust:1.100.0-bookworm` builder, `debian:bookworm-slim` runtime; `docker compose up -d --build` from this directory runs it). Do not write a separate Dockerfile: the image health check, the `neo` user and the entrypoint are maintained there.
 
 ### 9. Deployment Procedure
 

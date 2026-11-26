@@ -88,6 +88,8 @@ pub struct PersistenceDataCache {
     generation_source: Option<Arc<GenerationSource>>,
     /// Last backing-store generation this cache's read state was validated for.
     observed_generation: AtomicU64,
+    /// Identity of the backing store (see `ReadOnlyStoreGeneric::store_token`).
+    store_token: usize,
 }
 
 fn key_matches_prefix(key: &StorageKey, prefix: Option<&[u8]>) -> bool {
@@ -141,6 +143,7 @@ impl Clone for PersistenceDataCache {
             commit_apply: self.commit_apply.as_ref().map(Arc::clone),
             generation_source: self.generation_source.as_ref().map(Arc::clone),
             observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
+            store_token: self.store_token,
         }
     }
 }
@@ -154,6 +157,11 @@ impl PersistenceDataCache {
     /// Creates a new PersistenceDataCache with configuration.
     pub fn with_config(read_only: bool, config: DataCacheConfig) -> Self {
         Self::new_with_config(read_only, None, None, config)
+    }
+
+    /// Records the identity of the backing store.
+    pub fn set_store_token(&mut self, token: usize) {
+        self.store_token = token;
     }
 
     /// Gets an item from the cache.

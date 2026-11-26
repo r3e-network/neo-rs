@@ -1,6 +1,6 @@
 //! Main node startup orchestration.
 
-use super::cli::apply_cli_overrides;
+use super::cli::{apply_cli_overrides, apply_import_memtable_default};
 use super::config::{
     build_feature_summary, build_state_service_settings, check_storage_access,
     check_storage_network, select_store_provider, validate_node_config,
@@ -50,8 +50,25 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let mut node_config = NodeConfig::load(&cli.config)?;
     apply_cli_overrides(&cli, &mut node_config);
 
-    let logging_handles = crate::logging::init_tracing(&node_config.logging, cli.daemon)?;
+    let logging_handles = crate::logging::init_tracing(
+        &node_config.logging,
+        node_config.telemetry.as_ref(),
+        cli.daemon,
+    )?;
     let _log_guard = logging_handles.guard;
+    // Better Stack forwarding health; handed to the admin console adapter
+    // when it starts.
+    let _betterstack_status = logging_handles.betterstack;
+
+    // The RocksDB options are fixed once the store opens, so the import memtable
+    // default has to be in place before `storage_config` is built.
+    if let Some(memtable_mb) = apply_import_memtable_default(&cli, &mut node_config) {
+        info!(
+            target: "neo",
+            memtable_mb,
+            "auto-selected the package-import memtable size (set [storage] write_buffer_size to override)"
+        );
+    }
 
     let storage_config = node_config.storage_config();
     let storage_path = cli
@@ -118,6 +135,39 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         bail!(
             "read-only storage mode is only supported with --check-* flags; cannot start the node in read-only mode"
         );
+    }
+
+    // NGD data-package fast sync (`--fast-sync` or `[fast_sync] enabled`):
+    // an automatic fetch → verify → import bootstrap that runs before P2P
+    // starts. An explicit `--import-acc` path takes precedence (the operator
+    // already supplied a package). The acceleration defaults must be applied
+    // before `select_store_provider` reads them below.
+    let fast_sync_requested =
+        (cli.fast_sync || node_config.fast_sync.enabled) && cli.import_acc.is_none();
+    if fast_sync_requested {
+        let backend = backend_name.as_deref().unwrap_or("memory");
+        if !backend.eq_ignore_ascii_case("rocksdb") {
+            bail!("fast sync requires the rocksdb storage backend (configured '{backend}')");
+        }
+        if storage_path.is_none() {
+            bail!("fast sync requires a storage path (--storage or [storage.path])");
+        }
+        crate::fast_sync::apply_fast_sync_import_defaults();
+    }
+
+    // NeoFS archive block sync (`--neofs-sync` or `[neofs_sync] enabled`):
+    // the same pre-P2P bootstrap shape as fast sync, streaming the archive
+    // container's block objects instead of an NGD data package.
+    let neofs_sync_requested =
+        (cli.neofs_sync || node_config.neofs_sync.enabled) && cli.import_acc.is_none();
+    if neofs_sync_requested {
+        let backend = backend_name.as_deref().unwrap_or("memory");
+        if !backend.eq_ignore_ascii_case("rocksdb") {
+            bail!("NeoFS sync requires the rocksdb storage backend (configured '{backend}')");
+        }
+        if storage_path.is_none() {
+            bail!("NeoFS sync requires a storage path (--storage or [storage.path])");
+        }
     }
 
     let store_provider = select_store_provider(backend_name.as_deref(), storage_config)?;
@@ -488,6 +538,43 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         }
     }
 
+    if fast_sync_requested {
+        crate::fast_sync::run_ngd_fast_sync(
+            &system,
+            &node_config.fast_sync,
+            protocol_settings.network,
+            storage_path.as_deref(),
+        )
+        .await
+        .context("NGD data-package fast sync failed")?;
+        info!(
+            target: "neo",
+            "fast sync bootstrap complete; joining the network for the tail sync"
+        );
+    }
+
+    if neofs_sync_requested {
+        #[cfg(feature = "neofs-sync")]
+        {
+            crate::neofs_sync::run_neofs_block_sync(
+                &system,
+                &node_config.neofs_sync,
+                protocol_settings.network,
+            )
+            .await
+            .context("NeoFS archive sync failed")?;
+            info!(
+                target: "neo",
+                "NeoFS archive bootstrap complete; joining the network for the tail sync"
+            );
+        }
+        #[cfg(not(feature = "neofs-sync"))]
+        bail!(
+            "NeoFS sync is enabled in the profile but this binary was built without the \
+             'neofs-sync' feature (enable it via --features neofs-sync or --features full)"
+        );
+    }
+
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
 
@@ -680,6 +767,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             backend_name.clone(),
             wallet_provider.clone(),
             signer_runtime.clone(),
+            ai_agent_runtime.clone(),
+            _betterstack_status.clone(),
             crate::admin::AdminNodeFacts {
                 tee_runtime_active,
                 tee_wallet_enabled,
@@ -688,6 +777,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
                 oracle_enabled: oracle_service.is_some(),
                 state_service_enabled: state_service_auto_verify,
                 consensus_enabled: dbft_settings.is_some(),
+                rpc_live: rpc_server.is_some(),
+                signer_live: signer_runtime.is_some(),
+                ai_agent_enabled: diagnostics_config.enabled,
             },
         );
     }

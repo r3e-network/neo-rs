@@ -1,4 +1,13 @@
-version: '3.8'
+# MainNet deployment stack: the node, Prometheus and Grafana.
+#
+#   cp .env.example .env          # then set GRAFANA_ADMIN_PASSWORD
+#   cp config/mainnet-docker.toml config/mainnet.local.toml
+#   # edit config/mainnet.local.toml: rpc.rpc_user / rpc.rpc_pass (the node refuses
+#   # the CHANGE_ME placeholder), then point the bind mount below at it
+#   docker compose up -d --build
+#
+# Published on 127.0.0.1 only: RPC 10332, node metrics 9090, Prometheus 9091,
+# Grafana 3000. Only P2P 10333 is reachable from other hosts.
 
 services:
   neo-node:
@@ -8,24 +17,34 @@ services:
     container_name: neo-mainnet-node
     restart: unless-stopped
 
+    # The image default runs mainnet-production.toml, whose RPC and metrics
+    # listeners stay on loopback. The container profile binds them on 0.0.0.0
+    # so the published ports and Prometheus can reach them.
+    command: ["--config", "/opt/neo-node/config/mainnet-docker.toml", "--health-port", "8080"]
+
     ports:
-      - "10333:10333"  # P2P
-      - "127.0.0.1:10332:10332"  # RPC (localhost only)
-      - "127.0.0.1:9090:9090"  # Metrics (localhost only)
+      - "10333:10333"                # P2P
+      - "127.0.0.1:10332:10332"      # RPC (host only)
+      - "127.0.0.1:9090:9090"        # node metrics (host only)
 
     volumes:
       - neo-data:/opt/neo-node/data
-      - neo-logs:/opt/neo-node/logs
-      - ./config/mainnet-production.toml:/opt/neo-node/config/mainnet-production.toml:ro
+      - ./config/mainnet-docker.toml:/opt/neo-node/config/mainnet-docker.toml:ro
 
     environment:
       - RUST_LOG=info
       - RUST_BACKTRACE=1
 
-    networks:
-      - neo-network
+    # The container profile logs to stdout; keep the Docker log bounded.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
-    # Resource limits
+    networks:
+      - metrics
+
     deploy:
       resources:
         limits:
@@ -35,61 +54,64 @@ services:
           cpus: '4'
           memory: 16G
 
-    # Security
     security_opt:
       - no-new-privileges:true
 
-    # Health check
+    # Liveness of the private listener on 8080. /healthz on the same port is
+    # readiness and answers 503 while the node is still synchronising.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:10332", "-d", '{"jsonrpc":"2.0","method":"getblockcount","params":[],"id":1}']
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/live"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 60s
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.5.0
     container_name: neo-prometheus
     restart: unless-stopped
 
     ports:
-      - "127.0.0.1:9091:9090"
+      - "127.0.0.1:9091:9090"        # Prometheus UI (host only)
 
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts/alerts.yml:ro
       - prometheus-data:/prometheus
 
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=30d'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
 
     networks:
-      - neo-network
+      - metrics
+      - monitoring
 
     depends_on:
       - neo-node
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.5.3
     container_name: neo-grafana
     restart: unless-stopped
 
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3000:3000"        # Grafana UI (host only)
 
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./monitoring/neo-node-dashboard.json:/etc/grafana/provisioning/dashboards/neo-node.json:ro
+      - ./monitoring/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./monitoring/neo-node-dashboard.json:/var/lib/grafana/dashboards/neo-node-dashboard.json:ro
 
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=CHANGE_ME
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in deployment/mainnet/.env}
       - GF_USERS_ALLOW_SIGN_UP=false
 
     networks:
-      - neo-network
+      - monitoring
 
     depends_on:
       - prometheus
@@ -97,13 +119,14 @@ services:
 volumes:
   neo-data:
     driver: local
-  neo-logs:
-    driver: local
   prometheus-data:
     driver: local
   grafana-data:
     driver: local
 
 networks:
-  neo-network:
+  # Scrapers reach the node here; Grafana has no route to it.
+  metrics:
+    driver: bridge
+  monitoring:
     driver: bridge

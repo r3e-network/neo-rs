@@ -49,7 +49,7 @@ impl DetectionResult {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConsensusObservation {
     pub local_height: u32,
     pub network_height: Option<u32>,

@@ -1,0 +1,108 @@
+# Neo N3 MainNet configuration for the container stack
+# (deployment/mainnet/docker-compose.yml).
+#
+# Identical to mainnet-production.toml except for three settings that only make
+# sense inside a container (a neo-node unit test,
+# `docker_profile_only_changes_container_settings`, keeps the two in sync):
+#   - logs go to stdout, so `docker logs` and the log driver handle them;
+#   - the RPC and metrics listeners bind all container interfaces, so the ports
+#     published by docker-compose.yml and the Prometheus container can reach
+#     them. docker-compose.yml still publishes them on 127.0.0.1 only.
+#
+# The node rejects unknown keys, so this file lists only settings it reads.
+
+[network]
+network_magic = 0x334F454E  # MainNet magic number
+
+[storage]
+backend = "rocksdb"
+data_dir = "/opt/neo-node/data/mainnet"  # Production path
+read_only = false
+
+# RocksDB tuning for production
+max_open_files = 4096
+cache_size = 2048        # MiB block cache
+write_buffer_size = 128  # MiB memtable
+
+[p2p]
+port = 10333
+max_connections = 100
+min_desired_connections = 10
+max_connections_per_address = 3  # Limit connections from a single peer address
+seed_nodes = [
+    "seed1.neo.org:10333",
+    "seed2.neo.org:10333",
+    "seed3.neo.org:10333",
+    "seed4.neo.org:10333",
+    "seed5.neo.org:10333"
+]
+enable_compression = true
+broadcast_history_limit = 100000
+
+[rpc]
+enabled = true
+port = 10332
+bind_address = "0.0.0.0"  # Container only: docker-compose.yml publishes it on 127.0.0.1
+cors_enabled = false  # SECURITY: disabled
+auth_enabled = true  # SECURITY: enable authentication
+# TODO: Set secure credentials. The node refuses to start while this is the
+# shipped placeholder (`--check-config` reports it).
+rpc_user = "CHANGE_ME"
+rpc_pass = "CHANGE_ME"
+max_gas_invoke = 50000000
+max_iterator_result_items = 100
+disabled_methods = [
+    "openwallet",
+    "closewallet",
+    "importprivkey",
+    "dumpprivkey"
+]
+
+# Rate Limiting - DoS protection, per client IP
+max_request_body_size = 10485760  # 10MB
+max_requests_per_second = 100
+rate_limit_burst = 200
+
+[consensus]
+enabled = false  # Set to true if consensus node
+auto_start = false
+
+# Consensus node configuration (if enabled)
+# wallet_path = "/secure/location/consensus-wallet.json"
+# unlock_wallet = false  # Manual unlock for security
+
+[telemetry.metrics]
+enabled = true
+port = 9090
+bind_address = "0.0.0.0"  # Container only: the Prometheus container scrapes it
+# Every metric group is exposed; there are no per-group switches.
+
+[logging]
+level = "info"  # Production: info, Debug: debug
+format = "json"  # Structured logging for log aggregation
+console_output = true  # stdout: read with `docker logs`
+file_enabled = false
+# Per-target filters (for example "hyper=warn") are not a profile setting; set
+# RUST_LOG to override the level for the whole run.
+
+[blockchain]
+block_time = 15000  # 15 seconds in milliseconds
+max_transactions_per_block = 512
+
+[mempool]
+max_transactions = 50000
+max_transactions_per_sender = 100
+
+# StateService - Required for full node
+[state_service]
+enabled = true
+full_state = true
+path = "/opt/neo-node/data/mainnet/StateRoot"
+
+# Not implemented in the node; enforce these outside it (container runtime,
+# reverse proxy):
+#   - dropping privileges / chroot: the image runs as the unprivileged neo user
+#   - TLS for RPC: terminate it at a reverse proxy
+#   - memory / disk ceilings: docker-compose.yml resource limits
+#   - peer blacklisting policy: built in and not configurable
+#   - scheduled backups: deployment/mainnet/scripts/backup.sh

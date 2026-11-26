@@ -34,9 +34,8 @@ impl MemberKind {
 fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<MemberKind, String> {
     use Layer::*;
     let production = match name {
-        "neo-primitives" | "neo-json" | "neo-io" | "neo-crypto" | "neo-config" | "neo-storage" => {
-            Some(Foundation)
-        }
+        "neo-primitives" | "neo-json" | "neo-io" | "neo-crypto" | "neo-config"
+        | "neo-storage" | "neo-fs" => Some(Foundation),
         "neo-vm"
         | "neo-protocol"
         | "neo-smart-contract"
@@ -48,7 +47,10 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         "neo-p2p" | "neo-consensus" | "neo-rpc" | "neo-rpc-client" | "neo-rpc-server"
         | "neo-telemetry" | "neo-tee" | "neo-hsm"
         | "neo-ai-agent" | "neo-probe" | "neo-mempool" | "neo-oracle"
-        | "neo-state-service" | "neo-wallets" | "neo-system" => Some(Services),
+        | "neo-state-service" | "neo-wallets" | "neo-system"
+        // Node-facing admin console: zero internal dependencies (warp/tokio
+        // only), so it declares no ALLOWED_EDGES entry of its own.
+        | "neo-admin" => Some(Services),
         "neo-node" | "neo-signer-server" | "neo-validator" => Some(Assembly),
         _ => None,
     };
@@ -90,6 +92,10 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-storage", "neo-io"),
     ("neo-crypto", "neo-io"),
     ("neo-crypto", "neo-primitives"),
+    // Ported neo-go NeoFS helpers (rust-anything differential port):
+    // URI addressing, RFC 6979 p256 signing and address hashing bind the
+    // crypto crate; no other internal dependencies.
+    ("neo-fs", "neo-crypto"),
     ("neo-vm", "neo-crypto"),
     ("neo-vm", "neo-io"),
     ("neo-vm", "neo-primitives"),
@@ -195,8 +201,14 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-probe", "neo-protocol"),
     ("neo-probe", "neo-smart-contract"),
     ("neo-node", "neo-ai-agent"),
+    // Optional `admin` feature: dependency-free web console mounted by the
+    // daemon; the console itself has no internal dependencies.
+    ("neo-node", "neo-admin"),
     ("neo-node", "neo-consensus"),
     ("neo-node", "neo-crypto"),
+    // Optional `neofs-sync` feature: archive block bootstrap consumed by the
+    // pre-P2P startup hook; the NeoFS client has no other internal deps.
+    ("neo-node", "neo-fs"),
     ("neo-node", "neo-hsm"),
     ("neo-node", "neo-p2p"),
     ("neo-node", "neo-probe"),
@@ -281,6 +293,9 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-oracle", "neo-crypto"),
     ("neo-oracle", "neo-io"),
     ("neo-oracle", "neo-json"),
+    // Interop fallback: `parse_neofs_request_neogo` consumes the ported
+    // neo-go NeoFS URI dialect for URLs produced by neo-go nodes.
+    ("neo-oracle", "neo-fs"),
     ("neo-oracle", "neo-primitives"),
     ("neo-oracle", "neo-protocol"),
     // Oracle builds request scripts and signs callbacks; reviewed edges.
@@ -723,7 +738,7 @@ fn test_rocksdb_features_are_opt_in_at_the_storage_owner() {
     );
     assert_eq!(
         manifest_assignment("neo-node/Cargo.toml", "[features]", "full"),
-        "[\"neo-storage/rocksdb\"]"
+        "[\"neo-storage/rocksdb\", \"neofs-sync\"]"
     );
     assert_eq!(
         manifest_assignment("neo-validator/Cargo.toml", "[features]", "rocksdb"),

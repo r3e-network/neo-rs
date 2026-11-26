@@ -13,8 +13,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use neo_system::network::p2p::message::Message;
 use neo_io::{MemoryReader, Serializable};
+use neo_system::network::p2p::message::Message;
 
 fuzz_target!(|data: &[u8]| {
     // Fuzz P2P message deserialization

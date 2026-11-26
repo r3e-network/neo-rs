@@ -1,5 +1,12 @@
 # Prefetch Pipeline Architecture
 
+> **Status: design proposal, not implemented.** Nothing in this repository
+> matches the names used below: there is no `neo-core` crate, no `prefetch`
+> cargo feature and no `PrefetchPipeline`. The code excerpts, test lists and
+> performance figures belong to the proposal; none is a measurement of this
+> node. The parallelism the node does ship is documented in `docs/METRICS.md`
+> ("Speculative parallel execution", "Storage acceleration").
+
 ## Overview
 
 This document describes the **Parallel Producer-Consumer Prefetch Pipeline** that transforms Neo-RS from serial block processing to parallel execution, achieving significantly higher CPU utilization and throughput.

@@ -115,6 +115,8 @@ pub struct Blockchain {
     /// transient local failure instead of an invalid-block verdict.
     _local_persist_failures: Arc<AtomicU64>,
     _drain_timer: Option<ScheduleHandle>,
+    /// Where the actor spends its time while blocks arrive in bulk.
+    pipeline_perf: pipeline_perf::PipelinePerf,
 }
 
 impl Blockchain {
@@ -132,6 +134,7 @@ impl Blockchain {
             ))),
             _local_persist_failures: Arc::new(AtomicU64::new(0)),
             _drain_timer: None,
+            pipeline_perf: pipeline_perf::PipelinePerf::default(),
         }
     }
 
@@ -215,7 +218,10 @@ impl Blockchain {
             }
         };
 
-        match system.persist_block((**block).clone()) {
+        let started = std::time::Instant::now();
+        let outcome = system.persist_block((**block).clone());
+        self.pipeline_perf.persisted(started.elapsed());
+        match outcome {
             Ok(()) => {
                 tracing::debug!(
                     target: "neo",
@@ -313,6 +319,7 @@ impl BlockAdmissionPort for NeoSystemContext {
 mod actor;
 mod block_processing;
 mod handlers;
+mod pipeline_perf;
 mod transaction;
 
 // Re-export types from neo-ledger

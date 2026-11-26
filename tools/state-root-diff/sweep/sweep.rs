@@ -31,14 +31,6 @@ pub struct SweepConfig {
     pub stop_on_first_mismatch: bool,
 }
 
-impl SweepConfig {
-    /// Number of heights the sweep is expected to account for.
-    #[must_use]
-    pub fn total_heights(&self) -> u64 {
-        u64::from(self.end) - u64::from(self.start) + 1
-    }
-}
-
 /// First differing height, with both hashes in canonical display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mismatch {
@@ -71,6 +63,16 @@ pub struct Observation {
     pub height: u32,
     /// Heights accounted for so far, relative to `start`.
     pub processed: u64,
+    /// Cumulative compared heights whose hashes are equal.
+    pub matches: u64,
+    /// Cumulative compared heights whose hashes differ.
+    pub mismatches: u64,
+    /// Cumulative requested heights with no local root record.
+    pub missing_local: u64,
+    /// Cumulative requested heights with no reference row.
+    pub missing_reference: u64,
+    /// Cumulative undecodable local records.
+    pub decode_errors: u64,
 }
 
 /// Everything the JSON result and the exit code are derived from.
@@ -235,6 +237,11 @@ pub fn sweep(
         observe(Observation {
             height,
             processed: expected_next - u64::from(config.start),
+            matches: outcome.matches,
+            mismatches: outcome.mismatches,
+            missing_local: outcome.missing_local,
+            missing_reference: outcome.missing_reference,
+            decode_errors: outcome.decode_errors,
         });
         if stopped_early {
             break;
@@ -282,6 +289,11 @@ fn account_gap(
         observe(Observation {
             height: height32,
             processed: height + 1 - u64::from(config.start),
+            matches: outcome.matches,
+            mismatches: outcome.mismatches,
+            missing_local: outcome.missing_local,
+            missing_reference: outcome.missing_reference,
+            decode_errors: outcome.decode_errors,
         });
         height += 1;
     }

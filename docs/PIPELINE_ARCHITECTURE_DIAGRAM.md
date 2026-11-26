@@ -1,5 +1,10 @@
 # Prefetch Pipeline Architecture Diagram
 
+> **Status: design proposal, not implemented.** The diagrams illustrate the
+> proposal of `docs/PREFETCH_PIPELINE.md`. No `PrefetchPipeline` exists in this
+> repository, and the utilisation, throughput and latency figures in the
+> charts are targets from the proposal, not measurements of this node.
+
 ## Complete System Overview
 
 ```mermaid
