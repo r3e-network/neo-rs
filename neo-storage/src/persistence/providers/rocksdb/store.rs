@@ -20,6 +20,7 @@ use rocksdb::{
 use std::{
     collections::{BTreeMap, HashMap},
     fs, mem,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -357,6 +358,10 @@ impl Store for RocksDbStore {
 
     fn supports_durable_writes(&self) -> bool {
         true
+    }
+
+    fn checkpoint(&self, path: &Path) -> StorageResult<()> {
+        RocksDbStore::checkpoint(self, path)
     }
 
     fn state_generation(&self) -> u64 {

@@ -10,6 +10,8 @@
 - [docs/METRICS.md](docs/METRICS.md): every exported metric with type, labels and PromQL examples. [docs/MONITORING.md](docs/MONITORING.md) describes the Prometheus / Alertmanager / Grafana stack.
 - `tools/sync-monitor/sync.ps1` (block sync progress and rate on Windows), `monitoring/.env.example` and `deployment/mainnet/.env.example`.
 - Tests keep documentation and deployment assets true to the code: the metrics reference must list exactly what the node exports, dashboards and alert rules may only query exported metrics, the monitoring stacks must be wired to each other, every shipped profile must load and validate, and the sample profile of `docs/DEPLOYMENT.md` must validate.
+- Consistent storage backups. `neo-node --backup-dir <new directory>` writes one RocksDB checkpoint per open store plus a `BACKUP_MANIFEST` and exits. A running node takes the same backup through its admin console (`GET /api/backup`, `POST /api/backup/start`, "back up now" on the Overview tab). `scripts/backup-rocksdb.sh` drives the console for cron jobs, `scripts/restore-backup.sh` and `make db-restore` put a backup back.
+- `.github/workflows/backup-drill.yml`: the checkpoint tests, the in-process restore drill, and an end-to-end run of the shipped scripts against a real binary (online backup, refused targets, restore, node boot on the restored stores, offline backup) on every change to the storage, node and admin crates and once a week.
 
 ### Changed
 - **Metrics**: `neo_storage_free_gb` and `neo_storage_total_gb` are replaced by the base-unit gauges `neo_storage_free_bytes` and `neo_storage_total_bytes` (Prometheus naming rules; `promtool check metrics` rejected the old names). Dashboards, alert rules, docs and the benchmark scripts use the new names. Update external dashboards that query the old ones.
@@ -20,8 +22,11 @@
 - **Initial block sync**: requested heights stay tracked until their block is persisted instead of being released on arrival, so a fast peer can no longer retire its tasks early and take the whole request window. The task manager timer runs every second and logs one `task_manager timer tick` line per second while blocks arrive in bulk (blocks per second, request latency, held blocks, in-flight heights).
 - **Initial block sync**: the download window is 16,000 heights instead of 4,000, and a frontier height that is still unanswered after 1 s gets a second source (was 2 s). On public testnet the node went from about 75-105 blocks/s to about 1,400 blocks/s while a dozen peers stay connected.
 - **P2P peer reputation**: a peer is scored only for faults it committed (protocol violations, malformed messages, blocks rejected on their content), and credited for blocks it delivers that pass verification. Connection failures, timeouts and refusals by local policy are no longer scored. Scores decay over time, a ban for a repeated offence doubles up to 24 hours, and a ban holds on the inbound, handshake and outbound paths.
+- **Backups**: `make db-backup`, `make backup-rocksdb` and `scripts/backup-rocksdb.sh` write a RocksDB checkpoint instead of archiving the data directory. `scripts/backup-rocksdb.sh` takes `--target`, `--admin-url`, `--token`, `--poll` and `--archive` instead of `<rocksdb_path> [backup_dir]` and needs the node's admin token (`NEO_ADMIN_TOKEN`); a cron line that passed a database path has to be rewritten. The `Makefile` variable `ROCKSDB_PATH` is replaced by `ADMIN_URL`. `deployment/mainnet/scripts/backup.sh` stops the service for the checkpoint (`BACKUP_MODE=offline`, the default) or goes through the console (`BACKUP_MODE=online`), verifies the backup layout and writes restore instructions into its `manifest.txt`.
 
 ### Fixed
+- Backups were a `tar` of the live RocksDB directory: a copy taken mid-flush could fail to open or silently lack the newest blocks, and nothing verified a restore.
+- The network marker (`network.meta`) was not written on a first boot. The check skipped a storage directory that did not exist yet, so the directory stayed unmarked until the node opened it a second time.
 - Protocol violations and invalid blocks were never penalised, and a banned address could still be dialled and complete its handshake.
 - Ten ordinary outbound connection failures to one address (a peer that restarted, a transport reset) banned it for one hour, trusted peers included.
 - A block that arrived before the system context was attached was reported as `Invalid` rather than as a local failure.
@@ -37,6 +42,7 @@
 - Dashboards and alert rules queried metrics the node does not export.
 - `.env` was not ignored by git, although compose reads the RPC credentials from it.
 - `docs/DEPLOYMENT.md` showed a sample profile the node rejects (unknown `address_version` key, RPC auth enabled without credentials); a test now validates it.
+- `neo-node` test targets did not compile without the default features: the profile tests use the configuration validator, which was only exported with the `admin` feature.
 - Several documents and scripts described components that do not exist in the repository (monitoring setup, sync toolkit, benchmark suite, testnet guide, package manifest, security checklist) and were rewritten against the code. `docs/PREFETCH_PIPELINE.md`, `docs/PIPELINE_ARCHITECTURE_DIAGRAM.md` and `docs/ACCOUNT_PREFETCH_CACHE.md` now state that they are design proposals, not implemented.
 
 ## [0.22.0] - 2026-11-22

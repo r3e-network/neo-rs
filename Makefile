@@ -14,7 +14,7 @@ MAINNET_CONFIG ?= neo_mainnet_node.toml
 TESTNET_CONFIG ?= neo_production_node.toml
 CONFIG ?= $(MAINNET_CONFIG)
 BACKUP_DIR ?= backups
-ROCKSDB_PATH ?=
+ADMIN_URL ?= http://127.0.0.1:$(if $(NEO_ADMIN_PORT),$(NEO_ADMIN_PORT),8080)
 
 # Color codes for output
 GREEN = \033[0;32m
@@ -70,9 +70,9 @@ help:
 	@echo ""
 	@echo "$(YELLOW)Database:$(NC)"
 	@echo "  make db-clean       - Clean blockchain database"
-	@echo "  make db-backup      - Backup blockchain database"
-	@echo "  make db-restore     - Restore blockchain database"
-	@echo "  make backup-rocksdb - Snapshot RocksDB dir (ROCKSDB_PATH=/path/to/db)"
+	@echo "  make db-backup      - Consistent backup with the node stopped (neo-node --backup-dir)"
+	@echo "  make db-restore     - Put a backup back in place (node must be stopped)"
+	@echo "  make backup-rocksdb - Consistent backup of a running node via its admin console (ADMIN_URL, NEO_ADMIN_TOKEN)"
 	@echo ""
 	@echo "$(YELLOW)Release:$(NC)"
 	@echo "  make release        - Create release binaries"
@@ -238,30 +238,36 @@ db-clean:
 
 .PHONY: db-backup
 db-backup:
-	@echo "$(GREEN)Backing up blockchain database...$(NC)"
-	@mkdir -p $(BACKUP_DIR)
-	tar -czf $(BACKUP_DIR)/neo-db-backup-$(shell date +%Y%m%d-%H%M%S).tar.gz $(DATA_DIR)/
+	@echo "$(GREEN)Writing a consistent backup of $(CONFIG) storage (the node must be stopped)...$(NC)"
+	$(CARGO) run -p neo-node --features full -- --config $(CONFIG) --backup-dir $(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)
 	@echo "$(GREEN)Backup complete$(NC)"
 
 .PHONY: db-restore
 db-restore:
-	@echo "$(GREEN)Restoring blockchain database...$(NC)"
+	@echo "$(GREEN)Restoring a consistent backup...$(NC)"
 	@echo "Available backups:"
-	@ls -la $(BACKUP_DIR)/neo-db-backup-*.tar.gz 2>/dev/null || echo "No backups found"
-	@read -p "Enter backup filename to restore: " backup; \
-	if [ -f "$$backup" ]; then \
-		tar -xzf $$backup; \
+	@for d in $(BACKUP_DIR)/*/; do \
+		[ -f "$$d/BACKUP_MANIFEST" ] && echo "  $$d" || true; \
+	done
+	@read -p "Enter backup directory to restore: " backup; \
+	if [ -f "$$backup/BACKUP_MANIFEST" ]; then \
+		./scripts/restore-backup.sh "$$backup"; \
 		echo "$(GREEN)Restore complete$(NC)"; \
 	else \
-		echo "$(RED)Backup file not found$(NC)"; \
+		echo "$(RED)Not a neo-rs backup (no BACKUP_MANIFEST): $$backup$(NC)"; \
 	fi
 
-# RocksDB backup helper (uses scripts/backup-rocksdb.sh)
+# Consistent backup of a running node: scripts/backup-rocksdb.sh asks the
+# admin console for a RocksDB checkpoint of every open store. The node must run
+# with --admin-port and --admin-token; pass the token in NEO_ADMIN_TOKEN.
+#
+# Both backup targets write the same layout (one RocksDB checkpoint per store
+# and a BACKUP_MANIFEST); db-backup needs `full` for the RocksDB backend, and
+# db-restore puts either back in place.
 .PHONY: backup-rocksdb
 backup-rocksdb:
-	@if [ -z "$(ROCKSDB_PATH)" ]; then echo "$(RED)Set ROCKSDB_PATH=/path/to/rocksdb$(NC)"; exit 1; fi
-	@echo "$(GREEN)Backing up RocksDB from $(ROCKSDB_PATH) -> $(BACKUP_DIR)...$(NC)"
-	./scripts/backup-rocksdb.sh "$(ROCKSDB_PATH)" "$(BACKUP_DIR)"
+	@echo "$(GREEN)Requesting a storage backup from the admin console at $(ADMIN_URL)...$(NC)"
+	./scripts/backup-rocksdb.sh --admin-url "$(ADMIN_URL)" --target "$(BACKUP_DIR)/neo-node-$$(date +%Y%m%d-%H%M%S)"
 
 # Release targets
 .PHONY: release

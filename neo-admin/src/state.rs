@@ -133,6 +133,10 @@ pub struct AdminActions {
     /// Run one deterministic on-demand AI diagnosis: `{}`. Returns the
     /// report; no restart is required.
     pub diagnose_ai_agent: Option<AdminAction>,
+    /// Copy every open store into a consistent backup directory:
+    /// `{ "target" }`. Returns the state of the backup job; the copy itself
+    /// runs in the background and `GET /api/backup` reports its progress.
+    pub start_backup: Option<AdminAction>,
 }
 
 /// Where the console reads the profile file it edits.
@@ -168,6 +172,8 @@ pub struct AdminSources {
     pub monitoring: Option<JsonSource>,
     /// Optional AI agent report (status snapshot, config, audit tail).
     pub ai_agent: Option<JsonSource>,
+    /// Optional storage backup report (state of the last or running backup).
+    pub backup: Option<JsonSource>,
     /// Write-capable operator actions (wallet management, credential
     /// rotation, signer service configuration).
     pub actions: AdminActions,

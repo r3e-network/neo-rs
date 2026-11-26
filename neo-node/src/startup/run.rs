@@ -172,6 +172,14 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     let store_provider = select_store_provider(backend_name.as_deref(), storage_config)?;
     if let (Some(_provider), Some(path)) = (&store_provider, &storage_path) {
+        // The marker files are only written into a directory that exists, and
+        // they are what tells a later boot which network the data belongs to.
+        // Creating the directory first marks a first boot too, instead of
+        // leaving the store unmarked until it is opened a second time.
+        if !read_only_storage {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("failed to create storage directory {path}"))?;
+        }
         check_storage_network(path, protocol_settings.network, read_only_storage)?;
     }
     if store_provider.is_some() && storage_path.is_none() {
@@ -342,6 +350,27 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("failed to shut down NeoSystem after genesis persist")?;
+        return Ok(());
+    }
+
+    if let Some(backup_dir) = cli.backup_dir.as_ref() {
+        let backup = crate::backup::create_backup(&system, storage_path.as_deref(), backup_dir)
+            .map(|report| {
+                info!(
+                    target: "neo",
+                    backup = %report.target.display(),
+                    stores = report.stores.len(),
+                    block_height_at_start = report.block_height_at_start,
+                    block_height_at_end = report.block_height_at_end,
+                    "storage backup written; shutting down"
+                )
+            });
+        system
+            .shutdown()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to shut down NeoSystem after storage backup")?;
+        backup.map_err(anyhow::Error::msg)?;
         return Ok(());
     }
 

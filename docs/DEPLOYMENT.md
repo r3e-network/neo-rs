@@ -819,13 +819,14 @@ Storage breakdown:
 
 #### Standard Upgrade
 
-1. **Prepare backup:**
+1. **Prepare backup** (a RocksDB checkpoint of every store; the target
+   directory must not exist yet):
 ```bash
 # Stop the node
 sudo systemctl stop neo-node
 
 # Create backup
-make backup-rocksdb ROCKSDB_PATH=/var/neo/mainnet BACKUP_DIR=/backups/$(date +%Y%m%d)
+neo-node --config /etc/neo/config.toml --backup-dir /backups/neo-node-$(date +%Y%m%d)
 ```
 
 2. **Deploy new version:**
@@ -864,25 +865,45 @@ For breaking changes (check CHANGELOG.md):
 
 ### Backup/Restore
 
+A backup is a directory with one RocksDB checkpoint per open store and a
+`BACKUP_MANIFEST` naming the stores and the block range. RocksDB writes each
+copy itself, so every store is one point in time. Do not `tar` or copy the data
+directory of a running node: the copy races compaction and WAL rotation and
+can yield a store that fails to open or lacks its newest blocks.
+
 #### Automated Backup
 
-Using the included script:
-```bash
-# Daily backup via cron (add to crontab)
-0 2 * * * /opt/neo/scripts/backup-rocksdb.sh /var/neo/mainnet /backups
+With the node running, through its admin console. The node must run with
+`--admin-port` and `--admin-token` ([docs/admin-console.md](admin-console.md));
+the script reads the token from `NEO_ADMIN_TOKEN` unless `--token` is given.
 
-# Or use make target
-make backup-rocksdb ROCKSDB_PATH=/var/neo/mainnet BACKUP_DIR=/backups
+```bash
+# One-off
+scripts/backup-rocksdb.sh --target /backups/neo-node-$(date +%Y%m%d)
+
+# Daily via cron (add to the crontab). Without --target the backup lands in
+# $BACKUP_DIR/neo-node-<timestamp>; --archive packs it and removes the directory.
+0 2 * * * . /etc/neo/backup.env && /opt/neo/scripts/backup-rocksdb.sh --archive >>/var/log/neo/backup.log 2>&1
 ```
+
+`/etc/neo/backup.env` (mode 600, root) holds `BACKUP_DIR=/backups` and
+`NEO_ADMIN_TOKEN=<token>`.
+
+The mainnet package needs no console: `deployment/mainnet/scripts/backup.sh`
+stops the service for the checkpoint and starts it again (`BACKUP_MODE=offline`,
+the default) or goes through the console (`BACKUP_MODE=online`, needs
+`NEO_ADMIN_PORT` and `NEO_ADMIN_TOKEN`).
 
 #### Manual Backup
 
+With the node stopped:
+
 ```bash
-# Stop node (recommended for consistency)
+# Stop node
 sudo systemctl stop neo-node
 
-# Create tarball
-sudo tar czf /backups/neo-$(date +%Y%m%d).tar.gz /var/neo/mainnet
+# Create backup
+sudo -u neo neo-node --config /etc/neo/config.toml --backup-dir /backups/neo-node-$(date +%Y%m%d)
 
 # Start node
 sudo systemctl start neo-node
@@ -890,22 +911,30 @@ sudo systemctl start neo-node
 
 #### Restore from Backup
 
+`scripts/restore-backup.sh` refuses to run while a `neo-node` process is up. The
+stores go back to the paths recorded in the manifest; directories they replace
+are kept as `<dir>.pre-restore-<timestamp>`, nothing is deleted.
+
 ```bash
 # Stop the node
 sudo systemctl stop neo-node
 
-# Remove current data (or move aside)
-sudo mv /var/neo/mainnet /var/neo/mainnet.old
+# Unpack an archive first
+tar -xzf /backups/neo-node-20260128.tar.gz -C /backups
 
-# Extract backup
-sudo tar xzf /backups/neo-20260128.tar.gz -C /
-
-# Fix permissions
-sudo chown -R neo:neo /var/neo/mainnet
+# Show the plan, then restore
+sudo -u neo scripts/restore-backup.sh /backups/neo-node-20260128 --dry-run
+sudo -u neo scripts/restore-backup.sh /backups/neo-node-20260128
 
 # Start node
 sudo systemctl start neo-node
 ```
+
+`--to <dir>` restores the copies elsewhere, to open them as a second node before
+trusting the backup; `--store name=path` places a single store.
+`.github/workflows/backup-drill.yml` runs the whole path (online backup, restore,
+node boot on the restored stores, offline backup) on every change to the backup
+code and once a week.
 
 #### Rolling Back
 
@@ -917,9 +946,8 @@ sudo systemctl stop neo-node
 # Restore previous binaries from backup
 sudo cp /backups/neo-node-v0.7.0 /usr/local/bin/neo-node
 
-# Restore data if needed
-sudo rm -rf /var/neo/mainnet
-sudo tar xzf /backups/neo-pre-upgrade.tar.gz -C /
+# Restore the data from the backup taken before the upgrade (node stopped)
+sudo -u neo scripts/restore-backup.sh /backups/neo-node-20260128
 
 # Start previous version
 sudo systemctl start neo-node
@@ -1020,5 +1048,7 @@ grep -A5 '\[rpc\]' /opt/neo/config.toml
 | `make compose-up` | Start docker-compose stack |
 | `make compose-down` | Stop docker-compose stack |
 | `make preflight` | Run config checks |
-| `make backup-rocksdb` | Backup RocksDB data |
+| `make backup-rocksdb` | Consistent backup of a running node (RocksDB checkpoint via the admin console) |
+| `make db-backup` | Consistent backup with the node stopped (`neo-node --backup-dir`) |
+| `make db-restore` | Put a backup back in place |
 | `make ci` | Run full CI checks |

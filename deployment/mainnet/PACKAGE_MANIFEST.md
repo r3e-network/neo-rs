@@ -80,9 +80,9 @@ deployment/mainnet/
    - Metrics validation
 
 3. `scripts/backup.sh` - Backup automation
-   - Data backup
+   - Store backup (one RocksDB checkpoint per store; `BACKUP_MODE=offline` or `online`)
    - Config backup
-   - Checksum verification
+   - Backup layout verification
    - Retention policy (7 days)
 
 4. `scripts/migration/migrate_from_csharp.sh` - Migration tool

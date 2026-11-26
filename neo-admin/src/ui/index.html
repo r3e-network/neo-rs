@@ -385,6 +385,7 @@ const S = {
   metrics: null,
   roles: null, monitoring: null,
   aiAgent: null, aiDiag: null,
+  backup: null,
 };
 
 async function api(path, opts) {
@@ -570,7 +571,11 @@ async function refresh() {
     S.samples.push({ t: snap.updated_at_unix, h: snap.block_height, hh: snap.header_height, p: snap.peer_count, m: snap.mempool_total });
     if (S.samples.length > 90) S.samples.shift();
     updateTopbar(ov);
-    if (S.tab === 'overview') { S.roles = S.roles || await api('/api/roles').catch(() => null); renderOverview(); }
+    if (S.tab === 'overview') {
+      S.roles = S.roles || await api('/api/roles').catch(() => null);
+      S.backup = await api('/api/backup').catch(() => null);
+      renderOverview();
+    }
     if (S.tab === 'peers') await refreshPeers();
     if (S.tab === 'config' && !S.config) await refreshConfig(false);
     if (S.tab === 'identity' && !S.config) await refreshConfig(false);
@@ -665,6 +670,7 @@ function renderOverview() {
           <dt>Storage</dt><dd class="mono">${esc(s.storage_path || 'in-memory')} <span class="muted">(${esc(s.storage_backend)})</span></dd>
           <dt>Sync state</dt><dd>${s.is_syncing ? (s.fast_sync ? 'catching up (fast sync)' : 'catching up') : 'at tip'}</dd>
           <dt>Snapshot age</dt><dd>${ago(s.updated_at_unix, ov.server_time_unix)}${ov.stale ? ' <span class="badge err">stale</span>' : ''}</dd>
+          ${backupRow()}
           ${roleChipsRow()}
         </dl>
       </div>
@@ -1730,6 +1736,50 @@ async function saveAiAgentConfig() {
   } catch (e) {
     toast('save rejected: ' + e.message, 'err');
   }
+}
+
+/* ============================ storage backup ============================ */
+const BACKUP_STATES = {
+  idle: ['dim', 'none yet'], running: ['warn', 'running'],
+  done: ['ok', 'done'], failed: ['err', 'failed'],
+};
+function fmtMs(ms) {
+  if (ms == null) return '—';
+  if (ms < 1000) return ms + ' ms';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+  return fmtUptime(Math.floor(ms / 1000));
+}
+/* A sibling of the storage directory: a backup kept inside a store would be
+   lost with the store, and the node refuses such a target. */
+function defaultBackupTarget() {
+  const path = S.overview && S.overview.snapshot.storage_path;
+  if (!path) return '';
+  return path.replace(/[\\/]+$/, '') + '-backup-' + new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '-');
+}
+function backupRow() {
+  const b = S.backup;
+  if (!b) return '';
+  const state = BACKUP_STATES[b.state] || ['dim', b.state];
+  const parts = [];
+  if (b.target) parts.push(`<span class="mono">${esc(b.target)}</span>`);
+  if (b.stores && b.stores.length) parts.push(`${b.stores.length} store${b.stores.length > 1 ? 's' : ''}`);
+  if (b.block_height_at_start != null) parts.push(`chain at ${fmtInt(b.block_height_at_start)}`);
+  if (b.elapsed_ms != null) parts.push(fmtMs(b.elapsed_ms));
+  if (b.error) parts.push(esc(b.error));
+  const running = b.state === 'running';
+  return `<dt>Storage backup</dt><dd><span class="badge ${state[0]}">${state[1]}</span>${parts.length ? ' ' + parts.join(' · ') : ''}
+    <button class="btn sm ghost" id="backup-now" onclick="startBackup()"${running ? ' disabled' : ''}>${running ? 'copying…' : 'back up now'}</button></dd>`;
+}
+async function startBackup() {
+  const target = window.prompt('Directory to write the backup to (must not exist yet):', defaultBackupTarget());
+  if (!target || !target.trim()) return;
+  try {
+    S.backup = await apiPost('/api/backup/start', { target: target.trim() });
+    toast('storage backup started', 'ok');
+  } catch (e) {
+    toast('backup refused: ' + e.message, 'err');
+  }
+  renderOverview();
 }
 
 /* ============================ render/boot ============================ */

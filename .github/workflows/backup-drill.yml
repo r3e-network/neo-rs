@@ -1,0 +1,252 @@
+name: Backup drill
+
+# Proves that a backup taken from a node can be restored, end to end:
+#
+# 1. the RocksDB checkpoint tests of the storage layer,
+# 2. the in-process drill (copy a running node's stores, boot a node on the
+#    copies),
+# 3. the shipped scripts against a real binary: an online backup through the
+#    admin console, an offline one with `--backup-dir`, and a restore after
+#    which a node boots on the copies.
+#
+# It is a workflow of its own because ci.yml does not build the node with the
+# `full` feature set (the RocksDB C++ build dominates its budget), so none of
+# the backup code is exercised there.
+
+'on':
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'Cargo.*'
+      - 'neo-storage/**'
+      - 'neo-node/**'
+      - 'neo-admin/**'
+      - 'scripts/backup-rocksdb.sh'
+      - 'scripts/restore-backup.sh'
+      - 'deployment/mainnet/scripts/backup.sh'
+      - '.github/workflows/backup-drill.yml'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'Cargo.*'
+      - 'neo-storage/**'
+      - 'neo-node/**'
+      - 'neo-admin/**'
+      - 'scripts/backup-rocksdb.sh'
+      - 'scripts/restore-backup.sh'
+      - 'deployment/mainnet/scripts/backup.sh'
+      - '.github/workflows/backup-drill.yml'
+  schedule:
+    # Weekly, so a backup still restores when the surrounding code moved on.
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: backup-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  drill:
+    name: Backup and restore drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reclaim runner disk space
+        run: |
+          sudo rm -rf /usr/lib/android /opt/ghc /usr/share/dotnet
+          sudo docker image prune -af || true
+      - name: Cache APT packages
+        uses: awalsh128/cache-apt-pkgs-action@latest
+        with:
+          packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
+            libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
+          version: 1.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Cache cargo registry & git
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-backup-drill
+      - name: Shell syntax
+        run: |
+          bash -n scripts/backup-rocksdb.sh
+          bash -n scripts/restore-backup.sh
+          bash -n deployment/mainnet/scripts/backup.sh
+      - name: Storage checkpoint tests
+        run: cargo test -p neo-storage --features rocksdb --lib checkpoint
+      - name: In-process backup and restore drill
+        run: cargo test -p neo-node --features full backup
+      - name: Build the node
+        run: cargo build -p neo-node --features full
+      - name: Online backup, restore and reboot through the shipped scripts
+        run: |
+          set -euo pipefail
+          mkdir -p drill
+          # Isolated stores, no peers, loopback only. The derived store sits
+          # outside the chain store so the backup carries more than one.
+          cat > drill/node.toml <<'EOF'
+          [network]
+          network_type = "TestNet"
+          network_magic = 0x3554334E
+
+          [storage]
+          backend = "rocksdb"
+          data_dir = "./drill/live"
+          read_only = false
+          cache_size = 256
+          write_buffer_size = 64
+          max_open_files = 256
+          compression = "lz4"
+
+          [application_logs]
+          enabled = true
+          path = "./drill/app-logs"
+
+          [p2p]
+          port = 20391
+          max_connections = 8
+          min_desired_connections = 0
+          max_connections_per_address = 2
+          seed_nodes = []
+          enable_compression = true
+
+          [rpc]
+          enabled = true
+          port = 20392
+          bind_address = "127.0.0.1"
+          cors_enabled = false
+          auth_enabled = false
+
+          [consensus]
+          enabled = false
+          auto_start = true
+
+          [telemetry.metrics]
+          enabled = false
+          port = 20911
+          bind_address = "127.0.0.1"
+
+          [logging]
+          level = "info"
+          format = "pretty"
+          file_path = "./drill/logs/neo-node.log"
+
+          [oracle_service]
+          enabled = false
+          EOF
+          token=drill-token-0123456789
+          export NEO_ADMIN_TOKEN="$token"
+          export NEO_ADMIN_PORT=49340
+          NODE_PID=""
+
+          start_node() { # <config> <admin port> <log>
+            ./target/debug/neo-node --config "$1" --admin-port "$2" --admin-token "$token" >"$3" 2>&1 &
+            NODE_PID=$!
+            for _ in $(seq 1 120); do
+              if curl -sf "http://127.0.0.1:$2/healthz" >/dev/null; then return 0; fi
+              if ! kill -0 "$NODE_PID" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            echo "node started from $1 did not become healthy"
+            tail -n 40 "$3"
+            return 1
+          }
+          stop_node() {
+            if [[ -n "$NODE_PID" ]]; then
+              kill "$NODE_PID" 2>/dev/null || true
+              wait "$NODE_PID" 2>/dev/null || true
+              NODE_PID=""
+            fi
+          }
+          trap stop_node EXIT
+
+          start_node drill/node.toml 49340 drill/live.log
+          stores_of() { sed -n 's/^stores=//p' "drill/backups/$1/BACKUP_MANIFEST"; }
+
+          # Online backup through the admin console.
+          scripts/backup-rocksdb.sh --target "$PWD/drill/backups/online" --poll 1
+          grep -qx 'format=neo-rs-backup/1' drill/backups/online/BACKUP_MANIFEST
+          grep -qx 'primary_store=live' drill/backups/online/BACKUP_MANIFEST
+          grep -q '^store\.live=' drill/backups/online/BACKUP_MANIFEST
+          grep -q '^store\.app-logs=' drill/backups/online/BACKUP_MANIFEST
+          test -f drill/backups/online/live/CURRENT
+          test -f drill/backups/online/live/network.meta
+          echo "online backup holds: $(stores_of online)"
+
+          # A backup is never merged into an existing directory.
+          if scripts/backup-rocksdb.sh --target "$PWD/drill/backups/online" --poll 1 >drill/refused.log 2>&1; then
+            echo "an existing backup directory was accepted"; exit 1
+          fi
+          grep -q "already exists" drill/refused.log
+
+          # The node refuses a target kept inside one of its stores.
+          if scripts/backup-rocksdb.sh --target "$PWD/drill/live/inside" --poll 1 >drill/overlap.log 2>&1; then
+            echo "a target inside a store was accepted"; exit 1
+          fi
+          grep -q "overlaps the open store" drill/overlap.log
+
+          # --archive packs the finished backup and removes the directory.
+          scripts/backup-rocksdb.sh --target "$PWD/drill/backups/archive" --poll 1 --archive
+          test -f drill/backups/archive.tar.gz
+          test ! -e drill/backups/archive
+          # Listed to a file first: under pipefail a grep that stops reading
+          # early would fail tar with SIGPIPE.
+          tar -tzf drill/backups/archive.tar.gz >drill/archive-list.txt
+          grep -qx 'archive/BACKUP_MANIFEST' drill/archive-list.txt
+
+          # A restore never runs against a live node.
+          if scripts/restore-backup.sh drill/backups/online --to drill/restored -y >drill/busy.log 2>&1; then
+            echo "a restore ran while the node was up"; exit 1
+          fi
+          grep -q "neo-node process is running" drill/busy.log
+          stop_node
+
+          # Restore to a new location; the dry run leaves nothing behind.
+          scripts/restore-backup.sh drill/backups/online --to drill/restored --dry-run
+          test ! -e drill/restored
+          scripts/restore-backup.sh drill/backups/online --to drill/restored -y
+          test -f drill/restored/live/CURRENT
+          test -f drill/restored/app-logs/CURRENT
+
+          # A node boots on the restored copies.
+          sed -e 's#\./drill/live#./drill/restored/live#' -e 's#\./drill/app-logs#./drill/restored/app-logs#' \
+            drill/node.toml > drill/restored.toml
+          start_node drill/restored.toml 49341 drill/restored.log
+          stop_node
+
+          # Restoring again keeps the previous copy instead of deleting it.
+          scripts/restore-backup.sh drill/backups/online --to drill/restored -y
+          ls -d drill/restored/*.pre-restore-*/ >/dev/null
+          test -f drill/restored/live/CURRENT
+
+          echo "drill passed"
+
+          # Offline backup of a stopped node, what `make db-backup` runs.
+          ./target/debug/neo-node --config drill/restored.toml --backup-dir "$PWD/drill/backups/offline" >drill/offline.log 2>&1
+          grep -qx 'format=neo-rs-backup/1' drill/backups/offline/BACKUP_MANIFEST
+          grep -q '^store\.live=' drill/backups/offline/BACKUP_MANIFEST
+          grep -q '^store\.app-logs=' drill/backups/offline/BACKUP_MANIFEST
+          echo "offline backup holds: $(stores_of offline)"
+
+          # A directory without a manifest is not a backup.
+          if scripts/restore-backup.sh drill/restored --to drill/other -y >drill/notabackup.log 2>&1; then
+            echo "a directory without BACKUP_MANIFEST was restored"; exit 1
+          fi
+          grep -q "no BACKUP_MANIFEST" drill/notabackup.log
+      - name: Drill logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-drill-logs
+          path: drill/*.log
+          retention-days: 7

@@ -3,14 +3,19 @@ use crate::persistence::{
     read_cache::ReadCacheConfig,
     storage::{CompactionStrategy, CompressionAlgorithm, StorageConfig},
     store::{CacheUsageStats, Store},
-    store_provider::StoreProvider,
+    store_provider::{StoreCheckpoint, StoreProvider},
     write_batch_buffer::{WriteBatchBuffer, WriteBatchConfig},
 };
+use parking_lot::Mutex;
 use rocksdb::{
     BlockBasedOptions, Cache, DB, DBIteratorWithThreadMode, DataBlockIndexType, Direction,
     IteratorMode, Options, ReadOptions, Snapshot as DbSnapshot,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+};
 
 use super::store::RocksDbStore;
 
@@ -86,8 +91,61 @@ pub(crate) fn resolve_row_cache_capacity(
     }
 }
 
+/// Names a store after its directory without clashing with the names taken so
+/// far.
+///
+/// A directory name is unique only among its siblings, so two stores under
+/// different parents can share one. The comparison ignores case because the
+/// checkpoint may be written to a case-insensitive filesystem.
+fn unique_store_name(source: &Path, taken: &mut Vec<String>) -> String {
+    let base = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("store");
+    let mut candidate = base.to_string();
+    let mut suffix = 2;
+    while taken
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    taken.push(candidate.clone());
+    candidate
+}
+
+/// Whether the checkpoint target and an open store lie inside one another.
+///
+/// Both paths are made absolute and compared component by component. Symlinks
+/// are not resolved, because the target does not exist yet. On Windows the
+/// comparison ignores case, as the filesystem does.
+fn paths_overlap(target: &Path, store: &Path) -> bool {
+    fn components(path: &Path) -> Vec<String> {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .components()
+            .map(|component| {
+                let text = component.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) {
+                    text.to_lowercase()
+                } else {
+                    text
+                }
+            })
+            .collect()
+    }
+    fn contains(outer: &[String], inner: &[String]) -> bool {
+        inner.len() >= outer.len() && inner[..outer.len()] == *outer
+    }
+
+    let target = components(target);
+    let store = components(store);
+    contains(&target, &store) || contains(&store, &target)
+}
+
 /// RocksDB-backed store provider compatible with Neo's `Store`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RocksDBStoreProvider {
     base_config: StorageConfig,
     batch_config: BatchCommitConfig,
@@ -100,6 +158,23 @@ pub struct RocksDBStoreProvider {
     enable_read_ahead: bool,
     /// Verify block checksums on every read (safety default).
     verify_checksums: bool,
+    /// Stores this provider opened, oldest first, that are still alive.
+    ///
+    /// Only weak references are kept: a store the node closed must not be held
+    /// open by a backup, because its directory stays locked until then.
+    opened: Arc<Mutex<Vec<(PathBuf, Weak<RocksDbStore>)>>>,
+}
+
+impl std::fmt::Debug for RocksDBStoreProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RocksDBStoreProvider")
+            .field("base_config", &self.base_config)
+            .field("batch_config", &self.batch_config)
+            .field("enable_bloom_filters", &self.enable_bloom_filters)
+            .field("enable_read_ahead", &self.enable_read_ahead)
+            .field("verify_checksums", &self.verify_checksums)
+            .finish()
+    }
 }
 
 impl RocksDBStoreProvider {
@@ -113,6 +188,7 @@ impl RocksDBStoreProvider {
             enable_bloom_filters: true,
             enable_read_ahead: true,
             verify_checksums: true,
+            opened: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -199,7 +275,79 @@ impl StoreProvider for RocksDBStoreProvider {
     }
 
     fn get_store(&self, path: &str) -> StorageResult<Arc<dyn Store>> {
-        Ok(Arc::new(self.get_rocksdb_store(path)?))
+        let resolved = self.resolved_path(path);
+        let store = Arc::new(self.get_rocksdb_store(path)?);
+        // Recorded as an absolute path: a backup manifest names where a copy
+        // came from, and putting it back must not depend on the node's working
+        // directory.
+        let source = std::path::absolute(&resolved).unwrap_or(resolved);
+        self.opened.lock().push((source, Arc::downgrade(&store)));
+        Ok(store)
+    }
+
+    fn checkpoint_all(&self, target: &Path) -> StorageResult<Vec<StoreCheckpoint>> {
+        let live = {
+            let mut opened = self.opened.lock();
+            opened.retain(|(_, store)| store.strong_count() > 0);
+            opened
+                .iter()
+                .filter_map(|(path, store)| store.upgrade().map(|store| (path.clone(), store)))
+                .collect::<Vec<_>>()
+        };
+        if live.is_empty() {
+            return Err(StorageError::invalid_operation(
+                "RocksDB provider has no open store to checkpoint",
+            ));
+        }
+
+        // RocksDB builds each copy in a sibling `.tmp` directory and renames
+        // it, so the target has to exist but must still be empty: merging a
+        // new point in time into an old backup would corrupt the old one.
+        if target.exists() {
+            return Err(StorageError::invalid_operation(format!(
+                "checkpoint directory {} already exists",
+                target.display()
+            )));
+        }
+        // A copy kept inside a store is lost with the store and is skipped by
+        // the next checkpoint of it; a target that holds a store would make the
+        // restore copy live data back over itself.
+        if let Some((source, _)) = live
+            .iter()
+            .find(|(source, _)| paths_overlap(target, source))
+        {
+            return Err(StorageError::invalid_operation(format!(
+                "checkpoint directory {} overlaps the open store {}",
+                target.display(),
+                source.display()
+            )));
+        }
+        fs::create_dir_all(target).map_err(|err| {
+            StorageError::io(format!(
+                "failed to create checkpoint directory {}: {err}",
+                target.display()
+            ))
+        })?;
+
+        // The manifest file shares the directory with the store copies.
+        let mut taken = vec!["backup_manifest".to_string()];
+        let mut checkpoints = Vec::with_capacity(live.len());
+        for (source, store) in live {
+            let name = unique_store_name(&source, &mut taken);
+            let checkpoint_path = target.join(&name);
+            store.checkpoint(&checkpoint_path).map_err(|err| {
+                StorageError::io(format!(
+                    "failed to checkpoint RocksDB store {}: {err}",
+                    source.display()
+                ))
+            })?;
+            checkpoints.push(StoreCheckpoint {
+                name,
+                source_path: source,
+                checkpoint_path,
+            });
+        }
+        Ok(checkpoints)
     }
 }
 
@@ -474,9 +622,36 @@ pub(crate) fn build_db_options_with_caches(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_row_cache_capacity;
+    use super::{paths_overlap, resolve_row_cache_capacity, unique_store_name};
+    use std::path::Path;
 
     const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn store_names_are_case_insensitive_and_fall_back_for_unnamed_paths() {
+        let mut taken = vec!["backup_manifest".to_string()];
+        assert_eq!(
+            unique_store_name(Path::new("x/backup_manifest"), &mut taken),
+            "backup_manifest-2",
+            "the manifest file name is never handed to a store"
+        );
+        assert_eq!(
+            unique_store_name(Path::new("y/BACKUP_MANIFEST"), &mut taken),
+            "BACKUP_MANIFEST-3"
+        );
+        assert_eq!(unique_store_name(Path::new(".."), &mut taken), "store");
+    }
+
+    #[test]
+    fn overlapping_paths_are_found_in_both_directions() {
+        assert!(paths_overlap(Path::new("data/backup"), Path::new("data")));
+        assert!(paths_overlap(
+            Path::new("data/../other"),
+            Path::new("other/backup")
+        ));
+        assert!(!paths_overlap(Path::new("data"), Path::new("data-2")));
+        assert!(!paths_overlap(Path::new("backups/2026"), Path::new("data")));
+    }
 
     #[test]
     fn unset_row_cache_derives_a_quarter_of_the_block_cache() {

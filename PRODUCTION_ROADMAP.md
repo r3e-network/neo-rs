@@ -11,7 +11,7 @@ node. The evidence behind every item is in
 | Workspace | 34 members, 30 source crates, 206.7k production LOC |
 | Tests | 118.4k LOC, run with nextest in CI |
 | Toolchain | Rust 1.100.0 pinned, edition 2024 |
-| Gates | fmt, clippy with warnings as errors, nextest, feature matrix, libFuzzer smoke, cargo-deny, surface parity, protocol goldens, coverage, Miri |
+| Gates | fmt, clippy with warnings as errors, nextest, feature matrix, libFuzzer smoke, cargo-deny, surface parity, protocol goldens, coverage, Miri, backup drill |
 | Releases | `v*` tag to `ghcr.io` with provenance and SBOM |
 
 ## P1 — Safety and operability
@@ -19,7 +19,7 @@ node. The evidence behind every item is in
 | # | Item | Done when |
 |---|---|---|
 | 1 | Peer reputation and bans wired to protocol failures (**done**) | A peer that sends malformed frames or invalid blocks is penalised, then banned; the ban holds on inbound and outbound paths; trusted peers are never auto-banned. Remaining: the ban list survives a restart |
-| 2 | Consistent online backup | `make db-backup` takes a RocksDB checkpoint of a running node; a nightly job restores it and opens the store |
+| 2 | Consistent online backup (**done**) | `neo-node --backup-dir`, the admin console and `make backup-rocksdb` take a RocksDB checkpoint of every open store; `backup-drill.yml` restores one and boots a node on the copies on every change to the backup code and weekly. Remaining: a timed restore of a mainnet-sized store |
 | 3 | Coverage floor | The coverage lane reports a number and fails below it |
 | 4 | UB detection | Miri passes on the foundation crates; an ASan lane runs the VM and codec tests on Linux |
 | 5 | Signed binaries | Each tag publishes linux/amd64 and linux/arm64 tarballs with SHA256SUMS |

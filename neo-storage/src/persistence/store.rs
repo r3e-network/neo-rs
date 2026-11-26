@@ -4,6 +4,7 @@ use super::{
     write_store::WriteStore,
 };
 use std::any::Any;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Delegate for OnNewSnapshot event
@@ -96,6 +97,18 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     fn try_flush_durable(&self) -> crate::error::StorageResult<()> {
         Err(crate::error::StorageError::InvalidOperation {
             message: "store backend does not support explicit durable flushes".to_string(),
+        })
+    }
+
+    /// Writes a consistent copy of the whole store to `path`.
+    ///
+    /// The backend that owns the data takes the copy, so it is valid while the
+    /// node keeps writing. `path` must not exist yet and belongs to the caller
+    /// once the call returns `Ok`; on `Err` it may hold a partial copy.
+    fn checkpoint(&self, path: &Path) -> crate::error::StorageResult<()> {
+        let _ = path;
+        Err(crate::error::StorageError::InvalidOperation {
+            message: "store backend does not support checkpoints".to_string(),
         })
     }
 

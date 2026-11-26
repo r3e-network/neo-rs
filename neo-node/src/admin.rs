@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ai_agent::AiAgentRuntime;
+use crate::backup::{BackupController, network_name};
 use crate::betterstack::{BetterStackStatus, BetterStackStatusReport};
 use crate::cli::NodeCli;
 use crate::config::{NodeConfig, SignerProviderKind};
@@ -25,7 +26,6 @@ use neo_admin::{
     LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTableStore,
     PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
 };
-use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_protocol::ProtocolSettings;
 use neo_system::NeoSystem;
 use neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256;
@@ -203,6 +203,9 @@ pub(crate) fn start_admin_console_if_enabled(
         &facts,
     ));
     let peer_store = PeerTableStore::new();
+    // Created before the storage path is handed to the profile validator: the
+    // backup needs the path to carry the storage marker files along.
+    let backup = Arc::new(BackupController::new(system.clone(), storage_path.clone()));
 
     spawn_status_pump(
         tasks,
@@ -236,7 +239,11 @@ pub(crate) fn start_admin_console_if_enabled(
         roles: Some(roles_source(&cli.config, protocol_settings.network, facts)),
         monitoring: Some(monitoring_source(&cli.config, betterstack_status)),
         ai_agent: Some(ai_agent_source(&cli.config, ai_agent_runtime.clone())),
-        actions: admin_actions(cli, protocol_settings, validator, &ai_agent_runtime),
+        backup: Some({
+            let backup = Arc::clone(&backup);
+            Arc::new(move || backup.status())
+        }),
+        actions: admin_actions(cli, protocol_settings, validator, &ai_agent_runtime, backup),
     };
 
     let shutdown = tasks.cancellation_token();
@@ -293,14 +300,6 @@ fn initial_snapshot(
         peer_lag: 0,
         disk_free_gb: None,
         disk_total_gb: None,
-    }
-}
-
-fn network_name(magic: u32) -> &'static str {
-    match magic {
-        MAINNET_MAGIC => "mainnet",
-        TESTNET_MAGIC => "testnet",
-        _ => "privatenet",
     }
 }
 
@@ -744,8 +743,8 @@ fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
 
 /// Operator actions served by the console: NEP-6 wallet creation and
 /// inspection, `[unlock_wallet]` wiring, RPC credential rotation, signer
-/// service configuration, role/telemetry section writes, and on-demand AI
-/// diagnostics. Every profile write reuses the console's
+/// service configuration, role/telemetry section writes, on-demand AI
+/// diagnostics, and storage backups. Every profile write reuses the console's
 /// validate/backup/atomic-replace path, so a failed action never leaves a
 /// half-written profile behind.
 fn admin_actions(
@@ -753,6 +752,7 @@ fn admin_actions(
     protocol_settings: &ProtocolSettings,
     validator: ConfigValidator,
     ai_agent_runtime: &Arc<AiAgentRuntime>,
+    backup: Arc<BackupController>,
 ) -> AdminActions {
     let settings = Arc::new(protocol_settings.clone());
     let profile = cli.config.clone();
@@ -807,6 +807,9 @@ fn admin_actions(
                 serde_json::to_value(&report)
                     .map_err(|err| format!("failed to serialize the diagnosis report: {err}"))
             }
+        })),
+        start_backup: Some(Arc::new(move |params: JsonValue| {
+            backup.start(&required_str(&params, "target")?)
         })),
     }
 }

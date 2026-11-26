@@ -281,6 +281,8 @@ Environment overrides:
 - `/live` is the liveness probe (always 200 while the process runs); `/healthz` (alias `/readyz`) is readiness and answers 503 while the header lag is over the limit.
 - `/metrics` in Prometheus text format is served on the same listener; the same listener is opened by `[telemetry.metrics] enabled = true` in the profile (default port 9090, loopback).
 - A ready-made Prometheus/Alertmanager/Grafana stack lives in `monitoring/` (see [Monitoring](docs/MONITORING.md)).
+- `NEO_ADMIN_PORT` starts the web admin console ([docs/admin-console.md](docs/admin-console.md)), `NEO_ADMIN_TOKEN` sets its bearer token (at least 16 characters).
+- `NEO_BACKUP_DIR` writes a consistent storage backup (RocksDB checkpoint of every open store) into that new directory and exits.
 
 Hardened RPC preset:
 
@@ -414,7 +416,7 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 ## Production notes
 
 - Build with `--release` (or the `production` profile). RocksDB is linked statically; the host only needs a C++ toolchain at build time and `libssl3`, `libsnappy`, `liblz4`, `libzstd`, `zlib` and `libbz2` at run time (see the runtime stage of `Dockerfile`).
-- Data directories carry `NETWORK_MAGIC` and `VERSION` markers; start a node only with matching binaries/configs for that path.
+- Data directories carry `network.meta` and `version.meta` markers (written on first boot); the node refuses a directory that is marked for another network.
 - Read-only storage mode is available for offline checks (`NEO_STORAGE_READONLY=1` + `--check-storage/--check-all`); the node will refuse to start in read-only mode.
 - Point `--storage` and `--config` to durable volumes; back up RocksDB data regularly.
 - RPC security: CORS is disabled by default in the production TOML; expose RPC through a reverse proxy with TLS/auth and rate limits if publishing it beyond localhost.
@@ -425,6 +427,6 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 - Keep peers and network magic consistent with your target network; verify via the TOML files.
 - For a systemd-based setup, see `docs/DEPLOYMENT.md` for a sample unit and checklist.
 - For day-to-day operations (health checks, backups, upgrades), see `docs/OPERATIONS.md`.
-- Backups: use `scripts/backup-rocksdb.sh <rocksdb_path> [backup_dir]` (or `make backup-rocksdb ROCKSDB_PATH=/path/to/db BACKUP_DIR=backups`) and keep backups off the data volume; stopping the node during backup is recommended.
+- Backups: `make backup-rocksdb` (or `scripts/backup-rocksdb.sh --target <new dir>`) asks a running node for a RocksDB checkpoint of every open store through its admin console; `make db-backup` writes the same layout with the node stopped (`neo-node --backup-dir <new dir>`). Never `tar` or copy the open data directory. Restore with `make db-restore` or `scripts/restore-backup.sh <backup_dir>`, and keep backups off the data volume.
 - Monitoring: see `docs/MONITORING.md` for suggested signals and alerts.
 - Releases: `docs/RELEASE.md` covers tagging and the GHCR publish workflow.

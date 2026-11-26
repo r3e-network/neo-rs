@@ -258,6 +258,20 @@ pub struct NodeCli {
     #[arg(long, requires = "import_acc")]
     pub import_only: bool,
 
+    /// Copy every open store into a consistent backup directory, then exit.
+    ///
+    /// Each store is flushed and checkpointed by RocksDB itself, so the copy
+    /// is a point in time rather than a file-level snapshot of a live store.
+    /// The directory must not exist. Requires a RocksDB storage backend.
+    /// `scripts/restore-backup.sh` puts it back in place.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_BACKUP_DIR",
+        conflicts_with = "import_acc"
+    )]
+    pub backup_dir: Option<PathBuf>,
+
     /// Bootstrap the chain from an NGD data package before networking.
     ///
     /// Equivalent to `[fast_sync] enabled = true` in the profile: the node

@@ -95,6 +95,7 @@ async fn build_test_sources(profile: std::path::PathBuf) -> AdminSources {
         roles: None,
         monitoring: None,
         ai_agent: None,
+        backup: None,
         actions: crate::state::AdminActions::default(),
     }
 }
@@ -118,6 +119,7 @@ async fn wallet_actions_require_auth() {
         "/api/roles/configure",
         "/api/telemetry/configure",
         "/api/ai-agent/diagnose",
+        "/api/backup/start",
     ] {
         let response = warp::test::request()
             .method("POST")
@@ -590,11 +592,16 @@ async fn trusted_proxy_isolates_clients_and_refuses_direct_connections() {
 }
 
 #[tokio::test]
-async fn roles_monitoring_and_ai_agent_reports_absent_answer_503() {
+async fn roles_monitoring_ai_agent_and_backup_reports_absent_answer_503() {
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = routes(test_state(dir.path()).await);
 
-    for path in ["/api/roles", "/api/monitoring", "/api/ai-agent"] {
+    for path in [
+        "/api/roles",
+        "/api/monitoring",
+        "/api/ai-agent",
+        "/api/backup",
+    ] {
         let response = warp::test::request()
             .path(path)
             .header("authorization", auth_header())
@@ -607,7 +614,7 @@ async fn roles_monitoring_and_ai_agent_reports_absent_answer_503() {
 }
 
 #[tokio::test]
-async fn roles_monitoring_and_ai_agent_reports_served_with_auth() {
+async fn roles_monitoring_ai_agent_and_backup_reports_served_with_auth() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut state = crate::api::AdminState::new_for_testing(
         TEST_TOKEN,
@@ -634,6 +641,13 @@ async fn roles_monitoring_and_ai_agent_reports_served_with_auth() {
             "audit": { "entries": [] },
         })
     }));
+    state.sources.backup = Some(Arc::new(|| {
+        serde_json::json!({
+            "state": "idle",
+            "storage_path": "/var/neo/data",
+            "stores": [],
+        })
+    }));
     let routes = routes(Arc::new(state));
 
     // Reports require the token.
@@ -647,6 +661,7 @@ async fn roles_monitoring_and_ai_agent_reports_served_with_auth() {
         ("/api/roles", "\"oracle\""),
         ("/api/monitoring", "betterstack"),
         ("/api/ai-agent", "\"observe_only\":true"),
+        ("/api/backup", "\"state\":\"idle\""),
     ] {
         let response = warp::test::request()
             .path(path)
@@ -743,6 +758,61 @@ async fn telemetry_configure_and_ai_agent_diagnose_dispatch_actions() {
 }
 
 #[tokio::test]
+async fn backup_start_hands_the_target_to_the_action() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.actions.start_backup = Some(Arc::new(|params: crate::state::JsonValue| {
+        let target = params["target"].as_str().unwrap_or_default();
+        if target.is_empty() {
+            return Err("target is required".to_string());
+        }
+        Ok(serde_json::json!({ "state": "running", "target": target }))
+    }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/backup/start")
+        .header("authorization", auth_header())
+        .body(r#"{ "target": "/backups/nightly" }"#)
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["state"], "running");
+    assert_eq!(body["data"]["target"], "/backups/nightly");
+
+    // The report route is not shadowed by the action that lives below it.
+    let response = warp::test::request()
+        .path("/api/backup")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 503, "no backup source was installed");
+
+    // An action error (here: a refused target) renders as HTTP 400.
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/backup/start")
+        .header("authorization", auth_header())
+        .body("{}")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("target is required")
+    );
+}
+
+#[tokio::test]
 async fn auth_failures_engage_throttle_with_429() {
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = routes(test_state(dir.path()).await);
@@ -819,6 +889,7 @@ async fn action_and_report_routes_enforce_methods() {
         "/api/security/rotate-rpc-credentials",
         "/api/roles/configure",
         "/api/ai-agent/diagnose",
+        "/api/backup/start",
     ] {
         let response = warp::test::request()
             .path(path)
@@ -829,7 +900,13 @@ async fn action_and_report_routes_enforce_methods() {
     }
 
     // Reports are GET-only: POST cannot reach the handlers.
-    for path in ["/api/overview", "/api/keys", "/api/roles", "/api/ai-agent"] {
+    for path in [
+        "/api/overview",
+        "/api/keys",
+        "/api/roles",
+        "/api/ai-agent",
+        "/api/backup",
+    ] {
         let response = warp::test::request()
             .method("POST")
             .path(path)

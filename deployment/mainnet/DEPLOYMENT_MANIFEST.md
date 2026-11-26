@@ -151,9 +151,11 @@ max_files = 10
 - Monitors resource usage
 
 #### Backup Script: `backup.sh`
-- Backs up blockchain data
+- Backs up the stores as one RocksDB checkpoint each (`BACKUP_MODE=offline` stops the service for the copy, `online` goes through the admin console)
 - Backs up configuration
+- Verifies the backup layout (`BACKUP_MANIFEST`, one `CURRENT` per store copy)
 - Rotation policy (keep last 7 days)
+- Restore with the service stopped: `scripts/restore-backup.sh <backup>/data`
 
 ### 5. Monitoring Setup
 **Location**: `monitoring/`

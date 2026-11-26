@@ -25,10 +25,10 @@ use neo_storage::persistence::providers::rocksdb::BatchCommitConfig;
 pub(crate) const STORAGE_VERSION: u32 = 1;
 
 /// Network identifier file name for storage validation.
-const NETWORK_METADATA_FILE: &str = "network.meta";
+pub(crate) const NETWORK_METADATA_FILE: &str = "network.meta";
 
 /// Storage version file name.
-const VERSION_METADATA_FILE: &str = "version.meta";
+pub(crate) const VERSION_METADATA_FILE: &str = "version.meta";
 
 /// Returns a human-readable build/feature summary string.
 pub(crate) fn build_feature_summary() -> String {

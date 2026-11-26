@@ -16,13 +16,15 @@ Practical checks and routines for running the `neo-node` daemon in production.
 
 ## Data and storage
 - Location: see `--storage` or TOML `storage.path` (`/var/neo/...` recommended; `/data/...` in Docker).
-- Backups: stop the service, snapshot the RocksDB directory (e.g., `tar czf /backups/neo-$(date +%F).tgz /var/neo/mainnet`), then start the service. The helper `scripts/backup-rocksdb.sh <rocksdb_path> [backup_dir]` (or `make backup-rocksdb ROCKSDB_PATH=/var/neo/mainnet BACKUP_DIR=/backups`) automates this.
+- Backups: a backup is one RocksDB checkpoint per open store, taken by RocksDB itself, plus a `BACKUP_MANIFEST` naming the stores and the block range. Never `tar` or copy the open data directory: such a copy races compaction and WAL rotation and can yield a store that fails to open or lacks its newest blocks. The target directory must not exist and must not lie inside a store; keep it off the data volume.
+  - Node running: `make backup-rocksdb`, or `scripts/backup-rocksdb.sh --target /backups/neo-node-$(date +%F)` (`--archive` packs it afterwards). The node must run with `--admin-port` and `--admin-token`; the script reads the token from `NEO_ADMIN_TOKEN`. The admin console's Overview tab has a "back up now" button for the same job.
+  - Node stopped: `neo-node --config <profile> --backup-dir /backups/neo-node-$(date +%F)`, or `make db-backup CONFIG=<profile>`; `deployment/mainnet/scripts/backup.sh` stops and restarts the service around it.
 - Live checkpoint (short pause, copy, resume): `scripts/checkpoint-live-rocksdb.sh <writer_pid> <rocksdb_path> [checkpoint_root]`.
 - Periodic live checkpoints with rotation: `scripts/checkpoint-live-rocksdb-loop.sh <writer_pid> <rocksdb_path> [interval_secs] [max_checkpoints] [checkpoint_root]` (default interval `1800`, retention `8`).
-- Restore: stop the service, untar the backup into the configured storage path, fix permissions for the `neo` user, then start the service.
+- Restore: stop the service first (the script refuses while a `neo-node` process runs), then `scripts/restore-backup.sh /backups/neo-node-2026-11-26` as the `neo` user. The stores go back to the paths recorded in the manifest; directories that are replaced are kept as `<dir>.pre-restore-<timestamp>`. `--dry-run` only prints the plan, `--to <dir>` restores the copies elsewhere first. Then start the service. `.github/workflows/backup-drill.yml` rehearses backup, restore and a node boot on the restored stores on every change to the backup code and once a week.
 - Disk space: keep at least 20% free where RocksDB resides; monitor inode usage.
-- Network markers: the CLI writes `NETWORK_MAGIC` into the data dir; ensure you use a matching directory per network.
-- Version markers: the node writes `VERSION` into the data dir; if it differs from the running binary, startup will fail—use a fresh path or migrate.
+- Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network.
+- Version markers: the node writes `version.meta`; a stored version that differs from the running binary is reported as a warning (migration may be required).
 - Fail-fast on RocksDB: the node now aborts if RocksDB cannot be opened instead of silently falling back to memory; check permissions and available disk if startup fails.
 - ContractManagement integrity guard: startup validates persisted non-native contract state for malformed payloads and duplicate contract IDs. If the check fails, startup aborts with a corruption error instead of continuing with undefined VM behavior.
 - If you see a ContractManagement corruption error (for example duplicate non-native contract IDs), restore from a known-good backup or resync from a clean storage directory.

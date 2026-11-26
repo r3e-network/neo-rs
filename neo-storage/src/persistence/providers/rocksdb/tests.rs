@@ -1,5 +1,6 @@
 use super::*;
 use crate::persistence::StoreCache;
+use crate::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use crate::persistence::read_only_store::ReadOnlyStoreGeneric;
 use crate::persistence::seek_direction::SeekDirection;
 use crate::persistence::storage::StorageConfig;
@@ -406,4 +407,190 @@ fn forward_raw_prefix_find_stops_at_prefix_boundary_in_store_and_snapshot() {
         .map(|(key, _)| key)
         .collect();
     assert_eq!(snapshot_keys, expected);
+}
+
+/// Commits one value to `store` and returns the key it was written under.
+fn commit_row(store: &Arc<dyn Store>, key: u8) -> Vec<u8> {
+    let key = vec![key];
+    let mut snapshot = store.snapshot();
+    let snapshot = Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+    snapshot
+        .put_sync(key.clone(), vec![0x11])
+        .expect("stage row");
+    snapshot.try_commit().expect("commit row");
+    key
+}
+
+fn open_copy(path: std::path::PathBuf) -> Arc<dyn Store> {
+    RocksDBStoreProvider::new(StorageConfig {
+        path,
+        ..Default::default()
+    })
+    .get_store("")
+    .expect("open checkpoint copy")
+}
+
+#[test]
+fn checkpoint_is_a_point_in_time_copy_of_a_live_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("rocksdb-checkpoint");
+    let copy_path = tmp.path().join("copy");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: db_path,
+        ..Default::default()
+    })
+    .with_batch_config(WriteBatchConfig::high_throughput());
+    let store = provider.get_store("").expect("rocksdb store");
+
+    // One row lives only in the memtable: the WAL is disabled and nothing has
+    // flushed it, so a copy that skipped the memtable would lose it.
+    let memtable_key = commit_row(&store, 0xA1);
+    store.checkpoint(&copy_path).expect("checkpoint live store");
+    let after_key = commit_row(&store, 0xB2);
+
+    assert!(
+        copy_path.join("CURRENT").exists(),
+        "copy is a RocksDB directory"
+    );
+    let restored = open_copy(copy_path);
+    assert_eq!(restored.snapshot().try_get(&memtable_key), Some(vec![0x11]));
+    assert_eq!(
+        restored.snapshot().try_get(&after_key),
+        None,
+        "a write after the checkpoint must not be in the copy"
+    );
+    assert_eq!(store.snapshot().try_get(&after_key), Some(vec![0x11]));
+}
+
+#[test]
+fn checkpoint_refuses_an_existing_directory() {
+    let tmp = TempDir::new().expect("tempdir");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: tmp.path().join("rocksdb-checkpoint-exists"),
+        ..Default::default()
+    });
+    let store = provider.get_store("").expect("rocksdb store");
+    let copy_path = tmp.path().join("copy");
+    store.checkpoint(&copy_path).expect("first checkpoint");
+
+    // An existing directory may be a backup that is still needed, so the copy
+    // must fail instead of merging two points in time into it.
+    assert!(store.checkpoint(&copy_path).is_err());
+}
+
+#[test]
+fn checkpoint_all_copies_every_live_store_in_opening_order() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("live");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: base.join("Data"),
+        ..Default::default()
+    });
+    let main = provider.get_store("").expect("main store");
+    let logs = provider
+        .get_store(base.join("ApplicationLogs").to_str().unwrap())
+        .expect("log store");
+    let main_key = commit_row(&main, 0x01);
+    let logs_key = commit_row(&logs, 0x02);
+
+    let target = tmp.path().join("backup");
+    let checkpoints = provider
+        .checkpoint_all(&target)
+        .expect("checkpoint all stores");
+    let names: Vec<&str> = checkpoints
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Data", "ApplicationLogs"]);
+    assert_eq!(
+        checkpoints[0].checkpoint_path,
+        target.join("Data"),
+        "each store lands in the directory its name gives"
+    );
+    assert_eq!(checkpoints[1].source_path, base.join("ApplicationLogs"));
+    assert_eq!(
+        open_copy(target.join("Data")).snapshot().try_get(&main_key),
+        Some(vec![0x11])
+    );
+    assert_eq!(
+        open_copy(target.join("ApplicationLogs"))
+            .snapshot()
+            .try_get(&logs_key),
+        Some(vec![0x11])
+    );
+
+    // A store the node closed is skipped, and a name that is taken twice is
+    // still told apart by its suffix.
+    drop(logs);
+    let second_named = provider
+        .get_store(base.join("other").join("Data").to_str().unwrap())
+        .expect("second store named Data");
+    let second = provider
+        .checkpoint_all(&tmp.path().join("backup-2"))
+        .expect("second checkpoint");
+    let names: Vec<&str> = second.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, vec!["Data", "Data-2"]);
+    drop(second_named);
+}
+
+#[test]
+fn checkpoint_all_without_a_live_store_fails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: tmp.path().join("rocksdb-no-live-store"),
+        ..Default::default()
+    });
+    let err = provider
+        .checkpoint_all(&tmp.path().join("backup"))
+        .expect_err("no store to copy");
+    assert!(
+        err.to_string().contains("no open store"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !tmp.path().join("backup").exists(),
+        "a refused checkpoint must not leave a directory behind"
+    );
+}
+
+#[test]
+fn checkpoint_all_refuses_a_target_that_overlaps_an_open_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("live");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: base.join("Data"),
+        ..Default::default()
+    });
+    let store = provider.get_store("").expect("main store");
+
+    // A target inside the open store is refused before anything is created.
+    // (A target that holds the store cannot be new, so it is refused as an
+    // existing directory first.)
+    let inside = base.join("Data").join("backup");
+    let err = provider
+        .checkpoint_all(&inside)
+        .expect_err("target inside the store");
+    assert!(
+        err.to_string().contains("overlaps the open store"),
+        "unexpected error: {err}"
+    );
+    assert!(!inside.exists(), "{} was not created", inside.display());
+
+    // A sibling of the stores is the normal layout and still works.
+    provider
+        .checkpoint_all(&tmp.path().join("backups").join("nightly"))
+        .expect("sibling target");
+    drop(store);
+}
+
+#[test]
+fn memory_provider_refuses_checkpoints() {
+    let tmp = TempDir::new().expect("tempdir");
+    let err = MemoryStoreProvider::new()
+        .checkpoint_all(&tmp.path().join("backup"))
+        .expect_err("memory has nothing to copy");
+    assert!(
+        err.to_string().contains("Memory"),
+        "unexpected error: {err}"
+    );
 }

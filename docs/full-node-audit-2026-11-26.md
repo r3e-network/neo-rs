@@ -24,7 +24,7 @@ reading the executing code.
 | RPC hardening | Good | body/batch/depth limits, rate limiter, gate, TLS |
 | Consensus (dBFT 2.0) | Good *(inferred)* | `neo-consensus/src/service/policy/*`, cluster tests |
 | P2P peer behaviour management | Weak (now fixed) | findings 1 and 2 |
-| Online backup and restore | **Weak** | finding 3 |
+| Online backup and restore | Weak (now fixed) | finding 3 |
 | Release engineering | Weak (now fixed) | finding 4 |
 | Coverage visibility | **Missing** | finding 5 |
 | UB detection (Miri, sanitizers) | **Missing** | finding 5 |
@@ -73,7 +73,10 @@ State at the audited commit:
   (`actor.rs:179`), including a peer that restarted or a transport reset. Ten
   such failures ban the IP for one hour. `is_trusted` is not consulted.
 
-### 3. P1 — Backups are a `tar` of a live RocksDB directory
+### 3. P1 — Backups are a `tar` of a live RocksDB directory (fixed)
+
+State at the audited commit. The fix is described under *Consistent backups*
+(below).
 
 `Makefile:243` (`db-backup`) and `scripts/backup-rocksdb.sh:28` archive the
 data directory without stopping the node and without a RocksDB checkpoint.
@@ -128,6 +131,11 @@ tree. Six production files still exceed 1,000 lines; the largest is
 | `PRODUCTION_ROADMAP.md` | Replaced the stale plan with the prioritised backlog below |
 | `docs/full-node-audit-2026-11-26.md` | This document |
 | `neo-p2p/src/p2p/` (`peer_policy.rs`, `error.rs`, `remote_node.rs`, `local_node/`, `task_manager/`), `neo-system/.../block_processing.rs` | Peer faults are scored and bans enforced on every connection path; see *Reputation wiring* below |
+| `neo-storage/src/persistence/` (`store.rs`, `store_provider.rs`, `providers/rocksdb/`) | `Store::checkpoint` and `StoreProvider::checkpoint_all`: one RocksDB checkpoint per open store |
+| `neo-node/src/backup.rs`, `cli.rs`, `admin.rs`, `startup/` | Backup layout and manifest, `--backup-dir`, the console job, the in-process restore drill |
+| `neo-admin/src/` (`api.rs`, `state.rs`, `tests.rs`, `ui/index.html`) | `GET /api/backup`, `POST /api/backup/start`, storage backup row on the Overview tab |
+| `scripts/backup-rocksdb.sh`, `scripts/restore-backup.sh`, `Makefile`, `deployment/mainnet/scripts/backup.sh` | Backup and restore tooling on the checkpoint layout |
+| `.github/workflows/backup-drill.yml` | New: checkpoint tests, in-process drill, end-to-end drill with the shipped scripts |
 
 `ci.yml` carried uncommitted changes during the first round and was left
 untouched.
@@ -206,10 +214,86 @@ The coverage floor (roadmap item 3) is not set yet: platform-specific code
 moves the number between Windows and the Linux runner, so the floor should be
 chosen from the first Linux CI report, with 70% as the working estimate.
 
+## Consistent backups (finding 3, applied in the follow-up round)
+
+A backup is a directory with one RocksDB checkpoint per open store and a
+`BACKUP_MANIFEST` (`format=neo-rs-backup/1`; network, block height and hash when
+the copy started, the store names with their source paths, `primary_store`).
+Nothing reads the open database files at file level any more.
+
+* `neo-storage`: `Store::checkpoint` wraps RocksDB's `Checkpoint` API.
+  `StoreProvider::checkpoint_all` copies every store a provider still has open,
+  in opening order, and names each copy after its source directory (a name
+  clash gets a suffix). It refuses a target that exists or overlaps an open
+  store, and holds only weak references, so a store the node closed is neither
+  copied nor kept locked. The memory provider refuses checkpoints.
+* `neo-node --backup-dir <new directory>` (`NEO_BACKUP_DIR`) writes a backup
+  with the node stopped and exits. `neo-node/src/backup.rs` owns the layout:
+  the manifest is written last, so a directory without one is not a backup. The
+  storage marker files (`network.meta`, `version.meta`) are copied next to the
+  primary store; without them a restored node could not tell which network the
+  data belongs to.
+* Admin console: `GET /api/backup` reports the last or running job, `POST
+  /api/backup/start` starts one, and the Overview tab has a "back up now"
+  button. One job at a time, on its own thread; the node keeps serving. The
+  stores are copied one after another, so a derived store can be slightly
+  newer than the chain store; the manifest records both heights.
+* Tooling: `scripts/backup-rocksdb.sh` starts an online backup through the
+  console and waits for it (`--archive` packs the result).
+  `scripts/restore-backup.sh` puts a backup back: `--dry-run`, refusal while a
+  `neo-node` process runs, `--to <dir>` to restore elsewhere first, and a
+  replaced directory is renamed to `<dir>.pre-restore-<timestamp>`, never
+  deleted. `make db-backup`, `db-restore` and `backup-rocksdb` wrap the three.
+  `deployment/mainnet/scripts/backup.sh` stops the service for the checkpoint
+  (`BACKUP_MODE=offline`, the default) or uses the console (`online`).
+* `.github/workflows/backup-drill.yml`, on every change to the storage, node
+  and admin crates and weekly: the checkpoint tests, the in-process drill, and
+  the shipped scripts against a real binary: online backup, the refusals
+  (existing target, target inside a store, restore while running, directory
+  without a manifest), a restore, a node boot on the restored stores, an
+  offline backup.
+
+The first drill run on a real binary found two gaps, both closed: the network
+marker was not written on a first boot (`check_storage_network` returned early
+for a directory that did not exist yet), and the manifest recorded a relative
+source path for a store opened through a relative profile path.
+
+Tests: checkpoint is a point-in-time copy of a live store (the copy opens and
+returns the source's writes, a later write is not in it), an existing target is
+refused, every live store is copied in opening order, no live store and an
+overlapping target fail, the memory provider refuses; manifest round trip and
+format refusal, values that would add a line are refused, the target must be
+new and resolves to an absolute path, a store without checkpoint support names
+its backend, the primary store matches the storage path however it is spelled,
+and the drill (`backup_restores_into_a_node_that_boots_on_it`: copy every
+store of a running system, boot a node on the copies, read the same genesis
+block and the row written before the backup; a row written after it is absent).
+Console: the report is served with the token and 503 without its source, the
+start action hands over the target.
+
+Verification (Windows host, 2026-11-26): `cargo test -p neo-storage --features
+rocksdb --lib` 249 passed; `cargo test -p neo-admin` 54 passed; `cargo test -p
+neo-node --features full backup` 7 passed; `cargo test -p neo-node` (default
+features) 269 passed. Clippy with `-D warnings` is clean for `neo-storage` (with
+and without `rocksdb`), `neo-admin` and `neo-node` (default features, `full`,
+`tee`, `tee-sgx`, `hsm-ledger`, `hsm-pkcs11`, and `full` plus the three optional
+capabilities, each also without the default features); `cargo fmt --all --check`
+is clean. The script body of the workflow was
+run locally against a debug build with the `full` feature: online backup of a
+running node (stores `live`, `app-logs`), existing and overlapping targets
+refused, archive written and listed, restore refused while the node was up,
+dry run left nothing behind, restore, node healthy on the restored stores,
+second restore kept the previous copies, offline backup, directory without a
+manifest refused.
+
+Not done: the drill uses a node at height 0, so the time a checkpoint of a
+mainnet-sized store takes is not measured, and a restored store is opened but
+not compared block by block with its source.
+
 ## Specified, not yet applied
 
-These fixes were specified while their files carried local changes. The files
-are clean now; the specifications stand as the plan.
+This fix was specified while its files carried local changes; the
+specification stands as the plan.
 
 ### Fuzz targets (finding 6)
 
@@ -217,12 +301,6 @@ New targets need a `[[bin]]` entry in `fuzz/Cargo.toml` and a matching matrix
 leg in `fuzz.yml`, otherwise they are built but never run. Recommended targets,
 in order: bounded VM execution over random opcodes with a gas cap, MPT trie
 insert and proof round-trip, RPC parameter conversion, storage key decode.
-
-### Backup (finding 3)
-
-Recommended: a `neo-node db checkpoint` subcommand built on RocksDB
-`Checkpoint`, with `make db-backup` calling it, plus a nightly job that
-restores the checkpoint and opens it.
 
 ## Backlog, in priority order
 
@@ -232,8 +310,8 @@ Each item names the reference implementation that proves it is worth doing.
 
 1. Reputation and ban wiring: done (above). Next steps are a persistent ban
    list and per-session request timeout scoring. *geth, reth.*
-2. Consistent online backup with restore verification. *geth `geth export`,
-   solana snapshots.*
+2. Consistent online backup with restore verification: done (above). *geth
+   `geth export`, solana snapshots.*
 3. Coverage baseline from the new lane, then `--fail-under-lines` so coverage
    cannot regress. *reth.*
 4. Extend Miri to `neo-actors` once its tests run clean under it; add an

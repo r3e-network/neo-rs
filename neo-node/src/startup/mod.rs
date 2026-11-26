@@ -14,10 +14,17 @@ mod signal;
 mod tasks;
 
 // The admin console (outside this module) needs the task registry and the
-// profile validator; re-export them instead of widening the modules.
-#[cfg(feature = "admin")]
+// profile validator, and the profile tests exercise the validator; re-export
+// them instead of widening the modules.
+#[cfg(any(feature = "admin", test))]
 pub(crate) use config::validate_node_config;
 #[cfg(feature = "admin")]
 pub(crate) use tasks::BackgroundTasks;
+
+// The storage backup (outside this module) carries the storage marker files
+// into a backup; its drill boots a node the way this module does.
+pub(crate) use config::{NETWORK_METADATA_FILE, VERSION_METADATA_FILE};
+#[cfg(all(test, feature = "full"))]
+pub(crate) use config::{check_storage_network, select_store_provider};
 
 pub(crate) use run::run;

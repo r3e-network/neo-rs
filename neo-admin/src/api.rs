@@ -302,6 +302,15 @@ fn api_routes(
         .and_then(get_ai_agent)
         .boxed();
 
+    let backup = warp::path("api")
+        .and(warp::path("backup"))
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(auth.clone())
+        .and(state_filter.clone())
+        .and_then(get_backup)
+        .boxed();
+
     // Operator actions: POST endpoints whose side effects live in the
     // embedder. Each dispatches a JSON body to the matching action source.
     let wallet_create = warp::path("api")
@@ -400,12 +409,25 @@ fn api_routes(
         .and(warp::path("ai-agent"))
         .and(warp::path("diagnose"))
         .and(warp::post())
+        .and(auth.clone())
+        .and(state_filter.clone())
+        .and(body_limit())
+        .and(warp::body::bytes())
+        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
+            dispatch_action(state.sources.actions.diagnose_ai_agent.clone(), body)
+        })
+        .boxed();
+
+    let backup_start = warp::path("api")
+        .and(warp::path("backup"))
+        .and(warp::path("start"))
+        .and(warp::post())
         .and(auth)
         .and(state_filter)
         .and(body_limit())
         .and(warp::body::bytes())
         .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.diagnose_ai_agent.clone(), body)
+            dispatch_action(state.sources.actions.start_backup.clone(), body)
         })
         .boxed();
 
@@ -420,6 +442,7 @@ fn api_routes(
         .or(roles)
         .or(monitoring)
         .or(ai_agent)
+        .or(backup)
         .or(wallet_create)
         .or(wallet_open)
         .or(wallet_attach)
@@ -428,6 +451,7 @@ fn api_routes(
         .or(roles_configure)
         .or(telemetry_configure)
         .or(ai_agent_diagnose)
+        .or(backup_start)
 }
 
 async fn config_handler(
@@ -648,6 +672,16 @@ async fn get_ai_agent(state: Arc<AdminState>) -> Result<warp::reply::Response, w
         None => Ok(json_error(
             warp::http::StatusCode::SERVICE_UNAVAILABLE,
             "AI agent report is not available on this node".to_string(),
+        )),
+    }
+}
+
+async fn get_backup(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
+    match state.sources.backup.as_ref() {
+        Some(source) => Ok(json_ok(source())),
+        None => Ok(json_error(
+            warp::http::StatusCode::SERVICE_UNAVAILABLE,
+            "storage backup is not available on this node".to_string(),
         )),
     }
 }

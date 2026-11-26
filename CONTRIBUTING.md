@@ -497,7 +497,8 @@ Helpful scripts in `scripts/`:
 
 - `validate-v3101-consistency.sh` - Protocol compatibility validation
 - `security-check.sh` - Security auditing
-- `backup-rocksdb.sh` - Database backup
+- `backup-rocksdb.sh` - Consistent storage backup of a running node (RocksDB checkpoint via the admin console)
+- `restore-backup.sh` - Put a storage backup back in place
 - `mainnet-full-validation.sh` - Full MainNet validation
 
 ### CI Workflows
@@ -508,6 +509,7 @@ Located in `.github/workflows/`:
 - `compatibility-v3101.yml` - Protocol compliance checks
 - `fuzz.yml` - Fuzzing tests
 - `formal-verification.yml` - Formal verification
+- `backup-drill.yml` - Storage checkpoint tests and an end-to-end backup / restore drill
 
 ### Key Concepts
 

@@ -38,7 +38,7 @@ pub use seek_direction::SeekDirection;
 pub use store::{CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats};
 pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;
-pub use store_provider::StoreProvider;
+pub use store_provider::{StoreCheckpoint, StoreProvider};
 pub use store_snapshot::StoreSnapshot;
 pub use track_state::TrackState;
 pub use transaction::StoreTransaction;

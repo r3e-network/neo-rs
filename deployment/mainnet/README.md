@@ -46,7 +46,8 @@ cargo build --profile production --features "full" --package neo-node --target x
 - **Logs**: `journalctl -u neo-node -f`
 
 ## Maintenance
-- **Backup**: `./scripts/backup.sh` (keeps 7 days)
+- **Backup**: `./scripts/backup.sh` (one RocksDB checkpoint per store plus the config, keeps 7 days; stops the service for the copy unless `BACKUP_MODE=online` is combined with `NEO_ADMIN_PORT` and `NEO_ADMIN_TOKEN`)
+- **Restore**: stop the service, `sudo -u neo <repo>/scripts/restore-backup.sh /opt/neo-node/backups/<backup>/data`, start the service
 - **Update**: Test in staging, stop node, replace binary, restart
 - **Migration from C#**: `./scripts/migration/migrate_from_csharp.sh`
 

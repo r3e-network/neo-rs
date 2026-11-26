@@ -1,4 +1,5 @@
 use super::*;
+use rocksdb::checkpoint::Checkpoint;
 // These methods form the operational API for RocksDbStore (fast-sync, cache
 // management, diagnostics).  The struct is crate-private so the compiler flags
 // them as dead code, but they are intentionally kept for use by higher-level
@@ -200,6 +201,22 @@ impl RocksDbStore {
     /// Returns batch commit statistics.
     pub fn batch_commit_stats(&self) -> WriteBatchStatsSnapshot {
         self.batch_committer.buffer.stats_snapshot()
+    }
+
+    /// Copies the database to `path` while writes continue.
+    ///
+    /// RocksDB takes the copy from its own consistent view, so it is safe for a
+    /// live node; a file-level copy of the open directory is not, because it
+    /// races compaction and splits the WAL from the manifest. Buffered writes are
+    /// pushed to RocksDB first, and a WAL-disabled memtable is flushed, because
+    /// the checkpoint carries the WAL but not an unflushed memtable. `path` must
+    /// not exist.
+    pub fn checkpoint(&self, path: &Path) -> StorageResult<()> {
+        self.try_flush_durable()?;
+
+        Checkpoint::new(self.db.as_ref())
+            .and_then(|checkpoint| checkpoint.create_checkpoint(path))
+            .map_err(|err| StorageError::CommitFailed(format!("RocksDB checkpoint failed: {err}")))
     }
 
     /// Forces a flush of pending batch writes.

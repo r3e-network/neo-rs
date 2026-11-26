@@ -15,6 +15,8 @@ mod ai_agent_host;
 mod admin;
 // Better Stack log forwarding (feeds a second tracing fmt layer).
 mod betterstack;
+// Consistent storage backups (RocksDB checkpoints of every open store).
+mod backup;
 mod cli;
 mod config;
 mod consensus;

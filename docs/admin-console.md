@@ -11,7 +11,7 @@ The console covers node operation end to end:
 
 | Tab | Content |
 |-----|---------|
-| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity with active-role chips |
+| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity with active-role chips, storage backup status with a "back up now" button |
 | Peers | summary tiles (highest/average peer height) plus a sortable, searchable peer table (address, listen port, version, services, height, lag vs local, last seen) |
 | Configuration | the full node profile as editable typed fields with key search, per-field revert, pending-change tracking, a review-and-apply diff modal, and a raw masked-TOML view |
 | Identity | network identity (name, magic, listen port, seeds) and node data identity (storage, backend, build, profile path) |
@@ -163,6 +163,8 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/roles` | token | Per-role live state vs profile configuration for the six node roles (oracle incl. NeoFS, consensus incl. `[dbft]` mirror, state service, RPC, signer service, AI agent) |
 | GET | `/api/monitoring` | token | Telemetry report: `[telemetry.metrics]` configuration plus Better Stack forwarder configuration and live status counters |
 | GET | `/api/ai-agent` | token | Diagnostics worker status snapshot, `[diagnostics]` configuration (incl. model provider metadata — never the credential), and a bounded audit-trail tail |
+| GET | `/api/backup` | token | Storage backup job: `state` (`idle`, `running`, `done`, `failed`), target, stores, block heights, elapsed time, error |
+| POST | `/api/backup/start` | token | Copy every open store with a RocksDB checkpoint into `target` (see [Storage backup](#storage-backup)) |
 | POST | `/api/wallet/create` | token | Create a NEP-6 wallet with a freshly generated key (NEP-2 encrypted on write; private key never displayed or logged) |
 | POST | `/api/wallet/open` | token | Open an existing NEP-6 wallet, verify the password, list public account metadata |
 | POST | `/api/wallet/attach` | token | Point `[unlock_wallet]` in the profile at a wallet file (password is never written; see below) |
@@ -171,6 +173,34 @@ Editing goes through a deliberately narrow pipeline:
 | POST | `/api/roles/configure` | token | Write the TOML section for one role (`oracle`, `consensus`, `state_service`, `rpc`, `signer_service`, `ai_agent`) from a whitelisted field set; validated, `.bak` backup, atomic replace, restart required |
 | POST | `/api/telemetry/configure` | token | Write `[telemetry.metrics]` and the non-secret `[telemetry.betterstack]` fields (the source token itself is never written — it stays in the environment variable) |
 | POST | `/api/ai-agent/diagnose` | token | Run one deterministic on-demand diagnosis (consensus snapshot export + stall classification); no model call, no profile write, no restart required |
+
+## Storage backup
+
+`POST /api/backup/start` with `{"target": "<directory>"}` copies every store the
+node has open into a new directory while the node keeps running, and answers
+with the running job:
+
+- Each store is copied by RocksDB itself (`Checkpoint`), so it is one point in
+time. The node's database files are never read at file level while they change.
+- The target is resolved to an absolute path, must not exist yet, and must not
+  lie inside or around an open store (400 otherwise). A second job is refused
+  while one is running.
+- The copy runs on its own thread; poll `GET /api/backup` until `state` is
+  `done` or `failed`. The node logs `storage backup written` or `storage
+  backup failed` (target `neo`).
+- The directory holds one subdirectory per store and a `BACKUP_MANIFEST`
+  (format, network, block height and hash at the start, store names and source
+  paths, `primary_store`). The job state lives in memory and is lost on restart.
+  On a node without a RocksDB store the job ends as `failed` (`RocksDB
+  provider has no open store to checkpoint`).
+- The Overview tab pre-fills the target with `<storage path>-backup-<UTC
+  timestamp>`, a sibling of the storage directory.
+
+The copy keeps the node online but does not verify itself. Restore is offline
+by design: stop the node and run `scripts/restore-backup.sh <backup>`.
+`scripts/backup-rocksdb.sh` wraps the two endpoints for cron jobs, and
+`neo-node --backup-dir <directory>` writes the same layout with the node
+stopped. `docs/OPERATIONS.md` has the runbook.
 
 ## Operator actions
 

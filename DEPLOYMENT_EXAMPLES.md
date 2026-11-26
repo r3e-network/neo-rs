@@ -112,4 +112,4 @@ curl -s http://127.0.0.1:9090/metrics | grep -E '^neo_(block_height|header_heigh
 - [ ] Grafana password set; no `admin/admin`
 - [ ] Alertmanager webhooks point at a running receiver
 - [ ] `[execution] profiling = true` if you want the latency panels and rules
-- [ ] Backups scheduled (`deployment/mainnet/scripts/backup.sh`)
+- [ ] Backups scheduled (`deployment/mainnet/scripts/backup.sh`: one RocksDB checkpoint per store) and a restore rehearsed with `scripts/restore-backup.sh`
