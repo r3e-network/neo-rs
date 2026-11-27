@@ -655,6 +655,78 @@ fn test_recover_from_storage_seeds_baseline() {
     assert_eq!(pending_root(&handlers), pending_root(&recovered));
 }
 
+/// Blocks committed through the real pipeline stay provable at every root,
+/// both through the handler's cache and through a cache over the persisted store.
+#[test]
+fn committed_blocks_stay_provable_at_every_root() {
+    use crate::proofs::{StateProofError, get_proof, get_state, verify_proof};
+    use neo_native_contracts::contract_management::ContractManagement;
+    use neo_primitives::UInt160;
+    use neo_smart_contract::{ContractState, NefFile, manifest::ContractManifest};
+    use neo_vm::{BinarySerializer, ExecutionEngineLimits, OpCode};
+
+    const TOKEN_ID: i32 = 7;
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store.clone())), true).unwrap();
+
+    let token_hash = UInt160::from_bytes(&[0x42; 20]).unwrap();
+    let contract = ContractState::new(
+        TOKEN_ID,
+        token_hash,
+        NefFile::new("neo-rs-test".to_string(), vec![OpCode::RET.byte()]),
+        ContractManifest::new("proof-token".to_string()),
+    );
+    let contract_bytes = BinarySerializer::serialize_stack_value(
+        &contract.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .unwrap();
+    let mut balance_key = vec![20];
+    balance_key.extend_from_slice(&UInt160::zero().as_bytes());
+
+    // Block 1 deploys the contract and credits a balance; block 2 changes the balance.
+    let genesis = snapshot_with_changes(&[
+        (
+            -1,
+            ContractManagement::contract_storage_key(&token_hash),
+            contract_bytes,
+        ),
+        (TOKEN_ID, balance_key.clone(), vec![0xd2, 0x04]),
+    ]);
+    handlers.commit_block(1, &genesis).unwrap();
+    let first_root = pending_root(&handlers);
+    finish_commit(&handlers, 1, &genesis);
+
+    let update = snapshot_with_changes(&[(TOKEN_ID, balance_key.clone(), vec![0xe8, 0x07])]);
+    handlers.commit_block(2, &update).unwrap();
+    let second_root = pending_root(&handlers);
+    finish_commit(&handlers, 2, &update);
+    assert_ne!(first_root, second_root);
+    persist_to_store(&handlers, &store);
+
+    let persisted = StoreCache::new(store);
+    for cache in [handlers.store_cache.as_ref(), &persisted] {
+        let proof = get_proof(cache, first_root, &token_hash, &balance_key).unwrap();
+        assert_eq!(verify_proof(first_root, &proof).unwrap(), vec![0xd2, 0x04]);
+        let proof = get_proof(cache, second_root, &token_hash, &balance_key).unwrap();
+        assert_eq!(verify_proof(second_root, &proof).unwrap(), vec![0xe8, 0x07]);
+        assert_eq!(
+            verify_proof(first_root, &proof),
+            Err(StateProofError::InvalidProof),
+            "a proof for the new root must not verify under the old one"
+        );
+        assert_eq!(
+            get_state(cache, second_root, &token_hash, &balance_key).unwrap(),
+            vec![0xe8, 0x07]
+        );
+        assert_eq!(
+            get_proof(cache, UInt256::from([0x11; 32]), &token_hash, &balance_key),
+            Err(StateProofError::UnknownStateRoot)
+        );
+    }
+}
+
 #[test]
 fn recovery_never_adopts_a_network_root_above_the_local_cursor() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());

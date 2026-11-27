@@ -67,6 +67,7 @@ impl RateLimitTier {
             | "invokecontractverify"
             | "findstorage"
             | "findstates"
+            | "getproof"
             | "traverseiterator"
             | "terminatesession"
             | "getunclaimedgas"
@@ -630,6 +631,14 @@ mod tests {
         );
         assert_eq!(
             RateLimitTier::from_method("gettransaction"),
+            RateLimitTier::Standard
+        );
+        assert_eq!(
+            RateLimitTier::from_method("getproof"),
+            RateLimitTier::Expensive
+        );
+        assert_eq!(
+            RateLimitTier::from_method("getstateroot"),
             RateLimitTier::Standard
         );
     }

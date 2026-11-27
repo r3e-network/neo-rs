@@ -1,12 +1,12 @@
 use super::*;
 /// Persistent MPT node reader used for historical proofs.
 pub(crate) struct TrieNodeStore {
-    pub(super) store_cache: Arc<StoreCache>,
+    pub(crate) store_cache: Arc<StoreCache>,
 }
 
 impl TrieNodeStore {
     /// Maps an MPT-internal node key onto its namespaced storage key.
-    pub(super) fn namespaced_key(mpt_key: &[u8]) -> StorageKey {
+    pub(crate) fn namespaced_key(mpt_key: &[u8]) -> StorageKey {
         let mut key = Vec::with_capacity(1 + mpt_key.len());
         key.push(PREFIX_TRIE_NODE);
         key.extend_from_slice(mpt_key);
@@ -42,6 +42,40 @@ impl MptStoreSnapshot for TrieNodeStore {
                 .map_err(|e| MptError::storage(format!("failed to delete MPT node: {e}")))?;
         }
         Ok(())
+    }
+}
+
+/// Read-only view of the persisted trie nodes, used to serve state proofs
+/// against any historical root.
+pub(crate) struct TrieNodeReader<'a> {
+    store_cache: &'a StoreCache,
+}
+
+impl<'a> TrieNodeReader<'a> {
+    /// Wraps a cache over the store so its persisted trie nodes become readable.
+    pub(crate) fn new(store_cache: &'a StoreCache) -> Self {
+        Self { store_cache }
+    }
+}
+
+impl MptStoreSnapshot for TrieNodeReader<'_> {
+    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        Ok(self
+            .store_cache
+            .get(&TrieNodeStore::namespaced_key(key))
+            .map(|item| item.value().to_vec()))
+    }
+
+    fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
+    }
+
+    fn delete(&self, _key: Vec<u8>) -> MptResult<()> {
+        Err(MptError::storage(
+            "the state proof node reader is read-only",
+        ))
     }
 }
 

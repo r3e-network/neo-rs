@@ -1,0 +1,43 @@
+[package]
+name = "neo-light-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Light client for neo-rs: header chain, state proofs, and transaction signing"
+
+[features]
+default = []
+
+[dependencies]
+# Internal crates (registered in workspace.dependencies). Every dependency here
+# builds for wasm32-unknown-unknown, so the browser build (neo-web) can link
+# this crate without pulling in the socket or storage backends of the node.
+neo-primitives = { workspace = true }
+neo-io = { workspace = true }
+neo-crypto = { workspace = true }
+neo-protocol = { workspace = true }
+neo-vm = { workspace = true }
+neo-smart-contract = { workspace = true }
+neo-native-contracts = { workspace = true }
+# Core wallet only: the remote-signer transport is not part of a light client.
+neo-wallets = { workspace = true, default-features = false }
+
+# Third-party
+num-bigint = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

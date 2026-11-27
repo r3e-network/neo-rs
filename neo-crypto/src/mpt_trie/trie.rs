@@ -19,6 +19,8 @@ mod lookup;
 mod proof;
 mod update;
 
+pub use proof::verify_proof;
+
 /// Merkle Patricia Trie backed by an [`MptStoreSnapshot`].
 pub struct Trie<S>
 where

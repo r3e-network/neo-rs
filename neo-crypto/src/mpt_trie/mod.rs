@@ -16,6 +16,8 @@ pub mod node_type;
 pub mod profile;
 /// Opt-in cache for repeated MPT proof construction
 pub mod proof_cache;
+/// StateService wire format of state proofs (`getproof` / `verifyproof`)
+pub mod proof_wire;
 /// MPT trie implementation
 pub mod trie;
 
@@ -35,4 +37,5 @@ pub use proof_cache::{
     CommittedRoot, PROOF_FORMAT_VERSION, ProofBundle, ProofCache, ProofCacheConfig, ProofCacheKey,
     ProofCacheNamespace, ProofCacheStats,
 };
-pub use trie::{Trie, TrieEntry};
+pub use proof_wire::{MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, StateProof};
+pub use trie::{Trie, TrieEntry, verify_proof};

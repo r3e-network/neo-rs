@@ -43,7 +43,7 @@ pub use bip39::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_
 // Core wallet types re-exported at the crate root for ergonomic access.
 pub use account::{Contract, StandardWalletAccount, UnlockState, WalletAccount, Witness};
 pub use bip32::{ExtendedKey, KeyPath};
-pub use helper::{AccountScriptResolver, Base58CheckDecode, Helper};
+pub use helper::{AccountScriptResolver, Base58CheckDecode, Helper, emit_transfer};
 pub use key_pair::KeyPair;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};
 pub use nep2::ScryptParameters;

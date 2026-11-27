@@ -4,6 +4,7 @@ use super::StateRoot;
 use super::commit_handlers::{
     PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, StateServiceError, deserialize_state_root_record,
     read_state_root_record, serialize_state_root_record, state_root_record_key,
+    validated_state_root_record_key,
 };
 use super::state_root::CURRENT_VERSION;
 use crate::StateStoreService;
@@ -29,7 +30,8 @@ pub(crate) const PREFIX_VALIDATED_ROOT_INDEX: u8 = 0xf3;
 /// Local and validated heights are deliberately independent: a signed root can
 /// arrive before the corresponding block has been persisted locally. Progress
 /// is durable even when a signed root arrives for an existing unsigned local
-/// record, in which case the local record must remain intact.
+/// record, in which case the local record must remain intact: the signed one
+/// is kept in a record of its own, which `getstateroot` serves.
 pub struct StateRootStore {
     store: Arc<dyn Store>,
     store_cache: Arc<StoreCache>,
@@ -155,13 +157,25 @@ impl StateRootStore {
         }
 
         // Do not replace an unsigned local record merely to attach the network
-        // witness. The validated cursor records quorum acceptance independently,
-        // preserving both local and network progress across restart.
+        // witness: the local cursor and recovery read that record. The validated
+        // cursor records quorum acceptance independently, and the signed root
+        // goes to a record of its own, preserving local and network progress
+        // across restart.
         if existing_item.is_none() {
             let item = StorageItem::from_bytes(serialize_state_root_record(&state_root));
             if cache.data_cache().try_add(key, item).is_err() {
                 return false;
             }
+        }
+        let validated_key = validated_state_root_record_key(state_root.index);
+        let item = StorageItem::from_bytes(serialize_state_root_record(&state_root));
+        let staged = if cache.get(&validated_key).is_some() {
+            cache.data_cache().try_update(validated_key, item)
+        } else {
+            cache.data_cache().try_add(validated_key, item)
+        };
+        if staged.is_err() {
+            return false;
         }
         if self.validated_root_index() < u64::from(state_root.index)
             && stage_progress(&cache, PREFIX_VALIDATED_ROOT_INDEX, state_root.index).is_err()
@@ -341,6 +355,7 @@ fn recover_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commit_handlers::read_validated_state_root_record;
     use crate::test_support::serialize_role_public_keys;
     use neo_native_contracts::{NativeContract, Role, role_management::RoleManagement};
     use neo_protocol::witness::Witness;
@@ -531,6 +546,11 @@ mod tests {
         assert!(state_store.on_new_state_root(signed));
         assert_eq!(state_store.local_root_index(), 0);
         assert_eq!(state_store.validated_root_index(), u64::from(HEIGHT));
+        let validated = read_validated_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .expect("the signed root accepted first is stored on its own");
+        assert!(validated.witness.is_some());
+        assert_eq!(validated.root_hash, root_hash);
 
         let recovered = reopen(&fixture);
         assert_eq!(recovered.local_root_index(), 0);
@@ -553,6 +573,12 @@ mod tests {
             fixture.settings.clone(),
         )
         .unwrap();
+        assert!(
+            read_validated_state_root_record(&fixture.cache, HEIGHT)
+                .unwrap()
+                .is_none(),
+            "no signed root was accepted yet"
+        );
         assert!(state_store.on_new_state_root(local.clone()));
         let signed = signed_root(&fixture, HEIGHT, local.root_hash);
         assert!(state_store.on_new_state_root(signed));
@@ -563,9 +589,22 @@ mod tests {
         assert!(persisted.witness.is_none());
         assert_eq!(persisted.root_hash, local.root_hash);
 
+        let validated = read_validated_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .expect("the signed root is served beside the local record");
+        assert!(validated.witness.is_some());
+        assert_eq!(validated.root_hash, local.root_hash);
+        assert_eq!(validated.index, HEIGHT);
+
         let recovered = reopen(&fixture);
         assert_eq!(recovered.local_root_index(), u64::from(HEIGHT));
         assert_eq!(recovered.validated_root_index(), u64::from(HEIGHT));
+        assert!(
+            read_validated_state_root_record(&fixture.cache, HEIGHT)
+                .unwrap()
+                .is_some_and(|root| root.witness.is_some()),
+            "the signed root survives a restart"
+        );
     }
 
     #[test]
@@ -592,6 +631,12 @@ mod tests {
         witness.set_invocation_script(invocation_script);
         assert!(!state_store.on_new_state_root(invalid));
         assert_eq!(state_store.validated_root_index(), 0);
+        assert!(
+            read_validated_state_root_record(&fixture.cache, HEIGHT)
+                .unwrap()
+                .is_none(),
+            "a rejected signed root leaves nothing to serve"
+        );
         assert!(
             read_state_root_record(&fixture.cache, HEIGHT)
                 .unwrap()
@@ -771,6 +816,12 @@ mod tests {
         )));
         assert_eq!(state_store.validated_root_index(), 0);
         assert!(fixture.cache.get(&state_root_record_key(HEIGHT)).is_none());
+        assert!(
+            fixture
+                .cache
+                .get(&validated_state_root_record_key(HEIGHT))
+                .is_none()
+        );
         assert!(
             fixture
                 .cache

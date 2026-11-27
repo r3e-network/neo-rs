@@ -62,6 +62,11 @@ lru = { workspace = true }
 rayon = { workspace = true }
 smallvec = { workspace = true }
 
+# `wasm32-unknown-unknown` has no entropy source of its own; the light-client
+# build receives random bytes from the host page through `register_custom_getrandom!`.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
 [dev-dependencies]
 criterion = { workspace = true }
 proptest = { workspace = true }

@@ -464,7 +464,7 @@ const fn var_size_usize(value: usize) -> usize {
         1
     } else if value <= 0xFFFF {
         3
-    } else if value <= 0xFFFF_FFFF {
+    } else if value as u64 <= 0xFFFF_FFFF {
         5
     } else {
         9

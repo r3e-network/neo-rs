@@ -548,10 +548,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -2611,6 +2609,7 @@ dependencies = [
  "bs58",
  "criterion",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
  "hmac",
  "k256",
@@ -2686,11 +2685,9 @@ dependencies = [
 name = "neo-io"
 version = "0.22.0"
 dependencies = [
- "async-trait",
  "bincode",
  "bytes",
  "criterion",
- "futures",
  "hashbrown 0.14.5",
  "hex",
  "indexmap 2.8.0",
@@ -2702,7 +2699,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "zstd",
 ]
@@ -2744,6 +2740,25 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "neo-light-client"
+version = "0.22.0"
+dependencies = [
+ "base64 0.22.1",
+ "neo-crypto",
+ "neo-io",
+ "neo-native-contracts",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-smart-contract",
+ "neo-vm",
+ "neo-wallets",
+ "num-bigint",
+ "parking_lot",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3369,8 +3384,25 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "neo-web"
+version = "0.22.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "hex",
+ "neo-crypto",
+ "neo-io",
+ "neo-light-client",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-smart-contract",
+ "neo-wallets",
+ "num-bigint",
+ "serde_json",
 ]
 
 [[package]]

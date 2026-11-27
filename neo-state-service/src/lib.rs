@@ -14,6 +14,8 @@ pub mod commit_handlers;
 pub mod context;
 // Canonical key/value schema for out-of-process read-only auditors.
 pub mod record_schema;
+// State proofs (`getproof` / `verifyproof` / `getstate`) over the canonical trie.
+pub mod proofs;
 pub mod services;
 mod state_root;
 mod store;
@@ -38,6 +40,7 @@ pub use commit_handlers::{
     StateServiceCommitHandlers,
 };
 pub use context::StateCommitContext;
+pub use proofs::StateProofError;
 pub use services::StateStoreService;
 pub use state_root::{STATE_SERVICE_CATEGORY, StateRoot};
 pub use store::StateRootStore;

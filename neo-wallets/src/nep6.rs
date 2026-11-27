@@ -319,9 +319,11 @@ impl Nep6Wallet {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut handle = options.open(path)?;
-        std::io::Write::write_all(&mut handle, json.as_bytes())?;
-        drop(handle);
+        // The scope closes the file before the permissions below are narrowed.
+        {
+            let mut handle = options.open(path)?;
+            std::io::Write::write_all(&mut handle, json.as_bytes())?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -74,6 +74,9 @@ impl StateRoot {
     }
 
     /// Gets the hash of this state root (excluding witness).
+    ///
+    /// A single SHA-256 of the unsigned data, where a block is hashed twice.
+    /// The state validators sign `network ++ hash`.
     pub fn hash(&mut self) -> UInt256 {
         if let Some(cached) = &self.cached_hash
             && cached.version == self.version
@@ -84,7 +87,7 @@ impl StateRoot {
         }
 
         let unsigned_data = self.get_unsigned_data();
-        let digest = UInt256::from(Crypto::hash256(&unsigned_data));
+        let digest = UInt256::from(Crypto::sha256(&unsigned_data));
         self.cached_hash = Some(CachedHash {
             version: self.version,
             index: self.index,
@@ -307,7 +310,7 @@ mod tests {
         let recomputed = StateRoot::hash(&mut root);
         assert_eq!(
             recomputed,
-            UInt256::from(Crypto::hash256(&root.get_unsigned_data())),
+            UInt256::from(Crypto::sha256(&root.get_unsigned_data())),
             "hash() must follow the current unsigned payload"
         );
         assert_ne!(recomputed, original);
@@ -323,7 +326,7 @@ mod tests {
         let recomputed = StateRoot::hash(&mut root);
         assert_eq!(
             recomputed,
-            UInt256::from(Crypto::hash256(&root.get_unsigned_data()))
+            UInt256::from(Crypto::sha256(&root.get_unsigned_data()))
         );
         assert_ne!(recomputed, original);
     }
@@ -338,7 +341,7 @@ mod tests {
         let recomputed = StateRoot::hash(&mut root);
         assert_eq!(
             recomputed,
-            UInt256::from(Crypto::hash256(&root.get_unsigned_data()))
+            UInt256::from(Crypto::sha256(&root.get_unsigned_data()))
         );
         assert_ne!(recomputed, original);
     }
@@ -353,5 +356,24 @@ mod tests {
         root.index = 7;
 
         assert_eq!(StateRoot::hash(&mut root), original);
+    }
+
+    #[test]
+    fn hash_matches_a_state_root_signed_on_mainnet() {
+        // The state root of mainnet block 15243965 and the hash its designated
+        // validators signed (printed with its bytes reversed, as UInt256 does):
+        // a single SHA-256, not the double one of a block.
+        let mut root = StateRoot::new(
+            0,
+            15243965,
+            UInt256::parse("0x3b5a1bd65cb81c20b1a94ca33aea77bf0abd390c45e089e5d8f5c31fd883c871")
+                .expect("root hash"),
+        );
+
+        assert_eq!(
+            StateRoot::hash(&mut root),
+            UInt256::parse("0xdd448665446525e7bf7a087d53e8767f90e1f45094ae84dfa8d016047a72c59d")
+                .expect("hash")
+        );
     }
 }

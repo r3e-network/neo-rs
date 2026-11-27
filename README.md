@@ -77,6 +77,21 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 
 📖 **See [RPC Hardening](docs/RPC_HARDENING.md) for RPC security and reverse-proxy configuration.**
 
+### Running a Light Client in the Browser
+
+The full node does not build for WebAssembly (RocksDB, sockets and threads do not
+exist in a browser tab). What runs in a tab is a light client that verifies block
+headers and proves balances against the RPC peer, without downloading the chain:
+
+```bash
+make build-web      # target/web: neo_web.wasm, neo-web.js, index.html
+make serve-web      # http://127.0.0.1:8765
+```
+
+The page creates or imports an account, shows a proven balance and signs a NEP-17
+transfer. See [docs/light-client.md](docs/light-client.md) for what is verified,
+what is trusted and how to embed the module.
+
 ## Documentation
 
 | Document | Description |
@@ -90,13 +105,14 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 | [CLI Architecture](./docs/CLI_ARCHITECTURE.md) | CLI design and wallet operation model |
 | [Deployment](./docs/DEPLOYMENT.md) | Production deployment guide |
 | [Operations](./docs/OPERATIONS.md) | Day-to-day operations and maintenance |
+| [Light Client](./docs/light-client.md) | Neo light client in the browser (`neo-light-client`, `neo-web`): what it verifies, the RPC peer, embedding |
 
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                    Application Layer                        │
-│  neo-node (Node Daemon)                                     │
+│  neo-node (Node Daemon)   neo-web (browser light client)   │
 ├─────────────────────────────────────────────────────────────┤
 │              Services & Infrastructure Layer                │
 │  neo-rpc │ neo-admin │ neo-tee │ neo-hsm                   │

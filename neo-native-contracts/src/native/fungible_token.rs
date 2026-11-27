@@ -22,9 +22,10 @@ use super::native_contract::NativeMethod;
 use crate::native::helpers::encode_bigint;
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
+use neo_smart_contract::binary_serializer::BinarySerializer;
 use neo_smart_contract::error::CoreError as Error;
 use neo_smart_contract::error::CoreResult as Result;
-use neo_vm::StackItem;
+use neo_vm::{StackItem, StackValue};
 use num_bigint::BigInt;
 
 /// Prefix for storing total supply in storage.
@@ -254,6 +255,35 @@ pub trait FungibleToken: NativeContract {
             names = ["from", "to", "amount", "data"];
         ]
     }
+}
+
+/// Reads the balance out of a stored account value.
+///
+/// A fungible token stores an account either as a serialized struct whose first
+/// entry is the balance (`NeoAccountState`, `GasToken` accounts since the
+/// hardforks that added fields to them) or as the bare little-endian signed
+/// balance bytes of [`FungibleToken::ft_encode_amount`]. Only a struct is read
+/// through the serializer, the same order `GasToken` reads its accounts: a bare
+/// value is never mistaken for another item type that happens to share its
+/// leading byte.
+pub fn decode_account_balance(bytes: &[u8]) -> Result<BigInt> {
+    if bytes.is_empty() {
+        return Ok(BigInt::from(0));
+    }
+    if let Ok(StackValue::Struct(entries)) = BinarySerializer::deserialize_stack_value(bytes)
+        && let Some(balance) = entries.first()
+    {
+        return match balance {
+            StackValue::Integer(balance) => Ok(BigInt::from(*balance)),
+            StackValue::BigInteger(bytes) | StackValue::ByteString(bytes) if bytes.len() <= 32 => {
+                Ok(BigInt::from_signed_bytes_le(bytes))
+            }
+            _ => Err(Error::native_contract(
+                "account state struct carries no balance".to_string(),
+            )),
+        };
+    }
+    Ok(BigInt::from_signed_bytes_le(bytes))
 }
 
 /// Account state for fungible tokens.

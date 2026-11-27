@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>neo-rs light client</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.45; }
+    body { max-width: 60rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+    h1 { margin-bottom: 0; }
+    h2 { font-size: 1.05rem; margin: 0 0 0.75rem; }
+    section { border: 1px solid #8884; border-radius: 8px; padding: 1rem 1.25rem; margin-top: 1rem; }
+    header p { margin: 0.25rem 0 0; }
+    form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 1rem; }
+    input, select { font: inherit; padding: 0.3rem 0.5rem; }
+    label:has(input.wide) { flex: 1 1 24rem; }
+    input.wide { width: 100%; box-sizing: border-box; }
+    input.short { width: 9rem; }
+    button { font: inherit; padding: 0.35rem 0.9rem; cursor: pointer; }
+    button:disabled { cursor: default; opacity: 0.5; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.5rem 0; }
+    code, output { font-family: ui-monospace, monospace; font-size: 0.9em; overflow-wrap: anywhere; }
+    .status { min-height: 1.5em; margin: 0.75rem 0 0; }
+    .error { color: #c0392b; }
+    .note { font-size: 0.85em; opacity: 0.8; margin: 0.75rem 0 0; }
+    label { white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>neo-rs light client</h1>
+    <p>A Neo node running in this tab: block headers, state proofs and signatures are verified
+      here by WebAssembly. Nothing is installed, and no key leaves this page.</p>
+  </header>
+
+  <form id="connect">
+    <label>RPC peer <input id="rpc" class="wide" value="http://seed1.neo.org:10332" required></label>
+    <label>Network <select id="network">
+      <option value="mainnet">MainNet</option>
+      <option value="testnet">TestNet</option>
+    </select></label>
+    <button>Connect</button>
+  </form>
+  <p id="status" class="status">Not connected.</p>
+
+  <main>
+    <section>
+      <h2>Account</h2>
+      <div class="row">
+        <label>Signing key <input id="key" class="wide" type="password" autocomplete="off"
+          placeholder="WIF or 0x… private key; leave empty to create one"></label>
+        <button id="create">Create</button>
+        <button id="import">Import</button>
+      </div>
+      <div>Address <code id="address">none</code></div>
+      <div>Script hash <code id="script-hash">&ndash;</code></div>
+      <div id="secret" hidden>Private key <code id="private-key"></code><br>WIF <code id="wif"></code></div>
+      <p class="note">A created key is shown once and kept only in this tab's memory; copy it before
+        you close the page. Sign with a key only on a page you trust.</p>
+    </section>
+
+    <section>
+      <h2>Block headers</h2>
+      <div class="row">
+        <label>Anchor <input id="anchor" class="short" type="number" min="0" value="20"> blocks back</label>
+        <button id="start">Start</button>
+        <button id="sync" disabled>Sync</button>
+        <label><input id="follow" type="checkbox" disabled> Follow new blocks</label>
+      </div>
+      <div>Trusted anchor <code id="anchor-info">none</code></div>
+      <div>Verified tip <code id="tip-info">&ndash;</code></div>
+      <p class="note">The anchor block and the state validators of that block are taken from the RPC
+        peer as given; every header after the anchor is verified here against the
+        block validators' signature. Anchor further back to verify more.</p>
+    </section>
+
+    <section>
+      <h2>Balance</h2>
+      <div class="row">
+        <label>Account <input id="balance-account" class="wide" placeholder="address or 0x… script hash"></label>
+        <label>Token <select id="balance-token">
+          <option value="NEO">NEO</option>
+          <option value="GAS">GAS</option>
+        </select></label>
+        <button id="check">Check</button>
+      </div>
+      <div><output id="balance">&ndash;</output></div>
+      <p class="note">Read from a state proof the peer serves, checked here against a state root
+        signed by a quorum of the state validators.</p>
+    </section>
+
+    <section>
+      <h2>Transfer</h2>
+      <div class="row">
+        <label>To <input id="recipient" class="wide" placeholder="recipient address" required></label>
+        <label>Token <select id="token">
+          <option value="NEO">NEO</option>
+          <option value="GAS">GAS</option>
+        </select></label>
+        <label>Amount <input id="amount" class="short" inputmode="decimal" placeholder="0" required></label>
+      </div>
+      <div class="row">
+        <label>System fee (GAS) <input id="system-fee" class="short" value="0"></label>
+        <label>Network fee (GAS) <input id="network-fee" class="short" value="0"></label>
+        <label>Valid until block <input id="valid-until" class="short" inputmode="numeric" placeholder="tip + 1000"></label>
+        <button id="estimate">Estimate fees</button>
+      </div>
+      <div class="row">
+        <button id="build" disabled>Build</button>
+        <button id="sign" disabled>Sign</button>
+        <button id="send" disabled>Send</button>
+      </div>
+      <div>Transaction <code id="transaction">&ndash;</code></div>
+      <p class="note">Built and signed here, never by the peer. The peer learns the transaction only
+        when you send it, and it is final once it is in a block. A transfer needs GAS in the
+        sending account for its fee.</p>
+    </section>
+  </main>
+
+  <script type="module">
+    import {
+      NATIVE_TOKENS, LightClient, NeoRpc, formatAmount, parseAmount, loadNeoWeb, toDatoshi,
+    } from "./neo-web.js";
+
+    const $ = (id) => document.getElementById(id);
+    const FOLLOW_INTERVAL = 15_000; // ms, about one block
+    const VALID_FOR_BLOCKS = 1000;
+
+    let neoWeb;
+    let client;
+    let account;
+    let follow;
+    let transfer;
+    let signed;
+
+    const show = (message, error = false) => {
+      $("status").textContent = message;
+      $("status").classList.toggle("error", error);
+    };
+
+    // Every action reports its failure in the status line instead of the console.
+    const act = (action) => async (event) => {
+      event.preventDefault();
+      try {
+        await action();
+      } catch (error) {
+        show(error.message, true);
+      }
+    };
+
+    const token = (select) => NATIVE_TOKENS[$(select).value];
+
+    const showTip = ({ index, hash }) => {
+      $("tip-info").textContent = `block ${index} ${hash}`;
+      $("valid-until").placeholder = `tip + ${VALID_FOR_BLOCKS} (${index + VALID_FOR_BLOCKS})`;
+    };
+
+    const showAccount = (found) => {
+      account = { ...found, key: $("key").value.trim() };
+      $("address").textContent = found.address;
+      $("script-hash").textContent = found.scriptHash;
+      $("balance-account").value ||= found.address;
+      // A transfer expires at a block, so there has to be a verified tip.
+      $("build").disabled = !client.started;
+    };
+
+    $("connect").addEventListener("submit", act(async () => {
+      neoWeb ??= await loadNeoWeb();
+      client?.close();
+      client = new LightClient(neoWeb, new NeoRpc($("rpc").value.trim()), $("network").value);
+      // The chain of the peer before is not this one's.
+      $("sync").disabled = true;
+      $("follow").disabled = true;
+      $("build").disabled = true;
+      const height = (await client.rpc.blockCount()) - 1;
+      show(`Connected: the peer is at block ${height}.`);
+    }));
+
+    $("create").addEventListener("click", act(async () => {
+      const created = neoWeb.request("account_create", { network: client.network });
+      $("key").value = created.privateKey;
+      $("private-key").textContent = created.privateKey;
+      $("wif").textContent = created.wif;
+      $("secret").hidden = false;
+      showAccount(created);
+      show("Account created. Copy the key now: it is not shown again.");
+    }));
+
+    $("import").addEventListener("click", act(async () => {
+      const key = $("key").value.trim();
+      const imported = neoWeb.request(
+        "account_import",
+        key.startsWith("0x") ? { privateKey: key, network: client.network } : { wif: key, network: client.network },
+      );
+      $("secret").hidden = true;
+      showAccount(imported);
+      show("Account imported.");
+    }));
+
+    $("start").addEventListener("click", act(async () => {
+      client.close();
+      clearInterval(follow);
+      $("follow").checked = false;
+      const back = Number($("anchor").value) || 0;
+      const { anchor } = await client.start((await client.rpc.blockCount()) - 1 - back);
+      $("anchor-info").textContent = `block ${anchor.index} ${anchor.hash}`;
+      $("sync").disabled = false;
+      $("follow").disabled = false;
+      $("build").disabled = !account;
+      await sync();
+    }));
+
+    const sync = async () => {
+      showTip(await client.sync(showTip));
+      show("Headers verified.");
+    };
+
+    $("sync").addEventListener("click", act(sync));
+
+    $("follow").addEventListener("change", () => {
+      clearInterval(follow);
+      if ($("follow").checked) {
+        follow = setInterval(() => sync().catch((error) => show(error.message, true)), FOLLOW_INTERVAL);
+      }
+    });
+
+    $("check").addEventListener("click", act(async () => {
+      const name = $("balance-token").value;
+      const { balance, index } = await client.balance($("balance-account").value.trim(), token("balance-token"));
+      $("balance").textContent = `${formatAmount(balance, NATIVE_TOKENS[name].decimals)} ${name}`;
+      show(`Balance proven at block ${index}.`);
+    }));
+
+    const transferRequest = async () => ({
+      asset: token("token").scriptHash,
+      sender: account.address,
+      recipient: $("recipient").value.trim(),
+      amount: parseAmount($("amount").value, token("token").decimals),
+      systemFee: toDatoshi($("system-fee").value || "0"),
+      networkFee: toDatoshi($("network-fee").value || "0"),
+      validUntilBlock:
+        Number($("valid-until").value) || (await client.tip()).index + VALID_FOR_BLOCKS,
+    });
+
+    $("estimate").addEventListener("click", act(async () => {
+      const fees = await client.estimateFees(await transferRequest(), account.key);
+      $("system-fee").value = formatAmount(fees.systemFee, 8);
+      $("network-fee").value = formatAmount(fees.networkFee, 8);
+      show("Fees estimated by the peer; set before you build.");
+    }));
+
+    $("build").addEventListener("click", act(async () => {
+      transfer = await client.buildTransfer(await transferRequest());
+      signed = undefined;
+      $("transaction").textContent = transfer.hash;
+      $("sign").disabled = false;
+      $("send").disabled = true;
+      show("Transaction built. Nothing has been sent.");
+    }));
+
+    $("sign").addEventListener("click", act(async () => {
+      signed = await client.signTransfer(transfer.transaction, $("key").value.trim());
+      $("send").disabled = false;
+      show("Transaction signed. Sending it is final.");
+    }));
+
+    $("send").addEventListener("click", act(async () => {
+      const hash = await client.rpc.relay(signed.transaction);
+      $("send").disabled = true;
+      $("transaction").textContent = hash;
+      show(`Sent to the peer: ${hash}. Watch for it in a block.`);
+    }));
+  </script>
+</body>
+</html>

@@ -40,6 +40,10 @@ members = [
     "neo-mempool",
     # State-root computation, persistence, and verification (Phase 1 S3 extraction)
     "neo-state-service",
+    # Header chain, state proofs and signing without a node (browser core)
+    "neo-light-client",
+    # WebAssembly light client for the browser, over neo-light-client
+    "neo-web",
     # RPC client + shared error vocabulary (Phase 2 S5 extraction, Services)
     "neo-rpc-client",
     # RPC server + application logs + token tracker (Phase 2 S5 extraction, Services)
@@ -182,6 +186,7 @@ neo-hsm = { path = "neo-hsm" }
 neo-ai-agent = { path = "neo-ai-agent", version = "0.22.0" }
 neo-probe = { path = "neo-probe", version = "0.22.0" }
 neo-admin = { path = "neo-admin", version = "0.22.0" }
+neo-light-client = { path = "neo-light-client" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node
@@ -285,7 +290,9 @@ md-5 = "0.10"
 
 # === Utilities ===
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+# Default features except `wasmbind`: it binds the JS `Date` API through
+# wasm-bindgen, whose runtime the browser light client (neo-web) does not load.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "oldtime", "serde"] }
 url = { version = "=2.5.4", features = ["serde"] }
 parking_lot = "0.12"
 lazy_static = "1.4"

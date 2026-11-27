@@ -6,7 +6,8 @@
 //! ```text
 //! database key = [namespace id: i32, little-endian, 4 bytes]
 //!             ++ [record prefix: u8, 1 byte]
-//!             ++ [height: u32, big-endian, 4 bytes]        (root records)
+//!             ++ [height: u32, big-endian, 4 bytes]        (root records: 0xf0,
+//!                  and 0xf4 for the roots the validators signed)
 //!
 //! database key = [namespace id: i32, little-endian, 4 bytes]
 //!             ++ [cursor prefix: u8, 1 byte]               (progress cursors)
@@ -18,9 +19,10 @@
 //! cursor value = [height: u64, big-endian]
 //! ```
 //!
-//! Root records are therefore stored under a single namespaced prefix and sort
+//! Root records are therefore stored under a namespaced prefix and sort
 //! numerically by height, which lets offline auditors stream them with one
-//! forward iterator instead of 13.1M point reads.
+//! forward iterator instead of 13.1M point reads. A height whose root the node
+//! computed and whose signed root it accepted has a record under each prefix.
 //!
 //! Offline tools must not re-derive this layout: a diverging copy would read
 //! the wrong bytes and report a false "mismatch" against a healthy database.
@@ -30,8 +32,9 @@
 
 use crate::StateRoot;
 use crate::commit_handlers::{
-    PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, deserialize_state_root_record,
+    PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, TrieNodeStore, deserialize_state_root_record,
     serialize_state_root_record, state_root_record_key as canonical_record_key,
+    validated_state_root_record_key as canonical_validated_record_key,
 };
 use crate::store::{PREFIX_LOCAL_ROOT_INDEX, PREFIX_VALIDATED_ROOT_INDEX};
 use neo_storage::StorageKey;
@@ -41,7 +44,7 @@ use neo_storage::StorageKey;
 /// Printed by read-only tools at startup so an audit log names the exact
 /// on-disk schema it assumed.
 pub const KEY_LAYOUT: &str = "key = i32::MIN (little-endian: 00 00 00 80) ++ 0xf0 ++ height (big-endian u32); value = \
-     root_hash(32) ++ version(1) ++ witness_flag(1) ++ optional scripts";
+     root_hash(32) ++ version(1) ++ witness_flag(1) ++ optional scripts; validator-signed roots: 0xf4";
 
 /// Namespace id shared by root records, trie nodes and progress cursors.
 ///
@@ -66,6 +69,13 @@ pub fn state_root_record_prefix() -> Vec<u8> {
     StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]).to_array()
 }
 
+/// Storage key of the validator-signed root record persisted for `index`, when
+/// the node has accepted one.
+#[must_use]
+pub fn validated_state_root_record_key(index: u32) -> StorageKey {
+    canonical_validated_record_key(index)
+}
+
 /// Serializes a root record with the canonical live-service encoder.
 #[must_use]
 pub fn encode_state_root_record(root: &StateRoot) -> Vec<u8> {
@@ -79,6 +89,16 @@ pub fn encode_state_root_record(root: &StateRoot) -> Vec<u8> {
 #[must_use]
 pub fn decode_state_root_record(index: u32, bytes: &[u8]) -> Option<StateRoot> {
     deserialize_state_root_record(index, bytes)
+}
+
+/// Storage key of a persisted MPT trie node.
+///
+/// `mpt_key` is the trie-internal node key (`0xf0 ++ node hash`). The proof
+/// reader and any offline auditor must resolve nodes through this accessor so
+/// the layout keeps a single definition.
+#[must_use]
+pub fn trie_node_key(mpt_key: &[u8]) -> StorageKey {
+    TrieNodeStore::namespaced_key(mpt_key)
 }
 
 /// Storage key of the durable local-commit cursor.
@@ -112,6 +132,7 @@ pub fn decode_cursor(bytes: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commit_handlers::PREFIX_TRIE_NODE;
     use neo_primitives::UInt256;
 
     #[test]
@@ -123,6 +144,21 @@ mod tests {
         assert_eq!(key[4], PREFIX_STATE_ROOT);
         assert_eq!(&key[5..], &expected_height);
         assert_eq!(&key[..5], state_root_record_prefix().as_slice());
+    }
+
+    #[test]
+    fn validated_record_key_matches_documented_layout() {
+        let key = validated_state_root_record_key(13_141_250).to_array();
+        assert_eq!(
+            &key[..5],
+            &[i32::MIN.to_le_bytes()[0], 0, 0, 0x80, 0xf4][..]
+        );
+        assert_eq!(&key[5..], &13_141_250u32.to_be_bytes());
+        assert_ne!(
+            &key[..5],
+            state_root_record_prefix().as_slice(),
+            "a stream of the local records does not include the signed ones"
+        );
     }
 
     #[test]
@@ -151,6 +187,16 @@ mod tests {
         assert_eq!(decoded.root_hash, root.root_hash);
         assert!(decoded.witness.is_none());
         assert!(decode_state_root_record(7, &bytes[..33]).is_none());
+    }
+
+    #[test]
+    fn trie_node_key_matches_documented_layout() {
+        let mpt_key = neo_crypto::mpt_trie::node_key(&UInt256::from([0x33u8; 32]));
+        assert_eq!(mpt_key.len(), 33);
+        let key = trie_node_key(&mpt_key).to_array();
+        assert_eq!(&key[..4], &i32::MIN.to_le_bytes());
+        assert_eq!(key[4], PREFIX_TRIE_NODE);
+        assert_eq!(&key[5..], mpt_key.as_slice());
     }
 
     #[test]

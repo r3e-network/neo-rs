@@ -10,6 +10,9 @@ RELEASE_DIR = target/release
 DEBUG_DIR = target/debug
 DATA_DIR = data
 CLI_BIN = neo-node
+WEB_TARGET = wasm32-unknown-unknown
+WEB_WASM = target/$(WEB_TARGET)/release/neo_web.wasm
+WEB_OUT = target/web
 MAINNET_CONFIG ?= neo_mainnet_node.toml
 TESTNET_CONFIG ?= neo_production_node.toml
 CONFIG ?= $(MAINNET_CONFIG)
@@ -31,6 +34,7 @@ help:
 	@echo "  make build          - Build the node in debug mode"
 	@echo "  make build-release  - Build the node in release mode"
 	@echo "  make build-all      - Build every workspace crate"
+	@echo "  make build-web      - Build the browser light client (neo-web, WebAssembly) into target/web"
 	@echo "  make clean          - Clean build artifacts"
 	@echo ""
 	@echo "$(YELLOW)Running:$(NC)"
@@ -40,6 +44,7 @@ help:
 	@echo "  make docker-run     - Run neo-node in Docker container"
 	@echo "  make run-release    - Run neo-node in release mode"
 	@echo "  make run-daemon     - Run neo-node in background (testnet config)"
+	@echo "  make serve-web      - Serve the browser light client (after build-web) at http://127.0.0.1:8765"
 	@echo ""
 	@echo "$(YELLOW)Docker:$(NC)"
 	@echo "  make docker         - Build Docker image"
@@ -96,6 +101,21 @@ build-all:
 	@echo "$(GREEN)Building all workspace crates...$(NC)"
 	$(CARGO) build --workspace
 	@echo "$(GREEN)Workspace build complete!$(NC)"
+
+# Browser light client (neo-web): the WebAssembly module plus its page, gathered
+# in one folder that any static HTTP server can hand out.
+.PHONY: build-web
+build-web:
+	@echo "$(GREEN)Building the browser light client (WebAssembly)...$(NC)"
+	$(CARGO) build -p neo-web --release --target $(WEB_TARGET)
+	@mkdir -p $(WEB_OUT)
+	cp $(WEB_WASM) neo-web/web/neo-web.js neo-web/web/index.html $(WEB_OUT)/
+	@echo "$(GREEN)Light client ready in $(WEB_OUT): run 'make serve-web' and open the page$(NC)"
+
+.PHONY: serve-web
+serve-web:
+	@echo "$(GREEN)Serving $(WEB_OUT) at http://127.0.0.1:8765 (Ctrl+C to stop)...$(NC)"
+	python3 -m http.server 8765 --bind 127.0.0.1 --directory $(WEB_OUT) || python -m http.server 8765 --bind 127.0.0.1 --directory $(WEB_OUT)
 
 .PHONY: clean
 clean:

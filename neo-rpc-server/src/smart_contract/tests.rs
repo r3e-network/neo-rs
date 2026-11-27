@@ -465,7 +465,7 @@ async fn invokefunction_cryptolib_sha256_with_argument_halts() {
     let params = [
         Value::String(crypto_hash),
         Value::String("sha256".to_string()),
-        json!([{"type": "ByteArray", "value": "68656c6c6f"}]),
+        json!([{"type": "ByteArray", "value": "aGVsbG8="}]),
     ];
     let result = (invokefunction.callback())(&server, &params).expect("invoke cryptolib sha256");
 
@@ -488,7 +488,100 @@ async fn invokefunction_cryptolib_sha256_with_argument_halts() {
         .get("value")
         .and_then(|v| v.as_str())
         .expect("byte string value");
-    assert!(!value.is_empty());
+    assert_eq!(value, "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invokefunction_passes_hash160_in_display_form_to_the_contract() {
+    let server = make_server(RpcServerConfig::default());
+    let handlers = RpcServerSmartContract::register_handlers();
+    let invokefunction = find_handler(&handlers, "invokefunction");
+
+    // The stored entry is contract id + account prefix + address bytes, holding
+    // the serialized account state the native contract writes.
+    let account = UInt160::parse("0x0bf916d727c75f2e51e1ab2c476304513da59701").expect("address");
+    let mut store = server.system().context().store_snapshot_cache();
+    let key = StorageKey::create_with_uint160(
+        NeoToken::new().id(),
+        neo_native_contracts::native::fungible_token::PREFIX_ACCOUNT,
+        &account,
+    );
+    let state = neo_vm::StackValue::Struct(vec![
+        neo_vm::StackValue::BigInteger(BigInt::from(3_000_000).to_signed_bytes_le()),
+        neo_vm::StackValue::Integer(0),
+        neo_vm::StackValue::Null,
+        neo_vm::StackValue::BigInteger(Vec::new()),
+    ]);
+    let bytes = BinarySerializer::serialize_stack_value(&state, &ExecutionEngineLimits::default())
+        .expect("account state");
+    store.add(key, StorageItem::from_bytes(bytes));
+    store.commit();
+
+    let neo_hash = NeoToken::new().hash().to_string();
+    let balance_of = |argument: &str| {
+        let params = [
+            Value::String(neo_hash.clone()),
+            Value::String("balanceOf".to_string()),
+            json!([{"type": "Hash160", "value": argument}]),
+        ];
+        let result = (invokefunction.callback())(&server, &params).expect("invoke balanceOf");
+        assert_eq!(result["state"], "HALT");
+        result["stack"][0]["value"]
+            .as_str()
+            .expect("balance")
+            .to_string()
+    };
+    assert_eq!(
+        balance_of("0x0bf916d727c75f2e51e1ab2c476304513da59701"),
+        "3000000"
+    );
+    // Supplying the little-endian key bytes as text addresses a different
+    // account: the text is always read as the big-endian display form.
+    let key_bytes = account
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(balance_of(&key_bytes), "0");
+
+    let params = [
+        Value::String(neo_hash),
+        Value::String("balanceOf".to_string()),
+        json!([{"type": "Hash160", "value": "0x0bf9"}]),
+    ];
+    let err = (invokefunction.callback())(&server, &params).expect_err("short hash");
+    assert_invalid_params_data(&err, "Invalid Hash160, expected 0x-prefixed hex string");
+}
+
+#[test]
+fn invoke_arguments_keep_the_integer_width() {
+    // C# EmitPush(BigInteger) rounds the width up to PUSHINT8..256.
+    let wide = BigInt::from(2).pow(70);
+    let parameter = neo_smart_contract::ContractParameter::integer(wide);
+    let script = super::helpers::build_dynamic_call_script(
+        UInt160::zero(),
+        "op",
+        std::slice::from_ref(&parameter),
+    )
+    .expect("script");
+    let mut expected_operand = vec![0u8; 8];
+    expected_operand.push(0x40);
+    expected_operand.extend_from_slice(&[0u8; 7]);
+    let mut expected = vec![OpCode::PUSHINT128.byte()];
+    expected.extend_from_slice(&expected_operand);
+    assert!(
+        script.starts_with(&expected),
+        "script {script:02x?} must open with PUSHINT128 {expected_operand:02x?}"
+    );
+
+    let oversized = neo_smart_contract::ContractParameter::integer(BigInt::from(2).pow(255));
+    let err = super::helpers::build_dynamic_call_script(
+        UInt160::zero(),
+        "op",
+        std::slice::from_ref(&oversized),
+    )
+    .expect_err("wider than PUSHINT256");
+    assert_eq!(err.code(), -32603);
 }
 
 #[tokio::test(flavor = "multi_thread")]

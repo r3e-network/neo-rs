@@ -23,9 +23,8 @@ indexmap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 bincode = { workspace = true }
-tokio = { workspace = true }
-async-trait = { workspace = true }
-futures = { workspace = true }
+# No async runtime: the wasm build of the light client links this crate, so
+# tokio (and its socket stack) must not be reachable from here.
 parking_lot = { workspace = true }
 tracing = { workspace = true, optional = true }
 
@@ -46,7 +45,6 @@ default = []
 tracing = ["dep:tracing"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 criterion = { workspace = true }
 

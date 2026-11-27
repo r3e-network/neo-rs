@@ -1,0 +1,81 @@
+//! Errors of the light client.
+
+use thiserror::Error;
+
+/// A header failed chain verification.
+#[derive(Debug, Error)]
+pub enum ChainError {
+    /// The header does not directly follow the tip.
+    #[error("header index {actual} does not follow tip index {tip}")]
+    NonConsecutiveIndex { tip: u32, actual: u32 },
+    /// The header's `prev_hash` is not the hash of the tip.
+    #[error("previous hash mismatch")]
+    PreviousHashMismatch,
+    /// The header's timestamp is not strictly after the tip's.
+    #[error("timestamp {actual} is not after the tip timestamp {tip}")]
+    NonIncreasingTimestamp { tip: u64, actual: u64 },
+    /// The primary index is outside the validator count.
+    #[error("primary index {actual} is not below the validator count {validators}")]
+    InvalidPrimaryIndex { actual: u8, validators: i32 },
+    /// The witness is not for the account that has to sign: the `next_consensus`
+    /// account of a header's predecessor, or the state validators for a state root.
+    #[error("witness does not belong to the signing account")]
+    UnexpectedWitnessAccount,
+    /// The witness is not a standard signature or multisig witness, so there is
+    /// nothing to verify without the VM.
+    #[error("witness is not a standard signature or multisig witness")]
+    UnsupportedWitness,
+    /// The witness signatures do not verify.
+    #[error("witness signature verification failed")]
+    InvalidSignature,
+    /// Bytes follow the serialized header.
+    #[error("header carries trailing bytes")]
+    TrailingBytes,
+    /// The state root belongs to a block below the anchor or above the tip.
+    #[error("state root index {actual} is outside the verified range {lowest}..={highest}")]
+    StateRootOutsideChain {
+        lowest: u32,
+        highest: u32,
+        actual: u32,
+    },
+    /// The state root is not signed yet, so there is nothing to verify.
+    #[error("state root carries no validator witness")]
+    MissingStateRootWitness,
+    /// The state validators are not named, so no state root can be verified.
+    #[error("the state validators are not set")]
+    MissingStateValidators,
+    /// A header could not be (de)serialized or hashed.
+    #[error(transparent)]
+    Io(#[from] neo_io::IoError),
+    /// The signing data of a header could not be derived.
+    #[error(transparent)]
+    Primitive(#[from] neo_primitives::PrimitiveError),
+    /// A cryptographic primitive rejected the witness.
+    #[error(transparent)]
+    Crypto(#[from] neo_smart_contract::error::CoreError),
+}
+
+/// A state proof was rejected.
+#[derive(Debug, Error)]
+pub enum StateError {
+    /// The proof proves a different storage key than the one requested.
+    #[error("proof proves key {proven:x?}, not the requested key")]
+    KeyMismatch { proven: Vec<u8> },
+    /// The trie rejected the proof or the stored value is not an account.
+    #[error(transparent)]
+    Trie(#[from] neo_crypto::mpt_trie::MptError),
+    /// The proven value is not a fungible token account.
+    #[error(transparent)]
+    Account(#[from] neo_smart_contract::error::CoreError),
+}
+
+/// A transaction could not be built or signed.
+#[derive(Debug, Error)]
+pub enum TransactionError {
+    /// The transfer script could not be emitted.
+    #[error(transparent)]
+    Script(#[from] neo_wallets::WalletError),
+    /// The transaction could not be signed.
+    #[error("{0}")]
+    Signing(String),
+}

@@ -2,29 +2,32 @@
 //!
 //! Implements the full ContractParameter type from C# Neo for contract invocation via RPC.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::{ECCurve, ECPoint};
 use neo_primitives::{UInt160, UInt256};
+use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 /// Represents a contract parameter value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
 pub enum ContractParameterValue {
     /// Boolean value
     Boolean(bool),
-    /// Integer value (uses string representation in JSON for large numbers)
-    Integer(i64),
-    /// Byte array value (hex string in JSON)
+    /// Integer value (decimal string in JSON)
+    Integer(BigInt),
+    /// Byte array value (Base64 string in JSON)
     ByteArray(Vec<u8>),
     /// String value
     String(String),
-    /// Hash160 value (20 bytes, hex string with 0x prefix in JSON)
+    /// Hash160 value (20 bytes, reversed-hex string in JSON)
     Hash160(UInt160),
-    /// Hash256 value (32 bytes, hex string with 0x prefix in JSON)
+    /// Hash256 value (32 bytes, reversed-hex string in JSON)
     Hash256(UInt256),
     /// Public key value (33 bytes compressed, hex string in JSON)
     PublicKey(Vec<u8>),
-    /// Signature value (64 bytes, hex string in JSON)
+    /// Signature value (Base64 string in JSON; C# checks the Base64 only)
     Signature(Vec<u8>),
     /// Array of parameters
     Array(Vec<ContractParameter>),
@@ -39,11 +42,21 @@ pub enum ContractParameterValue {
 }
 
 /// Represents a contract parameter with a type and value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractParameter {
     /// The parameter value
     #[serde(flatten)]
     pub value: ContractParameterValue,
+}
+
+/// Decodes the Base64 text of a `ByteArray`/`Signature` JSON value.
+fn decode_base64_value(value: &JsonValue, what: &str) -> Result<Vec<u8>, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("Invalid {what}, expected Base64 string"))?;
+    BASE64_STANDARD
+        .decode(text)
+        .map_err(|_| format!("Invalid Base64 string for {what}"))
 }
 
 impl ContractParameter {
@@ -53,6 +66,11 @@ impl ContractParameter {
     }
 
     /// Creates a contract parameter from JSON.
+    ///
+    /// JSON forms follow C# `ContractParameter.FromJson`: hashes are
+    /// reversed-hex strings, byte arrays and signatures are Base64,
+    /// integers are decimal strings of any magnitude and a map is an array of
+    /// `{"key", "value"}` objects.
     ///
     /// Expected JSON format:
     /// ```json
@@ -64,6 +82,8 @@ impl ContractParameter {
     ///
     /// Supported types: Boolean, Integer, ByteArray, String, Hash160, Hash256,
     /// PublicKey, Signature, Array, Map, Void, Any
+    ///
+    /// [`Self::to_json`] is the exact inverse of this method.
     pub fn from_json(json: &JsonValue) -> Result<Self, String> {
         let type_str = json["type"]
             .as_str()
@@ -79,23 +99,19 @@ impl ContractParameter {
                 ContractParameterValue::Boolean(v)
             }
             "Integer" => {
-                // Accept both number and string representations
-                let v = if let Some(n) = value_json.as_i64() {
-                    n
-                } else if let Some(s) = value_json.as_str() {
-                    s.parse::<i64>()
-                        .map_err(|_| "Invalid integer string".to_string())?
-                } else {
-                    return Err("Invalid integer value".to_string());
+                // C#: BigInteger.Parse(value.AsString()) - a decimal string or a
+                // JSON number, of any magnitude.
+                let text = match value_json {
+                    JsonValue::String(text) => text.clone(),
+                    number @ JsonValue::Number(_) => number.to_string(),
+                    _ => return Err("Invalid integer value".to_string()),
                 };
+                let v = BigInt::parse_bytes(text.as_bytes(), 10)
+                    .ok_or_else(|| format!("Invalid integer value: {text}"))?;
                 ContractParameterValue::Integer(v)
             }
             "ByteArray" => {
-                let hex_str = value_json
-                    .as_str()
-                    .ok_or_else(|| "Invalid byte array, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))
-                    .map_err(|_| "Invalid hex string".to_string())?;
+                let bytes = decode_base64_value(value_json, "byte array")?;
                 ContractParameterValue::ByteArray(bytes)
             }
             "String" => {
@@ -105,46 +121,50 @@ impl ContractParameter {
                     .to_string();
                 ContractParameterValue::String(v)
             }
+            // The JSON text is the big-endian display form; `parse` reverses it
+            // into the little-endian bytes the contract receives.
             "Hash160" => {
-                let hex_str = value_json
+                let hash = value_json
                     .as_str()
-                    .ok_or_else(|| "Invalid Hash160, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))
-                    .map_err(|e| format!("Invalid Hash160 hex: {e}"))?;
-                let hash =
-                    UInt160::from_bytes(&bytes).map_err(|e| format!("Invalid Hash160: {e}"))?;
+                    .and_then(|text| UInt160::parse(text).ok())
+                    .ok_or_else(|| {
+                        "Invalid Hash160, expected 0x-prefixed hex string".to_string()
+                    })?;
                 ContractParameterValue::Hash160(hash)
             }
             "Hash256" => {
-                let hex_str = value_json
+                let hash = value_json
                     .as_str()
-                    .ok_or_else(|| "Invalid Hash256, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))
-                    .map_err(|e| format!("Invalid Hash256 hex: {e}"))?;
-                let hash =
-                    UInt256::from_bytes(&bytes).map_err(|e| format!("Invalid Hash256: {e}"))?;
+                    .and_then(|text| UInt256::parse(text).ok())
+                    .ok_or_else(|| {
+                        "Invalid Hash256, expected 0x-prefixed hex string".to_string()
+                    })?;
                 ContractParameterValue::Hash256(hash)
             }
+            // C#: ECPoint.Parse(value, Secp256r1) reads a compressed or an
+            // uncompressed point; the contract receives its compressed form.
             "PublicKey" => {
                 let hex_str = value_json
                     .as_str()
                     .ok_or_else(|| "Invalid PublicKey, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))
+                let bytes = hex::decode(hex_str)
                     .map_err(|_| "Invalid hex string for PublicKey".to_string())?;
-                if bytes.len() != 33 {
-                    return Err(format!("PublicKey must be 33 bytes, got {}", bytes.len()));
+                // C# DecodePoint reads the prefix first: 0x02/0x03 for a
+                // compressed point, 0x04 for an uncompressed one.
+                let prefix_ok = match bytes.first() {
+                    Some(0x02 | 0x03) => bytes.len() == 33,
+                    Some(0x04) => bytes.len() == 65,
+                    _ => false,
+                };
+                if !prefix_ok {
+                    return Err("Invalid PublicKey: expected a 33-byte compressed or a 65-byte uncompressed point".to_string());
                 }
-                ContractParameterValue::PublicKey(bytes)
+                let point = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &bytes)
+                    .map_err(|error| format!("Invalid PublicKey: {error}"))?;
+                ContractParameterValue::PublicKey(point.to_bytes())
             }
             "Signature" => {
-                let hex_str = value_json
-                    .as_str()
-                    .ok_or_else(|| "Invalid Signature, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str.trim_start_matches("0x"))
-                    .map_err(|_| "Invalid hex string for Signature".to_string())?;
-                if bytes.len() != 64 {
-                    return Err(format!("Signature must be 64 bytes, got {}", bytes.len()));
-                }
+                let bytes = decode_base64_value(value_json, "signature")?;
                 ContractParameterValue::Signature(bytes)
             }
             "Array" => {
@@ -156,19 +176,13 @@ impl ContractParameter {
             }
             "Map" => {
                 let arr = value_json.as_array().ok_or_else(|| {
-                    "Invalid Map, expected JSON array of [key, value] pairs".to_string()
+                    "Invalid Map, expected JSON array of {key, value} entries".to_string()
                 })?;
-                let pairs: Result<Vec<_>, _> = arr
+                let pairs: Result<Vec<_>, String> = arr
                     .iter()
-                    .map(|pair| {
-                        let pair_arr = pair
-                            .as_array()
-                            .ok_or_else(|| "Map entry must be [key, value] array".to_string())?;
-                        if pair_arr.len() != 2 {
-                            return Err("Map entry must have exactly 2 elements".to_string());
-                        }
-                        let key = Self::from_json(&pair_arr[0])?;
-                        let value = Self::from_json(&pair_arr[1])?;
+                    .map(|entry| {
+                        let key = Self::from_json(&entry["key"])?;
+                        let value = Self::from_json(&entry["value"])?;
                         Ok((key, value))
                     })
                     .collect();
@@ -196,7 +210,7 @@ impl ContractParameter {
             }),
             ContractParameterValue::ByteArray(v) => serde_json::json!({
                 "type": "ByteArray",
-                "value": format!("0x{}", hex::encode(v))
+                "value": BASE64_STANDARD.encode(v)
             }),
             ContractParameterValue::String(v) => serde_json::json!({
                 "type": "String",
@@ -204,19 +218,19 @@ impl ContractParameter {
             }),
             ContractParameterValue::Hash160(v) => serde_json::json!({
                 "type": "Hash160",
-                "value": format!("0x{v}")
+                "value": v.to_string()
             }),
             ContractParameterValue::Hash256(v) => serde_json::json!({
                 "type": "Hash256",
-                "value": format!("0x{v}")
+                "value": v.to_string()
             }),
             ContractParameterValue::PublicKey(v) => serde_json::json!({
                 "type": "PublicKey",
-                "value": format!("0x{}", hex::encode(v))
+                "value": hex::encode(v)
             }),
             ContractParameterValue::Signature(v) => serde_json::json!({
                 "type": "Signature",
-                "value": format!("0x{}", hex::encode(v))
+                "value": BASE64_STANDARD.encode(v)
             }),
             ContractParameterValue::Array(v) => serde_json::json!({
                 "type": "Array",
@@ -224,7 +238,10 @@ impl ContractParameter {
             }),
             ContractParameterValue::Map(v) => serde_json::json!({
                 "type": "Map",
-                "value": v.iter().map(|(k, val)| vec![k.to_json(), val.to_json()]).collect::<Vec<_>>()
+                "value": v
+                    .iter()
+                    .map(|(k, val)| serde_json::json!({"key": k.to_json(), "value": val.to_json()}))
+                    .collect::<Vec<_>>()
             }),
             ContractParameterValue::Void => serde_json::json!({
                 "type": "Void"
@@ -244,7 +261,7 @@ impl ContractParameter {
     }
 
     /// Creates an integer parameter.
-    pub fn integer(value: i64) -> Self {
+    pub fn integer(value: BigInt) -> Self {
         Self::new(ContractParameterValue::Integer(value))
     }
 
@@ -289,32 +306,173 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_boolean_from_json() {
+    fn boolean_from_json() {
         let json = serde_json::json!({"type": "Boolean", "value": true});
         let param = ContractParameter::from_json(&json).unwrap();
-        matches!(param.value, ContractParameterValue::Boolean(true));
+        assert_eq!(param.to_json(), json);
     }
 
     #[test]
-    fn test_integer_from_json() {
-        let json = serde_json::json!({"type": "Integer", "value": "12345"});
-        let param = ContractParameter::from_json(&json).unwrap();
-        matches!(param.value, ContractParameterValue::Integer(12345));
+    fn integer_from_json() {
+        for value in ["12345", "-7", "1180591620717411303424"] {
+            let json = serde_json::json!({"type": "Integer", "value": value});
+            let param = ContractParameter::from_json(&json).unwrap();
+            assert_eq!(
+                param.value,
+                ContractParameterValue::Integer(value.parse().unwrap())
+            );
+            assert_eq!(param.to_json(), json);
+        }
+        assert_eq!(
+            ContractParameter::from_json(&serde_json::json!({"type": "Integer", "value": -7}))
+                .unwrap()
+                .value,
+            ContractParameterValue::Integer((-7).into())
+        );
     }
 
     #[test]
-    fn test_byte_array_from_json() {
-        let json = serde_json::json!({"type": "ByteArray", "value": "0x48656c6c6f"});
-        let param = ContractParameter::from_json(&json).unwrap();
-        if let ContractParameterValue::ByteArray(bytes) = param.value {
-            assert_eq!(bytes, b"Hello");
-        } else {
-            panic!("Expected ByteArray");
+    fn integer_from_json_rejects_non_integers() {
+        for value in ["1.5", "", "0x10", "abc"] {
+            let json = serde_json::json!({"type": "Integer", "value": value});
+            assert!(
+                ContractParameter::from_json(&json).is_err(),
+                "{value} must not parse"
+            );
         }
     }
 
     #[test]
-    fn test_array_from_json() {
+    fn byte_array_from_json() {
+        let json = serde_json::json!({"type": "ByteArray", "value": "aGVsbG8="});
+        let param = ContractParameter::from_json(&json).unwrap();
+        assert_eq!(
+            param.value,
+            ContractParameterValue::ByteArray(b"hello".to_vec())
+        );
+        assert_eq!(param.to_json(), json);
+    }
+
+    #[test]
+    fn byte_array_from_json_rejects_hex() {
+        // C# reads Convert.FromBase64String("68656c6c6f"): the length is not a
+        // multiple of four, so hex input is an error rather than a guess.
+        let json = serde_json::json!({"type": "ByteArray", "value": "68656c6c6f"});
+        assert!(ContractParameter::from_json(&json).is_err());
+    }
+
+    #[test]
+    fn signature_from_json_checks_the_base64_only() {
+        // C# reads Convert.FromBase64String: the length is whatever was sent.
+        let bytes = [0xAB; 63];
+        let json = serde_json::json!({"type": "Signature", "value": BASE64_STANDARD.encode(bytes)});
+        let param = ContractParameter::from_json(&json).unwrap();
+        assert_eq!(
+            param.value,
+            ContractParameterValue::Signature(bytes.to_vec())
+        );
+        assert_eq!(param.to_json(), json);
+
+        let json = serde_json::json!({"type": "Signature", "value": "aGVsbG8"});
+        assert!(ContractParameter::from_json(&json).is_err());
+    }
+
+    #[test]
+    fn public_key_from_json_takes_either_encoding() {
+        // The secp256r1 generator: its Y is odd, so the compressed prefix is 0x03.
+        const X: &str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+        const Y: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+        let compressed = ContractParameter::from_json(
+            &serde_json::json!({"type": "PublicKey", "value": format!("03{X}")}),
+        )
+        .unwrap();
+        assert_eq!(
+            compressed.to_json(),
+            serde_json::json!({"type": "PublicKey", "value": format!("03{X}")})
+        );
+        // An uncompressed point reaches the contract in its compressed form.
+        let uncompressed = ContractParameter::from_json(
+            &serde_json::json!({"type": "PublicKey", "value": format!("04{X}{Y}")}),
+        )
+        .unwrap();
+        assert_eq!(uncompressed, compressed);
+
+        for bad in [
+            format!("04{X}"),
+            format!("0x03{X}"),
+            "00".repeat(64),
+            format!("05{X}"),
+        ] {
+            let json = serde_json::json!({"type": "PublicKey", "value": bad});
+            assert!(ContractParameter::from_json(&json).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn map_from_json() {
+        let json = serde_json::json!({
+            "type": "Map",
+            "value": [
+                {
+                    "key": {"type": "String", "value": "a"},
+                    "value": {"type": "Integer", "value": "1"}
+                }
+            ]
+        });
+        let param = ContractParameter::from_json(&json).unwrap();
+        let ContractParameterValue::Map(entries) = &param.value else {
+            panic!("Expected Map");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].0.value,
+            ContractParameterValue::String("a".to_string())
+        );
+        assert_eq!(
+            entries[0].1.value,
+            ContractParameterValue::Integer(1.into())
+        );
+        assert_eq!(param.to_json(), json);
+
+        let json = serde_json::json!({
+            "type": "Map",
+            "value": [[{"type": "String", "value": "a"}, {"type": "Integer", "value": "1"}]]
+        });
+        assert!(ContractParameter::from_json(&json).is_err());
+    }
+
+    #[test]
+    fn hash_from_json() {
+        // The JSON text is big-endian; the contract must receive the same
+        // little-endian bytes `UInt160::to_bytes` hands out.
+        let address = UInt160::parse("0x0bf916d727c75f2e51e1ab2c476304513da59701").unwrap();
+        let json = serde_json::json!({"type": "Hash160", "value": "0x0bf916d727c75f2e51e1ab2c476304513da59701"});
+        let param = ContractParameter::from_json(&json).unwrap();
+        assert_eq!(param.value, ContractParameterValue::Hash160(address));
+        assert_eq!(address.to_bytes()[..3], [0x01, 0x97, 0xA5]);
+        assert_eq!(param.to_json(), json);
+
+        let json = serde_json::json!({"type": "Hash256", "value": "0x62fd8ff9b0543aea352257db5b00bbb01d1bc0d2cc665e1f24cf5de0d16ebc7b"});
+        let param = ContractParameter::from_json(&json).unwrap();
+        assert_eq!(
+            param.value,
+            ContractParameterValue::Hash256(
+                UInt256::parse(
+                    "0x62fd8ff9b0543aea352257db5b00bbb01d1bc0d2cc665e1f24cf5de0d16ebc7b"
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(param.to_json(), json);
+
+        for bad in ["0x0bf9", "0bf916d727c75f2e51e1ab2c476304513da5970z"] {
+            let json = serde_json::json!({"type": "Hash160", "value": bad});
+            assert!(ContractParameter::from_json(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn array_from_json() {
         let json = serde_json::json!({
             "type": "Array",
             "value": [
@@ -323,10 +481,15 @@ mod tests {
             ]
         });
         let param = ContractParameter::from_json(&json).unwrap();
-        if let ContractParameterValue::Array(arr) = param.value {
-            assert_eq!(arr.len(), 2);
-        } else {
+        let ContractParameterValue::Array(items) = &param.value else {
             panic!("Expected Array");
-        }
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].value, ContractParameterValue::Integer(1.into()));
+        assert_eq!(
+            items[1].value,
+            ContractParameterValue::String("test".to_string())
+        );
+        assert_eq!(param.to_json(), json);
     }
 }

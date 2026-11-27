@@ -1,0 +1,49 @@
+[package]
+name = "neo-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Browser light client for neo-rs: a WebAssembly module over neo-light-client"
+
+[lib]
+# `cdylib` is the module the page loads (`neo_web.wasm`); `rlib` lets the
+# native tests exercise the same request handling.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Internal crates. Every dependency builds for wasm32-unknown-unknown; see the
+# trust model in neo-light-client, which this crate exposes unchanged.
+neo-light-client = { workspace = true }
+neo-primitives = { workspace = true }
+neo-io = { workspace = true }
+neo-protocol = { workspace = true }
+# Public keys of the state validators (`chain_open`).
+neo-crypto = { workspace = true }
+# Core wallet only, as in neo-light-client.
+neo-wallets = { workspace = true, default-features = false }
+
+# Third-party
+base64 = { workspace = true }
+hex = { workspace = true }
+num-bigint = { workspace = true }
+serde_json = { workspace = true }
+
+# `wasm32-unknown-unknown` has no entropy source; key generation receives
+# random bytes from the page through `register_custom_getrandom!`.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+# Checks the signed witness of `transfer_sign` with the verifier of the node.
+neo-smart-contract = { workspace = true }
+
+[lints]
+workspace = true

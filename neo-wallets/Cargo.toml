@@ -44,7 +44,6 @@ anyhow = { workspace = true }
 
 # Async support
 async-trait = { workspace = true }
-tokio = { workspace = true }
 
 # Phase 3 S6a: dedicated mTLS remote-signer transport (signing::remote_client).
 # rustls-tls mirrors the node's reqwest feature selection (platform roots are
@@ -60,7 +59,6 @@ rand = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
-uuid = { workspace = true }
 
 # BIP-39 mnemonics and secret zeroization
 bip39 = { workspace = true }
@@ -77,6 +75,16 @@ clap = { workspace = true }
 aes = "0.8"
 cbc = "0.1"
 scrypt = "0.11"
+
+# The workspace spec enables tokio's `net` and `fs` features, which do not build
+# for wasm32 (the browser light client links this crate). That target gets the
+# subset the signing service needs; the remote transport brings its own tokio
+# features through reqwest.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1.35", default-features = false, features = ["sync", "time", "macros"] }
 
 [dev-dependencies]
 chrono = { workspace = true }

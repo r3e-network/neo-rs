@@ -1,0 +1,82 @@
+//! NEP-17 transfer transactions signed with a local key.
+//!
+//! The light client cannot execute a script, so the caller obtains the fees
+//! from an RPC peer and [`Fees`] carries them into the transaction.
+
+use neo_primitives::{UInt160, WitnessScope};
+use neo_protocol::payloads::{Signer, Transaction};
+use neo_vm::ScriptBuilder;
+use neo_wallets::signing::witness_from_signature;
+use neo_wallets::{Helper, KeyPair, emit_transfer};
+use num_bigint::BigInt;
+
+use crate::error::TransactionError;
+
+/// The fees of a transaction, as returned by the RPC peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fees {
+    /// Gas consumed by executing the script (`invokescript`).
+    pub system_fee: i64,
+    /// Gas for size and witness verification (`calculatenetworkfee`).
+    pub network_fee: i64,
+}
+
+/// Builds an unsigned NEP-17 `transfer` of `amount` from `sender` to `recipient`.
+///
+/// `sender` is the only signer (`CalledByEntry`) and pays the fees.
+///
+/// # Errors
+///
+/// Returns [`TransactionError::Script`] when the amount cannot be pushed onto
+/// the script stack.
+pub fn build_transfer(
+    asset: &UInt160,
+    sender: &UInt160,
+    recipient: &UInt160,
+    amount: &BigInt,
+    fees: Fees,
+    valid_until_block: u32,
+) -> Result<Transaction, TransactionError> {
+    let mut builder = ScriptBuilder::new();
+    emit_transfer(&mut builder, asset, sender, recipient, amount, None)?;
+
+    let mut tx = Transaction::new();
+    tx.set_script(builder.to_array());
+    tx.set_system_fee(fees.system_fee);
+    tx.set_network_fee(fees.network_fee);
+    tx.set_valid_until_block(valid_until_block);
+    tx.set_signers(vec![Signer::new(*sender, WitnessScope::CALLED_BY_ENTRY)]);
+    Ok(tx)
+}
+
+/// Signs the transaction with `key` and installs the signature witness.
+///
+/// # Errors
+///
+/// Returns [`TransactionError::Signing`] when the signing data cannot be derived
+/// or the key fails to sign.
+pub fn sign(tx: &mut Transaction, key: &KeyPair, network: u32) -> Result<(), TransactionError> {
+    let signature = Helper::sign(tx, key, network).map_err(TransactionError::Signing)?;
+    let witness = witness_from_signature(&signature, &key.get_verification_script())?;
+    tx.set_witnesses(vec![witness]);
+    Ok(())
+}
+
+/// Installs the witness of `key` with a placeholder signature.
+///
+/// An RPC peer prices a transaction (`calculatenetworkfee`) only in its signed
+/// form, with a witness per signer, and charges by the size the signature
+/// takes, not by what it signs. The placeholder is a real signature of the
+/// key over an empty message: well-formed, of the same length, and for
+/// nothing. [`sign`] replaces it with the signature of the transaction.
+///
+/// # Errors
+///
+/// Returns [`TransactionError::Script`] when the key fails to sign or the
+/// witness script cannot be built.
+pub fn stamp(tx: &mut Transaction, key: &KeyPair) -> Result<(), TransactionError> {
+    let placeholder = key.sign(&[])?;
+    let witness = witness_from_signature(&placeholder, &key.get_verification_script())?;
+    tx.set_witnesses(vec![witness]);
+    Ok(())
+}

@@ -79,49 +79,72 @@ where
     }
 
     /// Verifies a Merkle proof captured from `try_get_proof` against the provided root hash.
+    ///
+    /// Verification needs no store, so callers that do not have a trie at hand
+    /// use the free [`super::super::verify_proof`] instead.
     pub fn verify_proof(root: UInt256, key: &[u8], proof: &HashSet<Vec<u8>>) -> MptResult<Vec<u8>> {
-        #[derive(Default)]
-        struct ProofStore {
-            data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-        }
+        super::super::verify_proof(root, key, proof)
+    }
+}
 
-        impl ProofStore {
-            fn new() -> Self {
-                Self {
-                    data: Mutex::new(HashMap::new()),
-                }
-            }
-        }
-
-        impl MptStoreSnapshot for ProofStore {
-            fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
-                Ok(self.data.lock().get(key).cloned())
-            }
-
-            fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
-                self.data.lock().insert(key, value);
-                Ok(())
-            }
-
-            fn delete(&self, key: Vec<u8>) -> MptResult<()> {
-                self.data.lock().remove(&key);
-                Ok(())
-            }
-        }
-
-        let store = Arc::new(ProofStore::new());
-        for data in proof {
-            let hash_bytes = Crypto::hash256(data);
-            let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;
-            let mut stored = data.clone();
-            stored.push(1);
-            store.put(node_key(&hash), stored)?;
-        }
-
-        let mut trie = Trie::new(store, Some(root), false);
-        trie.get_required(key)
+/// Verifies a Merkle proof captured from [`Trie::try_get_proof`] against the
+/// provided root hash and returns the proven value.
+///
+/// The proof nodes are the only input: they are indexed by their content hash
+/// in a temporary store, so a node that is missing, altered or not linked to
+/// `root` fails with an error rather than resolving.
+///
+/// # Errors
+///
+/// Returns an error when the nodes do not hash-link to `root`, a node is
+/// malformed, or `key` is absent from the proven path.
+pub fn verify_proof(root: UInt256, key: &[u8], proof: &HashSet<Vec<u8>>) -> MptResult<Vec<u8>> {
+    #[derive(Default)]
+    struct ProofStore {
+        data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
     }
 
+    impl ProofStore {
+        fn new() -> Self {
+            Self {
+                data: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl MptStoreSnapshot for ProofStore {
+        fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+            Ok(self.data.lock().get(key).cloned())
+        }
+
+        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
+            self.data.lock().insert(key, value);
+            Ok(())
+        }
+
+        fn delete(&self, key: Vec<u8>) -> MptResult<()> {
+            self.data.lock().remove(&key);
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(ProofStore::new());
+    for data in proof {
+        let hash_bytes = Crypto::hash256(data);
+        let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;
+        let mut stored = data.clone();
+        stored.push(1);
+        store.put(node_key(&hash), stored)?;
+    }
+
+    let mut trie = Trie::new(store, Some(root), false);
+    trie.get_required(key)
+}
+
+impl<S> Trie<S>
+where
+    S: MptStoreSnapshot,
+{
     fn get_proof_node(
         cache: &mut MptCache<S>,
         node: &mut Node,

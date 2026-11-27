@@ -769,7 +769,19 @@ fn find_paying_accounts(
     result
 }
 
-fn emit_transfer(
+/// Appends a NEP-17 `transfer` invocation followed by `ASSERT` to `builder`.
+///
+/// The argument order is the NeoVM stack order: `data`, `amount`, `to`,
+/// `from`, then the packed argument array, the call flags, the method name and
+/// the asset script hash. Exposed so callers that build a script without a
+/// snapshot (the light client) emit the same script as
+/// [`Helper::make_transfer_transaction`].
+///
+/// # Errors
+///
+/// Returns [`WalletError::TransactionCreationFailed`] when the amount cannot be
+/// pushed.
+pub fn emit_transfer(
     builder: &mut ScriptBuilder,
     asset_id: &UInt160,
     from: &UInt160,

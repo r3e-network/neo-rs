@@ -109,7 +109,11 @@ pub(super) fn contract_parameter_to_stack_value(
     match &parameter.value {
         ContractParameterValue::Any | ContractParameterValue::Void => Ok(StackValue::Null),
         ContractParameterValue::Boolean(value) => Ok(StackValue::Boolean(*value)),
-        ContractParameterValue::Integer(value) => Ok(StackValue::Integer(*value)),
+        // Kept at full width: `emit_push_bigint` picks PUSHINT8..256 and rejects
+        // anything wider than 32 bytes, exactly like C# `EmitPush(BigInteger)`.
+        ContractParameterValue::Integer(value) => {
+            Ok(StackValue::BigInteger(value.to_signed_bytes_le()))
+        }
         ContractParameterValue::Hash160(value) => Ok(StackValue::ByteString(value.to_bytes())),
         ContractParameterValue::Hash256(value) => {
             Ok(StackValue::ByteString(value.to_array().to_vec()))

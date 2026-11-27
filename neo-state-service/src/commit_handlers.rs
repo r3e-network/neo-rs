@@ -21,6 +21,7 @@
 //! (`i32::MIN`), which cannot collide with native contracts (small negative
 //! ids) or deployed contracts (positive ids):
 //! - root records: key `[PREFIX_STATE_ROOT] + index (u32, big-endian)`,
+//!   and the validator-signed ones under `[PREFIX_VALIDATED_STATE_ROOT]`,
 //! - trie nodes: key `[PREFIX_TRIE_NODE] + MPT node key`.
 //!
 //! Because both live in the shared store cache they commit atomically with the
@@ -56,7 +57,7 @@ mod tests;
 mod trie_stores;
 
 pub use trie_stores::StateRootNodeCacheStats;
-pub(crate) use trie_stores::TrieNodeStore;
+pub(crate) use trie_stores::{TrieNodeReader, TrieNodeStore};
 
 /// Wall-clock substages of state-root commitment, emitted only when a sink is attached.
 #[derive(Clone, Copy, Debug, Default)]
@@ -100,6 +101,12 @@ pub(crate) const STATE_ROOT_STORAGE_ID: i32 = i32::MIN;
 /// Key prefix for persisted state-root records, followed by the block index
 /// as a big-endian `u32` so records sort by height.
 pub(crate) const PREFIX_STATE_ROOT: u8 = 0xf0;
+
+/// Key prefix for the state roots the validators signed (see
+/// [`StateRootStore`](crate::store::StateRootStore)), followed by the block
+/// index as a big-endian `u32`, in the layout of the records under
+/// [`PREFIX_STATE_ROOT`], with the witness.
+pub(crate) const PREFIX_VALIDATED_STATE_ROOT: u8 = 0xf4;
 
 /// Key prefix for persisted MPT trie nodes, followed by the trie-internal
 /// node key (which already carries the MPT node prefix byte).
@@ -181,6 +188,27 @@ pub fn read_state_root_record(
     deserialize_state_root_record(index, item.value())
         .map(Some)
         .ok_or_else(|| format!("malformed persisted state-root record at height {index}"))
+}
+
+/// Builds the storage key under which the validator-signed state-root record
+/// for `index` is persisted.
+pub(crate) fn validated_state_root_record_key(index: u32) -> StorageKey {
+    StorageKey::create_with_uint32(STATE_ROOT_STORAGE_ID, PREFIX_VALIDATED_STATE_ROOT, index)
+}
+
+/// Reads and strictly decodes the validator-signed state-root record at
+/// `index`, or `None` when the node has not accepted one for that height.
+pub fn read_validated_state_root_record(
+    store_cache: &StoreCache,
+    index: u32,
+) -> Result<Option<StateRoot>, String> {
+    let Some(item) = store_cache.get(&validated_state_root_record_key(index)) else {
+        return Ok(None);
+    };
+    deserialize_state_root_record(index, item.value())
+        .filter(|root| root.witness.is_some())
+        .map(Some)
+        .ok_or_else(|| format!("malformed persisted validated state-root record at height {index}"))
 }
 
 /// Reads the durable local-commit cursor (`PREFIX_LOCAL_ROOT_INDEX`).

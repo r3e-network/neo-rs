@@ -80,7 +80,10 @@ pub use account_state::AccountState;
 pub use attribute_fee::attribute_network_fee;
 pub use contract_management::ContractManagement;
 pub use crypto_lib::CryptoLib;
-pub use fungible_token::{DefaultTokenAccountState, FungibleToken, TokenAccountState};
+pub use fungible_token::{
+    DefaultTokenAccountState, FungibleToken, PREFIX_ACCOUNT, TokenAccountState,
+    decode_account_balance,
+};
 pub use gas_token::GasToken;
 pub use hardfork_activable::HardforkActivable;
 pub use hardfork_activable::HardforkActivable as IHardforkActivable;
