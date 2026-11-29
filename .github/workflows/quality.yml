@@ -95,3 +95,7 @@ jobs:
       # blst and secp256k1. rust-toolchain.toml pins 1.100.0, hence `+nightly`.
       - name: Run Miri
         run: cargo +nightly miri test -p neo-primitives -p neo-json
+        env:
+          # proptest replays persisted failures from a file below the working
+          # directory, which Miri's host isolation refuses.
+          PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"

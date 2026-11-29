@@ -115,15 +115,39 @@ fn unique_store_name(source: &Path, taken: &mut Vec<String>) -> String {
     candidate
 }
 
+/// Makes `path` absolute and removes `.` and `..` from it, without touching the
+/// filesystem.
+///
+/// `std::path::absolute` removes `.` and `..` on Windows only; on Unix it only
+/// prepends the working directory. Symbolic links are left alone, because the
+/// checkpoint target does not exist yet. A leading `..` that has nothing to
+/// cancel is kept.
+fn absolute_normalized(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
+
 /// Whether the checkpoint target and an open store lie inside one another.
 ///
-/// Both paths are made absolute and compared component by component. Symlinks
-/// are not resolved, because the target does not exist yet. On Windows the
-/// comparison ignores case, as the filesystem does.
+/// Both paths are made absolute, `.` and `..` are removed, and they are
+/// compared component by component. Symlinks are not resolved, because the
+/// target does not exist yet. On Windows the comparison ignores case, as the
+/// filesystem does.
 fn paths_overlap(target: &Path, store: &Path) -> bool {
     fn components(path: &Path) -> Vec<String> {
-        std::path::absolute(path)
-            .unwrap_or_else(|_| path.to_path_buf())
+        absolute_normalized(path)
             .components()
             .map(|component| {
                 let text = component.as_os_str().to_string_lossy().into_owned();
@@ -287,10 +311,10 @@ impl StoreProvider for RocksDBStoreProvider {
     fn get_store(&self, path: &str) -> StorageResult<Arc<dyn Store>> {
         let resolved = self.resolved_path(path);
         let store = Arc::new(self.get_rocksdb_store(path)?);
-        // Recorded as an absolute path: a backup manifest names where a copy
-        // came from, and putting it back must not depend on the node's working
-        // directory.
-        let source = std::path::absolute(&resolved).unwrap_or(resolved);
+        // Recorded as an absolute path without `.` or `..`: a backup manifest
+        // names where a copy came from, and putting it back must not depend on
+        // the node's working directory or on how the operator spelled it.
+        let source = absolute_normalized(&resolved);
         self.opened.lock().push((source, Arc::downgrade(&store)));
         Ok(store)
     }
