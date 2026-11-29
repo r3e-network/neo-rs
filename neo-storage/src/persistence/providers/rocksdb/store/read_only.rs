@@ -14,32 +14,14 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbStore {
         key_prefix: Option<&Vec<u8>>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        if direction == SeekDirection::Backward
-            && let Some(prefix) = key_prefix
-        {
-            let iterator = provider::reverse_prefix_iterator(
-                self.db.as_ref(),
-                None,
-                prefix.as_slice(),
-                &self.read_ahead_config,
-            );
-            return Box::new(iterator.filter_map(|res| match res {
-                Ok((key, value)) => Some((key.to_vec(), value.to_vec())),
-                Err(err) => fail_fast_read("iterator", &err),
-            }));
-        }
-
-        let start = key_prefix.map(Vec::as_slice).unwrap_or(&[]);
-        let iterator = self.iterator_from(start, direction);
-        let prefix = key_prefix.cloned();
-        let iterator = iterator.take_while(move |res| match res {
-            Ok((key, _)) => prefix.as_ref().is_none_or(|prefix| key.starts_with(prefix)),
-            Err(_) => true,
-        });
-        Box::new(iterator.filter_map(|res| match res {
-            Ok((k, v)) => Some((k.to_vec(), v.to_vec())),
-            Err(err) => fail_fast_read("iterator", &err),
-        }))
+        scan_rows(
+            self.db.as_ref(),
+            None,
+            key_prefix.map(Vec::as_slice),
+            direction,
+            &self.read_ahead_config,
+            "iterator",
+        )
     }
 }
 
@@ -84,62 +66,18 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbStore {
         let read_cache = self.read_cache.clone();
         let gate = Arc::clone(&self.cache_gate);
         let cache_generation = Arc::clone(&self.cache_generation);
+        let rows = scan_rows(
+            self.db.as_ref(),
+            None,
+            prefix_bytes.as_deref(),
+            direction,
+            &self.read_ahead_config,
+            "iterator",
+        );
 
-        if direction == SeekDirection::Backward
-            && let Some(prefix) = prefix_bytes.as_ref()
-        {
-            let iter = provider::reverse_prefix_iterator(
-                self.db.as_ref(),
-                None,
-                prefix.as_slice(),
-                &self.read_ahead_config,
-            );
-            return Box::new(iter.map(move |res| {
-                let (key, value) = match res {
-                    Ok(entry) => entry,
-                    Err(err) => fail_fast_read("iterator", &err),
-                };
-                let key_vec: Vec<u8> = key.into();
-                let storage_key = StorageKey::from_bytes(&key_vec);
-                let storage_item = StorageItem::from_bytes(value.into());
-                fill_read_cache_if_current(
-                    read_cache.as_deref(),
-                    &gate,
-                    &cache_generation,
-                    generation,
-                    &storage_key,
-                    &storage_item,
-                );
-                (storage_key, storage_item)
-            }));
-        }
-
-        let start = prefix_bytes.as_deref().unwrap_or(&[]);
-        let iter = self.iterator_from(start, direction);
-        let prefix_boundary = prefix_bytes.clone();
-        let iter = iter.take_while(move |res| match res {
-            Ok((key, _)) => prefix_boundary
-                .as_ref()
-                .is_none_or(|prefix| key.starts_with(prefix)),
-            Err(_) => true,
-        });
-
-        // Create an iterator that also caches results
-        Box::new(iter.filter_map(move |res| {
-            let (key, value) = match res {
-                Ok(entry) => entry,
-                Err(err) => fail_fast_read("iterator", &err),
-            };
-            let key_vec: Vec<u8> = key.into();
-            if let Some(prefix) = &prefix_bytes
-                && !key_vec.starts_with(prefix)
-            {
-                return None;
-            }
+        Box::new(rows.map(move |(key_vec, value)| {
             let storage_key = StorageKey::from_bytes(&key_vec);
-            let storage_item = StorageItem::from_bytes(value.into());
-
-            // Cache the result only if no commit raced this scan.
+            let storage_item = StorageItem::from_bytes(value);
             fill_read_cache_if_current(
                 read_cache.as_deref(),
                 &gate,
@@ -148,8 +86,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbStore {
                 &storage_key,
                 &storage_item,
             );
-
-            Some((storage_key, storage_item))
+            (storage_key, storage_item)
         }))
     }
 }

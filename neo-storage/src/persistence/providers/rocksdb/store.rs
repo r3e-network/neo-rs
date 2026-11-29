@@ -6,7 +6,10 @@ use crate::{
         read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
         seek_direction::SeekDirection,
         storage::StorageConfig,
-        store::{OnNewSnapshotDelegate, Store, StoreAccelerationStats, StoreCacheStats},
+        store::{
+            OnNewSnapshotDelegate, SnapshotHandlers, Store, StoreAccelerationStats,
+            StoreCacheStats, StoreKeySpaceReport,
+        },
         store_snapshot::StoreSnapshot,
         write_batch_buffer::{WriteBatchConfig, WriteBatchStatsSnapshot},
         write_store::WriteStore,
@@ -43,9 +46,12 @@ pub use snapshot::RocksDbSnapshot;
 /// crash-safe snapshot commits.
 pub struct RocksDbStore {
     pub(crate) db: Arc<DB>,
-    pub(crate) on_new_snapshot: Arc<RwLock<Vec<OnNewSnapshotDelegate>>>,
+    pub(crate) snapshot_handlers: SnapshotHandlers,
     pub(crate) batch_committer: Arc<BatchCommitter>,
     pub(crate) batch_config: RwLock<WriteBatchConfig>,
+    /// The batch configuration the store was opened with. A mode that is
+    /// switched off returns to it, not to a preset of its own.
+    opening_batch_config: WriteBatchConfig,
     pub(crate) read_cache: Option<Arc<StorageReadCache>>,
     pub(crate) read_ahead_config: ReadAheadConfig,
     /// Handles to the block and row caches this database runs with, retained
@@ -104,9 +110,10 @@ impl RocksDbStore {
 
         Ok(Self {
             db,
-            on_new_snapshot: Arc::new(RwLock::new(Vec::new())),
+            snapshot_handlers: SnapshotHandlers::default(),
             batch_committer,
             batch_config: RwLock::new(batch_config),
+            opening_batch_config: batch_config,
             read_cache,
             read_ahead_config,
             caches,
@@ -202,10 +209,8 @@ impl RocksDbStore {
         snapshot.store_view = store_view;
         let snapshot = Arc::new(snapshot);
 
-        let handlers = self.on_new_snapshot.read();
-        for handler in handlers.iter() {
-            handler(callback_store, snapshot.clone());
-        }
+        self.snapshot_handlers
+            .trigger(callback_store, snapshot.clone());
 
         snapshot
     }
@@ -262,6 +267,46 @@ fn fill_read_cache_if_current(
     }
     let size = item.value_bytes().len() + std::mem::size_of::<StorageKey>();
     cache.put(key.clone(), item.clone(), size);
+}
+
+/// Owned row scan shared by the store and its snapshots.
+///
+/// A backward scan with a prefix walks the reverse prefix iterator; every other
+/// scan seeks to `key_prefix` (or the start) and stops at the prefix boundary.
+/// `read_options` is `None` for latest-state reads and the snapshot's view
+/// otherwise; `op` names the scan in fail-fast messages.
+fn scan_rows<'a>(
+    db: &'a DB,
+    read_options: Option<ReadOptions>,
+    key_prefix: Option<&[u8]>,
+    direction: SeekDirection,
+    read_ahead_config: &ReadAheadConfig,
+    op: &'static str,
+) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'a> {
+    let owned = |res: Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>| match res {
+        Ok((key, value)) => (key.to_vec(), value.to_vec()),
+        Err(err) => fail_fast_read(op, &err),
+    };
+    if direction == SeekDirection::Backward
+        && let Some(prefix) = key_prefix
+    {
+        let iterator =
+            provider::reverse_prefix_iterator(db, read_options, prefix, read_ahead_config);
+        return Box::new(iterator.map(owned));
+    }
+    let start = key_prefix.unwrap_or(&[]);
+    let iterator = provider::iterator_from(db, read_options, start, direction, read_ahead_config);
+    let prefix = key_prefix.map(<[u8]>::to_vec);
+    Box::new(
+        iterator
+            .take_while(move |res| match res {
+                Ok((key, _)) => prefix
+                    .as_deref()
+                    .is_none_or(|prefix| key.starts_with(prefix)),
+                Err(_) => true,
+            })
+            .map(owned),
+    )
 }
 
 impl RocksDbStore {
@@ -324,7 +369,7 @@ impl Store for RocksDbStore {
     }
 
     fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
-        self.on_new_snapshot.write().push(handler);
+        self.snapshot_handlers.register(handler);
     }
 
     fn enable_fast_sync_mode(&self) {
@@ -333,6 +378,14 @@ impl Store for RocksDbStore {
 
     fn disable_fast_sync_mode(&self) {
         RocksDbStore::disable_fast_sync_mode(self);
+    }
+
+    fn enable_catch_up_mode(&self) {
+        RocksDbStore::enable_catch_up_mode(self);
+    }
+
+    fn disable_catch_up_mode(&self) {
+        RocksDbStore::disable_catch_up_mode(self);
     }
 
     fn compact_all(&self) {
@@ -362,6 +415,10 @@ impl Store for RocksDbStore {
 
     fn checkpoint(&self, path: &Path) -> StorageResult<()> {
         RocksDbStore::checkpoint(self, path)
+    }
+
+    fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<StoreKeySpaceReport> {
+        Ok(RocksDbStore::key_space_sizes(self, prefix_len))
     }
 
     fn state_generation(&self) -> u64 {
@@ -395,9 +452,10 @@ impl Clone for RocksDbStore {
     fn clone(&self) -> Self {
         Self {
             db: self.db.clone(),
-            on_new_snapshot: Arc::new(RwLock::new(Vec::new())),
+            snapshot_handlers: SnapshotHandlers::default(),
             batch_committer: Arc::clone(&self.batch_committer),
             batch_config: RwLock::new(*self.batch_config.read()),
+            opening_batch_config: self.opening_batch_config,
             read_cache: self.read_cache.clone(),
             read_ahead_config: self.read_ahead_config,
             caches: self.caches.clone(),

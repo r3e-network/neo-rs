@@ -24,10 +24,6 @@ impl OracleResponse {
     pub fn new(id: u64, code: OracleResponseCode, result: Vec<u8>) -> Self {
         Self { id, code, result }
     }
-    /// Serializes without the attribute type byte.
-    pub fn serialize_without_type(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        <Self as Serializable>::serialize(self, writer)
-    }
 }
 
 /// Well-known script hash of the Oracle native contract.
@@ -133,6 +129,7 @@ impl Serializable for OracleResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
 
     /// Golden bytes of the oracle fixed script.
     ///
@@ -149,7 +146,7 @@ mod tests {
     fn fixed_script_matches_golden_bytes() {
         let script = get_fixed_script();
         assert_eq!(
-            hex::encode(&script),
+            Hex::encode(&script),
             EXPECTED_FIXED_SCRIPT_HEX,
             "oracle fixed script must be byte-identical to the consensus-required script"
         );

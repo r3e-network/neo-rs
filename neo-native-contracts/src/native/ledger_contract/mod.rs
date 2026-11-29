@@ -12,13 +12,13 @@ use super::NativeMethod;
 use neo_primitives::{UInt160, UInt256};
 
 /// Prefix for block-hash-by-index storage
-const PREFIX_BLOCK_HASH: u8 = 9;
+pub const PREFIX_BLOCK_HASH: u8 = 9;
 /// Prefix for block storage (trimmed block payloads)
-const PREFIX_BLOCK: u8 = 5;
+pub const PREFIX_BLOCK: u8 = 5;
 /// Prefix for transaction state storage
-const PREFIX_TRANSACTION: u8 = 11;
+pub const PREFIX_TRANSACTION: u8 = 11;
 /// Prefix for current block pointer storage
-const PREFIX_CURRENT_BLOCK: u8 = 12;
+pub const PREFIX_CURRENT_BLOCK: u8 = 12;
 
 pub(crate) mod keys;
 mod metadata;

@@ -1,109 +1,37 @@
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
+use neo_crypto::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;
 use neo_rpc_client::models::RpcRawMemPool;
 // `TrimmedBlock::try_from_block` and the RPC converters operate on the execution block
 // representation owned by `neo-protocol`, matching the native `LedgerContract` API.
 use neo_io::SerializableExtensions as SerializableExt;
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
-use neo_json::JToken;
-use neo_native_contracts::native::GasToken;
+use neo_io::{MemoryReader, Serializable};
 use neo_native_contracts::native::LedgerContract;
 use neo_native_contracts::native::trimmed_block::TrimmedBlock;
-use neo_primitives::TriggerType;
 use neo_primitives::VerifyResult;
-use neo_primitives::{UInt160, UInt256, Verifiable, WitnessScope};
+use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::Block as LedgerBlock;
 use neo_protocol::execution::BlockHeader as LedgerBlockHeader;
-use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::contract_state::{ContractState, NefFile};
 use neo_smart_contract::manifest::ContractManifest;
 use neo_storage::{StorageItem, StorageKey};
-use neo_system::NeoSystem;
 use neo_vm::BinarySerializer;
-use neo_vm::{ExecutionEngineLimits, VmState as VMState};
+use neo_vm::ExecutionEngineLimits;
 use neo_vm::{OpCode, StackValue};
 use neo_wallets::KeyPair;
 use num_bigint::BigInt;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-        .expect("handler present")
-}
-
-fn parse_object(value: &Value) -> neo_json::JObject {
-    let json = serde_json::to_string(value).expect("serialize");
-    let token = JToken::parse(&json, 128).expect("parse");
-    token.as_object().cloned().expect("expected JSON object")
-}
-
-fn build_signed_transaction(
-    settings: &ProtocolSettings,
-    keypair: &KeyPair,
-    nonce: u32,
-) -> Transaction {
-    let mut tx = Transaction::new();
-    tx.set_nonce(nonce);
-    tx.set_network_fee(1_0000_0000);
-    tx.set_system_fee(0);
-    tx.set_valid_until_block(1);
-    tx.set_script(vec![OpCode::PUSH1.byte()]);
-    tx.set_signers(vec![Signer::new(
-        keypair.get_script_hash(),
-        WitnessScope::GLOBAL,
-    )]);
-
-    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
-    let signature = keypair.sign(&sign_data).expect("sign");
-    let mut invocation = Vec::with_capacity(signature.len() + 2);
-    invocation.push(OpCode::PUSHDATA1.byte());
-    invocation.push(signature.len() as u8);
-    invocation.extend_from_slice(&signature);
-    let verification_script = keypair.get_verification_script();
-    tx.set_witnesses(vec![Witness::new_with_scripts(
-        invocation,
-        verification_script,
-    )]);
-    tx
-}
-
-fn mint_gas(
-    store: &mut neo_storage::persistence::StoreCache,
-    settings: &ProtocolSettings,
-    account: UInt160,
-    amount: BigInt,
-) {
-    let snapshot = Arc::new(store.data_cache().clone());
-    let mut container = Transaction::new();
-    container.set_signers(vec![Signer::new(account, WitnessScope::GLOBAL)]);
-    container.add_witness(Witness::new());
-    let script_container: Arc<dyn Verifiable> = Arc::new(container);
-    let mut engine = ApplicationEngine::new(
-        TriggerType::Application,
-        Some(script_container),
-        snapshot,
-        None,
-        settings.clone(),
-        400_000_000,
-        None,
-        neo_native_contracts::native::composition::default_native_services(),
-    )
-    .expect("engine");
-
-    let gas = GasToken::new();
-    gas.mint(&mut engine, &account, &amount, false)
-        .expect("mint");
-}
+use crate::test_support::{
+    build_signed_transaction, encode_transaction_record, find_handler, mint_gas, parse_object,
+    store_contract_state, test_system, test_system_with,
+};
 
 fn make_transaction(nonce: u32) -> Transaction {
     let mut tx = Transaction::new();
@@ -158,7 +86,6 @@ fn store_block(store: &mut neo_storage::persistence::StoreCache, block: &LedgerB
     const PREFIX_BLOCK_HASH: u8 = 0x09;
     const PREFIX_TRANSACTION: u8 = 0x0b;
     const PREFIX_CURRENT_BLOCK: u8 = 0x0c;
-    const RECORD_KIND_TRANSACTION: u8 = 0x01;
 
     let hash = block.hash();
     let index = block.index();
@@ -181,19 +108,14 @@ fn store_block(store: &mut neo_storage::persistence::StoreCache, block: &LedgerB
     store.add(block_key, StorageItem::from_bytes(trimmed_bytes));
 
     for tx in &block.transactions {
-        let mut writer = BinaryWriter::new();
-        writer
-            .write_u8(RECORD_KIND_TRANSACTION)
-            .expect("record kind");
-        writer.write_u32(index).expect("block index");
-        writer.write_u8(VMState::NONE.to_byte()).expect("vm state");
-        writer.write_var_bytes(&tx.to_bytes()).expect("tx bytes");
-
         let mut tx_key_bytes = Vec::with_capacity(1 + 32);
         tx_key_bytes.push(PREFIX_TRANSACTION);
         tx_key_bytes.extend_from_slice(&tx.hash().to_bytes());
         let tx_key = StorageKey::new(LedgerContract::ID, tx_key_bytes);
-        store.add(tx_key, StorageItem::from_bytes(writer.into_bytes()));
+        store.add(
+            tx_key,
+            StorageItem::from_bytes(encode_transaction_record(tx, index)),
+        );
     }
 
     let mut current_bytes = Vec::with_capacity(36);
@@ -201,48 +123,6 @@ fn store_block(store: &mut neo_storage::persistence::StoreCache, block: &LedgerB
     current_bytes.extend_from_slice(&index.to_le_bytes());
     let current_key = StorageKey::new(LedgerContract::ID, vec![PREFIX_CURRENT_BLOCK]);
     store.add(current_key, StorageItem::from_bytes(current_bytes));
-    store.commit();
-}
-
-fn store_contract_state(
-    store: &mut neo_storage::persistence::StoreCache,
-    contract: &ContractState,
-) {
-    const PREFIX_CONTRACT: u8 = 0x08;
-    const PREFIX_CONTRACT_HASH: u8 = 0x0c;
-
-    let contract_mgmt_id = neo_native_contracts::native::composition::standard_registry()
-        .get_by_name("ContractManagement")
-        .expect("contract management")
-        .id();
-
-    let mut writer = BinaryWriter::new();
-    contract.serialize(&mut writer).expect("serialize contract");
-
-    let mut key_bytes = Vec::with_capacity(1 + 20);
-    key_bytes.push(PREFIX_CONTRACT);
-    key_bytes.extend_from_slice(&contract.hash.to_bytes());
-    let key = StorageKey::new(contract_mgmt_id, key_bytes);
-    store.add(key, StorageItem::from_bytes(writer.into_bytes()));
-
-    let mut id_bytes = Vec::with_capacity(1 + 4);
-    id_bytes.push(PREFIX_CONTRACT_HASH);
-    id_bytes.extend_from_slice(&contract.id.to_be_bytes());
-    let id_key = StorageKey::new(contract_mgmt_id, id_bytes);
-    store.add(
-        id_key,
-        StorageItem::from_bytes(contract.hash.to_bytes().clone()),
-    );
-
-    let mut legacy_bytes = Vec::with_capacity(1 + 4);
-    legacy_bytes.push(PREFIX_CONTRACT_HASH);
-    legacy_bytes.extend_from_slice(&contract.id.to_le_bytes());
-    let legacy_key = StorageKey::new(contract_mgmt_id, legacy_bytes);
-    store.add(
-        legacy_key,
-        StorageItem::from_bytes(contract.hash.to_bytes().clone()),
-    );
-
     store.commit();
 }
 
@@ -357,7 +237,7 @@ fn make_contract_state(id: i32, hash: UInt160, name: &str) -> ContractState {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_mem_pool_defaults_to_verified_hashes() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawmempool");
@@ -369,7 +249,7 @@ async fn get_raw_mem_pool_defaults_to_verified_hashes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_mem_pool_verbose_roundtrips_into_client_model() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawmempool");
@@ -384,7 +264,7 @@ async fn get_raw_mem_pool_verbose_roundtrips_into_client_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_mem_pool_mixed_verified_and_unverified() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawmempool");
@@ -404,9 +284,9 @@ async fn get_raw_mem_pool_mixed_verified_and_unverified() {
     mint_gas(&mut store, &settings, account_c, funded);
     store.commit();
 
-    let tx1 = build_signed_transaction(&settings, &keypair_a, 1);
-    let tx2 = build_signed_transaction(&settings, &keypair_b, 2);
-    let tx3 = build_signed_transaction(&settings, &keypair_c, 3);
+    let tx1 = build_signed_transaction(&settings, &keypair_a, 1, 0);
+    let tx2 = build_signed_transaction(&settings, &keypair_b, 2, 0);
+    let tx3 = build_signed_transaction(&settings, &keypair_c, 3, 0);
 
     let pool_arc = system.mempool();
     {
@@ -454,7 +334,7 @@ async fn get_raw_mem_pool_mixed_verified_and_unverified() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_best_block_hash_reflects_current_state() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getbestblockhash");
@@ -475,7 +355,7 @@ async fn get_best_block_hash_reflects_current_state() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_count_defaults_to_one() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockcount");
@@ -486,7 +366,7 @@ async fn get_block_count_defaults_to_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_header_count_defaults_to_one() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockheadercount");
@@ -497,7 +377,7 @@ async fn get_block_header_count_defaults_to_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_sys_fee_sums_transaction_fees() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblocksysfee");
@@ -517,7 +397,7 @@ async fn get_block_sys_fee_sums_transaction_fees() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_sys_fee_rejects_invalid_param() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblocksysfee");
@@ -529,7 +409,7 @@ async fn get_block_sys_fee_rejects_invalid_param() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_sys_fee_reports_unknown_height() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblocksysfee");
@@ -541,7 +421,7 @@ async fn get_block_sys_fee_reports_unknown_height() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_hash_reports_hash_for_height() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockhash");
@@ -561,7 +441,7 @@ async fn get_block_hash_reports_hash_for_height() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_roundtrips_by_hash_and_index() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -576,9 +456,7 @@ async fn get_block_roundtrips_by_hash_and_index() {
 
     let hash_params = [Value::String(block.hash().to_string())];
     let result = (handler.callback())(&server, &hash_params).expect("get block by hash");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Block as Serializable>::deserialize(&mut reader).expect("deserialize block");
     let mut decoded_clone = decoded.clone();
@@ -586,9 +464,7 @@ async fn get_block_roundtrips_by_hash_and_index() {
 
     let index_params = [Value::Number(1u32.into())];
     let result = (handler.callback())(&server, &index_params).expect("get block by index");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Block as Serializable>::deserialize(&mut reader).expect("deserialize block");
     let mut decoded_clone = decoded.clone();
@@ -597,7 +473,7 @@ async fn get_block_roundtrips_by_hash_and_index() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_genesis_roundtrips_and_reports_empty_txs() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -607,9 +483,7 @@ async fn get_block_genesis_roundtrips_and_reports_empty_txs() {
 
     let params = [Value::Number(0u32.into())];
     let result = (handler.callback())(&server, &params).expect("get genesis block");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Block as Serializable>::deserialize(&mut reader).expect("deserialize block");
     let mut decoded_clone = decoded.clone();
@@ -635,7 +509,7 @@ async fn get_block_genesis_roundtrips_and_reports_empty_txs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_no_transactions_reports_empty_txs() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -646,9 +520,7 @@ async fn get_block_no_transactions_reports_empty_txs() {
 
     let params = [Value::Number(1u32.into())];
     let result = (handler.callback())(&server, &params).expect("get block");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Block as Serializable>::deserialize(&mut reader).expect("deserialize block");
     let mut decoded_clone = decoded.clone();
@@ -674,7 +546,7 @@ async fn get_block_no_transactions_reports_empty_txs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_verbose_reports_confirmations() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -706,7 +578,7 @@ async fn get_block_verbose_reports_confirmations() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_rejects_null_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -719,7 +591,7 @@ async fn get_block_rejects_null_identifier() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_header_roundtrips() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockheader");
@@ -734,9 +606,7 @@ async fn get_block_header_roundtrips() {
 
     let params = [Value::String(block.hash().to_string())];
     let result = (handler.callback())(&server, &params).expect("get block header");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Header as Serializable>::deserialize(&mut reader).expect("header");
     assert_eq!(decoded.index(), 1);
@@ -758,7 +628,7 @@ async fn get_block_header_roundtrips() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_header_rejects_null_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockheader");
@@ -771,7 +641,7 @@ async fn get_block_header_rejects_null_identifier() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_roundtrips_hash_and_id() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -793,7 +663,7 @@ async fn get_contract_state_roundtrips_hash_and_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_roundtrips_native_name_and_id() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -819,7 +689,7 @@ async fn get_contract_state_roundtrips_native_name_and_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_resolves_native_case_insensitive() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -847,7 +717,7 @@ async fn get_contract_state_resolves_native_case_insensitive() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_rejects_unknown_contract() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -864,7 +734,7 @@ async fn get_contract_state_rejects_unknown_contract() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_rejects_invalid_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -882,7 +752,7 @@ async fn get_contract_state_rejects_invalid_identifier() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_contract_state_rejects_null_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcontractstate");
@@ -896,7 +766,7 @@ async fn get_contract_state_rejects_null_identifier() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_transaction_from_mempool() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawtransaction");
@@ -912,7 +782,7 @@ async fn get_raw_transaction_from_mempool() {
     );
     store.commit();
 
-    let tx = build_signed_transaction(&settings, &keypair, 1);
+    let tx = build_signed_transaction(&settings, &keypair, 1, 0);
     let pool = system.mempool();
     {
         let mut pool = pool.lock();
@@ -924,9 +794,7 @@ async fn get_raw_transaction_from_mempool() {
 
     let params = [Value::String(tx.hash().to_string()), Value::Bool(false)];
     let result = (handler.callback())(&server, &params).expect("get raw tx");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Transaction as Serializable>::deserialize(&mut reader).expect("tx");
     assert_eq!(decoded.hash(), tx.hash());
@@ -945,7 +813,7 @@ async fn get_raw_transaction_from_mempool() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_transaction_confirmed_in_block() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawtransaction");
@@ -958,9 +826,7 @@ async fn get_raw_transaction_confirmed_in_block() {
 
     let params = [Value::String(tx.hash().to_string()), Value::Bool(false)];
     let result = (handler.callback())(&server, &params).expect("get raw tx");
-    let bytes = BASE64_STANDARD
-        .decode(result.as_str().expect("base64"))
-        .expect("decode");
+    let bytes = Base64::decode(result.as_str().expect("base64")).expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Transaction as Serializable>::deserialize(&mut reader).expect("tx");
     assert_eq!(decoded.hash(), tx.hash());
@@ -992,7 +858,7 @@ async fn get_raw_transaction_confirmed_in_block() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_transaction_rejects_unknown_hash() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawtransaction");
@@ -1005,7 +871,7 @@ async fn get_raw_transaction_rejects_unknown_hash() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_raw_transaction_rejects_null_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getrawtransaction");
@@ -1018,7 +884,7 @@ async fn get_raw_transaction_rejects_null_identifier() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_storage_roundtrips_value() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getstorage");
@@ -1029,18 +895,18 @@ async fn get_storage_roundtrips_value() {
     store_contract_state(&mut store, &contract);
     store_storage_item(&mut store, contract.id, &[0x01], &[0x02]);
 
-    let key_b64 = BASE64_STANDARD.encode([0x01u8]);
+    let key_b64 = Base64::encode([0x01u8]);
     let params = [Value::String(hash.to_string()), Value::String(key_b64)];
     let result = (handler.callback())(&server, &params).expect("get storage");
     assert_eq!(
         result.as_str().unwrap_or_default(),
-        BASE64_STANDARD.encode([0x02u8])
+        Base64::encode([0x02u8])
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_storage_accepts_native_contract_name() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getstorage");
@@ -1055,7 +921,7 @@ async fn get_storage_accepts_native_contract_name() {
     store_contract_state(&mut store, &gas_state);
     store_storage_item(&mut store, gas_state.id, &[0x01], &[0x02]);
 
-    let key_b64 = BASE64_STANDARD.encode([0x01u8]);
+    let key_b64 = Base64::encode([0x01u8]);
     let params = [
         Value::String("GasToken".to_string()),
         Value::String(key_b64),
@@ -1063,13 +929,13 @@ async fn get_storage_accepts_native_contract_name() {
     let result = (handler.callback())(&server, &params).expect("get storage");
     assert_eq!(
         result.as_str().unwrap_or_default(),
-        BASE64_STANDARD.encode([0x02u8])
+        Base64::encode([0x02u8])
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn find_storage_accepts_native_contract_name() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "findstorage");
@@ -1084,7 +950,7 @@ async fn find_storage_accepts_native_contract_name() {
     store_contract_state(&mut store, &gas_state);
     store_storage_item(&mut store, gas_state.id, &[0x01], &[0x02]);
 
-    let key_b64 = BASE64_STANDARD.encode([0x01u8]);
+    let key_b64 = Base64::encode([0x01u8]);
     let params = [
         Value::String("GasToken".to_string()),
         Value::String(key_b64),
@@ -1102,13 +968,13 @@ async fn find_storage_accepts_native_contract_name() {
             .get("value")
             .and_then(Value::as_str)
             .unwrap_or_default(),
-        BASE64_STANDARD.encode([0x02u8])
+        Base64::encode([0x02u8])
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_storage_rejects_unknown_contract_or_key() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getstorage");
@@ -1119,7 +985,7 @@ async fn get_storage_rejects_unknown_contract_or_key() {
                 .expect("hash")
                 .to_string(),
         ),
-        Value::String(BASE64_STANDARD.encode([0x01u8])),
+        Value::String(Base64::encode([0x01u8])),
     ];
     let err = (handler.callback())(&server, &params).expect_err("unknown contract");
     let rpc_error: RpcError = err.into();
@@ -1132,7 +998,7 @@ async fn get_storage_rejects_unknown_contract_or_key() {
 
     let params = [
         Value::String(hash.to_string()),
-        Value::String(BASE64_STANDARD.encode([0x01u8])),
+        Value::String(Base64::encode([0x01u8])),
     ];
     let err = (handler.callback())(&server, &params).expect_err("unknown storage item");
     let rpc_error: RpcError = err.into();
@@ -1141,12 +1007,12 @@ async fn get_storage_rejects_unknown_contract_or_key() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_storage_rejects_null_params() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getstorage");
 
-    let params = [Value::Null, Value::String(BASE64_STANDARD.encode([0x01u8]))];
+    let params = [Value::Null, Value::String(Base64::encode([0x01u8]))];
     let err = (handler.callback())(&server, &params).expect_err("null contract");
     let rpc_error: RpcError = err.into();
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
@@ -1166,7 +1032,7 @@ async fn get_storage_rejects_null_params() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn find_storage_paginates_results() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let config = RpcServerConfig {
         find_storage_page_size: 10,
         ..Default::default()
@@ -1192,7 +1058,7 @@ async fn find_storage_paginates_results() {
     }
     store.commit();
 
-    let prefix = BASE64_STANDARD.encode([0xAAu8]);
+    let prefix = Base64::encode([0xAAu8]);
     let params = [
         Value::String(hash.to_string()),
         Value::String(prefix),
@@ -1217,7 +1083,7 @@ async fn find_storage_paginates_results() {
 
     let params = [
         Value::String(hash.to_string()),
-        Value::String(BASE64_STANDARD.encode([0xAAu8])),
+        Value::String(Base64::encode([0xAAu8])),
         Value::Number((next as u64).into()),
     ];
     let result = (handler.callback())(&server, &params).expect("find storage page2");
@@ -1239,7 +1105,7 @@ async fn find_storage_paginates_results() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn find_storage_returns_empty_page_at_end() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "findstorage");
@@ -1260,7 +1126,7 @@ async fn find_storage_returns_empty_page_at_end() {
     }
     store.commit();
 
-    let prefix_b64 = BASE64_STANDARD.encode(prefix);
+    let prefix_b64 = Base64::encode(prefix);
     let params = [
         Value::String(hash.to_string()),
         Value::String(prefix_b64.clone()),
@@ -1304,14 +1170,14 @@ async fn find_storage_returns_empty_page_at_end() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn find_storage_rejects_null_params() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "findstorage");
 
     let params = [
         Value::Null,
-        Value::String(BASE64_STANDARD.encode([0x01u8])),
+        Value::String(Base64::encode([0x01u8])),
         Value::Number(0u64.into()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("null contract");
@@ -1333,7 +1199,7 @@ async fn find_storage_rejects_null_params() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_transaction_height_reports_confirmed_height() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "gettransactionheight");
@@ -1351,7 +1217,7 @@ async fn get_transaction_height_reports_confirmed_height() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_transaction_height_rejects_mempool_transaction() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "gettransactionheight");
@@ -1367,7 +1233,7 @@ async fn get_transaction_height_rejects_mempool_transaction() {
     );
     store.commit();
 
-    let tx = build_signed_transaction(&settings, &keypair, 1);
+    let tx = build_signed_transaction(&settings, &keypair, 1, 0);
     let pool = system.mempool();
     {
         let mut pool = pool.lock();
@@ -1385,7 +1251,7 @@ async fn get_transaction_height_rejects_mempool_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_transaction_height_rejects_unknown_transaction() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "gettransactionheight");
@@ -1398,7 +1264,7 @@ async fn get_transaction_height_rejects_unknown_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_transaction_height_rejects_null_identifier() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "gettransactionheight");
@@ -1412,7 +1278,7 @@ async fn get_transaction_height_rejects_null_identifier() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_next_block_validators_returns_standby() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getnextblockvalidators");
@@ -1423,7 +1289,7 @@ async fn get_next_block_validators_returns_standby() {
     let expected: std::collections::HashSet<String> = settings
         .standby_validators()
         .into_iter()
-        .map(|validator| hex::encode(validator.as_bytes()))
+        .map(|validator| Hex::encode(validator.as_bytes()))
         .collect();
     let received: std::collections::HashSet<String> = array
         .iter()
@@ -1440,7 +1306,7 @@ async fn get_next_block_validators_returns_standby() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_next_block_validators_reports_candidate_votes() {
     let settings = settings_with_standby_committee(1);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getnextblockvalidators");
@@ -1455,7 +1321,7 @@ async fn get_next_block_validators_reports_candidate_votes() {
 
     let result = (handler.callback())(&server, &[]).expect("validators");
     let array = result.as_array().expect("array");
-    let key = hex::encode(candidate.as_bytes());
+    let key = Hex::encode(candidate.as_bytes());
     let entry = array
         .iter()
         .find_map(|item| {
@@ -1476,7 +1342,7 @@ async fn get_next_block_validators_reports_candidate_votes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_next_block_validators_reports_unregistered_as_negative_one() {
     let settings = settings_with_standby_committee(1);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getnextblockvalidators");
@@ -1491,7 +1357,7 @@ async fn get_next_block_validators_reports_unregistered_as_negative_one() {
 
     let result = (handler.callback())(&server, &[]).expect("validators");
     let array = result.as_array().expect("array");
-    let key = hex::encode(candidate.as_bytes());
+    let key = Hex::encode(candidate.as_bytes());
     let entry = array
         .iter()
         .find_map(|item| {
@@ -1512,7 +1378,7 @@ async fn get_next_block_validators_reports_unregistered_as_negative_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_candidates_reports_registered_candidate() {
     let settings = settings_with_standby_committee(1);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcandidates");
@@ -1527,7 +1393,7 @@ async fn get_candidates_reports_registered_candidate() {
 
     let result = (handler.callback())(&server, &[]).expect("candidates");
     let array = result.as_array().expect("array");
-    let key = hex::encode(candidate.as_bytes());
+    let key = Hex::encode(candidate.as_bytes());
     let entry = array
         .iter()
         .find_map(|item| {
@@ -1554,7 +1420,7 @@ async fn get_candidates_reports_registered_candidate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_candidates_skips_blocked_and_unregistered() {
     let settings = settings_with_standby_committee(3);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcandidates");
@@ -1597,15 +1463,15 @@ async fn get_candidates_skips_blocked_and_unregistered() {
         })
         .collect();
 
-    assert!(keys.contains(&hex::encode(candidate_active.as_bytes())));
-    assert!(!keys.contains(&hex::encode(candidate_blocked.as_bytes())));
-    assert!(!keys.contains(&hex::encode(candidate_unregistered.as_bytes())));
+    assert!(keys.contains(&Hex::encode(candidate_active.as_bytes())));
+    assert!(!keys.contains(&Hex::encode(candidate_blocked.as_bytes())));
+    assert!(!keys.contains(&Hex::encode(candidate_unregistered.as_bytes())));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_candidates_reports_internal_error_on_invalid_state() {
     let settings = settings_with_standby_committee(1);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcandidates");
@@ -1631,7 +1497,7 @@ async fn get_committee_returns_snapshot_members() {
     // these members, and an empty array would deserialize back as
     // "committee cache empty" (the production decode rejects empty caches).
     let settings = settings_with_standby_committee(1);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getcommittee");
@@ -1642,14 +1508,14 @@ async fn get_committee_returns_snapshot_members() {
     let result = (handler.callback())(&server, &[]).expect("committee");
     let array = result.as_array().expect("array");
     assert_eq!(array.len(), settings.standby_committee.len());
-    let expected = hex::encode(settings.standby_committee[0].as_bytes());
+    let expected = Hex::encode(settings.standby_committee[0].as_bytes());
     assert_eq!(array[0].as_str().unwrap_or_default(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_native_contracts_includes_gas_token() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getnativecontracts");
@@ -1678,7 +1544,7 @@ async fn get_native_contracts_includes_gas_token() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_native_contracts_returns_all_registered_states() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getnativecontracts");
@@ -1725,7 +1591,7 @@ async fn get_native_contracts_returns_all_registered_states() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_reports_unknown_block() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblock");
@@ -1751,7 +1617,7 @@ async fn get_block_reports_unknown_block() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_block_hash_rejects_unknown_height() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
     let handler = find_handler(&handlers, "getblockhash");

@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Read, Seek, SeekFrom};
 #[derive(Debug)]
 pub(super) struct OfflineBlock {
     pub(super) height: u32,

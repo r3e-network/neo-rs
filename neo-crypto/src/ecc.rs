@@ -8,8 +8,7 @@
 //! - Key material uses constant-time comparisons to prevent timing side-channels.
 //! - Sensitive data is zeroized on drop to prevent memory disclosure.
 
-#![allow(unused_assignments)]
-
+use crate::Hex;
 use crate::error::{CryptoError, CryptoResult};
 use crate::hash::Crypto;
 use ed25519_dalek::{Signature as Ed25519Signature, SigningKey as Ed25519SigningKey, VerifyingKey};
@@ -114,12 +113,10 @@ impl ECCurve {
 /// # Security
 /// - Uses constant-time comparison to prevent timing side-channel attacks.
 /// - Key material is automatically zeroized when the point is dropped.
-#[allow(unused_assignments)]
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ECPoint {
     /// The curve this point belongs to.
     #[zeroize(skip)]
-    #[allow(unused_assignments)]
     curve: ECCurve,
     /// Compressed representation of the point (33 bytes for secp256r1/k1, 32 for Ed25519).
     /// This field is zeroized on drop to prevent memory disclosure.
@@ -544,7 +541,7 @@ impl ECPoint {
 
 impl fmt::Debug for ECPoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ECPoint({:?}, {})", self.curve, hex::encode(&self.data))
+        write!(f, "ECPoint({:?}, {})", self.curve, Hex::encode(&self.data))
     }
 }
 
@@ -613,20 +610,11 @@ impl Ord for ECPoint {
                     .expect("validated secp256r1 points must remain parseable");
                 let right = Self::parse_p256_point(&other.data)
                     .expect("validated secp256r1 points must remain parseable");
-
-                let left = left.to_encoded_point(false);
-                let right = right.to_encoded_point(false);
-
-                let left_x = left.x().expect("uncompressed point must have X");
-                let right_x = right.x().expect("uncompressed point must have X");
-                match left_x.cmp(right_x) {
-                    Ordering::Equal => {}
-                    non_equal => return non_equal,
-                }
-
-                let left_y = left.y().expect("uncompressed point must have Y");
-                let right_y = right.y().expect("uncompressed point must have Y");
-                left_y.cmp(right_y)
+                // The uncompressed SEC1 encoding is `0x04 || X || Y`, so
+                // ordering the encodings orders by X then Y coordinate.
+                left.to_encoded_point(false)
+                    .as_bytes()
+                    .cmp(right.to_encoded_point(false).as_bytes())
             }
             ECCurve::Secp256k1 => {
                 if let Some(ordering) =
@@ -638,20 +626,9 @@ impl Ord for ECPoint {
                     .expect("validated secp256k1 points must remain parseable");
                 let right = Self::parse_k256_point(&other.data)
                     .expect("validated secp256k1 points must remain parseable");
-
-                let left = left.to_encoded_point(false);
-                let right = right.to_encoded_point(false);
-
-                let left_x = left.x().expect("uncompressed point must have X");
-                let right_x = right.x().expect("uncompressed point must have X");
-                match left_x.cmp(right_x) {
-                    Ordering::Equal => {}
-                    non_equal => return non_equal,
-                }
-
-                let left_y = left.y().expect("uncompressed point must have Y");
-                let right_y = right.y().expect("uncompressed point must have Y");
-                left_y.cmp(right_y)
+                left.to_encoded_point(false)
+                    .as_bytes()
+                    .cmp(right.to_encoded_point(false).as_bytes())
             }
             // Ed25519 isn't used by Neo N3 consensus/committee keys, but keep a deterministic order.
             ECCurve::Ed25519 => self.data.cmp(&other.data),

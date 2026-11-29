@@ -73,7 +73,6 @@ pub fn memcpy_bytes(
         return Err("MEMCPY: negative argument".to_string());
     }
 
-    #[allow(clippy::cast_sign_loss)]
     let (count, source_index, destination_index) = (
         count as usize,
         source_index as usize,
@@ -108,7 +107,6 @@ fn checked_non_negative_range(
         return Err(alloc::format!("{opcode}: negative index or count"));
     }
 
-    #[allow(clippy::cast_sign_loss)]
     Ok((index as usize, count as usize))
 }
 
@@ -117,7 +115,6 @@ fn checked_non_negative_count(opcode: &str, count: i64) -> Result<usize, String>
         return Err(alloc::format!("{opcode}: negative count"));
     }
 
-    #[allow(clippy::cast_sign_loss)]
     Ok(count as usize)
 }
 

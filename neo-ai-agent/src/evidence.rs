@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::store_files::hex_sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const EVIDENCE_SCHEMA_VERSION: u16 = 1;
@@ -100,8 +100,7 @@ impl EvidenceItem {
     /// Returns the canonical SHA-256 digest of the complete sanitized item.
     pub fn content_hash(&self) -> Result<String, EvidenceError> {
         let encoded = serde_json::to_vec(self).map_err(|_| EvidenceError::Serialization)?;
-        let digest = Sha256::digest(encoded);
-        Ok(hex::encode(digest.as_slice()))
+        Ok(hex_sha256(&encoded))
     }
 }
 
@@ -337,8 +336,7 @@ impl EvidenceRecord {
             item: &self.item,
         })
         .map_err(|_| EvidenceError::Serialization)?;
-        let digest = Sha256::digest(encoded);
-        Ok(hex::encode(digest.as_slice()))
+        Ok(hex_sha256(&encoded))
     }
 }
 

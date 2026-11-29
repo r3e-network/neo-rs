@@ -4,8 +4,9 @@
 //! Protocol witness scripts, script hash caching, and wire encoding.
 //! Verification and VM execution belong to higher-layer adapters.
 
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_crypto::Crypto;
+use neo_crypto::Hex;
 use neo_io::{Serializable, serializable::helper::get_var_size_bytes};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
@@ -110,8 +111,8 @@ impl Witness {
     /// Converts the witness to JSON with base64-encoded scripts.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "invocation": general_purpose::STANDARD.encode(&self.invocation_script),
-            "verification": general_purpose::STANDARD.encode(&self.verification_script)
+            "invocation": Base64::encode(&self.invocation_script),
+            "verification": Base64::encode(&self.verification_script)
         })
     }
 
@@ -162,8 +163,8 @@ impl fmt::Display for Witness {
         write!(
             f,
             "Witness {{ invocation: {}, verification: {} }}",
-            hex::encode(&self.invocation_script),
-            hex::encode(&self.verification_script)
+            Hex::encode(&self.invocation_script),
+            Hex::encode(&self.verification_script)
         )
     }
 }

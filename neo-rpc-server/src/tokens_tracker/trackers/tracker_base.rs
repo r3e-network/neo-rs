@@ -3,27 +3,30 @@
 //! Provides common functionality for NEP-11 and NEP-17 trackers including
 //! database operations and transfer record extraction.
 
+use super::token_balance::TokenBalance;
 use super::token_transfer::TokenTransfer;
 use super::token_transfer_key::TokenTransferKey;
-use neo_io::{MemoryReader, Serializable, SerializableExtensions as SerializableExt};
+use neo_io::{Serializable, SerializableExtensions as SerializableExt};
 use neo_ledger::ApplicationExecuted;
 use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
-use neo_primitives::UInt256;
 use neo_primitives::Verifiable;
 use neo_primitives::log_level::LogLevel;
+use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::Block;
+use neo_protocol::payloads::Transaction;
 use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_storage::persistence::{PersistenceDataCache, SeekDirection, Store, StoreSnapshot};
+use neo_storage::persistence::{
+    PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
+};
 use neo_system::NeoSystem;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
 use neo_vm::StackItem;
 use neo_vm::VmState;
 use num_bigint::BigInt;
-use serde_json::{Value, json};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
@@ -84,24 +87,47 @@ where
 }
 
 /// Trait implemented by NEP-11/NEP-17 trackers.
+///
+/// The batch lifecycle - starting a block, resetting and committing the
+/// batch - is owned by the tracker's [`TrackerBase`]; a tracker only says how
+/// to reach that base and what the notifications of a block mean for its
+/// standard.
 pub trait Tracker: Send + Sync {
     /// Returns the tracker's name for logging.
     fn track_name(&self) -> &str;
 
-    /// Called when a block is being persisted.
-    fn on_persist(
+    /// Returns the shared tracker state for writing.
+    fn base_mut(&mut self) -> &mut TrackerBase;
+
+    /// Indexes the token notifications of `executed_list` that were emitted
+    /// against `snapshot`. Called once per persisted block, after
+    /// [`TrackerBase::begin_block`] has made that block current.
+    fn index_block(
         &mut self,
-        system: &NeoSystem,
-        block: &Block,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     );
 
+    /// Called when a block is being persisted.
+    fn on_persist(
+        &mut self,
+        block: &Block,
+        snapshot: &PersistenceDataCache,
+        executed_list: &[ApplicationExecuted],
+    ) {
+        self.base_mut().begin_block(block);
+        self.index_block(snapshot, executed_list);
+    }
+
     /// Resets the current batch (starts a new snapshot).
-    fn reset_batch(&mut self);
+    fn reset_batch(&mut self) {
+        self.base_mut().reset_batch();
+    }
 
     /// Commits the current batch to the database.
-    fn commit(&mut self) -> Result<(), String>;
+    fn commit(&mut self) -> Result<(), String> {
+        self.base_mut().commit()
+    }
 }
 
 /// Base tracker state shared by NEP-11 and NEP-17 trackers.
@@ -116,6 +142,8 @@ pub struct TrackerBase {
     snapshot: Option<Arc<dyn StoreSnapshot>>,
     /// Reference to the Neo system.
     pub neo_system: Arc<NeoSystem>,
+    /// Block being indexed by the current batch.
+    current_block: Option<Block>,
 }
 
 impl TrackerBase {
@@ -132,6 +160,27 @@ impl TrackerBase {
             db,
             snapshot: None,
             neo_system,
+            current_block: None,
+        }
+    }
+
+    /// Starts indexing `block`: contract calls run against it and every write
+    /// of the batch is stamped with its index.
+    pub fn begin_block(&mut self, block: &Block) {
+        self.current_block = Some(block.clone());
+    }
+
+    /// Index of the block being indexed, or `0` before the first one.
+    pub fn current_height(&self) -> u32 {
+        self.current_block.as_ref().map_or(0, Block::index)
+    }
+
+    /// Wraps `balance` as the stored value of a token account, stamped with the
+    /// block being indexed.
+    pub fn token_balance(&self, balance: BigInt) -> TokenBalance {
+        TokenBalance {
+            balance,
+            last_updated_block: self.current_height(),
         }
     }
 
@@ -142,16 +191,10 @@ impl TrackerBase {
 
     /// Commits the current snapshot to the database.
     pub fn commit(&mut self) -> Result<(), String> {
-        let Some(snapshot_arc) = self.snapshot.as_mut() else {
-            return Ok(());
-        };
-        let Some(snapshot) = Arc::get_mut(snapshot_arc) else {
-            return Err("snapshot commit failed: snapshot is still shared".to_string());
-        };
-        snapshot
-            .try_commit()
-            .map_err(|e| format!("snapshot commit failed: {e}"))?;
-        Ok(())
+        match self.snapshot.as_mut() {
+            Some(snapshot) => commit_snapshot(snapshot, "snapshot commit"),
+            None => Ok(()),
+        }
     }
 
     fn key<K: Serializable>(prefix: u8, key: &K) -> Result<Vec<u8>, String> {
@@ -171,15 +214,13 @@ impl TrackerBase {
         let Some(snapshot_arc) = self.snapshot.as_mut() else {
             return Ok(());
         };
-        let Some(snapshot) = Arc::get_mut(snapshot_arc) else {
-            return Ok(());
-        };
-        let key_bytes = Self::key(prefix, key)?;
-        let value_bytes = value.to_array().map_err(|e| e.to_string())?;
-        snapshot
-            .put(key_bytes, value_bytes)
-            .map_err(|e| format!("storage put failed: {e}"))?;
-        Ok(())
+        with_exclusive_snapshot(snapshot_arc, "storage put", |snapshot| {
+            let key_bytes = Self::key(prefix, key)?;
+            let value_bytes = value.to_array().map_err(|e| e.to_string())?;
+            snapshot
+                .put(key_bytes, value_bytes)
+                .map_err(|e| format!("storage put failed: {e}"))
+        })
     }
 
     /// Deletes a key with the given prefix.
@@ -187,55 +228,12 @@ impl TrackerBase {
         let Some(snapshot_arc) = self.snapshot.as_mut() else {
             return Ok(());
         };
-        let Some(snapshot) = Arc::get_mut(snapshot_arc) else {
-            return Ok(());
-        };
-        let key_bytes = Self::key(prefix, key)?;
-        snapshot
-            .delete(key_bytes)
-            .map_err(|e| format!("storage delete failed: {e}"))?;
-        Ok(())
-    }
-
-    /// Queries transfers within a time range.
-    pub fn query_transfers<TKey, TValue>(
-        &self,
-        db_prefix: u8,
-        user_script_hash: &UInt160,
-        start_time: u64,
-        end_time: u64,
-    ) -> Result<Vec<(TKey, TValue)>, String>
-    where
-        TKey: Serializable,
-        TValue: Serializable,
-    {
-        let mut prefix_bytes = vec![db_prefix];
-        prefix_bytes.extend_from_slice(&user_script_hash.to_bytes());
-
-        let start_key = [prefix_bytes.as_slice(), &start_time.to_be_bytes()].concat();
-        let end_key = [prefix_bytes.as_slice(), &end_time.to_be_bytes()].concat();
-
-        let start_vec = start_key.clone();
-        let mut results = Vec::new();
-
-        let snapshot = self.db.snapshot();
-        for (key_bytes, value_bytes) in snapshot.find(Some(&start_vec), SeekDirection::Forward) {
-            if key_bytes.as_slice() > end_key.as_slice() {
-                break;
-            }
-            if !key_bytes.starts_with(&prefix_bytes) {
-                break;
-            }
-
-            let mut key_reader = MemoryReader::new(&key_bytes[1..]);
-            let key = TKey::deserialize(&mut key_reader).map_err(|e| e.to_string())?;
-
-            let mut val_reader = MemoryReader::new(&value_bytes);
-            let val = TValue::deserialize(&mut val_reader).map_err(|e| e.to_string())?;
-
-            results.push((key, val));
-        }
-        Ok(results)
+        with_exclusive_snapshot(snapshot_arc, "storage delete", |snapshot| {
+            let key_bytes = Self::key(prefix, key)?;
+            snapshot
+                .delete(key_bytes)
+                .map_err(|e| format!("storage delete failed: {e}"))
+        })
     }
 
     /// Builds the script that makes every call in `calls` against `asset`.
@@ -263,12 +261,12 @@ impl TrackerBase {
     /// Runs `calls` against `asset` and returns the engine holding the answers.
     ///
     /// Both trackers keep balances current by re-executing `balanceOf` on the
-    /// token contract. Building the script, configuring the engine and treating
-    /// a failed call as no answer at all is the same work for both of them; only
-    /// the method, its arguments, the gas budget and how many answers to expect
-    /// differ per standard. Taking a list of calls is what lets NEP-11 ask for
-    /// the sender and the recipient in one script and still pay for a single
-    /// engine setup per transfer.
+    /// token contract. Building the script and treating a failed call as no
+    /// answer at all is the same work for both of them; only the method, its
+    /// arguments, the gas budget and how many answers to expect differ per
+    /// standard. Taking a list of calls is what lets NEP-11 ask for the sender
+    /// and the recipient in one script and still pay for a single engine setup
+    /// per transfer.
     ///
     /// The answers sit on the result stack in call order — the first call's
     /// answer deepest — and stay unread; which of them means what belongs to the
@@ -276,31 +274,54 @@ impl TrackerBase {
     pub fn call_contract(
         &self,
         snapshot: &PersistenceDataCache,
-        current_block: Option<&Block>,
         asset: UInt160,
         gas_limit: i64,
         calls: &[ContractCall<'_>],
     ) -> Option<ApplicationEngine> {
         let script = Self::call_script(&asset, calls)?;
+        Self::run_script(
+            snapshot,
+            self.current_block.as_ref(),
+            self.neo_system.settings(),
+            gas_limit,
+            &script,
+            Some(asset),
+        )
+        .ok()
+    }
+
+    /// Executes `script` against `snapshot` in an application-trigger engine
+    /// over `block`, with every native service available.
+    ///
+    /// The answers stay on the result stack, in push order; a `FAULT`ed engine
+    /// is returned as is and only a failure to start or run the engine is an
+    /// error.
+    pub fn run_script(
+        snapshot: &PersistenceDataCache,
+        block: Option<&Block>,
+        settings: &ProtocolSettings,
+        gas: i64,
+        script: &[u8],
+        script_hash: Option<UInt160>,
+    ) -> Result<ApplicationEngine, String> {
         let mut engine = ApplicationEngine::new(
             TriggerType::Application,
             None,
             Arc::new(snapshot.clone()),
-            current_block
+            block
                 .cloned()
                 .map(neo_protocol::execution::conversions::convert_ledger_block),
-            self.neo_system.settings().clone(),
-            gas_limit,
+            settings.clone(),
+            gas,
             None,
             neo_native_contracts::native::composition::default_native_services(),
         )
-        .ok()?;
+        .map_err(|error| error.to_string())?;
         engine
-            .load_script(script, CallFlags::ALL, Some(asset))
-            .and_then(|_| engine.execute())
-            .ok()?;
-
-        Some(engine)
+            .load_script(script.to_vec(), CallFlags::ALL, script_hash)
+            .map_err(|error| error.to_string())?;
+        engine.execute().map_err(|error| error.to_string())?;
+        Ok(engine)
     }
 
     /// Extracts a transfer record from a `Transfer` notification payload.
@@ -436,24 +457,41 @@ impl TrackerBase {
         }
     }
 
-    /// Writes both sides of a transfer (sent and received) into the batch.
+    /// Records both sides of `record` (sent and received) into the batch when
+    /// history tracking is on and the notification was emitted by the
+    /// transaction in `container`.
     ///
     /// NEP-11 and NEP-17 store the same [`TokenTransfer`] payload and differ only
-    /// in the key layout, so the key is built by `build_key` from the user and
-    /// the notification index.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_transfer_history<K: Serializable>(
+    /// in the key layout, so `build_key` builds it from the user, the block
+    /// timestamp and the notification index; `transfer_index` advances once a
+    /// transfer has been recorded.
+    pub fn record_transaction_transfer<K: Serializable>(
         &mut self,
+        container: Option<&Arc<dyn Verifiable>>,
         sent_prefix: u8,
         received_prefix: u8,
         record: &TransferRecord,
-        block_index: u32,
-        tx_hash: UInt256,
-        transfer_index: u32,
-        build_key: impl Fn(UInt160, u32) -> K,
+        transfer_index: &mut u32,
+        build_key: impl Fn(UInt160, u64, u32) -> K,
     ) {
+        if !self.should_track_history {
+            return;
+        }
+        let (timestamp_ms, block_index, tx_hash) = {
+            let Some(block) = self.current_block.as_ref() else {
+                return;
+            };
+            let Some(tx) =
+                container.and_then(|container| container.as_any().downcast_ref::<Transaction>())
+            else {
+                return;
+            };
+            (block.header.timestamp, block.index(), tx.hash())
+        };
+
+        let index = *transfer_index;
         if record.from != UInt160::zero() {
-            let key = build_key(record.from, transfer_index);
+            let key = build_key(record.from, timestamp_ms, index);
             let value = TokenTransfer {
                 amount: record.amount.clone(),
                 user_script_hash: record.to,
@@ -464,7 +502,7 @@ impl TrackerBase {
         }
 
         if record.to != UInt160::zero() {
-            let key = build_key(record.to, transfer_index);
+            let key = build_key(record.to, timestamp_ms, index);
             let value = TokenTransfer {
                 amount: record.amount.clone(),
                 user_script_hash: record.from,
@@ -473,28 +511,7 @@ impl TrackerBase {
             };
             let _ = self.put(received_prefix, &key, &value);
         }
-    }
-
-    /// Base JSON conversion for a transfer pair (without NEP-11 tokenid).
-    pub fn transfer_to_json<K: TokenTransferKeyView>(
-        &self,
-        key: &K,
-        value: &TokenTransfer,
-    ) -> Value {
-        let transfer_address = if value.user_script_hash == UInt160::zero() {
-            Value::Null
-        } else {
-            Value::String(value.user_script_hash.to_address())
-        };
-        json!({
-            "timestamp": key.timestamp_ms(),
-            "assethash": key.asset_script_hash().to_string(),
-            "transferaddress": transfer_address,
-            "amount": value.amount.to_string(),
-            "blockindex": value.block_index,
-            "transfernotifyindex": key.block_xfer_notification_index(),
-            "txhash": value.tx_hash.to_string(),
-        })
+        *transfer_index += 1;
     }
 
     /// Logs a message with the tracker name.
@@ -515,6 +532,7 @@ mod tests {
     use super::*;
     use neo_protocol::ProtocolSettings;
     use neo_storage::persistence::{
+        SeekDirection,
         read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
         storage::StorageError,
         store::OnNewSnapshotDelegate,

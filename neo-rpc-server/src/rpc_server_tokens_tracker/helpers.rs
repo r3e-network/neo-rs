@@ -2,9 +2,15 @@ use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{internal_error, invalid_params};
 use crate::tokens_tracker::trackers::tracker_base::TokenTransferKeyView;
+use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
 use crate::tokens_tracker::{
-    Nep11TransferKey, Nep17TransferKey, TokenTransfer, TokensTrackerService, find_range,
+    Nep11BalanceKey, Nep11Tracker, Nep11TransferKey, Nep17BalanceKey, Nep17Tracker,
+    Nep17TransferKey, TokenBalance, TokenTransfer, TokenTransferKey, TokensTrackerService,
+    TokensTrackerSettings, find_prefix, find_range,
 };
+use neo_crypto::Hex;
+use neo_io::Serializable;
+use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::TEST_MODE_GAS;
@@ -13,10 +19,10 @@ use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;
 use neo_wallets::helper::Helper as WalletHelper;
 use num_traits::ToPrimitive;
-use serde_json::{Value, json};
-use std::str::FromStr;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::RpcServer;
 
@@ -42,16 +48,10 @@ pub(super) fn parse_address_param(
         .ok_or_else(|| invalid_params(format!("{method} requires address parameter")))?;
 
     if text.len() < 40 {
-        WalletHelper::to_script_hash(text, address_version)
+        UInt160::from_address_with_version(text, address_version)
             .map_err(|_| invalid_params(format!("Invalid address: {text}")))
     } else {
-        let mut parsed = None;
-        if UInt160::try_parse(text, &mut parsed)
-            && let Some(value) = parsed
-        {
-            return Ok(value);
-        }
-        UInt160::from_str(text).map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
+        UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
     }
 }
 
@@ -83,10 +83,13 @@ pub(super) fn parse_token_id_param(
         .get(index)
         .and_then(|value| value.as_str())
         .ok_or_else(|| invalid_params(format!("{method} requires tokenId parameter")))?;
-    hex::decode(text).map_err(|_| invalid_params("Invalid tokenId"))
+    Hex::try_decode(text).map_err(|_| invalid_params("Invalid tokenId"))
 }
 
-pub(super) fn collect_transfers(
+/// Newest-first transfers of one user recorded under `prefix`, at most
+/// `max_results` of them, as RPC objects; `token_id` supplies the NEP-11
+/// `tokenid` field of a key.
+fn transfer_list<K>(
     store: &dyn neo_storage::persistence::Store,
     prefix: u8,
     script_hash: &UInt160,
@@ -94,7 +97,11 @@ pub(super) fn collect_transfers(
     end: u64,
     address_version: u8,
     max_results: usize,
-) -> Result<Value, RpcException> {
+    token_id: impl Fn(&K) -> Option<String>,
+) -> Result<Value, RpcException>
+where
+    K: Serializable + AsRef<TokenTransferKey>,
+{
     let mut prefix_bytes = Vec::with_capacity(1 + UInt160::LENGTH);
     prefix_bytes.push(prefix);
     prefix_bytes.extend_from_slice(&script_hash.to_bytes());
@@ -104,43 +111,70 @@ pub(super) fn collect_transfers(
 
     // R-6: the bound is pushed into the scan so the tracker never loads more
     // than a page worth of transfers into memory.
-    let pairs =
-        find_range::<Nep17TransferKey, TokenTransfer>(store, &start_key, &end_key, max_results)
-            .map_err(internal_error)?;
+    let pairs = find_range::<K, TokenTransfer>(store, &start_key, &end_key, max_results)
+        .map_err(internal_error)?;
 
-    let mut limited = pairs.into_iter().enumerate().collect::<Vec<_>>();
-    limited.sort_by(|(left_index, left), (right_index, right)| {
-        let left_ts = left.0.timestamp_ms();
-        let right_ts = right.0.timestamp_ms();
-        right_ts
-            .cmp(&left_ts)
+    let mut newest_first = pairs.into_iter().enumerate().collect::<Vec<_>>();
+    newest_first.sort_by(|(left_index, left), (right_index, right)| {
+        right
+            .0
+            .timestamp_ms()
+            .cmp(&left.0.timestamp_ms())
             .then_with(|| left_index.cmp(right_index))
     });
 
-    let mut entries = Vec::new();
-    for (_, (key, value)) in limited {
-        let transfer_address = if value.user_script_hash == UInt160::zero() {
-            Value::Null
-        } else {
-            Value::String(WalletHelper::to_address(
-                &value.user_script_hash,
-                address_version,
-            ))
-        };
-        entries.push(json!({
-            "timestamp": key.timestamp_ms(),
-            "assethash": key.asset_script_hash().to_string(),
-            "transferaddress": transfer_address,
-            "amount": value.amount.to_string(),
-            "blockindex": value.block_index,
-            "transfernotifyindex": key.block_xfer_notification_index(),
-            "txhash": value.tx_hash.to_string(),
-        }));
-    }
-
-    Ok(Value::Array(entries))
+    Ok(Value::Array(
+        newest_first
+            .into_iter()
+            .map(|(_, (key, value))| {
+                let mut entry = transfer_entry(&key, &value, address_version);
+                if let Some(token_id) = token_id(&key) {
+                    entry.insert("tokenid".to_string(), Value::String(token_id));
+                }
+                Value::Object(entry)
+            })
+            .collect(),
+    ))
 }
 
+/// RPC fields shared by NEP-17 and NEP-11 transfers.
+fn transfer_entry(
+    key: &impl TokenTransferKeyView,
+    value: &TokenTransfer,
+    address_version: u8,
+) -> serde_json::Map<String, Value> {
+    let transfer_address = if value.user_script_hash == UInt160::zero() {
+        Value::Null
+    } else {
+        Value::String(WalletHelper::to_address(
+            &value.user_script_hash,
+            address_version,
+        ))
+    };
+    serde_json::Map::from_iter([
+        ("timestamp".to_string(), json!(key.timestamp_ms())),
+        (
+            "assethash".to_string(),
+            Value::String(key.asset_script_hash().to_string()),
+        ),
+        ("transferaddress".to_string(), transfer_address),
+        (
+            "amount".to_string(),
+            Value::String(value.amount.to_string()),
+        ),
+        ("blockindex".to_string(), json!(value.block_index)),
+        (
+            "transfernotifyindex".to_string(),
+            json!(key.block_xfer_notification_index()),
+        ),
+        (
+            "txhash".to_string(),
+            Value::String(value.tx_hash.to_string()),
+        ),
+    ])
+}
+
+/// Reads one direction (sent or received) of the NEP-11 transfer history.
 pub(super) fn collect_nep11_transfers(
     store: &dyn neo_storage::persistence::Store,
     prefix: u8,
@@ -150,51 +184,202 @@ pub(super) fn collect_nep11_transfers(
     address_version: u8,
     max_results: usize,
 ) -> Result<Value, RpcException> {
-    let mut prefix_bytes = Vec::with_capacity(1 + UInt160::LENGTH);
-    prefix_bytes.push(prefix);
-    prefix_bytes.extend_from_slice(&script_hash.to_bytes());
+    transfer_list::<Nep11TransferKey>(
+        store,
+        prefix,
+        script_hash,
+        start,
+        end,
+        address_version,
+        max_results,
+        |key| Some(Hex::encode(&key.token)),
+    )
+}
 
-    let start_key = [prefix_bytes.as_slice(), &start.to_be_bytes()].concat();
-    let end_key = [prefix_bytes.as_slice(), &end.to_be_bytes()].concat();
+/// Reads one direction (sent or received) of the NEP-17 transfer history.
+pub(super) fn collect_nep17_transfers(
+    store: &dyn neo_storage::persistence::Store,
+    prefix: u8,
+    script_hash: &UInt160,
+    start: u64,
+    end: u64,
+    address_version: u8,
+    max_results: usize,
+) -> Result<Value, RpcException> {
+    transfer_list::<Nep17TransferKey>(
+        store,
+        prefix,
+        script_hash,
+        start,
+        end,
+        address_version,
+        max_results,
+        |_| None,
+    )
+}
 
-    // R-6: the bound is pushed into the scan so the tracker never loads more
-    // than a page worth of transfers into memory.
-    let pairs =
-        find_range::<Nep11TransferKey, TokenTransfer>(store, &start_key, &end_key, max_results)
-            .map_err(internal_error)?;
+/// What the NEP-11 and NEP-17 RPC method families differ in.
+#[derive(Clone, Copy)]
+pub(super) struct TokenStandard {
+    /// RPC method family: `getnep11` or `getnep17`.
+    pub family: &'static str,
+    /// Whether the tracker of this standard is enabled.
+    pub enabled: fn(&TokensTrackerSettings) -> bool,
+    /// Balance, sent and received database prefixes of the standard.
+    pub prefixes: fn() -> (u8, u8, u8),
+    /// Reads one direction (sent or received) of the transfer history.
+    pub transfers: fn(
+        &dyn neo_storage::persistence::Store,
+        u8,
+        &UInt160,
+        u64,
+        u64,
+        u8,
+        usize,
+    ) -> Result<Value, RpcException>,
+}
 
-    let mut limited = pairs.into_iter().enumerate().collect::<Vec<_>>();
-    limited.sort_by(|(left_index, left), (right_index, right)| {
-        let left_ts = left.0.timestamp_ms();
-        let right_ts = right.0.timestamp_ms();
-        right_ts
-            .cmp(&left_ts)
-            .then_with(|| left_index.cmp(right_index))
-    });
+pub(super) const NEP_11: TokenStandard = TokenStandard {
+    family: "getnep11",
+    enabled: TokensTrackerSettings::enabled_nep11,
+    prefixes: Nep11Tracker::rpc_prefixes,
+    transfers: collect_nep11_transfers,
+};
 
-    let mut entries = Vec::new();
-    for (_, (key, value)) in limited {
-        let transfer_address = if value.user_script_hash == UInt160::zero() {
-            Value::Null
-        } else {
-            Value::String(WalletHelper::to_address(
-                &value.user_script_hash,
-                address_version,
-            ))
-        };
-        entries.push(json!({
-            "timestamp": key.timestamp_ms(),
-            "assethash": key.asset_script_hash().to_string(),
-            "transferaddress": transfer_address,
-            "amount": value.amount.to_string(),
-            "blockindex": value.block_index,
-            "transfernotifyindex": key.block_xfer_notification_index(),
-            "txhash": value.tx_hash.to_string(),
-            "tokenid": hex::encode(&key.token),
-        }));
+pub(super) const NEP_17: TokenStandard = TokenStandard {
+    family: "getnep17",
+    enabled: TokensTrackerSettings::enabled_nep17,
+    prefixes: Nep17Tracker::rpc_prefixes,
+    transfers: collect_nep17_transfers,
+};
+
+/// Balance key of a token standard as read by the `getnep*balances` methods.
+pub(super) trait BalanceKey: Serializable {
+    /// Asset the balance belongs to.
+    fn asset(&self) -> UInt160;
+    /// Token id of an NEP-11 balance.
+    fn token_id(&self) -> Option<String>;
+}
+
+impl BalanceKey for Nep11BalanceKey {
+    fn asset(&self) -> UInt160 {
+        self.asset_script_hash
     }
 
-    Ok(Value::Array(entries))
+    fn token_id(&self) -> Option<String> {
+        Some(Hex::encode(&self.token))
+    }
+}
+
+impl BalanceKey for Nep17BalanceKey {
+    fn asset(&self) -> UInt160 {
+        self.asset_script_hash
+    }
+
+    fn token_id(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Balance rows stored for one asset of an account.
+pub(super) struct AssetBalances {
+    /// `assethash`, `name`, `symbol` and `decimals` of the asset.
+    pub head: Map<String, Value>,
+    /// Balance entries: `amount`, `lastupdatedblock` and, for NEP-11, `tokenid`.
+    pub entries: Vec<Map<String, Value>>,
+}
+
+/// `assethash`, `name`, `symbol` and `decimals` of a tracked asset, or `None`
+/// when it is not a deployed contract or does not answer `symbol`/`decimals`.
+fn asset_head(
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    settings: &neo_protocol::ProtocolSettings,
+    asset: &UInt160,
+) -> Result<Option<Map<String, Value>>, RpcException> {
+    let Some(contract) = ContractManagement::get_contract_from_snapshot(snapshot, asset)
+        .map_err(|err| internal_error(err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Some((symbol, decimals)) = query_asset_metadata(snapshot, settings, asset) else {
+        return Ok(None);
+    };
+
+    Ok(Some(Map::from_iter([
+        ("assethash".to_string(), Value::String(asset.to_string())),
+        ("name".to_string(), json!(contract.manifest.name)),
+        ("symbol".to_string(), Value::String(symbol)),
+        ("decimals".to_string(), Value::String(decimals.to_string())),
+    ])))
+}
+
+/// The balances stored for the requested account, grouped by asset. The scan is
+/// bounded by the configured `max_results`.
+pub(super) fn asset_balances<K: BalanceKey>(
+    server: &RpcServer,
+    params: &[Value],
+    standard: TokenStandard,
+) -> Result<(UInt160, Vec<AssetBalances>), RpcException> {
+    let service = tracker_service(server)?;
+    if !(standard.enabled)(service.settings()) {
+        return Err(RpcException::from(RpcError::method_not_found()));
+    }
+
+    let address_version = server.system().settings().address_version;
+    let script_hash = parse_address_param(
+        params,
+        0,
+        &format!("{}balances", standard.family),
+        address_version,
+    )?;
+    let max_results = service.settings().max_results as usize;
+
+    // R-6: bound the scan itself - the contract/metadata lookups below drop
+    // rows, so the raw read must never be unbounded.
+    let (balance_prefix, _, _) = (standard.prefixes)();
+    let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
+    prefix.push(balance_prefix);
+    prefix.extend_from_slice(&script_hash.to_bytes());
+    let balances = find_prefix::<K, TokenBalance>(service.store().as_ref(), &prefix, max_results)
+        .map_err(internal_error)?;
+
+    let store_cache = server.system().store_cache();
+    let snapshot = Arc::new(store_cache.data_cache().clone());
+    let system = server.system();
+    let settings = system.settings();
+    let mut assets: HashMap<UInt160, AssetBalances> = HashMap::new();
+    for (key, value) in balances {
+        let mut entry = Map::from_iter([
+            (
+                "amount".to_string(),
+                Value::String(value.balance.to_string()),
+            ),
+            (
+                "lastupdatedblock".to_string(),
+                json!(value.last_updated_block),
+            ),
+        ]);
+        if let Some(token_id) = key.token_id() {
+            entry.insert("tokenid".to_string(), Value::String(token_id));
+        }
+
+        match assets.entry(key.asset()) {
+            Entry::Occupied(row) => row.into_mut(),
+            Entry::Vacant(row) => {
+                let Some(head) = asset_head(&snapshot, settings, &key.asset())? else {
+                    continue;
+                };
+                row.insert(AssetBalances {
+                    head,
+                    entries: Vec::new(),
+                })
+            }
+        }
+        .entries
+        .push(entry);
+    }
+
+    Ok((script_hash, assets.into_values().collect()))
 }
 
 pub(super) fn query_asset_metadata(
@@ -206,21 +391,15 @@ pub(super) fn query_asset_metadata(
     emit_contract_call(&mut script, asset, "decimals").ok()?;
     emit_contract_call(&mut script, asset, "symbol").ok()?;
 
-    let mut engine = neo_smart_contract::application_engine::ApplicationEngine::new(
-        neo_primitives::TriggerType::Application,
+    let engine = TrackerBase::run_script(
+        snapshot,
         None,
-        Arc::new(snapshot.clone()),
-        None,
-        settings.clone(),
+        settings,
         TEST_MODE_GAS,
-        None,
-        neo_native_contracts::native::composition::default_native_services(),
+        &script.to_array(),
+        Some(*asset),
     )
     .ok()?;
-    engine
-        .load_script(script.to_array(), CallFlags::ALL, Some(*asset))
-        .ok()?;
-    engine.execute().ok()?;
     if engine.state() != VMState::HALT {
         return None;
     }
@@ -243,13 +422,8 @@ pub(super) fn emit_contract_call(
 ) -> Result<(), RpcException> {
     builder.emit_opcode(OpCode::PUSH0);
     builder.emit_opcode(OpCode::NEWARRAY);
-    builder.emit_push_int(i64::from(CallFlags::ALL.bits()));
-    builder.emit_push_string(method);
-    builder.emit_push_byte_array(&contract.to_bytes());
-    builder
-        .emit_syscall("System.Contract.Call")
-        .map_err(|err| internal_error(err.to_string()))?;
-    Ok(())
+    crate::rpc_helpers::emit_contract_invocation(builder, contract, method, CallFlags::ALL)
+        .map_err(internal_error)
 }
 
 pub(super) fn emit_contract_call_with_arg(
@@ -262,17 +436,6 @@ pub(super) fn emit_contract_call_with_arg(
     builder.emit_push_byte_array(arg);
     builder.emit_push_int(1);
     builder.emit_opcode(OpCode::PACK);
-    builder.emit_push_int(i64::from(call_flags.bits()));
-    builder.emit_push_string(method);
-    builder.emit_push_byte_array(&contract.to_bytes());
-    builder
-        .emit_syscall("System.Contract.Call")
-        .map_err(|err| internal_error(err.to_string()))?;
-    Ok(())
-}
-
-pub(super) fn current_time_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+    crate::rpc_helpers::emit_contract_invocation(builder, contract, method, call_flags)
+        .map_err(internal_error)
 }

@@ -35,6 +35,13 @@ and requires `NEO_TEE_ALLOW_HOST_SEALING_KEY=1` for host-held sealing keys.
 | `NEO_TEE_SGX_QUOTE_TIMEOUT_MS` | `2000` | How long the node waits for a fresh quote before failing closed. |
 | `NEO_TEE_SGX_QUOTE_POLL_MS` | `50` | Quote file poll interval while waiting. |
 | `NEO_TEE_SGX_QUOTE_PATH` | `<sealed-data>/sgx.quote` | Where fresh quotes are expected (mirrors the init-time evidence source). |
+| `NEO_TEE_SGX_EXPECTED_MRENCLAVE` | unset | 64 hex chars. Startup and every quote-service quote must carry exactly this enclave measurement. |
+| `NEO_TEE_SGX_EXPECTED_MRSIGNER` | unset | 64 hex chars. The quote must be signed by this enclave signer. |
+| `NEO_TEE_SGX_MIN_ISV_SVN` | `1` | Minimum enclave security version the quote may report. |
+
+The three identity pins fail closed: an invalid value, or a pin set while the
+enclave is simulated, refuses initialization. Unset, strict mode accepts any
+enclave whose DCAP-verified quote binds the sealing key.
 
 Verified per-request quotes are cached per report data (max 8 entries, 60 s
 TTL) so repeated identical requests (e.g. the fixed privacy-submission

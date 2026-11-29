@@ -682,5 +682,4 @@ impl Clone for ExecutionContext {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests;

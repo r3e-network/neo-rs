@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::{RpcError, RpcException, RpcServer, RpcServerState};
+use crate::test_support::test_system;
 
 /// Id recorded for the deployed test contract.
 const TOKEN_ID: i32 = 7;
@@ -357,7 +358,7 @@ async fn verifyproof_needs_no_state_service() {
     .expect("base64 proof")
     .to_string();
 
-    let bare = NeoSystem::new(ProtocolSettings::default(), None, None).expect("bare system");
+    let bare = test_system();
     assert!(
         bare.state_store_typed().expect("lookup").is_none(),
         "bare system has no state service"
@@ -372,7 +373,7 @@ async fn verifyproof_needs_no_state_service() {
 
 #[tokio::test]
 async fn proof_methods_require_the_state_service() {
-    let bare = NeoSystem::new(ProtocolSettings::default(), None, None).expect("bare system");
+    let bare = test_system();
     let server = RpcServer::new(bare.clone(), Default::default());
     let params = [
         json!(UInt256::zero().to_string()),

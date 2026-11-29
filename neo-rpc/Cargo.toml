@@ -11,23 +11,18 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "RPC facade re-exporting neo-rpc-client and neo-rpc-server"
+description = "RPC facade re-exporting the neo-rpc-server surface"
 
 [dependencies]
-# Phase 2 S5: the implementation lives in two extracted crates. This facade
-# freezes every historical neo_rpc::* path (single definitions, TypeId-safe).
-# The client crate is non-optional because the ungated shared error/error_code
-# vocabulary lives there; the server crate stays behind the `server` feature.
-neo-rpc-client = { path = "../neo-rpc-client" }
-neo-rpc-server = { path = "../neo-rpc-server", optional = true }
+# Phase 2 S5: the server implementation lives in neo-rpc-server behind the
+# `server` feature; the facade freezes only the server-side neo_rpc::* paths
+# that still have consumers. The client vocabulary lives in neo-rpc-client,
+# which consumers import directly.
+neo-rpc-server = { workspace = true, optional = true }
 
 [features]
 default = []
-# Compatibility alias kept for historical consumers (`features = ["client"]`);
-# the client surface is always available via the non-optional dependency.
-client = []
 server = [
-    "client",
     "dep:neo-rpc-server",
 ]
 jsonrpsee-server = [

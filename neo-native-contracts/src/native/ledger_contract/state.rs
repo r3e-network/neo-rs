@@ -23,7 +23,6 @@ use neo_vm::VmState as VMState;
 const RECORD_KIND_TRANSACTION: u8 = 0x01;
 const RECORD_KIND_CONFLICT_STUB: u8 = 0x02;
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum TransactionStateRecord {
     Full(PersistedTransactionState),

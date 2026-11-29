@@ -4,7 +4,7 @@ use super::{
     Conflicts, NotValidBefore, NotaryAssisted, OracleResponse, OracleResponseCode,
     TransactionAttributeType,
 };
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,7 @@ macro_rules! impl_transaction_attribute_wire {
                 match self { Self::$unit_variant => 0, $(Self::$variant(attr) => attr.size(),)+ }
             }
             fn serialize_body(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-                match self { Self::$unit_variant => Ok(()), $(Self::$variant(attr) => attr.serialize_without_type(writer),)+ }
+                match self { Self::$unit_variant => Ok(()), $(Self::$variant(attr) => Serializable::serialize(attr, writer),)+ }
             }
             /// Reads a type byte followed by its body.
             pub fn deserialize_from(reader: &mut MemoryReader) -> IoResult<Self> {
@@ -101,7 +101,7 @@ impl TransactionAttribute {
                     obj.insert("code".to_string(), serde_json::json!(attr.code));
                     obj.insert(
                         "result".to_string(),
-                        serde_json::json!(general_purpose::STANDARD.encode(&attr.result)),
+                        serde_json::json!(Base64::encode(&attr.result)),
                     );
                 }
             }

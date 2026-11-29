@@ -198,7 +198,7 @@ impl AiAgentRuntime {
             "rule_version": rule_version,
         });
         let bytes = serde_json::to_vec(&material).map_err(|_| ())?;
-        let hash = hex::encode(Sha256::digest(bytes).as_slice());
+        let hash = hex_sha256(&bytes);
         let operation_id = OperationId::new(format!("action-{}", &hash[..40])).map_err(|_| ())?;
         ActionBinding::new(
             operation_id,

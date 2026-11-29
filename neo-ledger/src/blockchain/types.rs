@@ -174,13 +174,6 @@ impl std::fmt::Display for ImportError {
     }
 }
 
-/// Legacy name for the import completion payload.
-///
-/// The handler now reports the typed [`ImportResult`] (last durably committed
-/// block plus an optional [`ImportError`]) instead of unconditionally notifying
-/// completion, so this alias only preserves the historical export name.
-pub type ImportCompleted = ImportResult;
-
 /// Fill memory pool command.
 #[derive(Debug, Clone)]
 pub struct FillMemoryPool {
@@ -385,9 +378,4 @@ pub enum InventoryPayload {
     Transaction(neo_protocol::payloads::Transaction),
     Extensible(neo_protocol::payloads::Extensible),
     Raw(neo_primitives::InventoryType, Vec<u8>),
-}
-
-#[cfg(test)]
-pub fn should_schedule_reverify_idle(_reverify_cache_len: usize, _max_cache_size: usize) -> bool {
-    true
 }

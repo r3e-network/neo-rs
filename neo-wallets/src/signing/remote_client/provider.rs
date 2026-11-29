@@ -1,5 +1,18 @@
 use super::session::{AttestedSession, ConfiguredKey, RemoteAttestationRuntime};
 use super::*;
+use neo_crypto::Hex;
+
+/// Builds the provider failure reported for an authenticated permanent rejection.
+fn permanent_rejection(rejection: &RemoteSignRejection) -> SignError {
+    SignError::new(
+        SignErrorCode::ProviderFailure,
+        format!(
+            "remote signer permanently rejected request ({}): {}",
+            rejection.code, rejection.message
+        ),
+    )
+}
+
 /// Strict adapter from the unified signer service to a dedicated remote signer.
 pub struct RemoteSignerProvider {
     capabilities: ProviderCapabilities,
@@ -27,7 +40,7 @@ impl RemoteSignerProvider {
             keys.insert(
                 KeyRef::new(&provider.id, &key.key_id, key.version),
                 ConfiguredKey {
-                    public_key: hex::decode(&key.public_key_hex)?,
+                    public_key: Hex::try_decode(&key.public_key_hex)?,
                     account: key.account.clone(),
                 },
             );
@@ -102,8 +115,7 @@ impl RemoteSignerProvider {
         }
         self.sessions.write().remove(key_ref);
 
-        let mut challenge_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut challenge_bytes);
+        let challenge_bytes = neo_primitives::random::random_array::<32>();
         let challenge = AttestationChallenge {
             schema_version: REMOTE_SIGNER_PROTOCOL_VERSION,
             challenge: challenge_bytes,
@@ -114,7 +126,7 @@ impl RemoteSignerProvider {
         };
         let evidence = self.transport.attest(&challenge).await?;
         validate_remote_schema(evidence.schema_version)?;
-        let measurement = hex::decode(&runtime.policy.measurement_hex).map_err(|error| {
+        let measurement = Hex::try_decode(&runtime.policy.measurement_hex).map_err(|error| {
             provider_error(format!(
                 "invalid configured attestation measurement: {error}"
             ))
@@ -123,7 +135,7 @@ impl RemoteSignerProvider {
             .policy
             .signer_measurement_hex
             .as_deref()
-            .map(hex::decode)
+            .map(Hex::try_decode)
             .transpose()
             .map_err(|error| {
                 provider_error(format!("invalid configured signer measurement: {error}"))
@@ -509,13 +521,7 @@ impl SignerProvider for RemoteSignerProvider {
             }
             RemoteSignDispatchResult::Rejected(rejection) => {
                 self.validate_rejection(&remote_request, &rejection, session.as_ref())?;
-                Err(SignError::new(
-                    SignErrorCode::ProviderFailure,
-                    format!(
-                        "remote signer permanently rejected request ({}): {}",
-                        rejection.code, rejection.message
-                    ),
-                ))
+                Err(permanent_rejection(&rejection))
             }
         }
     }
@@ -537,14 +543,7 @@ impl SignerProvider for RemoteSignerProvider {
                 ProviderOperationStatus::Succeeded(response.provider_signature),
             ),
             RemoteOperationStatus::Failed { rejection } => Ok(ProviderOperationStatus::Failed(
-                SignError::new(
-                    SignErrorCode::ProviderFailure,
-                    format!(
-                        "remote signer permanently rejected request ({}): {}",
-                        rejection.code, rejection.message
-                    ),
-                )
-                .for_request(request.request_id().to_string()),
+                permanent_rejection(&rejection).for_request(request.request_id().to_string()),
             )),
             RemoteOperationStatus::NotFound => Ok(ProviderOperationStatus::NotFound),
         }

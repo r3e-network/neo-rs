@@ -6,6 +6,25 @@ use super::*;
 use rayon::prelude::*;
 
 impl Blockchain {
+    /// Derives the block hash for persist/inventory handling, warning with the
+    /// given message when derivation fails. Returns `(index, hash)` so callers
+    /// can short-circuit their own flow on `None`.
+    fn block_hash_with_warn(block: &Block, message: &str) -> Option<(u32, UInt256)> {
+        let index = block.index();
+        match Self::try_block_hash(block) {
+            Ok(hash) => Some((index, hash)),
+            Err(error) => {
+                tracing::warn!(
+                    target: "neo",
+                    error = %error,
+                    index,
+                    "{message}"
+                );
+                None
+            }
+        }
+    }
+
     fn has_header_backlog(&self, context: &NeoSystemContext) -> bool {
         context.header_cache().count() > 0 || self.ledger.has_future_headers()
     }
@@ -81,18 +100,11 @@ impl Blockchain {
 
     async fn complete_persist(&self, persist: PersistCompleted) {
         let PersistCompleted { block } = persist;
-        let index = block.index();
-        let hash = match Self::try_block_hash(block.as_ref()) {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(
-                    target: "neo",
-                    error = %error,
-                    index,
-                    "persist completed block hash computation failed"
-                );
-                return;
-            }
+        let Some((index, hash)) = Self::block_hash_with_warn(
+            block.as_ref(),
+            "persist completed block hash computation failed",
+        ) else {
+            return;
         };
         let tx_count = block.transactions.len();
         tracing::debug!(
@@ -153,6 +165,7 @@ impl Blockchain {
                     settings.as_ref(),
                     header_backlog_present,
                 );
+            context.forget_rejections();
         }
 
         if let Some(context) = &self.system_context {
@@ -368,9 +381,12 @@ impl Blockchain {
             let mut pool = memory_pool.lock();
             pool.invalidate_all_transactions();
             // Filling is best effort: every verdict but `Succeed` means an
-            // admission gate refused the transaction, so it is skipped.
+            // admission gate refused the transaction, so it is skipped. The
+            // transactions come from a block, not a peer, so refusals are not
+            // reported to the admission observer.
             for tx in fill.transactions {
-                let _ = neo_mempool::admit_transaction(&mut pool, &tx, &chain, &settings);
+                let _ =
+                    neo_mempool::admit_transaction_unobserved(&mut pool, &tx, &chain, &settings);
             }
 
             let needs_idle = pool.unverified_count() > 0;
@@ -470,18 +486,11 @@ impl Blockchain {
         relay: bool,
         ctx: &ActorContext,
     ) -> ActorResult {
-        let index = block.index();
-        let hash = match Self::try_block_hash(block.as_ref()) {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(
-                    target: "neo",
-                    error = %error,
-                    index,
-                    "block hash computation failed, rejecting inventory"
-                );
-                return Ok(());
-            }
+        let Some((index, hash)) = Self::block_hash_with_warn(
+            block.as_ref(),
+            "block hash computation failed, rejecting inventory",
+        ) else {
+            return Ok(());
         };
 
         // Every inbound block is verified. The former `pre_verified` opt-out was
@@ -638,6 +647,10 @@ impl Blockchain {
             }
         };
 
+        // A refusal that judges the transaction is remembered until the next
+        // block, so no peer can spend another verification on it.
+        context.remember_rejection(tx_hash, result);
+
         self.publish_inventory_relay_result(
             context,
             tx_hash,
@@ -654,7 +667,6 @@ impl Blockchain {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn publish_inventory_relay_result(
         &self,
         context: &Arc<NeoSystemContext>,

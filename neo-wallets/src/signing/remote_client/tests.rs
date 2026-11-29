@@ -8,6 +8,7 @@ use crate::signing::{
 };
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Request as HttpRequest, Response as HttpResponse, Server};
+use neo_crypto::Hex;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::oneshot;
@@ -353,7 +354,7 @@ fn provider_config(key_public: &[u8]) -> SignerProviderSection {
         keys: vec![SignerKeySection {
             key_id: "validator-1".to_string(),
             version: 2,
-            public_key_hex: hex::encode(key_public),
+            public_key_hex: Hex::encode(key_public),
             account: "0x0123456789abcdef0123456789abcdef01234567".to_string(),
             purposes: vec![SignPurpose::Transaction],
         }],
@@ -367,8 +368,8 @@ fn provider_config(key_public: &[u8]) -> SignerProviderSection {
             identity_mapping: BTreeMap::from([("signer.prod".to_string(), "remote".to_string())]),
             attestation: Some(RemoteAttestationPolicySection {
                 verifier: "mock-only".to_string(),
-                measurement_hex: hex::encode([0x11; 32]),
-                signer_measurement_hex: Some(hex::encode([0x22; 32])),
+                measurement_hex: Hex::encode([0x11; 32]),
+                signer_measurement_hex: Some(Hex::encode([0x22; 32])),
                 product_id: 7,
                 minimum_security_version: 5,
                 max_challenge_age_ms: 1_000,

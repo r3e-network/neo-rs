@@ -1,6 +1,6 @@
 //! Normative scenarios retained from core header, block, wire-parity, and
 //! transaction serialization tests, plus low-layer migration regressions.
-use neo_crypto::{Crypto, MerkleTree};
+use neo_crypto::{Crypto, Hex, MerkleTree};
 use neo_io::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{OracleResponseCode, SerializablePayload, UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::{BlockHeader, conversions};
@@ -160,7 +160,7 @@ fn duplicate_transaction_check_rejects_unserializable_transaction_hash() {
 mod serialization_compatibility_tests {
     use super::*;
     fn csharp_bytes() -> Vec<u8> {
-        hex::decode(concat!(
+        Hex::try_decode(concat!(
             "00",
             "04030201",
             "00e1f50500000000",

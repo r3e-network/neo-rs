@@ -129,11 +129,10 @@ mod tests {
 
     #[test]
     fn test_add_ecpoint() {
-        use hex::decode;
-        use neo_crypto::ECCurve;
+        use neo_crypto::{ECCurve, Hex};
 
         let point_bytes =
-            decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
+            Hex::try_decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
                 .expect("hex");
         let point = ECPoint::decode(&point_bytes, ECCurve::secp256r1()).expect("valid point");
         let mut builder = KeyBuilder::new_with_default(1, 0x01);

@@ -1,4 +1,5 @@
 use super::*;
+use neo_storage::persistence::StoreCache;
 impl RpcServerWallet {
     pub(super) fn get_wallet_balance(
         server: &RpcServer,
@@ -8,37 +9,52 @@ impl RpcServerWallet {
         let wallet = Self::require_wallet(server)?;
         if asset == NeoToken::new().hash() {
             let token = NeoToken::new();
-            let store = server.system().store_cache();
-            let mut total = BigInt::zero();
-            for account in wallet.get_accounts() {
-                if !account.has_key() {
-                    continue;
-                }
-                let amount = token
-                    .balance_of_snapshot(&store, &account.script_hash())
-                    .map_err(|err| internal_error(err.to_string()))?;
-                total += amount;
-            }
-            let display = BigDecimal::new(total, token.decimals());
-            return Ok(json!({ "balance": display.to_string() }));
+            return Self::native_wallet_balance(
+                server,
+                &wallet,
+                token.decimals(),
+                |store, account| {
+                    token
+                        .balance_of_snapshot(store, account)
+                        .map_err(|err| err.to_string())
+                },
+            );
         }
         if asset == GasToken::new().hash() {
             let token = GasToken::new();
-            let store = server.system().store_cache();
-            let mut total = BigInt::zero();
-            for account in wallet.get_accounts() {
-                if !account.has_key() {
-                    continue;
-                }
-                let amount = token.balance_of_snapshot(&store, &account.script_hash());
-                total += amount;
-            }
-            let display = BigDecimal::new(total, token.decimals());
-            return Ok(json!({ "balance": display.to_string() }));
+            return Self::native_wallet_balance(
+                server,
+                &wallet,
+                token.decimals(),
+                |store, account| Ok(token.balance_of_snapshot(store, account)),
+            );
         }
 
         let balance = Self::calculate_nep17_balance(server, &wallet, &asset)?;
         Ok(json!({ "balance": balance.to_string() }))
+    }
+
+    /// Sums one native token over every keyed wallet account.
+    ///
+    /// The balance callback unifies the two native shapes: `NeoToken` reports
+    /// a `CoreResult` (bonus rules can fail), `GasToken` answers directly.
+    fn native_wallet_balance(
+        server: &RpcServer,
+        wallet: &Arc<dyn CoreWallet>,
+        decimals: u8,
+        balance_of: impl Fn(&StoreCache, &UInt160) -> Result<BigInt, String>,
+    ) -> Result<Value, RpcException> {
+        let store = server.system().store_cache();
+        let mut total = BigInt::zero();
+        for account in wallet.get_accounts() {
+            if !account.has_key() {
+                continue;
+            }
+            let amount = balance_of(&store, &account.script_hash())
+                .map_err(|err| internal_error(err.to_string()))?;
+            total += amount;
+        }
+        Ok(json!({ "balance": BigDecimal::new(total, decimals).to_string() }))
     }
 
     pub(super) fn get_wallet_unclaimed_gas(
@@ -183,14 +199,8 @@ impl RpcServerWallet {
             builder.emit_opcode(OpCode::PACK);
         }
 
-        builder.emit_push_int(i64::from(flags.bits()));
-        builder.emit_push(method.as_bytes());
-        let hash_bytes = contract.to_bytes();
-        builder.emit_push(&hash_bytes);
-        builder
-            .emit_syscall("System.Contract.Call")
-            .map_err(|err| internal_error(err.to_string()))?;
-        Ok(())
+        crate::rpc_helpers::emit_contract_invocation(builder, contract, method, flags)
+            .map_err(internal_error)
     }
 
     fn zero_balance() -> BigDecimal {

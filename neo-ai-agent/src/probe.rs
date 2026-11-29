@@ -83,7 +83,6 @@ pub struct ProbeJob {
 }
 
 impl ProbeJob {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         operation_id: OperationId,
         run_id: RunId,

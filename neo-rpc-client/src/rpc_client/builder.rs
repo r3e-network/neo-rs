@@ -12,7 +12,7 @@
 use super::hooks::RpcClientHooks;
 use super::{DEFAULT_HTTP_TIMEOUT, RpcClient};
 use crate::RpcError;
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_protocol::ProtocolSettings;
 use reqwest::{Client, Url};
 use std::sync::Arc;
@@ -90,7 +90,7 @@ impl RpcClientBuilder {
         if let (Some(user), Some(pass)) = (self.rpc_user, self.rpc_pass) {
             // Credentials are in Zeroizing<String>, they will be securely cleared on drop
             let auth = Zeroizing::new(format!("{}:{}", user.as_str(), pass.as_str()));
-            let encoded = general_purpose::STANDARD.encode(auth.as_bytes());
+            let encoded = Base64::encode(auth.as_bytes());
             client_builder = client_builder.default_headers({
                 let mut headers = reqwest::header::HeaderMap::new();
                 headers.insert(

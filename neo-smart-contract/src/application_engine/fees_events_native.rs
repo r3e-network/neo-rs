@@ -1,5 +1,4 @@
 use super::*;
-use crate::env_flags::env_flag_enabled;
 use parking_lot::Mutex;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
@@ -17,12 +16,10 @@ fn native_on_persist_perf_stats() -> &'static NativeOnPersistPerfStats {
     STATS.get_or_init(NativeOnPersistPerfStats::default)
 }
 fn native_on_persist_perf_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag_enabled("NEO_PERSIST_PROFILE", false))
+    crate::env_flags::persist_profile_enabled()
 }
 fn native_fee_cache_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_RS_DISABLE_NATIVE_FEE_CACHE").is_none())
+    !neo_primitives::process_switch!("NEO_RS_DISABLE_NATIVE_FEE_CACHE")
 }
 fn duration_to_u64_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
@@ -176,10 +173,7 @@ impl ApplicationEngine {
     }
     /// Charges an execution fee expressed directly in datoshi.
     pub fn charge_execution_fee(&mut self, fee: u64) -> Result<()> {
-        self.add_fee_datoshi(
-            i64::try_from(fee)
-                .map_err(|_| Error::invalid_operation("Fee does not fit into i64"))?,
-        )
+        self.add_runtime_fee(fee)
     }
     /// Emits a notification event.
     pub fn notify(&mut self, event_name: String, state: Vec<u8>) -> Result<()> {
@@ -465,6 +459,17 @@ impl ApplicationEngine {
         }
         result
     }
+    /// Collects the native contracts active at the height being persisted.
+    fn active_native_contracts(&self) -> Vec<Arc<dyn NativeContract>> {
+        let block_height = self
+            .persisting_block
+            .as_ref()
+            .map_or_else(|| self.current_block_index(), |block| block.header.index());
+        self.native_registry
+            .contracts()
+            .filter(|contract| contract.is_active(&self.protocol_settings, block_height))
+            .collect()
+    }
     /// Runs `onPersist` for every active native contract
     /// (`System.Contract.NativeOnPersist`); only valid under the OnPersist trigger.
     pub fn native_on_persist(&mut self) -> Result<()> {
@@ -473,15 +478,7 @@ impl ApplicationEngine {
                 "System.Contract.NativeOnPersist is only valid during OnPersist".to_string(),
             ));
         }
-        let block_height = self
-            .persisting_block
-            .as_ref()
-            .map_or_else(|| self.current_block_index(), |block| block.header.index());
-        let active_contracts: Vec<Arc<dyn NativeContract>> = self
-            .native_registry
-            .contracts()
-            .filter(|contract| contract.is_active(&self.protocol_settings, block_height))
-            .collect();
+        let active_contracts = self.active_native_contracts();
         let profiling = native_on_persist_perf_enabled();
         for contract in active_contracts {
             if profiling {
@@ -528,15 +525,7 @@ impl ApplicationEngine {
                 "System.Contract.NativePostPersist is only valid during PostPersist".to_string(),
             ));
         }
-        let block_height = self
-            .persisting_block
-            .as_ref()
-            .map_or_else(|| self.current_block_index(), |block| block.header.index());
-        let active_contracts: Vec<Arc<dyn NativeContract>> = self
-            .native_registry
-            .contracts()
-            .filter(|contract| contract.is_active(&self.protocol_settings, block_height))
-            .collect();
+        let active_contracts = self.active_native_contracts();
         for contract in active_contracts {
             contract.post_persist(self)?;
         }

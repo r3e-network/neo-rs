@@ -23,6 +23,7 @@
 //! Complements the hand-baked `csharp_vm_vectors.rs` parity probes (inline hex,
 //! 26 cases) by consuming the full generated JSON corpora end-to-end.
 
+use neo_crypto::Hex;
 use neo_vm::{ExecutionEngine, Script, VmState};
 use serde_json::Value;
 
@@ -46,7 +47,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err(format!("odd-length hex script ({} chars)", s.len()));
     }
-    hex::decode(s).map_err(|err| format!("bad hex: {err}"))
+    Hex::try_decode(s).map_err(|err| format!("bad hex: {err}"))
 }
 
 /// Coarse fault classification, copied from `vm_diff_runner.rs` so the family
@@ -236,7 +237,11 @@ fn arithmetic_sentinel_halts_with_exact_value() {
 
     let mut engine = ExecutionEngine::new(None);
     engine
-        .load_script(Script::new_relaxed(hex::decode("11129e").unwrap()), -1, 0)
+        .load_script(
+            Script::new_relaxed(Hex::try_decode("11129e").unwrap()),
+            -1,
+            0,
+        )
         .expect("load sentinel");
     engine.execute();
     assert!(matches!(engine.state(), VmState::Halt));

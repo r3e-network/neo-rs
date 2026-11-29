@@ -16,6 +16,10 @@
 //!   never past a complete record; a corrupted record anywhere else fails the
 //!   boot closed.
 //!
+//! The file format and repair rules belong to
+//! [`neo_primitives::durable_fs::JsonlJournal`]; this module adds the
+//! request-id and slot bookkeeping replayed on top of it.
+//!
 //! ## Consensus slot encoding
 //!
 //! The wire request ([`RemoteSignRequest`]) carries the network id but not the
@@ -28,15 +32,14 @@
 //! [`SignPayload::Digest`]) stay protected by the durable request-id journal,
 //! but cannot be slot-checked - the wire format does not expose the position.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use neo_primitives::durable_fs::{JsonlJournal, OpenError, TailRepair};
 use neo_wallets::signing::{
     RemoteSignRejection, RemoteSignRequest, RemoteSignResponse, SignPayload, SignPurpose,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::warn;
 
 /// File name of the append-only journal inside the sealed-data directory.
@@ -175,8 +178,7 @@ enum JournalRecord {
 
 /// Append-only, restart-surviving operation journal.
 pub struct Journal {
-    path: PathBuf,
-    file: File,
+    journal: JsonlJournal,
     entries: BTreeMap<String, JournalEntry>,
     slots: BTreeMap<ConsensusSlot, String>,
 }
@@ -194,40 +196,33 @@ impl Journal {
 
         let mut entries = BTreeMap::new();
         let mut slots = BTreeMap::new();
-        let mut tail = JournalTail::Clean;
-        if path.exists() {
-            let data = std::fs::read(&path)
-                .with_context(|| format!("failed to read the journal {}", path.display()))?;
-            let replayed = replay(&data, &path)?;
-            entries = replayed.entries;
-            slots = replayed.slots;
-            tail = replayed.tail;
-            if let JournalTail::Torn { valid_length } = tail {
-                drop_torn_tail(&path, data.len() as u64, valid_length)?;
+        let journal = JsonlJournal::open(&path, |record: JournalRecord| {
+            apply_record(&mut entries, &mut slots, record);
+            Ok::<(), !>(())
+        })
+        .map_err(|error| match error {
+            OpenError::Io(error) => anyhow::Error::new(error)
+                .context(format!("failed to open the journal {}", path.display())),
+            other => anyhow::Error::new(other),
+        })?;
+        match journal.repaired() {
+            TailRepair::None => {}
+            TailRepair::Terminated => {
+                warn!(
+                    "the last record of {} has no line terminator",
+                    path.display()
+                );
+            }
+            TailRepair::Truncated => {
+                warn!(
+                    "dropped an incomplete trailing record from {}",
+                    path.display()
+                );
             }
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("failed to open the journal {}", path.display()))?;
-        if tail == JournalTail::Unterminated {
-            // Without the terminator the next append would share a line with
-            // this record and both would be unreadable on the next boot.
-            file.write_all(b"\n")
-                .and_then(|()| file.sync_data())
-                .with_context(|| {
-                    format!(
-                        "failed to terminate the last journal record in {}",
-                        path.display()
-                    )
-                })?;
-        }
         Ok(Self {
-            path,
-            file,
+            journal,
             entries,
             slots,
         })
@@ -236,7 +231,7 @@ impl Journal {
     /// Location of the journal file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.journal.path()
     }
 
     /// Number of journaled requests currently held in memory.
@@ -318,136 +313,15 @@ impl Journal {
     /// in-memory view. A failed append leaves memory untouched, so the caller
     /// answers ambiguously instead of diverging from the disk.
     fn append(&mut self, record: JournalRecord) -> Result<()> {
-        let mut line =
-            serde_json::to_vec(&record).context("failed to encode an operation journal record")?;
-        line.push(b'\n');
-        self.file
-            .write_all(&line)
-            .with_context(|| format!("failed to append to the journal {}", self.path.display()))?;
-        self.file
-            .flush()
-            .with_context(|| format!("failed to flush the journal {}", self.path.display()))?;
-        self.file.sync_data().with_context(|| {
+        self.journal.append(&record).with_context(|| {
             format!(
-                "failed to fsync the journal {} (durability is required for anti-double-sign)",
-                self.path.display()
+                "failed to append to the journal {} (durability is required for anti-double-sign)",
+                self.journal.path().display()
             )
         })?;
         apply_record(&mut self.entries, &mut self.slots, record);
         Ok(())
     }
-}
-
-struct ReplayedJournal {
-    entries: BTreeMap<String, JournalEntry>,
-    slots: BTreeMap<ConsensusSlot, String>,
-    tail: JournalTail,
-}
-
-/// State of the end of the journal file after a replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JournalTail {
-    /// The file is empty or ends with a terminated record.
-    Clean,
-    /// The last record is complete but its line terminator is missing.
-    Unterminated,
-    /// An incomplete record follows the first `valid_length` bytes.
-    Torn { valid_length: u64 },
-}
-
-/// Cuts a torn trailing record off the journal and forces the cut to disk.
-///
-/// `valid_length` is the start of the torn record, so every byte that is kept
-/// belongs to a complete, terminated record.
-fn drop_torn_tail(path: &Path, replayed_length: u64, valid_length: u64) -> Result<()> {
-    let context = || {
-        format!(
-            "failed to drop the incomplete trailing journal record in {}",
-            path.display()
-        )
-    };
-    // The append handle cannot do this: on Windows `append` grants no right
-    // to change the file length.
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .with_context(context)?;
-    let current_length = file.metadata().with_context(context)?.len();
-    if current_length != replayed_length {
-        bail!(
-            "the journal {} changed while it was being replayed ({replayed_length} bytes read, \
-             {current_length} bytes on disk); refusing to truncate it",
-            path.display()
-        );
-    }
-    file.set_len(valid_length).with_context(context)?;
-    file.sync_all().with_context(context)?;
-    Ok(())
-}
-
-/// Replays the journal, tolerating (and truncating) only a torn trailing
-/// record.
-fn replay(data: &[u8], path: &Path) -> Result<ReplayedJournal> {
-    let mut entries = BTreeMap::new();
-    let mut slots = BTreeMap::new();
-    let mut tail = JournalTail::Clean;
-    let total = data.len();
-    let mut offset = 0usize;
-    while offset < total {
-        let remaining = &data[offset..];
-        let (line, next, terminated) = match remaining.iter().position(|byte| *byte == b'\n') {
-            Some(index) => (&remaining[..index], offset + index + 1, true),
-            None => (remaining, total, false),
-        };
-        let start = offset;
-        offset = next;
-        let Ok(text) = std::str::from_utf8(line) else {
-            bail!(
-                "the journal {} is corrupted at byte {start}: not valid UTF-8",
-                path.display()
-            );
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<JournalRecord>(text) {
-            Ok(record) => {
-                apply_record(&mut entries, &mut slots, record);
-                if !terminated {
-                    warn!(
-                        "the last record at byte {start} of {} has no line terminator",
-                        path.display()
-                    );
-                    tail = JournalTail::Unterminated;
-                }
-            }
-            Err(error) => {
-                if !data[next..].iter().all(u8::is_ascii_whitespace) {
-                    bail!(
-                        "the journal {} is corrupted at byte {start}: {error}",
-                        path.display()
-                    );
-                }
-                warn!(
-                    "dropping an incomplete trailing record at byte {start} of {}",
-                    path.display()
-                );
-                return Ok(ReplayedJournal {
-                    entries,
-                    slots,
-                    tail: JournalTail::Torn {
-                        valid_length: start as u64,
-                    },
-                });
-            }
-        }
-    }
-    Ok(ReplayedJournal {
-        entries,
-        slots,
-        tail,
-    })
 }
 
 /// Applies one record to the in-memory view. The first request to claim a

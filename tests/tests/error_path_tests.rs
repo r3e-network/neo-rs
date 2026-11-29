@@ -227,12 +227,12 @@ fn test_network_error_retryability() {
 #[test]
 fn test_cryptographic_error_types() {
     let errors = vec![
-        CoreError::invalid_private_key("invalid format"),
-        CoreError::invalid_nep2_key("bad encoding"),
-        CoreError::invalid_wif("checksum mismatch"),
-        CoreError::scrypt("key derivation failed"),
-        CoreError::aes("decryption failed"),
-        CoreError::invalid_password("wrong password"),
+        CoreError::cryptographic("invalid format"),
+        CoreError::cryptographic("bad encoding"),
+        CoreError::cryptographic("checksum mismatch"),
+        CoreError::cryptographic("key derivation failed"),
+        CoreError::cryptographic("decryption failed"),
+        CoreError::cryptographic("wrong password"),
     ];
 
     for error in errors {
@@ -281,7 +281,7 @@ fn test_already_exists_error() {
 fn test_validation_error_types() {
     let errors = vec![
         CoreError::validation_failed("invalid format"),
-        CoreError::validation("missing field"),
+        CoreError::validation_failed("missing field"),
         CoreError::invalid_operation("not allowed"),
     ];
 
@@ -300,8 +300,8 @@ fn test_execution_errors() {
     let native_error = CoreError::native_contract("contract error");
     assert_eq!(native_error.category(), "execution");
 
-    let runtime_error = CoreError::runtime_error("stack overflow");
-    assert_eq!(runtime_error.category(), "execution");
+    let runtime_failure = CoreError::native_contract("stack overflow");
+    assert_eq!(runtime_failure.category(), "execution");
 }
 
 // ============================================================================

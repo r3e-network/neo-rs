@@ -1,5 +1,6 @@
 use super::super::super::NeoFsAuth;
 use super::super::super::proto::neofs_v2;
+use neo_crypto::Hex;
 
 const NEOFS_SDK_VERSION_MAJOR: u32 = 2;
 const NEOFS_SDK_VERSION_MINOR: u32 = 11;
@@ -32,8 +33,7 @@ fn build_neofs_bearer_token(
     let Some(token) = token else {
         return Ok(None);
     };
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(strip_bearer_prefix(token))
+    let data = Base64::try_decode(strip_bearer_prefix(token))
         .map_err(|_| "invalid bearer token".to_string())?;
     if data.is_empty() {
         return Ok(None);
@@ -82,15 +82,13 @@ fn build_neofs_bearer_token(
 fn decode_neofs_signature_bytes(value: &str) -> Result<Vec<u8>, String> {
     let trimmed = value.trim();
     let normalized = normalize_neofs_hex_header(trimmed);
-    if let Ok(decoded) = hex::decode(&normalized) {
+    if let Ok(decoded) = Hex::try_decode(&normalized) {
         return Ok(decoded);
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
-        .map_err(|_| "invalid neofs signature".to_string())
+    Base64::try_decode(trimmed).map_err(|_| "invalid neofs signature".to_string())
 }
 
 use super::super::super::auth::strip_bearer_prefix;
 use super::super::super::json::normalize_neofs_hex_header;
-use base64::Engine as _;
+use neo_crypto::Base64;
 use prost::Message;

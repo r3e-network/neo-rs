@@ -1,12 +1,11 @@
 use super::super::helpers::{pop_integer, pop_item};
 use super::super::opcodes::*;
-use super::super::runtime_types::{CompoundIds, StackValue, propagate_update, to_abi_value};
-use super::super::state::remember_consumed_mutation;
+use super::super::runtime_types::{CompoundIds, StackValue, to_abi_value};
+use super::super::state::commit_collection_update;
 use super::control::Dispatch;
 use crate::semantics::{collections as collection_rules, splice as splice_rules};
 use alloc::{format, string::String, vec::Vec};
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn execute(
     opcode: u8,
@@ -68,8 +67,14 @@ pub(super) fn execute(
             };
             splice_rules::memcpy_bytes(&mut dst_bytes, di, &to_abi_value(&src_item), si, count)?;
             let updated = StackValue::Buffer(dst_id, dst_bytes);
-            remember_consumed_mutation(consumed_mutations, &updated);
-            propagate_update(&updated, stack, locals, args, static_fields, None)?;
+            commit_collection_update(
+                &updated,
+                stack,
+                locals,
+                args,
+                static_fields,
+                consumed_mutations,
+            )?;
         }
         _ => unreachable!("opcode routed to byte_ops: 0x{opcode:02x}"),
     }

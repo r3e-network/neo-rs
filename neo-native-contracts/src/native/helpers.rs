@@ -7,6 +7,7 @@ use super::NeoToken;
 use neo_crypto::ECPoint;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
+use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::contract::Contract;
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_storage::persistence::PersistenceDataCache;
@@ -59,6 +60,23 @@ pub(crate) fn serialize_stack_value_native(value: &StackValue) -> CoreResult<Vec
         .map_err(CoreError::native_contract)
 }
 
+/// Decodes a stored `Any`-typed payload back to the StackItem it was serialized
+/// from, using default engine limits. An empty payload is `null`; undecodable
+/// bytes are kept as a byte string.
+///
+/// C# parity for NEP-17 transfer `data`: `Contract.CallNative` serialized the
+/// original StackItem through `BinarySerializer`, so it is deserialized back and
+/// the queued `onNEP17Payment` receives the same StackItem type as in C# (e.g.
+/// `Integer(90)`, not a ByteString of the 3 serialized bytes).
+pub(crate) fn stack_item_from_payload(data: &[u8]) -> StackItem {
+    use neo_vm::ExecutionEngineLimits;
+    if data.is_empty() {
+        return StackItem::null();
+    }
+    BinarySerializer::deserialize(data, &ExecutionEngineLimits::default(), None)
+        .unwrap_or_else(|_| StackItem::from_byte_string(data.to_vec()))
+}
+
 /// Encodes an integer the way the native contracts store and return it.
 ///
 /// The encoding is little-endian two's-complement, with zero normalized to a
@@ -74,6 +92,12 @@ pub(crate) fn encode_bigint(value: &BigInt) -> Vec<u8> {
         bytes.push(0);
     }
     bytes
+}
+
+/// Decodes an integer stored the way [`encode_bigint`] writes it:
+/// little-endian two's-complement bytes as read back from storage.
+pub(crate) fn decode_bigint(bytes: &[u8]) -> BigInt {
+    BigInt::from_signed_bytes_le(bytes)
 }
 
 /// Facade exposing helper methods with the same names/semantics used by the C# port
@@ -121,6 +145,41 @@ impl NativeHelpers {
         let len = committee.len();
         let m = len.saturating_sub((len.saturating_sub(1)) / 2);
         Contract::create_multi_sig_contract(m, &committee).script_hash()
+    }
+
+    /// Fails, naming `method`, unless the current committee multi-signature
+    /// account witnesses the call.
+    pub fn require_committee_witness(engine: &ApplicationEngine, method: &str) -> CoreResult<()> {
+        let snapshot = engine.snapshot_cache();
+        let committee_address =
+            Self::committee_address(engine.protocol_settings(), Some(snapshot.as_ref()));
+        if !engine.check_witness_hash(&committee_address)? {
+            return Err(CoreError::native_contract(format!(
+                "{method} requires committee witness"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Calls `method` of `contract` on behalf of `caller`, as a native contract
+    /// does, and runs the callee to completion.
+    pub fn call_contract_method(
+        engine: &mut ApplicationEngine,
+        caller: &UInt160,
+        contract: &UInt160,
+        method: &str,
+        args: Vec<StackItem>,
+    ) -> CoreResult<()> {
+        let original_depth = engine.invocation_stack().len();
+        engine.call_from_native_contract_dynamic(caller, contract, method, args)?;
+        if engine.execute_until_invocation_stack_depth(original_depth) == neo_vm::VmState::FAULT {
+            let message = engine
+                .fault_exception()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("VM execution faulted during {method}"));
+            return Err(CoreError::invalid_operation(message));
+        }
+        Ok(())
     }
 
     /// Gets the supplied composition's current height, or zero without a provider.

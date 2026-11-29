@@ -65,7 +65,7 @@ use std::time::Duration;
 
 // Use extracted modules
 use super::actors::TransactionRouterHandle;
-use super::context::NeoSystemContext;
+use super::context::{NeoSystemContext, RECENT_REJECTS_CAPACITY};
 use super::helpers::{hydration_error, initialise_plugins, to_core_error};
 use super::mempool::attach_mempool_callbacks;
 use super::registry::ServiceRegistry;
@@ -80,6 +80,7 @@ use crate::mempool::MemoryPool;
 use crate::network::p2p::{LocalNode, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts};
 use crate::services::StateStoreService as StateStore;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService, SystemContext};
+use neo_io_crate::HashSetCache;
 use neo_ledger::{HeaderCache, LedgerContext};
 use neo_native_contracts::PolicyContract;
 use neo_native_contracts::ledger_contract::LedgerContract;
@@ -539,6 +540,7 @@ impl NeoSystem {
             state_service_enabled,
             state_store: state_store.clone(),
             memory_pool: memory_pool.clone(),
+            recent_rejects: Mutex::new(HashSetCache::new(RECENT_REJECTS_CAPACITY)),
             header_cache: header_cache.clone(),
             local_node_state: local_node_state.clone(),
             relay_cache: relay_cache.clone(),
@@ -629,6 +631,10 @@ impl NeoSystem {
 
     /// Persists the canonical genesis block when the ledger does not already
     /// contain it. Committing handlers registered before this call observe genesis.
+    ///
+    /// A store whose block 0 is not this network's genesis block is refused:
+    /// the configured genesis is absent from it, and persisting it would replace
+    /// the block every other block builds on.
     pub fn persist_genesis_if_absent(&self) -> CoreResult<()> {
         let mut genesis_payload = neo_ledger::create_genesis_block(self.settings());
         let genesis_hash = genesis_payload.hash();
@@ -636,6 +642,15 @@ impl NeoSystem {
         let snapshot = store.snapshot();
         let store_cache = StoreCache::new_from_snapshot(snapshot);
         let ledger_contract = LedgerContract::new();
+        if let Some(first) = ledger_contract
+            .get_block_hash_by_index(&store_cache, 0)
+            .map_err(|e| CoreError::invalid_operation(e.to_string()))?
+            && first != genesis_hash
+        {
+            return Err(CoreError::invalid_operation(format!(
+                "the store holds block 0 with hash {first} instead of this network's genesis block {genesis_hash}: it belongs to another network, and its genesis block was not replaced"
+            )));
+        }
         if !ledger_contract.contains_block(&store_cache, &genesis_hash) {
             tracing::info!(target: "neo", "persisting genesis block to initialize state");
             self.persist_block((*self.genesis_block).clone())

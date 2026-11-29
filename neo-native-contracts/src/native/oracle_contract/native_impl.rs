@@ -21,13 +21,12 @@ use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::impl_native_contract;
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_storage::StorageItem;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
 use num_bigint::BigInt;
 
 impl NativeContract for OracleContract {
-    impl_native_contract!(hash, "OracleContract", methods);
+    impl_native_contract!(hash, "OracleContract", methods, events = event_descriptors);
 
     fn id(&self) -> i32 {
         self.id
@@ -59,14 +58,6 @@ impl NativeContract for OracleContract {
         }
 
         Ok(())
-    }
-
-    fn events(
-        &self,
-        _settings: &ProtocolSettings,
-        _block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors()
     }
 
     fn post_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {

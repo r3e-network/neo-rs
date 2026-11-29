@@ -1,6 +1,7 @@
 use super::*;
 
 use super::evidence::{ExecutionRepetition, ValidationFailure};
+use crate::admission::SenderBurstDetector;
 #[doc(hidden)]
 #[derive(Default)]
 pub struct WorkerState {
@@ -24,6 +25,13 @@ pub struct RuntimeInner {
     pub(super) execution_repetitions: Mutex<BTreeMap<String, ExecutionRepetition>>,
     pub(super) validation_failures: Mutex<BTreeMap<String, ValidationFailure>>,
     pub evidence_sequence: AtomicU64,
+    pub admission_failures_observed: AtomicU64,
+    pub sender_bursts_detected: AtomicU64,
+    pub quarantine_expiries_audited: AtomicU64,
+    /// Feed of the fixed sender admission-burst rule, fed from the mempool lock.
+    pub(super) sender_bursts: Mutex<SenderBurstDetector>,
+    /// Bounded hand-off of one burst from the admission tap to the worker.
+    pub(super) admission_burst_ingress: mpsc::Sender<(SenderBurst, u64)>,
     pub probe_candidates: AtomicU64,
     pub probe_submission_attempts: AtomicU64,
     pub probe_submission_failures: AtomicU64,
@@ -40,6 +48,8 @@ pub struct RuntimeInner {
     pub observed_peer_height: AtomicU64,
     pub peer_observed_at_unix_ms: AtomicU64,
     pub sampling_interval_ms: AtomicU64,
+    /// Configured base interval `IncreaseSampling` departs from.
+    pub base_sampling_interval_ms: u64,
     pub sampling_changed: Notify,
     /// Whether an enabled runtime also started with a configured model
     /// provider. Purely informational for operator status reporting; the
@@ -107,6 +117,8 @@ pub enum WorkerInput {
     Evidence(EvidenceRecord),
     Execution(ExecutionObservation),
     ProbeCompletion(ProbeCompletion),
+    /// A sender reached the admission-burst threshold at the given time.
+    AdmissionBurst(SenderBurst, u64),
 }
 
 #[doc(hidden)]
@@ -162,6 +174,8 @@ impl AiAgentRuntime {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let (execution_ingress, execution_receiver) = mpsc::channel(queue_capacity);
         let (probe_completion_sender, probe_completion_receiver) = mpsc::channel(queue_capacity);
+        let (admission_burst_ingress, admission_burst_receiver) =
+            mpsc::channel(super::admission::ADMISSION_BURST_QUEUE_CAPACITY);
         // An explicitly requested probe must validate and start, or initialization
         // fails with the exact reason. It is never silently degraded.
         let probe = if config.enabled {
@@ -180,9 +194,18 @@ impl AiAgentRuntime {
         let model_provider = Arc::new(model_provider);
         let initial_height = u64::from(host.chain.current_block_index());
         let initialized_at = unix_time_ms();
+        // A disabled runtime keeps the rule off even when the section names a threshold.
+        let sender_burst_threshold = if config.enabled {
+            config.sender_burst_threshold
+        } else {
+            0
+        };
+        let sender_bursts =
+            SenderBurstDetector::new(config.sender_burst_window_ms, sender_burst_threshold);
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 sampling_interval_ms: AtomicU64::new(section.sampling_interval_ms),
+                base_sampling_interval_ms: section.sampling_interval_ms,
                 model_provider_configured: config.enabled && section.model_provider.is_some(),
                 config,
                 host,
@@ -199,6 +222,11 @@ impl AiAgentRuntime {
                 execution_repetitions: Mutex::new(BTreeMap::new()),
                 validation_failures: Mutex::new(BTreeMap::new()),
                 evidence_sequence: AtomicU64::new(0),
+                admission_failures_observed: AtomicU64::new(0),
+                sender_bursts_detected: AtomicU64::new(0),
+                quarantine_expiries_audited: AtomicU64::new(0),
+                sender_bursts: Mutex::new(sender_bursts),
+                admission_burst_ingress,
                 probe_candidates: AtomicU64::new(0),
                 probe_submission_attempts: AtomicU64::new(0),
                 probe_submission_failures: AtomicU64::new(0),
@@ -219,10 +247,14 @@ impl AiAgentRuntime {
         };
         if runtime.inner.config.enabled {
             runtime.install_execution_sink()?;
+            if sender_burst_threshold > 0 {
+                runtime.install_admission_tap();
+            }
             runtime.start_worker_supervisor(
                 evidence_receiver,
                 execution_receiver,
                 probe_completions,
+                admission_burst_receiver,
                 model_provider,
             )?;
             runtime.start_sampler();
@@ -311,15 +343,29 @@ impl AiAgentRuntime {
         if !self.inner.config.enabled {
             return EvidenceSubmitResult::Disabled;
         }
+        self.observation_record(kind, source, observed_height, unix_time_ms(), fields)
+            .map_or(EvidenceSubmitResult::Invalid, |record| {
+                self.try_submit_record(record)
+            })
+    }
+
+    /// Builds one local observation record from `fields`, bound to the current
+    /// chain tip.
+    pub(super) fn observation_record(
+        &self,
+        kind: EvidenceKind,
+        source: EvidenceSource,
+        observed_height: u32,
+        observed_at: u64,
+        fields: BTreeMap<String, Value>,
+    ) -> Option<EvidenceRecord> {
         let sequence = self.inner.evidence_sequence.fetch_add(1, Ordering::Relaxed);
         let id = format!("node:{observed_height}:{sequence}");
         let transaction_hash = fields
             .get("transaction_hash")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let Ok(item) = EvidenceItem::new(id, kind, source, observed_height, fields) else {
-            return EvidenceSubmitResult::Invalid;
-        };
+        let item = EvidenceItem::new(id, kind, source, observed_height, fields).ok()?;
         let tip_height = self.inner.host.chain.current_block_index();
         let tip_hash = self
             .inner
@@ -327,18 +373,16 @@ impl AiAgentRuntime {
             .chain
             .block_hash_at(tip_height)
             .map(|hash| hash.display);
-        let Ok(record) = EvidenceRecord::new_with_context(
+        EvidenceRecord::new_with_context(
             item,
             EvidenceAuthority::Observation,
-            unix_time_ms(),
+            observed_at,
             transaction_hash,
             tip_height,
             tip_hash,
             self.inner.config.rule_version.clone(),
-        ) else {
-            return EvidenceSubmitResult::Invalid;
-        };
-        self.try_submit_record(record)
+        )
+        .ok()
     }
 
     #[doc(hidden)]

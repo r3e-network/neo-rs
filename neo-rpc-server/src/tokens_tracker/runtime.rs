@@ -113,20 +113,37 @@ impl TokensTracker {
             .apply(|| self.disabled.store(true, Ordering::Relaxed))
     }
 
-    fn run_tracker_action<F>(&self, tracker: &str, action: &str, f: F) -> bool
-    where
-        F: FnOnce(),
-    {
-        match panic::catch_unwind(AssertUnwindSafe(f)) {
-            Ok(()) => true,
-            Err(payload) => self.handle_panic(tracker, action, payload),
+    /// The committing system when it runs the tracked network and the tracker is enabled.
+    fn active_system<'a>(&self, system: &'a dyn Any) -> Option<&'a NeoSystem> {
+        let system = system.downcast_ref::<NeoSystem>()?;
+        (system.settings().network == self.settings.network
+            && !self.disabled.load(Ordering::Relaxed))
+        .then_some(system)
+    }
+
+    /// Runs `step` on every tracker, in order, until one step fails under the
+    /// exception policy. `step` receives the tracker's name for reporting.
+    fn for_each_tracker(&self, mut step: impl FnMut(&str, &mut dyn Tracker) -> bool) {
+        let mut trackers = self.trackers.write();
+        for tracker in trackers.iter_mut() {
+            if self.disabled.load(Ordering::Relaxed) {
+                break;
+            }
+            let track_name = tracker.track_name().to_string();
+            if !step(&track_name, tracker.as_mut()) {
+                break;
+            }
         }
     }
 
-    fn run_tracker_result_action<F>(&self, tracker: &str, action: &str, f: F) -> bool
-    where
-        F: FnOnce() -> Result<(), String>,
-    {
+    /// Runs `f` under the exception policy, reporting a panic, an error or a
+    /// policy verdict as a tracker failure; returns whether to carry on.
+    fn run_tracker_step(
+        &self,
+        tracker: &str,
+        action: &str,
+        f: impl FnOnce() -> Result<(), String>,
+    ) -> bool {
         match panic::catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(())) => true,
             Ok(Err(err)) => self.handle_error(tracker, action, err),
@@ -143,58 +160,31 @@ impl CommittingHandler for TokensTracker {
         snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
     ) {
-        let Some(system) = system.downcast_ref::<NeoSystem>() else {
-            return;
-        };
-        if system.settings().network != self.settings.network {
+        if self.active_system(system).is_none() {
             return;
         }
 
-        if self.disabled.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let mut trackers = self.trackers.write();
-        for tracker in trackers.iter_mut() {
-            if self.disabled.load(Ordering::Relaxed) {
-                break;
-            }
-            let track_name = tracker.track_name().to_string();
-            if !self.run_tracker_action(&track_name, "reset_batch", || tracker.reset_batch()) {
-                break;
-            }
-            if !self.run_tracker_action(&track_name, "on_persist", || {
-                tracker.on_persist(system, block, snapshot, application_executed_list);
-            }) {
-                break;
-            }
-        }
+        self.for_each_tracker(|track_name, tracker| {
+            self.run_tracker_step(track_name, "reset_batch", || {
+                tracker.reset_batch();
+                Ok(())
+            }) && self.run_tracker_step(track_name, "on_persist", || {
+                tracker.on_persist(block, snapshot, application_executed_list);
+                Ok(())
+            })
+        });
     }
 }
 
 impl CommittedHandler for TokensTracker {
     fn blockchain_committed_handler(&self, system: &dyn Any, _block: &Block) {
-        let Some(system) = system.downcast_ref::<NeoSystem>() else {
-            return;
-        };
-        if system.settings().network != self.settings.network {
+        if self.active_system(system).is_none() {
             return;
         }
 
-        if self.disabled.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let mut trackers = self.trackers.write();
-        for tracker in trackers.iter_mut() {
-            if self.disabled.load(Ordering::Relaxed) {
-                break;
-            }
-            let track_name = tracker.track_name().to_string();
-            if !self.run_tracker_result_action(&track_name, "commit", || tracker.commit()) {
-                break;
-            }
-        }
+        self.for_each_tracker(|track_name, tracker| {
+            self.run_tracker_step(track_name, "commit", || tracker.commit())
+        });
     }
 }
 
@@ -218,7 +208,7 @@ mod tests {
     fn result_action_disables_tracker_when_commit_error_stops_plugin() {
         let tracker = tracker_with_policy(UnhandledExceptionPolicy::StopPlugin);
 
-        let should_continue = tracker.run_tracker_result_action("test", "commit", || {
+        let should_continue = tracker.run_tracker_step("test", "commit", || {
             Err("injected commit failure".to_string())
         });
 
@@ -230,7 +220,7 @@ mod tests {
     fn result_action_keeps_tracker_enabled_when_commit_error_continues() {
         let tracker = tracker_with_policy(UnhandledExceptionPolicy::Continue);
 
-        let should_continue = tracker.run_tracker_result_action("test", "commit", || {
+        let should_continue = tracker.run_tracker_step("test", "commit", || {
             Err("injected commit failure".to_string())
         });
 

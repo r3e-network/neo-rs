@@ -2,16 +2,13 @@
 use super::*;
 use crate::iterators::IteratorInterop;
 use neo_primitives::constants::{MAX_STORAGE_KEY_SIZE, MAX_STORAGE_VALUE_SIZE};
-use std::sync::OnceLock;
 
 fn trace_storage_get() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_TRACE_STORAGE_GET").is_some())
+    neo_primitives::process_switch!("NEO_TRACE_STORAGE_GET")
 }
 
 fn trace_storage_put() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_TRACE_STORAGE_PUT").is_some())
+    neo_primitives::process_switch!("NEO_TRACE_STORAGE_PUT")
 }
 impl ApplicationEngine {
     /// Gets storage context for reading
@@ -158,16 +155,15 @@ impl ApplicationEngine {
         self.storage_find_with_start(context, prefix, start, options)
     }
 }
-fn map_storage_error(service: &str, error: String) -> VmError {
-    VmError::InteropService {
-        service: service.to_string(),
-        error,
-    }
+/// Pops a storage context argument of a storage syscall.
+fn pop_storage_context(app: &mut ApplicationEngine, service: &str) -> VmResult<StorageContext> {
+    let item = app.pop().map_err(|e| interop_service_error(service, e))?;
+    StorageContext::from_stack_item(&item).map_err(|e| interop_service_error(service, e))
 }
 fn pop_storage_bytes(app: &mut ApplicationEngine, service: &str, label: &str) -> VmResult<Vec<u8>> {
-    let item = app.pop().map_err(|e| map_storage_error(service, e))?;
+    let item = app.pop().map_err(|e| interop_service_error(service, e))?;
     item.as_bytes().map_err(|error| {
-        map_storage_error(
+        interop_service_error(
             service,
             format!(
                 "Storage {label} conversion failed for {:?}: {error}",

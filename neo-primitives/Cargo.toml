@@ -23,6 +23,9 @@ bitflags = { workspace = true }
 hex = { workspace = true }
 bs58 = { workspace = true }
 
+# Secure randomness (single workspace owner: `random` module)
+rand = { workspace = true }
+
 # Hashing (for address computation)
 sha2 = { workspace = true }
 ripemd = { workspace = true }
@@ -47,6 +50,7 @@ parking_lot = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 default = []

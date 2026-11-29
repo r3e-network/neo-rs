@@ -336,6 +336,13 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'
 const safeUrl = (u) => { try { const p = new URL(String(u == null ? '' : u), location.href); return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : ''; } catch (e) { return ''; } };
 const fmtInt = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));
 const fmtGb = (g) => g == null ? '—' : (g >= 100 ? Math.round(g) + ' GiB' : g.toFixed(1) + ' GiB');
+const fmtBytes = (b) => {
+  if (b == null) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = Number(b), u = 0;
+  while (v >= 1024 && u + 1 < units.length) { v /= 1024; u++; }
+  return u === 0 ? `${b} B` : `${v.toFixed(1)} ${units[u]}`;
+};
 function fmtUptime(s) {
   if (s == null) return '—';
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -375,6 +382,7 @@ const S = {
   peers: null,
   peerSort: { key: 'last_block_index', dir: -1 },
   peerQuery: '',
+  banForm: { ip: '', secs: '86400', reason: '' },
   config: null,
   configChanges: new Map(),  /* "table.key" -> new value (raw JSON value) */
   configRaw: false,
@@ -386,6 +394,7 @@ const S = {
   roles: null, monitoring: null,
   aiAgent: null, aiDiag: null,
   backup: null,
+  storage: null,
 };
 
 async function api(path, opts) {
@@ -471,7 +480,17 @@ document.addEventListener('click', (e) => {
   if (copy) { copyText(copy.dataset.copy, e); return; }
   const revert = e.target.closest('[data-revert-section]');
   if (revert) configRevert(revert.dataset.revertSection, revert.dataset.revertKey);
+  const ban = e.target.closest('[data-ban]');
+  if (ban && window.confirm('Ban ' + ban.dataset.ban + ' for 24 hours?')) setBan(ban.dataset.ban, 'add', {});
+  const unban = e.target.closest('[data-unban]');
+  if (unban) setBan(unban.dataset.unban, 'remove', {});
 });
+function onBanField(e) {
+  const el = e.target.closest('[data-ban-field]');
+  if (el) S.banForm[el.dataset.banField] = el.value;
+}
+document.addEventListener('input', onBanField);
+document.addEventListener('change', onBanField);
 function onConfigField(e) {
   const el = e.target.closest('[data-cfg-section]');
   if (el) configField(el.dataset.cfgSection, el.dataset.cfgKey, el.id);
@@ -574,6 +593,9 @@ async function refresh() {
     if (S.tab === 'overview') {
       S.roles = S.roles || await api('/api/roles').catch(() => null);
       S.backup = await api('/api/backup').catch(() => null);
+      // The report carries every table: it is fetched until the first result
+      // and while a measurement runs, not on every tick.
+      if (!S.storage || S.storage.state === 'running') S.storage = await api('/api/storage').catch(() => null);
       renderOverview();
     }
     if (S.tab === 'peers') await refreshPeers();
@@ -674,12 +696,19 @@ function renderOverview() {
           ${roleChipsRow()}
         </dl>
       </div>
-    </div>`;
+    </div>
+    ${storageCard()}`;
 }
 
 /* ============================ peers ============================ */
 async function refreshPeers() {
-  try { S.peers = await api('/api/peers'); renderPeers(); }
+  try {
+    S.peers = await api('/api/peers');
+    // Re-rendering replaces the form fields: keep the one the operator is in.
+    const active = document.activeElement;
+    if (active && $('#view').contains(active) && /^(INPUT|SELECT)$/.test(active.tagName)) return;
+    renderPeers();
+  }
   catch (e) { if (e.message !== 'unauthorized') toast('peers unavailable: ' + e.message, 'err'); }
 }
 function renderPeers() {
@@ -689,6 +718,7 @@ function renderPeers() {
     return;
   }
   const peers = data.peers || [];
+  const banned = data.banned || [];
   const now = Math.floor(Date.now() / 1000);
   const localH = S.overview ? S.overview.snapshot.block_height : 0;
   const maxH = peers.reduce((m, p) => Math.max(m, p.last_block_index), 0);
@@ -706,11 +736,13 @@ function renderPeers() {
     ['address', 'Address', true], ['listen_port', 'Listen', true], ['version', 'Version', true],
     ['services', 'Services', false], ['last_block_index', 'Height', true], ['lag', 'Lag', true], ['last_seen_unix', 'Seen', true],
   ];
+  const form = S.banForm;
   $('#view').innerHTML = `
     <div class="grid stats">
       ${tile('Connected peers', fmtInt(peers.length), peers.length > 0 ? 'ok' : 'warn')}
       ${tile('Highest peer height', fmtInt(maxH), maxH > localH ? 'warn' : 'ok', 'local ' + fmtInt(localH))}
       ${tile('Average peer height', fmtInt(avgH), '', 'spread ' + fmtInt(maxH - (peers.length ? Math.min(...peers.map((p) => p.last_block_index)) : 0)))}
+      ${tile('Banned addresses', fmtInt(banned.length), '', 'connections refused until the term ends')}
     </div>
     <div class="card">
       <div class="toolbar">
@@ -718,6 +750,7 @@ function renderPeers() {
       </div>
       ${peers.length ? `<div class="tbl-scroll"><table class="tbl"><thead><tr>
         ${cols.map(([k, label, sortable]) => `<th class="${sortable ? 'sortable' : ''}" data-k="${k}">${label}${S.peerSort.key === k ? (S.peerSort.dir === 1 ? ' ↑' : ' ↓') : ''}</th>`).join('')}
+        <th></th>
       </tr></thead><tbody>
         ${rows.map((p) => {
           const lag = p.lag;
@@ -729,10 +762,34 @@ function renderPeers() {
             <td class="mono">${fmtInt(p.last_block_index)}</td>
             <td class="mono ${lag > 0 ? 'muted' : 'dim'}">${lag > 0 ? '+' + fmtInt(lag) : '0'}</td>
             <td class="mono dim">${ago(p.last_seen_unix, now)}</td>
+            <td><button class="btn sm ghost" data-ban="${esc(hostOf(p.address))}" title="Ban this address for 24 hours">ban</button></td>
           </tr>`;
         }).join('')}
       </tbody></table></div>`
       : '<div class="empty">' + ICONS.peers + '<p>no peers connected — the node may still be dialing seeds</p></div>'}
+    </div>
+    <div class="card">
+      <h2>${ICONS.shield} Banned addresses</h2>
+      <div class="toolbar">
+        <div class="grow"><input type="text" id="ban-ip" data-ban-field="ip" placeholder="IP address to ban, e.g. 203.0.113.7" value="${esc(form.ip)}"></div>
+        <select id="ban-secs" data-ban-field="secs">
+          ${BAN_TERMS.map(([secs, label]) => `<option value="${secs}"${String(secs) === form.secs ? ' selected' : ''}>${label}</option>`).join('')}
+        </select>
+        <div class="grow"><input type="text" id="ban-reason" data-ban-field="reason" placeholder="reason (optional)" value="${esc(form.reason)}"></div>
+        <button class="btn danger" id="ban-add" onclick="banFromForm()">ban</button>
+      </div>
+      ${banned.length ? `<div class="tbl-scroll"><table class="tbl"><thead><tr>
+        <th>Address</th><th>Reason</th><th>Issued</th><th>Ends</th><th></th>
+      </tr></thead><tbody>
+        ${banned.map((b) => `<tr>
+          <td class="mono copy" title="copy" data-copy="${esc(b.address)}">${esc(b.address)}</td>
+          <td>${esc(b.reason)}</td>
+          <td class="mono dim">${ago(b.banned_at_unix, now)}</td>
+          <td class="mono dim">${b.expires_at_unix > now ? 'in ' + fmtUptime(b.expires_at_unix - now) : 'expiring'}</td>
+          <td><button class="btn sm ghost" data-unban="${esc(b.address)}">unban</button></td>
+        </tr>`).join('')}
+      </tbody></table></div>`
+      : '<div class="empty">' + ICONS.shield + '<p>no addresses are banned — bans the node issues itself and bans added here are both listed</p></div>'}
     </div>`;
   const qEl = $('#peer-q');
   if (qEl) qEl.oninput = () => { S.peerQuery = qEl.value; renderPeers(); };
@@ -741,6 +798,33 @@ function renderPeers() {
     if (S.peerSort.key === k) S.peerSort.dir *= -1; else { S.peerSort.key = k; S.peerSort.dir = 1; }
     renderPeers();
   });
+}
+/* ============================ peer bans ============================ */
+const BAN_TERMS = [[3600, '1 hour'], [86400, '24 hours'], [604800, '7 days'], [2592000, '30 days']];
+/* The IP of a peer endpoint, for IPv4 and bracketed IPv6 alike. */
+function hostOf(address) {
+  return address.startsWith('[') ? address.slice(1, address.indexOf(']')) : address.replace(/:\d+$/, '');
+}
+/* One call for both directions of Bitcoin Core's `setban`: `command` is
+   'add' or 'remove'. Resolves true when the node accepted it. */
+async function setBan(ip, command, extra) {
+  try {
+    const data = await apiPost('/api/peers/setban', Object.assign({ ip, command }, extra || {}));
+    if (S.peers) S.peers.banned = (data && data.banned) || [];
+    toast(command === 'add' ? ip + ' banned' : ip + ' unbanned', 'ok');
+    return true;
+  } catch (e) {
+    toast('ban refused: ' + e.message, 'err');
+    return false;
+  } finally {
+    if (S.peers) renderPeers();
+  }
+}
+async function banFromForm() {
+  const ip = S.banForm.ip.trim();
+  if (!ip) { toast('enter an IP address to ban', 'err'); return; }
+  const ok = await setBan(ip, 'add', { bantime: Number(S.banForm.secs), reason: S.banForm.reason.trim() });
+  if (ok) { S.banForm.ip = ''; S.banForm.reason = ''; renderPeers(); }
 }
 /* ============================ modal ============================ */
 function openModal(html) {
@@ -1778,6 +1862,48 @@ async function startBackup() {
     toast('storage backup started', 'ok');
   } catch (e) {
     toast('backup refused: ' + e.message, 'err');
+  }
+  renderOverview();
+}
+
+/* ============================ store sizes ============================ */
+const STORE_SHOWN_TABLES = 12;
+function storageTables(store) {
+  const total = store.bytes || 0;
+  const shown = store.tables.slice(0, STORE_SHOWN_TABLES);
+  const rest = store.tables.slice(STORE_SHOWN_TABLES);
+  return `<div class="tbl-scroll"><table class="tbl"><thead><tr><th>Table</th><th>Key prefix</th><th>Entries</th><th>Size</th><th>Share</th></tr></thead><tbody>
+    ${shown.map((t) => `<tr><td>${esc(t.name)}</td><td class="mono dim">${esc(t.prefix)}</td><td>${fmtInt(t.entries)}</td><td>${fmtBytes(t.bytes)}</td><td>${total ? (100 * t.bytes / total).toFixed(1) : '0.0'}%</td></tr>`).join('')}
+    ${rest.length ? `<tr><td colspan="5" class="dim">${fmtInt(rest.length)} more tables, ${fmtBytes(rest.reduce((sum, t) => sum + t.bytes, 0))}</td></tr>` : ''}
+  </tbody></table></div>`;
+}
+function storageCard() {
+  const st = S.storage;
+  if (!st) return '';
+  // The job has the same states as the storage backup.
+  const state = BACKUP_STATES[st.state] || ['dim', st.state];
+  const running = st.state === 'running';
+  const parts = [];
+  if (st.started_at_unix && running) parts.push('started ' + ago(st.started_at_unix, S.overview && S.overview.server_time_unix));
+  if (st.elapsed_ms != null) parts.push(fmtMs(st.elapsed_ms));
+  if (st.error) parts.push(esc(st.error));
+  const stores = (st.stores || []).map((s) => `
+    <div style="margin-top:14px"><div class="mono" style="font-size:13px">${esc(s.name)} <span class="dim" style="font-size:12px">${esc(s.path)}</span></div>
+      <div class="muted" style="font-size:12px;margin:4px 0 8px">${fmtBytes(s.bytes)} of key and value data in ${fmtInt(s.entries)} entries${s.disk_bytes != null ? ' · ' + fmtBytes(s.disk_bytes) + ' on disk' : ''}</div>
+      ${s.tables.length ? storageTables(s) : '<div class="dim" style="font-size:12.5px">empty store</div>'}</div>`).join('');
+  return `<div class="card"><h2>${ICONS.metrics} Store sizes
+      <span class="right"><span class="badge ${state[0]}">${state[1]}</span>${parts.length ? ' <span class="muted">' + parts.join(' · ') + '</span>' : ''}
+      <button class="btn sm ghost" id="storage-now" onclick="measureStorage()"${running ? ' disabled' : ''}>${running ? 'measuring…' : 'measure now'}</button></span></h2>
+    ${st.state === 'idle' ? '<div class="empty"><p>Not measured in this session. Measuring reads every entry of every store once: seconds on a small node, minutes on a large one.</p></div>' : stores}
+  </div>`;
+}
+async function measureStorage() {
+  if (!window.confirm('Measure the stores? Every entry is read once; on a large node this takes minutes.')) return;
+  try {
+    S.storage = await apiPost('/api/storage/measure', {});
+    toast('store measurement started', 'ok');
+  } catch (e) {
+    toast('measurement refused: ' + e.message, 'err');
   }
   renderOverview();
 }

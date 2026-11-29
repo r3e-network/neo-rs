@@ -91,16 +91,6 @@ impl OracleContract {
         }
     }
 
-    /// Dispatches an Oracle native contract method invocation.
-    pub fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
-    }
-
     fn invoke_get_price(
         &self,
         engine: &mut ApplicationEngine,

@@ -2,9 +2,10 @@
 
 use crate::device::{HsmDeviceInfo, HsmDeviceType};
 use crate::error::{HsmError, HsmResult};
-use crate::signer::{HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key};
+use crate::signer::{
+    DeviceState, HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key,
+};
 use async_trait::async_trait;
-use parking_lot::RwLock;
 
 use hidapi::HidApi;
 
@@ -29,16 +30,10 @@ pub struct LedgerSigner {
     hid_api: HidApi,
     device_index: u32,
     timeout_ms: i32,
-    is_ready: RwLock<bool>,
-    is_locked: RwLock<bool>,
+    state: DeviceState,
 }
 
 impl LedgerSigner {
-    /// Creates a Ledger signer with a 30-second device timeout.
-    pub fn new(device_index: u32) -> HsmResult<Self> {
-        Self::new_with_timeout(device_index, 30_000)
-    }
-
     /// Creates a Ledger signer with an explicit device timeout.
     pub fn new_with_timeout(device_index: u32, timeout_ms: u64) -> HsmResult<Self> {
         let timeout_ms = i32::try_from(timeout_ms)
@@ -59,8 +54,7 @@ impl LedgerSigner {
             hid_api,
             device_index,
             timeout_ms,
-            is_ready: RwLock::new(false),
-            is_locked: RwLock::new(true),
+            state: DeviceState::new(),
         })
     }
 
@@ -310,7 +304,7 @@ impl HsmSigner for LedgerSigner {
     }
 
     fn is_ready(&self) -> bool {
-        *self.is_ready.read()
+        self.state.is_ready()
     }
 
     async fn unlock(&self, _pin: &str) -> HsmResult<()> {
@@ -318,26 +312,17 @@ impl HsmSigner for LedgerSigner {
         // We just verify the Neo app is open by getting version
         let _ = self.send_apdu(NEO_CLA, NeoInstruction::GetVersion as u8, 0, 0, &[])?;
 
-        *self.is_locked.write() = false;
-        *self.is_ready.write() = true;
-
-        tracing::info!(
-            target: "neo::hsm",
-            "Ledger device ready: {} {}",
-            self.device_info.manufacturer,
-            self.device_info.model
-        );
+        self.state.activated("Ledger", &self.device_info);
 
         Ok(())
     }
 
     fn lock(&self) {
-        *self.is_locked.write() = true;
-        *self.is_ready.write() = false;
+        self.state.lock();
     }
 
     fn is_locked(&self) -> bool {
-        *self.is_locked.read()
+        self.state.is_locked()
     }
 
     async fn list_keys(&self) -> HsmResult<Vec<HsmKeyInfo>> {

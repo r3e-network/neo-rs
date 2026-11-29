@@ -42,7 +42,6 @@ pub struct Synchronizer {
 }
 
 impl Synchronizer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         neo_cli: Arc<dyn NodeRpc>,
         neo_go: Arc<dyn NodeRpc>,

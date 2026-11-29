@@ -1,7 +1,5 @@
 //! Bounded controller for isolated, deterministic `neo-probe` replays.
 
-#![allow(dead_code)]
-
 use crate::containment::{
     MAX_QUEUE_CAPACITY, MAX_RUN_TIMEOUT_MS, MAX_SUITE_TIMEOUT_MS, NativeProbeContainment,
     ProbeContainmentCapability, ProbeContainmentCapabilityProvider, ProbeContainmentProfile,

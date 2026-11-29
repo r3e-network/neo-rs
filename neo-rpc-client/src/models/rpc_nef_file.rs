@@ -11,7 +11,7 @@
 
 use super::super::utility::{object_array, parse_object_array_lossy};
 use super::RpcMethodToken;
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_json::{JObject, JToken};
 use neo_smart_contract::contract_state::NefFile;
 
@@ -46,7 +46,7 @@ impl RpcNefFile {
         let script = json
             .get("script")
             .and_then(neo_json::JToken::as_string)
-            .and_then(|s| general_purpose::STANDARD.decode(s).ok())
+            .and_then(|s| Base64::try_decode(s).ok())
             .ok_or("Missing or invalid 'script' field")?;
 
         let checksum = json
@@ -93,7 +93,7 @@ impl RpcNefFile {
         );
         json.insert(
             "script".to_string(),
-            JToken::String(general_purpose::STANDARD.encode(&self.nef_file.script)),
+            JToken::String(Base64::encode(&self.nef_file.script)),
         );
         json.insert(
             "checksum".to_string(),

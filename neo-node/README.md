@@ -1,6 +1,6 @@
 # Neo Node
 
-Standalone Neo N3 blockchain node daemon with built-in RPC server.
+AI-driven Neo N3 blockchain full node with built-in RPC server.
 
 ## Overview
 

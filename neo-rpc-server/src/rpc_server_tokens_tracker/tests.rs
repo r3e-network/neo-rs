@@ -1,16 +1,18 @@
 use super::*;
-use crate::rpc_server::RpcHandler;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::tokens_tracker::{
-    Nep11TransferKey, Nep17TransferKey, TokenTransfer, TokensTrackerService, TokensTrackerSettings,
-    find_range,
+    Nep11Tracker, Nep11TransferKey, Nep17Tracker, Nep17TransferKey, TokenBalance, TokenTransfer,
+    TokensTrackerService, TokensTrackerSettings, find_prefix, find_range,
 };
+use neo_crypto::Base64;
+use neo_crypto::Hex;
 use neo_io::{Serializable, SerializableExtensions as SerializableExt};
 use neo_native_contracts::NativeContract;
 use neo_native_contracts::native::GasToken;
-use neo_primitives::ContractParameterType;
+use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::UInt256;
-use neo_protocol::ProtocolSettings;
+use neo_primitives::{CallFlags, ContractParameterType, TriggerType, UInt160};
+use neo_smart_contract::application_engine::{ApplicationEngine, TEST_MODE_GAS};
 use neo_smart_contract::contract_state::{ContractState, NefFile};
 use neo_smart_contract::manifest::{
     ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
@@ -18,22 +20,19 @@ use neo_smart_contract::manifest::{
 use neo_storage::persistence::Store;
 use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::providers::MemoryStoreProvider;
-use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
 use neo_vm::OpCode;
+use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;
+use neo_wallets::helper::Helper as WalletHelper;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-        .unwrap_or_else(|| panic!("handler {name} not found"))
-}
+use crate::test_support::{find_handler, store_contract_state, test_system};
 
 fn create_tracker_store() -> Arc<dyn Store> {
     let provider = MemoryStoreProvider::new();
@@ -77,43 +76,9 @@ fn attach_tokens_tracker(
         .expect("register tokens tracker service");
 }
 
-fn store_contract_state(system: &Arc<NeoSystem>, contract: &ContractState) {
-    const PREFIX_CONTRACT: u8 = 0x08;
-    const PREFIX_CONTRACT_HASH: u8 = 0x0c;
-
-    let contract_mgmt_id = neo_native_contracts::native::composition::standard_registry()
-        .get_by_name("ContractManagement")
-        .expect("contract management")
-        .id();
-
-    let mut writer = neo_io::BinaryWriter::new();
-    contract.serialize(&mut writer).expect("serialize contract");
-
-    let mut store_cache = system.context().store_snapshot_cache();
-    let mut key_bytes = Vec::with_capacity(1 + 20);
-    key_bytes.push(PREFIX_CONTRACT);
-    key_bytes.extend_from_slice(&contract.hash.to_bytes());
-    let key = StorageKey::new(contract_mgmt_id, key_bytes);
-    store_cache.add(key, StorageItem::from_bytes(writer.into_bytes()));
-
-    let mut id_bytes = Vec::with_capacity(1 + 4);
-    id_bytes.push(PREFIX_CONTRACT_HASH);
-    id_bytes.extend_from_slice(&contract.id.to_be_bytes());
-    let id_key = StorageKey::new(contract_mgmt_id, id_bytes);
-    store_cache.add(
-        id_key,
-        StorageItem::from_bytes(contract.hash.to_bytes().clone()),
-    );
-
-    let mut legacy_bytes = Vec::with_capacity(1 + 4);
-    legacy_bytes.push(PREFIX_CONTRACT_HASH);
-    legacy_bytes.extend_from_slice(&contract.id.to_le_bytes());
-    let legacy_key = StorageKey::new(contract_mgmt_id, legacy_bytes);
-    store_cache.add(
-        legacy_key,
-        StorageItem::from_bytes(contract.hash.to_bytes().clone()),
-    );
-    store_cache.commit();
+/// Writes the contract state through a snapshot of the system store.
+fn persist_contract(system: &Arc<NeoSystem>, contract: &ContractState) {
+    store_contract_state(&mut system.context().store_snapshot_cache(), contract);
 }
 
 fn emit_map_entry_string(builder: &mut ScriptBuilder, key: &str, value: &str) {
@@ -170,7 +135,7 @@ fn build_nep11_properties_contract() -> ContractState {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep17_balances_reports_asset_metadata() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(
         &system,
@@ -184,7 +149,7 @@ async fn get_nep17_balances_reports_asset_metadata() {
     let contract = gas_token
         .contract_state(system.settings(), 0)
         .expect("gas contract");
-    store_contract_state(&system, &contract);
+    persist_contract(&system, &contract);
     let store_cache = system.store_cache();
     let snapshot = Arc::new(store_cache.data_cache().clone());
     let contract_lookup = ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &asset)
@@ -277,7 +242,7 @@ async fn get_nep17_balances_reports_asset_metadata() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep11_balances_groups_tokens_by_asset() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(
         &system,
@@ -291,7 +256,7 @@ async fn get_nep11_balances_groups_tokens_by_asset() {
     let contract = gas_token
         .contract_state(system.settings(), 0)
         .expect("gas contract");
-    store_contract_state(&system, &contract);
+    persist_contract(&system, &contract);
 
     let user = UInt160::from_bytes(&[6u8; 20]).expect("user hash");
     let token_a = vec![0x01];
@@ -371,15 +336,15 @@ async fn get_nep11_balances_groups_tokens_by_asset() {
         token_map.insert(token_id, (amount, last));
     }
 
-    let token_a_key = hex::encode(&token_a);
-    let token_b_key = hex::encode(&token_b);
+    let token_a_key = Hex::encode(&token_a);
+    let token_b_key = Hex::encode(&token_b);
     assert_eq!(token_map.get(&token_a_key), Some(&(String::from("5"), 10)));
     assert_eq!(token_map.get(&token_b_key), Some(&(String::from("7"), 11)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep11_transfers_orders_by_timestamp_descending() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(
         &system,
@@ -467,7 +432,7 @@ async fn get_nep11_transfers_orders_by_timestamp_descending() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].get("timestamp").and_then(Value::as_u64), Some(t2));
     assert_eq!(sent[1].get("timestamp").and_then(Value::as_u64), Some(t1));
-    let token_b_hex = hex::encode(&token_b);
+    let token_b_hex = Hex::encode(&token_b);
     assert_eq!(
         sent[0].get("tokenid").and_then(Value::as_str),
         Some(token_b_hex.as_str())
@@ -479,7 +444,7 @@ async fn get_nep11_transfers_orders_by_timestamp_descending() {
         .expect("received array");
     assert_eq!(received.len(), 1);
     assert!(received[0].get("transferaddress").unwrap().is_null());
-    let token_a_hex = hex::encode(&token_a);
+    let token_a_hex = Hex::encode(&token_a);
     assert_eq!(
         received[0].get("tokenid").and_then(Value::as_str),
         Some(token_a_hex.as_str())
@@ -488,13 +453,13 @@ async fn get_nep11_transfers_orders_by_timestamp_descending() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep11_properties_returns_expected_fields() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(&system, store, vec!["NEP-11".to_string()], true);
 
     let contract = build_nep11_properties_contract();
     let contract_hash = contract.hash;
-    store_contract_state(&system, &contract);
+    persist_contract(&system, &contract);
 
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerTokensTracker::register_handlers();
@@ -515,7 +480,7 @@ async fn get_nep11_properties_returns_expected_fields() {
         Some("ipfs://example")
     );
     assert!(obj.get("tokenURI").unwrap().is_null());
-    let extra_encoded = BASE64_STANDARD.encode([1u8, 2, 3]);
+    let extra_encoded = Base64::encode([1u8, 2, 3]);
     assert_eq!(
         obj.get("extra").and_then(Value::as_str),
         Some(extra_encoded.as_str())
@@ -524,7 +489,7 @@ async fn get_nep11_properties_returns_expected_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep17_transfers_orders_by_timestamp_descending() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(
         &system,
@@ -538,7 +503,7 @@ async fn get_nep17_transfers_orders_by_timestamp_descending() {
     let contract = gas_token
         .contract_state(system.settings(), 0)
         .expect("gas contract");
-    store_contract_state(&system, &contract);
+    persist_contract(&system, &contract);
     let user = UInt160::from_bytes(&[2u8; 20]).expect("user hash");
     let other = UInt160::from_bytes(&[3u8; 20]).expect("other hash");
     let tx1 = UInt256::from_bytes(&[4u8; 32]).expect("tx1");
@@ -638,7 +603,7 @@ async fn get_nep17_transfers_orders_by_timestamp_descending() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_nep17_balances_requires_enabled_tracker() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let store = create_tracker_store();
     attach_tokens_tracker(&system, store, Vec::new(), true);
 

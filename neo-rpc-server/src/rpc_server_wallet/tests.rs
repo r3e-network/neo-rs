@@ -2,14 +2,11 @@ use super::prepared::{PreparedTransaction, authorization_json};
 use super::signing::signature_contract_pubkey;
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::{ECPoint, Secp256r1Crypto};
-use neo_io::BinaryWriter;
+use neo_crypto::{Base64, ECPoint, Secp256r1Crypto};
 use neo_native_contracts::native::LedgerContract;
 use neo_primitives::UInt256;
-use neo_primitives::Verifiable;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
@@ -17,8 +14,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::{StorageItem, StorageKey};
-use neo_system::NeoSystem;
-use neo_vm::VmState as VMState;
 use neo_wallets::SignatureAddOutcome;
 use neo_wallets::signing::{
     AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
@@ -29,6 +24,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Handle, Runtime};
+
+use crate::test_support::{
+    build_signed_transaction_custom, find_handler, mint_gas, persist_transaction_record,
+    test_system,
+};
 
 /// Synthetic passphrase for wallet round-trip tests, composed at runtime so
 /// no credential-shaped literal appears in source. The value is arbitrary and
@@ -188,13 +188,6 @@ fn temp_wallet_path() -> String {
         .to_string()
 }
 
-fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-        .expect("handler present")
-}
-
 async fn create_wallet_file(password: &str) -> (String, KeyPair, String) {
     let settings = Arc::new(ProtocolSettings::default());
     let path = temp_wallet_path();
@@ -234,78 +227,15 @@ fn authenticated_config_with_max_fee(max_fee: i64) -> RpcServerConfig {
 
 fn make_authenticated_server_with_max_fee(max_fee: i64) -> RpcServer {
     let system = if Handle::try_current().is_ok() {
-        NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start")
+        test_system()
     } else {
         let rt = Runtime::new().expect("runtime");
-        let system = rt.block_on(async {
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start")
-        });
+        let system = rt.block_on(async { test_system() });
         drop(rt);
         system
     };
     let config = authenticated_config_with_max_fee(max_fee);
     RpcServer::new(system, config)
-}
-
-fn mint_gas(
-    store: &mut neo_storage::persistence::StoreCache,
-    settings: &ProtocolSettings,
-    account: UInt160,
-    amount: BigInt,
-) {
-    let snapshot = Arc::new(store.data_cache().clone());
-    let mut container = Transaction::new();
-    container.set_signers(vec![Signer::new(account, WitnessScope::GLOBAL)]);
-    container.add_witness(Witness::new());
-    let script_container: Arc<dyn Verifiable> = Arc::new(container);
-    let mut engine = ApplicationEngine::new(
-        TriggerType::Application,
-        Some(script_container),
-        snapshot,
-        None,
-        settings.clone(),
-        400_000_000,
-        None,
-        neo_native_contracts::native::composition::default_native_services(),
-    )
-    .expect("engine");
-
-    let gas = GasToken::new();
-    gas.mint(&mut engine, &account, &amount, false)
-        .expect("mint");
-}
-
-fn build_signed_transaction_custom(
-    settings: &ProtocolSettings,
-    keypair: &KeyPair,
-    nonce: u32,
-    system_fee: i64,
-    network_fee: i64,
-    script: Vec<u8>,
-) -> Transaction {
-    let mut tx = Transaction::new();
-    tx.set_nonce(nonce);
-    tx.set_network_fee(network_fee);
-    tx.set_system_fee(system_fee);
-    tx.set_valid_until_block(1);
-    tx.set_script(script);
-    tx.set_signers(vec![Signer::new(
-        keypair.get_script_hash(),
-        WitnessScope::GLOBAL,
-    )]);
-
-    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
-    let signature = keypair.sign(&sign_data).expect("sign");
-    let mut invocation = Vec::with_capacity(signature.len() + 2);
-    invocation.push(OpCode::PUSHDATA1.byte());
-    invocation.push(signature.len() as u8);
-    invocation.extend_from_slice(&signature);
-    let verification_script = keypair.get_verification_script();
-    tx.set_witnesses(vec![Witness::new_with_scripts(
-        invocation,
-        verification_script,
-    )]);
-    tx
 }
 
 fn unsigned_wallet_transaction(
@@ -338,27 +268,6 @@ fn seed_ledger_current_index(store: &mut neo_storage::persistence::StoreCache, i
         StorageKey::new(LedgerContract::ID, vec![PREFIX_CURRENT_BLOCK]),
         StorageItem::from_bytes(bytes),
     );
-}
-
-fn persist_transaction_record(store: &mut neo_storage::persistence::StoreCache, tx: &Transaction) {
-    const PREFIX_TRANSACTION: u8 = 0x0b;
-    const RECORD_KIND_TRANSACTION: u8 = 0x01;
-
-    let mut writer = BinaryWriter::new();
-    writer
-        .write_u8(RECORD_KIND_TRANSACTION)
-        .expect("record kind");
-    writer.write_u32(0).expect("block index");
-    writer.write_u8(VMState::NONE.to_byte()).expect("vm state");
-    let tx_bytes = tx.to_bytes();
-    writer.write_var_bytes(&tx_bytes).expect("tx bytes");
-
-    let mut key_bytes = Vec::with_capacity(1 + 32);
-    key_bytes.push(PREFIX_TRANSACTION);
-    key_bytes.extend_from_slice(&tx.hash().to_bytes());
-    let key = StorageKey::new(LedgerContract::ID, key_bytes);
-    store.add(key, StorageItem::from_bytes(writer.to_bytes()));
-    store.commit();
 }
 
 #[test]
@@ -464,7 +373,7 @@ fn wallet_context_requires_m_of_n_multisig_signatures() {
 
 #[tokio::test]
 async fn signer_runtime_rejects_missing_rpc_credentials() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     let signer_service = Arc::new(RecordingSignerService {
         private_key: [0x11u8; 32],
@@ -852,7 +761,7 @@ async fn open_wallet_and_dump_priv_key_roundtrip() {
     let password = test_passphrase();
     let (path, keypair, address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = handlers
@@ -914,7 +823,7 @@ async fn open_wallet_rejects_invalid_password() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = handlers
@@ -936,7 +845,7 @@ async fn open_wallet_rejects_invalid_password() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn open_wallet_rejects_missing_file() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -953,7 +862,7 @@ async fn open_wallet_rejects_missing_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn open_wallet_rejects_invalid_wallet_format() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -977,9 +886,7 @@ fn get_new_address_adds_wallet_account() {
     let password = test_passphrase();
     let rt = Runtime::new().expect("runtime");
     let (path, _keypair, _address) = rt.block_on(create_wallet_file(password));
-    let system = rt.block_on(async {
-        NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start")
-    });
+    let system = rt.block_on(async { test_system() });
     drop(rt);
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
@@ -1015,7 +922,7 @@ async fn get_wallet_balance_reports_balance_field() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1045,7 +952,7 @@ async fn get_wallet_balance_rejects_invalid_asset_id() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1074,7 +981,7 @@ async fn get_wallet_unclaimed_gas_returns_string() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1101,9 +1008,7 @@ fn import_priv_key_adds_account() {
     let password = test_passphrase();
     let rt = Runtime::new().expect("runtime");
     let (path, _keypair, _address) = rt.block_on(create_wallet_file(password));
-    let system = rt.block_on(async {
-        NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start")
-    });
+    let system = rt.block_on(async { test_system() });
     drop(rt);
 
     let server = RpcServer::new(system, authenticated_config());
@@ -1156,7 +1061,7 @@ fn import_priv_key_adds_account() {
 async fn import_priv_key_rejects_invalid_wif() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1184,7 +1089,7 @@ async fn import_priv_key_rejects_invalid_wif() {
 async fn import_priv_key_returns_existing_account() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1238,7 +1143,7 @@ async fn dump_priv_key_rejects_unknown_account() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1274,7 +1179,7 @@ async fn dump_priv_key_rejects_invalid_address_format() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
 
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1489,7 +1394,7 @@ async fn cancel_transaction_rejects_confirmed_transaction() {
         vec![OpCode::PUSH1.byte()],
     );
     let mut store = server.system().context().store_snapshot_cache();
-    persist_transaction_record(&mut store, &confirmed);
+    persist_transaction_record(&mut store, &confirmed, 0);
 
     let params = [
         Value::String(confirmed.hash().to_string()),
@@ -1767,7 +1672,7 @@ fn send_from_requires_wallet() {
 async fn send_from_returns_transaction_json() {
     let password = test_passphrase();
     let (path, keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1831,7 +1736,7 @@ async fn send_from_returns_transaction_json() {
 async fn send_from_returns_invalid_request_without_funds() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1884,7 +1789,7 @@ fn send_to_address_requires_wallet() {
 async fn send_to_address_rejects_invalid_asset_id() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1919,7 +1824,7 @@ async fn send_to_address_rejects_invalid_asset_id() {
 async fn send_to_address_rejects_invalid_to_address() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1953,7 +1858,7 @@ async fn send_to_address_rejects_invalid_to_address() {
 async fn send_to_address_rejects_non_positive_amount() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -1988,7 +1893,7 @@ async fn send_to_address_rejects_non_positive_amount() {
 async fn send_to_address_reports_invalid_operation_on_insufficient_funds() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2040,7 +1945,7 @@ fn send_many_requires_wallet() {
 async fn send_many_rejects_invalid_from() {
     let password = test_passphrase();
     let (path, _keypair, _address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2078,7 +1983,7 @@ async fn send_many_rejects_invalid_from() {
 async fn send_many_rejects_empty_outputs() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2114,7 +2019,7 @@ async fn send_many_rejects_empty_outputs() {
 async fn send_many_rejects_invalid_outputs_type() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2153,7 +2058,7 @@ async fn send_many_rejects_invalid_outputs_type() {
 async fn send_many_rejects_non_positive_amount() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2198,7 +2103,7 @@ async fn send_many_rejects_non_positive_amount() {
 async fn send_many_returns_transaction_json() {
     let password = test_passphrase();
     let (path, keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2262,7 +2167,7 @@ async fn send_many_returns_transaction_json() {
 async fn send_many_reports_invalid_operation_on_insufficient_funds() {
     let password = test_passphrase();
     let (path, _keypair, address) = create_wallet_file(password).await;
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, authenticated_config());
     let handlers = RpcServerWallet::register_handlers();
     let open_handler = find_handler(&handlers, "openwallet");
@@ -2325,7 +2230,7 @@ fn calculate_network_fee_returns_network_fee() {
     let keypair = KeyPair::from_private_key(&[0x66u8; 32]).expect("keypair");
     let tx =
         build_signed_transaction_custom(&settings, &keypair, 1, 0, 0, vec![OpCode::PUSH1.byte()]);
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
 
     let params = [Value::String(payload)];
     let result = (handler.callback())(&server, &params).expect("network fee");
@@ -2355,7 +2260,7 @@ fn calculate_network_fee_rejects_invalid_transaction_bytes() {
     let handlers = RpcServerWallet::register_handlers();
     let handler = find_handler(&handlers, "calculatenetworkfee");
 
-    let payload = BASE64_STANDARD.encode([0x01u8, 0x02, 0x03]);
+    let payload = Base64::encode([0x01u8, 0x02, 0x03]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid tx bytes");
     let rpc_error: RpcError = err.into();

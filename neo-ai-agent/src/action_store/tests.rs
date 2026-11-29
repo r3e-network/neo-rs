@@ -1,5 +1,6 @@
 use super::journal::JournalEntry;
 use super::*;
+use crate::chain_journal::read_records;
 use crate::store_files::generation_path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -188,8 +189,8 @@ fn rotation_keeps_chain_continuous_and_preserves_state_and_idempotency() {
     assert!(generation_path(&path, 2).exists());
     assert!(!generation_path(&path, 3).exists());
     // The active file opens with a checkpoint carrying the previous generation's tail.
-    let active = read_entries(&path).unwrap();
-    let previous = read_entries(&generation_path(&path, 1)).unwrap();
+    let active = read_records::<JournalEntry>(&path).unwrap();
+    let previous = read_records::<JournalEntry>(&generation_path(&path, 1)).unwrap();
     let previous_tail = previous.last().unwrap().entry_hash.clone();
     let checkpoint = active[0].rotation.as_ref().unwrap();
     assert_eq!(checkpoint.previous_tail_hash, previous_tail);
@@ -232,7 +233,7 @@ fn tampered_previous_generation_fails_closed_on_reopen() {
     }
     // Corrupt one record inside the previous generation: its own entry hash breaks.
     let archive = generation_path(&path, 2);
-    let mut entries = read_entries(&archive).unwrap();
+    let mut entries = read_records::<JournalEntry>(&archive).unwrap();
     let target = entries
         .iter_mut()
         .find_map(|entry| entry.record.as_mut())
@@ -261,7 +262,7 @@ fn truncated_previous_generation_fails_closed_on_reopen() {
     // Truncate the previous generation: its new tail no longer matches the
     // checkpoint that opens the next file.
     let archive = generation_path(&path, 2);
-    let mut entries = read_entries(&archive).unwrap();
+    let mut entries = read_records::<JournalEntry>(&archive).unwrap();
     entries.pop();
     write_entries(&archive, &entries);
     assert!(matches!(
@@ -286,8 +287,8 @@ fn interrupted_rotation_is_recovered_with_linking_checkpoint() {
     // Simulate a crash between the rename and the checkpoint write.
     std::fs::remove_file(&path).unwrap();
     let store = DurableActionStore::open_with_options(&path, options.clone()).unwrap();
-    let active = read_entries(&path).unwrap();
-    let previous = read_entries(&generation_path(&path, 1)).unwrap();
+    let active = read_records::<JournalEntry>(&path).unwrap();
+    let previous = read_records::<JournalEntry>(&generation_path(&path, 1)).unwrap();
     assert_eq!(
         active[0].rotation.as_ref().unwrap().previous_tail_hash,
         previous.last().unwrap().entry_hash
@@ -295,7 +296,7 @@ fn interrupted_rotation_is_recovered_with_linking_checkpoint() {
     // Admissions continue the global sequence after the recovered checkpoint.
     let admitted = store.admit(binding("recovery-new"), 50).unwrap();
     assert!(matches!(admitted, AdmitOutcome::Admitted(_)));
-    let active_after = read_entries(&path).unwrap();
+    let active_after = read_records::<JournalEntry>(&path).unwrap();
     assert_eq!(
         active_after.last().unwrap().sequence,
         active[0].sequence + 1

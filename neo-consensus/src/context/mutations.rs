@@ -57,7 +57,14 @@ impl ConsensusContext {
 
     /// Resets the context for a new view
     pub fn reset_for_new_view(&mut self, new_view: u8, timestamp: u64) {
-        self.view_number = new_view;
+        self.enter_view(new_view, timestamp);
+        self.clear_proposal();
+        // Keep change_views for recovery
+    }
+
+    /// Enters `view_number`: resets the round timer and re-derives this node's role.
+    fn enter_view(&mut self, view_number: u8, timestamp: u64) {
+        self.view_number = view_number;
         self.view_start_time = timestamp;
         self.timer_timeout = None;
         self.proposal_requested = false;
@@ -66,54 +73,36 @@ impl ConsensusContext {
         } else {
             ConsensusState::Backup
         };
+    }
 
-        // Clear proposal data
+    /// Clears the current proposal and the signatures collected for it.
+    fn clear_proposal(&mut self) {
         self.proposed_block_hash = None;
         self.preparation_hash = None;
         self.proposed_timestamp = 0;
         self.proposed_tx_hashes.clear();
         self.transactions_available = false;
         self.nonce = 0;
-
-        // Clear signatures
         self.prepare_request_received = false;
         self.prepare_responses.clear();
         self.prepare_response_hashes.clear();
         self.prepare_request_invocation = None;
-        // Keep change_views for recovery
     }
 
     /// Resets the context for a new block
     pub fn reset_for_new_block(&mut self, block_index: u32, timestamp: u64) {
         self.block_index = block_index;
-        self.view_number = 0;
-        self.view_start_time = timestamp;
-        self.timer_timeout = None;
-        self.proposal_requested = false;
-        self.state = if self.is_primary() {
-            ConsensusState::Primary
-        } else {
-            ConsensusState::Backup
-        };
+        self.enter_view(0, timestamp);
 
         // Clear all data
         self.version = 0;
         self.prev_hash = UInt256::zero();
-        self.proposed_block_hash = None;
-        self.preparation_hash = None;
-        self.proposed_timestamp = 0;
-        self.proposed_tx_hashes.clear();
-        self.transactions_available = false;
+        self.clear_proposal();
         self.rejected_tx_validators.clear();
         self.rejected_hash_counts.clear();
-        self.nonce = 0;
-        self.prepare_request_received = false;
-        self.prepare_responses.clear();
-        self.prepare_response_hashes.clear();
         self.commits.clear();
         self.commit_view_numbers.clear();
         self.change_views.clear();
-        self.prepare_request_invocation = None;
         self.change_view_invocations.clear();
         self.commit_invocations.clear();
         self.last_change_view_timestamps.clear();
@@ -133,6 +122,14 @@ impl ConsensusContext {
         self.local_commit_persistence = None;
     }
 
+    /// Rejects an index that does not name a validator of this round.
+    fn ensure_validator_index(&self, validator_index: u8) -> ConsensusResult<()> {
+        if validator_index as usize >= self.validator_count() {
+            return Err(ConsensusError::InvalidValidatorIndex(validator_index));
+        }
+        Ok(())
+    }
+
     /// Adds a prepare response invocation script
     pub fn add_prepare_response(
         &mut self,
@@ -140,9 +137,7 @@ impl ConsensusContext {
         invocation_script: Vec<u8>,
         preparation_hash: Option<UInt256>,
     ) -> ConsensusResult<()> {
-        if validator_index as usize >= self.validator_count() {
-            return Err(ConsensusError::InvalidValidatorIndex(validator_index));
-        }
+        self.ensure_validator_index(validator_index)?;
         self.prepare_responses
             .insert(validator_index, invocation_script);
         if let Some(hash) = preparation_hash {
@@ -158,9 +153,7 @@ impl ConsensusContext {
         view_number: u8,
         signature: Vec<u8>,
     ) -> ConsensusResult<()> {
-        if validator_index as usize >= self.validator_count() {
-            return Err(ConsensusError::InvalidValidatorIndex(validator_index));
-        }
+        self.ensure_validator_index(validator_index)?;
         if let Some(existing_view) = self.commit_view_numbers.get(&validator_index)
             && *existing_view == self.view_number
         {
@@ -180,9 +173,7 @@ impl ConsensusContext {
         reason: ChangeViewReason,
         timestamp: u64,
     ) -> ConsensusResult<()> {
-        if validator_index as usize >= self.validator_count() {
-            return Err(ConsensusError::InvalidValidatorIndex(validator_index));
-        }
+        self.ensure_validator_index(validator_index)?;
         self.change_views
             .insert(validator_index, (new_view, reason));
         self.last_change_view_timestamps
@@ -206,13 +197,7 @@ impl ConsensusContext {
 
     /// Reschedules the timer for a prospective view during a view change.
     pub fn change_timer_for_view(&mut self, timestamp: u64, view_number: u8) {
-        let base = if self.expected_block_time > 0 {
-            self.expected_block_time
-        } else {
-            DEFAULT_BLOCK_TIME_MS
-        };
-        let shift = (u32::from(view_number) + 1).min(63);
-        self.change_timer(timestamp, base.saturating_mul(1u64 << shift));
+        self.change_timer(timestamp, self.shifted_timeout(view_number));
     }
 
     /// Extends the active timer by a fraction of a block interval.
@@ -329,75 +314,14 @@ impl ConsensusContext {
         Ok(())
     }
 
-    /// Saves exact recovery bytes durably using a synchronized temporary file.
+    /// Saves exact recovery bytes durably, then verifies what was persisted.
     pub fn save_bytes_durable(path: &Path, encoded: &[u8]) -> ConsensusResult<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let temp_path = path.with_extension("tmp");
-        let mut file = File::create(&temp_path)?;
-        file.write_all(encoded)?;
-        file.sync_all()?;
-        drop(file);
-        Self::replace_file_durable(&temp_path, path)?;
+        neo_primitives::durable_fs::write_file_durable(path, encoded)?;
         let persisted = fs::read(path)?;
         if persisted != encoded {
             return Err(ConsensusError::Persistence(
                 "durable recovery file verification failed".to_string(),
             ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    fn replace_file_durable(temp_path: &Path, path: &Path) -> std::io::Result<()> {
-        fs::rename(temp_path, path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn replace_file_durable(temp_path: &Path, path: &Path) -> std::io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileExW(
-                existing_file_name: *const u16,
-                new_file_name: *const u16,
-                flags: u32,
-            ) -> i32;
-        }
-
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        let source: Vec<u16> = temp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let target: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: both paths are valid, NUL-terminated UTF-16 buffers for the
-        // duration of the call, and the final pointer is not retained.
-        let replaced = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                target.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if replaced == 0 {
-            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
@@ -414,28 +338,7 @@ impl ConsensusContext {
     /// * `Ok(())` on success
     /// * `Err(ConsensusError)` on IO or serialization failure
     pub fn save(&self, path: &Path) -> ConsensusResult<()> {
-        // Create the persisted state from current context
-        let state = PersistedConsensusState {
-            block_index: self.block_index,
-            view_number: self.view_number,
-            proposed_block_hash: self.proposed_block_hash,
-            preparation_hash: self.preparation_hash,
-            proposed_timestamp: self.proposed_timestamp,
-            proposed_tx_hashes: self.proposed_tx_hashes.clone(),
-            nonce: self.nonce,
-            prepare_request_received: self.prepare_request_received,
-            prepare_responses: self.prepare_responses.clone(),
-            prepare_response_hashes: self.prepare_response_hashes.clone(),
-            commits: self.commits.clone(),
-            commit_view_numbers: self.commit_view_numbers.clone(),
-            change_views: self.change_views.clone(),
-            prepare_request_invocation: self.prepare_request_invocation.clone(),
-            change_view_invocations: self.change_view_invocations.clone(),
-            change_view_timestamps: self.last_change_view_timestamps.clone(),
-            commit_invocations: self.commit_invocations.clone(),
-        };
-
-        let encoded = Self::encode_state(&state)?;
+        let encoded = self.to_bytes()?;
 
         Self::save_bytes_durable(path, &encoded)?;
 
@@ -449,9 +352,9 @@ impl ConsensusContext {
         Ok(())
     }
 
-    /// Serializes the persisted consensus state to bytes.
-    pub fn to_bytes(&self) -> ConsensusResult<Vec<u8>> {
-        let state = PersistedConsensusState {
+    /// The subset of the context that survives a restart.
+    fn persisted_state(&self) -> PersistedConsensusState {
+        PersistedConsensusState {
             block_index: self.block_index,
             view_number: self.view_number,
             proposed_block_hash: self.proposed_block_hash,
@@ -469,8 +372,12 @@ impl ConsensusContext {
             change_view_invocations: self.change_view_invocations.clone(),
             change_view_timestamps: self.last_change_view_timestamps.clone(),
             commit_invocations: self.commit_invocations.clone(),
-        };
-        Self::encode_state(&state)
+        }
+    }
+
+    /// Serializes the persisted consensus state to bytes.
+    pub fn to_bytes(&self) -> ConsensusResult<Vec<u8>> {
+        Self::encode_state(&self.persisted_state())
     }
 
     /// Loads the consensus state from disk for crash recovery

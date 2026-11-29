@@ -1,7 +1,5 @@
 //! RPC wallet endpoints mirroring RpcServer.Wallet.cs.
 
-#[cfg(test)]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_io::Serializable;
 use neo_native_contracts::native::{
     GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
@@ -40,14 +38,13 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::runtime::{Builder as RuntimeBuilder, Handle, RuntimeFlavor};
 use zeroize::Zeroizing;
 
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{
-    expect_base64_param_with_decode_message, expect_string_param, internal_error, invalid_params,
-    new_correlation_id, parse_uint160, parse_uint256,
+    block_on_rpc, expect_base64_param_with_decode_message, expect_string_param, internal_error,
+    invalid_params, parse_uint160, parse_uint256, redacted_internal,
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer, RpcSignerRuntime};
@@ -127,35 +124,7 @@ impl RpcServerWallet {
     fn await_wallet_future<T: Send + 'static>(
         future: impl Future<Output = WalletResult<T>> + Send + 'static,
     ) -> Result<T, RpcException> {
-        let result = if let Ok(handle) = Handle::try_current() {
-            match handle.runtime_flavor() {
-                RuntimeFlavor::CurrentThread => std::thread::spawn(move || {
-                    RuntimeBuilder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|err| WalletError::Other(err.to_string()))?
-                        .block_on(future)
-                })
-                .join()
-                .map_err(|_| {
-                    RpcException::from(
-                        RpcError::internal_server_error()
-                            .with_data("wallet runtime thread panicked"),
-                    )
-                })?,
-                RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(move || handle.block_on(future))
-                }
-                _ => tokio::task::block_in_place(move || handle.block_on(future)),
-            }
-        } else {
-            RuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| internal_error(err.to_string()))?
-                .block_on(future)
-        };
-        result.map_err(Self::wallet_failure)
+        block_on_rpc(async move { future.await.map_err(Self::wallet_failure) })
     }
 
     /// Maps an unexpected wallet backend failure to a client-safe error.
@@ -164,17 +133,11 @@ impl RpcServerWallet {
     /// material, so the detail is logged under a correlation identifier and the
     /// client only receives a generic message plus that identifier.
     fn wallet_internal_failure(detail: impl ToString) -> RpcException {
-        let detail = detail.to_string();
-        let correlation_id = new_correlation_id();
-        tracing::error!(
-            target: "neo::rpc::wallet",
-            correlation_id = %correlation_id,
-            detail = %detail,
-            "internal wallet error"
-        );
-        RpcException::from(
-            RpcError::wallet_not_supported()
-                .with_data(format!("Wallet error. Reference: {correlation_id}")),
+        redacted_internal!(
+            "neo::rpc::wallet",
+            RpcError::wallet_not_supported(),
+            "Wallet error",
+            detail
         )
     }
 

@@ -1,3 +1,4 @@
+use neo_crypto::Hex;
 use neo_wallets::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_entropy};
 
 #[test]
@@ -120,7 +121,7 @@ fn test_vectors() {
     ];
 
     for (entropy_hex, expected_mnemonic) in cases {
-        let entropy = hex::decode(entropy_hex).unwrap();
+        let entropy = Hex::try_decode(entropy_hex).unwrap();
         let mnemonic = get_mnemonic_code_with_language(&entropy, "en")
             .unwrap()
             .join(" ");

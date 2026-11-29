@@ -58,6 +58,5 @@ pub mod proto {
 pub mod client;
 
 pub use client::{
-    NeoFsClient, NeoFsContainer, NeoFsHead, NeoFsObject, SearchResultItem, get_from_pool,
-    number_ge_filter, string_equal_filter,
+    NeoFsClient, NeoFsContainer, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
 };

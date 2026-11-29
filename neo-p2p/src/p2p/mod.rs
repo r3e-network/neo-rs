@@ -37,7 +37,6 @@ pub mod node_capability_type;
 pub mod protocol_message;
 pub mod services;
 pub mod timeouts;
-pub mod traits;
 pub mod verify_result;
 
 // Peer management
@@ -91,12 +90,6 @@ pub use peer_policy::{
 
 // Services
 pub use services::PeerManagerService;
-
-// Traits
-pub use traits::{
-    Broadcaster, DataRequester, P2PConfig, P2PEvent, P2PEventSubscriber, P2PService, PeerInfo,
-    PeerManager,
-};
 
 // Actor layer exports
 pub use local_node::{

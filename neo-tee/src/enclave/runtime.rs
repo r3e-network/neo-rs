@@ -426,7 +426,13 @@ impl TeeEnclave {
 
     /// Get the sealing key (only available inside enclave).
     /// Returns `Zeroizing` so callers do not hold a plaintext copy after drop.
+    ///
+    /// Refused unless the enclave is `Ready`: a failed or shut-down enclave
+    /// must not hand out the key it derived earlier.
     pub(crate) fn sealing_key(&self) -> TeeResult<zeroize::Zeroizing<[u8; 32]>> {
+        if !self.is_ready() {
+            return Err(TeeError::EnclaveNotInitialized);
+        }
         self.sealing_key
             .read()
             .as_ref()
@@ -602,10 +608,7 @@ impl TeeEnclave {
         *state = EnclaveState::ShuttingDown;
         info!("Shutting down TEE enclave");
 
-        // Clear sensitive data
-        if let Some(key) = self.sealing_key.write().as_mut() {
-            key.fill(0);
-        }
+        // Clear sensitive data (Zeroizing zeroes the key material on drop).
         *self.sealing_key.write() = None;
         #[cfg(feature = "tee-sgx")]
         {
@@ -662,17 +665,15 @@ impl TeeEnclave {
         }
 
         // Keep deterministic fallback only for explicit simulation mode in tee-sgx builds.
-        use sha2::{Digest, Sha256};
+        use neo_crypto::Sha256Hasher;
         let machine_id = self.get_machine_identifier();
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-sgx-simulation-key-v2");
         hasher.update(machine_id);
         hasher.update(self.config.sealed_data_path.to_string_lossy().as_bytes());
         hasher.update((self.config.heap_size_mb as u64).to_le_bytes());
         hasher.update((self.config.tcs_count as u64).to_le_bytes());
-        let result = hasher.finalize();
-        let mut sealing_key = [0u8; 32];
-        sealing_key.copy_from_slice(&result);
+        let sealing_key = hasher.finalize();
         debug!("using deterministic SGX simulation sealing key (simulation=true)");
         Ok(sealing_key)
     }
@@ -680,7 +681,7 @@ impl TeeEnclave {
     /// Derive simulated sealing key for testing
     #[cfg(all(not(feature = "tee-sgx"), any(test, feature = "tee-sgx-sim")))]
     fn derive_simulated_sealing_key(&self) -> TeeResult<[u8; 32]> {
-        use sha2::{Digest, Sha256};
+        use neo_crypto::Sha256Hasher;
 
         // In simulation mode, derive the sealing key from a machine-specific identifier.
         // On SGX hardware, this value is derived via EGETKEY.
@@ -688,22 +689,19 @@ impl TeeEnclave {
 
         // Use HKDF-like two-step derivation for better security
         // Step 1: Extract PRK from machine_id
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-simulation-extract");
         hasher.update(machine_id);
         let prk = hasher.finalize();
 
         // Step 2: Expand to get final key
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(prk);
         hasher.update(b"neo-tee-simulation-key-v2");
         hasher.update(self.config.sealed_data_path.to_string_lossy().as_bytes());
         hasher.update((self.config.heap_size_mb as u64).to_le_bytes());
         hasher.update((self.config.tcs_count as u64).to_le_bytes());
-        let result = hasher.finalize();
-
-        let mut sealing_key = [0u8; 32];
-        sealing_key.copy_from_slice(&result);
+        let sealing_key = hasher.finalize();
 
         debug!("Derived simulated sealing key using HKDF-like derivation");
         Ok(sealing_key)
@@ -716,9 +714,9 @@ impl TeeEnclave {
     /// key derivation.
     #[cfg(any(feature = "tee-sgx", test, feature = "tee-sgx-sim"))]
     fn get_machine_identifier(&self) -> Vec<u8> {
-        use sha2::{Digest, Sha256};
+        use neo_crypto::Sha256Hasher;
 
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
 
         // Combine various system identifiers
         if let Ok(hostname) = std::env::var("HOSTNAME") {
@@ -756,7 +754,7 @@ impl TeeEnclave {
     /// Generate and save a new machine identifier
     #[cfg(any(feature = "tee-sgx", test, feature = "tee-sgx-sim"))]
     fn generate_and_save_machine_id(id_file: &Path) -> Vec<u8> {
-        let id: [u8; 32] = rand::random();
+        let id = neo_primitives::random::random_array::<32>();
 
         // Ensure parent directory exists
         if let Some(parent) = id_file.parent() {
@@ -792,9 +790,14 @@ impl TeeEnclave {
         Ok(())
     }
 
+    /// Persist the counter through an atomic durable replace, then restrict the
+    /// file to the owner. A crash mid-write leaves the previous complete value
+    /// (or none on a torn first write), never a truncated file that would stop
+    /// the next initialization.
     fn save_monotonic_counter(&self, value: u64) -> TeeResult<()> {
         let path = self.counter_file_path();
-        crate::fs_acl::write_owner_only(&path, &value.to_le_bytes())?;
+        neo_primitives::durable_fs::write_file_durable(&path, &value.to_le_bytes())?;
+        crate::fs_acl::restrict_owner_only(&path)?;
         Ok(())
     }
 
@@ -854,9 +857,11 @@ mod tests {
         let c1 = enclave.increment_counter().unwrap();
         let c2 = enclave.increment_counter().unwrap();
         assert_eq!(c2, c1 + 1);
+        assert!(enclave.sealing_key().is_ok());
 
         enclave.shutdown().unwrap();
         assert_eq!(enclave.state(), EnclaveState::Uninitialized);
+        assert!(enclave.sealing_key().is_err());
     }
 
     #[test]
@@ -882,6 +887,47 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
         assert!(!enclave.is_ready());
+    }
+
+    #[test]
+    fn test_sealing_key_is_refused_after_failed_initialization() {
+        let temp = tempdir().unwrap();
+        let counter_path = temp.path().join(".monotonic_counter");
+        std::fs::write(&counter_path, [0u8; 4]).expect("write truncated counter");
+
+        let config = EnclaveConfig {
+            sealed_data_path: temp.path().to_path_buf(),
+            simulation: true,
+            ..Default::default()
+        };
+        let enclave = TeeEnclave::new(config);
+        assert!(enclave.initialize().is_err());
+        assert!(enclave.sealing_key().is_err());
+    }
+
+    #[test]
+    fn test_counter_increment_is_durably_replaced() {
+        let temp = tempdir().unwrap();
+        let counter_path = temp.path().join(".monotonic_counter");
+        std::fs::write(&counter_path, 7_u64.to_le_bytes()).expect("write prior counter");
+        // A counter history needs its rollback floor witness.
+        crate::enclave::rollback_floor::store(
+            &crate::enclave::rollback_floor::floor_path(temp.path()),
+            7,
+        )
+        .expect("prior floor");
+
+        let config = EnclaveConfig {
+            sealed_data_path: temp.path().to_path_buf(),
+            simulation: true,
+            ..Default::default()
+        };
+        let enclave = TeeEnclave::new(config);
+        enclave.initialize().unwrap();
+        assert_eq!(enclave.increment_counter().unwrap(), 8);
+
+        assert_eq!(std::fs::read(&counter_path).unwrap(), 8_u64.to_le_bytes());
+        assert!(!temp.path().join(".monotonic_counter.tmp").exists());
     }
 
     #[test]

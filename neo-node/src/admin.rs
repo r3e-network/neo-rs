@@ -7,7 +7,7 @@
 //! and the signer/TEE posture resolved at startup.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,14 +18,19 @@ use crate::cli::NodeCli;
 use crate::config::{NodeConfig, SignerProviderKind};
 use crate::signing_provider::NodeSignerRuntime;
 use crate::startup::BackgroundTasks;
+use crate::startup::ban_list_store::{configured_path, write_ban_list};
+use crate::store_stat::StoreStatController;
 use crate::wallet_provider::NodeWalletProvider;
 use neo_admin::config_api::{ConfigChange, apply_config_changes, persist_document};
 use neo_admin::{
-    AccountInfo, AdminActions, AdminServerConfig, AdminSources, ConfigSource, ConfigValidator,
-    DynamicStatus, JsonSource, JsonValue, KeySecurity, KeysReport, KeysSource, LogEntry,
-    LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTableStore,
-    PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
+    AccountInfo, AdminActions, AdminServerConfig, AdminSources, BanInfo, ConfigSource,
+    ConfigValidator, DynamicStatus, JsonSource, JsonValue, KeySecurity, KeysReport, KeysSource,
+    LogEntry, LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTable,
+    PeerTableStore, PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
 };
+use neo_crypto::Hex;
+use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
+use neo_primitives::time_provider::unix_secs;
 use neo_protocol::ProtocolSettings;
 use neo_system::NeoSystem;
 use neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256;
@@ -74,6 +79,9 @@ const ALLOWED_SIGN_PURPOSES: [&str; 4] =
 pub(crate) struct AdminNodeFacts {
     /// A TEE runtime was initialized successfully.
     pub tee_runtime_active: bool,
+    /// The TEE enclave verified its SGX evidence at startup (neither simulated
+    /// nor a debug enclave).
+    pub tee_hardware_attested: bool,
     /// The TEE-sealed wallet is the active signing backend.
     pub tee_wallet_enabled: bool,
     /// The HSM wallet is the active signing backend.
@@ -111,7 +119,11 @@ impl AdminNodeFacts {
         if self.hsm_wallet_enabled {
             "hsm"
         } else if self.tee_wallet_enabled {
-            "host-sealed"
+            if self.tee_hardware_attested {
+                "hardware"
+            } else {
+                "host-sealed"
+            }
         } else if self.nep6_wallet_enabled {
             "software"
         } else {
@@ -124,7 +136,14 @@ impl AdminNodeFacts {
         if self.hsm_wallet_enabled {
             notes.push("HSM wallet: private keys never leave the device.".to_string());
         }
-        if self.tee_wallet_enabled {
+        if self.tee_wallet_enabled && self.tee_hardware_attested {
+            notes.push(
+                "TEE wallet: keys are sealed by an enclave whose SGX evidence was \
+                 verified at startup; per-request attestation still needs the quote \
+                 sidecar."
+                    .to_string(),
+            );
+        } else if self.tee_wallet_enabled {
             notes.push(
                 "TEE wallet: keys are sealed by the host TEE adapter; a malicious host \
                  administrator can still influence sealing."
@@ -148,7 +167,6 @@ impl AdminNodeFacts {
 ///
 /// Fail-closed: a non-loopback bind without a token, or an unparsable bind
 /// address, disables the console instead of weakening it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_admin_console_if_enabled(
     tasks: &BackgroundTasks,
     cli: &NodeCli,
@@ -206,6 +224,10 @@ pub(crate) fn start_admin_console_if_enabled(
     // Created before the storage path is handed to the profile validator: the
     // backup needs the path to carry the storage marker files along.
     let backup = Arc::new(BackupController::new(system.clone(), storage_path.clone()));
+    let store_stat = Arc::new(StoreStatController::new(
+        system.clone(),
+        storage_path.clone(),
+    ));
 
     spawn_status_pump(
         tasks,
@@ -243,7 +265,20 @@ pub(crate) fn start_admin_console_if_enabled(
             let backup = Arc::clone(&backup);
             Arc::new(move || backup.status())
         }),
-        actions: admin_actions(cli, protocol_settings, validator, &ai_agent_runtime, backup),
+        storage: Some({
+            let store_stat = Arc::clone(&store_stat);
+            Arc::new(move || store_stat.status())
+        }),
+        actions: admin_actions(
+            cli,
+            protocol_settings,
+            validator,
+            &ai_agent_runtime,
+            backup,
+            store_stat,
+            &system,
+            configured_path(node_config),
+        ),
     };
 
     let shutdown = tasks.cancellation_token();
@@ -267,10 +302,7 @@ fn initial_snapshot(
     backend_name: Option<&str>,
     facts: &AdminNodeFacts,
 ) -> NodeSnapshot {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = unix_secs();
     NodeSnapshot {
         version: env!("CARGO_PKG_VERSION").to_string(),
         network_name: network_name(protocol_settings.network).to_string(),
@@ -352,6 +384,11 @@ async fn status_pump_loop(
         // The peer table doubles as the peer-height source: `peer_lag` is
         // derived from the same snapshots the console renders.
         let snapshots = system.remote_node_snapshots().await.unwrap_or_default();
+        let banned = system
+            .local_node_state()
+            .await
+            .map(|local_node| ban_infos(local_node.banned_entries()))
+            .unwrap_or_default();
         let max_peer_height = snapshots
             .iter()
             .map(|snapshot| snapshot.last_block_index)
@@ -359,8 +396,8 @@ async fn status_pump_loop(
             .unwrap_or(0);
         let peer_lag = max_peer_height.saturating_sub(block_height);
         peers
-            .update(
-                snapshots
+            .update(PeerTable {
+                peers: snapshots
                     .into_iter()
                     .map(|snapshot| PeerInfo {
                         address: snapshot.remote_address.to_string(),
@@ -371,7 +408,8 @@ async fn status_pump_loop(
                         last_seen_unix: snapshot.timestamp,
                     })
                     .collect(),
-            )
+                banned,
+            })
             .await;
 
         if tick.is_multiple_of(DISK_SAMPLE_EVERY_TICKS) {
@@ -694,12 +732,13 @@ fn provider_kind_label(kind: SignerProviderKind) -> &'static str {
 
 fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
     let privacy = node_config.privacy.as_ref();
-    let mode = if facts.tee_runtime_active {
-        if cfg!(feature = "tee-sgx") {
-            "hardware-sgx"
-        } else {
-            "host-sealed"
-        }
+    // `hardware-sgx` and a verified attestation are reported only for an enclave
+    // that actually verified SGX evidence; a simulated or debug enclave, or a
+    // build without `tee-sgx`, seals on the host.
+    let mode = if facts.tee_hardware_attested {
+        "hardware-sgx"
+    } else if facts.tee_runtime_active {
+        "host-sealed"
     } else {
         "disabled"
     };
@@ -713,6 +752,13 @@ fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
     if !cfg!(feature = "tee") {
         notes.push(
             "Build with --features tee (or tee-sgx for SGX hardware) to enable TEE.".to_string(),
+        );
+    }
+    if facts.tee_runtime_active && !facts.tee_hardware_attested {
+        notes.push(
+            "The TEE runtime is simulated or a debug enclave: no SGX evidence was \
+             verified, so keys are host-sealed."
+                .to_string(),
         );
     }
     if facts.tee_wallet_enabled {
@@ -730,12 +776,8 @@ fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
         encryption_mode: privacy
             .map(|privacy| privacy.encryption_mode.clone())
             .unwrap_or_default(),
-        allow_simulation: std::env::var("NEO_TEE_ALLOW_SIMULATION").is_ok_and(|value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        }),
-        // Strict mode fails closed at init, so a live runtime implies the
-        // startup attestation verified.
-        attestation_verified: facts.tee_runtime_active,
+        allow_simulation: neo_primitives::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
+        attestation_verified: facts.tee_hardware_attested,
         wallet_sealed: facts.tee_wallet_enabled,
         notes,
     }
@@ -744,7 +786,7 @@ fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> TeeReport {
 /// Operator actions served by the console: NEP-6 wallet creation and
 /// inspection, `[unlock_wallet]` wiring, RPC credential rotation, signer
 /// service configuration, role/telemetry section writes, on-demand AI
-/// diagnostics, and storage backups. Every profile write reuses the console's
+/// diagnostics, storage backups, store measurements, and peer bans. Every profile write reuses the console's
 /// validate/backup/atomic-replace path, so a failed action never leaves a
 /// half-written profile behind.
 fn admin_actions(
@@ -753,6 +795,9 @@ fn admin_actions(
     validator: ConfigValidator,
     ai_agent_runtime: &Arc<AiAgentRuntime>,
     backup: Arc<BackupController>,
+    store_stat: Arc<StoreStatController>,
+    system: &Arc<NeoSystem>,
+    ban_list_path: Option<PathBuf>,
 ) -> AdminActions {
     let settings = Arc::new(protocol_settings.clone());
     let profile = cli.config.clone();
@@ -811,7 +856,108 @@ fn admin_actions(
         start_backup: Some(Arc::new(move |params: JsonValue| {
             backup.start(&required_str(&params, "target")?)
         })),
+        measure_storage: Some(Arc::new(move |_params: JsonValue| store_stat.start())),
+        set_peer_ban: Some(Arc::new({
+            let system = Arc::clone(system);
+            move |params: JsonValue| set_peer_ban_action(params, &system, ban_list_path.as_deref())
+        })),
     }
+}
+
+/// The bans in force, as the console lists them.
+fn ban_infos(entries: Vec<BanEntry>) -> Vec<BanInfo> {
+    entries
+        .into_iter()
+        .map(|entry| BanInfo {
+            address: entry.ip.to_string(),
+            banned_at_unix: entry.banned_at,
+            expires_at_unix: entry.expires_at_unix(),
+            reason: entry.reason,
+        })
+        .collect()
+}
+
+/// Bitcoin Core's `setban` for the console: adds or removes an operator ban
+/// and returns the bans in force. An added ban also drops the address's live
+/// sessions, and the ban list file is written at once, so the change survives
+/// an unclean stop.
+fn set_peer_ban_action(
+    params: JsonValue,
+    system: &NeoSystem,
+    ban_list_path: Option<&Path>,
+) -> Result<JsonValue, String> {
+    let (ip, command) = parse_peer_ban(&params)?;
+    let local_node = system
+        .context()
+        .local_node_service()
+        .ok()
+        .flatten()
+        .ok_or_else(|| "the local node is unavailable".to_string())?;
+
+    match command {
+        PeerBan::Add { duration, reason } => {
+            // The action body runs on the console's blocking dispatch thread.
+            tokio::runtime::Handle::current()
+                .block_on(system.local_node_handle().ban_peer(ip, duration, reason))
+                .map_err(|err| err.to_string())?;
+        }
+        PeerBan::Remove => {
+            local_node.unban_peer(&ip);
+        }
+    }
+
+    let entries = local_node.banned_entries();
+    if let Some(path) = ban_list_path {
+        write_ban_list(path, &entries);
+    }
+    Ok(json!({ "banned": ban_infos(entries) }))
+}
+
+/// The two directions of Bitcoin Core's `setban`.
+#[derive(Debug, PartialEq, Eq)]
+enum PeerBan {
+    /// Ban the address for a term.
+    Add {
+        /// How long the ban lasts.
+        duration: Duration,
+        /// Reason recorded with the ban.
+        reason: String,
+    },
+    /// Lift the ban.
+    Remove,
+}
+
+/// Reads `{ "ip", "command": "add" | "remove", "bantime"?, "reason"? }`.
+/// `bantime` is a number of seconds, one day when left out.
+fn parse_peer_ban(params: &JsonValue) -> Result<(IpAddr, PeerBan), String> {
+    let ip: IpAddr = required_str(params, "ip")?
+        .parse()
+        .map_err(|_| "'ip' must be an IP address".to_string())?;
+    let command = match required_str(params, "command")?.as_str() {
+        "add" => {
+            let seconds = match params.get("bantime") {
+                None | Some(JsonValue::Null) => DEFAULT_BAN_DURATION.as_secs(),
+                Some(value) => value
+                    .as_u64()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or("'bantime' must be a positive number of seconds")?,
+            };
+            let reason = params
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("banned by operator")
+                .to_string();
+            PeerBan::Add {
+                duration: Duration::from_secs(seconds),
+                reason,
+            }
+        }
+        "remove" => PeerBan::Remove,
+        _ => return Err("'command' must be 'add' or 'remove'".to_string()),
+    };
+    Ok((ip, command))
 }
 
 fn required_str(params: &JsonValue, key: &str) -> Result<String, String> {
@@ -882,7 +1028,7 @@ fn create_wallet_action(
         "accounts": [{
             "address": account.address(),
             "script_hash": account.script_hash().to_string(),
-            "public_key_hex": hex::encode(key.compressed_public_key()),
+            "public_key_hex": Hex::encode(key.compressed_public_key()),
             "is_default": true,
         }],
         "note": "the private key was NEP-2 encrypted into the file and never displayed or logged",
@@ -907,7 +1053,7 @@ fn open_wallet_action(
             let public_key_hex = account
                 .contract()
                 .filter(|contract| contract.script.len() >= 35)
-                .map(|contract| hex::encode(&contract.script[2..35]));
+                .map(|contract| Hex::encode(&contract.script[2..35]));
             json!({
                 "address": account.address(),
                 "script_hash": account.script_hash().to_string(),
@@ -974,13 +1120,10 @@ fn rotate_rpc_credentials_action(
     profile: &Path,
     validator: &ConfigValidator,
 ) -> Result<JsonValue, String> {
-    use rand::RngCore;
-    let mut user_bytes = [0u8; 6];
-    let mut pass_bytes = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut user_bytes);
-    rand::rngs::OsRng.fill_bytes(&mut pass_bytes);
-    let user = format!("neo-{}", hex::encode(user_bytes));
-    let password = Zeroizing::new(hex::encode(pass_bytes));
+    let user_bytes = neo_primitives::random::random_array::<6>();
+    let pass_bytes = neo_primitives::random::random_array::<24>();
+    let user = format!("neo-{}", Hex::encode(user_bytes));
+    let password = Zeroizing::new(Hex::encode(pass_bytes));
 
     let original = read_profile(profile)?;
     let document: toml_edit::DocumentMut = original
@@ -1072,7 +1215,7 @@ fn configure_signer_service_action(
     if contract.script.len() < 35 {
         return Err("the account contract is not a standard signature contract".to_string());
     }
-    let public_key_hex = hex::encode(&contract.script[2..35]);
+    let public_key_hex = Hex::encode(&contract.script[2..35]);
     let script_hash = account.script_hash().to_string();
 
     // The node unlocks its wallet before the signer service initializes, so
@@ -1984,6 +2127,29 @@ mod tests {
     }
 
     #[test]
+    fn tee_posture_reports_hardware_only_for_an_attested_enclave() {
+        let config: NodeConfig = toml::from_str("[rpc]\nenabled = true\n").expect("profile");
+        let host_sealed = AdminNodeFacts {
+            tee_runtime_active: true,
+            tee_wallet_enabled: true,
+            ..AdminNodeFacts::default()
+        };
+        assert_eq!(host_sealed.security_level(), "host-sealed");
+        let report = tee_report(&config, &host_sealed);
+        assert_eq!(report.mode, "host-sealed");
+        assert!(!report.attestation_verified);
+
+        let attested = AdminNodeFacts {
+            tee_hardware_attested: true,
+            ..host_sealed
+        };
+        assert_eq!(attested.security_level(), "hardware");
+        let report = tee_report(&config, &attested);
+        assert_eq!(report.mode, "hardware-sgx");
+        assert!(report.attestation_verified);
+    }
+
+    #[test]
     fn roles_report_reflects_profile_and_facts() {
         let config: NodeConfig = toml::from_str(
             "[rpc]\nenabled = true\n\n[oracle_service]\nenabled = true\nnodes = [\"https://neo.org\"]\n\n[diagnostics]\nenabled = true\n",
@@ -2043,5 +2209,84 @@ mod tests {
         let tail = read_audit_tail("definitely-missing-audit-file.jsonl");
         assert_eq!(tail["entries"].as_array().unwrap().len(), 0);
         assert_eq!(tail["truncated"], false);
+    }
+
+    #[test]
+    fn peer_ban_request_defaults_to_a_day_and_an_operator_reason() {
+        let (ip, command) =
+            parse_peer_ban(&json!({ "ip": "203.0.113.7", "command": "add", "reason": "  " }))
+                .expect("default add request");
+
+        assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
+        assert_eq!(
+            command,
+            PeerBan::Add {
+                duration: DEFAULT_BAN_DURATION,
+                reason: "banned by operator".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_peer_ban(&json!({ "ip": "2001:db8::1", "command": "remove" }))
+                .expect("remove request"),
+            ("2001:db8::1".parse().expect("ipv6"), PeerBan::Remove)
+        );
+    }
+
+    #[test]
+    fn peer_ban_request_refuses_what_it_cannot_enforce() {
+        for params in [
+            json!({ "command": "add" }),
+            json!({ "ip": "203.0.113.7" }),
+            json!({ "ip": "node.example", "command": "add" }),
+            json!({ "ip": "203.0.113.7", "command": "add", "bantime": 0 }),
+            json!({ "ip": "203.0.113.7", "command": "add", "bantime": "1h" }),
+            json!({ "ip": "203.0.113.7", "command": "lift" }),
+        ] {
+            assert!(parse_peer_ban(&params).is_err(), "{params}");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_peer_ban_action_lists_what_it_changes_and_keeps_the_file_current() {
+        let system =
+            Arc::new(NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system"));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("banlist.json");
+
+        // The console runs action bodies on the blocking pool.
+        let run = |params: JsonValue| {
+            let system = Arc::clone(&system);
+            let file = file.clone();
+            tokio::task::spawn_blocking(move || set_peer_ban_action(params, &system, Some(&file)))
+        };
+        let added = run(
+            json!({ "ip": "203.0.113.7", "command": "add", "bantime": 3600, "reason": "flooding" }),
+        )
+        .await
+        .expect("blocking action")
+        .expect("ban accepted");
+        let written = std::fs::read_to_string(&file).expect("ban list written");
+        let removed = run(json!({ "ip": "203.0.113.7", "command": "remove" }))
+            .await
+            .expect("blocking action")
+            .expect("unban accepted");
+
+        assert_eq!(added["banned"][0]["address"], "203.0.113.7");
+        assert_eq!(added["banned"][0]["reason"], "flooding");
+        assert_eq!(
+            added["banned"][0]["expires_at_unix"].as_u64(),
+            Some(
+                added["banned"][0]["banned_at_unix"]
+                    .as_u64()
+                    .expect("issued")
+                    + 3600
+            )
+        );
+        assert!(written.contains("203.0.113.7"));
+        assert_eq!(removed["banned"].as_array().expect("no bans").len(), 0);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("ban list rewritten"),
+            ""
+        );
     }
 }

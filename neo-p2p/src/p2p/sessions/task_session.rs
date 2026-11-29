@@ -657,7 +657,7 @@ impl TaskSession {
 
     /// Removes and returns any index tasks that exceeded the timeout.
     pub fn prune_timed_out_index_tasks(&mut self, timeout: Duration) -> Vec<u32> {
-        self.prune_index_tasks(timeout)
+        Self::prune_tasks(&mut self.index_tasks, timeout)
     }
 
     /// How long the peer has gone without delivering a block.
@@ -693,10 +693,6 @@ impl TaskSession {
             }
         });
         expired
-    }
-
-    fn prune_index_tasks(&mut self, timeout: Duration) -> Vec<u32> {
-        Self::prune_tasks(&mut self.index_tasks, timeout)
     }
 
     /// Returns an iterator of hashes currently requested from the peer.

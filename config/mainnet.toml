@@ -23,6 +23,10 @@ seed_nodes = [
 enable_compression = true
 broadcast_history_limit = 100000
 
+# Ban list file (opt-in). Bans in force are written here on a clean shutdown and
+# after an operator ban through the admin console, and read back at the next start.
+#ban_list_path = "data/banlist.json"
+
 [rpc]
 enabled = true
 port = 10332
@@ -69,6 +73,7 @@ quarantine_ttl_ms = 30000
 proposal_scan_budget = 2048
 rule_version = "node-diagnostics-v1"
 allow_consensus_restart = false
+allow_transaction_quarantine = false
 restricted_probe_enabled = false
 restricted_probe_worker_path = "neo-probe"
 restricted_probe_queue_capacity = 16
@@ -77,6 +82,14 @@ restricted_probe_run_timeout_ms = 3000
 restricted_probe_suite_timeout_ms = 7000
 restricted_probe_memory_limit_bytes = 268435456
 restricted_probe_frame_limit_bytes = 524288
+# Sender admission-burst rule: sender_burst_threshold refused (but correctly
+# signed) admissions of one sender within sender_burst_window_ms produce
+# evidence. Only with allow_transaction_quarantine = true and observe_only =
+# false are up to sender_burst_max_quarantined of that sender's pooled
+# transactions left out of local proposals until the label expires.
+sender_burst_window_ms = 10000
+sender_burst_threshold = 64
+sender_burst_max_quarantined = 16
 
 [logging]
 level = "info"
@@ -91,6 +104,9 @@ max_transactions_per_block = 512
 
 [mempool]
 max_transactions = 50000
+# Keep the pooled transactions across a clean restart (written on shutdown,
+# verified again at the next start). Unset: nothing is written.
+#persistence_path = "data/mempool.snapshot"
 
 # Enable StateService so fresh sync populates the state-root MPT trie that
 # `mainnet_state_roots_vs_csharp` bulk-test reads from. Path is absolute
@@ -107,6 +123,9 @@ path = "../mainnet/StateRoot"
 # [storage.prefetch] and is off by default.
 
 # HSM / hardware_tee signer (PKCS#11) - uncomment and adapt to enable.
+# `hardware_tee` binds only to the enclave wallet of a hardware-attested TEE
+# (node started with --tee from a tee-sgx build on real SGX hardware, not a
+# debug build); with any other wallet startup fails closed.
 # The HSM user PIN is deliberately absent: it is only ever read from the
 # NEO_HSM_PIN environment variable so no secret lands in TOML files.
 #[signer_service]

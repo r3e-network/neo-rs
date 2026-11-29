@@ -132,17 +132,6 @@ impl NeoToken {
     pub(super) fn decode_committee_with_votes_value(
         value: StackValue,
     ) -> Result<Vec<(ECPoint, BigInt)>, String> {
-        fn stack_value_to_bigint(value: &StackValue) -> Option<BigInt> {
-            match value {
-                StackValue::Integer(value) => Some(BigInt::from(*value)),
-                StackValue::Boolean(value) => Some(BigInt::from(i32::from(*value))),
-                StackValue::BigInteger(bytes)
-                | StackValue::ByteString(bytes)
-                | StackValue::Buffer(bytes) => Some(BigInt::from_signed_bytes_le(bytes)),
-                _ => None,
-            }
-        }
-
         fn decode_entry(entry: &StackValue) -> Result<Option<(ECPoint, BigInt)>, String> {
             let (StackValue::Struct(elements) | StackValue::Array(elements)) = entry else {
                 return Ok(None);
@@ -153,7 +142,8 @@ impl NeoToken {
             }
 
             let point = committee_public_key_from_stack_value(&elements[0])?;
-            let votes = stack_value_to_bigint(&elements[1])
+            let votes = elements[1]
+                .to_bigint()
                 .ok_or_else(|| "invalid committee votes".to_string())?;
 
             Ok(Some((point, votes)))
@@ -305,15 +295,10 @@ impl NeoToken {
             standby_index.insert(pk.as_bytes().to_vec(), index);
         }
 
-        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
-        let blocked_started = profiling.then(std::time::Instant::now);
-        let policy = PolicyContract::new();
-        let blocked_accounts = policy.blocked_accounts_snapshot(snapshot);
-        let blocked_ms =
-            blocked_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1_000.0);
+        let (blocked_accounts, blocked_ms, scan_started) =
+            PolicyContract::blocked_accounts_profiled(snapshot);
         let has_blocked_accounts = !blocked_accounts.is_empty();
 
-        let scan_started = profiling.then(std::time::Instant::now);
         let mut scanned_candidates = 0usize;
         let mut votes_by_index = vec![BigInt::zero(); standby.len()];
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_CANDIDATE);
@@ -412,11 +397,12 @@ impl NeoToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
     use neo_storage::persistence::PersistenceDataCache;
 
     fn sample_committee_point() -> ECPoint {
         let encoded =
-            hex::decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
+            Hex::try_decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
                 .expect("hex");
         ECPoint::from_bytes(&encoded).expect("valid ECPoint")
     }

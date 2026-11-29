@@ -5,6 +5,7 @@
 //! Rust interpreter. This is a small, dependency-free C# parity check that
 //! does not require the C# toolchain at test time.
 
+use neo_crypto::Hex;
 use neo_vm::{ExecutionEngine, Script, StackValue, VmState, interpret};
 
 fn format_value(value: &StackValue) -> String {
@@ -15,7 +16,7 @@ fn format_value(value: &StackValue) -> String {
         }
         StackValue::Boolean(value) => format!("bool:{}", u8::from(*value)),
         StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
-            format!("bytes:{}", hex::encode(bytes))
+            format!("bytes:{}", Hex::encode(bytes))
         }
         StackValue::Array(items) => format!(
             "array:[{}]",
@@ -71,7 +72,7 @@ fn csharp_vm_arithmetic_and_comparison_vectors_match() {
     ];
 
     for (hex, expected_state, expected_stack) in vectors {
-        let script = hex::decode(hex).expect("valid script hex");
+        let script = Hex::try_decode(hex).expect("valid script hex");
         let (state, stack) = match interpret(&script) {
             Ok(result) => {
                 let state = match result.state {
@@ -100,7 +101,11 @@ fn csharp_newarray_reference_count_matches() {
     // 1001 (the array plus its 1000 null children).
     let mut engine = ExecutionEngine::new(None);
     engine
-        .load_script(Script::new_relaxed(hex::decode("01e803c3").unwrap()), -1, 0)
+        .load_script(
+            Script::new_relaxed(Hex::try_decode("01e803c3").unwrap()),
+            -1,
+            0,
+        )
         .expect("load script");
     engine.execute_next().expect("push count");
     engine.execute_next().expect("newarray");

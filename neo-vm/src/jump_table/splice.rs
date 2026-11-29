@@ -5,7 +5,7 @@
 use crate::error::VmError;
 use crate::error::VmResult;
 use crate::execution_engine::ExecutionEngine;
-use crate::jump_table::{JumpTable, register_jump_handlers};
+use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 use crate::stack_item::StackItem;
 use crate::{Instruction, OpCode, semantics::splice as splice_rules};
 use num_traits::ToPrimitive;
@@ -28,9 +28,7 @@ fn new_buffer(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmRes
     // v3.11.2 NewBuffer collects the buffer length it pushed.
     let length = {
         // Get the current context
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         // Pop the size from the stack
         let size = context
@@ -57,9 +55,7 @@ fn memcpy(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<
     // v3.11.2 Memcpy collects the byte count it copied.
     let count = {
         // Get the current context
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         // Pop the values from the stack
         // Pop order matches C#: count, src_index, src, dst_index, dst
@@ -117,9 +113,7 @@ fn cat(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
     let max_item_size = engine.limits().max_item_size as usize;
     // v3.11.2 Cat collects the concatenated length (x1.Length + x2.Length).
     let length = {
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         let x2 = crate::StackValue::try_from(context.pop()?)
             .map_err(|_| VmError::invalid_type_simple("Expected GetSpan-compatible CAT operand"))?;
@@ -148,9 +142,7 @@ fn substr(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<
     // v3.11.2 SubStr collects the byte count it pushed.
     let count = {
         // Get the current context
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         // Pop the values from the stack
         let count = context
@@ -181,9 +173,7 @@ fn left(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
     // v3.11.2 Left collects the byte count it pushed.
     let count = {
         // Get the current context
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         // Pop the values from the stack
         let count = context
@@ -208,9 +198,7 @@ fn right(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
     // v3.11.2 Right collects the byte count it pushed.
     let count = {
         // Get the current context
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         // Pop the values from the stack
         let count = context

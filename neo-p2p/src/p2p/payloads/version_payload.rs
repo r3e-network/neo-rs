@@ -15,6 +15,7 @@ use super::node_capability::{
 };
 use neo_io_crate::serializable::helper::get_var_size_str;
 use neo_io_crate::{BinaryWriter, IoResult, MemoryReader, Serializable};
+use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version constant
@@ -58,10 +59,7 @@ impl VersionPayload {
         Self {
             network,
             version: PROTOCOL_VERSION,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-                .min(u32::MAX as u64) as u32,
+            timestamp: unix_secs().min(u32::MAX as u64) as u32,
             nonce,
             user_agent,
             capabilities,

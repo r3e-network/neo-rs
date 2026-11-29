@@ -19,7 +19,7 @@ use tracing::trace;
 use super::actors::TransactionRouterHandle;
 use super::registry::ServiceRegistry;
 use super::relay::{RelayExtensibleCache, RelayExtensibleEntry};
-use super::system::ReadinessStatus;
+use super::system::{ReadinessSource, ReadinessStatus};
 use crate::blockchain::BlockchainHandle;
 use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
@@ -31,12 +31,13 @@ use crate::network::p2p::{
 use crate::services::StateStoreService as StateStore;
 use crate::services::SystemContext;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
+use neo_io_crate::HashSetCache;
 use neo_ledger::{HeaderCache, LedgerContext};
 use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::LogEventArgs;
 use neo_primitives::LogLevel;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
-use neo_primitives::{UInt160, UInt256};
+use neo_primitives::{UInt160, UInt256, VerifyResult};
 use neo_protocol::execution::conversions::{convert_ledger_block, convert_ledger_header};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
@@ -154,6 +155,8 @@ pub struct NeoSystemContext {
     pub(crate) state_service_enabled: bool,
     pub(crate) state_store: Option<Arc<dyn StateStore>>,
     pub(crate) memory_pool: Arc<Mutex<MemoryPool>>,
+    /// Hashes of transactions refused since the last block was persisted.
+    pub(crate) recent_rejects: Mutex<HashSetCache<UInt256>>,
     pub(crate) header_cache: Arc<HeaderCache>,
     pub(crate) local_node_state: Arc<LocalNode>,
     pub(crate) settings: Arc<ProtocolSettings>,
@@ -166,6 +169,10 @@ pub struct NeoSystemContext {
     /// Fast sync mode - disables expensive event publishing during initial sync
     pub(crate) fast_sync_mode: Arc<AtomicBool>,
 }
+
+/// How many refused transactions are kept. The oldest is dropped first, so a
+/// flood of invalid transactions costs a bounded amount of memory.
+pub(crate) const RECENT_REJECTS_CAPACITY: usize = 50_000;
 
 impl fmt::Debug for NeoSystemContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -180,8 +187,23 @@ impl fmt::Debug for NeoSystemContext {
             .field("store", &"Store")
             .field("ledger_height", &self.ledger.current_height())
             .field("memory_pool_size", &self.memory_pool.lock().count())
+            .field("recent_rejects", &self.recent_rejects.lock().count())
             .field("cached_headers", &self.header_cache.count())
             .finish()
+    }
+}
+
+impl ReadinessSource for NeoSystemContext {
+    fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus {
+        NeoSystemContext::readiness(self, max_header_lag)
+    }
+
+    fn has_named_service(&self, name: &str) -> bool {
+        NeoSystemContext::has_named_service(self, name)
+    }
+
+    fn rpc_service_name(&self) -> String {
+        NeoSystemContext::rpc_service_name(self)
     }
 }
 
@@ -327,44 +349,10 @@ impl NeoSystemContext {
 
     /// Snapshot of basic readiness (ledger sync) using the provided lag threshold.
     pub fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus {
-        self.neo_system().map_or(
-            ReadinessStatus {
-                block_height: 0,
-                header_height: 0,
-                header_lag: u32::MAX,
-                healthy: false,
-                rpc_ready: false,
-                storage_ready: false,
-            },
-            |sys| sys.readiness(max_header_lag),
-        )
-    }
-
-    /// Snapshot of readiness annotated with optional service checks (by name) and storage state.
-    pub fn readiness_with_services(
-        &self,
-        max_header_lag: Option<u32>,
-        rpc_service_name: Option<&str>,
-        storage_ready: Option<bool>,
-    ) -> ReadinessStatus {
-        self.readiness(max_header_lag).with_service_checks(
-            rpc_service_name,
-            storage_ready,
-            |name| self.has_named_service(name),
-        )
-    }
-
-    /// Convenience wrapper that uses the configured RPC service name for this network.
-    pub fn readiness_with_defaults(
-        &self,
-        max_header_lag: Option<u32>,
-        storage_ready: Option<bool>,
-    ) -> ReadinessStatus {
-        self.readiness_with_services(
-            max_header_lag,
-            Some(&self.rpc_service_name()),
-            storage_ready,
-        )
+        self.neo_system()
+            .map_or_else(ReadinessStatus::unhealthy, |sys| {
+                sys.readiness(max_header_lag)
+            })
     }
 
     /// Returns `true` when the node is considered ready (sync within the given lag).
@@ -724,6 +712,30 @@ impl NeoSystemContext {
             })
     }
 
+    /// Returns true when the transaction was refused since the last block was
+    /// persisted.
+    ///
+    /// Nothing about a refused transaction can have changed in between, so a
+    /// peer announcing it again is answered without another verification.
+    pub fn is_recently_rejected(&self, hash: &UInt256) -> bool {
+        self.recent_rejects.lock().contains(hash)
+    }
+
+    /// Remembers a transaction refused with `result` until the next block is
+    /// persisted. A refusal that does not judge the transaction is not kept.
+    pub(crate) fn remember_rejection(&self, hash: UInt256, result: VerifyResult) {
+        if is_judgement(result) {
+            self.recent_rejects.lock().try_add(hash);
+        }
+    }
+
+    /// Forgets every refused transaction. Called when a block is persisted:
+    /// balances, conflicts and expiry all follow the chain tip, so a refusal
+    /// may no longer hold.
+    pub(crate) fn forget_rejections(&self) {
+        self.recent_rejects.lock().clear();
+    }
+
     /// Protocol settings shared with network components.
     pub fn settings(&self) -> Arc<ProtocolSettings> {
         self.settings.clone()
@@ -955,6 +967,10 @@ impl P2PContext for NeoSystemContext {
         NeoSystemContext::contains_conflict_hash(self, hash, signers)
     }
 
+    fn is_recently_rejected(&self, hash: &UInt256) -> bool {
+        NeoSystemContext::is_recently_rejected(self, hash)
+    }
+
     fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
         NeoSystemContext::mempool_transaction_hashes(self)
     }
@@ -968,5 +984,46 @@ impl P2PContext for NeoSystemContext {
         self.tx_router
             .enqueue_preverify_from(transaction, relay, sender)
             .await
+    }
+}
+
+/// Whether `result` judges the transaction it refused.
+///
+/// `Succeed` and `AlreadyInPool` are not refusals: the pool answers for the
+/// transaction. `UnableToVerify`, `LocalFailure` and `Unknown` report this
+/// node's condition rather than the transaction's, so a later attempt may
+/// succeed.
+fn is_judgement(result: VerifyResult) -> bool {
+    !matches!(
+        result,
+        VerifyResult::Succeed
+            | VerifyResult::AlreadyInPool
+            | VerifyResult::UnableToVerify
+            | VerifyResult::LocalFailure
+            | VerifyResult::Unknown
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_pools_own_answers_and_this_nodes_condition_are_not_judgements() {
+        for result in [
+            VerifyResult::Succeed,
+            VerifyResult::AlreadyInPool,
+            VerifyResult::UnableToVerify,
+            VerifyResult::LocalFailure,
+            VerifyResult::Unknown,
+        ] {
+            assert!(!is_judgement(result), "{result:?}");
+        }
+
+        let judgements = (0..=16u8)
+            .filter_map(VerifyResult::from_byte)
+            .filter(|result| is_judgement(*result))
+            .count();
+        assert_eq!(judgements, 12);
     }
 }

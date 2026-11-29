@@ -1,0 +1,341 @@
+//! Building blocks for wallets whose signing keys live outside this process.
+//!
+//! Hardware (HSM) and enclave (TEE) wallets differ only in *how* a key signs.
+//! Everything else — the single-signature account, the account index with its
+//! default-account pointer and transaction signing for the signers a wallet
+//! owns — lives here, so each adapter only contributes a [`SigningBackend`].
+
+use crate::account::{Contract, WalletAccount, Witness};
+use crate::helper::Helper;
+use crate::signing::witness_from_signature;
+use crate::wallet::{WalletError, WalletResult};
+use neo_crypto::{ECCurve, ECPoint};
+use neo_primitives::UInt160;
+use neo_protocol::ProtocolSettings;
+use neo_protocol::get_sign_data_vec;
+use neo_protocol::payloads::transaction::Transaction;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The key-holding side of an [`ExternalKeyAccount`]: an HSM, an enclave, ...
+pub trait SigningBackend: Send + Sync + 'static {
+    /// Short name of the key holder, used in error messages (`"HSM"`, `"TEE"`).
+    fn kind(&self) -> &'static str;
+
+    /// Signs `data` with the account key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::AccountLocked`] while the key is locked, or
+    /// [`WalletError::SigningFailed`] when the key holder rejects the request.
+    fn sign_data(&self, data: &[u8]) -> WalletResult<Vec<u8>>;
+
+    /// Whether the key is currently locked.
+    fn is_locked(&self) -> bool;
+
+    /// Locks the key.
+    fn lock(&self);
+
+    /// Unlocks the key with `password`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::InvalidPassword`] when the key holder rejects it.
+    fn unlock(&self, password: &str) -> WalletResult<bool>;
+
+    /// Checks `password` without leaving the key unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the check itself fails; a rejected password is
+    /// reported as `Ok(false)`.
+    fn verify_password(&self, password: &str) -> WalletResult<bool>;
+}
+
+/// A single-signature [`WalletAccount`] whose key never enters this process.
+pub struct ExternalKeyAccount<B: SigningBackend> {
+    script_hash: UInt160,
+    label: Option<String>,
+    is_default: AtomicBool,
+    contract: Contract,
+    protocol_settings: Arc<ProtocolSettings>,
+    backend: B,
+}
+
+impl<B: SigningBackend> ExternalKeyAccount<B> {
+    /// Creates the account for `public_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the public key is not a valid secp256r1 point or
+    /// `script_hash` is not the hash of its signature contract.
+    pub fn new(
+        backend: B,
+        protocol_settings: Arc<ProtocolSettings>,
+        label: Option<String>,
+        public_key: &[u8],
+        script_hash: [u8; 20],
+    ) -> WalletResult<Self> {
+        let script_hash = UInt160::from_bytes(&script_hash)
+            .map_err(|error| WalletError::Other(error.to_string()))?;
+        let contract = signature_contract(public_key)?;
+        if contract.script_hash() != script_hash {
+            return Err(WalletError::Other(format!(
+                "Script hash mismatch for {} key {script_hash}",
+                backend.kind()
+            )));
+        }
+
+        Ok(Self {
+            script_hash,
+            label,
+            is_default: AtomicBool::new(false),
+            contract,
+            protocol_settings,
+            backend,
+        })
+    }
+
+    /// Signs `data` with the key held by the backend.
+    pub fn sign_data(&self, data: &[u8]) -> WalletResult<Vec<u8>> {
+        self.backend.sign_data(data)
+    }
+
+    /// Reflects the owning wallet's default-account pointer in this account.
+    fn set_default(&self, is_default: bool) {
+        self.is_default.store(is_default, Ordering::SeqCst);
+    }
+}
+
+impl<B: SigningBackend> WalletAccount for ExternalKeyAccount<B> {
+    fn script_hash(&self) -> UInt160 {
+        self.script_hash
+    }
+
+    fn address(&self) -> String {
+        Helper::to_address(&self.script_hash, self.protocol_settings.address_version)
+    }
+
+    fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    fn set_label(&mut self, label: Option<String>) {
+        self.label = label;
+    }
+
+    fn is_default(&self) -> bool {
+        self.is_default.load(Ordering::SeqCst)
+    }
+
+    fn set_is_default(&mut self, is_default: bool) {
+        self.is_default.store(is_default, Ordering::SeqCst);
+    }
+
+    fn is_locked(&self) -> bool {
+        self.backend.is_locked()
+    }
+
+    fn has_key(&self) -> bool {
+        true
+    }
+
+    fn get_key(&self) -> Option<crate::key_pair::KeyPair> {
+        None
+    }
+
+    fn contract(&self) -> Option<&Contract> {
+        Some(&self.contract)
+    }
+
+    /// The account is bound to its backend key, so only a contract for the
+    /// same script hash replaces the stored one.
+    fn set_contract(&mut self, contract: Option<Contract>) {
+        if let Some(contract) = contract
+            && contract.script_hash() == self.script_hash
+        {
+            self.contract = contract;
+        }
+    }
+
+    fn protocol_settings(&self) -> &Arc<ProtocolSettings> {
+        &self.protocol_settings
+    }
+
+    fn unlock(&mut self, password: &str) -> WalletResult<bool> {
+        self.backend.unlock(password)
+    }
+
+    fn lock(&mut self) {
+        self.backend.lock();
+    }
+
+    fn verify_password(&self, password: &str) -> WalletResult<bool> {
+        self.backend.verify_password(password)
+    }
+
+    fn export_wif(&self) -> WalletResult<String> {
+        Err(WalletError::Other(format!(
+            "{} accounts cannot export WIF",
+            self.backend.kind()
+        )))
+    }
+
+    fn export_nep2(&self, _password: &str) -> WalletResult<String> {
+        Err(WalletError::Other(format!(
+            "{} accounts cannot export NEP-2",
+            self.backend.kind()
+        )))
+    }
+
+    fn create_witness(&self, sign_data: &[u8]) -> WalletResult<Witness> {
+        witness_from_signature(&self.sign_data(sign_data)?, &self.contract.script)
+    }
+}
+
+/// The accounts of an external-key wallet, indexed by script hash, with one
+/// of them marked as the wallet default.
+pub struct AccountIndex<B: SigningBackend> {
+    accounts: RwLock<HashMap<UInt160, Arc<ExternalKeyAccount<B>>>>,
+    default: RwLock<Option<UInt160>>,
+}
+
+impl<B: SigningBackend> AccountIndex<B> {
+    /// Indexes `accounts` and marks `default` as the default account.
+    pub fn new(accounts: HashMap<UInt160, Arc<ExternalKeyAccount<B>>>, default: UInt160) -> Self {
+        let index = Self {
+            accounts: RwLock::new(accounts),
+            default: RwLock::new(None),
+        };
+        index.mark_default(Some(default));
+        index
+    }
+
+    /// Whether an account with this script hash is indexed.
+    pub fn contains(&self, script_hash: &UInt160) -> bool {
+        self.accounts.read().contains_key(script_hash)
+    }
+
+    /// The account with this script hash, with its concrete backend.
+    pub fn account(&self, script_hash: &UInt160) -> Option<Arc<ExternalKeyAccount<B>>> {
+        self.accounts.read().get(script_hash).cloned()
+    }
+
+    /// Script hash of the default account, if any.
+    pub fn default_hash(&self) -> Option<UInt160> {
+        *self.default.read()
+    }
+
+    /// The account with this script hash.
+    pub fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
+        self.account(script_hash)
+            .map(|account| account as Arc<dyn WalletAccount>)
+    }
+
+    /// Every indexed account.
+    pub fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
+        self.accounts
+            .read()
+            .values()
+            .cloned()
+            .map(|account| account as Arc<dyn WalletAccount>)
+            .collect()
+    }
+
+    /// The default account, if any.
+    pub fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
+        self.get_account(&self.default_hash()?)
+    }
+
+    /// Adds `account`, making it the default when `make_default` is set.
+    pub fn insert(
+        &self,
+        script_hash: UInt160,
+        account: Arc<ExternalKeyAccount<B>>,
+        make_default: bool,
+    ) {
+        self.accounts.write().insert(script_hash, account);
+        if make_default {
+            self.mark_default(Some(script_hash));
+        }
+    }
+
+    /// Removes the account and reports whether it was the default, in which
+    /// case the wallet is left without one until [`Self::mark_default`].
+    pub fn remove(&self, script_hash: &UInt160) -> bool {
+        if self.accounts.write().remove(script_hash).is_none() {
+            return false;
+        }
+        let was_default = *self.default.read() == Some(*script_hash);
+        if was_default {
+            self.mark_default(None);
+        }
+        was_default
+    }
+
+    /// Script hash of an arbitrary indexed account.
+    pub fn first_account_hash(&self) -> Option<UInt160> {
+        self.accounts.read().keys().next().copied()
+    }
+
+    /// Marks the indexed account `script_hash` as the default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::AccountNotFound`] when no such account is indexed.
+    pub fn set_default(&self, script_hash: &UInt160) -> WalletResult<()> {
+        if !self.contains(script_hash) {
+            return Err(WalletError::AccountNotFound(*script_hash));
+        }
+        self.mark_default(Some(*script_hash));
+        Ok(())
+    }
+
+    /// Moves the default-account pointer; `None` leaves the wallet defaultless.
+    pub fn mark_default(&self, default: Option<UInt160>) {
+        *self.default.write() = default;
+        for (script_hash, account) in self.accounts.read().iter() {
+            account.set_default(Some(*script_hash) == default);
+        }
+    }
+
+    /// Signs `data` with the account `script_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::AccountNotFound`] for a foreign script hash.
+    pub fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
+        self.account(script_hash)
+            .ok_or(WalletError::AccountNotFound(*script_hash))?
+            .sign_data(data)
+    }
+
+    /// Signs every transaction signer owned by this wallet, attaching the
+    /// corresponding witnesses.
+    pub fn sign_transaction(&self, transaction: &mut Transaction) -> WalletResult<()> {
+        let signer_hashes: Vec<UInt160> = transaction
+            .signers()
+            .iter()
+            .map(|signer| signer.account)
+            .collect();
+
+        for script_hash in signer_hashes {
+            if let Some(account) = self.account(&script_hash) {
+                let sign_data = get_sign_data_vec(transaction, account.protocol_settings().network)
+                    .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
+                transaction.add_witness(account.create_witness(&sign_data)?);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Creates the single-signature contract of `public_key`.
+fn signature_contract(public_key: &[u8]) -> WalletResult<Contract> {
+    let point = ECPoint::new(ECCurve::Secp256r1, public_key.to_vec())
+        .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
+    Ok(Contract::create_signature_contract(point))
+}

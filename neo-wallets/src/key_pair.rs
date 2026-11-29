@@ -12,11 +12,10 @@
 use crate::helper::Helper;
 use crate::nep2::{self, PRIVATE_KEY_SIZE, ScryptParameters};
 use crate::wallet::{WalletError, WalletResult};
-use neo_crypto::{ECC, ECCurve, ECDsa, ECPoint, Secp256r1Crypto};
+use neo_crypto::{Choice, ConstantTimeEq, ECC, ECCurve, ECDsa, ECPoint, Hex, Secp256r1Crypto};
 use neo_primitives::UInt160;
 use neo_primitives::base58_check;
 use std::fmt;
-use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 /// WIF version byte for a mainnet private key.
@@ -41,10 +40,10 @@ impl fmt::Debug for KeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyPair")
             .field("private_key", &"[REDACTED]")
-            .field("public_key", &hex::encode(&self.public_key))
+            .field("public_key", &Hex::encode(&self.public_key))
             .field(
                 "compressed_public_key",
-                &hex::encode(&self.compressed_public_key),
+                &Hex::encode(&self.compressed_public_key),
             )
             .finish()
     }
@@ -52,7 +51,7 @@ impl fmt::Debug for KeyPair {
 
 impl fmt::Display for KeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", hex::encode(&self.compressed_public_key))
+        write!(f, "{}", Hex::encode(&self.compressed_public_key))
     }
 }
 
@@ -266,7 +265,7 @@ impl KeyPair {
 }
 
 impl ConstantTimeEq for KeyPair {
-    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+    fn ct_eq(&self, other: &Self) -> Choice {
         self.private_key.ct_eq(&other.private_key)
     }
 }

@@ -37,7 +37,8 @@ mod nft;
 mod stack_value;
 mod state;
 mod storage;
-pub use state::{AccountState, NFTState, TokenState, TokenType};
+pub use crate::native::account_state::AccountState;
+pub use state::{NFTState, TokenState, TokenType};
 
 const ID: i32 = -12;
 const PREFIX_TOKEN_STATE: u8 = 10;
@@ -96,16 +97,6 @@ impl NativeContract for TokenManagement {
 }
 
 impl TokenManagement {
-    /// Dispatches a TokenManagement native contract method invocation.
-    pub fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> CoreResult<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
-    }
-
     fn invoke_get_token_info(
         &self,
         engine: &mut ApplicationEngine,
@@ -135,14 +126,7 @@ impl TokenManagement {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        if args.len() != 2 {
-            return Err(CoreError::native_contract(
-                "TokenManagement.balanceOf: invalid arguments",
-            ));
-        }
-
-        let asset_id = parse_uint160_arg(&args[0], "asset ID")?;
-        let account = parse_uint160_arg(&args[1], "account")?;
+        let (asset_id, account) = Self::parse_asset_and_account_args("balanceOf", args)?;
 
         let Some(account_state) = self.get_account_state(engine, &asset_id, &account)? else {
             return Ok(vec![0]);
@@ -255,16 +239,20 @@ impl TokenManagement {
         Ok(asset_id.to_bytes().clone())
     }
 
-    fn invoke_mint(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
+    /// Decodes the `(asset ID, account, amount)` arguments that `mint` and
+    /// `burn` share. The amount defaults to 1 and may not be negative.
+    fn parse_supply_change_args(
+        method: &str,
+        args: &[Vec<u8>],
+    ) -> CoreResult<(UInt160, UInt160, BigInt)> {
         if !(2..=3).contains(&args.len()) {
-            return Err(CoreError::native_contract(
-                "TokenManagement.mint: invalid arguments",
-            ));
+            return Err(CoreError::native_contract(format!(
+                "TokenManagement.{method}: invalid arguments"
+            )));
         }
 
         let asset_id = parse_uint160_arg(&args[0], "asset ID")?;
         let account = parse_uint160_arg(&args[1], "account")?;
-
         let amount = if args.len() > 2 {
             BigInt::from_signed_bytes_le(&args[2])
         } else {
@@ -272,10 +260,32 @@ impl TokenManagement {
         };
 
         if amount.is_negative() {
-            return Err(CoreError::native_contract(
-                "TokenManagement.mint: amount cannot be negative",
-            ));
+            return Err(CoreError::native_contract(format!(
+                "TokenManagement.{method}: amount cannot be negative"
+            )));
         }
+        Ok((asset_id, account, amount))
+    }
+
+    /// Decodes the `(asset ID, account)` arguments that `balanceOf` and
+    /// `mintNFT` share.
+    fn parse_asset_and_account_args(
+        method: &str,
+        args: &[Vec<u8>],
+    ) -> CoreResult<(UInt160, UInt160)> {
+        if args.len() != 2 {
+            return Err(CoreError::native_contract(format!(
+                "TokenManagement.{method}: invalid arguments"
+            )));
+        }
+
+        let asset_id = parse_uint160_arg(&args[0], "asset ID")?;
+        let account = parse_uint160_arg(&args[1], "account")?;
+        Ok((asset_id, account))
+    }
+
+    fn invoke_mint(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
+        let (asset_id, account, amount) = Self::parse_supply_change_args("mint", args)?;
 
         let context = engine.get_native_storage_context(&self.hash())?;
 
@@ -321,26 +331,7 @@ impl TokenManagement {
     }
 
     fn invoke_burn(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        if !(2..=3).contains(&args.len()) {
-            return Err(CoreError::native_contract(
-                "TokenManagement.burn: invalid arguments",
-            ));
-        }
-
-        let asset_id = parse_uint160_arg(&args[0], "asset ID")?;
-        let account = parse_uint160_arg(&args[1], "account")?;
-
-        let amount = if args.len() > 2 {
-            BigInt::from_signed_bytes_le(&args[2])
-        } else {
-            BigInt::from(1)
-        };
-
-        if amount.is_negative() {
-            return Err(CoreError::native_contract(
-                "TokenManagement.burn: amount cannot be negative",
-            ));
-        }
+        let (asset_id, account, amount) = Self::parse_supply_change_args("burn", args)?;
 
         let caller = engine.calling_script_hash();
         if caller != account && !engine.check_witness_hash(&account)? {

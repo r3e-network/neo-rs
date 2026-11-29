@@ -2,14 +2,12 @@
 //!
 //! Tracks NEP-17 (fungible token) balances and transfer history.
 
-use super::super::token_balance::TokenBalance;
 use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
 use super::nep17_balance_key::Nep17BalanceKey;
 use super::nep17_transfer_key::Nep17TransferKey;
 use neo_ledger::ApplicationExecuted;
 use neo_primitives::UInt160;
 use neo_primitives::log_level::LogLevel;
-use neo_protocol::execution::Block;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use num_traits::Zero;
@@ -32,8 +30,6 @@ struct BalanceChangeRecord {
 /// NEP-17 token tracker.
 pub struct Nep17Tracker {
     base: TrackerBase,
-    current_height: u32,
-    current_block: Option<Block>,
 }
 
 impl Nep17Tracker {
@@ -46,8 +42,6 @@ impl Nep17Tracker {
     ) -> Self {
         Self {
             base: TrackerBase::new(db, max_results, should_track_history, neo_system),
-            current_height: 0,
-            current_block: None,
         }
     }
 
@@ -58,66 +52,32 @@ impl Nep17Tracker {
         balance_records: &mut HashSet<BalanceChangeRecord>,
         transfer_index: &mut u32,
     ) {
-        if record.from != UInt160::zero() {
-            balance_records.insert(BalanceChangeRecord {
-                user: record.from,
-                asset: record.asset,
-            });
-        }
-        if record.to != UInt160::zero() {
-            balance_records.insert(BalanceChangeRecord {
-                user: record.to,
-                asset: record.asset,
-            });
+        for user in [record.from, record.to] {
+            if user != UInt160::zero() {
+                balance_records.insert(BalanceChangeRecord {
+                    user,
+                    asset: record.asset,
+                });
+            }
         }
 
-        if let Some(container) = container
-            && let Some(tx) = container
-                .as_any()
-                .downcast_ref::<neo_protocol::payloads::Transaction>()
-        {
-            self.record_transfer_history(record, &tx.hash(), transfer_index);
-        }
-    }
-
-    fn record_transfer_history(
-        &mut self,
-        record: &TransferRecord,
-        tx_hash: &neo_primitives::UInt256,
-        transfer_index: &mut u32,
-    ) {
-        if !self.base.should_track_history {
-            return;
-        }
-        let Some(ref block) = self.current_block else {
-            return;
-        };
-
-        let timestamp_ms = block.header.timestamp;
-        let block_index = self.current_height;
-        let index = *transfer_index;
-        self.base.record_transfer_history(
+        self.base.record_transaction_transfer(
+            container,
             NEP17_TRANSFER_SENT_PREFIX,
             NEP17_TRANSFER_RECEIVED_PREFIX,
             record,
-            block_index,
-            *tx_hash,
-            index,
-            |user, xfer_index| Nep17TransferKey::new(user, timestamp_ms, record.asset, xfer_index),
+            transfer_index,
+            |user, timestamp_ms, xfer_index| {
+                Nep17TransferKey::new(user, timestamp_ms, record.asset, xfer_index)
+            },
         );
-        *transfer_index += 1;
     }
 
-    fn save_nep17_balance(
-        &mut self,
-        record: &BalanceChangeRecord,
-        snapshot: &PersistenceDataCache,
-    ) {
+    fn save_balance(&mut self, record: &BalanceChangeRecord, snapshot: &PersistenceDataCache) {
         let key = Nep17BalanceKey::new(record.user, record.asset);
 
         let Some(engine) = self.base.call_contract(
             snapshot,
-            self.current_block.as_ref(),
             record.asset,
             NEP17_BALANCE_OF_GAS,
             &[ContractCall {
@@ -145,10 +105,7 @@ impl Nep17Tracker {
             return;
         }
 
-        let value = TokenBalance {
-            balance,
-            last_updated_block: self.current_height,
-        };
+        let value = self.base.token_balance(balance);
         let _ = self.base.put(NEP17_BALANCE_PREFIX, &key, &value);
     }
 
@@ -167,16 +124,15 @@ impl Tracker for Nep17Tracker {
         "Nep17Tracker"
     }
 
-    fn on_persist(
+    fn base_mut(&mut self) -> &mut TrackerBase {
+        &mut self.base
+    }
+
+    fn index_block(
         &mut self,
-        _system: &NeoSystem,
-        block: &Block,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
-        self.current_block = Some(block.clone());
-        self.current_height = block.index();
-
         let mut balance_records: HashSet<BalanceChangeRecord> = HashSet::new();
         TrackerBase::for_each_transfer(
             snapshot,
@@ -189,15 +145,7 @@ impl Tracker for Nep17Tracker {
         );
 
         for record in balance_records {
-            self.save_nep17_balance(&record, snapshot);
+            self.save_balance(&record, snapshot);
         }
-    }
-
-    fn reset_batch(&mut self) {
-        self.base.reset_batch();
-    }
-
-    fn commit(&mut self) -> Result<(), String> {
-        self.base.commit()
     }
 }

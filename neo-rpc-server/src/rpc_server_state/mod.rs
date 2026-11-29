@@ -5,6 +5,7 @@
 //! StateService wire format, which is what light clients verify against a
 //! header's state root. `findstates` and `getunclaimedgas` are not registered.
 
+use neo_crypto::Base64;
 use neo_primitives::{UInt160, UInt256};
 use neo_state_service::{
     StateProofError, StateRoot,
@@ -18,11 +19,9 @@ use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-
 use super::rpc_error::RpcError;
 use super::rpc_exception::RpcException;
-use super::rpc_helpers::internal_error;
+use super::rpc_helpers::{decode_trimmed_base64_text, internal_error, invalid_params};
 use super::rpc_server::{RpcHandler, RpcServer};
 
 /// State Service RPC implementation.
@@ -47,7 +46,7 @@ impl RpcServerState {
     pub fn get_proof(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         Self::ensure_state_service(server)?;
         if params.len() != 3 {
-            return Err(Self::invalid_params(
+            return Err(invalid_params(
                 "getproof expects root hash, script hash and key",
             ));
         }
@@ -57,7 +56,7 @@ impl RpcServerState {
         let store = server.system().store_cache();
         let proof =
             build_state_proof(&store, root_hash, &script_hash, &key).map_err(Self::proof_error)?;
-        Ok(Value::String(STANDARD.encode(proof)))
+        Ok(Value::String(Base64::encode(proof)))
     }
 
     /// Verifies a base64 MPT proof against a state root and returns the proven
@@ -67,14 +66,12 @@ impl RpcServerState {
     /// proof carries every node it relies on.
     pub fn verify_proof(_server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         if params.len() != 2 {
-            return Err(Self::invalid_params(
-                "verifyproof expects root hash and proof",
-            ));
+            return Err(invalid_params("verifyproof expects root hash and proof"));
         }
         let root_hash = Self::parse_root_hash(params, 0)?;
         let proof = Self::parse_base64(params, 1, "Invalid proof")?;
         let value = check_state_proof(root_hash, &proof).map_err(Self::proof_error)?;
-        Ok(Value::String(STANDARD.encode(value)))
+        Ok(Value::String(Base64::encode(value)))
     }
 
     /// Returns one storage value at one state root as base64, without a proof.
@@ -83,7 +80,7 @@ impl RpcServerState {
     pub fn get_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         Self::ensure_state_service(server)?;
         if params.len() != 3 {
-            return Err(Self::invalid_params(
+            return Err(invalid_params(
                 "getstate expects root hash, script hash and key",
             ));
         }
@@ -93,11 +90,7 @@ impl RpcServerState {
         let store = server.system().store_cache();
         let value =
             read_state_value(&store, root_hash, &script_hash, &key).map_err(Self::proof_error)?;
-        Ok(Value::String(STANDARD.encode(value)))
-    }
-
-    fn invalid_params(message: &str) -> RpcException {
-        RpcException::from(RpcError::invalid_params().with_data(message))
+        Ok(Value::String(Base64::encode(value)))
     }
 
     /// Reads the string at `index`, reporting it with the C# StateService
@@ -106,27 +99,25 @@ impl RpcServerState {
         let value = params.get(index).unwrap_or(&Value::Null);
         match value.as_str() {
             Some(text) => Ok(text.to_string()),
-            None => Err(Self::invalid_params(&format!("{label}: {value}"))),
+            None => Err(invalid_params(format!("{label}: {value}"))),
         }
     }
 
     fn parse_root_hash(params: &[Value], index: usize) -> Result<UInt256, RpcException> {
         let text = Self::param_text(params, index, "Invalid root hash")?;
         UInt256::from_str(text.trim())
-            .map_err(|_| Self::invalid_params(&format!("Invalid root hash: {text}")))
+            .map_err(|_| invalid_params(format!("Invalid root hash: {text}")))
     }
 
     fn parse_script_hash(params: &[Value], index: usize) -> Result<UInt160, RpcException> {
         let text = Self::param_text(params, index, "Invalid script hash")?;
         UInt160::from_str(text.trim())
-            .map_err(|_| Self::invalid_params(&format!("Invalid script hash: {text}")))
+            .map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
     }
 
     fn parse_base64(params: &[Value], index: usize, label: &str) -> Result<Vec<u8>, RpcException> {
         let text = Self::param_text(params, index, label)?;
-        STANDARD
-            .decode(text.trim())
-            .map_err(|_| Self::invalid_params(&format!("{label}: {text}")))
+        decode_trimmed_base64_text(&text, format!("{label}: {text}"))
     }
 
     /// Maps a proof failure to the StateService RPC error with the same meaning.
@@ -136,7 +127,7 @@ impl RpcServerState {
             StateProofError::UnknownContract => RpcError::unknown_contract(),
             StateProofError::UnknownStorageItem => RpcError::unknown_storage_item(),
             StateProofError::InvalidKey => {
-                return Self::invalid_params("Invalid key: longer than the trie allows");
+                return invalid_params("Invalid key: longer than the trie allows");
             }
             StateProofError::MalformedProof => RpcError::invalid_proof(),
             StateProofError::InvalidProof => RpcError::invalid_proof(),
@@ -153,18 +144,12 @@ impl RpcServerState {
     pub fn get_state_root(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         Self::ensure_state_service(server)?;
         if params.len() != 1 {
-            return Err(RpcException::from(
-                RpcError::invalid_params().with_data("getstateroot expects exactly one index"),
-            ));
+            return Err(invalid_params("getstateroot expects exactly one index"));
         }
         let index = params[0]
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::invalid_params().with_data("index parameter required (block height)"),
-                )
-            })?;
+            .ok_or_else(|| invalid_params("index parameter required (block height)"))?;
 
         let cache = server.system().store_cache();
         let state_root =
@@ -179,9 +164,7 @@ impl RpcServerState {
     /// Returns independent local and quorum-validated state-root heights.
     pub fn get_state_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         if !params.is_empty() {
-            return Err(RpcException::from(
-                RpcError::invalid_params().with_data("getstateheight expects no parameters"),
-            ));
+            return Err(invalid_params("getstateheight expects no parameters"));
         }
         let state_store = Self::ensure_state_service(server)?;
         Ok(json!({
@@ -215,10 +198,9 @@ impl RpcServerState {
         let witnesses = state_root.witness.as_ref().map_or_else(
             || json!([]),
             |witness| {
-                use base64::{Engine as _, engine::general_purpose::STANDARD};
                 json!([{
-                    "invocation": STANDARD.encode(witness.invocation_script()),
-                    "verification": STANDARD.encode(witness.verification_script()),
+                    "invocation": Base64::encode(witness.invocation_script()),
+                    "verification": Base64::encode(witness.verification_script()),
                 }])
             },
         );

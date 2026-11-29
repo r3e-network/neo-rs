@@ -24,8 +24,8 @@ neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-vm = { workspace = true }
 
-# Internal crates (not yet in workspace.dependencies; registered by task 89)
-neo-smart-contract = { path = "../neo-smart-contract" }
+# Internal crates (registered in workspace.dependencies)
+neo-smart-contract = { workspace = true }
 
 # Third-party
 base64 = { workspace = true }

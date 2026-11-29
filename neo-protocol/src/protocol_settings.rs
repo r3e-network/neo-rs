@@ -21,6 +21,7 @@ mod loading;
 
 use crate::hardfork::{Hardfork, HardforkManager, hardfork_height};
 use neo_crypto::ECPoint;
+use neo_crypto::Hex;
 use neo_primitives::constants;
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::Read;
@@ -334,8 +335,8 @@ fn parse_committee(entries: Vec<String>) -> Result<Vec<ECPoint>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let bytes =
-            hex::decode(trimmed).map_err(|err| format!("Invalid ECPoint hex '{entry}': {err}"))?;
+        let bytes = Hex::try_decode(trimmed)
+            .map_err(|err| format!("Invalid ECPoint hex '{entry}': {err}"))?;
         let point = ECPoint::from_bytes(&bytes).map_err(|e| e.to_string())?;
         committee.push(point);
     }

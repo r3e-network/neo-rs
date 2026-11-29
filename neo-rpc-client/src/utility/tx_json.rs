@@ -1,8 +1,10 @@
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
+use neo_crypto::Hex;
 use neo_io::serializable::Serializable;
 use neo_io::serializable::helper::get_var_size;
 use neo_json::{JObject, JToken};
 use neo_ledger::Block;
+use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Header as BlockHeader;
 use neo_protocol::payloads::{Signer, Transaction};
@@ -10,7 +12,7 @@ use neo_wallets::helper::Helper as WalletHelper;
 
 use super::attributes::attribute_from_json;
 use super::parsing::{
-    jtoken_to_serde, object_array, oracle_response_code_to_str, parse_i64_token,
+    jtoken_to_serde, object_array, oracle_response_code_to_str, parse_i64_token, parse_nonce_token,
     parse_optional_token_array_strict, parse_u32_token, token_array,
 };
 use super::witness::{payload_witness_from_json, payload_witness_to_json, witness_to_json};
@@ -32,6 +34,25 @@ pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) ->
             .map(neo_io::Serializable::size)
             .sum::<usize>();
     json.insert("size".to_string(), JToken::Number(block_size as f64));
+    insert_header_fields(&mut json, header, protocol_settings);
+    json.insert(
+        "tx".to_string(),
+        object_array(&block.transactions, |tx| {
+            transaction_to_json(tx, protocol_settings)
+        }),
+    );
+
+    json
+}
+
+/// Appends the header fields shared by block and block-header JSON (C#
+/// `HeaderToJson`): `version` through `witnesses`. Callers insert their own
+/// leading `hash` / `size` pair, which differ between the two shapes.
+pub fn insert_header_fields(
+    json: &mut JObject,
+    header: &BlockHeader,
+    protocol_settings: &ProtocolSettings,
+) {
     json.insert(
         "version".to_string(),
         JToken::Number(f64::from(header.version())),
@@ -71,14 +92,83 @@ pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) ->
         "witnesses".to_string(),
         object_array(std::slice::from_ref(&header.witness), witness_to_json),
     );
-    json.insert(
-        "tx".to_string(),
-        object_array(&block.transactions, |tx| {
-            transaction_to_json(tx, protocol_settings)
-        }),
-    );
+}
 
-    json
+/// Parses a block header from JSON (C# `HeaderFromJson`).
+pub fn header_from_json(
+    json: &JObject,
+    protocol_settings: &ProtocolSettings,
+) -> Result<BlockHeader, String> {
+    let version = json
+        .get("version")
+        .and_then(neo_json::JToken::as_number)
+        .ok_or("Missing or invalid 'version' field")? as u32;
+
+    let previous_hash = json
+        .get("previousblockhash")
+        .and_then(neo_json::JToken::as_string)
+        .and_then(|value| UInt256::parse(&value).ok())
+        .ok_or("Missing or invalid 'previousblockhash' field")?;
+
+    let merkle_root = json
+        .get("merkleroot")
+        .and_then(neo_json::JToken::as_string)
+        .and_then(|value| UInt256::parse(&value).ok())
+        .ok_or("Missing or invalid 'merkleroot' field")?;
+
+    let timestamp = json
+        .get("time")
+        .and_then(neo_json::JToken::as_number)
+        .ok_or("Missing or invalid 'time' field")? as u64;
+
+    let nonce = parse_nonce_token(
+        json.get("nonce")
+            .ok_or("Missing 'nonce' field for header parsing")?,
+    )?;
+
+    let index = json
+        .get("index")
+        .and_then(neo_json::JToken::as_number)
+        .ok_or("Missing or invalid 'index' field")? as u32;
+
+    let primary_index = json
+        .get("primary")
+        .and_then(neo_json::JToken::as_number)
+        .ok_or("Missing or invalid 'primary' field")? as u8;
+
+    let next_consensus_text = json
+        .get("nextconsensus")
+        .and_then(neo_json::JToken::as_string)
+        .ok_or("Missing or invalid 'nextconsensus' field")?;
+    let next_consensus =
+        super::RpcUtility::get_script_hash(&next_consensus_text, protocol_settings)
+            .map_err(|err| format!("Invalid 'nextconsensus' field in block header: {err}"))?;
+
+    let witnesses = parse_optional_token_array_strict(
+        json,
+        "witnesses",
+        "Witness entry must be an object",
+        |token| {
+            let obj = token
+                .as_object()
+                .ok_or_else(|| "Witness entry must be an object".to_string())?;
+            super::RpcUtility::witness_from_json(obj)
+        },
+    )?;
+
+    let mut header = BlockHeader::new();
+    header.set_version(version);
+    header.set_prev_hash(previous_hash);
+    header.set_merkle_root(merkle_root);
+    header.set_timestamp(timestamp);
+    header.set_nonce(nonce);
+    header.set_index(index);
+    header.set_primary_index(primary_index);
+    header.set_next_consensus(next_consensus);
+    if let Some(witness) = witnesses.into_iter().next() {
+        header.witness = witness;
+    }
+    Ok(header)
 }
 
 /// Converts JSON to a block
@@ -86,9 +176,8 @@ pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) ->
 pub fn block_from_json(
     json: &JObject,
     protocol_settings: &ProtocolSettings,
-    header_parser: fn(&JObject, &ProtocolSettings) -> Result<BlockHeader, String>,
 ) -> Result<Block, String> {
-    let header = header_parser(json, protocol_settings)?;
+    let header = header_from_json(json, protocol_settings)?;
 
     let transactions = parse_optional_token_array_strict(
         json,
@@ -159,7 +248,7 @@ pub fn transaction_to_json(tx: &Transaction, protocol_settings: &ProtocolSetting
     // Add script
     json.insert(
         "script".to_string(),
-        JToken::String(general_purpose::STANDARD.encode(tx.script())),
+        JToken::String(Base64::encode(tx.script())),
     );
 
     // Add witnesses
@@ -242,8 +331,7 @@ pub fn transaction_from_json(
         let script_str = script_token
             .as_string()
             .ok_or("Missing or invalid 'script' field")?;
-        let script_bytes = general_purpose::STANDARD
-            .decode(script_str.as_bytes())
+        let script_bytes = Base64::try_decode(script_str)
             .map_err(|err| format!("Invalid 'script' value: {err}"))?;
         tx.set_script(script_bytes);
     }
@@ -293,7 +381,7 @@ fn signer_to_json(
         json.insert(
             "allowedgroups".to_string(),
             token_array(&signer.allowed_groups, |group| {
-                JToken::String(hex::encode(group.to_bytes()))
+                JToken::String(Hex::encode(group.to_bytes()))
             }),
         );
     }
@@ -341,7 +429,7 @@ fn attribute_to_json(attr: &neo_protocol::payloads::TransactionAttribute) -> JOb
             );
             json.insert(
                 "result".to_string(),
-                JToken::String(general_purpose::STANDARD.encode(&response.result)),
+                JToken::String(Base64::encode(&response.result)),
             );
         }
     }
@@ -390,7 +478,7 @@ fn condition_to_json(condition: &neo_io::witness_rule::WitnessCondition) -> JObj
             json.insert("hash".to_string(), JToken::String(hash.to_string()));
         }
         WC::Group { group } | WC::CalledByGroup { group } => {
-            json.insert("group".to_string(), JToken::String(hex::encode(group)));
+            json.insert("group".to_string(), JToken::String(Hex::encode(group)));
         }
         WC::CalledByEntry => { /* no additional properties */ }
     }

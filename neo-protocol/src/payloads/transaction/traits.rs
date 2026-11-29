@@ -1,7 +1,8 @@
 // Protocol trait implementations for Transaction.
 use super::Transaction;
+use crate::payloads::codec_hash;
 use crate::witness::{Witness, WitnessData};
-use neo_primitives::error::{PrimitiveError, PrimitiveResult};
+use neo_primitives::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt256};
 use std::any::Any;
 use std::hash::{Hash as StdHash, Hasher};
@@ -55,9 +56,8 @@ impl neo_primitives::Verifiable for Transaction {
         true
     }
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        // The old CoreError conversion added this prefix before PrimitiveError.
-        Transaction::try_hash(self)
-            .map_err(|e| PrimitiveError::invalid_data(format!("Codec error: {e}")))
+        // The old CoreError conversion added the codec error prefix before PrimitiveError.
+        codec_hash(Transaction::try_hash(self))
     }
     fn hash_data(&self) -> Vec<u8> {
         Transaction::hash_data(self)

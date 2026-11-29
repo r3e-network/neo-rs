@@ -79,11 +79,17 @@ impl ConsensusService {
         ))
     }
 
-    /// Signs a block hash
-    pub(in crate::service) fn sign_block_hash(&self, hash: &UInt256) -> ConsensusResult<Vec<u8>> {
+    /// Block sign data, i.e. C# `Block.GetSignData(network)`: `[network:4][block_hash:32]`.
+    pub(in crate::service) fn block_sign_data(&self, hash: &UInt256) -> Vec<u8> {
         let mut sign_data = Vec::with_capacity(4 + 32);
         sign_data.extend_from_slice(&self.network.to_le_bytes());
         sign_data.extend_from_slice(&hash.as_bytes());
+        sign_data
+    }
+
+    /// Signs a block hash
+    pub(in crate::service) fn sign_block_hash(&self, hash: &UInt256) -> ConsensusResult<Vec<u8>> {
+        let sign_data = self.block_sign_data(hash);
         self.sign(
             &sign_data,
             &ConsensusSignContext {
@@ -203,5 +209,36 @@ impl ConsensusService {
                 false
             }
         }
+    }
+
+    /// Authenticates a received consensus payload: rejects an empty witness and
+    /// a witness that does not verify against the sender's validator key.
+    ///
+    /// `message` names the payload type for logs and errors (e.g. `"PrepareRequest"`).
+    pub(in crate::service) fn verify_payload_signature(
+        &self,
+        payload: &crate::messages::ConsensusPayload,
+        message: &str,
+    ) -> ConsensusResult<()> {
+        if payload.witness.is_empty() {
+            warn!(
+                validator = payload.validator_index,
+                "{} missing witness", message
+            );
+            return Err(ConsensusError::signature_failed(format!(
+                "{message} missing witness"
+            )));
+        }
+        let sign_data = self.dbft_sign_data(payload)?;
+        if !self.verify_signature(&sign_data, &payload.witness, payload.validator_index) {
+            warn!(
+                validator = payload.validator_index,
+                "{} signature verification failed", message
+            );
+            return Err(ConsensusError::signature_failed(format!(
+                "{message} signature invalid"
+            )));
+        }
+        Ok(())
     }
 }

@@ -20,9 +20,6 @@ pub enum OracleServiceError {
     /// A submitted signature failed verification.
     #[error("invalid signature: {0}")]
     InvalidSignature(String),
-    /// The supplied oracle public key is malformed.
-    #[error("invalid oracle public key")]
-    InvalidOraclePublicKey,
     /// The request transaction is absent from the ledger.
     #[error("oracle request transaction not found")]
     RequestTransactionNotFound,
@@ -32,9 +29,6 @@ pub enum OracleServiceError {
     /// An internal processing step failed.
     #[error("oracle processing error: {0}")]
     Processing(String),
-    /// The same request was submitted twice within the dedup window.
-    #[error("duplicate request")]
-    DuplicateRequest,
     /// The request URL was rejected by the SSRF/whitelist policy.
     #[error("URL blocked by security policy")]
     UrlBlocked,

@@ -1,18 +1,14 @@
-use base64::Engine as _;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_crypto::Base64;
+use neo_crypto::{Crypto, Hex, Secp256r1Crypto};
 use neo_io::BinaryWriter;
 use neo_wallets::KeyPair;
-use rand::RngCore;
-use rand::rngs::OsRng;
 
 pub(crate) fn sign_neofs_bearer(
     token: &str,
     key: &KeyPair,
     wallet_connect: bool,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(token)
-        .ok()?;
+    let data = Base64::try_decode(token).ok()?;
     if data.is_empty() {
         return None;
     }
@@ -31,9 +27,8 @@ pub(crate) fn sign_neofs_sha512(data: &[u8], key: &KeyPair) -> Result<Vec<u8>, S
 }
 
 fn sign_neofs_wallet_connect(data: &[u8], key: &KeyPair) -> Result<Vec<u8>, String> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
+    let b64 = Base64::encode(data);
+    let salt = neo_primitives::random::random_array::<16>();
     let message = salt_message_wallet_connect(b64.as_bytes(), &salt);
     let signature = Secp256r1Crypto::sign_prehash(&Crypto::sha256(&message), key.private_key())
         .map_err(|err| format!("invalid neofs key: {err}"))?;
@@ -43,7 +38,7 @@ fn sign_neofs_wallet_connect(data: &[u8], key: &KeyPair) -> Result<Vec<u8>, Stri
 }
 
 pub(crate) fn salt_message_wallet_connect(data: &[u8], salt: &[u8; 16]) -> Vec<u8> {
-    let salt_hex = hex::encode(salt);
+    let salt_hex = Hex::encode(salt);
     let salted_len = salt_hex.len() + data.len();
     let mut writer = BinaryWriter::new();
     writer
@@ -72,7 +67,7 @@ mod tests {
         assert_eq!(output.len(), 80);
         let signature: [u8; 64] = output[..64].try_into().expect("signature length");
         let salt: [u8; 16] = output[64..].try_into().expect("salt length");
-        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+        let b64 = Base64::encode(data);
         let message = salt_message_wallet_connect(b64.as_bytes(), &salt);
 
         assert!(

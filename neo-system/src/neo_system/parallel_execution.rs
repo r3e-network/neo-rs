@@ -328,7 +328,6 @@ fn speculate(
 /// capture: a replayed transaction's writes have to enter the committed set, otherwise a
 /// later transaction that speculatively read one of those keys would not be detected as
 /// stale.
-#[allow(clippy::too_many_arguments)]
 fn replay_serially(
     engines: &dyn EngineFactory,
     context: &TransactionLoopContext<'_>,
@@ -798,10 +797,6 @@ mod tests {
             parallel_empty.serial_fallbacks, 1,
             "empty block stays serial"
         );
-        assert!(
-            parallel_empty.serial_nanos > 0,
-            "the serial loop must be timed"
-        );
 
         let (_, parallel_single) = compare_paths(ExecutionMode::Canonical, &[sender], |_| {
             vec![transfer_transaction(1, sender, recipient, 1_000)]
@@ -811,6 +806,10 @@ mod tests {
         assert_eq!(
             parallel_single.serial_fallbacks, 1,
             "one transaction stays serial"
+        );
+        assert!(
+            parallel_single.serial_nanos > 0,
+            "the serial loop must be timed"
         );
     }
 }

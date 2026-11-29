@@ -41,7 +41,6 @@ impl ApplicationExecuted {
     /// The application engine adapter (a higher layer) populates these fields
     /// after driving a script to completion; the protocol layer only carries the
     /// resulting data.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         transaction: Option<Transaction>,
         trigger: TriggerType,

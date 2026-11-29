@@ -1,7 +1,7 @@
 // List-witness execution header; shares only unsigned bytes with payload Header.
 use crate::header_wire::UnsignedHeader;
+use crate::payloads::{cached_sha256, encode_bytes};
 use crate::witness::Witness;
-use neo_crypto::Crypto;
 use neo_io::serializable::helper::{deserialize_array, get_var_size, serialize_array};
 use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};
@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 /// Execution representation of a block header, with a witness list.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct BlockHeader {
     /// Format version.
     pub version: u32,
@@ -32,6 +32,8 @@ pub struct BlockHeader {
     #[serde(skip)]
     _hash: Mutex<Option<UInt256>>,
 }
+// Hand-written because `parking_lot::Mutex` is not `Clone`: the cache copies
+// through its lock instead of cloning the lock itself.
 impl Clone for BlockHeader {
     fn clone(&self) -> Self {
         Self {
@@ -64,7 +66,6 @@ impl PartialEq for BlockHeader {
 impl Eq for BlockHeader {}
 impl BlockHeader {
     /// Creates a header with every normative field explicitly specified.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         version: u32,
         previous_hash: UInt256,
@@ -132,12 +133,9 @@ impl BlockHeader {
     /// Gets the cached single-SHA256 hash with low-level wire errors.
     pub fn try_hash(&self) -> IoResult<UInt256> {
         let mut hash_guard = self._hash.lock();
-        if let Some(hash) = *hash_guard {
-            return Ok(hash);
-        }
-        let mut writer = BinaryWriter::new();
-        self.serialize_unsigned(&mut writer)?;
-        let hash = UInt256::from(Crypto::sha256(&writer.into_bytes()));
+        let hash = cached_sha256(*hash_guard, || {
+            encode_bytes(|writer| self.serialize_unsigned(writer))
+        })?;
         *hash_guard = Some(hash);
         Ok(hash)
     }
@@ -148,22 +146,6 @@ impl BlockHeader {
 
     /// Shared unsigned wire width.
     pub const UNSIGNED_WIRE_SIZE: usize = UnsignedHeader::WIRE_SIZE;
-}
-impl Default for BlockHeader {
-    fn default() -> Self {
-        Self {
-            version: 0,
-            previous_hash: UInt256::zero(),
-            merkle_root: UInt256::zero(),
-            timestamp: 0,
-            nonce: 0,
-            index: 0,
-            primary_index: 0,
-            next_consensus: UInt160::zero(),
-            witnesses: Vec::new(),
-            _hash: Mutex::new(None),
-        }
-    }
 }
 impl Serializable for BlockHeader {
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {

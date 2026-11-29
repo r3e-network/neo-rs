@@ -13,7 +13,6 @@ pub mod map;
 /// Pointer stack item type.
 pub mod pointer;
 /// Core stack item enum and operations.
-#[allow(clippy::module_inception)]
 pub mod stack_item;
 /// Struct stack item type.
 pub mod struct_item;

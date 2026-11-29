@@ -329,13 +329,6 @@ macro_rules! protocol_message_flags {
                 self.bits()
             }
 
-            /// Alias for [`Self::to_byte`]; retained for backward compatibility.
-            #[must_use]
-            #[inline]
-            pub const fn as_byte(self) -> u8 {
-                self.to_byte()
-            }
-
             /// Parses the flags from their byte representation.
             ///
             /// This method accepts any byte value, logging a warning for unknown

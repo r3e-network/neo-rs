@@ -29,7 +29,6 @@ mod debug;
 mod equality;
 mod ordering;
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests;
 #[cfg(test)]
 mod zero_allocation_perf_tests;

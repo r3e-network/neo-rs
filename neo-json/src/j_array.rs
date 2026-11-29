@@ -1,13 +1,12 @@
 //! `JArray` - Rust port of Neo.Json.JArray
 
 use std::fmt;
-use std::iter::FromIterator;
 
 use crate::JsonError;
 use crate::j_token::JToken;
 
 /// Represents a JSON array (matches the behaviour of the C# implementation).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct JArray {
     items: Vec<Option<JToken>>,
 }
@@ -151,12 +150,6 @@ impl JArray {
     /// Mutable iterator over the stored items.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<JToken>> {
         self.items.iter_mut()
-    }
-}
-
-impl Default for JArray {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

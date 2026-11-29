@@ -2,6 +2,7 @@
 
 use super::contract_group::ContractGroup;
 use neo_crypto::ECPoint;
+use neo_crypto::Hex;
 use neo_primitives::UInt160;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
@@ -71,7 +72,7 @@ impl ContractPermissionDescriptor {
                 return Ok(ContractPermissionDescriptor::Hash(hash));
             }
             // Try to parse as public key
-            if let Ok(bytes) = hex::decode(s) {
+            if let Ok(bytes) = Hex::try_decode(s) {
                 let key = ECPoint::from_bytes(&bytes).map_err(|e| e.to_string())?;
                 return Ok(ContractPermissionDescriptor::Group(key));
             }
@@ -85,7 +86,7 @@ impl ContractPermissionDescriptor {
             ContractPermissionDescriptor::Wildcard => serde_json::Value::String("*".to_string()),
             ContractPermissionDescriptor::Hash(h) => serde_json::Value::String(h.to_string()),
             ContractPermissionDescriptor::Group(g) => {
-                serde_json::Value::String(hex::encode(g.encoded()))
+                serde_json::Value::String(Hex::encode(g.encoded()))
             }
         }
     }
@@ -171,7 +172,7 @@ impl Serialize for ContractPermissionDescriptor {
             ContractPermissionDescriptor::Wildcard => serializer.serialize_str("*"),
             ContractPermissionDescriptor::Hash(hash) => serializer.serialize_str(&hash.to_string()),
             ContractPermissionDescriptor::Group(group) => {
-                serializer.serialize_str(&hex::encode(group.encoded()))
+                serializer.serialize_str(&Hex::encode(group.encoded()))
             }
         }
     }

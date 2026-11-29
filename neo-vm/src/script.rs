@@ -470,7 +470,6 @@ pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
     use super::*;
     use crate::OpCode;

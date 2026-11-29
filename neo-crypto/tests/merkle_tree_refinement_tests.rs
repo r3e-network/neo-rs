@@ -14,11 +14,6 @@ fn generate_random_hash() -> UInt256 {
     UInt256::from(bytes)
 }
 
-/// Alias for generate_random_hash (for backward compatibility with other tests)
-fn random_hash() -> UInt256 {
-    generate_random_hash()
-}
-
 /// Test 1: Empty input handling
 /// Coq lemma: merkle_root_empty_yields_none
 #[test]
@@ -205,10 +200,14 @@ fn test_compute_root_matches_reference_algorithm() {
     // Compare against known structural properties from Rust implementation
 
     let test_cases = [
-        vec![],                                            // Line 92-94
-        vec![random_hash()],                               // Line 96-98
-        vec![random_hash(), random_hash()],                // Line 103-113 even case
-        vec![random_hash(), random_hash(), random_hash()], // Line 108-109 odd case
+        vec![],                                               // Line 92-94
+        vec![generate_random_hash()],                         // Line 96-98
+        vec![generate_random_hash(), generate_random_hash()], // Line 103-113 even case
+        vec![
+            generate_random_hash(),
+            generate_random_hash(),
+            generate_random_hash(),
+        ], // Line 108-109 odd case
     ];
 
     for hashes in &test_cases {

@@ -186,6 +186,30 @@ impl PolicyContract {
         blocked
     }
 
+    /// Loads the blocked accounts for candidate/committee scans with optional
+    /// persistence profiling: returns `(blocked_accounts, blocked_ms, scan_started)`.
+    pub fn blocked_accounts_profiled<S>(
+        snapshot: &S,
+    ) -> (
+        std::collections::HashSet<UInt160>,
+        f64,
+        Option<std::time::Instant>,
+    )
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
+        let blocked_started = profiling.then(std::time::Instant::now);
+        let blocked_accounts = Self::new().blocked_accounts_snapshot(snapshot);
+        let blocked_ms =
+            blocked_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1_000.0);
+        (
+            blocked_accounts,
+            blocked_ms,
+            profiling.then(std::time::Instant::now),
+        )
+    }
+
     /// Gets the fixed fee for a whitelisted contract method, if it exists.
     pub fn get_whitelisted_fee(
         &self,

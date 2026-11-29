@@ -1,11 +1,8 @@
 use super::super::api::InterpreterSemantics;
 use super::super::helpers::*;
 use super::super::opcodes::*;
-use super::super::runtime_types::{
-    CompoundIds, NESTING_DEPTH_ERROR, StackValue, ensure_nestable, find_affected_indices,
-    propagate_update,
-};
-use super::super::state::{MAX_STACK_SIZE, PendingException, TryStack, remember_consumed_mutation};
+use super::super::runtime_types::{CompoundIds, NESTING_DEPTH_ERROR, StackValue, ensure_nestable};
+use super::super::state::{MAX_STACK_SIZE, PendingException, TryStack, commit_collection_update};
 use super::control::Dispatch;
 use crate::{
     new_array_default_value_for_neovm_type_tag, semantics::collections as collection_rules,
@@ -17,26 +14,45 @@ use alloc::{
     vec::Vec,
 };
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn commit_collection_update(
-    updated: &StackValue,
-    stack: &mut [StackValue],
-    locals: &mut [StackValue],
-    args: &mut [StackValue],
-    static_fields: &mut [StackValue],
-    consumed_mutations: &mut Vec<StackValue>,
-    affected_stack_indices: Option<&[usize]>,
-) -> Result<(), String> {
-    remember_consumed_mutation(consumed_mutations, updated);
-    propagate_update(
-        updated,
-        stack,
-        locals,
-        args,
-        static_fields,
-        affected_stack_indices,
-    )
+/// An `Array` or `Struct` taken out of its stack slot. Both variants carry the
+/// same fields; `structure` remembers which one to rebuild.
+struct Sequence {
+    id: u64,
+    items: Vec<StackValue>,
+    structure: bool,
+}
+
+impl Sequence {
+    /// Takes the elements of `value`, leaving it empty. `None` for any other variant.
+    fn take(value: &mut StackValue) -> Option<Self> {
+        match value {
+            StackValue::Array(id, items) => Some(Self {
+                id: *id,
+                items: core::mem::take(items),
+                structure: false,
+            }),
+            StackValue::Struct(id, items) => Some(Self {
+                id: *id,
+                items: core::mem::take(items),
+                structure: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Rebuilds the same variant around the elements.
+    fn rebuild(self) -> StackValue {
+        if self.structure {
+            StackValue::Struct(self.id, self.items)
+        } else {
+            StackValue::Array(self.id, self.items)
+        }
+    }
+
+    /// The variant name, for error messages.
+    fn kind(&self) -> &'static str {
+        if self.structure { "struct" } else { "array" }
+    }
 }
 
 /// Rejects a PACK-family operand run when wrapping it in one more compound
@@ -52,7 +68,40 @@ fn ensure_operands_nestable(operands: &[StackValue]) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Pops the count operand of `opcode` and bounds it by [`MAX_STACK_SIZE`].
+fn pop_bounded_count(stack: &mut Vec<StackValue>, opcode: &'static str) -> Result<usize, String> {
+    let count = collection_rules::non_negative_count(
+        pop_integer(stack)?,
+        format!("negative count for {opcode}"),
+    )?;
+    if count > MAX_STACK_SIZE {
+        return Err(format!("{opcode} count exceeds maximum stack size"));
+    }
+    Ok(count)
+}
+
+/// Pops the operands of a PACK-family `opcode`: its count operand, then
+/// `per_item` stack values per element, checked for nesting before anything is
+/// popped. They come back in stack order, i.e. key, value, ... for a map.
+fn pop_pack_operands(
+    stack: &mut Vec<StackValue>,
+    opcode: &'static str,
+    per_item: usize,
+) -> Result<Vec<StackValue>, String> {
+    let count = collection_rules::non_negative_count(
+        pop_integer(stack)?,
+        format!("negative count for {opcode}"),
+    )?;
+    let operand_count = count.saturating_mul(per_item);
+    if stack.len() < operand_count {
+        return Err(format!("stack underflow for {opcode}"));
+    }
+    ensure_operands_nestable(&stack[stack.len() - operand_count..])?;
+    (0..operand_count)
+        .map(|_| pop_item(stack))
+        .collect::<Result<Vec<_>, String>>()
+}
+
 #[inline]
 pub(super) fn execute(
     opcode: u8,
@@ -69,6 +118,19 @@ pub(super) fn execute(
     semantics: InterpreterSemantics,
 ) -> Result<Dispatch, String> {
     let mut ip = *ip_ref;
+    /// Publishes a changed collection to every alias of it in the active state.
+    macro_rules! commit {
+        ($updated:expr) => {
+            commit_collection_update(
+                &$updated,
+                stack,
+                locals,
+                args,
+                static_fields,
+                consumed_mutations,
+            )?
+        };
+    }
     macro_rules! finish {
         ($dispatch:expr) => {{
             *ip_ref = ip;
@@ -80,53 +142,15 @@ pub(super) fn execute(
         // COMPOUND TYPE OPERATIONS (0xbe-0xd3)
         // =============================================================================
         PACKMAP => {
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for PACKMAP",
-            )?;
-            if stack.len() < count.saturating_mul(2) {
-                return Err("stack underflow for PACKMAP".to_string());
-            }
-            ensure_operands_nestable(&stack[stack.len() - count * 2..])?;
-
-            let mut pairs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let key = pop_item(stack)?;
-                let value = pop_item(stack)?;
-                pairs.push((key, value));
-            }
+            let pairs = crate::tree_convert::map_entries(pop_pack_operands(stack, "PACKMAP", 2)?);
             stack.push(ids.map(pairs));
         }
         PACKSTRUCT => {
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for PACKSTRUCT",
-            )?;
-            if stack.len() < count {
-                return Err("stack underflow for PACKSTRUCT".to_string());
-            }
-            ensure_operands_nestable(&stack[stack.len() - count..])?;
-
-            let mut items = Vec::with_capacity(count);
-            for _ in 0..count {
-                items.push(pop_item(stack)?);
-            }
+            let items = pop_pack_operands(stack, "PACKSTRUCT", 1)?;
             stack.push(ids.r#struct(items));
         }
         PACK => {
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for PACK",
-            )?;
-            if stack.len() < count {
-                return Err("stack underflow for PACK".to_string());
-            }
-            ensure_operands_nestable(&stack[stack.len() - count..])?;
-
-            let mut items = Vec::with_capacity(count);
-            for _ in 0..count {
-                items.push(pop_item(stack)?);
-            }
+            let items = pop_pack_operands(stack, "PACK", 1)?;
             stack.push(ids.array(items));
         }
         UNPACK => {
@@ -156,26 +180,14 @@ pub(super) fn execute(
             stack.push(ids.array(Vec::new()));
         }
         NEWARRAY => {
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for NEWARRAY",
-            )?;
-            if count > MAX_STACK_SIZE {
-                return Err("NEWARRAY count exceeds maximum stack size".to_string());
-            }
+            let count = pop_bounded_count(stack, "NEWARRAY")?;
             stack.push(ids.array(vec![StackValue::Null; count]));
         }
         NEWARRAY_T => {
             if ip + 2 > script.len() {
                 return Err("truncated NEWARRAY_T type".to_string());
             }
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for NEWARRAY_T",
-            )?;
-            if count > MAX_STACK_SIZE {
-                return Err("NEWARRAY_T count exceeds maximum stack size".to_string());
-            }
+            let count = pop_bounded_count(stack, "NEWARRAY_T")?;
             let kind = script[ip + 1];
             let default_value = ids.import_abi(new_array_default_value_for_neovm_type_tag(kind));
             stack.push(ids.array(vec![default_value; count]));
@@ -186,13 +198,7 @@ pub(super) fn execute(
             stack.push(ids.r#struct(Vec::new()));
         }
         NEWSTRUCT => {
-            let count = collection_rules::non_negative_count(
-                pop_integer(stack)?,
-                "negative count for NEWSTRUCT",
-            )?;
-            if count > MAX_STACK_SIZE {
-                return Err("NEWSTRUCT count exceeds maximum stack size".to_string());
-            }
+            let count = pop_bounded_count(stack, "NEWSTRUCT")?;
             stack.push(ids.r#struct(vec![StackValue::Null; count]));
         }
         NEWMAP => {
@@ -255,41 +261,11 @@ pub(super) fn execute(
             let value = pop_item(stack)?;
             let mut item = pop_item(stack)?;
             ensure_nestable(&value)?;
-            match &mut item {
-                StackValue::Array(id, items) => {
-                    let id = *id;
-                    items.push(ids.clone_for_mutation(&value));
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Array(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
-                StackValue::Struct(id, items) => {
-                    let id = *id;
-                    items.push(ids.clone_for_mutation(&value));
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Struct(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
-                _ => return Err("APPEND expects an array or struct".to_string()),
-            }
+            let Some(mut sequence) = Sequence::take(&mut item) else {
+                return Err("APPEND expects an array or struct".to_string());
+            };
+            sequence.items.push(ids.clone_for_mutation(&value));
+            commit!(sequence.rebuild());
         }
         PICKITEM => {
             let pick_result = (|| -> Result<(), String> {
@@ -385,62 +361,11 @@ pub(super) fn execute(
                         _ => return Err("SETITEM on buffer expects a byte value".to_string()),
                     };
                     bytes[index as usize] = byte;
-                    let bytes = core::mem::take(bytes);
-                    let updated = StackValue::Buffer(id, bytes);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
+                    commit!(StackValue::Buffer(id, core::mem::take(bytes)));
                 }
-                StackValue::Array(id, items) => {
+                StackValue::Map(id, entries) => {
                     let id = *id;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= items.len() {
-                        return Err("index out of range for SETITEM".to_string());
-                    }
-                    items[index as usize] = ids.clone_for_mutation(&value);
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Array(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
-                StackValue::Struct(id, items) => {
-                    let id = *id;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= items.len() {
-                        return Err("index out of range for SETITEM".to_string());
-                    }
-                    items[index as usize] = ids.clone_for_mutation(&value);
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Struct(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
-                StackValue::Map(id, items) => {
-                    let id = *id;
-                    let mut entries = core::mem::take(items);
+                    let mut entries = core::mem::take(entries);
                     if let Some(index) = collection_rules::map_entry_index_by(
                         &entries,
                         &key,
@@ -451,65 +376,24 @@ pub(super) fn execute(
                     } else {
                         entries.push((key, ids.clone_for_mutation(&value)));
                     }
-                    let updated = StackValue::Map(id, entries);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
+                    commit!(StackValue::Map(id, entries));
                 }
-                _ => return Err("SETITEM expects an array, buffer, or map".to_string()),
+                _ => {
+                    let mut sequence = Sequence::take(&mut item)
+                        .ok_or_else(|| "SETITEM expects an array, buffer, or map".to_string())?;
+                    let index = integer_value_for_collection_index(&key)?;
+                    if index < 0 || (index as usize) >= sequence.items.len() {
+                        return Err("index out of range for SETITEM".to_string());
+                    }
+                    sequence.items[index as usize] = ids.clone_for_mutation(&value);
+                    commit!(sequence.rebuild());
+                }
             }
         }
         REMOVE => {
             let key = pop_item(stack)?;
             let mut item = pop_item(stack)?;
             match &mut item {
-                StackValue::Array(id, items) => {
-                    let id = *id;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= items.len() {
-                        return Err("index out of range for REMOVE".to_string());
-                    }
-                    items.remove(index as usize);
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Array(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
-                StackValue::Struct(id, items) => {
-                    let id = *id;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= items.len() {
-                        return Err("index out of range for REMOVE".to_string());
-                    }
-                    items.remove(index as usize);
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Struct(id, items);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
-                }
                 StackValue::Map(id, entries) => {
                     let id = *id;
                     let mut entries = core::mem::take(entries);
@@ -521,19 +405,18 @@ pub(super) fn execute(
                     )?
                     .ok_or_else(|| "key not found for REMOVE".to_string())?;
                     entries.remove(index);
-                    let updated = StackValue::Map(id, entries);
-                    let affected = find_affected_indices(id, stack);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        Some(&affected),
-                    )?;
+                    commit!(StackValue::Map(id, entries));
                 }
-                _ => return Err("REMOVE expects an array, struct, or map".to_string()),
+                _ => {
+                    let mut sequence = Sequence::take(&mut item)
+                        .ok_or_else(|| "REMOVE expects an array, struct, or map".to_string())?;
+                    let index = integer_value_for_collection_index(&key)?;
+                    if index < 0 || (index as usize) >= sequence.items.len() {
+                        return Err("index out of range for REMOVE".to_string());
+                    }
+                    sequence.items.remove(index as usize);
+                    commit!(sequence.rebuild());
+                }
             }
         }
         CLEARITEMS => {
@@ -545,53 +428,19 @@ pub(super) fn execute(
                 StackValue::Buffer(id, _) => StackValue::Buffer(*id, Vec::new()),
                 _ => return Err("CLEARITEMS expects a compound value".to_string()),
             };
-            commit_collection_update(
-                &updated,
-                stack,
-                locals,
-                args,
-                static_fields,
-                consumed_mutations,
-                None,
-            )?;
+            commit!(updated);
         }
         POPITEM => {
             let mut item = pop_item(stack)?;
             match &mut item {
-                StackValue::Array(id, items) => {
-                    let id = *id;
-                    let popped = items
+                StackValue::Array(..) | StackValue::Struct(..) => {
+                    let mut sequence =
+                        Sequence::take(&mut item).expect("POPITEM input matched above");
+                    let popped = sequence
+                        .items
                         .pop()
-                        .ok_or_else(|| "POPITEM on empty array".to_string())?;
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Array(id, items);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        None,
-                    )?;
-                    stack.push(popped);
-                }
-                StackValue::Struct(id, items) => {
-                    let id = *id;
-                    let popped = items
-                        .pop()
-                        .ok_or_else(|| "POPITEM on empty struct".to_string())?;
-                    let items = core::mem::take(items);
-                    let updated = StackValue::Struct(id, items);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        None,
-                    )?;
+                        .ok_or_else(|| format!("POPITEM on empty {}", sequence.kind()))?;
+                    commit!(sequence.rebuild());
                     stack.push(popped);
                 }
                 StackValue::Map(id, entries) => {
@@ -599,17 +448,7 @@ pub(super) fn execute(
                     let (key, value) = entries
                         .pop()
                         .ok_or_else(|| "POPITEM on empty map".to_string())?;
-                    let entries = core::mem::take(entries);
-                    let updated = StackValue::Map(id, entries);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        None,
-                    )?;
+                    commit!(StackValue::Map(id, core::mem::take(entries)));
                     stack.push(key);
                     stack.push(value);
                 }
@@ -618,17 +457,7 @@ pub(super) fn execute(
                     let byte = bytes
                         .pop()
                         .ok_or_else(|| "POPITEM on empty buffer".to_string())?;
-                    let bytes = core::mem::take(bytes);
-                    let updated = StackValue::Buffer(id, bytes);
-                    commit_collection_update(
-                        &updated,
-                        stack,
-                        locals,
-                        args,
-                        static_fields,
-                        consumed_mutations,
-                        None,
-                    )?;
+                    commit!(StackValue::Buffer(id, core::mem::take(bytes)));
                     stack.push(StackValue::Integer(byte as i64));
                 }
                 _ => return Err("POPITEM expects a compound value".to_string()),
@@ -656,32 +485,19 @@ pub(super) fn execute(
                 ));
             }
             let updated = match &mut item {
-                StackValue::Array(id, items) => {
-                    items.reverse();
-                    let items = core::mem::take(items);
-                    StackValue::Array(*id, items)
-                }
-                StackValue::Struct(id, items) => {
-                    items.reverse();
-                    let items = core::mem::take(items);
-                    StackValue::Struct(*id, items)
+                StackValue::Array(..) | StackValue::Struct(..) => {
+                    let mut sequence =
+                        Sequence::take(&mut item).expect("REVERSEITEMS input checked above");
+                    sequence.items.reverse();
+                    sequence.rebuild()
                 }
                 StackValue::Buffer(id, bytes) => {
                     bytes.reverse();
-                    let bytes = core::mem::take(bytes);
-                    StackValue::Buffer(*id, bytes)
+                    StackValue::Buffer(*id, core::mem::take(bytes))
                 }
                 _ => unreachable!("REVERSEITEMS input checked above"),
             };
-            commit_collection_update(
-                &updated,
-                stack,
-                locals,
-                args,
-                static_fields,
-                consumed_mutations,
-                None,
-            )?;
+            commit!(updated);
         }
         // =============================================================================
         // TYPE OPERATIONS (0xd9, 0xdb)

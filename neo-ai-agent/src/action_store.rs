@@ -1,58 +1,17 @@
 //! Durable append-only state for bounded diagnostic actions.
 
-use crate::store_files::{
-    RotatedActiveFile, StoreFileError, discover_generations, hash_json_value,
-    repair_unterminated_tail, rotate_active_file, unix_time_ms, valid_hash,
-};
+use crate::chain_journal::ChainJournal;
+use crate::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use crate::{OperationId, OperationalAction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
 
 const ACTION_STORE_SCHEMA_VERSION: u16 = 1;
-const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-const ACTION_STORE_ROTATE_DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
-const ACTION_STORE_ROTATE_DEFAULT_MAX_ENTRIES: u64 = 100_000;
-const ACTION_STORE_ROTATE_DEFAULT_GENERATIONS: u32 = 2;
 
-/// Rotation policy for [`DurableActionStore`].
-///
-/// The journal rotates once the active file reaches the byte or entry threshold
-/// (16 MiB / 100_000 entries by default). On rotation the active file is renamed to
-/// `<path>.1` — up to `generations` (default 2) rotated copies are retained, `.1`
-/// being the most recent — and the new active file opens with a *rotation checkpoint*
-/// entry whose `previous_hash` and carried `previous_tail_hash` equal the final entry
-/// hash of the previous generation, keeping the SHA-256 chain continuous across
-/// files. Opening re-verifies every retained generation and fails closed on
-/// corruption. The state machine, idempotent admission, and crash recovery semantics
-/// are unchanged: the operations map is rebuilt by replaying every retained
-/// generation in chronological order. Idempotent admission is guaranteed within the
-/// retained window: an operation whose every entry has been pruned by retention is
-/// forgotten and may be admitted anew.
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionStoreOptions {
-    /// Rotate once the active file reaches this many bytes.
-    pub rotate_max_bytes: u64,
-    /// Rotate once the active file holds this many journal entries (checkpoint included).
-    pub rotate_max_entries: u64,
-    /// Number of rotated generations retained on disk; `.1` is the most recent.
-    pub generations: u32,
-}
-
-impl Default for ActionStoreOptions {
-    fn default() -> Self {
-        Self {
-            rotate_max_bytes: ACTION_STORE_ROTATE_DEFAULT_MAX_BYTES,
-            rotate_max_entries: ACTION_STORE_ROTATE_DEFAULT_MAX_ENTRIES,
-            generations: ACTION_STORE_ROTATE_DEFAULT_GENERATIONS,
-        }
-    }
-}
+pub use crate::chain_journal::RotatingJournalOptions as ActionStoreOptions;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +87,26 @@ pub enum ActionState {
     Rejected,
 }
 
+/// Outcome codes a rejection may carry.
+const REJECTED_OUTCOME_CODES: [&str; 2] = ["pre_audit_failed", "effect_rejected"];
+
+/// Outcome codes accepted for each legal state change, `None` when the change
+/// itself is impossible. Drives both live transitions and journal replay.
+fn transition_outcomes(from: ActionState, to: ActionState) -> Option<&'static [&'static str]> {
+    Some(match (from, to) {
+        (ActionState::Admitted, ActionState::Running) => &["running"],
+        (ActionState::Admitted | ActionState::Running, ActionState::Rejected) => {
+            &REJECTED_OUTCOME_CODES
+        }
+        (ActionState::Running, ActionState::Completed) => &["completed"],
+        (ActionState::Running, ActionState::Uncertain) => &["completion_lost"],
+        (ActionState::Running, ActionState::ReconciliationRequired) => {
+            &["post_effect_audit_failed"]
+        }
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionRecord {
@@ -140,17 +119,7 @@ pub struct ActionRecord {
 
 #[derive(Debug)]
 struct StoreState {
-    path: PathBuf,
-    file: File,
-    options: ActionStoreOptions,
-    /// Size of the active journal file in bytes.
-    file_bytes: u64,
-    /// Journal entries in the active file, including its leading rotation checkpoint.
-    file_entries: u64,
-    /// Global entry count across all retained generations (checkpoints included).
-    total_entries: u64,
-    /// `entry_hash` of the most recent entry, or the genesis hash when empty.
-    tail_hash: String,
+    journal: ChainJournal,
     operations: BTreeMap<OperationId, ActionRecord>,
 }
 
@@ -181,86 +150,17 @@ impl DurableActionStore {
         path: impl AsRef<Path>,
         options: ActionStoreOptions,
     ) -> Result<Self, ActionStoreError> {
-        if options.generations == 0
-            || options.rotate_max_bytes == 0
-            || options.rotate_max_entries == 0
-        {
-            return Err(ActionStoreError::InvalidOptions);
-        }
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|_| ActionStoreError::Unavailable)?;
-        }
-        repair_unterminated_tail::<ActionStoreError>(&path)?;
-        // Chronological order: oldest retained generation first, active file last.
-        let mut files: Vec<PathBuf> = discover_generations(&path).into_iter().rev().collect();
-        let active_bytes = if path.exists() {
-            std::fs::metadata(&path)
-                .map_err(|_| ActionStoreError::Unavailable)?
-                .len()
-        } else {
-            0
-        };
-        if active_bytes > 0 {
-            files.push(path.clone());
-        }
         let mut operations = BTreeMap::new();
-        let mut tail_hash = GENESIS_HASH.to_owned();
-        let mut total_entries = 0u64;
-        let mut active_file_entries = 0u64;
-        let mut history_pruned = false;
-        for (index, file_path) in files.iter().enumerate() {
-            let entries = read_entries(file_path)?;
-            if entries.is_empty() {
-                // Retained generation files are never empty: they were fully synced
-                // before being rotated. An empty file indicates corruption.
-                return Err(ActionStoreError::BrokenJournal(total_entries));
-            }
-            if index == 0 {
-                // The retained history begins with a checkpoint exactly when older
-                // generations were pruned by retention; operation admissions may then
-                // be missing and their first retained entry acts as the anchor.
-                history_pruned = entries
-                    .first()
-                    .is_some_and(|entry| entry.rotation.is_some());
-            }
-            if index + 1 == files.len() && active_bytes > 0 {
-                active_file_entries = entries.len() as u64;
-            }
-            verify_entries(
-                &entries,
-                index == 0,
-                history_pruned,
-                &mut tail_hash,
-                &mut total_entries,
-                &mut operations,
-            )?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|_| ActionStoreError::Unavailable)?;
-        let mut state = StoreState {
-            path,
-            file,
-            options,
-            file_bytes: active_bytes,
-            file_entries: active_file_entries,
-            total_entries,
-            tail_hash,
-            operations,
-        };
-        if active_bytes == 0 && !files.is_empty() {
-            // A rotation was interrupted between the rename and the checkpoint
-            // write: re-create the active file with the linking checkpoint.
-            write_rotation_checkpoint(&mut state)?;
-        }
+        let journal = ChainJournal::open::<JournalEntry, _>(
+            path.as_ref(),
+            options.rotation_policy(),
+            |entry, history_pruned| replay_entry(entry, history_pruned, &mut operations),
+        )?;
         let store = Self {
-            state: Mutex::new(state),
+            state: Mutex::new(StoreState {
+                journal,
+                operations,
+            }),
         };
         store.recover_running()?;
         Ok(store)
@@ -301,13 +201,7 @@ impl DurableActionStore {
         operation_id: &OperationId,
         now_unix_ms: u64,
     ) -> Result<ActionRecord, ActionStoreError> {
-        self.transition(
-            operation_id,
-            &[ActionState::Admitted],
-            ActionState::Running,
-            "running",
-            now_unix_ms,
-        )
+        self.transition(operation_id, ActionState::Running, "running", now_unix_ms)
     }
 
     pub fn mark_completed(
@@ -317,7 +211,6 @@ impl DurableActionStore {
     ) -> Result<ActionRecord, ActionStoreError> {
         self.transition(
             operation_id,
-            &[ActionState::Running],
             ActionState::Completed,
             "completed",
             now_unix_ms,
@@ -331,7 +224,6 @@ impl DurableActionStore {
     ) -> Result<ActionRecord, ActionStoreError> {
         self.transition(
             operation_id,
-            &[ActionState::Running],
             ActionState::Uncertain,
             "completion_lost",
             now_unix_ms,
@@ -345,7 +237,6 @@ impl DurableActionStore {
     ) -> Result<ActionRecord, ActionStoreError> {
         self.transition(
             operation_id,
-            &[ActionState::Running],
             ActionState::ReconciliationRequired,
             "post_effect_audit_failed",
             now_unix_ms,
@@ -358,12 +249,11 @@ impl DurableActionStore {
         outcome_code: &'static str,
         now_unix_ms: u64,
     ) -> Result<ActionRecord, ActionStoreError> {
-        if !matches!(outcome_code, "pre_audit_failed" | "effect_rejected") {
+        if !REJECTED_OUTCOME_CODES.contains(&outcome_code) {
             return Err(ActionStoreError::InvalidOutcomeCode);
         }
         self.transition(
             operation_id,
-            &[ActionState::Admitted, ActionState::Running],
             ActionState::Rejected,
             outcome_code,
             now_unix_ms,
@@ -380,10 +270,10 @@ impl DurableActionStore {
             .map_err(|_| ActionStoreError::Unavailable)
     }
 
+    /// Moves the operation to `next` when that change is legal for its state.
     fn transition(
         &self,
         operation_id: &OperationId,
-        expected: &[ActionState],
         next: ActionState,
         outcome_code: &str,
         now_unix_ms: u64,
@@ -398,7 +288,9 @@ impl DurableActionStore {
             .get(operation_id)
             .cloned()
             .ok_or(ActionStoreError::NotFound)?;
-        if !expected.contains(&record.state) {
+        if !transition_outcomes(record.state, next)
+            .is_some_and(|codes| codes.contains(&outcome_code))
+        {
             return Err(ActionStoreError::InvalidTransition(record.state));
         }
         record.state = next;
@@ -478,11 +370,23 @@ impl StoreFileError for ActionStoreError {
     fn serialization() -> Self {
         Self::Serialization
     }
+
+    fn invalid_options() -> Self {
+        Self::InvalidOptions
+    }
+
+    fn unsupported_version(version: u16) -> Self {
+        Self::UnsupportedVersion(version)
+    }
+
+    fn broken(sequence: u64) -> Self {
+        Self::BrokenJournal(sequence)
+    }
 }
 
 mod journal;
 
-use journal::{append, read_entries, verify_entries, write_rotation_checkpoint};
+use journal::{JournalEntry, append, replay_entry};
 
 #[cfg(test)]
 mod tests;

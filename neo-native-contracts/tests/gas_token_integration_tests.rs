@@ -1,50 +1,14 @@
 //! Integration tests for GAS token native contract.
 
+mod common;
+
+use common::make_test_engine;
 use neo_native_contracts::{GasToken, NativeContract};
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_storage::persistence::PersistenceDataCache;
+use num_bigint::BigInt;
 use std::sync::Arc;
-
-fn make_test_settings() -> ProtocolSettings {
-    ProtocolSettings::default()
-}
-
-fn make_test_block(index: u32) -> Block {
-    let header = neo_protocol::execution::BlockHeader::new(
-        0,
-        neo_primitives::UInt256::zero(),
-        neo_primitives::UInt256::zero(),
-        1468595301000,
-        0,
-        index,
-        0,
-        neo_primitives::UInt160::zero(),
-        vec![],
-    );
-    Block::new(header, vec![])
-}
-
-fn make_test_engine(snapshot: Arc<PersistenceDataCache>) -> ApplicationEngine {
-    let settings = make_test_settings();
-    let block = make_test_block(0);
-
-    ApplicationEngine::new(
-        neo_primitives::trigger_type::TriggerType::Application,
-        None,
-        snapshot,
-        Some(neo_protocol::execution::conversions::convert_ledger_block(
-            block,
-        )),
-        settings,
-        i64::MAX,
-        None,
-        neo_native_contracts::composition::default_native_services(),
-    )
-    .expect("create engine")
-}
 
 #[test]
 fn gas_token_has_correct_id() {
@@ -119,9 +83,11 @@ fn gas_token_total_supply_method_exists() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let mut engine = make_test_engine(snapshot);
 
-    // Should not panic - method exists
-    let result = gas.invoke(&mut engine, "totalSupply", &[]);
-    assert!(result.is_ok() || result.is_err());
+    // An empty store has minted nothing yet.
+    let result = gas
+        .invoke(&mut engine, "totalSupply", &[])
+        .expect("totalSupply");
+    assert_eq!(BigInt::from_signed_bytes_le(&result), BigInt::from(0));
 }
 
 #[test]
@@ -131,10 +97,10 @@ fn gas_token_balance_of_unknown_account_returns_zero() {
     let mut engine = make_test_engine(snapshot);
 
     let account = UInt160::zero();
-    let result = gas.invoke(&mut engine, "balanceOf", &[account.to_array().to_vec()]);
-
-    // Should either succeed with zero or fail gracefully
-    assert!(result.is_ok() || result.is_err());
+    let result = gas
+        .invoke(&mut engine, "balanceOf", &[account.to_array().to_vec()])
+        .expect("balanceOf");
+    assert_eq!(BigInt::from_signed_bytes_le(&result), BigInt::from(0));
 }
 
 #[test]

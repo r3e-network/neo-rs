@@ -3,12 +3,36 @@ use super::{
     store_snapshot::StoreSnapshot, write_batch_buffer::WriteBatchStatsSnapshot,
     write_store::WriteStore,
 };
+use parking_lot::RwLock;
 use std::any::Any;
 use std::path::Path;
 use std::sync::Arc;
 
 /// Delegate for OnNewSnapshot event
 pub type OnNewSnapshotDelegate = Box<dyn Fn(&dyn Store, Arc<dyn StoreSnapshot>) + Send + Sync>;
+
+/// Snapshot-notification registry shared by the store backends: a handler
+/// list plus the fan-out loop every [`Store`] implementation needs.
+///
+/// Backend clones deliberately start with an empty registry, matching the
+/// previous per-store behavior.
+#[derive(Default)]
+pub(crate) struct SnapshotHandlers(Arc<RwLock<Vec<OnNewSnapshotDelegate>>>);
+
+impl SnapshotHandlers {
+    /// Registers a handler invoked on every newly created snapshot.
+    pub(crate) fn register(&self, handler: OnNewSnapshotDelegate) {
+        self.0.write().push(handler);
+    }
+
+    /// Invokes every registered handler with the freshly created snapshot.
+    /// The Arc is shared, so each handler receives its own clone.
+    pub(crate) fn trigger(&self, store: &dyn Store, snapshot: Arc<dyn StoreSnapshot>) {
+        for handler in self.0.read().iter() {
+            handler(store, Arc::clone(&snapshot));
+        }
+    }
+}
 
 /// Observation-only snapshot of the acceleration structures a store owns.
 ///
@@ -60,6 +84,34 @@ pub struct StoreCacheStats {
     pub estimate_table_readers_mem: Option<usize>,
 }
 
+/// One group of entries of a store, as measured by [`Store::key_space_sizes`].
+///
+/// `prefix` is the leading key bytes every entry of the group shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreKeySpace {
+    /// Leading key bytes the group was formed by.
+    pub prefix: Vec<u8>,
+    /// Live entries in the group.
+    pub entries: u64,
+    /// Sum of key and value lengths of those entries, in bytes.
+    pub bytes: u64,
+}
+
+/// Sizes of a store's live entries, grouped by leading key bytes.
+///
+/// `bytes` counts key and value lengths as the node wrote them. It is not the
+/// size on disk: compression, indexes and overwritten entries that compaction
+/// has not dropped yet all make the two differ.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreKeySpaceReport {
+    /// Live entries in the whole store.
+    pub entries: u64,
+    /// Sum of key and value lengths over the whole store.
+    pub bytes: u64,
+    /// Groups, largest first. Equal sizes stay in key order.
+    pub groups: Vec<StoreKeySpace>,
+}
+
 /// This interface provides methods for reading, writing from/to database.
 /// Developers should implement this interface to provide new storage engines for NEO.
 pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + Any {
@@ -74,6 +126,14 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
 
     /// Disables storage-level fast-sync optimizations.
     fn disable_fast_sync_mode(&self) {}
+
+    /// Switches the store to catch-up mode when supported: the batching of
+    /// fast sync without fsync, keeping writes that survive a process crash.
+    fn enable_catch_up_mode(&self) {}
+
+    /// Leaves catch-up mode when supported, back to the batch configuration the
+    /// store was opened with.
+    fn disable_catch_up_mode(&self) {}
 
     /// Flushes pending writes to durable storage when supported.
     fn flush(&self) {}
@@ -109,6 +169,23 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
         let _ = path;
         Err(crate::error::StorageError::InvalidOperation {
             message: "store backend does not support checkpoints".to_string(),
+        })
+    }
+
+    /// Measures the store's live entries, grouped by their first `prefix_len`
+    /// key bytes. A key shorter than that forms a group of its own full key.
+    ///
+    /// This reads the whole store once, so it takes as long as the backend
+    /// needs to stream every entry. Callers run it only on an operator's
+    /// request and off the node's hot paths. A backend that cannot iterate its
+    /// key space refuses with `InvalidOperation`.
+    fn key_space_sizes(
+        &self,
+        prefix_len: usize,
+    ) -> crate::error::StorageResult<StoreKeySpaceReport> {
+        let _ = prefix_len;
+        Err(crate::error::StorageError::InvalidOperation {
+            message: "store backend does not report its key space".to_string(),
         })
     }
 

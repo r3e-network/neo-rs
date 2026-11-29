@@ -17,9 +17,11 @@
 //! - `crate::smart_contract::native::native_contract::NativeMethod` → `super::native_contract::NativeMethod`
 
 use super::NativeContract;
+use super::contract_management::ContractManagement;
 use super::method_macros::neo_native_methods;
 use super::native_contract::NativeMethod;
-use crate::native::helpers::encode_bigint;
+use crate::native::helpers::{decode_bigint, encode_bigint, stack_item_from_payload};
+use crate::native::security_fixes::PermissionValidator;
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::binary_serializer::BinarySerializer;
@@ -97,11 +99,6 @@ pub trait FungibleToken: NativeContract {
     // Provided: shared helpers
     // ------------------------------------------------------------------
 
-    /// The display factor: `10^decimals`.
-    fn ft_factor(&self) -> BigInt {
-        BigInt::from(10).pow(self.ft_decimals() as u32)
-    }
-
     /// Encodes a `BigInt` amount to little-endian signed bytes (C# compatible).
     ///
     /// Kept as a trait method so implementations name the amount encoding
@@ -112,14 +109,6 @@ pub trait FungibleToken: NativeContract {
         Self: Sized,
     {
         encode_bigint(value)
-    }
-
-    /// Decodes little-endian signed bytes to a `BigInt`.
-    fn ft_decode_amount(data: &[u8]) -> BigInt
-    where
-        Self: Sized,
-    {
-        BigInt::from_signed_bytes_le(data)
     }
 
     /// Parses a 20-byte account argument into a `UInt160`.
@@ -135,16 +124,28 @@ pub trait FungibleToken: NativeContract {
         UInt160::from_bytes(data).map_err(|err| Error::native_contract(err.to_string()))
     }
 
-    /// Builds the storage key suffix for an account balance.
-    fn ft_account_storage_key(&self, account: &UInt160) -> Vec<u8> {
-        let mut key = vec![PREFIX_ACCOUNT];
-        key.extend_from_slice(&account.as_bytes());
-        key
-    }
+    /// Parses the shared NEP-17 transfer argument tuple `(from, to, amount, data)`
+    /// (C# `FungibleToken.Transfer` argument handling): rejects a wrong argument
+    /// count with the caller's expected-arguments message and a negative amount.
+    fn ft_parse_transfer_args(
+        args: &[Vec<u8>],
+        expected: &str,
+    ) -> Result<(UInt160, UInt160, BigInt, StackItem)>
+    where
+        Self: Sized,
+    {
+        if args.len() != 4 {
+            return Err(Error::native_contract(expected.to_string()));
+        }
 
-    /// Builds the storage key suffix for total supply.
-    fn ft_total_supply_storage_key(&self) -> Vec<u8> {
-        vec![PREFIX_TOTAL_SUPPLY]
+        let from = Self::ft_read_account(&args[0])?;
+        let to = Self::ft_read_account(&args[1])?;
+        let amount = decode_bigint(&args[2]);
+        let data_item = stack_item_from_payload(&args[3]);
+
+        // Validate amount is non-negative
+        PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
+        Ok((from, to, amount, data_item))
     }
 
     /// Invokes the shared read-only NEP-17 methods implemented by every
@@ -201,15 +202,31 @@ pub trait FungibleToken: NativeContract {
         emit_transfer_notification(engine, self.hash(), from, to, amount)
     }
 
-    /// Validates basic transfer parameters (non-negative amount).
-    fn ft_validate_amount(amount: &BigInt) -> Result<()>
-    where
-        Self: Sized,
-    {
-        if amount < &BigInt::from(0) {
-            return Err(Error::native_contract(
-                "Transfer amount cannot be negative".to_string(),
-            ));
+    /// Queues the NEP-17 `onNEP17Payment` callback on `to` when `to` is a
+    /// deployed contract; plain accounts receive no callback (C#
+    /// `FungibleToken.PostTransferAsync`). `data` is the recipient's `data`
+    /// argument as decoded by [`super::helpers::stack_item_from_payload`].
+    fn ft_queue_nep17_payment(
+        &self,
+        engine: &mut ApplicationEngine,
+        to: &UInt160,
+        from: Option<&UInt160>,
+        amount: &BigInt,
+        data: StackItem,
+    ) -> Result<()> {
+        let snapshot = engine.snapshot_cache();
+        let is_contract =
+            ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), to)?.is_some();
+        if is_contract {
+            let from_item = from.map_or_else(StackItem::null, |addr| {
+                StackItem::from_byte_string(addr.to_bytes())
+            });
+            engine.queue_contract_call_from_native(
+                self.hash(),
+                *to,
+                "onNEP17Payment",
+                vec![from_item, StackItem::from_int(amount.clone()), data],
+            );
         }
         Ok(())
     }
@@ -284,46 +301,4 @@ pub fn decode_account_balance(bytes: &[u8]) -> Result<BigInt> {
         };
     }
     Ok(BigInt::from_signed_bytes_le(bytes))
-}
-
-/// Account state for fungible tokens.
-pub trait TokenAccountState: Clone + Default {
-    /// Gets the balance of this account.
-    fn balance(&self) -> &BigInt;
-
-    /// Sets the balance of this account.
-    fn set_balance(&mut self, balance: BigInt);
-
-    /// Gets the last update height.
-    fn last_update_height(&self) -> u32;
-
-    /// Sets the last update height.
-    fn set_last_update_height(&mut self, height: u32);
-}
-
-/// Default implementation of token account state.
-#[derive(Debug, Clone, Default)]
-pub struct DefaultTokenAccountState {
-    /// The balance of the account.
-    pub balance: BigInt,
-    /// The last block height at which the balance was updated.
-    pub last_update_height: u32,
-}
-
-impl TokenAccountState for DefaultTokenAccountState {
-    fn balance(&self) -> &BigInt {
-        &self.balance
-    }
-
-    fn set_balance(&mut self, balance: BigInt) {
-        self.balance = balance;
-    }
-
-    fn last_update_height(&self) -> u32 {
-        self.last_update_height
-    }
-
-    fn set_last_update_height(&mut self, height: u32) {
-        self.last_update_height = height;
-    }
 }

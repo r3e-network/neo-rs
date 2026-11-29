@@ -271,29 +271,16 @@ fn numnotequal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     numeric_equality(engine, false, true, comparison::num_not_equal_values)
 }
 
+/// Null policy of `numequal`/`numnotequal`: Null compares only against Null,
+/// with the same verdict on either side, so both non-null flags reuse
+/// `null_other` in [`compare_with_null`].
 fn numeric_equality(
     engine: &mut ExecutionEngine,
     null_null: bool,
     null_other: bool,
     op: fn(&StackValue, &StackValue) -> Result<bool, String>,
 ) -> VmResult<()> {
-    let ctx = require_context(engine)?;
-    if ctx.evaluation_stack().len() < 2 {
-        return Err(VmError::insufficient_stack_items_msg(0, 0));
-    }
-    let right = ctx.pop()?;
-    let left = ctx.pop()?;
-
-    let result = match (&left, &right) {
-        (StackItem::Null, StackItem::Null) => null_null,
-        (StackItem::Null, _) | (_, StackItem::Null) => null_other,
-        _ => {
-            let left = value_from_stack_item(left)?;
-            let right = value_from_stack_item(right)?;
-            op(&left, &right).map_err(semantics_error)?
-        }
-    };
-    ctx.push(StackItem::from_bool(result))
+    compare_with_null(engine, null_null, null_other, null_other, op)
 }
 
 fn booland(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {

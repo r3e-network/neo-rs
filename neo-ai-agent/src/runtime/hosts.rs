@@ -17,6 +17,23 @@ pub trait MempoolHost: Send + Sync {
     fn is_quarantined(&self, transaction_hash: &str, now_unix_ms: u64) -> bool;
     fn quarantine(&self, metadata: QuarantineMetadata, now_unix_ms: u64) -> Result<(), String>;
     fn release(&self, transaction_hash: &str) -> bool;
+    /// Installs the receiver of refused admissions. It is invoked while the
+    /// mempool lock is held, so it must stay constant-time and must not call
+    /// back into the mempool.
+    fn observe_admissions(&self, observer: Arc<dyn Fn(AdmissionVerdict) + Send + Sync>);
+    /// Labels at most `request.limit` pooled transactions of the sender and
+    /// returns how many were labelled.
+    fn quarantine_sender(
+        &self,
+        request: SenderQuarantine,
+        now_unix_ms: u64,
+    ) -> Result<usize, String>;
+    /// Drains at most `limit` quarantine episodes that expired on their own.
+    fn take_quarantine_expiry_reviews(
+        &self,
+        now_unix_ms: u64,
+        limit: usize,
+    ) -> Vec<QuarantineExpiryReview>;
 }
 
 pub trait ExecutionObservationHost: Send + Sync {
@@ -47,6 +64,9 @@ pub struct RuntimeConfig {
     pub evidence_queue_capacity: usize,
     pub event_freshness_ms: u64,
     pub quarantine_ttl_ms: u64,
+    pub sender_burst_window_ms: u64,
+    pub sender_burst_threshold: usize,
+    pub sender_burst_max_quarantined: usize,
     pub rule_version: String,
     pub policy: OperationalPolicyConfig,
 }
@@ -58,6 +78,9 @@ impl From<&DiagnosticsSection> for RuntimeConfig {
             evidence_queue_capacity: value.evidence_queue_capacity,
             event_freshness_ms: value.event_freshness_ms,
             quarantine_ttl_ms: value.quarantine_ttl_ms,
+            sender_burst_window_ms: value.sender_burst_window_ms,
+            sender_burst_threshold: value.sender_burst_threshold,
+            sender_burst_max_quarantined: value.sender_burst_max_quarantined,
             rule_version: value.rule_version.clone(),
             policy: OperationalPolicyConfig {
                 enabled: value.enabled,

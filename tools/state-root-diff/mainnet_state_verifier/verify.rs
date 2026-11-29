@@ -119,18 +119,7 @@ pub(super) async fn verify_range(
             receipts,
             profile,
         )
-        .and_then(|()| {
-            if batch_durable {
-                let stage = Instant::now();
-                let flushed = executor.flush_durable();
-                profile.durable_flush_seconds += stage.elapsed().as_secs_f64();
-                flushed?;
-            }
-            let stage = Instant::now();
-            let flushed = audit.flush();
-            profile.audit_seconds += stage.elapsed().as_secs_f64();
-            flushed.map_err(Into::into)
-        });
+        .and_then(|()| flush_durable_and_audit(executor, batch_durable, audit, profile));
         if let Err(error) = result {
             if let Some(task) = next_pending.take() {
                 task.abort();

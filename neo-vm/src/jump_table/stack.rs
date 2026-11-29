@@ -6,8 +6,9 @@ use crate::Instruction;
 use crate::OpCode;
 use crate::error::VmError;
 use crate::error::VmResult;
+use crate::execution_context::ExecutionContext;
 use crate::execution_engine::ExecutionEngine;
-use crate::jump_table::{JumpTable, register_jump_handlers};
+use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 use crate::stack_item::StackItem;
 use num_bigint::Sign;
 use num_traits::ToPrimitive;
@@ -47,18 +48,14 @@ fn dup(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
 #[inline]
 fn swap(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Swap in-place — no pop/push, no reference counter churn.
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
     context.evaluation_stack_mut().swap(0, 1)
 }
 
 /// Implements the TUCK operation.
 fn tuck(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     if context.evaluation_stack().len() < 2 {
         return Err(VmError::stack_underflow_msg(0, 0));
@@ -75,9 +72,7 @@ fn tuck(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
 /// Implements the OVER operation.
 fn over(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     if context.evaluation_stack().len() < 2 {
         return Err(VmError::stack_underflow_msg(0, 0));
@@ -97,11 +92,7 @@ fn over(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
 fn rot(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2: `EvaluationStack.Roll(2)` brings the third item to the top
     // without popping and pushing.
-    engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?
-        .evaluation_stack_mut()
-        .roll(2)?;
+    require_context(engine)?.evaluation_stack_mut().roll(2)?;
     engine.collect_op_length(2);
     Ok(())
 }
@@ -109,9 +100,7 @@ fn rot(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
 /// Implements the DEPTH operation.
 fn depth(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     // Get the stack depth
     let depth = context.evaluation_stack().len();
@@ -137,9 +126,7 @@ fn nip(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
     // v3.11.2 Nip collects the reference delta of the removal.
     let r = engine.reference_count();
     {
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         if context.evaluation_stack().len() < 2 {
             return Err(VmError::stack_underflow_msg(0, 0));
@@ -151,26 +138,28 @@ fn nip(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
     Ok(())
 }
 
+/// Pops the index an XDROP or PICK operand names. The stack has to hold an
+/// item at that index, below the operand that named it.
+fn pop_index(context: &mut ExecutionContext) -> VmResult<usize> {
+    let n = context
+        .pop()?
+        .into_int()?
+        .to_usize()
+        .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
+    if context.evaluation_stack().len() <= n {
+        return Err(VmError::stack_underflow_msg(0, 0));
+    }
+    Ok(n)
+}
+
 /// Implements the XDROP operation.
 fn xdrop(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // XDROP: remove the item at index n from top. 2 RC ops instead of 2n+1.
     // v3.11.2 XDrop collects the reference delta and the index it removed at.
     let r = engine.reference_count();
     let n = {
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-
-        let n = context
-            .pop()?
-            .into_int()?
-            .to_usize()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
-
-        if context.evaluation_stack().len() <= n {
-            return Err(VmError::stack_underflow_msg(0, 0));
-        }
-
+        let context = require_context(engine)?;
+        let n = pop_index(context)?;
         context.evaluation_stack_mut().remove(n)?;
         n
     };
@@ -185,9 +174,7 @@ fn clear(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
     // the way v3.11.2 Clear does.
     let r = engine.reference_count();
     let length = {
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
         let length = context.evaluation_stack().len() as i64;
         context.evaluation_stack_mut().clear();
         length
@@ -199,21 +186,8 @@ fn clear(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
 
 /// Implements the PICK operation.
 fn pick(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-
-    // Pop the index from the stack
-    let n = context
-        .pop()?
-        .into_int()?
-        .to_usize()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
-
-    if context.evaluation_stack().len() <= n {
-        return Err(VmError::stack_underflow_msg(0, 0));
-    }
+    let context = require_context(engine)?;
+    let n = pop_index(context)?;
 
     // Peek the item at the specified index
     let item = context.peek(n)?;
@@ -228,9 +202,7 @@ fn pick(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
 fn roll(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2: `EvaluationStack.Roll(n)` moves the item in place without
     // popping and pushing; out-of-bounds faults come from Roll itself.
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     let n = context.pop()?.into_int()?;
 
@@ -263,9 +235,7 @@ pub(crate) fn roll_before_575(
     instruction: &Instruction,
 ) -> VmResult<()> {
     let is_single_zero = {
-        let context = engine
-            .current_context_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+        let context = require_context(engine)?;
 
         context.evaluation_stack().len() == 1
             && context.peek(0)?.as_integer()?.sign() == Sign::NoSign
@@ -280,9 +250,7 @@ pub(crate) fn roll_before_575(
 /// Implements the REVERSE3 operation.
 fn reverse3(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     context.evaluation_stack_mut().reverse(3)?;
     engine.collect_op_length(3);
@@ -293,9 +261,7 @@ fn reverse3(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResul
 /// Implements the REVERSE4 operation.
 fn reverse4(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     context.evaluation_stack_mut().reverse(4)?;
     engine.collect_op_length(4);
@@ -306,9 +272,7 @@ fn reverse4(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResul
 /// Implements the REVERSEN operation.
 fn reversen(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     // Pop the count from the stack
     let n = context.pop()?.into_int()?;

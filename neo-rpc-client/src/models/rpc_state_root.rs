@@ -95,7 +95,7 @@ impl RpcStateRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose};
+    use neo_crypto::Base64;
     use neo_json::JArray;
 
     #[test]
@@ -111,11 +111,11 @@ mod tests {
         let mut witness_obj = JObject::new();
         witness_obj.insert(
             "invocation".to_string(),
-            neo_json::JToken::String(general_purpose::STANDARD.encode(b"i")),
+            neo_json::JToken::String(Base64::encode(b"i")),
         );
         witness_obj.insert(
             "verification".to_string(),
-            neo_json::JToken::String(general_purpose::STANDARD.encode(b"v")),
+            neo_json::JToken::String(Base64::encode(b"v")),
         );
         json.insert(
             "witnesses".to_string(),
@@ -165,11 +165,11 @@ mod tests {
             let mut obj = JObject::new();
             obj.insert(
                 "invocation".to_string(),
-                JToken::String(general_purpose::STANDARD.encode(b"i")),
+                JToken::String(Base64::encode(b"i")),
             );
             obj.insert(
                 "verification".to_string(),
-                JToken::String(general_purpose::STANDARD.encode(b"v")),
+                JToken::String(Base64::encode(b"v")),
             );
             obj
         })

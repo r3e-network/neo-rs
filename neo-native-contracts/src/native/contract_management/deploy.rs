@@ -67,16 +67,16 @@ impl ContractManagement {
         // Parse and validate NEF file
         let mut reader = MemoryReader::new(&nef_file);
         let nef = <NefFile as neo_io::Serializable>::deserialize(&mut reader)
-            .map_err(|e| Error::deserialization(format!("Invalid NEF file: {e}")))?;
+            .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
 
         Self::validate_nef_file(&nef)?;
 
         let manifest_size = manifest_bytes.len();
         // Parse and validate manifest
         let manifest_json = String::from_utf8(manifest_bytes)
-            .map_err(|e| Error::deserialization(format!("Invalid manifest encoding: {e}")))?;
+            .map_err(|e| Error::serialization(format!("Invalid manifest encoding: {e}")))?;
         let manifest: ContractManifest = serde_json::from_str(&manifest_json)
-            .map_err(|e| Error::deserialization(format!("Invalid manifest: {e}")))?;
+            .map_err(|e| Error::serialization(format!("Invalid manifest: {e}")))?;
 
         // C# parses deploy manifests with `LegacyContractPermissionDescriptorComparer`
         // until `HF_Huyao`, so the duplicate rule below is height dependent.

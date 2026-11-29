@@ -17,7 +17,7 @@ use super::super::models::{
 };
 use crate::RpcError;
 use crate::serialization;
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_io::Serializable;
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
@@ -146,10 +146,8 @@ impl RpcClient {
         request: RpcRequest,
         throw_on_error: bool,
     ) -> Result<RpcResponse, ClientRpcError> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|_| ClientRpcError::new(-32603, "No async runtime available".to_string()))?;
-
-        runtime.block_on(self.send_async(request, throw_on_error))
+        neo_actors::block_on_send(self.send_async(request, throw_on_error))
+            .map_err(|error| ClientRpcError::new(-32603, error.to_string()))?
     }
 
     /// Sends an asynchronous RPC request
@@ -285,7 +283,7 @@ impl RpcClient {
         signers: &[Signer],
     ) -> Result<RpcInvokeResult, ClientRpcError> {
         let mut parameters = Vec::with_capacity(2);
-        parameters.push(JToken::String(general_purpose::STANDARD.encode(script)));
+        parameters.push(JToken::String(Base64::encode(script)));
 
         if !signers.is_empty() {
             let mut signer_tokens = Vec::with_capacity(signers.len());

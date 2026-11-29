@@ -2,6 +2,7 @@
 //! functions the page calls.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use neo_crypto::Hex;
 use neo_io::{MemoryReader, Serializable};
 use neo_light_client::state;
 use neo_primitives::{UInt160, UInt256, Verifiable};
@@ -248,7 +249,7 @@ fn state_root_signed_by(root: &Value, signer: &KeyPair) -> Value {
 #[test]
 fn verifies_only_state_roots_the_designated_validators_signed() {
     let validator = KeyPair::from_private_key(&[7u8; 32]).expect("key");
-    let public_key = format!("0x{}", hex::encode(validator.compressed_public_key()));
+    let public_key = format!("0x{}", Hex::encode(validator.compressed_public_key()));
     let root_hash = format!("0x{}", "22".repeat(32));
     let unsigned = json!({
         "version": 0, "index": 0, "roothash": root_hash, "witnesses": [],

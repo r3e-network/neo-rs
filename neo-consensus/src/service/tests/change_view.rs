@@ -1,10 +1,9 @@
-use super::helpers::{
-    create_test_validators, create_validators_with_keys, sign_commit, sign_payload,
-};
+use super::helpers::{create_validators_with_keys, sign_commit, sign_payload};
 use crate::messages::{
     ChangeViewMessage, CommitMessage, ConsensusPayload, PrepareRequestMessage,
     PrepareResponseMessage,
 };
+use crate::test_support::create_test_validators;
 use crate::{ChangeViewReason, ConsensusMessageType};
 use crate::{ConsensusEvent, ConsensusService};
 use neo_primitives::UInt256;

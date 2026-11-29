@@ -521,7 +521,7 @@ fn sorted_verified_transactions_respects_limit_and_order() {
     add_succeed(&mut pool, tx_mid.clone(), &snapshot, &settings);
     add_succeed(&mut pool, tx_high.clone(), &snapshot, &settings);
 
-    let top_two = pool.sorted_verified_transactions(2);
+    let top_two = pool.get_sorted_verified_transactions(2);
     assert_eq!(top_two.len(), 2);
     assert_eq!(top_two[0].hash(), tx_high.hash());
     assert_eq!(top_two[1].hash(), tx_mid.hash());
@@ -543,8 +543,8 @@ fn sorted_verified_transactions_subset_is_consistent() {
     add_succeed(&mut pool, tx_high.clone(), &snapshot, &settings);
     add_succeed(&mut pool, tx_top.clone(), &snapshot, &settings);
 
-    let top_two = pool.sorted_verified_transactions(2);
-    let top_four = pool.sorted_verified_transactions(4);
+    let top_two = pool.get_sorted_verified_transactions(2);
+    let top_four = pool.get_sorted_verified_transactions(4);
     assert_eq!(top_two.len(), 2);
     assert_eq!(top_four.len(), 4);
     assert_eq!(top_two[0].hash(), top_four[0].hash());
@@ -603,7 +603,7 @@ fn reverify_promotes_highest_fee_first() {
     assert!(still_pending);
     assert_eq!(pool.verified_count(), 1);
 
-    let verified = pool.sorted_verified_transactions(1);
+    let verified = pool.get_sorted_verified_transactions(1);
     assert_eq!(verified.len(), 1);
     assert_eq!(verified[0].hash(), tx_high.hash());
 }
@@ -642,7 +642,7 @@ fn reverify_batches_progress_without_exhausting_pool() {
     assert_eq!(pool.verified_count(), 50);
     assert_eq!(pool.unverified_count(), 50);
 
-    let verified = pool.sorted_verified_transactions(50);
+    let verified = pool.get_sorted_verified_transactions(50);
     for pair in verified.windows(2) {
         assert!(pair[0].fee_per_byte() >= pair[1].fee_per_byte());
     }
@@ -1066,8 +1066,8 @@ fn reverify_uses_requested_count_when_verified_exceeds_max_per_block() {
 
     let unverified_1 = signed_tx(&settings, 80, 2_0000_0000);
     let unverified_2 = signed_tx(&settings, 81, 1_0000_0000);
-    pool.insert_unverified_for_test(unverified_1);
-    pool.insert_unverified_for_test(unverified_2);
+    pool.insert_unverified(unverified_1);
+    pool.insert_unverified(unverified_2);
 
     assert_eq!(pool.verified_count(), 3);
     assert_eq!(pool.unverified_count(), 2);
@@ -1502,7 +1502,7 @@ fn local_proposal_filter_backfills_but_external_views_ignore_labels() {
     assert!(pool.try_get(&high.hash()).is_some());
     assert!(pool.contains_key(&high.hash()));
     assert!(
-        pool.sorted_verified_transactions(3)
+        pool.get_sorted_verified_transactions(3)
             .iter()
             .any(|tx| tx.hash() == high.hash())
     );
@@ -1864,7 +1864,7 @@ fn large_pool_rotation_eventually_selects_every_interval() {
 fn check_conflicts_step1_matches_any_common_signer() {
     // C# v3.11.2 `CheckConflicts` step 1 counts the conflicting fee of a pool
     // transaction that declared Conflicts against `tx` whenever the two share
-    // ANY signer — not only when that pool tx involves `tx`'s payer.
+    // ANY signer â€” not only when that pool tx involves `tx`'s payer.
     let settings = ProtocolSettings::default();
     let mut pool = test_balance_pool(&settings);
     let snapshot = PersistenceDataCache::new(false);

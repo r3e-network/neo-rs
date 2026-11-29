@@ -139,6 +139,137 @@ impl DefaultSignerService {
             .await
     }
 
+    /// Audits `outcome` (`reason`) for `request` and returns `error`, so a
+    /// refused, failed or unverified request is reported only once its audit
+    /// record is durable; a failed audit is reported in its place.
+    async fn reject(
+        &self,
+        request: &SignRequest,
+        context: &AuthenticatedContext,
+        request_digest: Option<[u8; 32]>,
+        outcome: AuditOutcome,
+        reason: impl Into<String>,
+        error: SignError,
+    ) -> SignError {
+        self.audit(
+            request,
+            context,
+            request_digest,
+            outcome,
+            Some(reason.into()),
+        )
+        .await
+        .err()
+        .unwrap_or(error)
+    }
+
+    /// Rejects `request` with a new failure (`code`, `message`) bound to its
+    /// request id; see [`Self::reject`] for the ordering of audit and failure.
+    async fn reject_new(
+        &self,
+        request: &SignRequest,
+        context: &AuthenticatedContext,
+        request_digest: Option<[u8; 32]>,
+        outcome: AuditOutcome,
+        reason: impl Into<String>,
+        code: SignErrorCode,
+        message: impl Into<String>,
+    ) -> SignError {
+        let error = SignError::new(code, message).for_request(request.request_id.clone());
+        self.reject(request, context, request_digest, outcome, reason, error)
+            .await
+    }
+
+    /// The provider request authorizing the signature of `request` under
+    /// `policy_version`.
+    fn authorized_request(
+        request: &SignRequest,
+        request_digest: [u8; 32],
+        policy_version: String,
+    ) -> AuthorizedSignRequest {
+        AuthorizedSignRequest {
+            request_id: request.request_id.clone(),
+            key_ref: request.key_ref.clone(),
+            network: request.network,
+            purpose: request.purpose.clone(),
+            protocol_context: request.protocol_context.clone(),
+            payload: request.payload.clone(),
+            signed_digest: request.payload.signing_digest(),
+            request_digest,
+            policy_version,
+        }
+    }
+
+    /// Stores `signature` as the successful result of `request`, audits it as
+    /// signed (`reason` tells a recovered result from a fresh one) and returns
+    /// the response, which certifies `policy_version`.
+    async fn complete_signed(
+        &self,
+        request: &SignRequest,
+        context: &AuthenticatedContext,
+        request_digest: [u8; 32],
+        signature: ProviderSignature,
+        policy_version: String,
+        reason: Option<&str>,
+    ) -> SignResult<SignResponse> {
+        let response = SignResponse {
+            schema_version: SIGNING_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            key_ref: request.key_ref.clone(),
+            algorithm: signature.algorithm,
+            signature: signature.signature,
+            signed_digest: request.payload.signing_digest(),
+            request_digest,
+            policy_version,
+            completed_at_unix_ms: self.clock.utc_now_timestamp_millis(),
+            idempotent_replay: false,
+        };
+        self.store
+            .complete(&request.request_id, response.clone())
+            .await?;
+        self.audit(
+            request,
+            context,
+            Some(request_digest),
+            AuditOutcome::Signed,
+            reason.map(str::to_string),
+        )
+        .await?;
+        Ok(response)
+    }
+
+    /// Resumes `operation`, which `frozen_intent` must describe, and resolves its
+    /// outcome to a response; a vanished operation is reported as `{missing}`.
+    async fn resume_loaded(
+        &self,
+        operation_id: &str,
+        frozen_intent: &FrozenSignIntent,
+        operation: PersistedSigningOperation,
+        context: &AuthenticatedContext,
+        request_timeout: Duration,
+        missing: &str,
+    ) -> SignResult<SignResponse> {
+        frozen_intent.verify_existing(operation_id, &operation.request)?;
+        match self
+            .recover_loaded(operation, context, request_timeout)
+            .await?
+        {
+            SigningRequestStatus::Succeeded(response) => Ok(response),
+            SigningRequestStatus::Failed(error) => Err(error),
+            SigningRequestStatus::Pending => Err(SignError::new(
+                SignErrorCode::RequestInProgress,
+                "the original signing operation remains pending after provider query",
+            )
+            .for_request(operation_id.to_string())
+            .retryable(true)),
+            SigningRequestStatus::NotFound => Err(SignError::new(
+                SignErrorCode::CorruptState,
+                format!("a {missing} signing operation unexpectedly became missing"),
+            )
+            .for_request(operation_id.to_string())),
+        }
+    }
+
     async fn recover_loaded(
         &self,
         operation: PersistedSigningOperation,
@@ -202,17 +333,8 @@ impl DefaultSignerService {
             )
             .for_request(request.request_id));
         }
-        let authorized = AuthorizedSignRequest {
-            request_id: request.request_id.clone(),
-            key_ref: request.key_ref.clone(),
-            network: request.network,
-            purpose: request.purpose.clone(),
-            protocol_context: request.protocol_context.clone(),
-            payload: request.payload.clone(),
-            signed_digest: request.payload.signing_digest(),
-            request_digest,
-            policy_version: request.policy_version.clone(),
-        };
+        let authorized =
+            Self::authorized_request(&request, request_digest, request.policy_version.clone());
         let queried =
             match tokio::time::timeout(query_timeout, provider.query_authorized(&authorized)).await
             {
@@ -226,15 +348,16 @@ impl DefaultSignerService {
                     )
                     .for_request(request.request_id.clone())
                     .retryable(true);
-                    self.audit(
-                        &request,
-                        context,
-                        Some(request_digest),
-                        AuditOutcome::ResultUnknown,
-                        Some("recovery_query_timeout".to_string()),
-                    )
-                    .await?;
-                    return Err(error);
+                    return Err(self
+                        .reject(
+                            &request,
+                            context,
+                            Some(request_digest),
+                            AuditOutcome::ResultUnknown,
+                            "recovery_query_timeout",
+                            error,
+                        )
+                        .await);
                 }
             };
         match queried {
@@ -263,30 +386,17 @@ impl DefaultSignerService {
                     self.store.fail(&request.request_id, error.clone()).await?;
                     return Ok(SigningRequestStatus::Failed(error));
                 }
-                let response = SignResponse {
-                    schema_version: SIGNING_SCHEMA_VERSION,
-                    request_id: request.request_id.clone(),
-                    key_ref: request.key_ref.clone(),
-                    algorithm: signature.algorithm,
-                    signature: signature.signature,
-                    signed_digest: request.payload.signing_digest(),
-                    request_digest,
-                    policy_version: request.policy_version.clone(),
-                    completed_at_unix_ms: self.clock.utc_now_timestamp_millis(),
-                    idempotent_replay: false,
-                };
-                self.store
-                    .complete(&request.request_id, response.clone())
-                    .await?;
-                self.audit(
-                    &request,
-                    context,
-                    Some(request_digest),
-                    AuditOutcome::Signed,
-                    Some("recovered_provider_result".to_string()),
-                )
-                .await?;
-                Ok(SigningRequestStatus::Succeeded(response))
+                return Ok(SigningRequestStatus::Succeeded(
+                    self.complete_signed(
+                        &request,
+                        context,
+                        request_digest,
+                        signature,
+                        request.policy_version.clone(),
+                        Some("recovered_provider_result"),
+                    )
+                    .await?,
+                ));
             }
         }
     }
@@ -302,53 +412,50 @@ impl SignerService for DefaultSignerService {
         request.validate(&context)?;
         let now = self.clock.utc_now_timestamp_millis();
         if request.deadline_unix_ms <= now {
-            let error = SignError::new(
-                SignErrorCode::DeadlineExceeded,
-                "signing request deadline has elapsed",
-            )
-            .for_request(request.request_id.clone());
-            self.audit(
-                &request,
-                &context,
-                None,
-                AuditOutcome::Failed,
-                Some("deadline_exceeded".to_string()),
-            )
-            .await?;
-            return Err(error);
+            return Err(self
+                .reject_new(
+                    &request,
+                    &context,
+                    None,
+                    AuditOutcome::Failed,
+                    "deadline_exceeded",
+                    SignErrorCode::DeadlineExceeded,
+                    "signing request deadline has elapsed",
+                )
+                .await);
         }
 
         let request_digest = request.binding_digest(&context)?;
+        let digest = Some(request_digest);
         let provider = match self.providers.provider_for(&request.key_ref) {
             Ok(provider) => provider,
             Err(error) => {
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::Denied,
-                    Some("provider_not_registered".to_string()),
-                )
-                .await?;
-                return Err(error.for_request(request.request_id.clone()));
+                let error = error.for_request(request.request_id.clone());
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Denied,
+                        "provider_not_registered",
+                        error,
+                    )
+                    .await);
             }
         };
         let capabilities = provider.capabilities();
         if capabilities.provider != request.key_ref.provider {
-            let error = SignError::new(
-                SignErrorCode::CapabilityUnavailable,
-                "request selected a provider that is not registered for the key reference",
-            )
-            .for_request(request.request_id.clone());
-            self.audit(
-                &request,
-                &context,
-                Some(request_digest),
-                AuditOutcome::Denied,
-                Some("provider_mismatch".to_string()),
-            )
-            .await?;
-            return Err(error);
+            return Err(self
+                .reject_new(
+                    &request,
+                    &context,
+                    digest,
+                    AuditOutcome::Denied,
+                    "provider_mismatch",
+                    SignErrorCode::CapabilityUnavailable,
+                    "request selected a provider that is not registered for the key reference",
+                )
+                .await);
         }
         let key_info_result = tokio::time::timeout(
             self.remaining_timeout(&request)?,
@@ -358,73 +465,64 @@ impl SignerService for DefaultSignerService {
         let key_info = match key_info_result {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::Failed,
-                    Some(format!("{:?}", error.code)),
-                )
-                .await?;
-                return Err(error.for_request(request.request_id.clone()));
+                let error = error.for_request(request.request_id.clone());
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Failed,
+                        format!("{:?}", error.code),
+                        error,
+                    )
+                    .await);
             }
             Err(_) => {
-                let error = SignError::new(
-                    SignErrorCode::DeadlineExceeded,
-                    "provider key lookup exceeded the request deadline before signing dispatch",
-                )
-                .for_request(request.request_id.clone());
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::Failed,
-                    Some("key_lookup_timeout".to_string()),
-                )
-                .await?;
-                return Err(error);
+                return Err(self
+                    .reject_new(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Failed,
+                        "key_lookup_timeout",
+                        SignErrorCode::DeadlineExceeded,
+                        "provider key lookup exceeded the request deadline before signing dispatch",
+                    )
+                    .await);
             }
         };
         if key_info.security_level != capabilities.security_level
             || !capabilities.supports(&request.purpose, &request.payload, &key_info.algorithm)
         {
-            let error = SignError::new(
-                SignErrorCode::CapabilityUnavailable,
-                "selected provider does not explicitly support the requested purpose, encoding, algorithm, and security level",
-            )
-            .for_request(request.request_id.clone());
-            self.audit(
-                &request,
-                &context,
-                Some(request_digest),
-                AuditOutcome::Denied,
-                Some("capability_mismatch".to_string()),
-            )
-            .await?;
-            return Err(error);
+            return Err(self
+                .reject_new(
+                    &request,
+                    &context,
+                    digest,
+                    AuditOutcome::Denied,
+                    "capability_mismatch",
+                    SignErrorCode::CapabilityUnavailable,
+                    "selected provider does not explicitly support the requested purpose, encoding, algorithm, and security level",
+                )
+                .await);
         }
         let decision = match self.policy.evaluate(&request, &context, &key_info) {
             Ok(decision) => decision,
             Err(error) => {
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::Denied,
-                    Some(format!("{:?}", error.code)),
-                )
-                .await?;
-                return Err(error);
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Denied,
+                        format!("{:?}", error.code),
+                        error,
+                    )
+                    .await);
             }
         };
-        self.audit(
-            &request,
-            &context,
-            Some(request_digest),
-            AuditOutcome::Authorized,
-            None,
-        )
-        .await?;
+        self.audit(&request, &context, digest, AuditOutcome::Authorized, None)
+            .await?;
 
         let begin = self
             .store
@@ -442,7 +540,7 @@ impl SignerService for DefaultSignerService {
             self.audit(
                 &request,
                 &context,
-                Some(request_digest),
+                digest,
                 AuditOutcome::IdempotentReplay,
                 None,
             )
@@ -450,18 +548,8 @@ impl SignerService for DefaultSignerService {
             return Ok(response);
         }
 
-        let signed_digest = request.payload.signing_digest();
-        let authorized = AuthorizedSignRequest {
-            request_id: request.request_id.clone(),
-            key_ref: request.key_ref.clone(),
-            network: request.network,
-            purpose: request.purpose.clone(),
-            protocol_context: request.protocol_context.clone(),
-            payload: request.payload.clone(),
-            signed_digest,
-            request_digest,
-            policy_version: decision.policy_version.clone(),
-        };
+        let authorized =
+            Self::authorized_request(&request, request_digest, decision.policy_version.clone());
         let sign_result = tokio::time::timeout(
             self.remaining_timeout(&request)?,
             provider.sign_authorized(&authorized),
@@ -472,26 +560,28 @@ impl SignerService for DefaultSignerService {
             Ok(Err(error)) => {
                 let error = error.for_request(request.request_id.clone());
                 if error.code == SignErrorCode::ResultUnknown {
-                    self.audit(
-                        &request,
-                        &context,
-                        Some(request_digest),
-                        AuditOutcome::ResultUnknown,
-                        Some("provider_result_unknown".to_string()),
-                    )
-                    .await?;
-                    return Err(error.retryable(true));
+                    return Err(self
+                        .reject(
+                            &request,
+                            &context,
+                            digest,
+                            AuditOutcome::ResultUnknown,
+                            "provider_result_unknown",
+                            error.retryable(true),
+                        )
+                        .await);
                 }
                 self.store.fail(&request.request_id, error.clone()).await?;
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::Failed,
-                    Some(format!("{:?}", error.code)),
-                )
-                .await?;
-                return Err(error);
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Failed,
+                        format!("{:?}", error.code),
+                        error,
+                    )
+                    .await);
             }
             Err(_) => {
                 let error = SignError::new(
@@ -500,15 +590,16 @@ impl SignerService for DefaultSignerService {
                 )
                 .for_request(request.request_id.clone())
                 .retryable(true);
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::ResultUnknown,
-                    Some("provider_timeout".to_string()),
-                )
-                .await?;
-                return Err(error);
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::ResultUnknown,
+                        "provider_timeout",
+                        error,
+                    )
+                    .await);
             }
         };
 
@@ -525,52 +616,39 @@ impl SignerService for DefaultSignerService {
                 )
                 .for_request(request.request_id.clone())
                 .retryable(true);
-                self.audit(
-                    &request,
-                    &context,
-                    Some(request_digest),
-                    AuditOutcome::ResultUnknown,
-                    Some("remote_signature_unverified".to_string()),
-                )
-                .await?;
-                return Err(unknown);
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::ResultUnknown,
+                        "remote_signature_unverified",
+                        unknown,
+                    )
+                    .await);
             }
             self.store.fail(&request.request_id, error.clone()).await?;
-            self.audit(
-                &request,
-                &context,
-                Some(request_digest),
-                AuditOutcome::Failed,
-                Some("signature_verification_failed".to_string()),
-            )
-            .await?;
-            return Err(error);
+            return Err(self
+                .reject(
+                    &request,
+                    &context,
+                    digest,
+                    AuditOutcome::Failed,
+                    "signature_verification_failed",
+                    error,
+                )
+                .await);
         }
 
-        let response = SignResponse {
-            schema_version: SIGNING_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            key_ref: request.key_ref.clone(),
-            algorithm: provider_signature.algorithm,
-            signature: provider_signature.signature,
-            signed_digest,
-            request_digest,
-            policy_version: decision.policy_version,
-            completed_at_unix_ms: self.clock.utc_now_timestamp_millis(),
-            idempotent_replay: false,
-        };
-        self.store
-            .complete(&request.request_id, response.clone())
-            .await?;
-        self.audit(
+        self.complete_signed(
             &request,
             &context,
-            Some(request_digest),
-            AuditOutcome::Signed,
+            request_digest,
+            provider_signature,
+            decision.policy_version,
             None,
         )
-        .await?;
-        Ok(response)
+        .await
     }
 
     async fn resume_or_start(
@@ -588,25 +666,16 @@ impl SignerService for DefaultSignerService {
         }
 
         if let Some(operation) = self.store.load(operation_id).await? {
-            frozen_intent.verify_existing(operation_id, &operation.request)?;
-            return match self
-                .recover_loaded(operation, &context, request_timeout)
-                .await?
-            {
-                SigningRequestStatus::Succeeded(response) => Ok(response),
-                SigningRequestStatus::Failed(error) => Err(error),
-                SigningRequestStatus::Pending => Err(SignError::new(
-                    SignErrorCode::RequestInProgress,
-                    "the original signing operation remains pending after provider query",
+            return self
+                .resume_loaded(
+                    operation_id,
+                    &frozen_intent,
+                    operation,
+                    &context,
+                    request_timeout,
+                    "loaded",
                 )
-                .for_request(operation_id.to_string())
-                .retryable(true)),
-                SigningRequestStatus::NotFound => Err(SignError::new(
-                    SignErrorCode::CorruptState,
-                    "a loaded signing operation unexpectedly became missing",
-                )
-                .for_request(operation_id.to_string())),
-            };
+                .await;
         }
 
         let now = self.clock.utc_now_timestamp_millis();
@@ -623,25 +692,15 @@ impl SignerService for DefaultSignerService {
                 ) =>
             {
                 let operation = self.store.load(operation_id).await?.ok_or(error)?;
-                frozen_intent.verify_existing(operation_id, &operation.request)?;
-                match self
-                    .recover_loaded(operation, &context, request_timeout)
-                    .await?
-                {
-                    SigningRequestStatus::Succeeded(response) => Ok(response),
-                    SigningRequestStatus::Failed(error) => Err(error),
-                    SigningRequestStatus::Pending => Err(SignError::new(
-                        SignErrorCode::RequestInProgress,
-                        "the original signing operation remains pending after provider query",
-                    )
-                    .for_request(operation_id.to_string())
-                    .retryable(true)),
-                    SigningRequestStatus::NotFound => Err(SignError::new(
-                        SignErrorCode::CorruptState,
-                        "a raced signing operation unexpectedly became missing",
-                    )
-                    .for_request(operation_id.to_string())),
-                }
+                self.resume_loaded(
+                    operation_id,
+                    &frozen_intent,
+                    operation,
+                    &context,
+                    request_timeout,
+                    "raced",
+                )
+                .await
             }
             Err(error) => Err(error),
         }

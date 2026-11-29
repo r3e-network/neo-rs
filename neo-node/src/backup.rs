@@ -11,10 +11,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use neo_primitives::time_provider::unix_secs;
 use neo_storage::persistence::StoreCheckpoint;
 use neo_system::NeoSystem;
 use tracing::{error, info, warn};
@@ -182,7 +182,7 @@ fn primary_store<'a>(
 
 /// Whether two paths name the same location. Both are made absolute first,
 /// so a relative storage path and an absolute one still match.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let resolve = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     resolve(a) == resolve(b)
 }
@@ -237,13 +237,7 @@ fn manifest_fields(
             "created_at".to_string(),
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ),
-        (
-            "created_at_unix".to_string(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|since| since.as_secs().to_string())
-                .unwrap_or_default(),
-        ),
+        ("created_at_unix".to_string(), unix_secs().to_string()),
         (
             "node_version".to_string(),
             env!("CARGO_PKG_VERSION").to_string(),
@@ -420,7 +414,7 @@ impl BackupController {
             phase: "running",
             target: Some(target.clone()),
             block_height_at_start: Some(self.system.current_block_index()),
-            started_at_unix: Some(unix_now()),
+            started_at_unix: Some(unix_secs()),
             ..BackupJob::default()
         };
         let spawned = thread::Builder::new()
@@ -504,14 +498,6 @@ fn status_json(job: &BackupJob, storage_path: &Option<String>) -> Value {
         "error": job.error,
         "manifest": BACKUP_MANIFEST,
     })
-}
-
-#[cfg(feature = "admin")]
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

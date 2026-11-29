@@ -55,33 +55,6 @@ impl NodeCapability {
         Self::DisableCompression
     }
 
-    /// Creates an unknown capability from a raw identifier byte.
-    pub fn unknown_from_byte(raw_type: u8, data: Vec<u8>) -> IoResult<Self> {
-        Self::unknown(NodeCapabilityType::from_byte(raw_type), data)
-    }
-
-    /// Creates an unknown capability from a capability type.
-    pub fn unknown(ty: NodeCapabilityType, data: Vec<u8>) -> IoResult<Self> {
-        match ty {
-            NodeCapabilityType::TcpServer
-            | NodeCapabilityType::WsServer
-            | NodeCapabilityType::DisableCompression
-            | NodeCapabilityType::FullNode
-            | NodeCapabilityType::ArchivalNode => Err(IoError::invalid_data(format!(
-                "known capability {ty:?} should not be constructed via unknown()",
-            ))),
-            NodeCapabilityType::Extension0 | NodeCapabilityType::Unknown(_) => {
-                if data.len() > MAX_UNKNOWN_CAPABILITY_DATA {
-                    return Err(IoError::invalid_data(format!(
-                        "unknown capability data too large: {} bytes",
-                        data.len()
-                    )));
-                }
-                Ok(Self::Unknown { ty, data })
-            }
-        }
-    }
-
     /// Returns the capability type (including unknown identifiers).
     pub fn capability_type(&self) -> NodeCapabilityType {
         match self {
@@ -92,10 +65,6 @@ impl NodeCapability {
             Self::ArchivalNode => NodeCapabilityType::ArchivalNode,
             Self::Unknown { ty, .. } => *ty,
         }
-    }
-
-    pub fn deserialize_from(reader: &mut MemoryReader) -> IoResult<Self> {
-        <Self as Serializable>::deserialize(reader)
     }
 
     fn ensure_zero_byte(reader: &mut MemoryReader, context: &str) -> IoResult<()> {
@@ -220,39 +189,4 @@ impl Serializable for NodeCapability {
 
         Ok(capability)
     }
-}
-
-/// Creates a TCP server capability descriptor.
-pub fn tcp_server(port: u16) -> NodeCapability {
-    NodeCapability::tcp_server(port)
-}
-
-/// Creates an archival node capability descriptor.
-pub fn archival_node() -> NodeCapability {
-    NodeCapability::archival_node()
-}
-
-/// Creates a disable-compression capability descriptor.
-pub fn disable_compression() -> NodeCapability {
-    NodeCapability::disable_compression()
-}
-
-/// Creates a full node capability descriptor.
-pub fn full_node(start_height: u32) -> NodeCapability {
-    NodeCapability::full_node(start_height)
-}
-
-/// Creates a WebSocket server capability descriptor.
-pub fn ws_server(port: u16) -> NodeCapability {
-    NodeCapability::ws_server(port)
-}
-
-/// Builds an opaque capability descriptor, preserving the raw payload bytes.
-pub fn unknown(ty: NodeCapabilityType, data: Vec<u8>) -> IoResult<NodeCapability> {
-    NodeCapability::unknown(ty, data)
-}
-
-/// Convenience helper for constructing unknown capabilities from a raw byte identifier.
-pub fn unknown_from_byte(raw_type: u8, data: Vec<u8>) -> IoResult<NodeCapability> {
-    NodeCapability::unknown_from_byte(raw_type, data)
 }

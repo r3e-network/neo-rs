@@ -109,6 +109,80 @@ fn durable_flush_persists_wal_disabled_writes_across_reopen() {
 }
 
 #[test]
+fn catch_up_mode_keeps_the_wal_that_fast_sync_mode_drops() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("rocksdb-catch-up");
+    let wal_bytes = || {
+        fs::read_dir(&db_path)
+            .expect("db directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+            .map(|entry| entry.metadata().map(|meta| meta.len()).unwrap_or(0))
+            .sum::<u64>()
+    };
+    let commit_row = |store: &RocksDbStore, key: u8| {
+        let mut snapshot = store.snapshot();
+        let snapshot = Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+        snapshot.put_sync(vec![key], vec![0x21]).expect("stage row");
+        snapshot.try_commit().expect("commit row");
+    };
+
+    let store = RocksDBStoreProvider::new(StorageConfig {
+        path: db_path.clone(),
+        ..Default::default()
+    })
+    .get_rocksdb_store("")
+    .expect("rocksdb store");
+
+    // Fast sync mode is the bulk-import setting: nothing reaches the WAL.
+    store.enable_fast_sync_mode();
+    commit_row(&store, 0xC6);
+    assert_eq!(wal_bytes(), 0, "fast sync mode writes no WAL record");
+
+    // Catch-up mode batches the same way but keeps the WAL on, unsynced.
+    store.enable_catch_up_mode();
+    {
+        let config = *store.batch_config.read();
+        assert!(!config.disable_wal, "catch-up mode keeps the WAL on");
+        assert!(!config.sync_on_flush, "catch-up mode does not fsync");
+    }
+    commit_row(&store, 0xC7);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while wal_bytes() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        wal_bytes() > 0,
+        "a catch-up commit must reach the WAL without a flush"
+    );
+
+    store.disable_catch_up_mode();
+    assert_eq!(
+        *store.batch_config.read(),
+        WriteBatchConfig::durable(),
+        "catch-up mode ends in the configuration the store was opened with"
+    );
+
+    // A profile the operator chose survives a catch-up as well.
+    let chosen = WriteBatchConfig::balanced();
+    let store = RocksDBStoreProvider::new(StorageConfig {
+        path: tmp.path().join("rocksdb-chosen-profile"),
+        ..Default::default()
+    })
+    .with_batch_config(chosen)
+    .get_rocksdb_store("")
+    .expect("rocksdb store");
+    store.enable_catch_up_mode();
+    assert_ne!(*store.batch_config.read(), chosen);
+    store.disable_catch_up_mode();
+    assert_eq!(
+        *store.batch_config.read(),
+        chosen,
+        "a catch-up must not replace the operator's batch profile"
+    );
+}
+
+#[test]
 fn returns_error_when_path_is_file() {
     let tmp = TempDir::new().expect("tempdir");
     let file_path = tmp.path().join("not-a-dir");
@@ -593,4 +667,94 @@ fn memory_provider_refuses_checkpoints() {
         err.to_string().contains("Memory"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn key_space_sizes_group_entries_by_leading_key_bytes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("rocksdb-key-space");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: path.clone(),
+        ..Default::default()
+    });
+    let store = provider.get_store("").expect("rocksdb store");
+
+    // Two blocks (ledger id -4, prefix 0x05), one transaction, and a key that is
+    // shorter than the grouping length.
+    let ledger = [0xFCu8, 0xFF, 0xFF, 0xFF];
+    let key = |tail: &[u8]| [ledger.as_slice(), tail].concat();
+    for (key, value_len) in [
+        (key(&[0x05, 1]), 10),
+        (key(&[0x05, 2]), 20),
+        (key(&[0x0B, 1]), 40),
+        (vec![0x01, 0x02], 5),
+    ] {
+        let mut snapshot = store.snapshot();
+        let snapshot = Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+        snapshot
+            .put_sync(key, vec![0xAA; value_len])
+            .expect("stage row");
+        snapshot.try_commit().expect("commit row");
+    }
+
+    let group = |prefix: Vec<u8>, entries: u64, bytes: u64| crate::persistence::StoreKeySpace {
+        prefix,
+        entries,
+        bytes,
+    };
+    let expected = crate::persistence::StoreKeySpaceReport {
+        entries: 4,
+        bytes: 95,
+        groups: vec![
+            // Largest first; every key is six bytes long except the short one.
+            group(key(&[0x0B]), 1, 46),
+            group(key(&[0x05]), 2, 42),
+            group(vec![0x01, 0x02], 1, 7),
+        ],
+    };
+    assert_eq!(
+        store.key_space_sizes(5).expect("store sizes"),
+        expected,
+        "the store groups by five leading key bytes"
+    );
+
+    let stores = provider.key_space_sizes(5).expect("provider sizes");
+    assert_eq!(stores.len(), 1, "one store is open");
+    assert_eq!(
+        std::path::absolute(&path).expect("absolute path"),
+        stores[0].source_path
+    );
+    assert_eq!(stores[0].report, expected);
+
+    // Two leading bytes merge both ledger prefixes into one group.
+    let merged = store.key_space_sizes(2).expect("store sizes");
+    assert_eq!(
+        merged.groups.iter().map(|g| g.entries).collect::<Vec<_>>(),
+        vec![3, 1]
+    );
+
+    drop(store);
+    let err = provider
+        .key_space_sizes(5)
+        .expect_err("no store to measure");
+    assert!(
+        err.to_string().contains("no open store"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn stores_without_a_key_space_report_refuse_to_measure() {
+    let err = MemoryStoreProvider::new()
+        .key_space_sizes(5)
+        .expect_err("memory provider does not measure");
+    assert!(
+        err.to_string().contains("does not report store sizes"),
+        "unexpected error: {err}"
+    );
+
+    let store = MemoryStoreProvider::new()
+        .get_store("")
+        .expect("memory store");
+    assert!(store.key_space_sizes(5).is_err());
 }

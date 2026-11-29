@@ -317,6 +317,18 @@ Security properties:
 - `--tee-auto`: opportunistic mode. The node attempts TEE first; if setup fails it logs a warning and continues in ordinary mode.
 - No TEE flags: ordinary node mode, with standard software wallet/mempool behavior.
 
+A `hardware_tee` signer provider binds only to the enclave wallet of a hardware-attested TEE: the node runs with `--tee` from a `tee-sgx` build and the enclave verified its SGX evidence during initialization (a simulated or debug enclave never qualifies). The provider must also declare the `hardware_tee` security level. Any other wallet (none, a host-sealed TEE, NEP-6) or a lower declared level fails startup with "refusing to substitute"; the node never swaps in an HSM or a software signer for it.
+
+#### AI Diagnostics: Sender Admission-Burst Rule
+
+The `[diagnostics]` runtime watches mempool admissions. Every correctly signed transaction the pool refuses (expired, not yet valid, insufficient funds, conflict, invalid attribute) is counted per sender in a bounded window; `sender_burst_threshold` refusals of one sender inside `sender_burst_window_ms` produce evidence and one audited finding. The rule is deterministic and makes no model call.
+
+- Default: evidence and audit only. Nothing in the node changes behaviour.
+- With `allow_transaction_quarantine = true` and `observe_only = false`, up to `sender_burst_max_quarantined` of that sender's pooled transactions are left out of this node's own block proposals until the label expires. The transactions stay in the pool and are still relayed, so the rule cannot censor: other nodes include them.
+- Each label lives at most 30 seconds, counts against a 1% ceiling of the pool and a transaction can be labelled at most twice.
+- What the model sees is the finding and its counts. The evidence, which names the sender, stays on the node.
+- Residual risk: an attacker can replay a victim's old signed transactions to label the victim. The bounds above keep the cost at a few transactions kept out of one node's proposals for under 30 seconds; treat the rule as a signal, not as a block list.
+
 #### Address Derivation
 
 ```

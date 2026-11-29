@@ -53,12 +53,6 @@ reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
 
 # Transaction / fee construction helpers
 num-bigint = { workspace = true }
-rand = { workspace = true }
-
-# Encoding and constant-time helpers
-base64 = { workspace = true }
-hex = { workspace = true }
-subtle = { workspace = true }
 
 # BIP-39 mnemonics and secret zeroization
 bip39 = { workspace = true }

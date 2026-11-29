@@ -56,7 +56,6 @@ pub(super) fn trim_halt_stack_for_result_limit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_halt_result(
     mut stack: Vec<StackValue>,
     locals: Vec<StackValue>,

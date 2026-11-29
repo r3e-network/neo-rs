@@ -17,14 +17,12 @@
 
 use crate::wallet::{WalletError, WalletResult};
 use aes::Aes256;
-use base64::Engine;
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use cbc::{Decryptor, Encryptor};
-use neo_crypto::{Crypto, ECC, ECCurve};
+use neo_crypto::{Base64, Crypto, ECC, ECCurve, ct_hash_slice_eq};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Length of a P-256 private key scalar in bytes.
@@ -240,7 +238,7 @@ pub fn decrypt_with_params(
     let computed_hash = &computed_hash_full[0..4];
 
     // Constant-time comparison to prevent a timing oracle on password verification.
-    if !bool::from(computed_hash.ct_eq(address_hash)) {
+    if !ct_hash_slice_eq(computed_hash, address_hash) {
         private_key.zeroize();
         return Err(WalletError::InvalidPassword);
     }
@@ -260,7 +258,7 @@ pub fn encrypt_to_string(
     params: &ScryptParameters,
 ) -> WalletResult<String> {
     let encrypted = encrypt_with_params(private_key, password, address_version, params)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
+    Ok(Base64::encode(encrypted))
 }
 
 /// Decrypts a Base64-encoded NEP-2 string into a private key.
@@ -275,8 +273,7 @@ pub fn decrypt_from_string(
     address_version: u8,
     params: &ScryptParameters,
 ) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encrypted_key.as_bytes())
+    let decoded = Base64::try_decode(encrypted_key)
         .map_err(|_| WalletError::InvalidNep2Key("invalid NEP-2 encrypted key".to_string()))?;
     decrypt_with_params(&decoded, password, address_version, params)
 }

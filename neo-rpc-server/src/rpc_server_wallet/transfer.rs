@@ -13,11 +13,8 @@ impl RpcServerWallet {
             "calculatenetworkfee",
             "Invalid transaction payload",
         )?;
-        let transaction = Transaction::from_bytes(&raw).map_err(|err| {
-            RpcException::from(
-                RpcError::invalid_params().with_data(format!("Invalid transaction: {err}")),
-            )
-        })?;
+        let transaction = Transaction::from_bytes(&raw)
+            .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
         let system = server.system();
         let store = system.store_cache();
         let wallet = server.wallet();

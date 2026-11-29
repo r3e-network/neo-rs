@@ -1,7 +1,6 @@
 //! `JObject` - Rust port of Neo.Json.JObject
 
 use std::fmt;
-use std::iter::FromIterator;
 
 use crate::j_token::JToken;
 use crate::ordered_dictionary::OrderedDictionary;

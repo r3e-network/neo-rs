@@ -17,6 +17,12 @@
 //! The chain state the gates read is reached through [`AdmissionChainPort`], so
 //! this module names no store, actor or system type: the node host implements
 //! the port over whatever snapshot it holds and gets a verdict back.
+//!
+//! [`admit_transaction`] additionally reports every verdict to the pool's
+//! admission observer ([`MemoryPool::set_admission_verdict`]).
+//! [`admit_transaction_unobserved`] is the same gate set for callers that
+//! replay transactions the node already trusts (block-sourced fills), where a
+//! refusal is housekeeping and not a signal about a peer.
 
 use crate::memory_pool::MemoryPool;
 use neo_primitives::{UInt160, UInt256, VerifyResult};
@@ -117,7 +123,26 @@ pub trait AdmissionChainPort {
     ) -> ChainQueryResult<bool>;
 }
 
-/// Admits `transaction` into `pool`, returning the verdict.
+/// Admits `transaction` into `pool`, returning the verdict, and reports the
+/// verdict to the pool's admission observer when one is installed.
+///
+/// The observer cannot change the verdict. It runs before the caller releases
+/// the pool lock, so it must stay cheap and must not lock the pool itself;
+/// [`admit_transaction_unobserved`] skips it entirely.
+#[must_use]
+pub fn admit_transaction(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+) -> VerifyResult {
+    let verdict = admit_transaction_unobserved(pool, transaction, chain, settings);
+    pool.observe_admission(transaction, verdict);
+    verdict
+}
+
+/// Admits `transaction` into `pool`, returning the verdict, without notifying
+/// the pool's admission observer.
 ///
 /// [`VerifyResult::Succeed`] means the transaction is in the verified set. Any
 /// other verdict means it is not, and the verdict names the gate that refused it
@@ -129,7 +154,7 @@ pub trait AdmissionChainPort {
 /// so is one whose chain gates cannot be answered: a chain the node cannot read
 /// is not evidence that the chain accepted the transaction.
 #[must_use]
-pub fn admit_transaction(
+pub fn admit_transaction_unobserved(
     pool: &mut MemoryPool,
     transaction: &Transaction,
     chain: &dyn AdmissionChainPort,
@@ -210,6 +235,7 @@ pub fn admit_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_pool::QuarantineConfig;
     use neo_native_contracts::AccountState;
     use neo_native_contracts::fungible_token::PREFIX_ACCOUNT;
     use neo_native_contracts::gas_token::GasToken;
@@ -223,6 +249,7 @@ mod tests {
     use num_bigint::BigInt;
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
 
     /// Chain port stub whose answers the test dictates.
     struct FakeChain {
@@ -327,10 +354,19 @@ mod tests {
     }
 
     fn signed_transaction(settings: &ProtocolSettings, private_key: [u8; 32]) -> Transaction {
+        signed_transaction_with_system_fee(settings, private_key, 30)
+    }
+
+    /// Same shape as [`signed_transaction`]; `system_fee` keeps hashes distinct.
+    fn signed_transaction_with_system_fee(
+        settings: &ProtocolSettings,
+        private_key: [u8; 32],
+        system_fee: i64,
+    ) -> Transaction {
         let keypair = KeyPair::from_private_key(&private_key).expect("keypair");
         let mut tx = Transaction::new();
         tx.set_network_fee(1_0000_0000);
-        tx.set_system_fee(30);
+        tx.set_system_fee(system_fee);
         tx.set_valid_until_block(100);
         tx.set_script(vec![OpCode::PUSH1.byte()]);
         tx.set_signers(vec![Signer::new(
@@ -483,6 +519,126 @@ mod tests {
             VerifyResult::Invalid
         );
         assert_eq!(*chain.seen_conflict_signers.borrow(), Vec::<UInt160>::new());
+    }
+
+    #[test]
+    fn admit_reports_each_verdict_to_the_pool_observer() {
+        let Fixture {
+            settings,
+            mut pool,
+            private_key,
+            mut chain,
+            ..
+        } = fixture();
+        let tx = signed_transaction(&settings, private_key);
+        chain.committed.insert(tx.hash());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        pool.set_admission_verdict(Some(Box::new(move |transaction, verdict| {
+            recorder
+                .lock()
+                .expect("observer lock")
+                .push((transaction.hash(), verdict));
+        })));
+
+        assert_eq!(
+            admit_transaction_unobserved(&mut pool, &tx, &chain, &settings),
+            VerifyResult::AlreadyExists
+        );
+        assert!(seen.lock().expect("observer lock").is_empty());
+
+        assert_eq!(
+            admit_transaction(&mut pool, &tx, &chain, &settings),
+            VerifyResult::AlreadyExists
+        );
+        assert_eq!(
+            *seen.lock().expect("observer lock"),
+            vec![(tx.hash(), VerifyResult::AlreadyExists)]
+        );
+
+        pool.set_admission_verdict(None);
+        let _ = admit_transaction(&mut pool, &tx, &chain, &settings);
+        assert_eq!(seen.lock().expect("observer lock").len(), 1);
+    }
+
+    #[test]
+    fn sender_quarantine_labels_only_that_senders_verified_transactions() {
+        let now = 1_000;
+        let Fixture {
+            settings,
+            mut pool,
+            private_key,
+            account,
+            chain,
+            ..
+        } = fixture();
+        pool.configure_quarantine(
+            QuarantineConfig {
+                automatic_enabled: true,
+                ..QuarantineConfig::default()
+            },
+            now,
+        )
+        .expect("enable quarantine");
+        let first = signed_transaction(&settings, private_key);
+        let second = signed_transaction_with_system_fee(&settings, private_key, 31);
+        for tx in [&first, &second] {
+            assert_eq!(
+                admit_transaction_unobserved(&mut pool, tx, &chain, &settings),
+                VerifyResult::Succeed
+            );
+        }
+        let outsider = KeyPair::from_private_key(&[9u8; 32])
+            .expect("keypair")
+            .get_script_hash();
+
+        assert!(
+            pool.quarantine_sender_transactions(
+                &outsider,
+                8,
+                vec!["evidence-1".to_owned()],
+                "sender admission burst",
+                "rule-1",
+                5_000,
+                now,
+            )
+            .is_empty()
+        );
+        assert!(
+            pool.quarantine_sender_transactions(
+                &account,
+                0,
+                vec!["evidence-1".to_owned()],
+                "sender admission burst",
+                "rule-1",
+                5_000,
+                now,
+            )
+            .is_empty()
+        );
+
+        // The two tie on fee per byte and network fee, so the pool's hash
+        // tie-break decides which of them the highest-priority-first pass takes.
+        let labelled = pool.quarantine_sender_transactions(
+            &account,
+            8,
+            vec!["evidence-1".to_owned()],
+            "sender admission burst",
+            "rule-1",
+            5_000,
+            now,
+        );
+        // The one-percent impact ceiling of a two-transaction pool allows one.
+        assert_eq!(labelled.len(), 1);
+        assert!(labelled[0] == first.hash() || labelled[0] == second.hash());
+        assert!(pool.is_quarantined(&labelled[0], now));
+        let other = if labelled[0] == first.hash() {
+            &second
+        } else {
+            &first
+        };
+        assert!(!pool.is_quarantined(&other.hash(), now));
+        assert_eq!(pool.verified_count(), 2);
     }
 
     #[test]

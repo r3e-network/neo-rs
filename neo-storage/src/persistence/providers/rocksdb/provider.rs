@@ -3,7 +3,7 @@ use crate::persistence::{
     read_cache::ReadCacheConfig,
     storage::{CompactionStrategy, CompressionAlgorithm, StorageConfig},
     store::{CacheUsageStats, Store},
-    store_provider::{StoreCheckpoint, StoreProvider},
+    store_provider::{StoreCheckpoint, StoreProvider, StoreSizes},
     write_batch_buffer::{WriteBatchBuffer, WriteBatchConfig},
 };
 use parking_lot::Mutex;
@@ -267,6 +267,16 @@ impl RocksDBStoreProvider {
         store.set_verify_checksums(self.verify_checksums);
         Ok(store)
     }
+
+    /// The stores this provider opened that are still alive, oldest first.
+    fn live_stores(&self) -> Vec<(PathBuf, Arc<RocksDbStore>)> {
+        let mut opened = self.opened.lock();
+        opened.retain(|(_, store)| store.strong_count() > 0);
+        opened
+            .iter()
+            .filter_map(|(path, store)| store.upgrade().map(|store| (path.clone(), store)))
+            .collect()
+    }
 }
 
 impl StoreProvider for RocksDBStoreProvider {
@@ -286,14 +296,7 @@ impl StoreProvider for RocksDBStoreProvider {
     }
 
     fn checkpoint_all(&self, target: &Path) -> StorageResult<Vec<StoreCheckpoint>> {
-        let live = {
-            let mut opened = self.opened.lock();
-            opened.retain(|(_, store)| store.strong_count() > 0);
-            opened
-                .iter()
-                .filter_map(|(path, store)| store.upgrade().map(|store| (path.clone(), store)))
-                .collect::<Vec<_>>()
-        };
+        let live = self.live_stores();
         if live.is_empty() {
             return Err(StorageError::invalid_operation(
                 "RocksDB provider has no open store to checkpoint",
@@ -348,6 +351,22 @@ impl StoreProvider for RocksDBStoreProvider {
             });
         }
         Ok(checkpoints)
+    }
+
+    fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<Vec<StoreSizes>> {
+        let live = self.live_stores();
+        if live.is_empty() {
+            return Err(StorageError::invalid_operation(
+                "RocksDB provider has no open store to measure",
+            ));
+        }
+        Ok(live
+            .into_iter()
+            .map(|(source_path, store)| StoreSizes {
+                source_path,
+                report: store.key_space_sizes(prefix_len),
+            })
+            .collect())
     }
 }
 

@@ -1,4 +1,148 @@
 use serde::{Deserialize, Serialize};
+
+/// Defines a keyed multi-map index backed by `$map`.
+///
+/// Every index type stores the same `key -> Vec<value>` shape and shares every
+/// operation; only the backing map and the reported [`IndexType`] differ, so the
+/// implementation is written once here.
+macro_rules! define_index {
+    (
+        $(#[$meta:meta])*
+        $name:ident, $map:ident, $index_type:expr, $($key_bound:tt)+
+    ) => {
+        $(#[$meta])*
+        pub struct $name<K, V>
+        where
+            K: $($key_bound)+,
+            V: Clone,
+        {
+            name: String,
+            data: $map<K, Vec<V>>,
+            #[allow(dead_code)]
+            config: IndexConfig,
+            stats: IndexStats,
+            unique: bool,
+        }
+
+        impl<K, V> $name<K, V>
+        where
+            K: $($key_bound)+,
+            V: Clone + PartialEq,
+        {
+            /// Creates a non-unique index named `name`.
+            pub fn new(name: String) -> Self {
+                Self::with_config(IndexConfig {
+                    name,
+                    index_type: $index_type,
+                    unique: false,
+                    case_sensitive: true,
+                })
+            }
+
+            /// Creates an index from `config`.
+            pub fn with_config(config: IndexConfig) -> Self {
+                let unique = config.unique;
+                Self {
+                    name: config.name.clone(),
+                    data: $map::new(),
+                    unique,
+                    config,
+                    stats: IndexStats::default(),
+                }
+            }
+
+            /// Adds `value` under `key`; fails when a unique index already has `key`.
+            pub fn insert(&mut self, key: K, value: V) -> Result<(), String> {
+                if self.unique {
+                    if self.data.contains_key(&key) {
+                        return Err(format!("Duplicate key in unique index: {:?}", self.name));
+                    }
+                    self.data.insert(key, vec![value]);
+                } else {
+                    self.data.entry(key).or_default().push(value);
+                }
+                self.stats.inserts += 1;
+                self.refresh_usage();
+                Ok(())
+            }
+
+            /// Returns the values stored under `key`.
+            pub fn get(&mut self, key: &K) -> Option<Vec<V>> {
+                self.stats.lookups += 1;
+                self.data.get(key).cloned()
+            }
+
+            /// Removes `value` from `key`, or every value under `key` when
+            /// `value` is `None`. Returns whether anything was removed.
+            pub fn remove(&mut self, key: &K, value: Option<&V>) -> bool {
+                let removed = if let Some(values) = self.data.get_mut(key) {
+                    if let Some(target_value) = value {
+                        if let Some(pos) = values.iter().position(|v| v == target_value) {
+                            values.remove(pos);
+                            if values.is_empty() {
+                                self.data.remove(key);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.data.remove(key);
+                        true
+                    }
+                } else {
+                    false
+                };
+
+                if removed {
+                    self.stats.deletes += 1;
+                    self.refresh_usage();
+                }
+                removed
+            }
+
+            /// Removes every entry.
+            pub fn clear(&mut self) {
+                self.data.clear();
+                self.stats.entries = 0;
+                self.update_memory_usage();
+            }
+
+            /// Returns the counters collected so far.
+            pub fn stats(&self) -> &IndexStats {
+                &self.stats
+            }
+
+            /// Returns the number of distinct keys.
+            pub fn len(&self) -> usize {
+                self.data.len()
+            }
+
+            /// Returns whether the index holds no key.
+            pub fn is_empty(&self) -> bool {
+                self.data.is_empty()
+            }
+
+            /// Refreshes the entry count and the memory estimate after a change.
+            fn refresh_usage(&mut self) {
+                self.stats.entries = self.data.len();
+                self.update_memory_usage();
+            }
+
+            fn update_memory_usage(&mut self) {
+                let key_size = std::mem::size_of::<K>();
+                let value_size = std::mem::size_of::<V>();
+                let vec_overhead = std::mem::size_of::<Vec<V>>();
+                self.stats.memory_usage = self
+                    .data
+                    .values()
+                    .map(|values| key_size + vec_overhead + (values.len() * value_size))
+                    .sum();
+            }
+        }
+    };
+}
+
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
@@ -40,254 +184,33 @@ pub struct IndexStats {
     pub memory_usage: usize,
 }
 
-/// BTree index implementation
-pub struct BTreeIndex<K, V>
-where
-    K: Clone + Ord,
-    V: Clone,
-{
-    name: String,
-    data: BTreeMap<K, Vec<V>>,
-    #[allow(dead_code)]
-    config: IndexConfig,
-    stats: IndexStats,
-    unique: bool,
-}
+define_index!(
+    /// Ordered index implementation; supports range scans.
+    BTreeIndex,
+    BTreeMap,
+    IndexType::BTree,
+    Clone + Ord
+);
+
+define_index!(
+    /// Hash index implementation; supports exact lookups only.
+    HashIndex,
+    HashMap,
+    IndexType::Hash,
+    Clone + Eq + Hash
+);
 
 impl<K, V> BTreeIndex<K, V>
 where
     K: Clone + Ord,
     V: Clone + PartialEq,
 {
-    pub fn new(name: String) -> Self {
-        Self {
-            name: name.clone(),
-            data: BTreeMap::new(),
-            config: IndexConfig {
-                name,
-                index_type: IndexType::BTree,
-                unique: false,
-                case_sensitive: true,
-            },
-            stats: IndexStats::default(),
-            unique: false,
-        }
-    }
-
-    pub fn with_config(config: IndexConfig) -> Self {
-        Self {
-            name: config.name.clone(),
-            data: BTreeMap::new(),
-            unique: config.unique,
-            config,
-            stats: IndexStats::default(),
-        }
-    }
-
-    pub fn insert(&mut self, key: K, value: V) -> Result<(), String> {
-        if self.unique {
-            if self.data.contains_key(&key) {
-                return Err(format!("Duplicate key in unique index: {:?}", self.name));
-            }
-            self.data.insert(key, vec![value]);
-        } else {
-            self.data.entry(key).or_default().push(value);
-        }
-        self.stats.inserts += 1;
-        self.stats.entries = self.data.len();
-        self.update_memory_usage();
-        Ok(())
-    }
-
-    pub fn get(&mut self, key: &K) -> Option<Vec<V>> {
-        self.stats.lookups += 1;
-        self.data.get(key).cloned()
-    }
-
+    /// Returns every key in `start..=end` with its values, in key order.
     pub fn range(&mut self, start: &K, end: &K) -> Vec<(K, Vec<V>)> {
         self.stats.lookups += 1;
         self.data
             .range(start..=end)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
-    }
-
-    pub fn remove(&mut self, key: &K, value: Option<&V>) -> bool {
-        let removed = if let Some(values) = self.data.get_mut(key) {
-            if let Some(target_value) = value {
-                if let Some(pos) = values.iter().position(|v| v == target_value) {
-                    values.remove(pos);
-                    if values.is_empty() {
-                        self.data.remove(key);
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                self.data.remove(key);
-                true
-            }
-        } else {
-            false
-        };
-
-        if removed {
-            self.stats.deletes += 1;
-            self.stats.entries = self.data.len();
-            self.update_memory_usage();
-        }
-        removed
-    }
-
-    pub fn clear(&mut self) {
-        self.data.clear();
-        self.stats.entries = 0;
-        self.update_memory_usage();
-    }
-
-    pub fn stats(&self) -> &IndexStats {
-        &self.stats
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    fn update_memory_usage(&mut self) {
-        let key_size = std::mem::size_of::<K>();
-        let value_size = std::mem::size_of::<V>();
-        let vec_overhead = std::mem::size_of::<Vec<V>>();
-        let mut total_size = 0;
-        for values in self.data.values() {
-            total_size += key_size + vec_overhead + (values.len() * value_size);
-        }
-        self.stats.memory_usage = total_size;
-    }
-}
-
-/// Hash index implementation
-pub struct HashIndex<K, V>
-where
-    K: Clone + Eq + Hash,
-    V: Clone,
-{
-    name: String,
-    data: HashMap<K, Vec<V>>,
-    #[allow(dead_code)]
-    config: IndexConfig,
-    stats: IndexStats,
-    unique: bool,
-}
-
-impl<K, V> HashIndex<K, V>
-where
-    K: Clone + Eq + Hash,
-    V: Clone + PartialEq,
-{
-    pub fn new(name: String) -> Self {
-        Self {
-            name: name.clone(),
-            data: HashMap::new(),
-            config: IndexConfig {
-                name,
-                index_type: IndexType::Hash,
-                unique: false,
-                case_sensitive: true,
-            },
-            stats: IndexStats::default(),
-            unique: false,
-        }
-    }
-
-    pub fn with_config(config: IndexConfig) -> Self {
-        Self {
-            name: config.name.clone(),
-            data: HashMap::new(),
-            unique: config.unique,
-            config,
-            stats: IndexStats::default(),
-        }
-    }
-
-    pub fn insert(&mut self, key: K, value: V) -> Result<(), String> {
-        if self.unique {
-            if self.data.contains_key(&key) {
-                return Err(format!("Duplicate key in unique index: {:?}", self.name));
-            }
-            self.data.insert(key, vec![value]);
-        } else {
-            self.data.entry(key).or_default().push(value);
-        }
-        self.stats.inserts += 1;
-        self.stats.entries = self.data.len();
-        self.update_memory_usage();
-        Ok(())
-    }
-
-    pub fn get(&mut self, key: &K) -> Option<Vec<V>> {
-        self.stats.lookups += 1;
-        self.data.get(key).cloned()
-    }
-
-    pub fn remove(&mut self, key: &K, value: Option<&V>) -> bool {
-        let removed = if let Some(values) = self.data.get_mut(key) {
-            if let Some(target_value) = value {
-                if let Some(pos) = values.iter().position(|v| v == target_value) {
-                    values.remove(pos);
-                    if values.is_empty() {
-                        self.data.remove(key);
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                self.data.remove(key);
-                true
-            }
-        } else {
-            false
-        };
-
-        if removed {
-            self.stats.deletes += 1;
-            self.stats.entries = self.data.len();
-            self.update_memory_usage();
-        }
-        removed
-    }
-
-    pub fn clear(&mut self) {
-        self.data.clear();
-        self.stats.entries = 0;
-        self.update_memory_usage();
-    }
-
-    pub fn stats(&self) -> &IndexStats {
-        &self.stats
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    fn update_memory_usage(&mut self) {
-        let key_size = std::mem::size_of::<K>();
-        let value_size = std::mem::size_of::<V>();
-        let vec_overhead = std::mem::size_of::<Vec<V>>();
-        let mut total_size = 0;
-        for values in self.data.values() {
-            total_size += key_size + vec_overhead + (values.len() * value_size);
-        }
-        self.stats.memory_usage = total_size;
     }
 }

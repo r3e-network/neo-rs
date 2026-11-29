@@ -1,6 +1,7 @@
 //! Handling for deprecated alert messages and peer reject notifications.
 
 use super::RemoteNode;
+use neo_crypto::Hex;
 use tracing::{trace, warn};
 
 impl RemoteNode {
@@ -71,7 +72,7 @@ impl RemoteNode {
                 .collect::<String>()
                 .trim()
                 .to_string(),
-            Err(_) => format!("0x{}", hex::encode(slice)),
+            Err(_) => format!("0x{}", Hex::encode(slice)),
         };
 
         if payload.len() > capture_len {

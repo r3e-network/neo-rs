@@ -34,9 +34,9 @@ pub use blockchain::cache_policy::{
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache, RetainedBlock,
 };
 pub use blockchain::types::{
-    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportCompleted,
-    ImportDisposition, InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted,
-    RelayResult, Reverify, ReverifyItem, UnverifiedBlocksList, classify_import_block,
+    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportDisposition,
+    InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted, RelayResult, Reverify,
+    ReverifyItem, UnverifiedBlocksList, classify_import_block,
 };
 
 // Re-export persistence types

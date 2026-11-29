@@ -174,7 +174,9 @@ pub(crate) fn spawn_metrics_pump(
             if should_enable_fast_sync != fast_sync_enabled {
                 if should_enable_fast_sync {
                     metrics_system.context().enable_fast_sync_mode();
-                    metrics_system.store().enable_fast_sync_mode();
+                    // The store keeps its WAL: a catch-up may be interrupted at
+                    // any moment, and the blocks already persisted must survive.
+                    metrics_system.store().enable_catch_up_mode();
                     info!(
                         target: "neo",
                         header_lag,
@@ -184,7 +186,7 @@ pub(crate) fn spawn_metrics_pump(
                     );
                 } else {
                     metrics_system.context().disable_fast_sync_mode();
-                    metrics_system.store().disable_fast_sync_mode();
+                    metrics_system.store().disable_catch_up_mode();
                     info!(
                         target: "neo",
                         header_lag,

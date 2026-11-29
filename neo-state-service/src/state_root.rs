@@ -6,6 +6,7 @@
 use neo_crypto::Crypto;
 use neo_io_crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_native_contracts::native::{Role, role_management::RoleManagement};
+use neo_primitives::consensus::required_signatures;
 use neo_primitives::error::PrimitiveResult;
 use neo_primitives::{UInt256, Verifiable};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -166,16 +167,14 @@ impl StateRoot {
             }
         };
 
-        // BFT threshold: n - (n-1)/3
-        let required_signatures = validators.len() - (validators.len().saturating_sub(1)) / 3;
-        if required_signatures == 0 {
+        let threshold = required_signatures(validators.len());
+        if threshold == 0 {
             warn!(target: "neo", index = self.index, "state root verification aborted: invalid quorum");
             return false;
         }
 
         // Build the canonical multi-sig script (keys are sorted internally).
-        let expected_script =
-            Contract::create_multi_sig_redeem_script(required_signatures, &validators);
+        let expected_script = Contract::create_multi_sig_redeem_script(threshold, &validators);
         if witness.verification_script() != expected_script.as_slice() {
             debug!(
                 target: "neo",
@@ -186,7 +185,7 @@ impl StateRoot {
         }
 
         let Some(signatures) =
-            Helper::parse_multi_sig_invocation(witness.invocation_script(), required_signatures)
+            Helper::parse_multi_sig_invocation(witness.invocation_script(), threshold)
         else {
             return false;
         };

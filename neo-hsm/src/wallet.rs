@@ -4,27 +4,22 @@
 //! software-account creation operations fail explicitly.
 
 use crate::runtime::{HsmRuntime, run_hardware_operation};
-use crate::{HsmError, HsmKeyInfo, HsmSigner};
-use neo_crypto::{ECCurve, ECPoint};
-use neo_primitives::{ContractParameterType, UInt160};
+use crate::{HsmError, HsmSigner};
+use neo_primitives::UInt160;
+use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::transaction::Transaction;
-use neo_protocol::witness::Witness;
-use neo_protocol::{ProtocolSettings, get_sign_data_vec};
 use neo_smart_contract::contract::Contract;
-use neo_wallets::signing::witness_from_signature;
-use neo_wallets::{Helper, KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use parking_lot::RwLock;
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Wallet view over an authenticated hardware signer.
 pub struct HsmWallet {
     name: String,
     signer: Arc<dyn HsmSigner>,
     version: Version,
-    accounts: Arc<RwLock<HashMap<UInt160, Arc<HsmWalletAccount>>>>,
-    default_account: RwLock<Option<UInt160>>,
+    accounts: AccountIndex<HsmBackend>,
 }
 
 impl HsmWallet {
@@ -34,55 +29,38 @@ impl HsmWallet {
         settings: Arc<ProtocolSettings>,
     ) -> WalletResult<Self> {
         let signer = Arc::clone(&runtime.signer);
-        let account = Arc::new(HsmWalletAccount::from_key_info(
-            &signer,
-            &settings,
-            &runtime.active_key,
-            true,
+        let key = &runtime.active_key;
+        if key.algorithm != "secp256r1" {
+            return Err(WalletError::Other(format!(
+                "Unsupported HSM key algorithm: {}",
+                key.algorithm
+            )));
+        }
+
+        let backend = HsmBackend {
+            key_id: key.key_id.clone(),
+            signer: Arc::clone(&signer),
+        };
+        let account = Arc::new(ExternalKeyAccount::new(
+            backend,
+            Arc::clone(&settings),
+            key.label.clone(),
+            &key.public_key,
+            key.script_hash,
         )?);
         let script_hash = account.script_hash();
-        let accounts = HashMap::from([(script_hash, account)]);
 
         Ok(Self {
             name: "hsm-wallet".to_string(),
             signer,
             version: Version::new(1, 0, 0),
-            accounts: Arc::new(RwLock::new(accounts)),
-            default_account: RwLock::new(Some(script_hash)),
+            accounts: AccountIndex::new(HashMap::from([(script_hash, account)]), script_hash),
         })
     }
 
     /// Signs every transaction signer owned by this hardware wallet.
     pub fn sign_transaction(&self, transaction: &mut Transaction) -> WalletResult<()> {
-        let signer_hashes: Vec<UInt160> = transaction
-            .signers()
-            .iter()
-            .map(|signer| signer.account)
-            .collect();
-        for hash in signer_hashes {
-            if let Some(account) = self.accounts.read().get(&hash).cloned() {
-                let witness = account.sign_transaction(transaction)?;
-                transaction.add_witness(witness);
-            }
-        }
-        Ok(())
-    }
-
-    fn account_for_hash(&self, script_hash: &UInt160) -> WalletResult<Arc<HsmWalletAccount>> {
-        self.accounts
-            .read()
-            .get(script_hash)
-            .cloned()
-            .ok_or(WalletError::AccountNotFound(*script_hash))
-    }
-
-    fn update_default_account(&self, new_default: UInt160) {
-        *self.default_account.write() = Some(new_default);
-        for (hash, account) in self.accounts.read().iter() {
-            account
-                .is_default
-                .store(*hash == new_default, Ordering::SeqCst);
-        }
+        self.accounts.sign_transaction(transaction)
     }
 }
 
@@ -106,7 +84,7 @@ impl Wallet for HsmWallet {
     }
 
     fn contains(&self, script_hash: &UInt160) -> bool {
-        self.accounts.read().contains_key(script_hash)
+        self.accounts.contains(script_hash)
     }
 
     fn create_account(&self, _private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -141,20 +119,11 @@ impl Wallet for HsmWallet {
     }
 
     fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
-        self.accounts
-            .read()
-            .get(script_hash)
-            .cloned()
-            .map(|account| account as Arc<dyn WalletAccount>)
+        self.accounts.get_account(script_hash)
     }
 
     fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
-        self.accounts
-            .read()
-            .values()
-            .cloned()
-            .map(|account| account as Arc<dyn WalletAccount>)
-            .collect()
+        self.accounts.get_accounts()
     }
 
     fn import_wif(&self, _wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -170,18 +139,11 @@ impl Wallet for HsmWallet {
     }
 
     fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
-        self.account_for_hash(script_hash)?.sign_data(data)
+        self.accounts.sign(data, script_hash)
     }
 
     fn unlock(&self, password: &str) -> WalletResult<bool> {
-        if !self.signer.is_locked() {
-            return Ok(true);
-        }
-        let signer = Arc::clone(&self.signer);
-        let password = password.to_string();
-        run_hardware_operation(async move { signer.unlock(&password).await })
-            .map_err(runtime_error)?
-            .map_err(map_hsm_error)?;
+        unlock_signer(&self.signer, password)?;
         Ok(true)
     }
 
@@ -190,19 +152,7 @@ impl Wallet for HsmWallet {
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
-        if !self.signer.is_locked() {
-            return Ok(true);
-        }
-        let signer = Arc::clone(&self.signer);
-        let password = password.to_string();
-        let result = run_hardware_operation(async move { signer.unlock(&password).await })
-            .map_err(runtime_error)?;
-        self.signer.lock();
-        match result {
-            Ok(()) => Ok(true),
-            Err(HsmError::InvalidPin) => Ok(false),
-            Err(error) => Err(map_hsm_error(error)),
-        }
+        signer_accepts_password(&self.signer, password)
     }
 
     fn save(&self) -> WalletResult<()> {
@@ -210,62 +160,23 @@ impl Wallet for HsmWallet {
     }
 
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
-        let hash = (*self.default_account.read())?;
-        self.get_account(&hash)
+        self.accounts.get_default_account()
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
-        if !self.contains(script_hash) {
-            return Err(WalletError::AccountNotFound(*script_hash));
-        }
-        self.update_default_account(*script_hash);
-        Ok(())
+        self.accounts.set_default(script_hash)
     }
 }
 
-/// A single-signature account whose private key remains inside an HSM.
-pub struct HsmWalletAccount {
-    script_hash: UInt160,
-    label: Option<String>,
-    is_default: AtomicBool,
-    contract: Contract,
+/// The hardware key behind an [`ExternalKeyAccount`].
+struct HsmBackend {
     key_id: String,
     signer: Arc<dyn HsmSigner>,
-    protocol_settings: Arc<ProtocolSettings>,
 }
 
-impl HsmWalletAccount {
-    fn from_key_info(
-        signer: &Arc<dyn HsmSigner>,
-        settings: &Arc<ProtocolSettings>,
-        key: &HsmKeyInfo,
-        is_default: bool,
-    ) -> WalletResult<Self> {
-        if key.algorithm != "secp256r1" {
-            return Err(WalletError::Other(format!(
-                "Unsupported HSM key algorithm: {}",
-                key.algorithm
-            )));
-        }
-        let script_hash = UInt160::from_bytes(&key.script_hash)
-            .map_err(|error| WalletError::Other(error.to_string()))?;
-        let contract = signature_contract_from_public_key(&key.public_key)?;
-        if contract.script_hash() != script_hash {
-            return Err(WalletError::Other(format!(
-                "Script hash mismatch for HSM key {}",
-                key.key_id
-            )));
-        }
-
-        Ok(Self {
-            script_hash,
-            label: key.label.clone(),
-            is_default: AtomicBool::new(is_default),
-            contract,
-            key_id: key.key_id.clone(),
-            signer: Arc::clone(signer),
-            protocol_settings: Arc::clone(settings),
-        })
+impl SigningBackend for HsmBackend {
+    fn kind(&self) -> &'static str {
+        "HSM"
     }
 
     fn sign_data(&self, data: &[u8]) -> WalletResult<Vec<u8>> {
@@ -287,119 +198,22 @@ impl HsmWalletAccount {
         Ok(signature)
     }
 
-    fn sign_transaction(&self, transaction: &Transaction) -> WalletResult<Witness> {
-        let sign_data = get_sign_data_vec(transaction, self.protocol_settings.network)
-            .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
-        self.create_witness(&sign_data)
-    }
-}
-
-impl WalletAccount for HsmWalletAccount {
-    fn script_hash(&self) -> UInt160 {
-        self.script_hash
-    }
-
-    fn address(&self) -> String {
-        Helper::to_address(&self.script_hash, self.protocol_settings.address_version)
-    }
-
-    fn label(&self) -> Option<&str> {
-        self.label.as_deref()
-    }
-
-    fn set_label(&mut self, label: Option<String>) {
-        self.label = label;
-    }
-
-    fn is_default(&self) -> bool {
-        self.is_default.load(Ordering::SeqCst)
-    }
-
-    fn set_is_default(&mut self, is_default: bool) {
-        self.is_default.store(is_default, Ordering::SeqCst);
-    }
-
     fn is_locked(&self) -> bool {
         self.signer.is_locked()
     }
 
-    fn has_key(&self) -> bool {
-        true
+    fn lock(&self) {
+        self.signer.lock();
     }
 
-    fn get_key(&self) -> Option<KeyPair> {
-        None
-    }
-
-    fn contract(&self) -> Option<&Contract> {
-        Some(&self.contract)
-    }
-
-    fn set_contract(&mut self, contract: Option<Contract>) {
-        if let Some(contract) = contract
-            && contract.script_hash() == self.script_hash
-        {
-            self.contract = contract;
-        }
-    }
-
-    fn protocol_settings(&self) -> &Arc<ProtocolSettings> {
-        &self.protocol_settings
-    }
-
-    fn unlock(&mut self, password: &str) -> WalletResult<bool> {
-        if !self.signer.is_locked() {
-            return Ok(true);
-        }
-        let signer = Arc::clone(&self.signer);
-        let password = password.to_string();
-        run_hardware_operation(async move { signer.unlock(&password).await })
-            .map_err(runtime_error)?
-            .map_err(map_hsm_error)?;
+    fn unlock(&self, password: &str) -> WalletResult<bool> {
+        unlock_signer(&self.signer, password)?;
         Ok(true)
     }
 
-    fn lock(&mut self) {
-        self.signer.lock();
-    }
-
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
-        if !self.signer.is_locked() {
-            return Ok(true);
-        }
-        let signer = Arc::clone(&self.signer);
-        let password = password.to_string();
-        let result = run_hardware_operation(async move { signer.unlock(&password).await })
-            .map_err(runtime_error)?;
-        self.signer.lock();
-        match result {
-            Ok(()) => Ok(true),
-            Err(HsmError::InvalidPin) => Ok(false),
-            Err(error) => Err(map_hsm_error(error)),
-        }
+        signer_accepts_password(&self.signer, password)
     }
-
-    fn export_wif(&self) -> WalletResult<String> {
-        Err(unsupported("HSM accounts cannot export WIF"))
-    }
-
-    fn export_nep2(&self, _password: &str) -> WalletResult<String> {
-        Err(unsupported("HSM accounts cannot export NEP-2"))
-    }
-
-    fn create_witness(&self, sign_data: &[u8]) -> WalletResult<Witness> {
-        let signature = self.sign_data(sign_data)?;
-        witness_from_signature(&signature, &self.contract.script)
-    }
-}
-
-fn signature_contract_from_public_key(public_key: &[u8]) -> WalletResult<Contract> {
-    let point = ECPoint::new(ECCurve::Secp256r1, public_key.to_vec())
-        .map_err(|error| WalletError::SigningFailed(error.to_string()))?;
-    Ok(Contract::create(
-        vec![ContractParameterType::Signature],
-        Contract::create_signature_redeem_script(point),
-    ))
 }
 
 fn unsupported(message: &str) -> WalletError {
@@ -408,6 +222,35 @@ fn unsupported(message: &str) -> WalletError {
 
 fn runtime_error(error: anyhow::Error) -> WalletError {
     WalletError::SigningFailed(error.to_string())
+}
+
+/// Unlocks `signer` on the hardware runtime unless it is already unlocked,
+/// mapping device errors to wallet errors.
+fn unlock_signer(signer: &Arc<dyn HsmSigner>, password: &str) -> WalletResult<()> {
+    if !signer.is_locked() {
+        return Ok(());
+    }
+    let signer = Arc::clone(signer);
+    let password = password.to_string();
+    run_hardware_operation(async move { signer.unlock(&password).await })
+        .map_err(runtime_error)?
+        .map_err(map_hsm_error)
+}
+
+/// Checks `password` against `signer` without leaving the signer unlocked.
+///
+/// A rejected PIN is reported as `Ok(false)`; any other failure is an error.
+fn signer_accepts_password(signer: &Arc<dyn HsmSigner>, password: &str) -> WalletResult<bool> {
+    if !signer.is_locked() {
+        return Ok(true);
+    }
+    let accepted = unlock_signer(signer, password);
+    signer.lock();
+    match accepted {
+        Ok(()) => Ok(true),
+        Err(WalletError::InvalidPassword) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn map_hsm_error(error: HsmError) -> WalletError {
@@ -421,13 +264,14 @@ fn map_hsm_error(error: HsmError) -> WalletError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HsmDeviceInfo, HsmDeviceType, HsmResult};
+    use crate::{HsmDeviceInfo, HsmDeviceType, HsmKeyInfo, HsmResult};
     use async_trait::async_trait;
     use neo_crypto::{Crypto, Secp256r1Crypto};
     use neo_primitives::WitnessScope;
+    use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;
     use neo_vm::OpCode;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const PRIVATE_KEY: [u8; 32] = [7u8; 32];
     const PIN: &str = "123456";

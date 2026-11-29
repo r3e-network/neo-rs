@@ -1,4 +1,5 @@
 use super::*;
+use neo_crypto::Hex;
 
 /// Queries NEP-17 contract metadata (decimals and symbol).
 ///
@@ -40,28 +41,20 @@ impl AssetDescriptor {
         settings: &Arc<neo_protocol::ProtocolSettings>,
         asset: &UInt160,
     ) -> Result<Self, String> {
-        // Build script to call decimals() and symbol() methods
+        // Build script to call decimals() and symbol() methods; each call
+        // passes an empty argument array with read-only flags.
         let mut script = ScriptBuilder::new();
-
-        // Call decimals()
-        script.emit_opcode(OpCode::PUSH0); // empty args array
-        script.emit_opcode(OpCode::NEWARRAY);
-        script.emit_push_int(i64::from(CallFlags::READ_ONLY.bits()));
-        script.emit_push_string("decimals");
-        script.emit_push_byte_array(&asset.to_bytes());
-        script
-            .emit_syscall("System.Contract.Call")
-            .map_err(|e| format!("Failed to build decimals call: {e}"))?;
-
-        // Call symbol()
-        script.emit_opcode(OpCode::PUSH0); // empty args array
-        script.emit_opcode(OpCode::NEWARRAY);
-        script.emit_push_int(i64::from(CallFlags::READ_ONLY.bits()));
-        script.emit_push_string("symbol");
-        script.emit_push_byte_array(&asset.to_bytes());
-        script
-            .emit_syscall("System.Contract.Call")
-            .map_err(|e| format!("Failed to build symbol call: {e}"))?;
+        for method in ["decimals", "symbol"] {
+            script.emit_opcode(OpCode::PUSH0); // empty args array
+            script.emit_opcode(OpCode::NEWARRAY);
+            crate::rpc_helpers::emit_contract_invocation(
+                &mut script,
+                asset,
+                method,
+                CallFlags::READ_ONLY,
+            )
+            .map_err(|e| format!("Failed to build {method} call: {e}"))?;
+        }
 
         // Execute the script
         let snapshot = Arc::new(cache.clone());
@@ -184,8 +177,8 @@ pub(super) fn authorization_json(
                 .into_iter()
                 .map(|(public_key, signature)| {
                     json!({
-                        "publicKey": hex::encode(public_key),
-                        "signature": hex::encode(signature)
+                        "publicKey": Hex::encode(public_key),
+                        "signature": Hex::encode(signature)
                     })
                 })
                 .collect();

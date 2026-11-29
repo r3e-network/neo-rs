@@ -9,7 +9,7 @@
 // Redistribution and use in source and binary forms with or without
 // modifications are permitted.
 
-use super::contract_script::{build_dynamic_call_script, emit_contract_call};
+use super::contract_script::{build_dynamic_call_script, emit_contract_call, emit_json_argument};
 use super::models::{RpcContractState, RpcNep17TokenInfo, RpcNep17Transfers};
 use crate::{ContractClient, RpcClient, RpcError, RpcUtility, TransactionManagerFactory};
 use neo_crypto::ECPoint;
@@ -223,7 +223,6 @@ impl Nep17Api {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Create NEP17 token transfer transaction with explicit from and optional assert.
     pub async fn create_transfer_tx_with_from_and_assert(
         &self,
@@ -256,7 +255,6 @@ impl Nep17Api {
         Ok(transaction)
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Create NEP17 token transfer transaction from multi-sig account.
     /// Matches C# `CreateTransferTxAsync` with multi-sig overload.
     pub async fn create_transfer_tx_multi_sig(
@@ -282,7 +280,6 @@ impl Nep17Api {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Create NEP17 token transfer transaction from multi-sig account with optional assert.
     pub async fn create_transfer_tx_multi_sig_with_assert(
         &self,
@@ -367,7 +364,7 @@ impl Nep17Api {
 
         // Emit transfer parameters in reverse order.
         if let Some(d) = data {
-            self.emit_argument(&mut sb, &d)?;
+            emit_json_argument(&mut sb, &d)?;
         } else {
             sb.emit_opcode(OpCode::PUSHNULL);
         }
@@ -426,44 +423,6 @@ impl Nep17Api {
         args: Vec<serde_json::Value>,
     ) -> Result<Vec<u8>, RpcError> {
         build_dynamic_call_script(script_hash, operation, &args, CallFlags::ALL)
-    }
-
-    fn emit_argument(
-        &self,
-        sb: &mut ScriptBuilder,
-        arg: &serde_json::Value,
-    ) -> Result<(), RpcError> {
-        match arg {
-            serde_json::Value::Null => {
-                sb.emit_opcode(OpCode::PUSHNULL);
-                Ok(())
-            }
-            serde_json::Value::Bool(b) => {
-                sb.emit_push_bool(*b);
-                Ok(())
-            }
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    sb.emit_push_int(i);
-                    Ok(())
-                } else {
-                    Err("Invalid number format".into())
-                }
-            }
-            serde_json::Value::String(s) => {
-                sb.emit_push(s.as_bytes());
-                Ok(())
-            }
-            serde_json::Value::Array(arr) => {
-                for item in arr.iter().rev() {
-                    self.emit_argument(sb, item)?;
-                }
-                sb.emit_push_int(arr.len() as i64);
-                sb.emit_pack();
-                Ok(())
-            }
-            _ => Err("Unsupported argument type".into()),
-        }
     }
 }
 

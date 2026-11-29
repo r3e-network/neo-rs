@@ -126,7 +126,6 @@ mod tests {
         let command = MessageCommand::from_byte(0x99).unwrap();
         assert_eq!(command, MessageCommand::Unknown(0x99));
         assert_eq!(command.to_byte(), 0x99);
-        assert_eq!(command.as_byte(), 0x99);
         assert_eq!(command.as_str(), "unknown");
         assert!(!command.is_known());
 

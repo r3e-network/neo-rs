@@ -8,6 +8,26 @@
 use crate::error::NeoFsError;
 use neo_crypto::Base58;
 
+/// Implements the shared Debug/Display shape of the base58-encoded NeoFS ID
+/// types: `Debug` prints `Name(base58)`, `Display` prints the bare base58
+/// string.
+macro_rules! impl_base58_fmt {
+    ($name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.to_base58())
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.to_base58())
+            }
+        }
+    };
+}
+pub(crate) use impl_base58_fmt;
+
 /// Size of a NeoFS container or object ID in bytes (`sha256.Size` in the SDK).
 pub const ID_SIZE: usize = 32;
 
@@ -75,29 +95,8 @@ impl ObjectId {
     }
 }
 
-impl std::fmt::Debug for ContainerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ContainerId({})", self.to_base58())
-    }
-}
-
-impl std::fmt::Display for ContainerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_base58())
-    }
-}
-
-impl std::fmt::Debug for ObjectId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ObjectId({})", self.to_base58())
-    }
-}
-
-impl std::fmt::Display for ObjectId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_base58())
-    }
-}
+impl_base58_fmt!(ContainerId);
+impl_base58_fmt!(ObjectId);
 
 /// Decodes a base58 ID string exactly like the SDK does: base58 first
 /// (`decode base58: <error>` wrapping), then the 32-byte length check

@@ -7,6 +7,7 @@ use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::Signer;
 use neo_protocol::witness::Witness;
 use neo_vm::{OpCode, interop_hash};
+use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
 fn sha256(bytes: &[u8]) -> String {

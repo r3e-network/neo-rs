@@ -3,12 +3,12 @@
 use crate::upstream::NodeKind;
 use anyhow::{Result, bail};
 use neo_primitives::UInt256;
+use neo_primitives::time_provider::unix_millis;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::array;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,15 +245,6 @@ fn index(kind: NodeKind) -> usize {
         NodeKind::NeoCli => 0,
         NodeKind::NeoGo => 1,
     }
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

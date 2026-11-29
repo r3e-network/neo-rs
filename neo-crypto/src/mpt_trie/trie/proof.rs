@@ -99,36 +99,7 @@ where
 /// Returns an error when the nodes do not hash-link to `root`, a node is
 /// malformed, or `key` is absent from the proven path.
 pub fn verify_proof(root: UInt256, key: &[u8], proof: &HashSet<Vec<u8>>) -> MptResult<Vec<u8>> {
-    #[derive(Default)]
-    struct ProofStore {
-        data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-    }
-
-    impl ProofStore {
-        fn new() -> Self {
-            Self {
-                data: Mutex::new(HashMap::new()),
-            }
-        }
-    }
-
-    impl MptStoreSnapshot for ProofStore {
-        fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
-            Ok(self.data.lock().get(key).cloned())
-        }
-
-        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
-            self.data.lock().insert(key, value);
-            Ok(())
-        }
-
-        fn delete(&self, key: Vec<u8>) -> MptResult<()> {
-            self.data.lock().remove(&key);
-            Ok(())
-        }
-    }
-
-    let store = Arc::new(ProofStore::new());
+    let store = Arc::new(MemorySnapshot::new());
     for data in proof {
         let hash_bytes = Crypto::hash256(data);
         let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;

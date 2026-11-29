@@ -48,12 +48,8 @@ impl LocalNodeActor {
                 // Process any connect requests that arrived before Configure.
                 let deferred = std::mem::take(&mut self.deferred_connects);
                 for (endpoint, is_trusted) in deferred {
-                    if !self.state.is_ip_banned(&endpoint.ip())
-                        && self.peer.begin_connect(endpoint, is_trusted)
-                        && !self.state.is_pending(&endpoint)
-                    {
-                        self.state.track_pending(endpoint);
-                        self.queue_outbound_connect(ctx, endpoint, is_trusted);
+                    if !self.state.is_ip_banned(&endpoint.ip()) {
+                        self.begin_tracked_connect(ctx, endpoint, is_trusted);
                     }
                 }
                 self.handle_peer_timer(ctx).await
@@ -78,13 +74,7 @@ impl LocalNodeActor {
                     );
                     return Ok(());
                 }
-                if self.peer.begin_connect(endpoint, is_trusted) {
-                    if self.state.is_pending(&endpoint) {
-                        return Ok(());
-                    }
-                    self.state.track_pending(endpoint);
-                    self.queue_outbound_connect(ctx, endpoint, is_trusted);
-                }
+                self.begin_tracked_connect(ctx, endpoint, is_trusted);
                 Ok(())
             }
             PeerCommand::ConnectionEstablished {
@@ -184,8 +174,7 @@ impl LocalNodeActor {
                 // evidence of misbehaviour (offline seed, slow network, local
                 // policy refusal), so it only releases the bookkeeping. Faults
                 // are scored where they are observed, in `RemoteNode::fail`.
-                self.peer.connection_failed(endpoint);
-                self.state.clear_pending(&endpoint);
+                self.release_pending(endpoint, false);
                 Ok(())
             }
             PeerCommand::ConnectionTerminated { actor } => self.handle_terminated(actor, ctx).await,
@@ -230,6 +219,26 @@ impl LocalNodeActor {
             } => {
                 let removed = self.state.remove_peer(&remote_address);
                 let _ = reply.send(removed);
+            }
+            LocalNodeCommand::BanPeer {
+                ip,
+                duration,
+                reason,
+                reply,
+            } => {
+                self.state.ban_peer(ip, duration, reason);
+                // Left alone, a session that is already established stays up
+                // and the ban would only bite on the peer's next attempt.
+                let ip = LocalNode::normalize_ip_addr(ip);
+                for entry in self.state.remote_entries() {
+                    if LocalNode::normalize_ip_addr(entry.snapshot.remote_address.ip()) == ip {
+                        let _ = entry.actor.tell(RemoteNodeCommand::Disconnect {
+                            reason: "banned".to_string(),
+                            fault: None,
+                        });
+                    }
+                }
+                let _ = reply.send(());
             }
             LocalNodeCommand::GetPeers { reply } => {
                 let peers = self.state.get_peers();
@@ -319,11 +328,7 @@ impl LocalNodeActor {
                         %error,
                         "failed to spawn remote actor for outbound connection"
                     );
-                    self.peer.connection_failed(endpoint);
-                    self.state.clear_pending(&endpoint);
-                    if !is_trusted {
-                        self.requeue_endpoint(endpoint);
-                    }
+                    self.release_pending(endpoint, !is_trusted);
                 }
             }
             LocalNodeCommand::OutboundTcpFailed {
@@ -355,8 +360,7 @@ impl LocalNodeActor {
                         "connection attempt failed"
                     );
                 }
-                self.peer.connection_failed(endpoint);
-                self.state.clear_pending(&endpoint);
+                self.release_pending(endpoint, false);
             }
         }
         Ok(())
@@ -390,14 +394,8 @@ impl LocalNodeActor {
                 );
                 continue;
             }
-            if self.peer.begin_connect(endpoint, false) {
-                if self.state.is_pending(&endpoint) {
-                    continue;
-                }
-                self.state.track_pending(endpoint);
-                self.queue_outbound_connect(ctx, endpoint, false);
-            }
             // Rejected connect attempts are dropped, not requeued.
+            self.begin_tracked_connect(ctx, endpoint, false);
         }
 
         Ok(())
@@ -436,6 +434,31 @@ impl LocalNodeActor {
 
         self.state.unregister_remote_node(&actor);
         Ok(())
+    }
+
+    /// Begins an outbound connect and records it as pending, folding the
+    /// begin-connect/track/queue triplet shared by every connect entry point.
+    fn begin_tracked_connect(
+        &mut self,
+        ctx: &ActorContext,
+        endpoint: SocketAddr,
+        is_trusted: bool,
+    ) {
+        if !self.peer.begin_connect(endpoint, is_trusted) || self.state.is_pending(&endpoint) {
+            return;
+        }
+        self.state.track_pending(endpoint);
+        self.queue_outbound_connect(ctx, endpoint, is_trusted);
+    }
+
+    /// Releases pending bookkeeping for `endpoint`, optionally requeueing it
+    /// for another connect attempt.
+    fn release_pending(&mut self, endpoint: SocketAddr, requeue: bool) {
+        self.peer.connection_failed(endpoint);
+        self.state.clear_pending(&endpoint);
+        if requeue {
+            self.requeue_endpoint(endpoint);
+        }
     }
 
     fn queue_outbound_connect(
@@ -585,7 +608,7 @@ impl LocalNodeActor {
         inbound: bool,
     ) -> ActorResult {
         let config = self.peer.config().clone();
-        let actor_name = format!("remote-{:016x}", rand::random::<u64>());
+        let actor_name = format!("remote-{:016x}", neo_primitives::random::random_u64());
 
         let version_payload = self.state.version_payload();
         let settings = self.state.settings();
@@ -660,9 +683,7 @@ impl LocalNodeActor {
                         self.state.release_inbound_slot(&actor.path().to_string());
                     }
                     if !inbound {
-                        self.peer.connection_failed(remote);
-                        self.state.clear_pending(&remote);
-                        self.requeue_endpoint(remote);
+                        self.release_pending(remote, true);
                     }
                 }
                 Ok(())
@@ -673,9 +694,7 @@ impl LocalNodeActor {
                     self.state.release_inbound_slot(&actor_name);
                 }
                 if !inbound {
-                    self.peer.connection_failed(remote);
-                    self.state.clear_pending(&remote);
-                    self.requeue_endpoint(remote);
+                    self.release_pending(remote, true);
                 }
                 Ok(())
             }

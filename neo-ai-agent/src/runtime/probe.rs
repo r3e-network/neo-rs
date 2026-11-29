@@ -51,7 +51,7 @@ impl AiAgentRuntime {
             .block_hash_at(height)
             .map(|hash| hash.canonical)?;
         let now = unix_time_ms();
-        let fingerprint = hex::encode(Sha256::digest(candidate.id.as_bytes()).as_slice());
+        let fingerprint = hex_sha256(candidate.id.as_bytes());
         let operation_id =
             OperationId::new(format!("probe-candidate-{}", &fingerprint[..24])).ok()?;
         let run_id = RunId::new(format!("probe-run-{}", &fingerprint[24..40])).ok()?;

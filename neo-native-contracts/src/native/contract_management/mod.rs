@@ -9,7 +9,7 @@
 //! reached through `super::` (i.e. `crate::native::`).
 
 use super::{NativeContract, NativeMethod, PolicyContract};
-use crate::native::helpers::encode_bigint;
+use crate::native::helpers::{NativeHelpers, encode_bigint, stack_item_from_payload};
 use neo_io::{MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
@@ -150,16 +150,6 @@ impl ContractManagement {
         BigInt::from_signed_bytes_le(bytes).to_u32()
     }
 
-    #[inline]
-    fn stack_item_from_payload(data: &[u8]) -> StackItem {
-        if data.is_empty() {
-            return StackItem::null();
-        }
-
-        BinarySerializer::deserialize(data, &ExecutionEngineLimits::default(), None)
-            .unwrap_or_else(|_| StackItem::from_byte_string(data.to_vec()))
-    }
-
     pub(super) fn serialize_contract_state(contract: &ContractState) -> Result<Vec<u8>> {
         let value: StackValue = contract.to_stack_value();
         BinarySerializer::serialize_stack_value(&value, &ExecutionEngineLimits::default())
@@ -170,7 +160,7 @@ impl ContractManagement {
     /// stack-value layout and falling back to the legacy `Serializable` format.
     pub fn deserialize_contract_state(bytes: &[u8]) -> Result<ContractState> {
         if bytes.is_empty() {
-            return Err(Error::deserialization(
+            return Err(Error::serialization(
                 "Contract state payload is empty".to_string(),
             ));
         }
@@ -183,9 +173,8 @@ impl ContractManagement {
         }
 
         let mut reader = MemoryReader::new(bytes);
-        <ContractState as Serializable>::deserialize(&mut reader).map_err(|e| {
-            Error::deserialization(format!("Failed to deserialize contract state: {e}"))
-        })
+        <ContractState as Serializable>::deserialize(&mut reader)
+            .map_err(|e| Error::serialization(format!("Failed to deserialize contract state: {e}")))
     }
 
     fn invoke_deploy_hook(
@@ -196,22 +185,12 @@ impl ContractManagement {
         is_update: bool,
     ) -> Result<()> {
         let args = vec![
-            Self::stack_item_from_payload(data),
+            stack_item_from_payload(data),
             StackItem::from_bool(is_update),
         ];
         // C# awaits CallFromNativeContractAsync before SendNotification, so
         // _initialize and _deploy (and their notifications) finish first.
-        let original_depth = engine.invocation_stack().len();
-        engine.call_from_native_contract_dynamic(&self.hash, contract_hash, "_deploy", args)?;
-        let state = engine.execute_until_invocation_stack_depth(original_depth);
-        if state == neo_vm::VmState::FAULT {
-            let message = engine
-                .fault_exception()
-                .unwrap_or("VM execution faulted during _deploy")
-                .to_string();
-            return Err(Error::invalid_operation(message));
-        }
-        Ok(())
+        NativeHelpers::call_contract_method(engine, &self.hash, contract_hash, "_deploy", args)
     }
 
     /// Creates a new ContractManagement instance
@@ -242,6 +221,7 @@ mod destroy;
 mod metadata;
 mod native_impl;
 mod query;
+pub use self::query::{ContractVerifyMethod, VerifyMethodError};
 #[cfg(test)]
 mod tests;
 mod update;

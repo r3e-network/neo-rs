@@ -1,10 +1,8 @@
 use super::resolver::LedgerWitnessHashResolver;
+use super::witness::load_contract_verification;
 use neo_crypto::Secp256r1Crypto;
-use neo_native_contracts::{ContractManagement, composition::standard_native_services};
-use neo_primitives::{
-    CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, Verifiable,
-    VerifyResult,
-};
+use neo_native_contracts::composition::standard_native_services;
+use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, VerifyResult};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
@@ -127,27 +125,7 @@ pub fn verify_transaction_witness(
     };
     let verification_script = witness.verification_script().to_vec();
     if verification_script.is_empty() {
-        let Ok(Some(contract)) = ContractManagement::get_contract_from_snapshot(snapshot, hash)
-        else {
-            return false;
-        };
-        let mut abi = contract.manifest.abi.clone();
-        let Some(method) = abi
-            .get_method(
-                ContractBasicMethod::VERIFY,
-                ContractBasicMethod::VERIFY_P_COUNT,
-            )
-            .cloned()
-        else {
-            return false;
-        };
-        if method.return_type != ContractParameterType::Boolean {
-            return false;
-        }
-        if engine
-            .load_contract_method(contract, method, CallFlags::READ_ONLY)
-            .is_err()
-        {
+        if load_contract_verification(&mut engine, snapshot, hash).is_err() {
             return false;
         }
     } else {

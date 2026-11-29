@@ -76,7 +76,7 @@ use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, Props, Terminated};
 use neo_io_crate::{BinaryWriter, Serializable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use rand::{RngCore, rngs::OsRng, seq::IteratorRandom, thread_rng};
+use rand::{seq::IteratorRandom, thread_rng};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;

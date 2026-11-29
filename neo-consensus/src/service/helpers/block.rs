@@ -31,7 +31,6 @@ pub(in crate::service) fn compute_next_consensus_address(validators: &[Validator
     UInt160::from_script(&builder.to_array())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::service) fn compute_header_hash(
     version: u32,
     prev_hash: UInt256,

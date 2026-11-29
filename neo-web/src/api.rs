@@ -4,8 +4,9 @@
 //! `{"ok": ...}` or `{"error": {"code", "message"}}`. Integers that can exceed
 //! the JSON safe range (amounts, balances) travel as decimal strings.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use neo_crypto::Base64;
 use neo_crypto::ECPoint;
+use neo_crypto::Hex;
 use neo_io::{BinaryWriter, MemoryReader, Serializable};
 use neo_light_client::{ChainError, Fees, HeaderChain, StateError, TransactionError};
 use neo_light_client::{decode_header, state, transaction};
@@ -62,7 +63,7 @@ fn account_create(request: &Value) -> Result<Value, ApiError> {
     let settings = settings(request)?;
     let key = KeyPair::generate()?;
     let mut account = account(&key, &settings);
-    account["privateKey"] = json!(format!("0x{}", hex::encode(key.private_key())));
+    account["privateKey"] = json!(format!("0x{}", Hex::encode(key.private_key())));
     account["wif"] = json!(key.to_wif());
     Ok(account)
 }
@@ -76,7 +77,7 @@ fn account_import(request: &Value) -> Result<Value, ApiError> {
 
 fn account(key: &KeyPair, settings: &ProtocolSettings) -> Value {
     json!({
-        "publicKey": format!("0x{}", hex::encode(key.compressed_public_key())),
+        "publicKey": format!("0x{}", Hex::encode(key.compressed_public_key())),
         "scriptHash": key.get_script_hash().to_string(),
         "address": Helper::to_address(&key.get_script_hash(), settings.address_version),
     })
@@ -100,7 +101,9 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
     // Without a trusted header the chain starts at genesis. An `anchor`
     // header is trusted as given: it is a checkpoint the caller vouches for.
     let mut chain = match text(request, "anchor")? {
-        Some(anchor) => HeaderChain::new(decode_header(&base64(anchor, "anchor")?)?, settings)?,
+        Some(anchor) => {
+            HeaderChain::new(decode_header(&base64_field(anchor, "anchor")?)?, settings)?
+        }
         None => HeaderChain::genesis(&settings)?,
     };
     if let Some(keys) = request.get("stateValidators") {
@@ -121,7 +124,7 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
 }
 
 fn chain_add_header(request: &Value) -> Result<Value, ApiError> {
-    let header = decode_header(&base64(field(request, "header")?, "header")?)?;
+    let header = decode_header(&base64_field(field(request, "header")?, "header")?)?;
     with_chain(request, |chain| {
         chain.add_header(header)?;
         Ok(tip(chain))
@@ -154,8 +157,8 @@ fn tip(chain: &HeaderChain) -> Value {
 
 fn proof_verify(request: &Value) -> Result<Value, ApiError> {
     let root = uint256(request, "root")?;
-    let value = state::verify_proof(&root, &base64(field(request, "proof")?, "proof")?)?;
-    Ok(json!({ "value": STANDARD.encode(value) }))
+    let value = state::verify_proof(&root, &base64_field(field(request, "proof")?, "proof")?)?;
+    Ok(json!({ "value": Base64::encode(value) }))
 }
 
 /// Checks the validator signature of a state root (`stateRoot`, the object
@@ -177,7 +180,7 @@ fn state_root_verify(request: &Value) -> Result<Value, ApiError> {
 fn balance(request: &Value) -> Result<Value, ApiError> {
     let settings = settings(request)?;
     let root = state_root(request)?;
-    let proof = base64(field(request, "proof")?, "proof")?;
+    let proof = base64_field(field(request, "proof")?, "proof")?;
     let contract = contract(request, &settings)?;
     let account = uint160(field(request, "account")?, &settings)?;
     let value = with_chain(request, |chain| {
@@ -191,7 +194,7 @@ fn balance(request: &Value) -> Result<Value, ApiError> {
         .map_err(ApiError::from)
     })?;
     let balance = state::decode_balance(&value)?;
-    Ok(json!({ "balance": balance.to_string(), "value": STANDARD.encode(value) }))
+    Ok(json!({ "balance": balance.to_string(), "value": Base64::encode(value) }))
 }
 
 /// A state root in the form `getstateroot` returns it.
@@ -213,8 +216,8 @@ fn state_root(request: &Value) -> Result<state::StateRoot, ApiError> {
     let witness = match witnesses.as_slice() {
         [] => None,
         [witness] => Some(Witness::new_with_scripts(
-            base64(field(witness, "invocation")?, "invocation")?,
-            base64(field(witness, "verification")?, "verification")?,
+            base64_field(field(witness, "invocation")?, "invocation")?,
+            base64_field(field(witness, "verification")?, "verification")?,
         )),
         _ => {
             return Err(ApiError::new(
@@ -249,7 +252,7 @@ fn transfer_build(request: &Value) -> Result<Value, ApiError> {
     let mut built = json!({
         "transaction": wire,
         "hash": hash,
-        "script": STANDARD.encode(tx.script()),
+        "script": Base64::encode(tx.script()),
     });
     if let Some(key) = optional_key(request)? {
         transaction::stamp(&mut tx, &key)?;
@@ -263,8 +266,10 @@ fn transfer_sign(request: &Value) -> Result<Value, ApiError> {
     let key = key_from(request)?;
     // The transaction arrives in its unsigned form, with no witness;
     // `deserialize` expects one witness per signer.
-    let mut tx =
-        decode_unsigned_transaction(&base64(field(request, "transaction")?, "transaction")?)?;
+    let mut tx = decode_unsigned_transaction(&base64_field(
+        field(request, "transaction")?,
+        "transaction",
+    )?)?;
     transaction::sign(&mut tx, &key, settings.network)?;
     let (wire, hash) = encode_transaction(&tx, true)?;
     Ok(json!({ "transaction": wire, "hash": hash }))
@@ -282,7 +287,7 @@ fn encode_transaction(tx: &Transaction, signed: bool) -> Result<(String, String)
         tx.serialize_unsigned(&mut writer)?;
     }
     Ok((
-        STANDARD.encode(writer.into_bytes()),
+        Base64::encode(writer.into_bytes()),
         Verifiable::hash(tx)?.to_string(),
     ))
 }
@@ -310,7 +315,7 @@ fn optional_key(request: &Value) -> Result<Option<KeyPair>, ApiError> {
         return KeyPair::from_wif(wif).map(Some).map_err(ApiError::from);
     }
     match text(request, "privateKey")? {
-        Some(private_key) => hex::decode(private_key.trim_start_matches("0x"))
+        Some(private_key) => Hex::try_decode(private_key.trim_start_matches("0x"))
             .map_err(|_| ApiError::new("invalid_request", "privateKey must be hex"))
             .and_then(|bytes| KeyPair::from_private_key(&bytes).map_err(ApiError::from))
             .map(Some),
@@ -382,7 +387,7 @@ fn public_keys(value: &Value) -> Result<Vec<ECPoint>, ApiError> {
             let invalid = || ApiError::new("invalid_request", "public keys must be hex");
             let bytes = key
                 .as_str()
-                .and_then(|key| hex::decode(key.trim_start_matches("0x")).ok())
+                .and_then(|key| Hex::try_decode(key.trim_start_matches("0x")).ok())
                 .ok_or_else(invalid)?;
             ECPoint::decode_secp256r1(&bytes).map_err(ApiError::from)
         })
@@ -405,9 +410,8 @@ fn field<'a>(request: &'a Value, name: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| ApiError::new("invalid_request", format!("{name} is required")))
 }
 
-fn base64(text: &str, name: &str) -> Result<Vec<u8>, ApiError> {
-    STANDARD
-        .decode(text)
+fn base64_field(text: &str, name: &str) -> Result<Vec<u8>, ApiError> {
+    Base64::decode(text)
         .map_err(|_| ApiError::new("invalid_request", format!("{name} must be base64")))
 }
 

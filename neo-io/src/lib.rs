@@ -33,7 +33,6 @@ pub use extensions::{
     memory::ReadOnlyMemoryExtensions,
     memory_reader::MemoryReaderExtensions,
     serializable::{SerializableCollectionExtensions, SerializableExtensions},
-    span::SpanExtensions,
     validation::{OptionExt, ValidateLength},
 };
 
@@ -49,6 +48,7 @@ pub use witness_rule::{WitnessCondition, WitnessConditionType, WitnessRule, Witn
 // Re-export caching types
 pub use caching::{
     cache::{Cache, IoCache},
+    cache_stats::{CacheCounters, CacheCountersSnapshot},
     ec_point_cache::{ECPointCache, EncodablePoint},
     ecdsa_cache::{ECDsaCache, ECDsaCacheItem},
     fifo_cache::FIFOCache,

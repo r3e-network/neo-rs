@@ -47,42 +47,32 @@ pub trait ValidateLength {
     fn validate_max_length(&self, max: usize, field_name: &str) -> IoResult<()>;
 }
 
+/// Shared length check behind every [`ValidateLength`] implementation.
+fn check_max_length(len: usize, max: usize, field_name: &str) -> IoResult<()> {
+    if len > max {
+        Err(IoError::invalid_data(format!(
+            "{field_name} exceeds maximum length of {max} (got {len})"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 impl<T> ValidateLength for Vec<T> {
     fn validate_max_length(&self, max: usize, field_name: &str) -> IoResult<()> {
-        if self.len() > max {
-            Err(IoError::invalid_data(format!(
-                "{field_name} exceeds maximum length of {max} (got {})",
-                self.len()
-            )))
-        } else {
-            Ok(())
-        }
+        check_max_length(self.len(), max, field_name)
     }
 }
 
 impl ValidateLength for [u8] {
     fn validate_max_length(&self, max: usize, field_name: &str) -> IoResult<()> {
-        if self.len() > max {
-            Err(IoError::invalid_data(format!(
-                "{field_name} exceeds maximum length of {max} (got {})",
-                self.len()
-            )))
-        } else {
-            Ok(())
-        }
+        check_max_length(self.len(), max, field_name)
     }
 }
 
 impl ValidateLength for str {
     fn validate_max_length(&self, max: usize, field_name: &str) -> IoResult<()> {
-        if self.len() > max {
-            Err(IoError::invalid_data(format!(
-                "{field_name} exceeds maximum length of {max} (got {})",
-                self.len()
-            )))
-        } else {
-            Ok(())
-        }
+        check_max_length(self.len(), max, field_name)
     }
 }
 

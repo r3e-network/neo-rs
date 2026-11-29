@@ -303,7 +303,6 @@ mod tests {
         let mut reader = MemoryReader::new(&bytes);
         // Keep the closure: the suggested bare `MemoryReader::read_u8` path fails the
         // higher-ranked lifetime bound because `MemoryReader<'a>` is lifetime-parameterized.
-        #[allow(clippy::redundant_closure_for_method_calls)]
         let decoded = deserialize_array_with(&mut reader, 3, |reader| reader.read_u8()).unwrap();
 
         assert_eq!(decoded, items);

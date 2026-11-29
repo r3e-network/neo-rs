@@ -32,7 +32,6 @@ neo-wallets = { workspace = true, default-features = false }
 
 # Third-party
 base64 = { workspace = true }
-hex = { workspace = true }
 num-bigint = { workspace = true }
 serde_json = { workspace = true }
 

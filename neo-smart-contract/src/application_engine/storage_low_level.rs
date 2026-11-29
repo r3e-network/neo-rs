@@ -1,5 +1,6 @@
 use super::*;
 use crate::iterators::IteratorInterop;
+use neo_crypto::Hex;
 impl ApplicationEngine {
     /// Gets the raw value stored under the given key in the context's storage.
     ///
@@ -132,7 +133,7 @@ impl ApplicationEngine {
             let (position, len, key) = iterator.trace_position();
             eprintln!(
                 "TRACE iterator block={block_index} id={iterator_id} next={has_next} position={position:?} len={len} key={}",
-                key.map(hex::encode).unwrap_or_default(),
+                key.map(Hex::encode).unwrap_or_default(),
             );
         }
         Ok(has_next)
@@ -156,7 +157,7 @@ impl ApplicationEngine {
             eprintln!(
                 "TRACE iterator_value block={} id={iterator_id} position={position:?} key={} type={:?} bytes={bytes_deserialized}",
                 self.current_block_index(),
-                key.map(hex::encode).unwrap_or_default(),
+                key.map(Hex::encode).unwrap_or_default(),
                 value.stack_item_type(),
             );
         }

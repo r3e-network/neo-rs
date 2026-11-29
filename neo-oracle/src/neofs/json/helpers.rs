@@ -1,4 +1,5 @@
-use base64::Engine as _;
+use neo_crypto::Base64;
+use neo_crypto::Hex;
 
 use super::super::decode_raw_base58;
 
@@ -55,7 +56,7 @@ pub(crate) fn base64_from_base58(value: &str, expected_len: Option<usize>) -> Op
     if decoded.is_empty() {
         return None;
     }
-    Some(base64::engine::general_purpose::STANDARD.encode(decoded))
+    Some(Base64::encode(decoded))
 }
 
 pub(crate) fn normalize_neofs_hex_header(value: &str) -> String {
@@ -64,10 +65,10 @@ pub(crate) fn normalize_neofs_hex_header(value: &str) -> String {
     if is_hex(normalized) {
         return normalized.to_string();
     }
-    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(normalized)
+    if let Ok(decoded) = Base64::try_decode(normalized)
         && !decoded.is_empty()
     {
-        return hex::encode(decoded);
+        return Hex::encode(decoded);
     }
     trimmed.to_string()
 }

@@ -2,8 +2,8 @@
 //!
 //! Implements the full ContractParameter type from C# Neo for contract invocation via RPC.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use neo_crypto::{ECCurve, ECPoint};
+use neo_crypto::Base64;
+use neo_crypto::{ECCurve, ECPoint, Hex};
 use neo_primitives::{UInt160, UInt256};
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
@@ -54,9 +54,7 @@ fn decode_base64_value(value: &JsonValue, what: &str) -> Result<Vec<u8>, String>
     let text = value
         .as_str()
         .ok_or_else(|| format!("Invalid {what}, expected Base64 string"))?;
-    BASE64_STANDARD
-        .decode(text)
-        .map_err(|_| format!("Invalid Base64 string for {what}"))
+    Base64::try_decode(text).map_err(|_| format!("Invalid Base64 string for {what}"))
 }
 
 impl ContractParameter {
@@ -147,7 +145,7 @@ impl ContractParameter {
                 let hex_str = value_json
                     .as_str()
                     .ok_or_else(|| "Invalid PublicKey, expected hex string".to_string())?;
-                let bytes = hex::decode(hex_str)
+                let bytes = Hex::try_decode(hex_str)
                     .map_err(|_| "Invalid hex string for PublicKey".to_string())?;
                 // C# DecodePoint reads the prefix first: 0x02/0x03 for a
                 // compressed point, 0x04 for an uncompressed one.
@@ -210,7 +208,7 @@ impl ContractParameter {
             }),
             ContractParameterValue::ByteArray(v) => serde_json::json!({
                 "type": "ByteArray",
-                "value": BASE64_STANDARD.encode(v)
+                "value": Base64::encode(v)
             }),
             ContractParameterValue::String(v) => serde_json::json!({
                 "type": "String",
@@ -226,11 +224,11 @@ impl ContractParameter {
             }),
             ContractParameterValue::PublicKey(v) => serde_json::json!({
                 "type": "PublicKey",
-                "value": hex::encode(v)
+                "value": Hex::encode(v)
             }),
             ContractParameterValue::Signature(v) => serde_json::json!({
                 "type": "Signature",
-                "value": BASE64_STANDARD.encode(v)
+                "value": Base64::encode(v)
             }),
             ContractParameterValue::Array(v) => serde_json::json!({
                 "type": "Array",
@@ -365,7 +363,7 @@ mod tests {
     fn signature_from_json_checks_the_base64_only() {
         // C# reads Convert.FromBase64String: the length is whatever was sent.
         let bytes = [0xAB; 63];
-        let json = serde_json::json!({"type": "Signature", "value": BASE64_STANDARD.encode(bytes)});
+        let json = serde_json::json!({"type": "Signature", "value": Base64::encode(bytes)});
         let param = ContractParameter::from_json(&json).unwrap();
         assert_eq!(
             param.value,

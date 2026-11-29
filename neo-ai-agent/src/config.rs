@@ -52,6 +52,14 @@ pub struct DiagnosticsSection {
     pub quarantine_ttl_ms: u64,
     /// Explicitly enables bounded local transaction quarantine.
     pub allow_transaction_quarantine: bool,
+    /// Window of the fixed sender admission-burst rule.
+    pub sender_burst_window_ms: u64,
+    /// Refusals of one authorized sender inside that window which produce a
+    /// finding. Zero disables the rule.
+    pub sender_burst_threshold: usize,
+    /// Pooled transactions of a flagged sender excluded from local proposals
+    /// per finding. Zero disables the effect, not the evidence.
+    pub sender_burst_max_quarantined: usize,
     /// Maximum mempool entries scanned for one local proposal.
     pub proposal_scan_budget: usize,
     /// Deterministic quarantine rule version.
@@ -91,6 +99,9 @@ impl Default for DiagnosticsSection {
             quarantine_max_entries: 1_024,
             quarantine_ttl_ms: 30_000,
             allow_transaction_quarantine: false,
+            sender_burst_window_ms: 10_000,
+            sender_burst_threshold: 64,
+            sender_burst_max_quarantined: 16,
             proposal_scan_budget: 2_048,
             rule_version: "node-diagnostics-v1".to_string(),
             allow_consensus_restart: false,

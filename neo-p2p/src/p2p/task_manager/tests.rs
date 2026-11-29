@@ -22,14 +22,15 @@ fn insert_session(manager: &mut TaskManager, actor: &ActorRef) -> String {
     path
 }
 
-fn block_with_index_and_nonce(index: u32, nonce: u64) -> Block {
+/// An otherwise default block identified by `index` and `nonce`.
+pub(super) fn block_with_index_and_nonce(index: u32, nonce: u64) -> Block {
     let mut block = Block::new();
     block.header.set_index(index);
     block.header.set_nonce(nonce);
     block
 }
 
-fn block_hash(block: &Block) -> UInt256 {
+pub(super) fn block_hash(block: &Block) -> UInt256 {
     let mut clone = block.clone();
     clone.try_hash().expect("block hash")
 }
@@ -164,6 +165,10 @@ impl P2PContext for TestContext {
     }
 
     fn contains_conflict_hash(&self, _hash: &UInt256, _signers: &[UInt160]) -> bool {
+        false
+    }
+
+    fn is_recently_rejected(&self, _hash: &UInt256) -> bool {
         false
     }
 

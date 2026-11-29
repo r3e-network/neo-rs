@@ -1,5 +1,6 @@
 //! Attestation report structures
 
+use neo_crypto::Hex;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -69,7 +70,7 @@ mod bytes64 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&hex::encode(data))
+        serializer.serialize_str(&Hex::encode(data))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
@@ -89,7 +90,7 @@ mod bytes64 {
             where
                 E: de::Error,
             {
-                let bytes = hex::decode(v).map_err(de::Error::custom)?;
+                let bytes = Hex::try_decode(v).map_err(de::Error::custom)?;
                 if bytes.len() != 64 {
                     return Err(de::Error::custom(format!(
                         "expected 64 bytes, got {}",
@@ -114,7 +115,7 @@ mod bytes16 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&hex::encode(data))
+        serializer.serialize_str(&Hex::encode(data))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 16], D::Error>
@@ -134,7 +135,7 @@ mod bytes16 {
             where
                 E: de::Error,
             {
-                let bytes = hex::decode(v).map_err(de::Error::custom)?;
+                let bytes = Hex::try_decode(v).map_err(de::Error::custom)?;
                 if bytes.len() != 16 {
                     return Err(de::Error::custom(format!(
                         "expected 16 bytes, got {}",
@@ -289,38 +290,17 @@ impl Default for QuoteValidationOptions {
 }
 
 impl AttestationReport {
-    /// Create a simulated report for testing
+    /// Create a simulated report for testing, with deterministic measurements
+    /// derived from fixed seeds instead of a real enclave.
     pub fn simulated(report_data: [u8; 64]) -> Self {
-        use sha2::{Digest, Sha256};
+        use neo_crypto::Crypto;
 
-        // Generate deterministic MRENCLAVE from code hash
-        let mut hasher = Sha256::new();
-        hasher.update(b"neo-tee-enclave-v1");
-        let mrenclave_hash = hasher.finalize();
-        let mut mrenclave = [0u8; 32];
-        mrenclave.copy_from_slice(&mrenclave_hash);
-
-        // Generate deterministic MRSIGNER
-        let mut hasher = Sha256::new();
-        hasher.update(b"neo-tee-signer-v1");
-        let mrsigner_hash = hasher.finalize();
-        let mut mrsigner = [0u8; 32];
-        mrsigner.copy_from_slice(&mrsigner_hash);
-
-        Self {
-            version: 1,
-            report_type: ReportType::Simulated,
-            mrenclave,
-            mrsigner,
-            isv_prod_id: 1,
-            isv_svn: 1,
+        // MRENCLAVE from the enclave code hash, MRSIGNER from the signer identity
+        Self::simulated_with_measurements(
             report_data,
-            timestamp: SystemTime::now(),
-            cpu_svn: [0u8; 16],
-            attributes: EnclaveAttributes::default(),
-            raw_report: Vec::new(),
-            quote: None,
-        }
+            Crypto::sha256(b"neo-tee-enclave-v1"),
+            Crypto::sha256(b"neo-tee-signer-v1"),
+        )
     }
 
     /// Create a simulated report with specific measurements
@@ -682,17 +662,17 @@ impl Quote {
 
     /// Get the report data as a hex string
     pub fn report_data_hex(&self) -> String {
-        hex::encode(self.report_data)
+        Hex::encode(self.report_data)
     }
 
     /// Get the MRENCLAVE as a hex string
     pub fn mrenclave_hex(&self) -> String {
-        hex::encode(self.mrenclave)
+        Hex::encode(self.mrenclave)
     }
 
     /// Get the MRSIGNER as a hex string
     pub fn mrsigner_hex(&self) -> String {
-        hex::encode(self.mrsigner)
+        Hex::encode(self.mrsigner)
     }
 }
 

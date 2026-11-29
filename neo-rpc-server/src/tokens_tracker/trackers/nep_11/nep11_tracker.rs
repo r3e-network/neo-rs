@@ -2,7 +2,6 @@
 //!
 //! Tracks NEP-11 (non-fungible token) ownership and transfer history.
 
-use super::super::token_balance::TokenBalance;
 use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
 use super::nep11_balance_key::Nep11BalanceKey;
 use super::nep11_transfer_key::Nep11TransferKey;
@@ -10,13 +9,13 @@ use neo_ledger::ApplicationExecuted;
 use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::UInt160;
 use neo_primitives::log_level::LogLevel;
-use neo_protocol::execution::Block;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_vm::VmState as VMState;
 use num_bigint::BigInt;
 use num_traits::One;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 const NEP11_BALANCE_PREFIX: u8 = 0xf8;
@@ -29,8 +28,6 @@ const NEP11_BALANCE_OF_GAS: i64 = 34_000_000;
 /// NEP-11 token tracker.
 pub struct Nep11Tracker {
     base: TrackerBase,
-    current_height: u32,
-    current_block: Option<Block>,
 }
 
 impl Nep11Tracker {
@@ -43,99 +40,94 @@ impl Nep11Tracker {
     ) -> Self {
         Self {
             base: TrackerBase::new(db, max_results, should_track_history, neo_system),
-            current_height: 0,
-            current_block: None,
         }
     }
 
-    fn handle_notification(
+    /// Whether `asset` exposes the two-argument `balanceOf` of a divisible NFT.
+    ///
+    /// Returns `None` for a contract without any `balanceOf`.
+    fn is_divisible(asset: &UInt160, snapshot: &PersistenceDataCache) -> Option<bool> {
+        let contract = ContractManagement::get_contract_from_snapshot(snapshot, asset)
+            .ok()
+            .flatten()?;
+        let abi = &contract.manifest.abi;
+        let has_balance2 = abi.get_method_ref("balanceOf", 2).is_some();
+        (has_balance2 || abi.get_method_ref("balanceOf", 1).is_some()).then_some(has_balance2)
+    }
+
+    /// Records the history of `record` and refreshes the ownership it changed.
+    fn index_transfer(
         &mut self,
         record: &TransferRecord,
         container: Option<&Arc<dyn neo_primitives::Verifiable>>,
-        transfers: &mut Vec<TransferRecord>,
+        snapshot: &PersistenceDataCache,
+        divisibility: &mut HashMap<UInt160, bool>,
         transfer_index: &mut u32,
     ) {
         let Some(token_id) = record.token_id.clone() else {
             return;
         };
 
-        transfers.push(record.clone());
-        if let Some(container) = container
-            && let Some(tx) = container
-                .as_any()
-                .downcast_ref::<neo_protocol::payloads::Transaction>()
-        {
-            self.record_transfer_history(record, &token_id, &tx.hash(), transfer_index);
-        }
-    }
-
-    fn record_transfer_history(
-        &mut self,
-        record: &TransferRecord,
-        token_id: &[u8],
-        tx_hash: &neo_primitives::UInt256,
-        transfer_index: &mut u32,
-    ) {
-        if !self.base.should_track_history {
-            return;
-        }
-        let Some(ref block) = self.current_block else {
-            return;
-        };
-
-        let timestamp_ms = block.header.timestamp;
-        let block_index = self.current_height;
-        let index = *transfer_index;
-        self.base.record_transfer_history(
+        self.base.record_transaction_transfer(
+            container,
             NEP11_TRANSFER_SENT_PREFIX,
             NEP11_TRANSFER_RECEIVED_PREFIX,
             record,
-            block_index,
-            *tx_hash,
-            index,
-            |user, xfer_index| {
+            transfer_index,
+            |user, timestamp_ms, xfer_index| {
                 Nep11TransferKey::new(
                     user,
                     timestamp_ms,
                     record.asset,
-                    token_id.to_vec(),
+                    token_id.clone(),
                     xfer_index,
                 )
             },
         );
-        *transfer_index += 1;
+
+        let divisible = match divisibility.entry(record.asset) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let Some(divisible) = Self::is_divisible(&record.asset, snapshot) else {
+                    TrackerBase::log(
+                        self.track_name(),
+                        "Contract does not expose balanceOf for NEP-11",
+                        LogLevel::Warning,
+                    );
+                    return;
+                };
+                *entry.insert(divisible)
+            }
+        };
+
+        if divisible {
+            self.save_divisible_nft_balance(record, &token_id, snapshot);
+        } else {
+            self.save_nft_balance(record, &token_id);
+        }
     }
 
     fn save_divisible_nft_balance(
         &mut self,
         record: &TransferRecord,
+        token_id: &[u8],
         snapshot: &PersistenceDataCache,
     ) {
-        let Some(token_id) = record.token_id.clone() else {
-            TrackerBase::log(
-                self.track_name(),
-                "Divisible NEP-11 transfer missing tokenId",
-                LogLevel::Warning,
-            );
-            return;
-        };
-
         // Both balances come from a single script, so the transfer costs one
         // engine setup: the answer for `from` is pushed first and therefore sits
         // deeper on the result stack.
         let Some(engine) = self.base.call_contract(
             snapshot,
-            self.current_block.as_ref(),
             record.asset,
             NEP11_BALANCE_OF_GAS,
             &[
                 ContractCall {
                     method: "balanceOf",
-                    args: vec![record.from.to_bytes(), token_id.clone()],
+                    args: vec![record.from.to_bytes(), token_id.to_vec()],
                 },
                 ContractCall {
                     method: "balanceOf",
-                    args: vec![record.to.to_bytes(), token_id.clone()],
+                    args: vec![record.to.to_bytes(), token_id.to_vec()],
                 },
             ],
         ) else {
@@ -169,43 +161,24 @@ impl Nep11Tracker {
             return;
         };
 
-        let key_to = Nep11BalanceKey::new(record.to, record.asset, token_id.clone());
-        let key_from = Nep11BalanceKey::new(record.from, record.asset, token_id);
-
-        let value_to = TokenBalance {
-            balance: to_balance,
-            last_updated_block: self.current_height,
-        };
-        let value_from = TokenBalance {
-            balance: from_balance,
-            last_updated_block: self.current_height,
-        };
+        let key_to = Nep11BalanceKey::new(record.to, record.asset, token_id.to_vec());
+        let key_from = Nep11BalanceKey::new(record.from, record.asset, token_id.to_vec());
+        let value_to = self.base.token_balance(to_balance);
+        let value_from = self.base.token_balance(from_balance);
 
         let _ = self.base.put(NEP11_BALANCE_PREFIX, &key_to, &value_to);
         let _ = self.base.put(NEP11_BALANCE_PREFIX, &key_from, &value_from);
     }
 
-    fn save_nft_balance(&mut self, record: &TransferRecord) {
-        let Some(token_id) = record.token_id.clone() else {
-            TrackerBase::log(
-                self.track_name(),
-                "Indivisible NEP-11 transfer missing tokenId",
-                LogLevel::Warning,
-            );
-            return;
-        };
-
+    fn save_nft_balance(&mut self, record: &TransferRecord, token_id: &[u8]) {
         if record.from != UInt160::zero() {
-            let key_from = Nep11BalanceKey::new(record.from, record.asset, token_id.clone());
+            let key_from = Nep11BalanceKey::new(record.from, record.asset, token_id.to_vec());
             let _ = self.base.delete(NEP11_BALANCE_PREFIX, &key_from);
         }
 
         if record.to != UInt160::zero() {
-            let key_to = Nep11BalanceKey::new(record.to, record.asset, token_id);
-            let value = TokenBalance {
-                balance: BigInt::one(),
-                last_updated_block: self.current_height,
-            };
+            let key_to = Nep11BalanceKey::new(record.to, record.asset, token_id.to_vec());
+            let value = self.base.token_balance(BigInt::one());
             let _ = self.base.put(NEP11_BALANCE_PREFIX, &key_to, &value);
         }
     }
@@ -225,64 +198,30 @@ impl Tracker for Nep11Tracker {
         "Nep11Tracker"
     }
 
-    fn on_persist(
+    fn base_mut(&mut self) -> &mut TrackerBase {
+        &mut self.base
+    }
+
+    fn index_block(
         &mut self,
-        _system: &NeoSystem,
-        block: &Block,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
-        self.current_block = Some(block.clone());
-        self.current_height = block.index();
-
-        let mut transfers: Vec<TransferRecord> = Vec::new();
+        let mut divisibility: HashMap<UInt160, bool> = HashMap::new();
         TrackerBase::for_each_transfer(
             snapshot,
             executed_list,
             "NEP-11",
             4,
             |record, container, transfer_index| {
-                self.handle_notification(record, container, &mut transfers, transfer_index);
+                self.index_transfer(
+                    record,
+                    container,
+                    snapshot,
+                    &mut divisibility,
+                    transfer_index,
+                );
             },
         );
-
-        let mut divisibility: HashMap<UInt160, bool> = HashMap::new();
-        for record in &transfers {
-            use std::collections::hash_map::Entry;
-
-            if let Entry::Vacant(entry) = divisibility.entry(record.asset) {
-                let Ok(Some(contract_state)) =
-                    ContractManagement::get_contract_from_snapshot(snapshot, &record.asset)
-                else {
-                    continue;
-                };
-                let mut abi = contract_state.manifest.abi.clone();
-                let has_balance1 = abi.get_method("balanceOf", 1).is_some();
-                let has_balance2 = abi.get_method("balanceOf", 2).is_some();
-                if !has_balance1 && !has_balance2 {
-                    TrackerBase::log(
-                        self.track_name(),
-                        "Contract does not expose balanceOf for NEP-11",
-                        LogLevel::Warning,
-                    );
-                    continue;
-                }
-                entry.insert(has_balance2);
-            }
-
-            if divisibility.get(&record.asset).copied().unwrap_or(false) {
-                self.save_divisible_nft_balance(record, snapshot);
-            } else {
-                self.save_nft_balance(record);
-            }
-        }
-    }
-
-    fn reset_batch(&mut self) {
-        self.base.reset_batch();
-    }
-
-    fn commit(&mut self) -> Result<(), String> {
-        self.base.commit()
     }
 }

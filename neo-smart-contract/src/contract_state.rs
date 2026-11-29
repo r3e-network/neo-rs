@@ -6,9 +6,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::method_token::MethodToken;
 use crate::{helper::Helper, manifest::ContractManifest};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use neo_crypto::Crypto;
+use neo_crypto::{Base64, Crypto};
 use neo_io::serializable::helper::{
     get_var_size_bytes, get_var_size_serializable_slice, get_var_size_str,
 };
@@ -57,24 +55,6 @@ pub struct NefFile {
     pub checksum: u32,
 }
 
-fn stack_value_to_bigint(value: &StackValue) -> Result<num_bigint::BigInt, CoreError> {
-    match value {
-        StackValue::Integer(value) => Ok(num_bigint::BigInt::from(*value)),
-        StackValue::Boolean(value) => Ok(num_bigint::BigInt::from(i32::from(*value))),
-        StackValue::BigInteger(bytes) => Ok(num_bigint::BigInt::from_signed_bytes_le(bytes)),
-        StackValue::ByteString(bytes) | StackValue::Buffer(bytes) if bytes.len() <= 32 => {
-            Ok(num_bigint::BigInt::from_signed_bytes_le(bytes))
-        }
-        _ => Err(CoreError::invalid_format(
-            "ContractState field must be Integer-compatible",
-        )),
-    }
-}
-
-fn stack_value_to_bytes(value: &StackValue) -> Option<Vec<u8>> {
-    value.to_byte_string_bytes()
-}
-
 impl ContractState {
     /// Creates a new contract state.
     pub fn new(id: i32, hash: UInt160, nef: NefFile, manifest: ContractManifest) -> Self {
@@ -114,44 +94,6 @@ impl ContractState {
     /// Calculates the hash of the contract from its NEF and manifest.
     pub fn calculate_hash(sender: &UInt160, nef_checksum: u32, manifest_name: &str) -> UInt160 {
         Helper::get_contract_hash(sender, nef_checksum, manifest_name)
-    }
-
-    /// Serializes the contract state to bytes.
-    pub fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_i32(self.id)?;
-        writer.write_u16(self.update_counter)?;
-        Serializable::serialize(&self.hash, writer)?;
-        Serializable::serialize(&self.nef, writer)?;
-
-        Serializable::serialize(&self.manifest, writer)
-            .map_err(|e| IoError::invalid_data(format!("Manifest serialization failed: {e}")))?;
-
-        Ok(())
-    }
-
-    /// Deserializes the contract state from bytes.
-    pub fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
-        let id = reader.read_i32()?;
-        let update_counter = reader.read_uint16()?;
-        let hash = <UInt160 as Serializable>::deserialize(reader)?;
-        let nef = <NefFile as Serializable>::deserialize(reader)?;
-
-        let manifest = match ContractManifest::deserialize(reader) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                return Err(IoError::invalid_data(format!(
-                    "Manifest deserialization failed: {e}"
-                )));
-            }
-        };
-
-        Ok(Self {
-            id,
-            update_counter,
-            hash,
-            nef,
-            manifest,
-        })
     }
 
     /// Converts the contract state to JSON (matches C# ContractState.ToJson).
@@ -254,7 +196,7 @@ impl NefFile {
             "compiler": self.compiler,
             "source": self.source,
             "tokens": self.tokens.iter().map(MethodToken::to_json).collect::<Vec<_>>(),
-            "script": BASE64_STANDARD.encode(&self.script),
+            "script": Base64::encode(&self.script),
             "checksum": self.checksum,
         })
     }
@@ -298,18 +240,26 @@ impl ContractState {
             )));
         }
 
-        let id = stack_value_to_bigint(&items[0])?
+        let integer_field =
+            || CoreError::invalid_format("ContractState field must be Integer-compatible");
+        let id = items[0]
+            .to_bigint()
+            .ok_or_else(integer_field)?
             .to_i32()
             .unwrap_or_default();
-        let update_counter = stack_value_to_bigint(&items[1])?
+        let update_counter = items[1]
+            .to_bigint()
+            .ok_or_else(integer_field)?
             .to_u16()
             .unwrap_or_default();
-        let hash_bytes = stack_value_to_bytes(&items[2])
+        let hash_bytes = items[2]
+            .to_byte_string_bytes()
             .ok_or_else(|| CoreError::invalid_format("ContractState hash must be ByteString"))?;
         let hash = UInt160::from_bytes(&hash_bytes).map_err(|_| {
             CoreError::invalid_format("ContractState hash must be valid UInt160 bytes")
         })?;
-        let nef_bytes = stack_value_to_bytes(&items[3])
+        let nef_bytes = items[3]
+            .to_byte_string_bytes()
             .ok_or_else(|| CoreError::invalid_format("ContractState NEF must be ByteString"))?;
         let nef = NefFile::parse(&nef_bytes)
             .map_err(|_| CoreError::invalid_format("ContractState NEF bytes failed to parse"))?;

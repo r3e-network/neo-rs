@@ -13,6 +13,7 @@
 use neo_crypto::ECPoint;
 use neo_io::{MemoryReader, Serializable};
 use neo_native_contracts::create_genesis_block;
+use neo_primitives::consensus::required_signatures;
 use neo_primitives::{UInt160, UInt256, Verifiable};
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Header, Witness};
@@ -158,7 +159,7 @@ impl HeaderChain {
             return Err(ChainError::MissingStateValidators);
         }
         let script =
-            Contract::try_create_multi_sig_redeem_script(state_validator_quorum(n), public_keys)?;
+            Contract::try_create_multi_sig_redeem_script(required_signatures(n), public_keys)?;
         self.state_validator_account = Some(UInt160::from_script(&script));
         Ok(())
     }
@@ -166,9 +167,9 @@ impl HeaderChain {
     /// Verifies the validator signature of a state root against this chain.
     ///
     /// A state root is signed by the designated state validators
-    /// ([`Self::set_state_validators`]), by a BFT quorum of them (see
-    /// [`state_validator_quorum`]), over the network id and the hash of the
-    /// root. The root is accepted only when it lies within the chain and
+    /// ([`Self::set_state_validators`]), by the dBFT quorum of them (see
+    /// [`neo_primitives::consensus::required_signatures`]), over the network id
+    /// and the hash of the root. The root is accepted only when it lies within the chain and
     /// carries that signature, so a peer cannot pass off a root of its own
     /// making as the state of a block.
     ///
@@ -241,12 +242,6 @@ pub fn decode_header(bytes: &[u8]) -> Result<Header, ChainError> {
         return Err(ChainError::TrailingBytes);
     }
     Ok(header)
-}
-
-/// The signatures `n` state validators need to sign a state root: the BFT
-/// quorum `n - (n - 1) / 3`, the threshold the state service verifies.
-fn state_validator_quorum(n: usize) -> usize {
-    n - (n - 1) / 3
 }
 
 /// Checks that `witness` is a valid signature or multisig witness of `account`

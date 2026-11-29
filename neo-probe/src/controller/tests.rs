@@ -141,7 +141,7 @@ impl ProcessLauncher for FakeLauncher {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes).as_slice())
+    neo_crypto::Hex::encode(Sha256::digest(bytes).as_slice())
 }
 
 fn request(id: usize) -> ProbeRequestFrame {

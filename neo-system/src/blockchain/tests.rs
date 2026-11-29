@@ -611,6 +611,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn refused_transaction_is_remembered_until_a_block_is_persisted() {
+        use crate::blockchain::BlockchainCommand;
+        use neo_ledger::PersistCompleted;
+
+        let settings = ProtocolSettings::default();
+        let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+        let context = system.context();
+        let keypair = KeyPair::generate().expect("keypair");
+        let mut store_cache = StoreCache::new_from_store(system.store(), false);
+        seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+
+        let mut refused = build_signed_transaction(&settings, &keypair);
+        refused.set_signers(Vec::new());
+        let accepted = build_signed_transaction(&settings, &keypair);
+        for transaction in [refused.clone(), accepted.clone()] {
+            context
+                .tx_router
+                .try_enqueue_preverify(transaction, false)
+                .expect("enqueue preverification");
+        }
+        timeout(Duration::from_secs(10), async {
+            while !context.is_recently_rejected(&refused.hash()) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused transaction is remembered");
+        assert!(!context.is_recently_rejected(&accepted.hash()));
+
+        let mut block = neo_protocol::execution::Block::default();
+        block.header.index = 1;
+        block.header.previous_hash = UInt256::zero();
+        block.header.merkle_root = UInt256::zero();
+        block.header.next_consensus = UInt160::zero();
+        block.header.timestamp = 1;
+        block.header.witnesses = vec![Witness::new()];
+        system.persist_block(block.clone()).expect("persist block");
+        system
+            .blockchain_actor()
+            .tell(BlockchainCommand::PersistCompleted(PersistCompleted {
+                block: Arc::new(block),
+            }))
+            .expect("send");
+        timeout(Duration::from_secs(10), async {
+            while context.is_recently_rejected(&refused.hash()) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refusal is forgotten once a block is persisted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn relay_rejects_mismatched_signers_and_witnesses() {
         let settings = ProtocolSettings::default();
         let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
@@ -913,7 +966,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reverify_does_not_schedule_idle_when_header_backlog_exists() {
         use crate::blockchain::{BlockchainCommand, Reverify};
-        use crate::network::p2p::payloads::Header;
+        use crate::network::p2p::payloads::header::Header;
 
         let settings = ProtocolSettings::mainnet();
         let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");

@@ -2,6 +2,24 @@ use super::*;
 
 use super::evidence::{ExecutionRepetition, QUARANTINE_EVIDENCE_FAILURES, ValidationFailure};
 
+/// Keeps a bounded map from growing past the queue capacity: when the incoming
+/// key is new and the map is at capacity, the first entry is evicted so the
+/// insertion below replaces it instead of growing the map.
+fn evict_oldest_if_full<V>(map: &mut BTreeMap<String, V>, key: &str, capacity: usize) {
+    if !map.contains_key(key)
+        && map.len() >= capacity.max(1)
+        && let Some(first_key) = map.keys().next().cloned()
+    {
+        map.remove(&first_key);
+    }
+}
+
+/// What a local effect returned after its authorization was audited.
+pub(super) enum EffectOutcome {
+    Applied,
+    Refused,
+}
+
 impl AiAgentRuntime {
     pub fn try_submit_record(&self, record: EvidenceRecord) -> EvidenceSubmitResult {
         if !self.inner.config.enabled {
@@ -49,12 +67,11 @@ impl AiAgentRuntime {
         );
         let evidence_ids = {
             let mut repetitions = self.inner.execution_repetitions.lock();
-            if !repetitions.contains_key(&transaction_hash)
-                && repetitions.len() >= self.inner.config.evidence_queue_capacity.max(1)
-                && let Some(first_key) = repetitions.keys().next().cloned()
-            {
-                repetitions.remove(&first_key);
-            }
+            evict_oldest_if_full(
+                &mut repetitions,
+                &transaction_hash,
+                self.inner.config.evidence_queue_capacity,
+            );
             let entry = repetitions
                 .entry(transaction_hash.clone())
                 .or_insert_with(|| ExecutionRepetition {
@@ -198,12 +215,11 @@ impl AiAgentRuntime {
     /// §43 quarantine evidence threshold has been reached.
     fn record_validation_failure(&self, transaction_hash: &str, observed_height: u32) -> bool {
         let mut failures = self.inner.validation_failures.lock();
-        if !failures.contains_key(transaction_hash)
-            && failures.len() >= self.inner.config.evidence_queue_capacity.max(1)
-            && let Some(first_key) = failures.keys().next().cloned()
-        {
-            failures.remove(&first_key);
-        }
+        evict_oldest_if_full(
+            &mut failures,
+            transaction_hash,
+            self.inner.config.evidence_queue_capacity,
+        );
         let entry = failures
             .entry(transaction_hash.to_owned())
             .or_insert_with(|| ValidationFailure {
@@ -228,18 +244,6 @@ impl AiAgentRuntime {
 
     /// Applies the fixed transaction-validation finding through the bounded
     /// local mempool quarantine contract and audits the durable binding.
-    ///
-    /// Mirrors the audited effect protocol of
-    /// [`AiAgentRuntime::apply_action`]: an "authorized" audit entry must be
-    /// durably appended before any effect is allowed (an append failure
-    /// rejects the effect entirely), and the executed effect must be audited
-    /// afterwards; if that final append fails, a `reconciliation_required`
-    /// audit record is appended and the action result reflects the broken
-    /// audit trail instead of a clean outcome. The mempool enforces its own
-    /// enablement (automatic quarantine is configured from
-    /// `allow_transaction_quarantine`), capacity, impact and lifetime
-    /// ceilings, so a failed or disabled effect is audited as a non-executed
-    /// evaluation without mutating quarantine state.
     async fn apply_transaction_validation_finding(
         &self,
         finding: &EvidenceRecord,
@@ -255,22 +259,52 @@ impl AiAgentRuntime {
             Some(transaction_hash.to_owned()),
             finding,
         );
+        self.apply_audited_local_effect(request, std::slice::from_ref(finding), |runtime| {
+            let applied = if quarantine {
+                runtime.quarantine_from_local_finding(finding, transaction_hash)
+            } else {
+                runtime.release_from_local_finding(transaction_hash)
+            };
+            if applied {
+                EffectOutcome::Applied
+            } else {
+                EffectOutcome::Refused
+            }
+        })
+        .await
+    }
+
+    /// Applies `effect` only after its authorization is durably audited, then
+    /// audits the outcome. A refused effect is `Failed`.
+    ///
+    /// Mirrors the audited effect protocol of
+    /// [`AiAgentRuntime::apply_action`]: an "authorized" audit entry must be
+    /// durably appended before any effect is allowed (an append failure
+    /// rejects the effect entirely), and the executed effect must be audited
+    /// afterwards; if that final append fails, a `reconciliation_required`
+    /// audit record is appended and the result reflects the broken audit
+    /// trail instead of a clean outcome. The mempool enforces its own
+    /// enablement, capacity, impact and lifetime ceilings, so a failed effect
+    /// is audited as a non-executed evaluation without mutating quarantine
+    /// state.
+    pub(super) async fn apply_audited_local_effect(
+        &self,
+        request: OperationalActionRequest,
+        records: &[EvidenceRecord],
+        effect: impl FnOnce(&Self) -> EffectOutcome,
+    ) -> ActionResult {
         // Authorization must be durably audited before any effect is allowed.
         if self
-            .audit_action(&request, std::slice::from_ref(finding), "authorized", false)
+            .audit_action(&request, records, "authorized", false)
             .await
             .is_err()
         {
             return ActionResult::Failed;
         }
-        let executed = if quarantine {
-            self.quarantine_from_local_finding(finding, transaction_hash)
-        } else {
-            self.release_from_local_finding(transaction_hash)
-        };
+        let executed = matches!(effect(self), EffectOutcome::Applied);
         let outcome = if executed { "executed" } else { "failed" };
         if self
-            .audit_action(&request, std::slice::from_ref(finding), outcome, executed)
+            .audit_action(&request, records, outcome, executed)
             .await
             .is_err()
         {
@@ -278,8 +312,7 @@ impl AiAgentRuntime {
                 // The effect landed but its executed-audit entry is not
                 // durable: record the reconciliation requirement before
                 // surfacing the non-clean result.
-                self.audit_reconciliation_required(&request, std::slice::from_ref(finding))
-                    .await;
+                self.audit_reconciliation_required(&request, records).await;
             }
             return ActionResult::Failed;
         }
@@ -300,23 +333,12 @@ impl AiAgentRuntime {
         let reconciled = self
             .inner
             .audit
-            .append(AuditInput {
-                timestamp_unix_ms: unix_time_ms(),
-                kind: AuditEventKind::OperationalActionEvaluated,
-                observed_height: self.inner.host.chain.current_block_index(),
-                evidence_refs: records.iter().map(|record| record.id.clone()).collect(),
-                evidence_hashes: records
-                    .iter()
-                    .map(|record| record.content_hash.clone())
-                    .collect(),
-                action: Some(format!("{:?}", request.action)),
-                target_hash: request.target.clone(),
-                rule_version: records
-                    .first()
-                    .map(|record| record.rule_version.clone())
-                    .or_else(|| Some(self.inner.config.rule_version.clone())),
-                outcome_code: "reconciliation_required".to_owned(),
-            })
+            .append(self.operational_action_input(
+                request,
+                records,
+                AuditEventKind::OperationalActionEvaluated,
+                "reconciliation_required",
+            ))
             .await
             .is_ok();
         if !reconciled {

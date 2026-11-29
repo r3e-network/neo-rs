@@ -1,20 +1,16 @@
 // Transaction construction, caches, accessors, and hashing.
 use super::{Signer, Transaction, TransactionAttribute, Witness};
-use neo_crypto::Crypto;
-use neo_io::{BinaryWriter, IoResult, MemoryReader, Serializable};
-use neo_primitives::{TransactionAttributeType, UInt160, UInt256};
+use crate::payloads::{cached_sha256, encode_bytes, encode_hash_data};
+use neo_io::{IoResult, MemoryReader, Serializable};
+use neo_primitives::{TransactionAttributeType, UInt160, UInt256, random};
 use parking_lot::Mutex;
-use rand::RngCore;
-use rand::rngs::OsRng;
 
 impl Transaction {
     /// Creates a transaction with a random little-endian nonce.
     pub fn new() -> Self {
-        let mut nonce_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut nonce_bytes);
         Self {
             version: 0,
-            nonce: u32::from_le_bytes(nonce_bytes),
+            nonce: random::random_u32(),
             system_fee: 0,
             network_fee: 0,
             valid_until_block: 0,
@@ -142,19 +138,13 @@ impl Transaction {
     }
     /// Returns unsigned bytes, or the historical empty fallback on failure.
     pub fn hash_data(&self) -> Vec<u8> {
-        match self.try_get_hash_data() {
-            Ok(data) => data,
-            Err(e) => {
-                tracing::error!("Failed to serialize transaction unsigned data: {e:?}");
-                Vec::new()
-            }
-        }
+        encode_hash_data("transaction", |writer| {
+            Self::serialize_unsigned(self, writer)
+        })
     }
     /// Returns unsigned bytes, preserving low-level wire errors.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
-        let mut writer = BinaryWriter::new();
-        Self::serialize_unsigned(self, &mut writer)?;
-        Ok(writer.into_bytes())
+        encode_bytes(|writer| Self::serialize_unsigned(self, writer))
     }
     /// Returns serialized bytes, or the historical empty fallback on failure.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -168,9 +158,7 @@ impl Transaction {
     }
     /// Returns serialized bytes, preserving low-level wire errors.
     pub fn try_to_bytes(&self) -> IoResult<Vec<u8>> {
-        let mut writer = BinaryWriter::new();
-        <Self as Serializable>::serialize(self, &mut writer)?;
-        Ok(writer.into_bytes())
+        encode_bytes(|writer| <Self as Serializable>::serialize(self, writer))
     }
     /// Deserializes from bytes, retaining the legacy trailing-byte behavior.
     pub fn from_bytes(bytes: &[u8]) -> IoResult<Self> {
@@ -184,12 +172,7 @@ impl Transaction {
     /// Gets the single-SHA256 hash; failures do not populate the cache.
     pub fn try_hash(&self) -> IoResult<UInt256> {
         let mut hash_guard = self._hash.lock();
-        if let Some(hash) = *hash_guard {
-            return Ok(hash);
-        }
-        let mut writer = BinaryWriter::new();
-        self.serialize_unsigned(&mut writer)?;
-        let hash = UInt256::from(Crypto::sha256(&writer.into_bytes()));
+        let hash = cached_sha256(*hash_guard, || self.try_get_hash_data())?;
         *hash_guard = Some(hash);
         Ok(hash)
     }

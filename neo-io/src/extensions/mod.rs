@@ -10,7 +10,5 @@ pub mod memory;
 pub mod memory_reader;
 /// Extension traits on the `Serializable` types.
 pub mod serializable;
-/// LZ4 extension helpers for byte spans.
-pub mod span;
 /// `Option` error-handling and length-validation extension traits.
 pub mod validation;

@@ -83,6 +83,10 @@ pub struct P2PSection {
     pub enable_compression: Option<bool>,
     #[serde(alias = "SeedList")]
     pub seed_nodes: Vec<String>,
+    /// File the ban list is written to on a clean shutdown (and right after an
+    /// operator ban through the admin console) and read back before the node
+    /// connects at the next start. Unset: bans do not outlive the process.
+    pub ban_list_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -563,6 +567,9 @@ pub struct MempoolSection {
     pub max_transactions: Option<usize>,
     /// Maximum transactions per sender
     pub max_transactions_per_sender: Option<usize>,
+    /// File the pooled transactions are written to on a clean shutdown and
+    /// read back into the unverified set at the next start. Unset: not kept.
+    pub persistence_path: Option<String>,
 }
 
 /// One-shot chain bootstrap from an NGD data package.

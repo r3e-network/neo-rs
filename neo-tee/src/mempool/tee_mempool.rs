@@ -14,10 +14,9 @@ use crate::mempool::fair_ordering::{
     FairOrderingPolicy, OrderingKey, TransactionTiming, compute_ordering_key,
     compute_threshold_decrypted_ordering_key,
 };
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_crypto::{Crypto, Secp256r1Crypto, Sha256Hasher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -118,7 +117,6 @@ pub struct ResolveSummary {
 }
 
 /// A transaction in the TEE mempool
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TeeMempoolEntry {
     /// Transaction hash
@@ -272,24 +270,18 @@ fn derive_secp256r1_key_from_sealing_key(sealing_key: &[u8; 32]) -> TeeResult<[u
     // Derive a stable signing key from the sealing key.
     // The `p256` backend rejects invalid scalar values, so probe a few domain-separated hashes.
     for counter in 0u8..16u8 {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-ordering-proof-key-v1");
         hasher.update(sealing_key);
         hasher.update([counter]);
-        let candidate = hasher.finalize();
-
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&candidate[..32]);
+        let key = hasher.finalize();
         if Secp256r1Crypto::derive_public_key(&key).is_ok() {
             return Ok(key);
         }
     }
 
     // Fallback: a final hash with a different domain separator.
-    let fallback = Crypto::sha256(b"neo-tee-ordering-proof-key-v1-fallback");
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&fallback[..32]);
-    Ok(key)
+    Ok(Crypto::sha256(b"neo-tee-ordering-proof-key-v1-fallback"))
 }
 
 mod decrypt;

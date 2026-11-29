@@ -173,7 +173,6 @@ pub fn set_item(
             if idx >= bytes.len() {
                 return Err("SETITEM: buffer index out of range".into());
             }
-            #[allow(clippy::cast_sign_loss)]
             {
                 bytes[idx] = value as u8;
             }
@@ -404,7 +403,8 @@ pub fn pack_map(pairs: Vec<(StackValue, StackValue)>) -> StackValue {
     StackValue::Map(pairs)
 }
 
-pub(crate) fn non_negative_count(value: i64, error: &'static str) -> Result<usize, String> {
+/// Reads a stack count operand; a negative one is reported with `error`.
+pub(crate) fn non_negative_count(value: i64, error: impl Into<String>) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| error.into())
 }
 

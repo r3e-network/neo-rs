@@ -20,9 +20,8 @@ pub mod uri;
 pub mod grpc;
 
 pub use address::ObjectAddress;
-pub use error::{NeoFsError, NeoFsResult};
+pub use error::NeoFsError;
 pub use ids::{ContainerId, ObjectId};
-pub use pool::{Pool, PoolConfig};
-pub use range::parse_range;
-pub use signer::{NeoFsSigner, UserId};
-pub use uri::{ParsedUri, UriCommand, parse_neofs_uri, resolve_command};
+pub use pool::Pool;
+pub use signer::NeoFsSigner;
+pub use uri::{UriCommand, parse_neofs_uri, resolve_command};

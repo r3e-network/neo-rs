@@ -45,7 +45,6 @@ tracing = { workspace = true }
 parking_lot = { workspace = true }
 zeroize = { workspace = true }
 # Key-id / script-hash hex encoding in the PKCS#11 backend and signer tests.
-hex = { workspace = true }
 
 # HSM backends (optional; pinned with explicit versions to match the node's
 # former declaration style; not centralized in workspace.dependencies).

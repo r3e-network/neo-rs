@@ -1,34 +1,8 @@
-use super::helpers::PersistCompletedHarness;
-use crate::messages::{ConsensusPayload, PrepareRequestMessage};
-use crate::{ConsensusEvent, ConsensusMessageType, ConsensusService};
+use super::helpers::{PersistCompletedHarness, deliver, encode};
+use crate::{ConsensusEvent, ConsensusService};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-
-fn encode(payload: &ConsensusPayload) -> Vec<u8> {
-    let message = payload.to_message_bytes();
-    let mut bytes = Vec::with_capacity(4 + 4 + payload.witness.len() + message.len());
-    bytes.extend_from_slice(&payload.network.to_le_bytes());
-    bytes.extend_from_slice(&(payload.witness.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&payload.witness);
-    bytes.extend_from_slice(&message);
-    bytes
-}
-
-fn decode(bytes: &[u8]) -> Option<ConsensusPayload> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let network = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let witness_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let witness_end = 8 + witness_len;
-    if bytes.len() < witness_end + 7 {
-        return None;
-    }
-    let witness = bytes[8..witness_end].to_vec();
-    let message = &bytes[witness_end..];
-    ConsensusPayload::from_message_bytes(network, message, witness).ok()
-}
 
 async fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut length = [0u8; 4];
@@ -92,24 +66,7 @@ async fn run_node(
             }
             received = inbound_rx.recv() => {
                 let Some(bytes) = received else { continue };
-                let Some(payload) = decode(&bytes) else { continue };
-                let prepare = if payload.message_type == ConsensusMessageType::PrepareRequest {
-                    PrepareRequestMessage::deserialize_body(
-                        &payload.data,
-                        payload.block_index,
-                        payload.view_number,
-                        payload.validator_index,
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                if service.process_message(payload).is_err() {
-                    continue;
-                }
-                if let Some(prepare) = prepare {
-                    let _ = service.on_transactions_received(prepare.transaction_hashes);
-                }
+                deliver(&mut service, &bytes);
             }
         }
     }

@@ -1,10 +1,10 @@
 use super::*;
+use crate::persistence::store::StoreKeySpace;
 use rocksdb::checkpoint::Checkpoint;
 // These methods form the operational API for RocksDbStore (fast-sync, cache
-// management, diagnostics).  The struct is crate-private so the compiler flags
-// them as dead code, but they are intentionally kept for use by higher-level
-// subsystems that will be wired up during node integration.
-#[allow(dead_code)]
+// management, diagnostics). The struct is crate-private, so methods that are
+// not yet reached through the store trait or in-crate callers are individually
+// marked; the trait-wired ones need no mark.
 impl RocksDbStore {
     /// Enables fast sync mode optimizations (disable WAL, reduce fsync).
     ///
@@ -28,6 +28,30 @@ impl RocksDbStore {
         // Restore balanced batch config (WAL enabled)
         *self.batch_config.write() = WriteBatchConfig::durable();
         debug!(target: "neo", "disabled fast sync mode optimizations (WAL restored)");
+    }
+
+    /// Enables catch-up mode: large batches and no fsync, with the WAL kept on.
+    ///
+    /// Fast sync mode turns the WAL off, which leaves every write in the
+    /// memtable until it is flushed. A node that is killed while catching up
+    /// would then lose all blocks persisted since the last flush and download
+    /// them again. Catch-up mode keeps the WAL, so a process crash loses
+    /// nothing; only a power failure can undo the unsynced tail, and the
+    /// network supplies those blocks again.
+    pub fn enable_catch_up_mode(&self) {
+        *self.batch_config.write() = WriteBatchConfig::catch_up();
+        debug!(target: "neo", "enabled catch-up mode (large batches, no fsync, WAL kept on)");
+    }
+
+    /// Disables catch-up mode, back to the batch configuration the store was
+    /// opened with (the operator's `NEO_ROCKSDB_BATCH_PROFILE`).
+    ///
+    /// Unlike the import, which ends on the durable preset, a catch-up is a
+    /// phase of the regular operation: the node that chose `balanced` or
+    /// `high_throughput` keeps that choice once it is synced.
+    pub fn disable_catch_up_mode(&self) {
+        *self.batch_config.write() = self.opening_batch_config;
+        debug!(target: "neo", "disabled catch-up mode (opening batch configuration restored)");
     }
 
     /// Runs a blocking, full-range manual compaction over the whole keyspace.
@@ -104,6 +128,56 @@ impl RocksDbStore {
                     .map(|count| (level, count))
             })
             .collect()
+    }
+
+    /// Measures the database's live entries, grouped by their first `prefix_len`
+    /// key bytes. A key shorter than that forms a group of its own full key.
+    ///
+    /// This crate's RocksDB bindings expose no size estimate per key range, so
+    /// every entry is streamed once. The iterator takes no snapshot, which
+    /// would pin the memtables for the whole scan and stall writes on a busy
+    /// node, and it bypasses the block cache, so the scan does not evict the
+    /// node's working set. Entries still waiting in the write buffer are not
+    /// counted. Entries arrive in key order, so a group is one contiguous run.
+    pub fn key_space_sizes(&self, prefix_len: usize) -> StoreKeySpaceReport {
+        let options = provider::build_read_options(
+            None,
+            &ReadAheadConfig {
+                fill_cache: false,
+                ..self.read_ahead_config
+            },
+        );
+        let mut iterator = self.db.raw_iterator_opt(options);
+        iterator.seek_to_first();
+
+        let mut report = StoreKeySpaceReport::default();
+        while let (Some(key), Some(value)) = (iterator.key(), iterator.value()) {
+            let bytes = (key.len() + value.len()) as u64;
+            let prefix = &key[..prefix_len.min(key.len())];
+            let same_group = report
+                .groups
+                .last()
+                .is_some_and(|group| group.prefix == prefix);
+            if !same_group {
+                report.groups.push(StoreKeySpace {
+                    prefix: prefix.to_vec(),
+                    entries: 0,
+                    bytes: 0,
+                });
+            }
+            // The group was pushed above when the run changed.
+            let group = report.groups.last_mut().expect("group just pushed");
+            group.entries += 1;
+            group.bytes += bytes;
+            report.entries += 1;
+            report.bytes += bytes;
+            iterator.next();
+        }
+        // A stable sort: groups of equal size keep their key order.
+        report
+            .groups
+            .sort_by_key(|group| std::cmp::Reverse(group.bytes));
+        report
     }
 
     /// Flushes buffered writes and makes them durable.

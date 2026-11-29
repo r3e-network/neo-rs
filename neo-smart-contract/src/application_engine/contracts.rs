@@ -18,25 +18,20 @@ use std::sync::{Arc, OnceLock};
 fn trace_block_range() -> Option<(u32, u32)> {
     static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *RANGE.get_or_init(|| {
-        std::env::var("NEO_TRACE_BLOCK").ok().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some((start, end)) = trimmed.split_once('-') {
+        neo_primitives::env::value("NEO_TRACE_BLOCK").and_then(|raw| {
+            if let Some((start, end)) = raw.split_once('-') {
                 let start = start.trim().parse::<u32>().ok()?;
                 let end = end.trim().parse::<u32>().ok()?;
                 Some((start, end))
             } else {
-                let block = trimmed.parse::<u32>().ok()?;
+                let block = raw.parse::<u32>().ok()?;
                 Some((block, block))
             }
         })
     })
 }
 fn contract_state_cache_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_RS_DISABLE_CONTRACT_STATE_CACHE").is_none())
+    !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_STATE_CACHE")
 }
 impl ApplicationEngine {
     pub(crate) fn should_trace_block(block_idx: u32) -> bool {
@@ -234,7 +229,6 @@ impl ApplicationEngine {
             .invalidate_contract_states();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_contract_context(
         &mut self,
         contract: Arc<ContractState>,

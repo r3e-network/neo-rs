@@ -13,6 +13,7 @@ use super::super::utility::{
     NepBalanceFieldRefs, balance_list_to_json, insert_nep_balance_fields, object_array,
     parse_balance_list, parse_nep_balance_fields, parse_object_array_lossy, required_string,
 };
+use neo_crypto::Hex;
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
@@ -139,7 +140,7 @@ impl RpcNep11TokenBalance {
         let mut json = JObject::new();
         json.insert(
             "tokenid".to_string(),
-            JToken::String(hex::encode(&self.token_id)),
+            JToken::String(Hex::encode(&self.token_id)),
         );
         insert_nep_balance_fields(
             &mut json,
@@ -153,7 +154,7 @@ impl RpcNep11TokenBalance {
 
     pub fn from_json(json: &JObject) -> Result<Self, String> {
         let token_id_str = required_string(json, "tokenid")?;
-        let token_id = hex::decode(token_id_str.trim_start_matches("0x"))
+        let token_id = Hex::try_decode(token_id_str.trim_start_matches("0x"))
             .map_err(|_| format!("Invalid tokenid: {token_id_str}"))?;
 
         let fields = parse_nep_balance_fields(json)?;

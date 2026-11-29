@@ -545,7 +545,10 @@ mod rocksdb_integration_tests {
             .acceleration_stats()
             .and_then(|stats| stats.read_cache)
             .expect("read cache snapshot");
-        assert!(read.hits + read.misses > 0, "reads are counted");
+        assert!(
+            read.counters.hits + read.counters.misses > 0,
+            "reads are counted"
+        );
         assert!(
             read.current_entries
                 <= neo_storage::persistence::ReadCacheConfig::default().max_entries,

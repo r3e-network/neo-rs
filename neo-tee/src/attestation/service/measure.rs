@@ -4,12 +4,9 @@ impl AttestationService {
     pub fn expected_mrenclave(&self) -> [u8; 32] {
         // On real hardware, this should be computed from the enclave binary (MRENCLAVE).
         // In simulation mode we use a deterministic value to keep tests reproducible.
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-enclave-v1");
-        let hash = hasher.finalize();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
+        hasher.finalize()
     }
 
     /// Compute MRENCLAVE from enclave binary according to Intel SGX specification
@@ -108,7 +105,7 @@ impl AttestationService {
 
     /// Measure ECREATE operation (initialize SECS)
     fn measure_ecreate(&self, metadata: &EnclaveMetadata) -> [u8; 32] {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
 
         // Magic: "ECREATE" in little-endian (0x45434543524541)
         hasher.update([0x45, 0x43, 0x52, 0x45, 0x41, 0x54, 0x45, 0x00]);
@@ -134,15 +131,12 @@ impl AttestationService {
         // Reserved (352 bytes)
         hasher.update([0u8; 352]);
 
-        let hash = hasher.finalize();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
+        hasher.finalize()
     }
 
     /// Measure EADD operation (add page metadata)
     fn measure_eadd(&self, prev_measurement: &[u8; 32], offset: u64, page_type: u64) -> [u8; 32] {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
 
         // Previous measurement
         hasher.update(prev_measurement);
@@ -161,10 +155,7 @@ impl AttestationService {
         // Reserved (48 bytes)
         hasher.update([0u8; 48]);
 
-        let hash = hasher.finalize();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
+        hasher.finalize()
     }
 
     /// Measure EEXTEND operation (extend page content)
@@ -174,7 +165,7 @@ impl AttestationService {
         offset: u64,
         chunk: &[u8; 256],
     ) -> [u8; 32] {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
 
         // Previous measurement
         hasher.update(prev_measurement);
@@ -191,10 +182,7 @@ impl AttestationService {
         // 256-byte chunk of page content
         hasher.update(chunk);
 
-        let hash = hasher.finalize();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
+        hasher.finalize()
     }
 
     /// Verify MRENCLAVE against a known good value

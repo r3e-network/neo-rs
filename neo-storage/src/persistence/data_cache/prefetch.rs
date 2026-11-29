@@ -297,6 +297,7 @@ impl PrefetchWindow {
     }
 
     #[allow(dead_code)]
+    /// Test affordance: the cache layer asserts window occupancy directly.
     pub(super) fn len(&self) -> usize {
         self.keys.len()
     }
@@ -433,11 +434,6 @@ impl AccessPatternTracker {
         } else {
             PrefetchPattern::None
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn reset(&mut self) {
-        *self = Self::new();
     }
 }
 

@@ -19,6 +19,32 @@ use std::sync::Arc;
 use tracing::{trace, warn};
 
 impl TaskManager {
+    /// Schedules inventory-data requests for `hashes` on the session and sends
+    /// the grouped fetch to `actor_ref` when anything was scheduled. Returns
+    /// `true` when at least one hash was newly scheduled.
+    pub(super) fn schedule_inv_requests(
+        &mut self,
+        entry: &mut SessionEntry,
+        actor_ref: &ActorRef,
+        hashes: &[UInt256],
+        inventory_type: InventoryType,
+        failure_message: &'static str,
+    ) -> bool {
+        let mut scheduled = Vec::with_capacity(hashes.len());
+        for &hash in hashes {
+            if self.increment_inv_task(hash) {
+                entry.session.register_inv_task(hash);
+                scheduled.push(hash);
+            }
+        }
+
+        let scheduled_any = !scheduled.is_empty();
+        if scheduled_any {
+            send_get_data_groups(actor_ref, inventory_type, scheduled, failure_message);
+        }
+        scheduled_any
+    }
+
     pub(super) fn request_tasks_for_path(&mut self, path: &str) {
         self.with_session_mut(path, |entry, this| {
             this.request_tasks_entry(entry);
@@ -408,22 +434,13 @@ impl TaskManager {
                 return;
             }
 
-            let mut scheduled = Vec::with_capacity(pending.len());
-            for hash in pending.into_iter() {
-                if this.increment_inv_task(hash) {
-                    entry.session.register_inv_task(hash);
-                    scheduled.push(hash);
-                }
-            }
-
-            if !scheduled.is_empty() {
-                send_get_data_groups(
-                    &actor_ref,
-                    inventory_type,
-                    scheduled,
-                    "failed to request inventory data from peer",
-                );
-            } else {
+            if !this.schedule_inv_requests(
+                entry,
+                &actor_ref,
+                &pending,
+                inventory_type,
+                "failed to request inventory data from peer",
+            ) {
                 this.request_tasks_entry(entry);
             }
         });

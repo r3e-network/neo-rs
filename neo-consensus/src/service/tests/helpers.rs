@@ -5,14 +5,61 @@ use neo_crypto::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
 use neo_primitives::{UInt160, UInt256};
 use tokio::sync::mpsc;
 
-pub(super) fn create_test_validators(count: usize) -> Vec<ValidatorInfo> {
-    (0..count)
-        .map(|i| ValidatorInfo {
-            index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
-            script_hash: neo_primitives::UInt160::zero(),
-        })
-        .collect()
+/// Frames `payload` as `network || witness length || witness || message`.
+pub(super) fn encode(payload: &ConsensusPayload) -> Vec<u8> {
+    let message = payload.to_message_bytes();
+    let mut bytes = Vec::with_capacity(4 + 4 + payload.witness.len() + message.len());
+    bytes.extend_from_slice(&payload.network.to_le_bytes());
+    bytes.extend_from_slice(&(payload.witness.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&payload.witness);
+    bytes.extend_from_slice(&message);
+    bytes
+}
+
+/// Inverse of [`encode`]; rejects frames that are truncated or malformed.
+pub(super) fn decode(bytes: &[u8]) -> Option<ConsensusPayload> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let network = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let witness_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let witness_end = 8 + witness_len;
+    if bytes.len() < witness_end + 7 {
+        return None;
+    }
+    let witness = bytes[8..witness_end].to_vec();
+    let message = &bytes[witness_end..];
+    ConsensusPayload::from_message_bytes(network, message, witness).ok()
+}
+
+pub(super) fn prepare_request_of(
+    payload: &ConsensusPayload,
+) -> ConsensusResult<Option<PrepareRequestMessage>> {
+    if payload.message_type != ConsensusMessageType::PrepareRequest {
+        return Ok(None);
+    }
+    PrepareRequestMessage::deserialize_body(
+        &payload.data,
+        payload.block_index,
+        payload.view_number,
+        payload.validator_index,
+    )
+    .map(Some)
+}
+
+/// Delivers one frame received over a transport to `service`, then answers a
+/// carried prepare request with no transactions.
+pub(super) fn deliver(service: &mut ConsensusService, framed: &[u8]) {
+    let Some(payload) = decode(framed) else {
+        return;
+    };
+    let prepare = prepare_request_of(&payload).ok().flatten();
+    if service.process_message(payload).is_err() {
+        return;
+    }
+    if let Some(prepare) = prepare {
+        let _ = service.on_transactions_received(prepare.transaction_hashes);
+    }
 }
 
 pub(super) fn script_hash_from_pubkey(pubkey: &[u8]) -> UInt160 {
@@ -164,17 +211,7 @@ impl PersistCompletedHarness {
                 self.services[sender_index].on_transactions_received(Vec::new())?;
             }
             ConsensusEvent::BroadcastMessage(payload) => {
-                let maybe_prepare = if payload.message_type == ConsensusMessageType::PrepareRequest
-                {
-                    Some(PrepareRequestMessage::deserialize_body(
-                        &payload.data,
-                        payload.block_index,
-                        payload.view_number,
-                        payload.validator_index,
-                    )?)
-                } else {
-                    None
-                };
+                let maybe_prepare = prepare_request_of(payload)?;
 
                 for (idx, service) in self.services.iter_mut().enumerate() {
                     if idx == sender_index || self.offline == Some(idx) {

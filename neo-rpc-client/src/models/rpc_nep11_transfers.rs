@@ -13,6 +13,7 @@ use super::super::utility::{
     NepTransferFieldRefs, insert_nep_transfer_fields, parse_nep_transfer_fields,
     parse_transfer_lists, transfer_lists_to_json,
 };
+use neo_crypto::Hex;
 use neo_json::{JObject, JToken};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
@@ -84,7 +85,7 @@ impl RpcNep11Transfer {
         let mut json = JObject::new();
         json.insert(
             "tokenid".to_string(),
-            JToken::String(hex::encode(&self.token_id)),
+            JToken::String(Hex::encode(&self.token_id)),
         );
         insert_nep_transfer_fields(
             &mut json,
@@ -108,7 +109,7 @@ impl RpcNep11Transfer {
             .get("tokenid")
             .and_then(neo_json::JToken::as_string)
             .ok_or("Missing or invalid 'tokenid' field")?;
-        let token_id = hex::decode(token_id_str.trim_start_matches("0x"))
+        let token_id = Hex::try_decode(token_id_str.trim_start_matches("0x"))
             .map_err(|_| format!("Invalid tokenid: {token_id_str}"))?;
 
         let fields = parse_nep_transfer_fields(json, protocol_settings)?;

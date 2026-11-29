@@ -26,9 +26,21 @@ pub struct PrepareRequestMessage {
     pub transaction_hashes: Vec<UInt256>,
 }
 
+/// C# enforces distinct transaction hashes in a `PrepareRequest`.
+fn ensure_distinct_transaction_hashes(hashes: &[UInt256]) -> ConsensusResult<()> {
+    let mut seen = std::collections::HashSet::with_capacity(hashes.len());
+    for hash in hashes {
+        if !seen.insert(*hash) {
+            return Err(crate::ConsensusError::invalid_proposal(
+                "PrepareRequest transaction hashes are duplicate",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PrepareRequestMessage {
     /// Creates a new `PrepareRequest` message
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub const fn new(
         block_index: u32,
@@ -89,9 +101,23 @@ impl PrepareRequestMessage {
         view_number: u8,
         validator_index: u8,
     ) -> ConsensusResult<Self> {
+        Self::read_body(
+            &mut MemoryReader::new(data),
+            block_index,
+            view_number,
+            validator_index,
+        )
+    }
+
+    /// Reads the message body (everything after the common header) from `reader`.
+    fn read_body(
+        reader: &mut MemoryReader,
+        block_index: u32,
+        view_number: u8,
+        validator_index: u8,
+    ) -> ConsensusResult<Self> {
         use neo_io::serializable::helper::deserialize_array;
 
-        let mut reader = MemoryReader::new(data);
         let version = reader
             .read_u32()
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest version"))?;
@@ -101,7 +127,7 @@ impl PrepareRequestMessage {
             ));
         }
 
-        let prev_hash = <UInt256 as Serializable>::deserialize(&mut reader)
+        let prev_hash = <UInt256 as Serializable>::deserialize(reader)
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest prev_hash"))?;
         let timestamp = reader
             .read_u64()
@@ -110,18 +136,11 @@ impl PrepareRequestMessage {
             .read_u64()
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest nonce"))?;
 
-        let transaction_hashes = deserialize_array::<UInt256>(&mut reader, u16::MAX as usize)
+        let transaction_hashes = deserialize_array::<UInt256>(reader, u16::MAX as usize)
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest tx hashes"))?;
 
         // C# checks for duplicates.
-        let mut uniq = std::collections::HashSet::with_capacity(transaction_hashes.len());
-        for h in &transaction_hashes {
-            if !uniq.insert(*h) {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "PrepareRequest transaction hashes are duplicate",
-                ));
-            }
-        }
+        ensure_distinct_transaction_hashes(&transaction_hashes)?;
 
         Ok(Self {
             block_index,
@@ -159,47 +178,7 @@ impl PrepareRequestMessage {
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest view_number"))?;
 
         // Remaining fields are the message body.
-        let version = reader
-            .read_u32()
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest version"))?;
-        if version != 0 {
-            return Err(crate::ConsensusError::invalid_proposal(
-                "PrepareRequest version must be 0",
-            ));
-        }
-
-        let prev_hash = <UInt256 as Serializable>::deserialize(reader)
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest prev_hash"))?;
-        let timestamp = reader
-            .read_u64()
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest timestamp"))?;
-        let nonce = reader
-            .read_u64()
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest nonce"))?;
-
-        use neo_io::serializable::helper::deserialize_array;
-        let transaction_hashes = deserialize_array::<UInt256>(reader, u16::MAX as usize)
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest tx hashes"))?;
-
-        let mut uniq = std::collections::HashSet::with_capacity(transaction_hashes.len());
-        for h in &transaction_hashes {
-            if !uniq.insert(*h) {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "PrepareRequest transaction hashes are duplicate",
-                ));
-            }
-        }
-
-        Ok(Self {
-            block_index,
-            view_number,
-            validator_index,
-            version,
-            prev_hash,
-            timestamp,
-            nonce,
-            transaction_hashes,
-        })
+        Self::read_body(reader, block_index, view_number, validator_index)
     }
 
     /// Validates the message
@@ -217,15 +196,7 @@ impl PrepareRequestMessage {
         }
 
         // C# enforces distinct transaction hashes.
-        let mut uniq = std::collections::HashSet::with_capacity(self.transaction_hashes.len());
-        for h in &self.transaction_hashes {
-            if !uniq.insert(*h) {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "PrepareRequest transaction hashes are duplicate",
-                ));
-            }
-        }
-        Ok(())
+        ensure_distinct_transaction_hashes(&self.transaction_hashes)
     }
 }
 

@@ -13,9 +13,9 @@ use crate::signing::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use neo_crypto::Hex;
 use neo_crypto::Secp256r1Crypto;
 use parking_lot::RwLock;
-use rand::{RngCore, rngs::OsRng};
 use reqwest::{Certificate, Client, Identity, StatusCode, Url, redirect::Policy};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,7 +110,7 @@ pub fn validate_remote_provider_config(provider: &SignerProviderSection) -> Resu
     }
     let mut keys = BTreeSet::new();
     for key in &provider.keys {
-        let public_key = hex::decode(&key.public_key_hex).with_context(|| {
+        let public_key = Hex::try_decode(&key.public_key_hex).with_context(|| {
             format!(
                 "remote signer provider '{}' key '{}' has invalid public_key_hex",
                 provider.id, key.key_id

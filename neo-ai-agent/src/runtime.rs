@@ -1,5 +1,6 @@
 //! Capability-limited diagnostics runtime with reverse-injected host capabilities.
 
+use crate::store_files::hex_sha256;
 use crate::store_files::{unix_time_ms, valid_hash};
 use crate::{
     ActionBinding, ActionState, AdmitOutcome, AnthropicProvider, AuditEventKind, AuditInput,
@@ -11,13 +12,12 @@ use crate::{
     OperationalActionRequest, OperationalDecision, OperationalPolicy, OperationalPolicyConfig,
     OperationalSafetyState, PROBE_ACTION_CATALOG, PROBE_DETERMINISTIC_RULE_VERSION, ProbeAction,
     ProbeBudget, ProbeBuild, ProbeContext, ProbeDeterministicRule, ProbeJob, ProbeResult,
-    ProbeRuleFindingKind, ProbeTransaction, ProviderError, ProviderKind, RunId, StallDetector,
-    StallPolicy,
+    ProbeRuleFindingKind, ProbeTransaction, ProviderError, ProviderKind, RunId, SenderBurst,
+    StallDetector, StallPolicy,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -75,6 +75,34 @@ pub struct ProbeCompletion {
     pub result: Option<ProbeResult>,
 }
 
+/// One admission the mempool refused after the sender's witnesses verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionVerdict {
+    /// Account that signed the refused transaction.
+    pub sender: String,
+    pub transaction_hash: String,
+    /// Name of the mempool verdict.
+    pub verdict: &'static str,
+}
+
+/// Request to exclude one sender's pooled transactions from local proposals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderQuarantine {
+    pub sender: String,
+    pub limit: usize,
+    pub evidence_refs: Vec<String>,
+    pub context: String,
+    pub rule_version: String,
+    pub ttl_ms: u64,
+}
+
+/// One quarantine episode the mempool ended by expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineExpiryReview {
+    pub transaction_hash: String,
+    pub rule_version: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeSubmissionError;
 
@@ -128,11 +156,21 @@ async fn probe_completion_recv(
     }
 }
 
+async fn admission_burst_recv(receiver: &mut mpsc::Receiver<(SenderBurst, u64)>) -> WorkerEvent {
+    receiver
+        .recv()
+        .await
+        .map_or(WorkerEvent::Closed, |(burst, observed_at)| {
+            WorkerEvent::Input(WorkerInput::AdmissionBurst(burst, observed_at))
+        })
+}
+
 #[doc(hidden)]
 pub async fn receive_worker_event(
     receiver: &mut EvidenceReceiver,
     execution_receiver: &mut mpsc::Receiver<ExecutionObservation>,
     probe_completions: &mut Option<mpsc::Receiver<ProbeCompletion>>,
+    admission_bursts: &mut mpsc::Receiver<(SenderBurst, u64)>,
     restart: &Notify,
     prefer_evidence: bool,
 ) -> WorkerEvent {
@@ -144,6 +182,7 @@ pub async fn receive_worker_event(
                 Some(result) => WorkerEvent::Input(WorkerInput::ProbeCompletion(result)),
                 None => WorkerEvent::ProbeCompletionsClosed,
             },
+            burst = admission_burst_recv(admission_bursts) => burst,
             record = receiver.recv() => record
                 .map(WorkerInput::Evidence)
                 .map_or(WorkerEvent::Closed, WorkerEvent::Input),
@@ -159,6 +198,7 @@ pub async fn receive_worker_event(
                 Some(result) => WorkerEvent::Input(WorkerInput::ProbeCompletion(result)),
                 None => WorkerEvent::ProbeCompletionsClosed,
             },
+            burst = admission_burst_recv(admission_bursts) => burst,
             observation = execution_receiver.recv() => observation
                 .map(WorkerInput::Execution)
                 .map_or(WorkerEvent::Closed, WorkerEvent::Input),
@@ -252,10 +292,13 @@ fn decision_code(decision: OperationalDecision) -> &'static str {
 }
 
 mod actions;
+mod admission;
 mod evidence;
 mod hosts;
 mod probe;
 mod status;
+#[cfg(test)]
+mod test_support;
 mod validation;
 mod worker;
 mod workers;

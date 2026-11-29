@@ -4,6 +4,7 @@ use crate::Instruction;
 use crate::OpCode;
 use crate::error::VmError;
 use crate::error::VmResult;
+use crate::execution_context::ExecutionContext;
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 
@@ -161,6 +162,31 @@ fn init_static_slot(engine: &mut ExecutionEngine, instruction: &Instruction) -> 
 // Static Field Operations
 // ============================================================================
 
+/// Reads the one-byte slot index operand shared by all non-fixed slot opcodes.
+fn slot_index(instruction: &Instruction) -> VmResult<usize> {
+    Ok(*instruction
+        .operand()
+        .first()
+        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize)
+}
+
+/// Stores into a slot the way C# v3.11.2 `ExecuteStoreToSlot` does: capture
+/// the counter before the store and collect the reference delta afterwards
+/// (nothing is collected on failure).
+fn store_to_slot(
+    engine: &mut ExecutionEngine,
+    index: usize,
+    store: fn(&mut ExecutionContext, usize) -> VmResult<()>,
+) -> VmResult<()> {
+    let r = engine.reference_count();
+    {
+        let ctx = require_context(engine)?;
+        store(ctx, index)?;
+    }
+    engine.collect_ref_delta(r - engine.reference_count());
+    Ok(())
+}
+
 #[inline]
 fn load_static_field_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
     let ctx = require_context(engine)?;
@@ -170,36 +196,20 @@ fn load_static_field_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<(
 
 #[inline]
 fn store_static_field_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
-    // C# v3.11.2 ExecuteStoreToSlot: capture the counter before the store and
-    // collect the reference delta afterwards (nothing is collected on failure).
-    let r = engine.reference_count();
-    {
-        let ctx = require_context(engine)?;
-        ctx.store_static_field_from_stack(index)?;
-    }
-    engine.collect_ref_delta(r - engine.reference_count());
-    Ok(())
+    store_to_slot(
+        engine,
+        index,
+        ExecutionContext::store_static_field_from_stack,
+    )
 }
 
 fn load_static_field(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    load_static_field_n(engine, index)
+    load_static_field_n(engine, slot_index(instruction)?)
 }
 
 fn store_static_field(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    store_static_field_n(engine, index)
+    store_static_field_n(engine, slot_index(instruction)?)
 }
-
-// ============================================================================
-// Local Variable Operations
-// ============================================================================
 
 #[inline]
 fn load_local_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
@@ -210,36 +220,16 @@ fn load_local_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
 
 #[inline]
 fn store_local_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
-    // C# v3.11.2 ExecuteStoreToSlot: capture the counter before the store and
-    // collect the reference delta afterwards (nothing is collected on failure).
-    let r = engine.reference_count();
-    {
-        let ctx = require_context(engine)?;
-        ctx.store_local_from_stack(index)?;
-    }
-    engine.collect_ref_delta(r - engine.reference_count());
-    Ok(())
+    store_to_slot(engine, index, ExecutionContext::store_local_from_stack)
 }
 
 fn load_local(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    load_local_n(engine, index)
+    load_local_n(engine, slot_index(instruction)?)
 }
 
 fn store_local(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    store_local_n(engine, index)
+    store_local_n(engine, slot_index(instruction)?)
 }
-
-// ============================================================================
-// Argument Operations
-// ============================================================================
 
 #[inline]
 fn load_argument_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
@@ -250,31 +240,15 @@ fn load_argument_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
 
 #[inline]
 fn store_argument_n(engine: &mut ExecutionEngine, index: usize) -> VmResult<()> {
-    // C# v3.11.2 ExecuteStoreToSlot: capture the counter before the store and
-    // collect the reference delta afterwards (nothing is collected on failure).
-    let r = engine.reference_count();
-    {
-        let ctx = require_context(engine)?;
-        ctx.store_argument_from_stack(index)?;
-    }
-    engine.collect_ref_delta(r - engine.reference_count());
-    Ok(())
+    store_to_slot(engine, index, ExecutionContext::store_argument_from_stack)
 }
 
 fn load_argument(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    load_argument_n(engine, index)
+    load_argument_n(engine, slot_index(instruction)?)
 }
 
 fn store_argument(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let index = *instruction
-        .operand()
-        .first()
-        .ok_or_else(|| VmError::invalid_instruction_msg("Missing index"))? as usize;
-    store_argument_n(engine, index)
+    store_argument_n(engine, slot_index(instruction)?)
 }
 
 #[cfg(test)]

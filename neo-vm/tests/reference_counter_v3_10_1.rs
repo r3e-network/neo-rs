@@ -1780,7 +1780,7 @@ fn limit_is_checked_after_a_caught_engine_exception() {
     let raise_on_nop = |engine: &mut ExecutionEngine| {
         engine
             .jump_table_mut()
-            .set_handler(OpCode::NOP, push_then_raise);
+            .register(OpCode::NOP, push_then_raise);
     };
 
     // 2046 + the pushed value + the exception = 2048.
@@ -1835,7 +1835,7 @@ fn implicit_ret_runs_as_an_instruction() {
     let run = run_to_end(script, |engine| {
         engine
             .jump_table_mut()
-            .set_handler(OpCode::RET, ret_that_pushes);
+            .register(OpCode::RET, ret_that_pushes);
     });
     assert_eq!(run.state, VmState::Fault);
     let fault = run.fault.expect("the limit check reports an error");

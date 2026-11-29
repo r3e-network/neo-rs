@@ -3,8 +3,8 @@
 use crate::config::{UpstreamConfig, UpstreamCredentials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose};
 use futures::StreamExt;
+use neo_crypto::Base64;
 use neo_primitives::{Hardfork, UInt256};
 use neo_protocol::ProtocolSettings;
 use serde::{Deserialize, Serialize};
@@ -176,9 +176,8 @@ impl NodeRpc for HttpNode {
         if encoded.len() > self.max_block_bytes.saturating_mul(2) {
             bail!("encoded block exceeds configured limit");
         }
-        let raw_block = general_purpose::STANDARD
-            .decode(encoded)
-            .context("getblock result is not canonical Base64")?;
+        let raw_block =
+            Base64::try_decode(encoded).context("getblock result is not canonical Base64")?;
         if raw_block.len() > self.max_block_bytes {
             bail!("decoded block exceeds configured limit");
         }

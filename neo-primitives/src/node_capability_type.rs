@@ -66,7 +66,6 @@ mod tests {
     fn node_capability_type_preserves_unknown_bytes() {
         let unknown = NodeCapabilityType::from_byte(0x99);
         assert_eq!(unknown.to_byte(), 0x99);
-        assert_eq!(unknown.as_byte(), 0x99);
         assert_eq!(unknown.as_str(), "Unknown");
         assert!(!unknown.is_known());
         assert_eq!(unknown.to_string(), "Unknown(0x99)");

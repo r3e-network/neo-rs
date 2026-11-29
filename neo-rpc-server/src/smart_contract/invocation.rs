@@ -17,7 +17,7 @@
 use std::str::FromStr;
 
 use crate::rpc_helpers::expect_base64_param_with_decode_message;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
 use neo_protocol::witness::Witness;
@@ -157,7 +157,7 @@ fn execute_script(
     let mut result = Map::new();
     result.insert(
         "script".to_string(),
-        Value::String(BASE64_STANDARD.encode(session.script())),
+        Value::String(Base64::encode(session.script())),
     );
     result.insert("state".to_string(), Value::String(engine_state));
     result.insert("gasconsumed".to_string(), Value::String(gas_consumed));

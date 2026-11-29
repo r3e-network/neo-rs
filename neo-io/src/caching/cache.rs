@@ -3,38 +3,32 @@
 //! This module provides the shared FIFO cache implementation used by the
 //! specialised cache wrappers.
 
-use super::cache_entries::FifoEntries;
+use super::cache_entries::BoundedEntries;
 use parking_lot::Mutex;
 use std::hash::Hash;
 use std::sync::Arc;
 
-/// Abstract cache base class matching C# Cache<`TKey`, `TValue`>.
-///
-/// This is a thread-safe cache implementation that supports configurable eviction
-/// policy. LRU behavior is implemented by [`crate::caching::lru_cache::LRUCache`]
-/// using the upstream `lru` crate.
-///
-/// # Type Parameters
-///
-/// * `TKey` - The key type, must be hashable and cloneable
-/// * `TValue` - The value type, must be cloneable
-/// # Example
-///
-/// ```rust,ignore
-/// use neo_io::caching::IoCache;
-///
-/// let cache: IoCache<String, i32> = IoCache::new(100, |v| format!("key_{}", v));
-/// cache.add(42);
-/// assert!(cache.contains_key(&"key_42".to_string()));
-/// ```
-pub struct IoCache<TKey, TValue>
-where
-    TKey: Eq + Hash + Clone,
-    TValue: Clone,
-{
-    max_capacity: usize,
-    key_selector: Arc<dyn Fn(&TValue) -> TKey + Send + Sync>,
-    entries: Mutex<FifoEntries<TKey, TValue>>,
+bounded_cache! {
+    /// Abstract cache base class matching C# Cache<`TKey`, `TValue`>.
+    ///
+    /// This is a thread-safe cache implementation that supports configurable eviction
+    /// policy. LRU behavior is implemented by [`crate::caching::lru_cache::LRUCache`]
+    /// using the upstream `lru` crate.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `TKey` - The key type, must be hashable and cloneable
+    /// * `TValue` - The value type, must be cloneable
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use neo_io::caching::IoCache;
+    ///
+    /// let cache: IoCache<String, i32> = IoCache::new(100, |v| format!("key_{}", v));
+    /// cache.add(42);
+    /// assert!(cache.contains_key(&"key_42".to_string()));
+    /// ```
+    IoCache
 }
 
 impl<TKey, TValue> IoCache<TKey, TValue>
@@ -42,23 +36,6 @@ where
     TKey: Eq + Hash + Clone,
     TValue: Clone,
 {
-    /// Creates a new cache with the specified maximum capacity and key selector.
-    ///
-    /// # Arguments
-    ///
-    /// * `max_capacity` - Maximum number of entries the cache can hold
-    /// * `key_selector` - Function to extract the key from a value
-    pub fn new(
-        max_capacity: usize,
-        key_selector: impl Fn(&TValue) -> TKey + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            max_capacity,
-            key_selector: Arc::new(key_selector),
-            entries: Mutex::new(FifoEntries::new(max_capacity)),
-        }
-    }
-
     /// Adds an item to the cache (C# Add).
     ///
     /// If an item with the same key already exists, the value is not updated.

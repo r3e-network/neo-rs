@@ -43,10 +43,6 @@ pub use quarantine::{
     QuarantineConfig, QuarantineError, QuarantineExpiryReview, QuarantineMetadata,
 };
 
-fn unwrap_or_clone_arc<T: Clone>(arc: Arc<T>) -> T {
-    Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone())
-}
-
 /// C# v3.11.2 `MemoryPool.HasCommonSigner`: true when the two signer lists
 /// share at least one account.
 fn has_common_signer(left: &[Signer], right: &[Signer]) -> bool {
@@ -56,7 +52,7 @@ fn has_common_signer(left: &[Signer], right: &[Signer]) -> bool {
 
 /// namespace Neo.Ledger -> public class MemoryPool : IReadOnlyCollection<`Transaction`>
 /// Allow a reverified transaction to be rebroadcast if it has been this many block times since last broadcast.
-const _BLOCKS_TILL_REBROADCAST: i32 = 10;
+const BLOCKS_TILL_REBROADCAST: i32 = 10;
 
 /// C# `MemoryPool.CapacityPerSender`: transactions one account may have in the
 /// pool at once. Applied by every new pool unless the embedder overrides it,
@@ -69,6 +65,7 @@ type TransactionAddedCallback = dyn Fn(&MemoryPool, &Transaction) + Send + Sync;
 type TransactionRemovedCallback = dyn Fn(&MemoryPool, &TransactionRemovedEventArgs) + Send + Sync;
 type TransactionRelayCallback = dyn Fn(&Transaction) + Send + Sync;
 type NewTransactionCallback = dyn Fn(&MemoryPool, &mut NewTransactionEventArgs) + Send + Sync;
+type AdmissionVerdictCallback = dyn Fn(&Transaction, VerifyResult) + Send + Sync;
 
 fn resolve_time_per_block(
     snapshot: &PersistenceDataCache,
@@ -83,6 +80,16 @@ fn resolve_time_per_block(
         || settings.time_per_block(),
         |ms| Duration::from_millis(ms as u64),
     )
+}
+
+/// Converts a reverify time limit in milliseconds into the optional budget the
+/// reverify loop expects; a non-positive limit disables the budget.
+fn reverify_time_budget(limit_ms: f64) -> Option<Duration> {
+    if limit_ms <= 0.0 {
+        None
+    } else {
+        Some(Duration::from_secs_f64(limit_ms / 1000.0))
+    }
 }
 
 /// In-memory pool of transactions awaiting inclusion in a block, mirroring the
@@ -100,6 +107,9 @@ pub struct MemoryPool {
 
     /// Callback invoked when a transaction should be rebroadcast to the network.
     pub transaction_relay: Option<Box<TransactionRelayCallback>>,
+
+    /// Read-only observer fed by [`crate::admission::admit_transaction`].
+    admission_verdict: Option<Box<AdmissionVerdictCallback>>,
 
     pub(crate) _max_milliseconds_to_reverify_tx: f64,
     pub(crate) _max_milliseconds_to_reverify_tx_per_idle: f64,
@@ -138,6 +148,7 @@ impl MemoryPool {
             transaction_added: None,
             transaction_removed: None,
             transaction_relay: None,
+            admission_verdict: None,
             _max_milliseconds_to_reverify_tx: time_per_block_ms / 3.0,
             _max_milliseconds_to_reverify_tx_per_idle: time_per_block_ms / 15.0,
             verified: PoolIndex::with_capacity(capacity),
@@ -168,6 +179,21 @@ impl MemoryPool {
     /// Returns the currently configured optional per-sender transaction limit.
     pub fn max_transactions_per_sender(&self) -> Option<usize> {
         self.max_transactions_per_sender
+    }
+
+    /// Installs (or with `None` removes) the read-only admission verdict observer.
+    ///
+    /// Every [`crate::admission::admit_transaction`] verdict is reported to it
+    /// while the caller still holds the pool lock, so the observer must be cheap
+    /// and must not lock the pool.
+    pub fn set_admission_verdict(&mut self, observer: Option<Box<AdmissionVerdictCallback>>) {
+        self.admission_verdict = observer;
+    }
+
+    pub(crate) fn observe_admission(&self, transaction: &Transaction, verdict: VerifyResult) {
+        if let Some(observer) = self.admission_verdict.as_ref() {
+            observer(transaction, verdict);
+        }
     }
 
     /// Pre-allocates capacity for expected number of verified transactions.
@@ -225,14 +251,7 @@ impl MemoryPool {
             if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr
                 && let Some(conflict_item) = self.verified.get(hash)
             {
-                let share_sender = tx.signers().iter().any(|signer| {
-                    conflict_item
-                        .transaction
-                        .signers()
-                        .iter()
-                        .any(|existing| existing.account == signer.account)
-                });
-                if !share_sender {
+                if !has_common_signer(tx.signers(), conflict_item.transaction.signers()) {
                     return Err(VerifyResult::HasConflicts);
                 }
                 total_conflict_fee += conflict_item.transaction.network_fee();
@@ -339,18 +358,10 @@ impl MemoryPool {
             }
         }
 
-        // OPTIMIZATION: Build conflict transactions Vec with pre-allocated capacity.
-        // Use Arc::clone to share references instead of deep cloning transaction data.
         let conflict_transactions: Vec<Transaction> = conflicts_to_remove
             .iter()
             .map(|item| item.transaction.as_ref().clone())
-            .fold(
-                Vec::with_capacity(conflicts_to_remove.len()),
-                |mut acc, tx| {
-                    acc.push(tx);
-                    acc
-                },
-            );
+            .collect();
 
         // State-dependent validation (requires blockchain state)
         let result = verify_transaction_state_dependent(
@@ -375,7 +386,7 @@ impl MemoryPool {
                 let removed_hash = removed_item.transaction.hash();
                 if let Some(item) = self.try_remove_verified(removed_hash) {
                     // Extract Arc<Transaction> directly without cloning
-                    removed_conflicts.push(unwrap_or_clone_arc(item.transaction));
+                    removed_conflicts.push(Arc::unwrap_or_clone(item.transaction));
                 }
             }
 
@@ -509,13 +520,7 @@ impl MemoryPool {
             return;
         }
 
-        let time_budget = if self._max_milliseconds_to_reverify_tx <= 0.0 {
-            None
-        } else {
-            Some(Duration::from_secs_f64(
-                self._max_milliseconds_to_reverify_tx / 1000.0,
-            ))
-        };
+        let time_budget = reverify_time_budget(self._max_milliseconds_to_reverify_tx);
 
         self.reverify_unverified_transactions(
             settings.max_transactions_per_block as usize,
@@ -546,12 +551,19 @@ impl MemoryPool {
         self.proposal_scan_cursor = None;
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn insert_unverified_for_test(&mut self, tx: Transaction) {
+    /// Adds a transaction to the unverified set without running admission.
+    ///
+    /// For transactions restored from the local snapshot at startup: the next
+    /// reverify pass decides whether each one belongs in the verified set. A
+    /// pool that is already at capacity takes none, and the answer says so.
+    pub fn insert_unverified(&mut self, tx: Transaction) -> bool {
+        if self.count() >= self.capacity {
+            return false;
+        }
         let hash = tx.hash();
         let item = PoolItem::new(tx);
         self.unverified.insert(hash, item);
+        true
     }
 
     /// Re-verifies a limited number of unverified transactions, promoting valid ones back into the
@@ -567,13 +579,7 @@ impl MemoryPool {
             return !self.unverified.is_empty();
         }
 
-        let time_budget = if self._max_milliseconds_to_reverify_tx_per_idle <= 0.0 {
-            None
-        } else {
-            Some(Duration::from_secs_f64(
-                self._max_milliseconds_to_reverify_tx_per_idle / 1000.0,
-            ))
-        };
+        let time_budget = reverify_time_budget(self._max_milliseconds_to_reverify_tx_per_idle);
 
         self.reverify_unverified_transactions(max_to_verify, snapshot, settings, time_budget)
     }
@@ -620,18 +626,14 @@ impl MemoryPool {
 
             let Ok(conflicts) = self.check_conflicts(&item.transaction) else {
                 let _ = self.try_remove_unverified(hash);
-                invalidated.push(unwrap_or_clone_arc(item.transaction));
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
                 continue;
             };
 
-            // Build conflict transactions Vec with pre-allocated capacity
             let conflict_txs: Vec<Transaction> = conflicts
                 .iter()
                 .map(|pool_item| pool_item.transaction.as_ref().clone())
-                .fold(Vec::with_capacity(conflicts.len()), |mut acc, tx| {
-                    acc.push(tx);
-                    acc
-                });
+                .collect();
 
             let verify_result = verify_transaction_state_dependent(
                 &item.transaction,
@@ -650,21 +652,21 @@ impl MemoryPool {
                 for conflict in conflicts {
                     let conflict_hash = conflict.transaction.hash();
                     if let Some(removed) = self.try_remove_verified(conflict_hash) {
-                        invalidated.push(unwrap_or_clone_arc(removed.transaction));
+                        invalidated.push(Arc::unwrap_or_clone(removed.transaction));
                     }
                 }
 
                 reverified.push(item);
             } else {
                 let _ = self.try_remove_unverified(hash);
-                invalidated.push(unwrap_or_clone_arc(item.transaction));
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
             }
         }
 
         let now = SystemTime::now();
-        let mut blocks_till_rebroadcast = _BLOCKS_TILL_REBROADCAST.max(1);
+        let mut blocks_till_rebroadcast = BLOCKS_TILL_REBROADCAST.max(1);
         if self.count() as i32 > self.rebroadcast_multiplier_threshold() {
-            let scaled = (_BLOCKS_TILL_REBROADCAST as i64)
+            let scaled = (BLOCKS_TILL_REBROADCAST as i64)
                 .saturating_mul(self.count() as i64)
                 .saturating_div(self.rebroadcast_multiplier_threshold() as i64);
             blocks_till_rebroadcast = scaled.clamp(1, i32::MAX as i64) as i32;
@@ -723,11 +725,6 @@ impl MemoryPool {
         Some(item)
     }
 
-    /// Removes an unverified transaction by hash.
-    pub fn remove_unverified(&mut self, hash: &UInt256) -> bool {
-        self.try_remove_unverified(*hash).is_some()
-    }
-
     pub(crate) fn invalidate_verified_transactions(&mut self) {
         for item in self.verified.drain_by_priority() {
             let hash = item.transaction.hash();
@@ -763,10 +760,10 @@ impl MemoryPool {
 
             if from_verified {
                 if let Some(removed_item) = self.try_remove_verified(hash) {
-                    removed.push(unwrap_or_clone_arc(removed_item.transaction));
+                    removed.push(Arc::unwrap_or_clone(removed_item.transaction));
                 }
             } else if let Some(removed_item) = self.try_remove_unverified(hash) {
-                removed.push(unwrap_or_clone_arc(removed_item.transaction));
+                removed.push(Arc::unwrap_or_clone(removed_item.transaction));
             }
         }
 

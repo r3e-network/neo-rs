@@ -115,12 +115,6 @@ impl WitnessScope {
         self.0.bits()
     }
 
-    /// Creates a scope from a raw bit representation.
-    #[must_use]
-    pub fn from_bits(bits: u8) -> Option<Self> {
-        Self::from_byte(bits)
-    }
-
     /// Returns true if the scope shares any flags with `other`.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
@@ -343,11 +337,11 @@ mod tests {
     fn protocol_enum_guard_rejects_invalid_witness_scope_bytes() {
         let combined = WitnessScope::CALLED_BY_ENTRY | WitnessScope::CUSTOM_CONTRACTS;
         assert_eq!(WitnessScope::from_byte(0x11), Some(combined));
-        assert_eq!(WitnessScope::from_bits(0x11), Some(combined));
+        assert_eq!(WitnessScope::from_byte(0x11), Some(combined));
         assert_eq!(WitnessScope::try_from(0x11), Ok(combined));
         assert_eq!(WitnessScope::from_byte(0x02), None);
         assert_eq!(WitnessScope::from_byte(0x81), None);
-        assert_eq!(WitnessScope::from_bits(0x81), None);
+        assert_eq!(WitnessScope::from_byte(0x81), None);
         assert_eq!(
             WitnessScope::try_from(0x81),
             Err(InvalidWitnessScopeError(0x81))

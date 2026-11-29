@@ -35,11 +35,14 @@ pub use read_cache::{
 };
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use seek_direction::SeekDirection;
-pub use store::{CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats};
+pub use store::{
+    CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
+    StoreKeySpaceReport,
+};
 pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;
-pub use store_provider::{StoreCheckpoint, StoreProvider};
-pub use store_snapshot::StoreSnapshot;
+pub use store_provider::{StoreCheckpoint, StoreProvider, StoreSizes};
+pub use store_snapshot::{StoreSnapshot, commit_snapshot, with_exclusive_snapshot};
 pub use track_state::TrackState;
 pub use transaction::StoreTransaction;
 pub use write_store::WriteStore;

@@ -34,13 +34,14 @@ use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
 use neo_io_crate::{HashSetCache, IoResult};
 use neo_primitives::UInt256;
+use neo_primitives::time_provider::unix_secs;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, trace, warn};
@@ -147,7 +148,6 @@ impl RemoteNode {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Builds the remote-node state for one established connection.
     pub fn new(
         system: Arc<dyn P2PContext>,
@@ -202,7 +202,6 @@ impl RemoteNode {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Builds actor `Props` spawning a `RemoteNode` for this connection.
     pub fn props(
         system: Arc<dyn P2PContext>,
@@ -534,7 +533,7 @@ impl RemoteNode {
             last_block_index,
             version: version.version,
             services,
-            timestamp: current_unix_timestamp(),
+            timestamp: unix_secs(),
         }
     }
 }
@@ -710,12 +709,6 @@ pub enum RemoteNodeCommand {
         /// The inventory to send.
         inventory: super::RelayInventory,
     },
-}
-
-fn current_unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
 }
 
 /// Maps a verification verdict to the fault its sender committed, if any.

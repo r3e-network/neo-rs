@@ -2,16 +2,19 @@
 //!
 //! Migrated from `neo-core/src/smart_contract/native/account_state.rs`.
 //! Import adaptation: `crate::error::CoreError` becomes
-//! `neo_smart_contract::error::CoreError`, and the sibling
-//! `stack_value_numeric` helper is reached via `super::`.
+//! `neo_smart_contract::error::CoreError`.
+//!
+//! This is the one balance-only account projection shared by the native token
+//! contracts (`GasToken`) and `TokenManagement`, which also persists its
+//! fungible account balances in the `Struct(BigInteger(balance))` encoding
+//! used here.
 
-use super::stack_value_numeric::stack_value_to_bigint;
 use neo_smart_contract::error::CoreError;
 use neo_vm::StackValue;
 use num_bigint::BigInt;
 
 /// Base account state for native tokens (matches C# AccountState)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountState {
     /// The balance of the account
     pub balance: BigInt,
@@ -62,7 +65,7 @@ impl AccountState {
     pub fn from_stack_value(&mut self, stack_value: StackValue) -> Result<(), CoreError> {
         if let StackValue::Struct(items) = stack_value
             && let Some(first) = items.first()
-            && let Some(balance) = stack_value_to_bigint(first)
+            && let Some(balance) = first.to_bigint()
         {
             self.balance = balance;
         }

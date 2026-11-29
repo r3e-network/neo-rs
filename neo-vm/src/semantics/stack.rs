@@ -123,7 +123,6 @@ pub(crate) fn reverse_n<T>(stack: &mut [T], count: i64) -> Result<(), String> {
     if count < 0 {
         return Err("REVERSEN: negative count".to_string());
     }
-    #[allow(clippy::cast_sign_loss)]
     reverse_top(stack, count as usize)
 }
 
@@ -135,6 +134,5 @@ fn non_negative_index(opcode: &str, index: i64) -> Result<usize, String> {
     if index < 0 {
         return Err(alloc::format!("{opcode}: negative index"));
     }
-    #[allow(clippy::cast_sign_loss)]
     Ok(index as usize)
 }

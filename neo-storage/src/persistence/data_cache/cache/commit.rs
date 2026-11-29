@@ -9,8 +9,7 @@ impl PersistenceDataCache {
     /// Attempt to update an item in the cache, returning an error when read-only.
     pub fn try_update(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         self.ensure_writable()?;
-        self.update_writable(key, value);
-        Ok(())
+        self.update_writable(key, value)
     }
 
     /// Attempt to delete an item in the cache, returning an error when read-only.
@@ -66,23 +65,37 @@ impl PersistenceDataCache {
     }
 
     fn apply_add(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
+        let added_state = |prev_state| match prev_state {
+            TrackState::Deleted => Ok(TrackState::Changed),
+            TrackState::NotFound => Ok(TrackState::Added),
+            TrackState::None | TrackState::Added | TrackState::Changed => {
+                Err(DataCacheError::InvalidState(format!(
+                    "Add is invalid for existing state {prev_state:?}"
+                )))
+            }
+        };
+        self.apply_tracked("add", "apply_add", key, value, added_state)
+    }
+
+    /// Stores `value` under `key`, deriving the entry's new track state from its
+    /// previous state through `next_state`.
+    fn apply_tracked(
+        &self,
+        operation: &'static str,
+        origin: &'static str,
+        key: StorageKey,
+        value: StorageItem,
+        next_state: impl Fn(TrackState) -> DataCacheResult<TrackState>,
+    ) -> DataCacheResult {
         use std::collections::hash_map::Entry;
         let mut state = self.state.write();
         match state.dictionary.entry(key) {
             Entry::Occupied(mut occupied) => {
                 let prev_state = occupied.get().state;
-                let new_state = match prev_state {
-                    TrackState::Deleted => TrackState::Changed,
-                    TrackState::NotFound => TrackState::Added,
-                    TrackState::None | TrackState::Added | TrackState::Changed => {
-                        return Err(DataCacheError::InvalidState(format!(
-                            "Add is invalid for existing state {prev_state:?}"
-                        )));
-                    }
-                };
+                let new_state = next_state(prev_state)?;
                 log_watched_storage_event(
-                    "add",
-                    "apply_add",
+                    operation,
+                    origin,
                     occupied.key(),
                     Some(prev_state),
                     Some(new_state),
@@ -93,15 +106,16 @@ impl PersistenceDataCache {
                 entry.state = new_state;
             }
             Entry::Vacant(vacant) => {
+                let new_state = next_state(TrackState::NotFound)?;
                 log_watched_storage_event(
-                    "add",
-                    "apply_add",
+                    operation,
+                    origin,
                     vacant.key(),
                     Some(TrackState::NotFound),
-                    Some(TrackState::Added),
+                    Some(new_state),
                     Some(&value),
                 );
-                vacant.insert(Trackable::new(value, TrackState::Added));
+                vacant.insert(Trackable::new(value, new_state));
             }
         }
         Ok(())
@@ -114,7 +128,7 @@ impl PersistenceDataCache {
         }
     }
 
-    fn update_writable(&self, key: StorageKey, value: StorageItem) {
+    fn update_writable(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         if let Some(ref cache) = self.hot_key_cache {
             cache.invalidate(&key);
         }
@@ -126,57 +140,32 @@ impl PersistenceDataCache {
         let handlers = self.on_update.read();
         if handlers.is_empty() {
             drop(handlers);
-            self.apply_update(key, value);
+            self.apply_update(key, value)?;
         } else {
             let key_clone = key.clone();
             let value_clone = value.clone();
-            self.apply_update(key, value);
+            self.apply_update(key, value)?;
             for handler in handlers.iter() {
                 handler(self, &key_clone, &value_clone);
             }
         }
+        Ok(())
     }
 
-    fn apply_update(&self, key: StorageKey, value: StorageItem) {
-        use std::collections::hash_map::Entry;
-        let mut state = self.state.write();
-        match state.dictionary.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                let prev_state = occupied.get().state;
-                // A tombstone that is re-populated modifies pre-existing data:
-                // tracking it as `Added` would make a later delete cancel the
-                // entry entirely and lose the tombstone.
-                let new_state = match prev_state {
-                    TrackState::Added => TrackState::Added,
-                    TrackState::Changed | TrackState::None | TrackState::Deleted => {
-                        TrackState::Changed
-                    }
-                    TrackState::NotFound => TrackState::Changed,
-                };
-                log_watched_storage_event(
-                    "update",
-                    "apply_update",
-                    occupied.key(),
-                    Some(prev_state),
-                    Some(new_state),
-                    Some(&value),
-                );
-                let entry = occupied.get_mut();
-                entry.item = value;
-                entry.state = new_state;
-            }
-            Entry::Vacant(vacant) => {
-                log_watched_storage_event(
-                    "update",
-                    "apply_update",
-                    vacant.key(),
-                    Some(TrackState::NotFound),
-                    Some(TrackState::Changed),
-                    Some(&value),
-                );
-                vacant.insert(Trackable::new(value, TrackState::Changed));
-            }
-        }
+    fn apply_update(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
+        // A tombstone that is re-populated modifies pre-existing data:
+        // tracking it as `Added` would make a later delete cancel the
+        // entry entirely and lose the tombstone.
+        let updated_state = |prev_state| {
+            Ok(match prev_state {
+                TrackState::Added => TrackState::Added,
+                TrackState::Changed
+                | TrackState::None
+                | TrackState::Deleted
+                | TrackState::NotFound => TrackState::Changed,
+            })
+        };
+        self.apply_tracked("update", "apply_update", key, value, updated_state)
     }
 
     /// Deletes an item from the cache.

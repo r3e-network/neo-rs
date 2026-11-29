@@ -25,77 +25,6 @@ macro_rules! impl_display_hex {
 
 // === Macros migrated from neo-core ===
 
-/// Implements `From<T>` for error types that convert via `.to_string()`.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// impl_error_from! {
-///     CoreError,
-///     std::io::Error => io,
-///     std::fmt::Error => serialization,
-/// }
-/// ```
-///
-/// Expands to:
-/// ```rust,ignore
-/// impl From<std::io::Error> for CoreError {
-///     fn from(error: std::io::Error) -> Self {
-///         CoreError::io(error.to_string())
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! impl_error_from {
-    ($error_type:ty, $($source:ty => $method:ident),+ $(,)?) => {
-        $(
-            impl From<$source> for $error_type {
-                fn from(error: $source) -> Self {
-                    <$error_type>::$method(error.to_string())
-                }
-            }
-        )+
-    };
-}
-
-/// Implements `From<Vec<u8>>` and `From<&[u8]>` for types with a `from_bytes` method.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// impl_from_bytes!(StorageKey);
-/// impl_from_bytes!(StorageItem, owned: from_bytes_vec);
-/// ```
-#[macro_export]
-macro_rules! impl_from_bytes {
-    ($type:ty) => {
-        impl From<Vec<u8>> for $type {
-            fn from(value: Vec<u8>) -> Self {
-                Self::from_bytes(&value)
-            }
-        }
-
-        impl From<&[u8]> for $type {
-            fn from(value: &[u8]) -> Self {
-                Self::from_bytes(value)
-            }
-        }
-    };
-    ($type:ty, owned: $owned_method:ident) => {
-        impl From<Vec<u8>> for $type {
-            fn from(value: Vec<u8>) -> Self {
-                Self::$owned_method(value)
-            }
-        }
-
-        impl From<&[u8]> for $type {
-            fn from(value: &[u8]) -> Self {
-                Self::$owned_method(value.to_vec())
-            }
-        }
-    };
-}
-
 /// Implements ordering traits (`PartialOrd`, `Ord`) based on field comparison order.
 ///
 /// # Example
@@ -139,24 +68,6 @@ macro_rules! impl_default_via_new {
         impl Default for $type {
             fn default() -> Self {
                 Self::new()
-            }
-        }
-    };
-}
-
-/// Implements `Hash` for a struct based on specified fields.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// impl_hash_for_fields!(Signer, account, scopes);
-/// ```
-#[macro_export]
-macro_rules! impl_hash_for_fields {
-    ($type:ty, $($field:ident),+ $(,)?) => {
-        impl std::hash::Hash for $type {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                $(self.$field.hash(state);)+
             }
         }
     };

@@ -53,8 +53,8 @@ impl Sha256Hasher {
     }
 
     /// Adds bytes to the current hash state.
-    pub fn update(&mut self, data: &[u8]) {
-        Digest::update(&mut self.inner, data);
+    pub fn update(&mut self, data: impl AsRef<[u8]>) {
+        Digest::update(&mut self.inner, data.as_ref());
     }
 
     /// Finalizes the hash and returns the 32-byte digest.
@@ -345,23 +345,29 @@ pub fn ct_hash_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// Compares two hash byte slices in constant time.
+/// Compares two hash or secret byte slices in constant time.
 ///
-/// Returns `false` immediately if the slices have different lengths.
-/// Otherwise, performs a constant-time comparison of the contents.
+/// This is the workspace's single constant-time slice comparison. Neither the
+/// length nor the content may short-circuit: both slices are zero-padded to a
+/// common width and their lengths are folded into the compared data, so a
+/// caller-supplied secret cannot be probed against the stored one.
 ///
 /// # Arguments
-/// * `a` - First hash slice
-/// * `b` - Second hash slice
+/// * `a` - First slice
+/// * `b` - Second slice
 ///
 /// # Returns
 /// `true` if the slices have the same length and content, `false` otherwise.
 #[must_use]
 pub fn ct_hash_slice_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.ct_eq(b).into()
+    let width = a.len().max(b.len()).saturating_add(8);
+    let mut left = vec![0u8; width];
+    let mut right = vec![0u8; width];
+    left[..a.len()].copy_from_slice(a);
+    right[..b.len()].copy_from_slice(b);
+    left[width - 8..].copy_from_slice(&(a.len() as u64).to_le_bytes());
+    right[width - 8..].copy_from_slice(&(b.len() as u64).to_le_bytes());
+    left.ct_eq(right.as_slice()).into()
 }
 
 #[cfg(test)]

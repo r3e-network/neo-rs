@@ -1,5 +1,6 @@
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
+use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use parking_lot::RwLock;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -10,7 +11,7 @@ use tracing::{debug, trace};
 
 mod bloom_filter;
 mod prefetch;
-pub use bloom_filter::{BloomFilter, BloomFilterKey, NegativeLookupBloom};
+pub use bloom_filter::{BloomFilterKey, NegativeLookupBloom};
 pub use prefetch::PrefetchHint;
 
 /// A single entry may occupy at most this fraction of the byte budget.
@@ -72,9 +73,7 @@ impl<V> CacheEntry<V> {
 /// Statistics for the read cache.
 #[derive(Debug, Default)]
 pub struct ReadCacheStats {
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+    counters: CacheCounters,
     prefetches: AtomicU64,
     prefetch_hits: AtomicU64,
     inserts: AtomicU64,
@@ -93,40 +92,10 @@ impl ReadCacheStats {
         Self::default()
     }
 
-    /// Records a cache hit.
-    #[inline]
-    pub fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records a cache miss.
-    #[inline]
-    pub fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records an eviction.
-    #[inline]
-    pub fn record_eviction(&self, bytes: usize) {
-        self.record_cache_eviction(bytes, true);
-    }
-
-    /// Records a prefetch.
-    #[inline]
-    pub fn record_prefetch(&self, count: usize, bytes: usize) {
-        self.record_prefetch_batch(count, count, 0, bytes, true);
-    }
-
     /// Records a prefetch hit.
     #[inline]
     pub fn record_prefetch_hit(&self) {
         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records an insert.
-    #[inline]
-    pub fn record_insert(&self, bytes: usize) {
-        self.record_cache_write(None, bytes, true);
     }
 
     /// Records a bloom filter negative lookup.
@@ -164,9 +133,7 @@ impl ReadCacheStats {
     /// Gets a snapshot of statistics.
     pub fn snapshot(&self) -> ReadCacheStatsSnapshot {
         ReadCacheStatsSnapshot {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
+            counters: self.counters.snapshot(),
             prefetches: self.prefetches.load(Ordering::Relaxed),
             prefetch_hits: self.prefetch_hits.load(Ordering::Relaxed),
             inserts: self.inserts.load(Ordering::Relaxed),
@@ -196,39 +163,10 @@ impl ReadCacheStats {
     }
 
     #[inline]
-    fn record_prefetch_batch(
-        &self,
-        count: usize,
-        new_entries: usize,
-        old_bytes: usize,
-        new_bytes: usize,
-        enable_stats: bool,
-    ) {
-        if enable_stats {
-            self.prefetches.fetch_add(count as u64, Ordering::Relaxed);
-            self.inserts.fetch_add(count as u64, Ordering::Relaxed);
-        }
-
-        if new_entries > 0 {
-            self.current_entries
-                .fetch_add(new_entries, Ordering::Relaxed);
-        }
-        self.replace_current_bytes(old_bytes, new_bytes);
-    }
-
-    #[inline]
     fn record_prefetch_events(&self, count: usize, enable_stats: bool) {
         if enable_stats {
             self.prefetches.fetch_add(count as u64, Ordering::Relaxed);
         }
-    }
-
-    #[inline]
-    fn record_cache_eviction(&self, bytes: usize, enable_stats: bool) {
-        if enable_stats {
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-        self.record_cache_removal(bytes);
     }
 
     #[inline]
@@ -256,9 +194,8 @@ impl ReadCacheStats {
 /// presence flag rather than by guessed values.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadCacheStatsSnapshot {
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
+    /// Lookups served, missed, and entries dropped for the byte budget.
+    pub counters: CacheCountersSnapshot,
     pub prefetches: u64,
     pub prefetch_hits: u64,
     pub inserts: u64,
@@ -272,37 +209,6 @@ pub struct ReadCacheStatsSnapshot {
     pub rejected_budget: u64,
     /// Pre-fetched values dropped because a fresher entry was already resident.
     pub prefetch_stale_skips: u64,
-}
-
-impl ReadCacheStatsSnapshot {
-    /// Calculates the hit rate.
-    pub fn hit_rate(&self) -> f64 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f64 / total as f64
-        }
-    }
-
-    /// Calculates the prefetch hit rate.
-    pub fn prefetch_hit_rate(&self) -> f64 {
-        if self.prefetches == 0 {
-            0.0
-        } else {
-            self.prefetch_hits as f64 / self.prefetches as f64
-        }
-    }
-
-    /// Calculates the bloom filter negative lookup rate.
-    pub fn bloom_filter_effectiveness(&self) -> f64 {
-        let checks = self.bloom_filter_checks;
-        if checks == 0 {
-            0.0
-        } else {
-            self.bloom_filter_negatives as f64 / checks as f64
-        }
-    }
 }
 
 /// Configuration for the read cache.
@@ -343,49 +249,6 @@ impl Default for ReadCacheConfig {
             enable_bloom_filter: true,
             bloom_filter_capacity: 100_000,
             bloom_filter_fpr: 0.01,
-        }
-    }
-}
-
-impl ReadCacheConfig {
-    /// Creates configuration for high memory usage.
-    pub fn high_memory() -> Self {
-        Self {
-            max_entries: 100000,
-            max_bytes: 512 * 1024 * 1024, // 512MB
-            enable_prefetch: true,
-            prefetch_count: 20,
-            prefetch_threshold: 2,
-            ttl: None,
-            enable_stats: true,
-            enable_bloom_filter: true,
-            bloom_filter_capacity: 200_000,
-            bloom_filter_fpr: 0.01,
-        }
-    }
-
-    /// Creates configuration for low memory usage.
-    pub fn low_memory() -> Self {
-        Self {
-            max_entries: 1000,
-            max_bytes: 8 * 1024 * 1024, // 8MB
-            enable_prefetch: false,
-            prefetch_count: 5,
-            prefetch_threshold: 5,
-            ttl: Some(Duration::from_secs(60)),
-            enable_stats: true,
-            enable_bloom_filter: true,
-            bloom_filter_capacity: 10_000,
-            bloom_filter_fpr: 0.05, // Higher FPR acceptable with low memory
-        }
-    }
-
-    /// Creates configuration with pre-fetching disabled.
-    pub fn no_prefetch() -> Self {
-        Self {
-            enable_prefetch: false,
-            prefetch_count: 0,
-            ..Default::default()
         }
     }
 }
@@ -440,29 +303,10 @@ where
         Self::new(ReadCacheConfig::default())
     }
 
-    /// Check if a key might exist using the bloom filter.
-    /// Returns false if the key is definitely not in the cache.
-    /// Returns true if the key might be in the cache (or bloom filter is disabled).
+    /// Checks the bloom filter for a negative lookup without updating stats,
+    /// so callers can reject a missing key before acquiring the data lock.
     #[inline]
-    pub fn might_contain(&self, key: &K) -> bool {
-        if let Some(ref bloom) = self.bloom_filter {
-            if self.config.enable_stats {
-                self.stats.record_bloom_check();
-            }
-            let might_contain = bloom.might_contain_hash(key.hash_for_bloom());
-            if !might_contain && self.config.enable_stats {
-                self.stats.record_bloom_negative();
-            }
-            might_contain
-        } else {
-            true // Without bloom filter, assume it might exist
-        }
-    }
-
-    /// Check bloom filter for negative lookup without updating stats.
-    /// Used for fast path checks before acquiring locks.
-    #[inline]
-    pub fn fast_bloom_check(&self, key: &K) -> bool {
+    fn fast_bloom_check(&self, key: &K) -> bool {
         self.bloom_filter
             .as_ref()
             .is_none_or(|b| b.might_contain_hash(key.hash_for_bloom()))
@@ -479,7 +323,7 @@ where
         if !bloom_check {
             if self.config.enable_stats {
                 self.stats.record_bloom_negative();
-                self.stats.record_miss();
+                self.stats.counters.record_miss();
             }
             return None;
         }
@@ -493,11 +337,10 @@ where
             {
                 // Entry expired
                 let entry = data.pop(key).expect("peeked cache entry must exist");
-                self.stats
-                    .record_cache_eviction(entry.size_bytes, self.config.enable_stats);
+                self.record_eviction(entry.size_bytes);
 
                 if self.config.enable_stats {
-                    self.stats.record_miss();
+                    self.stats.counters.record_miss();
                 }
                 return None;
             }
@@ -509,14 +352,14 @@ where
             let value = entry.value.clone();
 
             if self.config.enable_stats {
-                self.stats.record_hit();
+                self.stats.counters.record_hit();
             }
 
             trace!(target: "neo", "cache hit");
             Some(value)
         } else {
             if self.config.enable_stats {
-                self.stats.record_miss();
+                self.stats.counters.record_miss();
             }
 
             trace!(target: "neo", "cache miss");
@@ -820,11 +663,19 @@ where
         false
     }
 
+    /// Counts one dropped entry of `bytes` when statistics are enabled.
+    #[inline]
+    fn record_eviction(&self, bytes: usize) {
+        if self.config.enable_stats {
+            self.stats.counters.record_eviction();
+        }
+        self.stats.record_cache_removal(bytes);
+    }
+
     /// Evicts the least recently used entry.
     fn evict_lru(&self, data: &mut LruCache<K, CacheEntry<V>>) -> bool {
         if let Some((_key, entry)) = data.pop_lru() {
-            self.stats
-                .record_cache_eviction(entry.size_bytes, self.config.enable_stats);
+            self.record_eviction(entry.size_bytes);
 
             trace!(target: "neo", "cache eviction");
             true
@@ -852,8 +703,7 @@ where
                 false
             }
             Some((_key, evicted_entry)) => {
-                self.stats
-                    .record_cache_eviction(evicted_entry.size_bytes, self.config.enable_stats);
+                self.record_eviction(evicted_entry.size_bytes);
                 self.stats
                     .record_cache_write(None, new_size_bytes, self.config.enable_stats);
                 trace!(target: "neo", "cache eviction");

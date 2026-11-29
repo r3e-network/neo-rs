@@ -19,6 +19,7 @@
 
 use crate::error::{CoreError as Error, CoreResult as Result};
 use dashmap::DashMap;
+use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use neo_vm::Script;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -37,35 +38,18 @@ const CONTRACT_SCRIPT_CACHE_DISABLE_ENV: &str = "NEO_RS_DISABLE_CONTRACT_SCRIPT_
 /// Observation-only counters for the parsed script cache.
 #[derive(Debug, Default)]
 pub struct ContractScriptCacheStats {
-    hits: AtomicU64,
-    misses: AtomicU64,
+    counters: CacheCounters,
     coalesced_waits: AtomicU64,
-    evictions: AtomicU64,
     parses: AtomicU64,
     parse_nanos: AtomicU64,
 }
 
 impl ContractScriptCacheStats {
-    #[inline]
-    fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// A lookup that found the script published by another thread while it
     /// waited on that script's single-flight gate.
     #[inline]
     fn record_coalesced(&self) {
         self.coalesced_waits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_eviction(&self) {
-        self.evictions.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -83,14 +67,10 @@ impl ContractScriptCacheStats {
 /// presence flag rather than by guessed values.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContractScriptCacheStatsSnapshot {
-    /// Lookups served without parsing.
-    pub hits: u64,
-    /// Lookups that had to consult the parse path, including coalesced waits.
-    pub misses: u64,
+    /// Lookups served, missed, and entries dropped for the entry or byte bound.
+    pub counters: CacheCountersSnapshot,
     /// Lookups that waited on another thread's parse and then found it published.
     pub coalesced_waits: u64,
-    /// Entries dropped to honour the entry or byte budget.
-    pub evictions: u64,
     /// Scripts actually parsed by this process.
     pub parses: u64,
     /// Accumulated parse cost of `parses`.
@@ -108,12 +88,7 @@ pub struct ContractScriptCacheStatsSnapshot {
 impl ContractScriptCacheStatsSnapshot {
     /// Fraction of lookups served from the cache.
     pub fn hit_rate(&self) -> f64 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f64 / total as f64
-        }
+        self.counters.hit_rate()
     }
 
     /// Average parse cost across all scripts parsed by this process.
@@ -169,11 +144,11 @@ impl ParsedContractScriptCache {
         byte_budget: usize,
     ) -> Result<Script> {
         if let Some(script) = self.scripts.get(script_bytes) {
-            self.stats.record_hit();
+            self.stats.counters.record_hit();
             return Ok(script.clone());
         }
 
-        self.stats.record_miss();
+        self.stats.counters.record_miss();
 
         // An individually oversized script still executes normally. Bypass the
         // cache before eviction so it cannot flush every useful hot contract.
@@ -263,17 +238,15 @@ impl ParsedContractScriptCache {
                     Ordering::Relaxed,
                     |current| Some(current.saturating_sub(removed)),
                 );
-                self.stats.record_eviction();
+                self.stats.counters.record_eviction();
             }
         }
     }
 
     fn snapshot(&self) -> ContractScriptCacheStatsSnapshot {
         ContractScriptCacheStatsSnapshot {
-            hits: self.stats.hits.load(Ordering::Relaxed),
-            misses: self.stats.misses.load(Ordering::Relaxed),
+            counters: self.stats.counters.snapshot(),
             coalesced_waits: self.stats.coalesced_waits.load(Ordering::Relaxed),
-            evictions: self.stats.evictions.load(Ordering::Relaxed),
             parses: self.stats.parses.load(Ordering::Relaxed),
             parse_nanos: self.stats.parse_nanos.load(Ordering::Relaxed),
             retained_entries: self.scripts.len(),
@@ -285,8 +258,7 @@ impl ParsedContractScriptCache {
 }
 
 fn cache_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os(CONTRACT_SCRIPT_CACHE_DISABLE_ENV).is_none())
+    !neo_primitives::process_switch!(CONTRACT_SCRIPT_CACHE_DISABLE_ENV)
 }
 
 /// The single process-wide script cache instance.
@@ -346,8 +318,8 @@ mod tests {
             &second.get_instruction(0).unwrap()
         ));
         let snapshot = cache.snapshot();
-        assert_eq!(snapshot.hits, 1);
-        assert_eq!(snapshot.misses, 1);
+        assert_eq!(snapshot.counters.hits, 1);
+        assert_eq!(snapshot.counters.misses, 1);
         assert_eq!(snapshot.parses, 1);
     }
 
@@ -377,7 +349,7 @@ mod tests {
 
         let snapshot = cache.snapshot();
         assert_eq!(snapshot.retained_entries, CONTRACT_SCRIPT_CACHE_CAPACITY);
-        assert_eq!(snapshot.evictions, 1);
+        assert_eq!(snapshot.counters.evictions, 1);
         assert!(cache.scripts.get(oldest.as_slice()).is_none());
         assert!(
             cache
@@ -447,7 +419,10 @@ mod tests {
             "thundering herd must parse exactly once"
         );
         assert_eq!(snapshot.retained_entries, 1);
-        assert_eq!(snapshot.hits + snapshot.coalesced_waits, THREADS as u64 - 1);
+        assert_eq!(
+            snapshot.counters.hits + snapshot.coalesced_waits,
+            THREADS as u64 - 1
+        );
     }
 
     #[test]
@@ -480,7 +455,7 @@ mod tests {
         let snapshot = cache.snapshot();
         assert_eq!(snapshot.parses, THREADS as u64);
         assert_eq!(snapshot.retained_entries, THREADS);
-        assert_eq!(snapshot.evictions, 0);
+        assert_eq!(snapshot.counters.evictions, 0);
     }
 
     #[test]
@@ -493,6 +468,6 @@ mod tests {
         let snapshot = cache.snapshot();
         assert!(snapshot.retained_bytes <= snapshot.max_bytes);
         assert!(snapshot.retained_entries >= 1);
-        assert!(snapshot.evictions >= 1);
+        assert!(snapshot.counters.evictions >= 1);
     }
 }

@@ -8,6 +8,7 @@
 use super::GasToken;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::{FungibleToken, NativeMethod};
+use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 impl GasToken {
@@ -19,7 +20,10 @@ impl GasToken {
         vec!["NEP-17".to_string()]
     }
 
-    pub(super) fn event_descriptors() -> Vec<ContractEventDescriptor> {
+    pub(super) fn event_descriptors(
+        _settings: &ProtocolSettings,
+        _block_height: u32,
+    ) -> Vec<ContractEventDescriptor> {
         vec![event_descriptor!(
             "Transfer",
             ["from" => Hash160, "to" => Hash160, "amount" => Integer]

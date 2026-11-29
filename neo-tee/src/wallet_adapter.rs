@@ -2,22 +2,15 @@
 
 use crate::runtime::TeeRuntime;
 use crate::{SealedKey, TeeError, TeeWallet as EnclaveWallet};
-use neo_crypto::{ECCurve, ECPoint};
-use neo_primitives::ContractParameterType;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::transaction::Transaction;
-use neo_protocol::witness::Witness;
 use neo_smart_contract::contract::Contract;
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use neo_wallets::signing::witness_from_signature;
 
 pub struct TeeWalletAdapter {
     name: String,
@@ -25,8 +18,7 @@ pub struct TeeWalletAdapter {
     wallet: Arc<EnclaveWallet>,
     protocol_settings: Arc<ProtocolSettings>,
     version: Version,
-    accounts: Arc<RwLock<HashMap<UInt160, Arc<TeeWalletAccount>>>>,
-    default_account: RwLock<Option<UInt160>>,
+    accounts: AccountIndex<TeeBackend>,
 }
 
 impl TeeWalletAdapter {
@@ -61,15 +53,8 @@ impl TeeWalletAdapter {
         let default_hash = script_hash_to_uint160(&default_hash_bytes)?;
         let mut accounts = HashMap::with_capacity(keys.len());
         for key in keys.drain(..) {
-            let account_hash = script_hash_to_uint160(&key.script_hash)?;
-            let is_default = account_hash == default_hash;
-            let account = Arc::new(TeeWalletAccount::from_sealed_key(
-                Arc::clone(&wallet),
-                Arc::clone(&settings),
-                key,
-                is_default,
-            )?);
-            accounts.insert(account_hash, account);
+            let account = Arc::new(key_account(&wallet, &settings, key)?);
+            accounts.insert(account.script_hash(), account);
         }
 
         let wallet_name = wallet_path
@@ -84,50 +69,10 @@ impl TeeWalletAdapter {
             wallet,
             protocol_settings: settings,
             version: Version::new(1, 0, 0),
-            accounts: Arc::new(RwLock::new(accounts)),
-            default_account: RwLock::new(Some(default_hash)),
+            accounts: AccountIndex::new(accounts, default_hash),
         })
     }
 
-    fn account_for_hash(&self, script_hash: &UInt160) -> WalletResult<Arc<TeeWalletAccount>> {
-        self.accounts
-            .read()
-            .get(script_hash)
-            .cloned()
-            .ok_or(WalletError::AccountNotFound(*script_hash))
-    }
-
-    fn update_default_account(&self, new_default: Option<UInt160>) {
-        *self.default_account.write() = new_default;
-        let accounts = self.accounts.read();
-        for (hash, account) in accounts.iter() {
-            account.set_default_flag(new_default.is_some_and(|default| default == *hash));
-        }
-    }
-
-    fn insert_or_update_account(
-        &self,
-        sealed_key: SealedKey,
-        is_default: bool,
-    ) -> WalletResult<Arc<TeeWalletAccount>> {
-        let account_hash = script_hash_to_uint160(&sealed_key.script_hash)?;
-        let account = Arc::new(TeeWalletAccount::from_sealed_key(
-            Arc::clone(&self.wallet),
-            Arc::clone(&self.protocol_settings),
-            sealed_key,
-            is_default,
-        )?);
-        self.accounts
-            .write()
-            .insert(account_hash, Arc::clone(&account));
-        if is_default {
-            self.update_default_account(Some(account_hash));
-        }
-        Ok(account)
-    }
-}
-
-impl TeeWalletAdapter {
     /// Signs every signer of the transaction for which this wallet holds an
     /// account, attaching the corresponding witnesses.
     ///
@@ -135,20 +80,24 @@ impl TeeWalletAdapter {
     /// exposed as an inherent convenience method for node-side callers that
     /// previously used the async wallet interface.
     pub fn sign_transaction(&self, transaction: &mut Transaction) -> WalletResult<()> {
-        let signer_hashes: Vec<UInt160> = transaction
-            .signers()
-            .iter()
-            .map(|signer| signer.account)
-            .collect();
+        self.accounts.sign_transaction(transaction)
+    }
 
-        for hash in signer_hashes {
-            if let Ok(account) = self.account_for_hash(&hash) {
-                let witness = account.sign_transaction(transaction)?;
-                transaction.add_witness(witness);
-            }
-        }
-
-        Ok(())
+    /// Indexes an enclave key as a wallet account, making it the default when
+    /// `make_default` is set.
+    fn index_key(
+        &self,
+        sealed_key: SealedKey,
+        make_default: bool,
+    ) -> WalletResult<Arc<dyn WalletAccount>> {
+        let account = Arc::new(key_account(
+            &self.wallet,
+            &self.protocol_settings,
+            sealed_key,
+        )?);
+        self.accounts
+            .insert(account.script_hash(), Arc::clone(&account), make_default);
+        Ok(account)
     }
 }
 
@@ -172,7 +121,7 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn contains(&self, script_hash: &UInt160) -> bool {
-        self.accounts.read().contains_key(script_hash)
+        self.accounts.contains(script_hash)
     }
 
     fn create_account(&self, private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -180,15 +129,14 @@ impl Wallet for TeeWalletAdapter {
             .wallet
             .import_key(private_key, None)
             .map_err(map_tee_error)?;
-        let is_default = self.default_account.read().is_none();
+        let is_default = self.accounts.default_hash().is_none();
         if is_default {
             self.wallet
                 .set_default_account(&sealed.script_hash)
                 .map_err(map_tee_error)?;
         }
 
-        let account = self.insert_or_update_account(sealed, is_default)?;
-        Ok(account as Arc<dyn WalletAccount>)
+        self.index_key(sealed, is_default)
     }
 
     fn create_account_with_contract(
@@ -221,7 +169,7 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
-        if !self.contains(script_hash) {
+        if !self.accounts.contains(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
 
@@ -229,20 +177,14 @@ impl Wallet for TeeWalletAdapter {
         self.wallet
             .delete_key(&script_hash_bytes)
             .map_err(map_tee_error)?;
-        self.accounts.write().remove(script_hash);
-
-        let current_default = *self.default_account.read();
-        if current_default == Some(*script_hash) {
-            let next_default = self.accounts.read().keys().next().copied();
+        if self.accounts.remove(script_hash) {
+            let next_default = self.accounts.first_account_hash();
             if let Some(hash) = next_default {
-                let hash_bytes = uint160_to_script_hash_bytes(&hash);
                 self.wallet
-                    .set_default_account(&hash_bytes)
+                    .set_default_account(&uint160_to_script_hash_bytes(&hash))
                     .map_err(map_tee_error)?;
-                self.update_default_account(Some(hash));
-            } else {
-                self.update_default_account(None);
             }
+            self.accounts.mark_default(next_default);
         }
 
         Ok(true)
@@ -255,20 +197,11 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
-        self.accounts
-            .read()
-            .get(script_hash)
-            .cloned()
-            .map(|account| account as Arc<dyn WalletAccount>)
+        self.accounts.get_account(script_hash)
     }
 
     fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
-        self.accounts
-            .read()
-            .values()
-            .cloned()
-            .map(|account| account as Arc<dyn WalletAccount>)
-            .collect()
+        self.accounts.get_accounts()
     }
 
     fn import_wif(&self, wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -284,8 +217,7 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
-        let account = self.account_for_hash(script_hash)?;
-        account.sign_data(data)
+        self.accounts.sign(data, script_hash)
     }
 
     fn unlock(&self, _password: &str) -> WalletResult<bool> {
@@ -306,16 +238,11 @@ impl Wallet for TeeWalletAdapter {
     }
 
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
-        let hash = (*self.default_account.read())?;
-        self.accounts
-            .read()
-            .get(&hash)
-            .cloned()
-            .map(|account| account as Arc<dyn WalletAccount>)
+        self.accounts.get_default_account()
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
-        if !self.accounts.read().contains_key(script_hash) {
+        if !self.accounts.contains(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
 
@@ -323,50 +250,19 @@ impl Wallet for TeeWalletAdapter {
         self.wallet
             .set_default_account(&hash_bytes)
             .map_err(map_tee_error)?;
-        self.update_default_account(Some(*script_hash));
-        Ok(())
+        self.accounts.set_default(script_hash)
     }
 }
 
-pub struct TeeWalletAccount {
-    script_hash: UInt160,
+/// The enclave key behind an [`ExternalKeyAccount`].
+struct TeeBackend {
     script_hash_bytes: [u8; 20],
-    label: Option<String>,
-    is_default: AtomicBool,
-    contract: Contract,
     wallet: Arc<EnclaveWallet>,
-    protocol_settings: Arc<ProtocolSettings>,
 }
 
-impl TeeWalletAccount {
-    fn from_sealed_key(
-        wallet: Arc<EnclaveWallet>,
-        protocol_settings: Arc<ProtocolSettings>,
-        sealed_key: SealedKey,
-        is_default: bool,
-    ) -> WalletResult<Self> {
-        let script_hash = script_hash_to_uint160(&sealed_key.script_hash)?;
-        let contract = signature_contract_from_public_key(&sealed_key.public_key)?;
-
-        if contract.script_hash() != script_hash {
-            return Err(WalletError::Other(format!(
-                "Script hash mismatch for TEE key {script_hash}"
-            )));
-        }
-
-        Ok(Self {
-            script_hash,
-            script_hash_bytes: sealed_key.script_hash,
-            label: sealed_key.label,
-            is_default: AtomicBool::new(is_default),
-            contract,
-            wallet,
-            protocol_settings,
-        })
-    }
-
-    fn set_default_flag(&self, is_default: bool) {
-        self.is_default.store(is_default, Ordering::SeqCst);
+impl SigningBackend for TeeBackend {
+    fn kind(&self) -> &'static str {
+        "TEE"
     }
 
     fn sign_data(&self, data: &[u8]) -> WalletResult<Vec<u8>> {
@@ -384,96 +280,41 @@ impl TeeWalletAccount {
         Ok(signature)
     }
 
-    fn sign_transaction(&self, transaction: &Transaction) -> WalletResult<Witness> {
-        let sign_data = get_sign_data_vec(transaction, self.protocol_settings.network)
-            .map_err(|err| WalletError::SigningFailed(err.to_string()))?;
-        let signature = self.sign_data(&sign_data)?;
-        witness_from_signature(&signature, &self.contract.script)
-    }
-}
-
-impl WalletAccount for TeeWalletAccount {
-    fn script_hash(&self) -> UInt160 {
-        self.script_hash
-    }
-
-    fn address(&self) -> String {
-        neo_wallets::Helper::to_address(&self.script_hash, self.protocol_settings.address_version)
-    }
-
-    fn label(&self) -> Option<&str> {
-        self.label.as_deref()
-    }
-
-    fn set_label(&mut self, label: Option<String>) {
-        self.label = label;
-    }
-
-    fn is_default(&self) -> bool {
-        self.is_default.load(Ordering::SeqCst)
-    }
-
-    fn set_is_default(&mut self, is_default: bool) {
-        self.is_default.store(is_default, Ordering::SeqCst);
-    }
-
     fn is_locked(&self) -> bool {
         self.wallet.is_locked()
     }
 
-    fn has_key(&self) -> bool {
-        true
+    fn lock(&self) {
+        self.wallet.lock();
     }
 
-    fn get_key(&self) -> Option<KeyPair> {
-        None
-    }
-
-    fn contract(&self) -> Option<&Contract> {
-        Some(&self.contract)
-    }
-
-    fn set_contract(&mut self, contract: Option<Contract>) {
-        if let Some(contract) = contract {
-            self.script_hash = contract.script_hash();
-            self.script_hash_bytes = uint160_to_script_hash_bytes(&self.script_hash);
-            self.contract = contract;
-        }
-    }
-
-    fn protocol_settings(&self) -> &Arc<ProtocolSettings> {
-        &self.protocol_settings
-    }
-
-    fn unlock(&mut self, _password: &str) -> WalletResult<bool> {
+    fn unlock(&self, _password: &str) -> WalletResult<bool> {
         self.wallet.unlock().map_err(map_tee_error)?;
         Ok(true)
-    }
-
-    fn lock(&mut self) {
-        self.wallet.lock();
     }
 
     fn verify_password(&self, _password: &str) -> WalletResult<bool> {
         Ok(true)
     }
+}
 
-    fn export_wif(&self) -> WalletResult<String> {
-        Err(WalletError::Other(
-            "TEE accounts cannot export WIF".to_string(),
-        ))
-    }
-
-    fn export_nep2(&self, _password: &str) -> WalletResult<String> {
-        Err(WalletError::Other(
-            "TEE accounts cannot export NEP-2".to_string(),
-        ))
-    }
-
-    fn create_witness(&self, sign_data: &[u8]) -> WalletResult<Witness> {
-        let signature = self.sign_data(sign_data)?;
-        witness_from_signature(&signature, &self.contract.script)
-    }
+/// Wraps an enclave key as a single-signature wallet account.
+fn key_account(
+    wallet: &Arc<EnclaveWallet>,
+    settings: &Arc<ProtocolSettings>,
+    sealed_key: SealedKey,
+) -> WalletResult<ExternalKeyAccount<TeeBackend>> {
+    let backend = TeeBackend {
+        script_hash_bytes: sealed_key.script_hash,
+        wallet: Arc::clone(wallet),
+    };
+    ExternalKeyAccount::new(
+        backend,
+        Arc::clone(settings),
+        sealed_key.label,
+        &sealed_key.public_key,
+        sealed_key.script_hash,
+    )
 }
 
 fn open_or_create_wallet(runtime: &TeeRuntime, wallet_path: &Path) -> WalletResult<EnclaveWallet> {
@@ -523,15 +364,6 @@ fn uint160_to_script_hash_bytes(script_hash: &UInt160) -> [u8; 20] {
     bytes
 }
 
-fn signature_contract_from_public_key(public_key: &[u8]) -> WalletResult<Contract> {
-    let point = ECPoint::new(ECCurve::Secp256r1, public_key.to_vec())
-        .map_err(|err| WalletError::SigningFailed(err.to_string()))?;
-    Ok(Contract::create(
-        vec![ContractParameterType::Signature],
-        Contract::create_signature_redeem_script(point),
-    ))
-}
-
 fn map_tee_error(err: TeeError) -> WalletError {
     match err {
         TeeError::Other(message) if message.contains("Wallet is locked") => {
@@ -546,6 +378,7 @@ mod tests {
     use super::*;
     use neo_crypto::{Crypto, Secp256r1Crypto};
     use neo_primitives::WitnessScope;
+    use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;
     use neo_smart_contract::helper::Helper as ContractHelper;
     use neo_vm::OpCode;

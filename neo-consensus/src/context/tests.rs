@@ -1,14 +1,5 @@
 use super::*;
-
-fn create_test_validators(count: usize) -> Vec<ValidatorInfo> {
-    (0..count)
-        .map(|i| ValidatorInfo {
-            index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
-            script_hash: UInt160::zero(),
-        })
-        .collect()
-}
+use crate::test_support::create_test_validators;
 
 fn message_hash(index: u32) -> UInt256 {
     let mut hash_bytes = [0u8; 32];
@@ -436,7 +427,7 @@ fn test_save_atomic_write() {
     ctx.save(&temp_path).expect("Failed to save");
 
     // Verify the temp file is cleaned up
-    let temp_tmp_path = temp_path.with_extension("tmp");
+    let temp_tmp_path = std::path::PathBuf::from(format!("{}.tmp", temp_path.display()));
     assert!(!temp_tmp_path.exists(), "Temp file should be cleaned up");
 
     // Verify the final file exists
@@ -928,7 +919,7 @@ fn durable_recovery_write_failure_is_reported() {
     );
 
     let _ = std::fs::remove_dir_all(&path);
-    let _ = std::fs::remove_file(path.with_extension("tmp"));
+    let _ = std::fs::remove_file(std::format!("{}.tmp", path.display()));
 }
 
 #[test]

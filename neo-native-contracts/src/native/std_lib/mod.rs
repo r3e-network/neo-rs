@@ -5,8 +5,6 @@
 
 use super::{NativeContract, NativeMethod};
 use neo_primitives::UInt160;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::error::CoreResult as Result;
 use neo_smart_contract::impl_native_contract;
 
 mod encoding;
@@ -35,16 +33,6 @@ impl StdLib {
             StdLib,
             "0xacce6fd80d44e1796aa0c2c625e9e4e0ce39efc0"
         )
-    }
-
-    /// Invokes a method on the StdLib contract.
-    pub fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
     }
 }
 

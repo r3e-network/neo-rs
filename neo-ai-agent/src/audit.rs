@@ -1,11 +1,10 @@
-use crate::store_files::{
-    StoreFileError, discover_generations, generation_path, hash_json_value, null_device_file,
-    unix_time_ms, valid_hash,
+use crate::chain_journal::{
+    ChainJournal, ChainedRecord, DEFAULT_ROTATE_GENERATIONS, DEFAULT_ROTATE_MAX_BYTES,
+    DEFAULT_ROTATE_MAX_ENTRIES, GENESIS_HASH, RotationPolicy,
 };
+use crate::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -13,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const AUDIT_SCHEMA_VERSION: u16 = 1;
-const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +62,33 @@ pub struct AuditEvent {
     pub event_hash: String,
 }
 
+impl AuditEvent {
+    /// Chains `input` to `previous_hash` at `sequence` and seals it with its hash.
+    fn from_input(
+        input: AuditInput,
+        sequence: u64,
+        previous_hash: String,
+    ) -> Result<Self, AuditError> {
+        let mut event = Self {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            sequence,
+            timestamp_unix_ms: input.timestamp_unix_ms,
+            kind: input.kind,
+            observed_height: input.observed_height,
+            evidence_refs: input.evidence_refs,
+            evidence_hashes: input.evidence_hashes,
+            action: input.action,
+            target_hash: input.target_hash,
+            rule_version: input.rule_version,
+            outcome_code: input.outcome_code,
+            previous_hash,
+            event_hash: String::new(),
+        };
+        event.set_hash(event.compute_hash()?);
+        Ok(event)
+    }
+}
+
 #[async_trait]
 pub trait AuditLog: Send + Sync {
     async fn append(&self, input: AuditInput) -> Result<AuditEvent, AuditError>;
@@ -82,26 +107,13 @@ impl AuditLog for MemoryAuditLog {
     async fn append(&self, input: AuditInput) -> Result<AuditEvent, AuditError> {
         validate_input(&input)?;
         let mut events = self.events.lock().map_err(|_| AuditError::Unavailable)?;
-        let sequence = events.len() as u64;
-        let previous_hash = events
-            .last()
-            .map_or_else(|| GENESIS_HASH.to_owned(), |event| event.event_hash.clone());
-        let mut event = AuditEvent {
-            schema_version: AUDIT_SCHEMA_VERSION,
-            sequence,
-            timestamp_unix_ms: input.timestamp_unix_ms,
-            kind: input.kind,
-            observed_height: input.observed_height,
-            evidence_refs: input.evidence_refs,
-            evidence_hashes: input.evidence_hashes,
-            action: input.action,
-            target_hash: input.target_hash,
-            rule_version: input.rule_version,
-            outcome_code: input.outcome_code,
-            previous_hash,
-            event_hash: String::new(),
-        };
-        event.event_hash = calculate_hash(&event)?;
+        let event = AuditEvent::from_input(
+            input,
+            events.len() as u64,
+            events
+                .last()
+                .map_or_else(|| GENESIS_HASH.to_owned(), |event| event.event_hash.clone()),
+        )?;
         events.push(event.clone());
         Ok(event)
     }
@@ -115,11 +127,11 @@ impl AuditLog for MemoryAuditLog {
 }
 
 /// Default rotation threshold in bytes for the active journal file (16 MiB).
-pub const AUDIT_ROTATE_DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const AUDIT_ROTATE_DEFAULT_MAX_BYTES: u64 = DEFAULT_ROTATE_MAX_BYTES;
 /// Default rotation threshold in events for the active journal file.
-pub const AUDIT_ROTATE_DEFAULT_MAX_EVENTS: u64 = 100_000;
+pub const AUDIT_ROTATE_DEFAULT_MAX_EVENTS: u64 = DEFAULT_ROTATE_MAX_ENTRIES;
 /// Default number of rotated generations retained on disk (`.1` is the most recent).
-pub const AUDIT_ROTATE_DEFAULT_GENERATIONS: u32 = 2;
+pub const AUDIT_ROTATE_DEFAULT_GENERATIONS: u32 = DEFAULT_ROTATE_GENERATIONS;
 /// Default number of most recent events retained in memory for [`AuditLog::snapshot`].
 pub const AUDIT_MEMORY_WINDOW_DEFAULT: usize = 10_000;
 
@@ -151,13 +163,11 @@ impl Default for FileAuditLogOptions {
 ///
 /// # Rotation, checkpoints, and bounded memory
 ///
-/// The journal rotates once the active file reaches the configured byte or event
-/// threshold (16 MiB or 100_000 events by default). On rotation the active file is
-/// renamed to `<path>.1` — up to `generations` (default 2) rotated copies are
-/// retained, where `.1` is the most recent — and the new active file begins with a
-/// *rotation checkpoint* event ([`AuditEventKind::RotationCheckpoint`]). The
-/// checkpoint's `previous_hash` carries the `event_hash` of the final event of the
-/// previous generation file, keeping the SHA-256 hash chain continuous across files.
+/// The journal is a rotated file with the layout described on
+/// [`crate::ActionStoreOptions`]; the new active file begins with a *rotation
+/// checkpoint* event ([`AuditEventKind::RotationCheckpoint`]) whose `previous_hash`
+/// carries the `event_hash` of the final event of the previous generation file,
+/// keeping the SHA-256 hash chain continuous across files.
 ///
 /// Opening the log verifies every retained generation in chronological order and
 /// fails closed on corruption: a tampered or truncated generation, or a checkpoint
@@ -176,19 +186,35 @@ pub struct FileAuditLog {
 
 #[derive(Debug)]
 struct FileAuditState {
-    path: PathBuf,
-    file: File,
-    options: FileAuditLogOptions,
-    /// Size of the active journal file in bytes.
-    file_bytes: u64,
-    /// Events in the active file, including its leading rotation checkpoint.
-    file_events: u64,
-    /// Global event count across all retained generations (checkpoints included).
-    total_events: u64,
-    /// `event_hash` of the most recent event, or the genesis hash when empty.
-    tail_hash: String,
+    journal: ChainJournal,
     /// Bounded window of the most recent events retained in memory.
-    window: VecDeque<AuditEvent>,
+    window: EventWindow,
+}
+
+/// The `capacity` most recent events, returned by [`AuditLog::snapshot`].
+#[derive(Debug)]
+struct EventWindow {
+    capacity: usize,
+    events: VecDeque<AuditEvent>,
+}
+
+impl EventWindow {
+    fn push(&mut self, event: AuditEvent) {
+        self.events.push_back(event);
+        if self.events.len() > self.capacity {
+            self.events.pop_front();
+        }
+    }
+}
+
+impl FileAuditLogOptions {
+    fn rotation_policy(&self) -> RotationPolicy {
+        RotationPolicy {
+            max_bytes: self.rotate_max_bytes,
+            max_entries: self.rotate_max_events,
+            generations: self.generations,
+        }
+    }
 }
 
 impl FileAuditLog {
@@ -208,95 +234,23 @@ impl FileAuditLog {
         path: impl AsRef<Path>,
         options: FileAuditLogOptions,
     ) -> Result<Self, AuditError> {
-        if options.generations == 0
-            || options.memory_window == 0
-            || options.rotate_max_bytes == 0
-            || options.rotate_max_events == 0
-        {
+        if options.memory_window == 0 {
             return Err(AuditError::InvalidOptions);
         }
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|_| AuditError::Unavailable)?;
-        }
-        // Chronological order: oldest retained generation first, active file last.
-        let mut files: Vec<PathBuf> = discover_generations(&path).into_iter().rev().collect();
-        let active_bytes = if path.exists() {
-            std::fs::metadata(&path)
-                .map_err(|_| AuditError::Unavailable)?
-                .len()
-        } else {
-            0
+        let mut window = EventWindow {
+            capacity: options.memory_window,
+            events: VecDeque::new(),
         };
-        if active_bytes > 0 {
-            files.push(path.clone());
-        }
-        let mut window: VecDeque<AuditEvent> = VecDeque::new();
-        let mut tail_hash = GENESIS_HASH.to_owned();
-        let mut total_events = 0u64;
-        let mut active_file_events = 0u64;
-        for (index, file_path) in files.iter().enumerate() {
-            let events = read_events(file_path)?;
-            if events.is_empty() {
-                // Retained generation files are never empty: they were fully synced
-                // before being rotated. An empty file indicates corruption.
-                return Err(AuditError::BrokenChain(total_events));
-            }
-            if index + 1 == files.len() && active_bytes > 0 {
-                active_file_events = events.len() as u64;
-            }
-            for (position, event) in events.iter().enumerate() {
-                if event.schema_version != AUDIT_SCHEMA_VERSION {
-                    return Err(AuditError::UnsupportedVersion(event.schema_version));
-                }
-                if position == 0 && index > 0 && event.kind != AuditEventKind::RotationCheckpoint {
-                    // Chain discontinuity: a rotated file must open with a checkpoint.
-                    return Err(AuditError::BrokenChain(event.sequence));
-                }
-                // The oldest retained file may anchor on a checkpoint whose
-                // predecessor was pruned by retention; its link cannot be re-verified.
-                let anchored =
-                    position == 0 && index == 0 && event.kind == AuditEventKind::RotationCheckpoint;
-                if !anchored && (event.sequence != total_events || event.previous_hash != tail_hash)
-                {
-                    return Err(AuditError::BrokenChain(event.sequence));
-                }
-                if calculate_hash(event)? != event.event_hash {
-                    return Err(AuditError::BrokenChain(event.sequence));
-                }
-                tail_hash.clone_from(&event.event_hash);
-                total_events = event.sequence + 1;
-                window.push_back(event.clone());
-                if window.len() > options.memory_window {
-                    window.pop_front();
-                }
-            }
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|_| AuditError::Unavailable)?;
-        let mut state = FileAuditState {
-            path,
-            file,
-            options,
-            file_bytes: active_bytes,
-            file_events: active_file_events,
-            total_events,
-            tail_hash,
-            window,
-        };
-        if active_bytes == 0 && !files.is_empty() {
-            // A rotation was interrupted between the rename and the checkpoint
-            // write: re-create the active file with the linking checkpoint.
-            write_rotation_checkpoint(&mut state)?;
-        }
+        let journal = ChainJournal::open::<AuditEvent, _>(
+            path.as_ref(),
+            options.rotation_policy(),
+            |event, _| {
+                window.push(event.clone());
+                Ok(())
+            },
+        )?;
         Ok(Self {
-            state: Mutex::new(state),
+            state: Mutex::new(FileAuditState { journal, window }),
         })
     }
 }
@@ -306,45 +260,14 @@ impl AuditLog for FileAuditLog {
     async fn append(&self, input: AuditInput) -> Result<AuditEvent, AuditError> {
         validate_input(&input)?;
         let mut state = self.state.lock().map_err(|_| AuditError::Unavailable)?;
-        if state.file_events > 0
-            && (state.file_events >= state.options.rotate_max_events
-                || state.file_bytes >= state.options.rotate_max_bytes)
-        {
-            rotate(&mut state)?;
-        }
-        let sequence = state.total_events;
-        let previous_hash = state.tail_hash.clone();
-        let mut event = AuditEvent {
-            schema_version: AUDIT_SCHEMA_VERSION,
-            sequence,
-            timestamp_unix_ms: input.timestamp_unix_ms,
-            kind: input.kind,
-            observed_height: input.observed_height,
-            evidence_refs: input.evidence_refs,
-            evidence_hashes: input.evidence_hashes,
-            action: input.action,
-            target_hash: input.target_hash,
-            rule_version: input.rule_version,
-            outcome_code: input.outcome_code,
-            previous_hash,
-            event_hash: String::new(),
-        };
-        event.event_hash = calculate_hash(&event)?;
-        let encoded = serde_json::to_vec(&event).map_err(|_| AuditError::Serialization)?;
-        state
-            .file
-            .write_all(&encoded)
-            .and_then(|()| state.file.write_all(b"\n"))
-            .and_then(|()| state.file.sync_data())
-            .map_err(|_| AuditError::Unavailable)?;
-        state.file_bytes += encoded.len() as u64 + 1;
-        state.file_events += 1;
-        state.total_events = sequence + 1;
-        state.tail_hash.clone_from(&event.event_hash);
-        state.window.push_back(event.clone());
-        if state.window.len() > state.options.memory_window {
-            state.window.pop_front();
-        }
+        state.journal.rotate_if_full::<AuditEvent>()?;
+        let mut event = AuditEvent::from_input(
+            input,
+            state.journal.next_sequence(),
+            state.journal.tail_hash().to_owned(),
+        )?;
+        state.journal.append(&mut event)?;
+        state.window.push(event.clone());
         Ok(event)
     }
 
@@ -359,101 +282,98 @@ impl AuditLog for FileAuditLog {
     async fn snapshot(&self) -> Result<Vec<AuditEvent>, AuditError> {
         self.state
             .lock()
-            .map(|state| state.window.iter().cloned().collect())
+            .map(|state| state.window.events.iter().cloned().collect())
             .map_err(|_| AuditError::Unavailable)
     }
 }
 
-/// Rotates the active file to `<path>.1` and re-creates it with a linking checkpoint.
-fn rotate(state: &mut FileAuditState) -> Result<(), AuditError> {
-    state.file.sync_all().map_err(|_| AuditError::Unavailable)?;
-    // Close the active handle so the rename is portable across platforms.
-    let closed = std::mem::replace(&mut state.file, null_device_file::<AuditError>()?);
-    drop(closed);
-    // Drop generations beyond the retention count (e.g. after the policy shrank).
-    let mut stale = state.options.generations + 1;
-    loop {
-        let candidate = generation_path(&state.path, stale);
-        if !candidate.exists() {
-            break;
-        }
-        std::fs::remove_file(&candidate).map_err(|_| AuditError::Unavailable)?;
-        stale += 1;
-    }
-    // Drop the oldest retained generation and shift the remaining ones down.
-    let oldest = generation_path(&state.path, state.options.generations);
-    if oldest.exists() {
-        std::fs::remove_file(&oldest).map_err(|_| AuditError::Unavailable)?;
-    }
-    for generation in (2..=state.options.generations).rev() {
-        let from = generation_path(&state.path, generation - 1);
-        if from.exists() {
-            std::fs::rename(&from, generation_path(&state.path, generation))
-                .map_err(|_| AuditError::Unavailable)?;
-        }
-    }
-    std::fs::rename(&state.path, generation_path(&state.path, 1))
-        .map_err(|_| AuditError::Unavailable)?;
-    state.file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&state.path)
-        .map_err(|_| AuditError::Unavailable)?;
-    state.file_bytes = 0;
-    state.file_events = 0;
-    write_rotation_checkpoint(state)
-}
+impl ChainedRecord for AuditEvent {
+    type Error = AuditError;
 
-/// Appends the checkpoint that links a fresh active file to the retained tail.
-///
-/// Checkpoints are internally generated (they do not pass input validation) and are
-/// regular chain events: they consume a sequence number and their `previous_hash`
-/// carries — hash-protected — the previous generation's final `event_hash`.
-fn write_rotation_checkpoint(state: &mut FileAuditState) -> Result<(), AuditError> {
-    let mut event = AuditEvent {
-        schema_version: AUDIT_SCHEMA_VERSION,
-        sequence: state.total_events,
-        timestamp_unix_ms: unix_time_ms(),
-        kind: AuditEventKind::RotationCheckpoint,
-        observed_height: 0,
-        evidence_refs: Vec::new(),
-        evidence_hashes: Vec::new(),
-        action: None,
-        target_hash: None,
-        rule_version: None,
-        outcome_code: "rotation_checkpoint".to_owned(),
-        previous_hash: state.tail_hash.clone(),
-        event_hash: String::new(),
-    };
-    event.event_hash = calculate_hash(&event)?;
-    let encoded = serde_json::to_vec(&event).map_err(|_| AuditError::Serialization)?;
-    state
-        .file
-        .write_all(&encoded)
-        .and_then(|()| state.file.write_all(b"\n"))
-        .and_then(|()| state.file.sync_data())
-        .map_err(|_| AuditError::Unavailable)?;
-    state.file_bytes = encoded.len() as u64 + 1;
-    state.file_events = 1;
-    state.total_events = event.sequence + 1;
-    state.tail_hash.clone_from(&event.event_hash);
-    state.window.push_back(event);
-    if state.window.len() > state.options.memory_window {
-        state.window.pop_front();
-    }
-    Ok(())
-}
+    const SCHEMA_VERSION: u16 = AUDIT_SCHEMA_VERSION;
 
-fn read_events(path: &Path) -> Result<Vec<AuditEvent>, AuditError> {
-    let reader = BufReader::new(File::open(path).map_err(|_| AuditError::Unavailable)?);
-    let mut events = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|_| AuditError::Unavailable)?;
-        if !line.trim().is_empty() {
-            events.push(serde_json::from_str(&line).map_err(|_| AuditError::Serialization)?);
-        }
+    fn schema_version(&self) -> u16 {
+        self.schema_version
     }
-    Ok(events)
+
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    fn previous_hash(&self) -> &str {
+        &self.previous_hash
+    }
+
+    fn hash(&self) -> &str {
+        &self.event_hash
+    }
+
+    fn set_hash(&mut self, hash: String) {
+        self.event_hash = hash;
+    }
+
+    fn compute_hash(&self) -> Result<String, AuditError> {
+        #[derive(Serialize)]
+        struct HashMaterial<'a> {
+            schema_version: u16,
+            sequence: u64,
+            timestamp_unix_ms: u64,
+            kind: AuditEventKind,
+            observed_height: u32,
+            evidence_refs: &'a [String],
+            evidence_hashes: &'a [String],
+            action: &'a Option<String>,
+            target_hash: &'a Option<String>,
+            rule_version: &'a Option<String>,
+            outcome_code: &'a str,
+            previous_hash: &'a str,
+        }
+
+        hash_json_value(&HashMaterial {
+            schema_version: self.schema_version,
+            sequence: self.sequence,
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            kind: self.kind,
+            observed_height: self.observed_height,
+            evidence_refs: &self.evidence_refs,
+            evidence_hashes: &self.evidence_hashes,
+            action: &self.action,
+            target_hash: &self.target_hash,
+            rule_version: &self.rule_version,
+            outcome_code: &self.outcome_code,
+            previous_hash: &self.previous_hash,
+        })
+    }
+
+    /// Checkpoints are internally generated (they do not pass input validation)
+    /// and are regular chain events: they consume a sequence number and their
+    /// `previous_hash` carries — hash-protected — the previous generation's final
+    /// `event_hash`.
+    fn rotation_checkpoint(sequence: u64, tail_hash: &str) -> Result<Self, AuditError> {
+        Ok(Self {
+            schema_version: Self::SCHEMA_VERSION,
+            sequence,
+            timestamp_unix_ms: unix_time_ms(),
+            kind: AuditEventKind::RotationCheckpoint,
+            observed_height: 0,
+            evidence_refs: Vec::new(),
+            evidence_hashes: Vec::new(),
+            action: None,
+            target_hash: None,
+            rule_version: None,
+            outcome_code: "rotation_checkpoint".to_owned(),
+            previous_hash: tail_hash.to_owned(),
+            event_hash: String::new(),
+        })
+    }
+
+    fn carried_tail_hash(&self) -> Option<&str> {
+        (self.kind == AuditEventKind::RotationCheckpoint).then_some(self.previous_hash.as_str())
+    }
+
+    fn carries_payload(&self) -> bool {
+        self.kind != AuditEventKind::RotationCheckpoint
+    }
 }
 
 #[async_trait]
@@ -476,7 +396,7 @@ pub fn verify_audit_chain(events: &[AuditEvent]) -> Result<(), AuditError> {
         if event.sequence != expected_sequence as u64 || event.previous_hash != previous_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
-        if calculate_hash(event)? != event.event_hash {
+        if event.compute_hash()? != event.event_hash {
             return Err(AuditError::BrokenChain(event.sequence));
         }
         previous_hash = &event.event_hash;
@@ -515,40 +435,6 @@ fn validate_input(input: &AuditInput) -> Result<(), AuditError> {
     Ok(())
 }
 
-fn calculate_hash(event: &AuditEvent) -> Result<String, AuditError> {
-    #[derive(Serialize)]
-    struct HashMaterial<'a> {
-        schema_version: u16,
-        sequence: u64,
-        timestamp_unix_ms: u64,
-        kind: AuditEventKind,
-        observed_height: u32,
-        evidence_refs: &'a [String],
-        evidence_hashes: &'a [String],
-        action: &'a Option<String>,
-        target_hash: &'a Option<String>,
-        rule_version: &'a Option<String>,
-        outcome_code: &'a str,
-        previous_hash: &'a str,
-    }
-
-    let material = HashMaterial {
-        schema_version: event.schema_version,
-        sequence: event.sequence,
-        timestamp_unix_ms: event.timestamp_unix_ms,
-        kind: event.kind,
-        observed_height: event.observed_height,
-        evidence_refs: &event.evidence_refs,
-        evidence_hashes: &event.evidence_hashes,
-        action: &event.action,
-        target_hash: &event.target_hash,
-        rule_version: &event.rule_version,
-        outcome_code: &event.outcome_code,
-        previous_hash: &event.previous_hash,
-    };
-    hash_json_value::<AuditError>(&material)
-}
-
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AuditError {
     #[error("audit input is invalid")]
@@ -573,11 +459,26 @@ impl StoreFileError for AuditError {
     fn serialization() -> Self {
         Self::Serialization
     }
+
+    fn invalid_options() -> Self {
+        Self::InvalidOptions
+    }
+
+    fn unsupported_version(version: u16) -> Self {
+        Self::UnsupportedVersion(version)
+    }
+
+    fn broken(sequence: u64) -> Self {
+        Self::BrokenChain(sequence)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain_journal::read_records;
+    use crate::store_files::generation_path;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static PATH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -628,7 +529,7 @@ mod tests {
         let mut previous_tail = GENESIS_HASH.to_owned();
         let mut expected_sequence = 0u64;
         for (file_index, file) in files.iter().enumerate() {
-            let events = read_events(file).unwrap();
+            let events = read_records::<AuditEvent>(file).unwrap();
             assert!(!events.is_empty(), "retained files must not be empty");
             for (position, event) in events.iter().enumerate() {
                 if file_index > 0 && position == 0 {
@@ -646,7 +547,7 @@ mod tests {
                     assert_eq!(event.sequence, expected_sequence);
                     assert_eq!(event.previous_hash, previous_tail);
                 }
-                assert_eq!(calculate_hash(event).unwrap(), event.event_hash);
+                assert_eq!(AuditEvent::compute_hash(event).unwrap(), event.event_hash);
                 expected_sequence = event.sequence + 1;
                 previous_tail = event.event_hash.clone();
             }
@@ -768,7 +669,7 @@ mod tests {
         }
         // Corrupt an event inside the previous generation: its own hash breaks.
         let archive = generation_path(&path, 2);
-        let mut events = read_events(&archive).unwrap();
+        let mut events = read_records::<AuditEvent>(&archive).unwrap();
         events[0].outcome_code = "healthy".to_owned();
         let mut buffer = Vec::new();
         for event in &events {
@@ -796,7 +697,7 @@ mod tests {
         // Truncate the previous generation: its new tail no longer matches the
         // checkpoint that opens the next file.
         let archive = generation_path(&path, 2);
-        let mut events = read_events(&archive).unwrap();
+        let mut events = read_records::<AuditEvent>(&archive).unwrap();
         events.pop();
         let mut buffer = Vec::new();
         for event in &events {
@@ -853,9 +754,9 @@ mod tests {
         // Simulate a crash between the rename and the new-file creation.
         std::fs::remove_file(&path).unwrap();
         let log = FileAuditLog::open_with_options(&path, options.clone()).unwrap();
-        let active = read_events(&path).unwrap();
+        let active = read_records::<AuditEvent>(&path).unwrap();
         assert_eq!(active[0].kind, AuditEventKind::RotationCheckpoint);
-        let previous = read_events(&generation_path(&path, 1)).unwrap();
+        let previous = read_records::<AuditEvent>(&generation_path(&path, 1)).unwrap();
         assert_eq!(active[0].previous_hash, previous.last().unwrap().event_hash);
         // Appends continue the global sequence after the recovered checkpoint.
         let event = log.append(input(50)).await.unwrap();

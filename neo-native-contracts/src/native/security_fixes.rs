@@ -15,17 +15,6 @@ use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::OnceLock;
-
-/// Reads a boolean environment flag with a fallback default.
-fn env_flag_enabled(name: &str, default: bool) -> bool {
-    std::env::var(name).ok().map_or(default, |raw| {
-        let trimmed = raw.trim();
-        ["1", "true", "yes", "on"]
-            .iter()
-            .any(|flag| trimmed.eq_ignore_ascii_case(flag))
-    })
-}
 
 thread_local! {
     /// Track reentrancy guards for native contract operations
@@ -33,9 +22,8 @@ thread_local! {
 }
 
 fn strict_security_enforced() -> bool {
-    static ENFORCED: OnceLock<bool> = OnceLock::new();
     // Keep historical strict behavior for unit tests only.
-    *ENFORCED.get_or_init(|| env_flag_enabled("NEO_NATIVE_STRICT_SECURITY", cfg!(test)))
+    neo_primitives::process_flag!("NEO_NATIVE_STRICT_SECURITY", cfg!(test))
 }
 
 /// Types of operations that need reentrancy protection

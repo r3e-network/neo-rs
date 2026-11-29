@@ -102,17 +102,14 @@ impl TeeMempool {
             let mut next_level = Vec::new();
 
             for chunk in current_level.chunks(2) {
-                let mut hasher = Sha256::new();
+                let mut hasher = Sha256Hasher::new();
                 hasher.update(chunk[0]);
                 if chunk.len() > 1 {
                     hasher.update(chunk[1]);
                 } else {
                     hasher.update(chunk[0]); // Duplicate if odd
                 }
-                let hash = hasher.finalize();
-                let mut result = [0u8; 32];
-                result.copy_from_slice(&hash);
-                next_level.push(result);
+                next_level.push(hasher.finalize());
             }
 
             current_level = next_level;
@@ -126,12 +123,9 @@ impl TeeMempool {
         // Use a deterministic fallback if serialization fails
         let policy_json = serde_json::to_string(&self.config.ordering_policy)
             .unwrap_or_else(|_| format!("{:?}", self.config.ordering_policy));
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(policy_json.as_bytes());
-        let hash = hasher.finalize();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
+        hasher.finalize()
     }
 
     /// Sign the ordering proof.

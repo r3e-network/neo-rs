@@ -88,37 +88,18 @@ impl RetainedHostState {
         Ok(())
     }
 
-    fn restore_non_stack_best_effort(
+    /// Best-effort restore of every retained area (non-stack first, then the
+    /// stack); used on error paths where the original error must win.
+    fn restore_best_effort(
         self,
+        stack: &mut Vec<StackValue>,
         consumed_mutations: &mut Vec<StackValue>,
         locals: &mut Vec<StackValue>,
         args: &mut Vec<StackValue>,
         static_fields: &mut Vec<StackValue>,
     ) {
-        let _ = restore_retained_values(
-            consumed_mutations,
-            self.consumed_mutations,
-            &RETAINED_CONSUMED_MUTATIONS_BUF,
-            POST_SYSCALL_STACK_HEADROOM,
-        );
-        let _ = restore_retained_values(
-            locals,
-            self.locals,
-            &RETAINED_LOCALS_BUF,
-            POST_SYSCALL_STACK_HEADROOM,
-        );
-        let _ = restore_retained_values(
-            args,
-            self.args,
-            &RETAINED_ARGS_BUF,
-            POST_SYSCALL_STACK_HEADROOM,
-        );
-        let _ = restore_retained_values(
-            static_fields,
-            self.static_fields,
-            &RETAINED_STATIC_FIELDS_BUF,
-            POST_SYSCALL_STACK_HEADROOM,
-        );
+        let _ = self.restore_non_stack(consumed_mutations, locals, args, static_fields);
+        self.restore_stack_best_effort(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM));
     }
 
     fn restore_stack(self, stack: &mut Vec<StackValue>, min_capacity: usize) -> Result<(), String> {
@@ -144,7 +125,6 @@ fn retain_values(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_syscall<H: SyscallProvider>(
     host: &mut H,
     api: u32,
@@ -207,14 +187,13 @@ pub(crate) fn invoke_syscall<H: SyscallProvider>(
         }
         Err(e) => {
             if retained.has_stack() {
-                retained.restore_non_stack_best_effort(
+                retained.restore_best_effort(
+                    stack,
                     consumed_mutations,
                     locals,
                     args,
                     static_fields,
                 );
-                retained
-                    .restore_stack_best_effort(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM));
             }
             discard_abi_values(abi_args);
             Err(e)
@@ -222,7 +201,6 @@ pub(crate) fn invoke_syscall<H: SyscallProvider>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn invoke_full_stack_syscall<H: SyscallProvider>(
     host: &mut H,
     api: u32,
@@ -235,77 +213,54 @@ fn invoke_full_stack_syscall<H: SyscallProvider>(
     ids: &mut CompoundIds,
     argument_count: usize,
 ) -> Result<(), String> {
+    invoke_with_full_stack(
+        host,
+        stack,
+        args,
+        locals,
+        static_fields,
+        consumed_mutations,
+        ids,
+        |host, abi_stack| host.syscall_with_full_stack(api, ip, abi_stack, argument_count),
+    )
+}
+
+/// Shared body of the host calls that see the whole stack (`SYSCALL` on a host
+/// with `needs_full_stack`, and `CALLT`): `call` hands the exported ABI stack to
+/// the host, which rewrites it in place, and the result is imported back over
+/// the interpreter's retained state.
+fn invoke_with_full_stack<H>(
+    host: &mut H,
+    stack: &mut Vec<StackValue>,
+    args: &mut Vec<StackValue>,
+    locals: &mut Vec<StackValue>,
+    static_fields: &mut Vec<StackValue>,
+    consumed_mutations: &mut Vec<StackValue>,
+    ids: &mut CompoundIds,
+    call: impl FnOnce(&mut H, &mut Vec<crate::StackValue>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut abi_stack = to_abi_stack(stack);
     let retained =
         RetainedHostState::capture(stack, args, locals, static_fields, consumed_mutations)?;
-    let outcome = host.syscall_with_full_stack(api, ip, &mut abi_stack, argument_count);
-    match accept_host_values(outcome, &abi_stack) {
+    match accept_host_values(call(host, &mut abi_stack), &abi_stack) {
         Ok(()) => {
             if retained.has_stack() {
                 retained.restore_non_stack(consumed_mutations, locals, args, static_fields)?;
                 retained.restore_stack(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM))?;
             }
 
-            let mut imported_stack =
-                Vec::with_capacity(abi_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
-            for item in abi_stack {
-                let imported = ids.import_abi(item);
-                let stabilized = if cfg!(target_arch = "riscv32")
-                    && matches!(
-                        imported,
-                        StackValue::Array(..)
-                            | StackValue::Struct(..)
-                            | StackValue::Map(..)
-                            | StackValue::Buffer(..)
-                    ) {
-                    ids.deep_clone(&imported)
-                } else {
-                    imported
-                };
-                imported_stack.push(stabilized);
-            }
-            let shared_prefix = stack
-                .iter()
-                .zip(imported_stack.iter())
-                .take_while(|(left, right)| structurally_equal(left, right))
-                .count();
-            // The shared prefix keeps the values the interpreter already held.
-            #[cfg(target_arch = "riscv32")]
-            {
-                let mut preserved_stack = core::mem::take(stack);
-                let mut next_stack =
-                    Vec::with_capacity(imported_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
-
-                if shared_prefix > 0 {
-                    let discarded_preserved = preserved_stack.split_off(shared_prefix);
-                    next_stack.append(&mut preserved_stack);
-                    core::mem::forget(discarded_preserved);
-                } else {
-                    core::mem::forget(preserved_stack);
-                }
-
-                let mut imported_suffix = imported_stack.split_off(shared_prefix);
-                next_stack.append(&mut imported_suffix);
-                core::mem::forget(imported_stack);
-                *stack = next_stack;
-            }
-            #[cfg(not(target_arch = "riscv32"))]
-            {
-                imported_stack[..shared_prefix].clone_from_slice(&stack[..shared_prefix]);
-                *stack = imported_stack;
-            }
+            replace_stack_keeping_shared_prefix(stack, import_abi_stack(ids, abi_stack));
             Ok(())
         }
         Err(e) => {
             if retained.has_stack() {
-                retained.restore_non_stack_best_effort(
+                retained.restore_best_effort(
+                    stack,
                     consumed_mutations,
                     locals,
                     args,
                     static_fields,
                 );
-                retained
-                    .restore_stack_best_effort(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM));
             }
             discard_abi_values(abi_stack);
             Err(e)
@@ -416,7 +371,6 @@ fn restore_retained_values(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_callt<H: SyscallProvider>(
     host: &mut H,
     token: u16,
@@ -428,80 +382,74 @@ pub(crate) fn invoke_callt<H: SyscallProvider>(
     consumed_mutations: &mut Vec<StackValue>,
     ids: &mut CompoundIds,
 ) -> Result<(), String> {
-    let mut abi_stack = to_abi_stack(stack);
-    let retained =
-        RetainedHostState::capture(stack, args, locals, static_fields, consumed_mutations)?;
-    let outcome = host.callt(token, ip, &mut abi_stack);
-    match accept_host_values(outcome, &abi_stack) {
-        Ok(()) => {
-            if retained.has_stack() {
-                retained.restore_non_stack(consumed_mutations, locals, args, static_fields)?;
-                retained.restore_stack(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM))?;
-            }
+    invoke_with_full_stack(
+        host,
+        stack,
+        args,
+        locals,
+        static_fields,
+        consumed_mutations,
+        ids,
+        |host, abi_stack| host.callt(token, ip, abi_stack),
+    )
+}
 
-            let mut imported_stack =
-                Vec::with_capacity(abi_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
-            for item in abi_stack {
-                let imported = ids.import_abi(item);
-                let stabilized = if cfg!(target_arch = "riscv32")
-                    && matches!(
-                        imported,
-                        StackValue::Array(..)
-                            | StackValue::Struct(..)
-                            | StackValue::Map(..)
-                            | StackValue::Buffer(..)
-                    ) {
-                    ids.deep_clone(&imported)
-                } else {
-                    imported
-                };
-                imported_stack.push(stabilized);
-            }
-            let shared_prefix = stack
-                .iter()
-                .zip(imported_stack.iter())
-                .take_while(|(left, right)| structurally_equal(left, right))
-                .count();
-            // The shared prefix keeps the values the interpreter already held.
-            #[cfg(target_arch = "riscv32")]
-            {
-                let mut preserved_stack = core::mem::take(stack);
-                let mut next_stack =
-                    Vec::with_capacity(imported_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
+/// Imports the ABI values the host handed back. On riscv32 each imported
+/// compound value is deep-cloned before it is stored.
+fn import_abi_stack(ids: &mut CompoundIds, abi_stack: Vec<crate::StackValue>) -> Vec<StackValue> {
+    let mut imported_stack = Vec::with_capacity(abi_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
+    for item in abi_stack {
+        let imported = ids.import_abi(item);
+        let stabilized = if cfg!(target_arch = "riscv32")
+            && matches!(
+                imported,
+                StackValue::Array(..)
+                    | StackValue::Struct(..)
+                    | StackValue::Map(..)
+                    | StackValue::Buffer(..)
+            ) {
+            ids.deep_clone(&imported)
+        } else {
+            imported
+        };
+        imported_stack.push(stabilized);
+    }
+    imported_stack
+}
 
-                if shared_prefix > 0 {
-                    let discarded_preserved = preserved_stack.split_off(shared_prefix);
-                    next_stack.append(&mut preserved_stack);
-                    core::mem::forget(discarded_preserved);
-                } else {
-                    core::mem::forget(preserved_stack);
-                }
+/// Replaces `stack` with `imported_stack`. The shared structurally-equal prefix
+/// keeps the values the interpreter already held.
+fn replace_stack_keeping_shared_prefix(
+    stack: &mut Vec<StackValue>,
+    mut imported_stack: Vec<StackValue>,
+) {
+    let shared_prefix = stack
+        .iter()
+        .zip(imported_stack.iter())
+        .take_while(|(left, right)| structurally_equal(left, right))
+        .count();
+    #[cfg(target_arch = "riscv32")]
+    {
+        let mut preserved_stack = core::mem::take(stack);
+        let mut next_stack =
+            Vec::with_capacity(imported_stack.len().max(POST_SYSCALL_STACK_HEADROOM));
 
-                let mut imported_suffix = imported_stack.split_off(shared_prefix);
-                next_stack.append(&mut imported_suffix);
-                core::mem::forget(imported_stack);
-                *stack = next_stack;
-            }
-            #[cfg(not(target_arch = "riscv32"))]
-            {
-                imported_stack[..shared_prefix].clone_from_slice(&stack[..shared_prefix]);
-                *stack = imported_stack;
-            }
-            Ok(())
+        if shared_prefix > 0 {
+            let discarded_preserved = preserved_stack.split_off(shared_prefix);
+            next_stack.append(&mut preserved_stack);
+            core::mem::forget(discarded_preserved);
+        } else {
+            core::mem::forget(preserved_stack);
         }
-        Err(e) => {
-            if retained.has_stack() {
-                retained.restore_non_stack_best_effort(
-                    consumed_mutations,
-                    locals,
-                    args,
-                    static_fields,
-                );
-                retained
-                    .restore_stack_best_effort(stack, stack.len().max(POST_SYSCALL_STACK_HEADROOM));
-            }
-            discard_abi_values(abi_stack);
-            Err(e)
-        }
+
+        let mut imported_suffix = imported_stack.split_off(shared_prefix);
+        next_stack.append(&mut imported_suffix);
+        core::mem::forget(imported_stack);
+        *stack = next_stack;
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        imported_stack[..shared_prefix].clone_from_slice(&stack[..shared_prefix]);
+        *stack = imported_stack;
     }
 }

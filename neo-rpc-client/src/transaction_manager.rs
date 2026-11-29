@@ -445,7 +445,11 @@ impl TransactionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mockito::{Matcher, Server};
+    use crate::test_helpers::{
+        localhost_binding_permitted, mock_block_count, mock_calculate_network_fee_exactly,
+        mock_invokescript_any, rpc_response,
+    };
+    use mockito::Server;
     use neo_json::{JArray, JObject, JToken};
     use neo_primitives::WitnessScope;
     use neo_protocol::ProtocolSettings;
@@ -453,19 +457,6 @@ mod tests {
     use neo_smart_contract::helper::Helper as ContractHelper;
     use neo_smart_contract::witness_verification::verify_witness_multi_signature;
     use reqwest::Url;
-    use std::net::TcpListener;
-
-    fn localhost_binding_permitted() -> bool {
-        TcpListener::bind("127.0.0.1:0").is_ok()
-    }
-
-    fn rpc_response(result: JToken) -> String {
-        let mut response = JObject::new();
-        response.insert("jsonrpc".to_string(), JToken::String("2.0".to_string()));
-        response.insert("id".to_string(), JToken::Number(1.0));
-        response.insert("result".to_string(), result);
-        JToken::Object(response).to_string()
-    }
 
     fn invoke_result_payload(gas_consumed: i64, balance: &str) -> JObject {
         let mut result = JObject::new();
@@ -484,61 +475,6 @@ mod tests {
         result
     }
 
-    fn mock_invokescript(server: &mut Server, response_body: &str) {
-        let _m = server
-            .mock("POST", "/")
-            .match_body(Matcher::Regex(r#""method"\s*:\s*"invokescript""#.into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body)
-            .expect_at_least(1)
-            .create();
-    }
-
-    fn mock_block_count(server: &mut Server, count: u32) {
-        let response = rpc_response(JToken::Number(count as f64));
-        let _m = server
-            .mock("POST", "/")
-            .match_body(Matcher::Regex(r#""method"\s*:\s*"getblockcount""#.into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response)
-            .expect(1)
-            .create();
-    }
-
-    fn mock_calculate_network_fee(server: &mut Server, fee: i64) {
-        let mut result = JObject::new();
-        result.insert("networkfee".to_string(), JToken::Number(fee as f64));
-        let response = rpc_response(JToken::Object(result));
-        let _m = server
-            .mock("POST", "/")
-            .match_body(Matcher::Regex(
-                r#""method"\s*:\s*"calculatenetworkfee""#.into(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response)
-            .expect(1)
-            .create();
-    }
-
-    fn mock_calculate_network_fee_with_hits(server: &mut Server, fee: i64, hits: usize) {
-        let mut result = JObject::new();
-        result.insert("networkfee".to_string(), JToken::Number(fee as f64));
-        let response = rpc_response(JToken::Object(result));
-        let _m = server
-            .mock("POST", "/")
-            .match_body(Matcher::Regex(
-                r#""method"\s*:\s*"calculatenetworkfee""#.into(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response)
-            .expect(hits)
-            .create();
-    }
-
     #[tokio::test]
     async fn make_transaction_preserves_signer_scope() {
         if !localhost_binding_permitted() {
@@ -546,9 +482,11 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -570,9 +508,11 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -599,9 +539,11 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -619,10 +561,12 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(
@@ -661,10 +605,12 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -692,10 +638,12 @@ mod tests {
 
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee_with_hits(&mut server, 100_000_000, 2);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 2);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(
@@ -729,10 +677,9 @@ mod tests {
 
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "1");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(100, "1")));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(
@@ -762,10 +709,12 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -831,10 +780,12 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());
@@ -866,10 +817,12 @@ mod tests {
         }
         let mut server = Server::new_async().await;
         mock_block_count(&mut server, 100);
-        mock_calculate_network_fee(&mut server, 100_000_000);
-        let invoke_result = invoke_result_payload(100, "10000000000000000");
-        let response_body = rpc_response(JToken::Object(invoke_result));
-        mock_invokescript(&mut server, &response_body);
+        mock_calculate_network_fee_exactly(&mut server, 100_000_000, 1);
+        let response_body = rpc_response(JToken::Object(invoke_result_payload(
+            100,
+            "10000000000000000",
+        )));
+        mock_invokescript_any(&mut server, &response_body);
 
         let url = Url::parse(&server.url()).unwrap();
         let client = Arc::new(RpcClient::builder(url).build().unwrap());

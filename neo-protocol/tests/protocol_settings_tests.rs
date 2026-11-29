@@ -1,4 +1,5 @@
 use neo_crypto::ECPoint;
+use neo_crypto::Hex;
 use neo_primitives::{Hardfork, constants};
 use neo_protocol::hardfork::HardforkManager;
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -311,7 +312,7 @@ fn network_settings_and_managers_use_shared_config_without_changing_key_bytes() 
         for (point, encoded) in settings.standby_committee.iter().zip(keys) {
             assert_eq!(
                 point.to_bytes(),
-                hex::decode(encoded).expect("config public key")
+                Hex::try_decode(encoded).expect("config public key")
             );
         }
 
@@ -566,7 +567,7 @@ fn committee_hex_normalization_preserves_order_and_encoded_bytes() {
     let settings = stream_settings(&raw.to_string()).expect("normalized keys");
     assert_eq!(settings.committee_members_count(), 2);
     for (point, key) in settings.standby_committee.iter().zip(&keys[..2]) {
-        assert_eq!(point.to_bytes(), hex::decode(key).expect("key bytes"));
+        assert_eq!(point.to_bytes(), Hex::try_decode(key).expect("key bytes"));
     }
 }
 

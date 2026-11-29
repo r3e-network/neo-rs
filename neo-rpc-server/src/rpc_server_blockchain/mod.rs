@@ -2,11 +2,16 @@
 
 use crate::model::block_hash_or_index::BlockHashOrIndex as RpcBlockHashOrIndex;
 use crate::model::contract_name_or_hash_or_id::ContractNameOrHashOrId;
+use crate::model::parse_identifier;
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
-use crate::rpc_helpers::{internal_error, serialize_to_base64};
+use crate::rpc_helpers::{
+    decode_base64_text, expect_hex_hash_param, expect_u32_param, internal_error, invalid_params,
+    serialize_to_base64,
+};
 use crate::rpc_server::{RpcHandler, RpcServer};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
+use neo_crypto::Hex;
 use neo_io::Serializable;
 use neo_native_contracts::native::{
     contract_management::ContractManagement,
@@ -83,7 +88,7 @@ impl RpcServerBlockchain {
     }
 
     fn get_block_hash(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let height = Self::expect_u32_param(params, 0, "getblockhash")?;
+        let height = expect_u32_param(params, 0, "getblockhash")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let current = ledger.current_index(&store).map_err(internal_error)?;
@@ -145,7 +150,7 @@ impl RpcServerBlockchain {
     }
 
     fn get_block_sys_fee(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let height = Self::expect_u32_param(params, 0, "getblocksysfee")?;
+        let height = expect_u32_param(params, 0, "getblocksysfee")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let current = ledger.current_index(&store).map_err(internal_error)?;
@@ -173,18 +178,9 @@ impl RpcServerBlockchain {
             Some(Value::Number(number)) => match number.as_u64() {
                 Some(0) => false,
                 Some(1) => true,
-                _ => {
-                    return Err(RpcException::from(
-                        RpcError::invalid_params()
-                            .with_data("shouldGetUnverified must be a boolean"),
-                    ));
-                }
+                _ => return Err(invalid_params("shouldGetUnverified must be a boolean")),
             },
-            _ => {
-                return Err(RpcException::from(
-                    RpcError::invalid_params().with_data("shouldGetUnverified must be a boolean"),
-                ));
-            }
+            _ => return Err(invalid_params("shouldGetUnverified must be a boolean")),
         };
 
         let pool_arc = server.system().context().memory_pool_handle();
@@ -221,7 +217,7 @@ impl RpcServerBlockchain {
 
     fn get_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         let _span = tracing::info_span!("rpc_get_raw_transaction").entered();
-        let hash = Self::expect_hash_param(params, 0, "getrawtransaction")?;
+        let hash = expect_hex_hash_param(params, 0, "getrawtransaction")?;
         let verbose = Self::parse_verbose(params.get(1))?;
         let system = server.system();
 
@@ -286,16 +282,11 @@ impl RpcServerBlockchain {
 
     fn get_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         let identifier = Self::parse_contract_identifier(params, "getstorage")?;
-        let key = params.get(1).and_then(Value::as_str).ok_or_else(|| {
-            RpcException::from(
-                RpcError::invalid_params().with_data("getstorage requires Base64 key parameter"),
-            )
-        })?;
-        let key_bytes = BASE64_STANDARD.decode(key).map_err(|_| {
-            RpcException::from(
-                RpcError::invalid_params().with_data(format!("invalid Base64 storage key: {key}")),
-            )
-        })?;
+        let key = params
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("getstorage requires Base64 key parameter"))?;
+        let key_bytes = decode_base64_text(key, format!("invalid Base64 storage key: {key}"))?;
 
         let store = server.system().store_cache();
         let contract_id = Self::resolve_contract_id(&store, &identifier)?;
@@ -303,40 +294,24 @@ impl RpcServerBlockchain {
         let value = store
             .get(&storage_key)
             .ok_or_else(|| RpcException::from(RpcError::unknown_storage_item()))?;
-        Ok(Value::String(BASE64_STANDARD.encode(&*value.value_bytes())))
+        Ok(Value::String(Base64::encode(&*value.value_bytes())))
     }
 
     fn find_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
         let identifier = Self::parse_contract_identifier(params, "findstorage")?;
-        let prefix = params.get(1).and_then(Value::as_str).ok_or_else(|| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data("findstorage requires Base64 prefix parameter"),
-            )
-        })?;
-        let prefix_bytes = BASE64_STANDARD.decode(prefix).map_err(|_| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data(format!("invalid Base64 storage prefix: {prefix}")),
-            )
-        })?;
+        let prefix = params
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("findstorage requires Base64 prefix parameter"))?;
+        let prefix_bytes =
+            decode_base64_text(prefix, format!("invalid Base64 storage prefix: {prefix}"))?;
         let start = match params.get(2) {
             None => 0usize,
             Some(Value::Number(number)) => number
                 .as_u64()
                 .and_then(|value| usize::try_from(value).ok())
-                .ok_or_else(|| {
-                    RpcException::from(
-                        RpcError::invalid_params()
-                            .with_data("start index must be a non-negative integer"),
-                    )
-                })?,
-            _ => {
-                return Err(RpcException::from(
-                    RpcError::invalid_params()
-                        .with_data("start index must be a non-negative integer"),
-                ));
-            }
+                .ok_or_else(|| invalid_params("start index must be a non-negative integer"))?,
+            _ => return Err(invalid_params("start index must be a non-negative integer")),
         };
 
         let store = server.system().store_cache();
@@ -362,8 +337,8 @@ impl RpcServerBlockchain {
             }
 
             results.push(json!({
-                "key": BASE64_STANDARD.encode(key.suffix()),
-                "value": BASE64_STANDARD.encode(&*value.value_bytes()),
+                "key": Base64::encode(key.suffix()),
+                "value": Base64::encode(&*value.value_bytes()),
             }));
         }
 
@@ -428,7 +403,7 @@ impl RpcServerBlockchain {
                 )
             })?;
             result.push(json!({
-                "publickey": hex::encode(point.as_bytes()),
+                "publickey": Hex::encode(point.as_bytes()),
                 "votes": votes_value,
             }));
         }
@@ -460,7 +435,7 @@ impl RpcServerBlockchain {
             .map(|(point, votes)| {
                 let active = validators.iter().any(|validator| validator == point);
                 json!({
-                    "publickey": hex::encode(point.as_bytes()),
+                    "publickey": Hex::encode(point.as_bytes()),
                     "votes": votes.to_string(),
                     "active": active,
                 })
@@ -470,7 +445,7 @@ impl RpcServerBlockchain {
     }
 
     fn get_transaction_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let hash = Self::expect_hash_param(params, 0, "gettransactionheight")?;
+        let hash = expect_hex_hash_param(params, 0, "gettransactionheight")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let state = ledger
@@ -491,7 +466,7 @@ impl RpcServerBlockchain {
         })?;
         let members: Vec<Value> = committee
             .iter()
-            .map(|point| Value::String(hex::encode(point.as_bytes())))
+            .map(|point| Value::String(Hex::encode(point.as_bytes())))
             .collect();
         Ok(Value::Array(members))
     }
@@ -500,35 +475,18 @@ impl RpcServerBlockchain {
         params: &[Value],
         method: &str,
     ) -> Result<RpcBlockHashOrIndex, RpcException> {
-        let token = params.first().ok_or_else(|| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data(format!("{method} requires at least one parameter")),
-            )
-        })?;
-
-        match token {
-            Value::Number(number) => {
-                let value = number
-                    .as_u64()
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(|| {
-                        RpcException::from(
-                            RpcError::invalid_params()
-                                .with_data(format!("{method} index is out of range")),
-                        )
-                    })?;
-                Ok(RpcBlockHashOrIndex::from_index(value))
-            }
-            Value::String(text) => RpcBlockHashOrIndex::try_parse(text).ok_or_else(|| {
-                RpcException::from(RpcError::invalid_params().with_data(format!(
-                    "{method} expects block hash or index, got '{text}'"
-                )))
-            }),
-            _ => Err(RpcException::from(RpcError::invalid_params().with_data(
-                format!("{method} expects the first parameter to be hash or index"),
-            ))),
-        }
+        parse_identifier(
+            params,
+            method,
+            "block hash or index",
+            "index",
+            |value| {
+                u32::try_from(value)
+                    .ok()
+                    .map(RpcBlockHashOrIndex::from_index)
+            },
+            RpcBlockHashOrIndex::try_parse,
+        )
     }
 
     fn parse_verbose(arg: Option<&Value>) -> Result<bool, RpcException> {
@@ -538,13 +496,9 @@ impl RpcServerBlockchain {
             Some(Value::Number(number)) => match number.as_u64() {
                 Some(0) => Ok(false),
                 Some(1) => Ok(true),
-                _ => Err(RpcException::from(
-                    RpcError::invalid_params().with_data("verbose flag must be a boolean or 0/1"),
-                )),
+                _ => Err(invalid_params("verbose flag must be a boolean or 0/1")),
             },
-            _ => Err(RpcException::from(
-                RpcError::invalid_params().with_data("verbose flag must be a boolean"),
-            )),
+            _ => Err(invalid_params("verbose flag must be a boolean")),
         }
     }
 
@@ -643,77 +597,22 @@ impl RpcServerBlockchain {
         json
     }
 
-    fn expect_u32_param(params: &[Value], index: usize, method: &str) -> Result<u32, RpcException> {
-        params
-            .get(index)
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::invalid_params()
-                        .with_data(format!("{method} expects numeric parameter {}", index + 1)),
-                )
-            })
-    }
-
-    fn expect_hash_param(
-        params: &[Value],
-        index: usize,
-        method: &str,
-    ) -> Result<UInt256, RpcException> {
-        params
-            .get(index)
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::invalid_params()
-                        .with_data(format!("{method} expects string parameter {}", index + 1)),
-                )
-            })
-            .and_then(|text| {
-                UInt256::from_str(text).map_err(|err| {
-                    RpcException::from(
-                        RpcError::invalid_params()
-                            .with_data(format!("invalid hash '{text}': {err}")),
-                    )
-                })
-            })
-    }
-
     fn parse_contract_identifier(
         params: &[Value],
         method: &str,
     ) -> Result<ContractNameOrHashOrId, RpcException> {
-        let token = params.first().ok_or_else(|| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data(format!("{method} requires at least one parameter")),
-            )
-        })?;
-
-        match token {
-            Value::Number(number) => {
-                let value = number
-                    .as_i64()
-                    .and_then(|value| i32::try_from(value).ok())
-                    .ok_or_else(|| {
-                        RpcException::from(
-                            RpcError::invalid_params()
-                                .with_data(format!("{method} contract id out of range")),
-                        )
-                    })?;
-                Ok(ContractNameOrHashOrId::from_id(value))
-            }
-            Value::String(text) => ContractNameOrHashOrId::try_parse(text).ok_or_else(|| {
-                RpcException::from(
-                    RpcError::invalid_params()
-                        .with_data(format!("invalid contract identifier '{text}'")),
-                )
-            }),
-            _ => Err(RpcException::from(RpcError::invalid_params().with_data(
-                format!("{method} expects contract identifier as string or integer"),
-            ))),
-        }
+        parse_identifier(
+            params,
+            method,
+            "contract identifier",
+            "contract id",
+            |value| {
+                i32::try_from(value)
+                    .ok()
+                    .map(ContractNameOrHashOrId::from_id)
+            },
+            ContractNameOrHashOrId::try_parse,
+        )
     }
 
     fn load_contract_state(
@@ -742,12 +641,8 @@ impl RpcServerBlockchain {
         if let Some(contract) = registry.get_by_name(name) {
             return Ok(contract.hash());
         }
-        UInt160::from_str(name).map_err(|err| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data(format!("invalid contract identifier '{name}': {err}")),
-            )
-        })
+        UInt160::from_str(name)
+            .map_err(|err| invalid_params(format!("invalid contract identifier '{name}': {err}")))
     }
 
     fn resolve_contract_id(

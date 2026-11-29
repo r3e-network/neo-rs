@@ -11,7 +11,6 @@ use alloc::{
     vec::Vec,
 };
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn execute(
     opcode: u8,
@@ -103,13 +102,7 @@ pub(super) fn execute(
         }
         LDSFLD0..=LDSFLD6 => {
             let index = (opcode - LDSFLD0) as usize;
-            if index >= static_fields.len() {
-                return Err("invalid static field index".to_string());
-            }
-            let value = static_fields
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid static field index".to_string())?;
+            let value = load_slot(static_fields, index, "static field")?;
             stack.push(value);
         }
         LDSFLD => {
@@ -117,23 +110,14 @@ pub(super) fn execute(
                 return Err("truncated LDSFLD operand".to_string());
             }
             let index = script[ip + 1] as usize;
-            if index >= static_fields.len() {
-                return Err("invalid static field index".to_string());
-            }
-            let value = static_fields
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid static field index".to_string())?;
+            let value = load_slot(static_fields, index, "static field")?;
             stack.push(value);
             ip += 2;
             finish!(Dispatch::Continue);
         }
         LDLOC0..=LDLOC6 => {
             let index = (opcode - LDLOC0) as usize;
-            let value = locals
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid local index".to_string())?;
+            let value = load_slot(locals, index, "local")?;
             stack.push(value);
         }
         LDLOC => {
@@ -141,10 +125,7 @@ pub(super) fn execute(
                 return Err("truncated LDLOC operand".to_string());
             }
             let index = script[ip + 1] as usize;
-            let value = locals
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid local index".to_string())?;
+            let value = load_slot(locals, index, "local")?;
             stack.push(value);
             ip += 2;
             finish!(Dispatch::Continue);
@@ -152,19 +133,7 @@ pub(super) fn execute(
         STLOC0..=STLOC6 => {
             let index = (opcode - STLOC0) as usize;
             let value = pop_item(stack)?;
-            let value = if callt_result_pending_store
-                && cfg!(target_arch = "riscv32")
-                && matches!(
-                    value,
-                    StackValue::Array(..)
-                        | StackValue::Struct(..)
-                        | StackValue::Map(..)
-                        | StackValue::Buffer(..)
-                ) {
-                ids.deep_clone(&value)
-            } else {
-                value
-            };
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = locals
                 .get_mut(index)
                 .ok_or_else(|| "invalid local index".to_string())?;
@@ -173,22 +142,7 @@ pub(super) fn execute(
         STSFLD0..=STSFLD6 => {
             let index = (opcode - STSFLD0) as usize;
             let value = pop_item(stack)?;
-            let value = if callt_result_pending_store
-                && cfg!(target_arch = "riscv32")
-                && matches!(
-                    value,
-                    StackValue::Array(..)
-                        | StackValue::Struct(..)
-                        | StackValue::Map(..)
-                        | StackValue::Buffer(..)
-                ) {
-                ids.deep_clone(&value)
-            } else {
-                value
-            };
-            if index >= static_fields.len() {
-                return Err("invalid static field index".to_string());
-            }
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = static_fields
                 .get_mut(index)
                 .ok_or_else(|| "invalid static field index".to_string())?;
@@ -200,9 +154,6 @@ pub(super) fn execute(
             }
             let index = script[ip + 1] as usize;
             let value = pop_item(stack)?;
-            if index >= static_fields.len() {
-                return Err("invalid static field index".to_string());
-            }
             let slot = static_fields
                 .get_mut(index)
                 .ok_or_else(|| "invalid static field index".to_string())?;
@@ -216,19 +167,7 @@ pub(super) fn execute(
             }
             let index = script[ip + 1] as usize;
             let value = pop_item(stack)?;
-            let value = if callt_result_pending_store
-                && cfg!(target_arch = "riscv32")
-                && matches!(
-                    value,
-                    StackValue::Array(..)
-                        | StackValue::Struct(..)
-                        | StackValue::Map(..)
-                        | StackValue::Buffer(..)
-                ) {
-                ids.deep_clone(&value)
-            } else {
-                value
-            };
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = locals
                 .get_mut(index)
                 .ok_or_else(|| "invalid local index".to_string())?;
@@ -239,10 +178,7 @@ pub(super) fn execute(
         // =============================================================================
         LDARG0..=LDARG6 => {
             let index = (opcode - LDARG0) as usize;
-            let value = args
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid argument index".to_string())?;
+            let value = load_slot(args, index, "argument")?;
             stack.push(value);
         }
         LDARG => {
@@ -250,10 +186,7 @@ pub(super) fn execute(
                 return Err("truncated LDARG operand".to_string());
             }
             let index = script[ip + 1] as usize;
-            let value = args
-                .get(index)
-                .cloned()
-                .ok_or_else(|| "invalid argument index".to_string())?;
+            let value = load_slot(args, index, "argument")?;
             stack.push(value);
             ip += 2;
             finish!(Dispatch::Continue);
@@ -261,19 +194,7 @@ pub(super) fn execute(
         STARG0..=STARG6 => {
             let index = (opcode - STARG0) as usize;
             let value = pop_item(stack)?;
-            let value = if callt_result_pending_store
-                && cfg!(target_arch = "riscv32")
-                && matches!(
-                    value,
-                    StackValue::Array(..)
-                        | StackValue::Struct(..)
-                        | StackValue::Map(..)
-                        | StackValue::Buffer(..)
-                ) {
-                ids.deep_clone(&value)
-            } else {
-                value
-            };
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = args
                 .get_mut(index)
                 .ok_or_else(|| "invalid argument index".to_string())?;
@@ -285,19 +206,7 @@ pub(super) fn execute(
             }
             let index = script[ip + 1] as usize;
             let value = pop_item(stack)?;
-            let value = if callt_result_pending_store
-                && cfg!(target_arch = "riscv32")
-                && matches!(
-                    value,
-                    StackValue::Array(..)
-                        | StackValue::Struct(..)
-                        | StackValue::Map(..)
-                        | StackValue::Buffer(..)
-                ) {
-                ids.deep_clone(&value)
-            } else {
-                value
-            };
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = args
                 .get_mut(index)
                 .ok_or_else(|| "invalid argument index".to_string())?;
@@ -309,4 +218,37 @@ pub(super) fn execute(
     }
     *ip_ref = ip;
     Ok(Dispatch::Fallthrough)
+}
+
+/// Reads slot `index` of `slots`; `kind` names the slot kind in the error.
+fn load_slot(slots: &[StackValue], index: usize, kind: &str) -> Result<StackValue, String> {
+    slots
+        .get(index)
+        .cloned()
+        .ok_or_else(|| format!("invalid {kind} index"))
+}
+
+/// Value about to be stored into a local or argument slot.
+///
+/// On riscv32 a compound result that CALLT left pending must not share its
+/// container with the callee, so it is cloned; everywhere else it is moved.
+fn stored_value(
+    ids: &mut CompoundIds,
+    value: StackValue,
+    callt_result_pending_store: bool,
+) -> StackValue {
+    if callt_result_pending_store
+        && cfg!(target_arch = "riscv32")
+        && matches!(
+            value,
+            StackValue::Array(..)
+                | StackValue::Struct(..)
+                | StackValue::Map(..)
+                | StackValue::Buffer(..)
+        )
+    {
+        ids.deep_clone(&value)
+    } else {
+        value
+    }
 }

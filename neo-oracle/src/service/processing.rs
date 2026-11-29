@@ -9,8 +9,9 @@ use super::{
 use crate::filter::filter_json;
 use crate::request::OracleRequest;
 
-use neo_primitives::OracleResponseCode;
+use neo_primitives::{OracleResponseCode, UInt160};
 use neo_protocol::get_sign_data_vec;
+use neo_protocol::payloads::Transaction;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -164,13 +165,13 @@ where
 
             // Periodically clean up stale in-flight requests (safety measure)
             if self.settings.enable_deduplication {
-                self.cleanup_stale_in_flight(now);
+                self.cleanup_stale_in_flight();
             }
         }
     }
 
-    /// Cleans up stale in-flight requests.
-    fn cleanup_stale_in_flight(&self, _now: SystemTime) {
+    /// Logs the current in-flight and dedup-cache occupancy.
+    fn cleanup_stale_in_flight(&self) {
         let in_flight_count = self.in_flight_count();
         let dedup_cache_size = self.dedup_cache_size();
 
@@ -332,6 +333,38 @@ where
         )
     }
 
+    /// Signs one oracle response transaction (main or backup) for `account`.
+    ///
+    /// The operation id embeds the transaction hash, the metadata repeats it
+    /// as `transaction_hash`, and the backup transaction flags itself with
+    /// `backup: "true"` — the reference metadata shape.
+    async fn sign_response_transaction(
+        &self,
+        pending_id: u64,
+        account: UInt160,
+        tx: &Transaction,
+        data: Vec<u8>,
+        backup: bool,
+    ) -> Result<Vec<u8>, OracleServiceError> {
+        let hash = tx.hash();
+        let backup_flag = if backup { "true" } else { "false" };
+        self.sign_neo_payload(
+            format!(
+                "oracle-tx:{}:{pending_id}:{account}:{hash}",
+                self.settings.network,
+            ),
+            account,
+            data,
+            "neo-n3-oracle-response-transaction",
+            std::collections::BTreeMap::from([
+                ("request_id".to_string(), pending_id.to_string()),
+                ("transaction_hash".to_string(), hash.to_string()),
+                ("backup".to_string(), backup_flag.to_string()),
+            ]),
+        )
+        .await
+    }
+
     /// Processes a single oracle request.
     pub(crate) async fn process_request(
         &self,
@@ -432,43 +465,22 @@ where
                 .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
 
             for (account, oracle_pub) in accounts {
-                let tx_operation = format!(
-                    "oracle-tx:{}:{pending_id}:{account}:{}",
-                    self.settings.network,
-                    response_tx.hash(),
-                );
                 let tx_sign = self
-                    .sign_neo_payload(
-                        tx_operation,
+                    .sign_response_transaction(
+                        pending_id,
                         account,
+                        &response_tx,
                         tx_data.clone(),
-                        "neo-n3-oracle-response-transaction",
-                        std::collections::BTreeMap::from([
-                            ("request_id".to_string(), pending_id.to_string()),
-                            (
-                                "transaction_hash".to_string(),
-                                response_tx.hash().to_string(),
-                            ),
-                            ("backup".to_string(), "false".to_string()),
-                        ]),
+                        false,
                     )
                     .await?;
-                let backup_operation = format!(
-                    "oracle-tx:{}:{pending_id}:{account}:{}",
-                    self.settings.network,
-                    backup_tx.hash(),
-                );
                 let backup_sign = self
-                    .sign_neo_payload(
-                        backup_operation,
+                    .sign_response_transaction(
+                        pending_id,
                         account,
+                        &backup_tx,
                         backup_data.clone(),
-                        "neo-n3-oracle-response-transaction",
-                        std::collections::BTreeMap::from([
-                            ("request_id".to_string(), pending_id.to_string()),
-                            ("transaction_hash".to_string(), backup_tx.hash().to_string()),
-                            ("backup".to_string(), "true".to_string()),
-                        ]),
+                        true,
                     )
                     .await?;
 

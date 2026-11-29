@@ -19,6 +19,7 @@
 
 use crate::contract_state::ContractState;
 use dashmap::DashMap;
+use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use neo_primitives::UInt160;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -56,32 +57,8 @@ impl ContractMetadataKey {
 /// Observation-only counters for the contract metadata cache.
 #[derive(Debug, Default)]
 pub struct ContractMetadataCacheStats {
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+    counters: CacheCounters,
     invalidations: AtomicU64,
-}
-
-impl ContractMetadataCacheStats {
-    #[inline]
-    fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_eviction(&self) {
-        self.evictions.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_invalidation(&self) {
-        self.invalidations.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// Point-in-time view of the contract metadata cache.
@@ -91,12 +68,8 @@ impl ContractMetadataCacheStats {
 /// presence flag rather than by guessed values.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContractMetadataCacheStatsSnapshot {
-    /// Lookups served from the cache.
-    pub hits: u64,
-    /// Lookups that had to load and deserialize the contract record.
-    pub misses: u64,
-    /// Entries dropped to honour the entry bound.
-    pub evictions: u64,
+    /// Lookups served, missed, and entries dropped for the entry bound.
+    pub counters: CacheCountersSnapshot,
     /// Entries removed because the contract was deployed, upgraded or destroyed.
     pub invalidations: u64,
     /// Resident entries at snapshot time.
@@ -108,12 +81,7 @@ pub struct ContractMetadataCacheStatsSnapshot {
 impl ContractMetadataCacheStatsSnapshot {
     /// Fraction of lookups served from the cache.
     pub fn hit_rate(&self) -> f64 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f64 / total as f64
-        }
+        self.counters.hit_rate()
     }
 }
 
@@ -147,11 +115,11 @@ impl ContractMetadataCache {
             Some(cached) => {
                 let contract = Arc::clone(cached.value());
                 drop(cached);
-                self.stats.record_hit();
+                self.stats.counters.record_hit();
                 Some(contract)
             }
             None => {
-                self.stats.record_miss();
+                self.stats.counters.record_miss();
                 None
             }
         }
@@ -190,7 +158,7 @@ impl ContractMetadataCache {
         }
         for key in stale {
             if self.entries.remove(&key).is_some() {
-                self.stats.record_invalidation();
+                self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -200,7 +168,7 @@ impl ContractMetadataCache {
         let retained = self.entries.len();
         self.entries.clear();
         for _ in 0..retained {
-            self.stats.record_invalidation();
+            self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -217,9 +185,7 @@ impl ContractMetadataCache {
     /// Returns a snapshot of the cache telemetry.
     pub fn stats_snapshot(&self) -> ContractMetadataCacheStatsSnapshot {
         ContractMetadataCacheStatsSnapshot {
-            hits: self.stats.hits.load(Ordering::Relaxed),
-            misses: self.stats.misses.load(Ordering::Relaxed),
-            evictions: self.stats.evictions.load(Ordering::Relaxed),
+            counters: self.stats.counters.snapshot(),
             invalidations: self.stats.invalidations.load(Ordering::Relaxed),
             retained_entries: self.entries.len(),
             capacity: self.capacity,
@@ -240,14 +206,13 @@ impl ContractMetadataCache {
         if let Some(victim) = victim
             && self.entries.remove(&victim).is_some()
         {
-            self.stats.record_eviction();
+            self.stats.counters.record_eviction();
         }
     }
 }
 
 fn cache_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os(CONTRACT_METADATA_CACHE_DISABLE_ENV).is_none())
+    !neo_primitives::process_switch!(CONTRACT_METADATA_CACHE_DISABLE_ENV)
 }
 
 /// Whether the process-wide metadata cache is enabled for this process.
@@ -317,8 +282,14 @@ mod tests {
         assert_eq!(cache.get(&target, 0).unwrap().manifest.name, "before");
 
         let snapshot = cache.stats_snapshot();
-        assert_eq!(snapshot.hits, 3, "counter 0 twice and counter 1 once");
-        assert_eq!(snapshot.misses, 1, "only the upgraded record missed");
+        assert_eq!(
+            snapshot.counters.hits, 3,
+            "counter 0 twice and counter 1 once"
+        );
+        assert_eq!(
+            snapshot.counters.misses, 1,
+            "only the upgraded record missed"
+        );
     }
 
     #[test]
@@ -350,7 +321,7 @@ mod tests {
         assert_eq!(snapshot.retained_entries, 4);
         assert_eq!(cache.len(), 4);
         assert_eq!(snapshot.capacity, 4);
-        assert_eq!(snapshot.evictions, 6);
+        assert_eq!(snapshot.counters.evictions, 6);
     }
 
     #[test]
@@ -361,7 +332,7 @@ mod tests {
         cache.insert(contract(target, 0, "same"));
 
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.stats_snapshot().evictions, 0);
+        assert_eq!(cache.stats_snapshot().counters.evictions, 0);
     }
 
     #[test]
@@ -392,7 +363,7 @@ mod tests {
             }
         });
 
-        assert_eq!(cache.stats_snapshot().hits, 8);
+        assert_eq!(cache.stats_snapshot().counters.hits, 8);
     }
 
     #[test]

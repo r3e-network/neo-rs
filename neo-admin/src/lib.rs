@@ -38,11 +38,11 @@ pub mod config_api;
 pub mod state;
 
 pub use state::{
-    AccountInfo, AdminAction, AdminActions, AdminServerConfig, AdminSources, ConfigSource,
+    AccountInfo, AdminAction, AdminActions, AdminServerConfig, AdminSources, BanInfo, ConfigSource,
     ConfigValidator, DynamicStatus, JsonSource, JsonValue, KeySecurity, KeysReport, KeysSource,
     LogEntry, LogsReport, LogsSource, MIN_STATIC_TOKEN_LEN, MetricsSource, NodeSnapshot,
-    NodeSnapshotStore, PeerInfo, PeerTableStore, PrincipalInfo, SignerProviderInfo, SignersReport,
-    TeeReport, WalletInfo, validate_admin_config,
+    NodeSnapshotStore, PeerInfo, PeerTable, PeerTableStore, PrincipalInfo, SignerProviderInfo,
+    SignersReport, TeeReport, WalletInfo, validate_admin_config,
 };
 
 /// Console-level errors.

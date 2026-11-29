@@ -20,20 +20,3 @@ pub fn prompt_pin(device_name: &str) -> HsmResult<Zeroizing<String>> {
 
     Ok(Zeroizing::new(pin))
 }
-
-/// Prompt for PIN with retry logic.
-pub fn prompt_pin_with_retry(device_name: &str, max_attempts: u32) -> HsmResult<Zeroizing<String>> {
-    for attempt in 1..=max_attempts {
-        match prompt_pin(device_name) {
-            Ok(pin) => return Ok(pin),
-            Err(HsmError::PinRequired) if attempt < max_attempts => {
-                eprintln!("PIN cannot be empty. Attempt {attempt}/{max_attempts}");
-            }
-            Err(e) if attempt < max_attempts => {
-                eprintln!("PIN entry failed: {e}. Attempt {attempt}/{max_attempts}");
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(HsmError::PinRequired)
-}

@@ -24,6 +24,7 @@
 
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
+use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use parking_lot::Mutex;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -41,32 +42,8 @@ pub const DEFAULT_HOT_KEY_CACHE_CAPACITY: usize =
 /// Observation-only counters for the hot-key cache.
 #[derive(Debug, Default)]
 pub struct HotKeyCacheStats {
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+    counters: CacheCounters,
     invalidations: AtomicU64,
-}
-
-impl HotKeyCacheStats {
-    #[inline]
-    fn record_hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_eviction(&self) {
-        self.evictions.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_invalidation(&self) {
-        self.invalidations.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// Point-in-time view of the hot-key cache.
@@ -76,12 +53,8 @@ impl HotKeyCacheStats {
 /// presence flag rather than by guessed values.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HotKeyCacheStatsSnapshot {
-    /// Lookups served from a shard.
-    pub hits: u64,
-    /// Lookups that had to fall through to the next cache level.
-    pub misses: u64,
-    /// Entries dropped to honour the per-shard bound.
-    pub evictions: u64,
+    /// Lookups served, missed, and entries dropped for the per-shard bound.
+    pub counters: CacheCountersSnapshot,
     /// Entries removed because the key was written in this execution.
     pub invalidations: u64,
     /// Resident entries at snapshot time.
@@ -97,12 +70,7 @@ pub struct HotKeyCacheStatsSnapshot {
 impl HotKeyCacheStatsSnapshot {
     /// Fraction of lookups served from the cache.
     pub fn hit_rate(&self) -> f64 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f64 / total as f64
-        }
+        self.counters.hit_rate()
     }
 }
 
@@ -155,12 +123,12 @@ impl HotKeyCache {
             Some(item) => {
                 let item = item.clone();
                 drop(shard);
-                self.stats.record_hit();
+                self.stats.counters.record_hit();
                 Some(item)
             }
             None => {
                 drop(shard);
-                self.stats.record_miss();
+                self.stats.counters.record_miss();
                 None
             }
         }
@@ -172,7 +140,7 @@ impl HotKeyCache {
         let displaced = shard.push(key, item);
         drop(shard);
         if displaced.is_some() {
-            self.stats.record_eviction();
+            self.stats.counters.record_eviction();
         } else {
             self.retained_entries.fetch_add(1, Ordering::Relaxed);
         }
@@ -185,7 +153,7 @@ impl HotKeyCache {
         drop(shard);
         if removed.is_some() {
             self.decrement_retained();
-            self.stats.record_invalidation();
+            self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -220,9 +188,7 @@ impl HotKeyCache {
     /// Returns a snapshot of the cache telemetry.
     pub fn stats_snapshot(&self) -> HotKeyCacheStatsSnapshot {
         HotKeyCacheStatsSnapshot {
-            hits: self.stats.hits.load(Ordering::Relaxed),
-            misses: self.stats.misses.load(Ordering::Relaxed),
-            evictions: self.stats.evictions.load(Ordering::Relaxed),
+            counters: self.stats.counters.snapshot(),
             invalidations: self.stats.invalidations.load(Ordering::Relaxed),
             retained_entries: self.len(),
             capacity: self.capacity,
@@ -273,8 +239,8 @@ mod tests {
         assert_eq!(second.value_bytes().as_ref(), &[0xaa]);
 
         let stats = cache.stats_snapshot();
-        assert_eq!(stats.hits, 2);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.counters.hits, 2);
+        assert_eq!(stats.counters.misses, 1);
         assert_eq!(stats.retained_entries, 1);
     }
 
@@ -295,7 +261,7 @@ mod tests {
         let stats = cache.stats_snapshot();
         assert_eq!(stats.capacity, 64);
         assert_eq!(stats.retained_entries, cache.len());
-        assert!(stats.evictions >= 512 - 64);
+        assert!(stats.counters.evictions >= 512 - 64);
     }
 
     #[test]

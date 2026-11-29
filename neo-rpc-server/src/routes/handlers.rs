@@ -6,8 +6,8 @@ use super::{
 use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
 use crate::rpc_server_settings::{RpcServerSettings, UnhandledExceptionPolicy};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
+use neo_crypto::Base64;
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -66,44 +66,19 @@ pub(super) async fn handle_get_request(
     // A11: charge only inside process_object (method tier). Pre-charging doubled GET cost.
     // Oversized / unparsable queries still pay Standard so they cannot bypass the limiter.
     let (response, unauthorized) = if raw_query.len() as u64 > max_query_len {
-        if let Some(outcome) = charge_standard_rate_limit(&filters, Some(client_ip)) {
-            (outcome.response, outcome.unauthorized)
-        } else {
-            (Some(error_response(None, RpcError::bad_request())), false)
-        }
+        rejected_request(&filters, Some(client_ip), RpcError::bad_request())
     } else {
         match query_to_request_value(&raw_query) {
             Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                if let Some(outcome) = charge_standard_rate_limit(&filters, Some(client_ip)) {
-                    (outcome.response, outcome.unauthorized)
-                } else {
-                    (Some(error_response(None, RpcError::bad_request())), false)
-                }
+                rejected_request(&filters, Some(client_ip), RpcError::bad_request())
             }
             Some(Value::Object(obj)) => {
                 let outcome =
                     process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
                 (outcome.response, outcome.unauthorized)
             }
-            Some(_) => {
-                if let Some(outcome) = charge_standard_rate_limit(&filters, Some(client_ip)) {
-                    (outcome.response, outcome.unauthorized)
-                } else {
-                    (
-                        Some(error_response(None, RpcError::invalid_request())),
-                        false,
-                    )
-                }
-            }
-            None => {
-                if let Some(outcome) = charge_standard_rate_limit(&filters, Some(client_ip)) {
-                    (outcome.response, outcome.unauthorized)
-                } else {
-                    (
-                        Some(error_response(None, RpcError::invalid_request())),
-                        false,
-                    )
-                }
+            Some(_) | None => {
+                rejected_request(&filters, Some(client_ip), RpcError::invalid_request())
             }
         }
     };
@@ -132,6 +107,21 @@ fn charge_standard_rate_limit(
     }
 }
 
+/// Answers a rejected request: the Standard-tier limiter is charged first
+/// so an unparsable or over-limit request cannot bypass rate limiting, then
+/// `error` becomes the response.
+fn rejected_request(
+    filters: &RpcFilters,
+    client_ip: Option<IpAddr>,
+    error: RpcError,
+) -> (Option<Value>, bool) {
+    if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
+        (outcome.response, outcome.unauthorized)
+    } else {
+        (Some(error_response(None, error)), false)
+    }
+}
+
 pub(super) fn process_body(
     filters: &RpcFilters,
     auth_header: Option<&str>,
@@ -140,18 +130,10 @@ pub(super) fn process_body(
 ) -> (Option<Value>, bool) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        Err(_) => {
-            if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
-                return (outcome.response, outcome.unauthorized);
-            }
-            return (Some(error_response(None, RpcError::bad_request())), false);
-        }
+        Err(_) => return rejected_request(filters, client_ip, RpcError::bad_request()),
     };
     if exceeds_max_depth(&parsed, MAX_PARAMS_DEPTH) {
-        if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
-            return (outcome.response, outcome.unauthorized);
-        }
-        return (Some(error_response(None, RpcError::bad_request())), false);
+        return rejected_request(filters, client_ip, RpcError::bad_request());
     }
 
     match parsed {
@@ -160,15 +142,7 @@ pub(super) fn process_body(
             let outcome = process_object(obj, filters, auth_header, client_ip);
             (outcome.response, outcome.unauthorized)
         }
-        _ => {
-            if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
-                return (outcome.response, outcome.unauthorized);
-            }
-            (
-                Some(error_response(None, RpcError::invalid_request())),
-                false,
-            )
-        }
+        _ => rejected_request(filters, client_ip, RpcError::invalid_request()),
     }
 }
 
@@ -408,8 +382,7 @@ pub(super) fn query_to_request_value(raw_query: &str) -> Option<Value> {
 }
 
 fn parse_query_params(input: &str) -> Option<Value> {
-    let decoded = BASE64_STANDARD
-        .decode(input)
+    let decoded = Base64::try_decode(input)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .or_else(|| serde_json::from_str::<Value>(input).ok())?;

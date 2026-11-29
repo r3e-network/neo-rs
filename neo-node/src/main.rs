@@ -33,8 +33,8 @@ mod import_acc;
 // tested for every feature set; without `full` only its tests read it.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod import_batching;
-// The stub importer keeps an identical `ImportSummary` surface, so without the
-// `full` feature nothing reads these observation-only helpers.
+// Without the `full` feature only the stub importer's `ImportSummary` re-export
+// reads these observation-only helpers.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod import_telemetry;
 mod migration;
@@ -45,32 +45,11 @@ mod neofs_sync;
 #[cfg(not(feature = "full"))]
 #[allow(missing_docs)]
 mod import_acc {
-    use crate::import_telemetry::{
-        FastPathDeltas, ImportCounters, LogsDeltas, ParallelDeltas, PersistenceProfileDeltas,
-    };
     use anyhow::{Result, bail};
     use neo_system::NeoSystem;
     use std::{path::Path, sync::Arc};
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct ImportSummary {
-        pub declared_start: u32,
-        pub declared_count: u32,
-        pub imported: u64,
-        pub skipped: u64,
-        pub final_height: u32,
-        pub elapsed_secs: f64,
-        /// Run-cumulative block/transaction counters.
-        pub counters: ImportCounters,
-        /// Fast-path counter delta measured across this run.
-        pub fast_path: FastPathDeltas,
-        /// Speculative-scheduler counter delta measured across this run.
-        pub parallel: ParallelDeltas,
-        /// Opt-in persistence-profile delta measured across this run.
-        pub profile: PersistenceProfileDeltas,
-        /// ApplicationLogs write coalescing measured across this run.
-        pub logs: LogsDeltas,
-    }
+    pub use crate::import_telemetry::ImportSummary;
 
     pub fn import_acc_file(
         _system: &Arc<NeoSystem>,
@@ -92,10 +71,16 @@ mod rpc_consensus;
 mod services;
 mod signing_provider;
 mod startup;
+// Store sizes per table: for the admin console, and for `--db-stat`, which
+// reads the store through the RocksDB provider.
+#[cfg(any(feature = "admin", feature = "full"))]
+mod store_stat;
 #[cfg(feature = "tee")]
 mod tee_integration;
 #[cfg(feature = "tee")]
 mod tee_wallet;
+#[cfg(test)]
+mod test_support;
 mod wallet_provider;
 
 use anyhow::Result;
@@ -126,7 +111,7 @@ fn maybe_enable_import_batch_profile(cli: &NodeCli) {
     if cli.import_acc.is_none() {
         return;
     }
-    if std::env::var_os("NEO_ROCKSDB_BATCH_PROFILE").is_some() {
+    if neo_primitives::env::is_set("NEO_ROCKSDB_BATCH_PROFILE") {
         return;
     }
 

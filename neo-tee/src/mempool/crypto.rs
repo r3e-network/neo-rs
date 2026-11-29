@@ -66,8 +66,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use rand::RngCore;
-use rand::rngs::OsRng;
+use neo_primitives::random;
 use std::fmt;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -137,8 +136,7 @@ impl fmt::Debug for CommitteeEpochKey {
 impl CommitteeEpochKey {
     /// Generate a fresh random epoch key for the given epoch.
     pub fn generate(epoch_id: u64) -> Self {
-        let mut secret = [0u8; DATA_KEY_LEN];
-        OsRng.fill_bytes(&mut secret);
+        let secret = random::random_array::<DATA_KEY_LEN>();
         Self {
             epoch_id,
             secret: Zeroizing::new(secret),
@@ -181,12 +179,9 @@ impl CommitteeEpochKey {
     /// Wrap (encapsulate) a data key under the epoch key.
     fn encapsulate(&self, data_key: &[u8; DATA_KEY_LEN], tx_hash: &[u8; 32]) -> TeeResult<Vec<u8>> {
         let wrapping_key = self.wrapping_key()?;
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce_bytes = random::random_array::<NONCE_LEN>();
 
-        let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|e| {
-            TeeError::CryptoError(format!("failed to build committee KEM cipher: {e}"))
-        })?;
+        let cipher = aead_cipher(&wrapping_key, "committee KEM cipher")?;
         let aad = committee_kem_aad(self.epoch_id, tx_hash);
         let wrapped = cipher
             .encrypt(
@@ -226,9 +221,7 @@ impl CommitteeEpochKey {
         }
 
         let wrapping_key = self.wrapping_key()?;
-        let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|e| {
-            TeeError::CryptoError(format!("failed to build committee KEM cipher: {e}"))
-        })?;
+        let cipher = aead_cipher(&wrapping_key, "committee KEM cipher")?;
         let aad = committee_kem_aad(self.epoch_id, tx_hash);
         let data_key = cipher
             .decrypt(
@@ -300,12 +293,10 @@ impl KeyEncapsulation {
                 let aad = sealed_kem_aad(tx_hash);
                 let sealed = seal_data(data_key, &sealing_key, &aad, counter)?;
 
-                let floor_path =
-                    rollback_floor::floor_path(enclave.config().sealed_data_path.as_path());
-                let current_floor = rollback_floor::load(&floor_path)?.unwrap_or(0);
-                if counter > current_floor {
-                    rollback_floor::store(&floor_path, counter)?;
-                }
+                rollback_floor::raise_to_cover(
+                    enclave.config().sealed_data_path.as_path(),
+                    counter,
+                )?;
 
                 sealed.to_bytes()
             }
@@ -344,35 +335,17 @@ impl KeyEncapsulation {
 
                 let sealed = SealedData::from_bytes(material)?;
 
-                // Rollback-floor acceptance, identical to `SealedKey::unseal`:
+                // Rollback-floor acceptance, shared with `SealedKey::unseal`:
                 // the blob counter must be covered by the external floor
                 // witness, and the floor must not be ahead of the live
                 // enclave counter. Any inconsistency fails closed.
-                let floor_path =
-                    rollback_floor::floor_path(enclave.config().sealed_data_path.as_path());
-                let enclave_counter = enclave.current_counter()?;
-                let floor = rollback_floor::load(&floor_path)?.ok_or_else(|| {
-                    TeeError::RollbackProtection(format!(
-                        "rollback floor witness {floor_path:?} is missing while a sealed KEM blob exists; \
-                         refusing to decapsulate (fail-closed)"
-                    ))
-                })?;
-
-                if floor > enclave_counter {
-                    return Err(TeeError::RollbackProtection(format!(
-                        "sealed-data state was rolled back: rollback floor {floor} is ahead of the \
-                         enclave monotonic counter {enclave_counter}; refusing to decapsulate (fail-closed)"
-                    )));
-                }
-
-                if sealed.counter > floor {
-                    return Err(TeeError::RollbackProtection(format!(
-                        "sealed KEM blob counter {} is ahead of the rollback floor {floor}; the floor \
-                         witness was rolled back or the blob is foreign; refusing to decapsulate \
-                         (fail-closed)",
-                        sealed.counter
-                    )));
-                }
+                rollback_floor::enforce_blob_counter(
+                    enclave,
+                    sealed.counter,
+                    "sealed KEM blob",
+                    "",
+                    "decapsulate",
+                )?;
 
                 let sealing_key = enclave.sealing_key()?;
                 let data_key = unseal_data(&sealed, &sealing_key, Some(sealed.counter))?;
@@ -549,13 +522,11 @@ impl ContentCipher {
         tx_hash: &[u8; 32],
         kem: &KeyEncapsulation,
     ) -> TeeResult<MempoolCiphertext> {
-        let mut data_key = Zeroizing::new([0u8; DATA_KEY_LEN]);
-        OsRng.fill_bytes(&mut data_key[..]);
+        let data_key = Zeroizing::new(random::random_array::<DATA_KEY_LEN>());
 
         let encapsulated_key = kem.encapsulate(&data_key, tx_hash)?;
 
-        let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        let nonce = random::random_array::<NONCE_LEN>();
 
         let envelope = MempoolCiphertext {
             version: CIPHERTEXT_VERSION,
@@ -567,8 +538,7 @@ impl ContentCipher {
         };
         let aad = content_aad(&envelope.header_bytes(), tx_hash);
 
-        let cipher = Aes256Gcm::new_from_slice(&data_key[..])
-            .map_err(|e| TeeError::CryptoError(format!("failed to build content cipher: {e}")))?;
+        let cipher = aead_cipher(&data_key[..], "content cipher")?;
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -623,8 +593,7 @@ impl ContentCipher {
         )?;
 
         let aad = content_aad(&ciphertext.header_bytes(), tx_hash);
-        let cipher = Aes256Gcm::new_from_slice(&data_key[..])
-            .map_err(|e| TeeError::CryptoError(format!("failed to build content cipher: {e}")))?;
+        let cipher = aead_cipher(&data_key[..], "content cipher")?;
         let plaintext = cipher
             .decrypt(
                 Nonce::from_slice(&ciphertext.nonce),
@@ -641,6 +610,12 @@ impl ContentCipher {
 
         Ok(Zeroizing::new(plaintext))
     }
+}
+
+/// Build the AES-256-GCM cipher for `key`, naming `what` in the error text.
+fn aead_cipher(key: &[u8], what: &str) -> TeeResult<Aes256Gcm> {
+    Aes256Gcm::new_from_slice(key)
+        .map_err(|e| TeeError::CryptoError(format!("failed to build {what}: {e}")))
 }
 
 /// AAD for the payload AEAD layer: authenticated header || tx hash.

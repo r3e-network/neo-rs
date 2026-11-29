@@ -3,6 +3,7 @@
 use crate::enclave::{SealedData, TeeEnclave, rollback_floor, seal_data, unseal_data};
 use crate::error::{TeeError, TeeResult};
 use neo_crypto::Base58;
+use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -46,16 +47,9 @@ impl SealedKey {
         // object), so a later rollback of the host-side counter state can be
         // detected at unseal time. Fail closed: if the floor cannot be loaded
         // (corrupt) or persisted, the seal is refused.
-        let floor_path = rollback_floor::floor_path(enclave.config().sealed_data_path.as_path());
-        let current_floor = rollback_floor::load(&floor_path)?.unwrap_or(0);
-        if counter > current_floor {
-            rollback_floor::store(&floor_path, counter)?;
-        }
+        rollback_floor::raise_to_cover(enclave.config().sealed_data_path.as_path(), counter)?;
 
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let created_at = unix_secs();
 
         Ok(Self {
             sealed_data,
@@ -105,29 +99,13 @@ impl SealedKey {
 
         // T43: load the external floor witness and enforce it against both
         // the blob and the enclave's live counter state.
-        let floor_path = rollback_floor::floor_path(enclave.config().sealed_data_path.as_path());
-        let enclave_counter = enclave.current_counter()?;
-        let floor = rollback_floor::load(&floor_path)?.ok_or_else(|| {
-            TeeError::RollbackProtection(format!(
-                "rollback floor witness {floor_path:?} is missing while a sealed blob exists \
-                 (tampering or pre-T43 blob); refusing to unseal (fail-closed)"
-            ))
-        })?;
-
-        if floor > enclave_counter {
-            return Err(TeeError::RollbackProtection(format!(
-                "sealed-data state was rolled back: rollback floor {floor} is ahead of the \
-                 enclave monotonic counter {enclave_counter}; refusing to unseal (fail-closed)"
-            )));
-        }
-
-        if self.sealed_data.counter > floor {
-            return Err(TeeError::RollbackProtection(format!(
-                "sealed blob counter {} is ahead of the rollback floor {floor}; the floor \
-                 witness was rolled back or the blob is foreign; refusing to unseal (fail-closed)",
-                self.sealed_data.counter
-            )));
-        }
+        rollback_floor::enforce_blob_counter(
+            enclave,
+            self.sealed_data.counter,
+            "sealed blob",
+            " (tampering or pre-T43 blob)",
+            "unseal",
+        )?;
 
         // Verify AAD matches
         let mut expected_aad = Vec::new();

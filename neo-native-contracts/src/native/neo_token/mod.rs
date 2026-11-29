@@ -14,7 +14,6 @@
 //! `crate::smart_contract::native::*` becomes `crate::native::*`.
 
 use super::{
-    contract_management::ContractManagement,
     fungible_token::{FungibleToken, PREFIX_ACCOUNT},
     gas_token::GasToken,
     helpers::{NativeHelpers, serialize_stack_value_native},
@@ -31,7 +30,6 @@ use neo_smart_contract::binary_serializer::BinarySerializer;
 use neo_smart_contract::contract::Contract;
 use neo_smart_contract::error::{CoreError, CoreResult, ToNativeError};
 use neo_smart_contract::helper::Helper;
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_smart_contract::storage_context::StorageContext;
 use neo_smart_contract::storage_item::StorageItemExt;
 use neo_storage::StorageItem;
@@ -39,7 +37,6 @@ use neo_storage::StorageKey;
 use neo_storage::persistence::{
     read_only_store::ReadOnlyStoreGeneric, seek_direction::SeekDirection,
 };
-use neo_vm::ExecutionEngineLimits;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use num_bigint::BigInt;

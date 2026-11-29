@@ -1,7 +1,8 @@
-use super::helpers::{create_test_validators, create_validators_with_keys, sign_payload};
+use super::helpers::{create_validators_with_keys, sign_payload};
 use crate::ConsensusService;
 use crate::messages::{ConsensusPayload, PrepareRequestMessage};
 use crate::service::helpers::current_timestamp;
+use crate::test_support::create_test_validators;
 use crate::{ConsensusError, ConsensusMessageType};
 use neo_primitives::UInt256;
 use tokio::sync::mpsc;

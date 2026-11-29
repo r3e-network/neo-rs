@@ -1,5 +1,5 @@
 use super::MptCache;
-use super::cache::{GlobalNodeCache, MptStoreSnapshot, NODE_KEY_PREFIX, node_key};
+use super::cache::{GlobalNodeCache, MemorySnapshot, MptStoreSnapshot, NODE_KEY_PREFIX, node_key};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 use super::node_type::NodeType;
@@ -10,9 +10,8 @@ use super::proof_cache::{
 };
 use crate::Crypto;
 use neo_primitives::UInt256;
-use parking_lot::Mutex;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 mod lookup;

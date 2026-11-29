@@ -11,6 +11,8 @@
 //! * Transfer outputs ([`transfer_output`]) and the active-wallet provider
 //!   ([`wallet_provider`]).
 //! * Unified, policy-bound signing service contracts ([`signing`]).
+//! * Accounts and account indexes for keys held by an HSM or enclave
+//!   ([`external_key`]).
 //!
 //! # Features
 //!
@@ -27,6 +29,7 @@ pub mod bip32;
 pub mod bip39;
 
 pub mod account;
+pub mod external_key;
 pub mod helper;
 pub mod key_pair;
 pub mod multisig;
@@ -43,6 +46,7 @@ pub use bip39::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_
 // Core wallet types re-exported at the crate root for ergonomic access.
 pub use account::{Contract, StandardWalletAccount, UnlockState, WalletAccount, Witness};
 pub use bip32::{ExtendedKey, KeyPath};
+pub use external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 pub use helper::{AccountScriptResolver, Base58CheckDecode, Helper, emit_transfer};
 pub use key_pair::KeyPair;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};

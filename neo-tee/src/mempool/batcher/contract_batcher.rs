@@ -196,7 +196,6 @@ impl ContractBatchScheduler {
     /// - Converts descriptor to UInt160 using Neo interop hash algorithm
     /// - For CALLT (opcode 0x4E), returns None because resolution requires a
     ///   token table lookup
-    #[allow(clippy::collapsible_match)]
     fn extract_contract_hash(&self, data: &[u8]) -> Option<UInt160> {
         if data.is_empty() {
             return None;

@@ -15,27 +15,23 @@ workspace = true
 neo-crypto = { workspace = true }
 
 # Third-party (registered in workspace.dependencies)
-hex = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "macros", "sync"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 
-# NeoFS gRPC transport (optional). No [workspace.dependencies] entries for
-# tonic/prost; kept inline like neo-oracle does.
-tonic = { version = "0.13", features = ["transport", "tls-ring", "tls-webpki-roots"], optional = true }
-prost = { version = "0.13", optional = true }
+# NeoFS gRPC transport (optional).
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Digest-based test vectors
-sha2 = { workspace = true }
 
 [build-dependencies]
 # Only used when the `grpc` feature is enabled (build.rs checks
 # CARGO_FEATURE_GRPC). Cargo does not support feature-gating build-deps, so
 # they are always compiled.
-tonic-build = "0.13"
-protoc-bin-vendored = "3.0"
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
 
 [features]
 default = []

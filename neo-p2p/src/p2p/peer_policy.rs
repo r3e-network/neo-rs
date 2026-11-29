@@ -12,6 +12,7 @@
 use governor::{
     DefaultDirectRateLimiter, Quota, RateLimiter, middleware::StateInformationMiddleware,
 };
+use neo_primitives::time_provider::unix_secs;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -354,8 +355,10 @@ impl Default for PeerReputation {
 pub struct BanEntry {
     /// IP address of the banned peer.
     pub ip: IpAddr,
-    /// Time when the ban was issued.
-    pub banned_at: Instant,
+    /// Unix second the ban was issued. Kept on the wall clock, not a
+    /// monotonic one, so the term can be written out and read back after a
+    /// restart (see [`BanList::restore`]).
+    pub banned_at: u64,
     /// Duration of the ban.
     pub duration: Duration,
     /// Reason for the ban.
@@ -367,21 +370,31 @@ impl BanEntry {
     pub fn new(ip: IpAddr, duration: Duration, reason: impl Into<String>) -> Self {
         Self {
             ip,
-            banned_at: Instant::now(),
+            banned_at: unix_secs(),
             duration,
             reason: reason.into(),
         }
     }
 
-    /// Returns true if the ban has expired.
+    fn elapsed_secs(&self) -> u64 {
+        unix_secs().saturating_sub(self.banned_at)
+    }
+
+    /// Returns true if the ban has expired. A zero-length term is expired at
+    /// once.
     pub fn is_expired(&self) -> bool {
-        Instant::now().duration_since(self.banned_at) > self.duration
+        self.elapsed_secs() >= self.duration.as_secs()
     }
 
     /// Returns the remaining time until the ban expires.
     pub fn remaining(&self) -> Duration {
-        let elapsed = Instant::now().duration_since(self.banned_at);
-        self.duration.saturating_sub(elapsed)
+        self.duration
+            .saturating_sub(Duration::from_secs(self.elapsed_secs()))
+    }
+
+    /// Unix second the ban ends.
+    pub fn expires_at_unix(&self) -> u64 {
+        self.banned_at.saturating_add(self.duration.as_secs())
     }
 }
 
@@ -426,6 +439,18 @@ impl BanList {
         self.bans.remove(ip).is_some()
     }
 
+    /// Builds the list from bans read back after a restart. Terms that have
+    /// already run out are dropped: nothing is left to enforce.
+    pub fn restore(entries: impl IntoIterator<Item = BanEntry>) -> Self {
+        Self {
+            bans: entries
+                .into_iter()
+                .filter(|entry| !entry.is_expired())
+                .map(|entry| (entry.ip, entry))
+                .collect(),
+        }
+    }
+
     /// Returns true if the IP address is currently banned.
     pub fn is_banned(&self, ip: &IpAddr) -> bool {
         self.bans.get(ip).is_some_and(|entry| !entry.is_expired())
@@ -456,9 +481,9 @@ impl BanList {
 
 #[cfg(test)]
 mod ban_list_tests {
-    use super::{BanEntry, BanList};
+    use super::{BanEntry, BanList, unix_secs};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn test_ip(octet: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet))
@@ -467,12 +492,40 @@ mod ban_list_tests {
     fn expired_entry(ip: IpAddr) -> BanEntry {
         BanEntry {
             ip,
-            banned_at: Instant::now()
-                .checked_sub(Duration::from_secs(2))
-                .expect("test clock retains 2 seconds of history"),
+            banned_at: unix_secs().saturating_sub(3),
             duration: Duration::from_secs(1),
             reason: "expired".to_string(),
         }
+    }
+
+    #[test]
+    fn ban_list_restore_keeps_only_the_terms_still_running() {
+        let now = unix_secs();
+        let running = test_ip(9);
+        let expired = test_ip(10);
+        let bans = BanList::restore([
+            BanEntry {
+                ip: running,
+                banned_at: now,
+                duration: Duration::from_secs(3600),
+                reason: "restored".to_string(),
+            },
+            expired_entry(expired),
+            BanEntry {
+                ip: running,
+                banned_at: now.saturating_sub(60),
+                duration: Duration::from_secs(3600),
+                reason: "restored".to_string(),
+            },
+        ]);
+
+        assert!(bans.is_banned(&running));
+        assert_eq!(
+            bans.get_ban(&running).expect("active").expires_at_unix(),
+            now + 3540
+        );
+        assert!(!bans.is_banned(&expired));
+        assert_eq!(bans.active_ban_count(), 1);
     }
 
     #[test]
@@ -536,9 +589,7 @@ mod ban_list_tests {
     fn expired_term(ip: IpAddr, duration: Duration) -> BanEntry {
         BanEntry {
             ip,
-            banned_at: Instant::now()
-                .checked_sub(duration + Duration::from_secs(1))
-                .expect("test clock retains the ban term"),
+            banned_at: unix_secs().saturating_sub(duration.as_secs() + 1),
             duration,
             reason: "expired term".to_string(),
         }

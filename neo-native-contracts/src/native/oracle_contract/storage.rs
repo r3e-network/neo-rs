@@ -59,7 +59,7 @@ impl OracleContract {
             .unwrap_or(0);
         let next = current
             .checked_add(1)
-            .ok_or_else(|| Error::runtime_error("Next request id overflowed"))?;
+            .ok_or_else(|| Error::native_contract("Next request id overflowed"))?;
         let next_bytes = BigInt::from(next).to_signed_bytes_le();
         self.put_item(snapshot, key, StorageItem::from_bytes(next_bytes));
         Ok(current)

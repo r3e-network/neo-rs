@@ -32,8 +32,9 @@
 
 use crate::StateRoot;
 use crate::commit_handlers::{
-    PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, TrieNodeStore, deserialize_state_root_record,
-    serialize_state_root_record, state_root_record_key as canonical_record_key,
+    PREFIX_STATE_ROOT, PREFIX_TRIE_NODE, PREFIX_VALIDATED_STATE_ROOT, STATE_ROOT_STORAGE_ID,
+    TrieNodeStore, deserialize_state_root_record, serialize_state_root_record,
+    state_root_record_key as canonical_record_key,
     validated_state_root_record_key as canonical_validated_record_key,
 };
 use crate::store::{PREFIX_LOCAL_ROOT_INDEX, PREFIX_VALIDATED_ROOT_INDEX};
@@ -114,6 +115,22 @@ pub fn local_root_cursor_key() -> StorageKey {
 #[must_use]
 pub fn validated_root_cursor_key() -> StorageKey {
     StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_VALIDATED_ROOT_INDEX])
+}
+
+/// What the state service keeps in the chain store, each record group with
+/// the name of what it holds and the key prefix that follows the namespace id.
+///
+/// The one definition of these names, for tools that report what a chain store
+/// holds (`neo-node --db-stat`).
+#[must_use]
+pub fn record_groups() -> [(&'static str, u8); 5] {
+    [
+        ("State roots", PREFIX_STATE_ROOT),
+        ("Validator-signed state roots", PREFIX_VALIDATED_STATE_ROOT),
+        ("State trie nodes", PREFIX_TRIE_NODE),
+        ("Local state root cursor", PREFIX_LOCAL_ROOT_INDEX),
+        ("Validated state root cursor", PREFIX_VALIDATED_ROOT_INDEX),
+    ]
 }
 
 /// Encodes a cursor value (`u64` big-endian holding a `u32` height).

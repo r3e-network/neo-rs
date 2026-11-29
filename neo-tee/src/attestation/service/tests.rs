@@ -1,5 +1,6 @@
 use super::*;
 use crate::enclave::EnclaveConfig;
+use neo_crypto::Hex;
 use tempfile::tempdir;
 
 fn setup_service() -> (tempfile::TempDir, AttestationService) {
@@ -77,8 +78,8 @@ fn test_mrenclave_mismatch() {
     assert!(result.is_err());
     match result.unwrap_err() {
         TeeError::MrEnclaveMismatch { expected, actual } => {
-            assert_eq!(expected, hex::encode(wrong_mrenclave));
-            assert_eq!(actual, hex::encode(report.mrenclave));
+            assert_eq!(expected, Hex::encode(wrong_mrenclave));
+            assert_eq!(actual, Hex::encode(report.mrenclave));
         }
         _ => panic!("Expected MrEnclaveMismatch error"),
     }
@@ -96,8 +97,8 @@ fn test_mrsigner_mismatch() {
     assert!(result.is_err());
     match result.unwrap_err() {
         TeeError::MrSignerMismatch { expected, actual } => {
-            assert_eq!(expected, hex::encode(wrong_mrsigner));
-            assert_eq!(actual, hex::encode(report.mrsigner));
+            assert_eq!(expected, Hex::encode(wrong_mrsigner));
+            assert_eq!(actual, Hex::encode(report.mrsigner));
         }
         _ => panic!("Expected MrSignerMismatch error"),
     }

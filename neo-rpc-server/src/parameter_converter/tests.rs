@@ -1,5 +1,6 @@
 use super::*;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use crate::rpc_error::RpcError;
+use neo_crypto::Base64;
 use neo_json::{JArray, JObject, JToken};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
@@ -596,15 +597,11 @@ fn signers_accept_flat_entry_with_witness() {
     let witness = &parsed.witnesses()[0];
     assert_eq!(
         witness.invocation_script(),
-        BASE64_STANDARD
-            .decode("SGVsbG8K")
-            .expect("decode invocation")
+        Base64::decode("SGVsbG8K").expect("decode invocation")
     );
     assert_eq!(
         witness.verification_script(),
-        BASE64_STANDARD
-            .decode("V29ybGQK")
-            .expect("decode verification")
+        Base64::decode("V29ybGQK").expect("decode verification")
     );
 }
 

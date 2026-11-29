@@ -553,17 +553,11 @@ impl SignerService {
         };
 
         let auth_digest = response.auth_digest()?;
-        let session_signature = Secp256r1Crypto::sign_prehash(
+        response.session_signature = Some(sign_session_authentication(
+            session,
             &auth_digest,
-            &session.session_private_key,
-        )
-        .map_err(|error| {
-            SignError::new(
-                SignErrorCode::ProviderFailure,
-                format!("failed to authenticate the response with the session key: {error}"),
-            )
-        })?;
-        response.session_signature = Some(session_signature.to_vec());
+            "response",
+        )?);
 
         journal
             .record_succeeded(request, &response, slot)
@@ -602,17 +596,29 @@ impl SignerService {
             session_signature: None,
         };
         let auth_digest = rejection.auth_digest()?;
-        let session_signature = Secp256r1Crypto::sign_prehash(
+        rejection.session_signature = Some(sign_session_authentication(
+            session,
             &auth_digest,
-            &session.session_private_key,
-        )
+            "rejection",
+        )?);
+        Ok(rejection)
+    }
+}
+
+/// Authenticates one terminal answer: signs its binding digest with the
+/// attested session key. Every response and permanent rejection of the
+/// protocol is authenticated this way.
+fn sign_session_authentication(
+    session: &SessionRecord,
+    auth_digest: &[u8; 32],
+    what: &str,
+) -> SignResult<Vec<u8>> {
+    Secp256r1Crypto::sign_prehash(auth_digest, &session.session_private_key)
+        .map(|signature| signature.to_vec())
         .map_err(|error| {
             SignError::new(
                 SignErrorCode::ProviderFailure,
-                format!("failed to authenticate the rejection with the session key: {error}"),
+                format!("failed to authenticate the {what} with the session key: {error}"),
             )
-        })?;
-        rejection.session_signature = Some(session_signature.to_vec());
-        Ok(rejection)
-    }
+        })
 }

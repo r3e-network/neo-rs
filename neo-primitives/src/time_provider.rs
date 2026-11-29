@@ -12,8 +12,26 @@ pub trait TimeSource: Send + Sync {
 
     /// Returns the current UTC time as Unix epoch milliseconds.
     fn utc_now_timestamp_millis(&self) -> i64 {
-        datetime_to_millis(self.utc_now())
+        self.utc_now().timestamp_millis()
     }
+}
+
+/// Seconds elapsed since the Unix epoch on the active [`TimeSource`].
+///
+/// This is the workspace's single wall-clock read for timestamps. A clock
+/// before the epoch reads as `0`, so no caller has to recover from an error it
+/// could not handle anyway.
+#[inline]
+pub fn unix_secs() -> u64 {
+    unix_millis() / 1000
+}
+
+/// Milliseconds elapsed since the Unix epoch on the active [`TimeSource`].
+///
+/// See [`unix_secs`] for the pre-epoch convention.
+#[inline]
+pub fn unix_millis() -> u64 {
+    TimeProvider::current().utc_now_timestamp_millis().max(0) as u64
 }
 
 #[derive(Debug, Default)]
@@ -47,10 +65,6 @@ impl TimeProvider {
     pub fn reset_to_default() {
         *CURRENT_TIME_SOURCE.write() = Arc::new(SystemTimeSource);
     }
-}
-
-fn datetime_to_millis(datetime: DateTime<Utc>) -> i64 {
-    datetime.timestamp_millis()
 }
 
 #[cfg(test)]

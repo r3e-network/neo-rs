@@ -6,8 +6,10 @@
 //! model-selected network tooling.
 
 mod action_store;
+mod admission;
 mod agent;
 mod audit;
+mod chain_journal;
 mod config;
 mod diagnosis;
 mod durable_actions;
@@ -22,6 +24,9 @@ mod store_files;
 pub use action_store::{
     ActionBinding, ActionRecord, ActionState, ActionStoreError, ActionStoreOptions, AdmitOutcome,
     DurableActionStore,
+};
+pub use admission::{
+    SENDER_ADMISSION_BURST_TRIGGER, SenderBurst, SenderBurstDetector, is_sender_authorized_failure,
 };
 pub use agent::{AgentError, DiagnosticAgent, DiagnosticReport, ModelFailure};
 pub use audit::{
@@ -65,11 +70,12 @@ pub use provider::{
     ProviderError, ProviderKind, RuntimeLimits,
 };
 pub use runtime::{
-    ActionResult, AiAgentRuntime, AiAgentStatusSnapshot, ChainBlockHash, ChainHost,
-    DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult, ExecutionObservation,
+    ActionResult, AdmissionVerdict, AiAgentRuntime, AiAgentStatusSnapshot, ChainBlockHash,
+    ChainHost, DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult, ExecutionObservation,
     ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion, ProbeControl,
     ProbeHost, ProbeSession, ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig,
-    QuarantineMetadata, RuntimeHost, TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
+    QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
+    TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, UnsignedTransaction,
 };
 #[doc(hidden)]

@@ -1,49 +1,13 @@
 //! Integration tests for NEO token native contract.
 
+mod common;
+
+use common::make_test_engine;
 use neo_native_contracts::{NativeContract, NeoToken};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_storage::persistence::PersistenceDataCache;
+use num_bigint::BigInt;
 use std::sync::Arc;
-
-fn make_test_settings() -> ProtocolSettings {
-    ProtocolSettings::default()
-}
-
-fn make_test_block(index: u32) -> Block {
-    let header = neo_protocol::execution::BlockHeader::new(
-        0,
-        neo_primitives::UInt256::zero(),
-        neo_primitives::UInt256::zero(),
-        1468595301000,
-        0,
-        index,
-        0,
-        neo_primitives::UInt160::zero(),
-        vec![],
-    );
-    Block::new(header, vec![])
-}
-
-fn make_test_engine(snapshot: Arc<PersistenceDataCache>) -> ApplicationEngine {
-    let settings = make_test_settings();
-    let block = make_test_block(0);
-
-    ApplicationEngine::new(
-        neo_primitives::trigger_type::TriggerType::Application,
-        None,
-        snapshot,
-        Some(neo_protocol::execution::conversions::convert_ledger_block(
-            block,
-        )),
-        settings,
-        i64::MAX,
-        None,
-        neo_native_contracts::composition::default_native_services(),
-    )
-    .expect("create engine")
-}
 
 #[test]
 fn neo_token_has_correct_id() {
@@ -131,9 +95,13 @@ fn neo_token_total_supply_is_100_million() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let mut engine = make_test_engine(snapshot);
 
-    let result = neo.invoke(&mut engine, "totalSupply", &[]);
-    // Should succeed or fail gracefully
-    assert!(result.is_ok() || result.is_err());
+    let result = neo
+        .invoke(&mut engine, "totalSupply", &[])
+        .expect("totalSupply");
+    assert_eq!(
+        BigInt::from_signed_bytes_le(&result),
+        BigInt::from(100_000_000)
+    );
 }
 
 #[test]

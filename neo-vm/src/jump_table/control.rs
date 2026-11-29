@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use num_bigint::BigInt;
+
 use crate::Instruction;
 use crate::OpCode;
 use crate::StackItem;
@@ -65,232 +67,171 @@ pub fn nop(_engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResul
     Ok(())
 }
 
+/// Reads the 1-byte jump distance of the short-form jump opcodes.
+fn short_offset(instruction: &Instruction) -> i32 {
+    i32::from(instruction.token_i8())
+}
+
+/// Reads the 4-byte jump distance of the `_L` jump opcodes.
+fn long_offset(instruction: &Instruction) -> i32 {
+    instruction.token_i32()
+}
+
+/// Executes an unconditional jump of the given offset width.
+fn jump_by_offset(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    offset: fn(&Instruction) -> i32,
+) -> VmResult<()> {
+    engine.execute_jump_offset(offset(instruction))
+}
+
 /// JMP - Jump with signed byte offset
 #[inline]
 pub fn jmp(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let offset = i32::from(instruction.token_i8());
-    engine.execute_jump_offset(offset)
+    jump_by_offset(engine, instruction, short_offset)
 }
 
 /// `JMP_L` - Jump with 32-bit offset
 #[inline]
 pub fn jmp_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let offset = instruction.token_i32();
-    engine.execute_jump_offset(offset)
+    jump_by_offset(engine, instruction, long_offset)
+}
+
+/// Jumps when the popped boolean matches `jump_if` (C# `JmpIf`/`JmpIfNot`).
+fn conditional_jump(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    jump_if: bool,
+    offset: fn(&Instruction) -> i32,
+) -> VmResult<()> {
+    if engine.pop()?.as_boolean()? == jump_if {
+        engine.execute_jump_offset(offset(instruction))?;
+    }
+    Ok(())
 }
 
 /// JMPIF - Jump if true
 #[inline]
 pub fn jmpif(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    if engine.pop()?.as_boolean()? {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    conditional_jump(engine, instruction, true, short_offset)
 }
 
 /// `JMPIF_L` - Jump if true (32-bit)
 #[inline]
 pub fn jmpif_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    if engine.pop()?.as_boolean()? {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    conditional_jump(engine, instruction, true, long_offset)
 }
 
 /// JMPIFNOT - Jump if false
 #[inline]
 pub fn jmpifnot(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    if !engine.pop()?.as_boolean()? {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    conditional_jump(engine, instruction, false, short_offset)
 }
 
 /// `JMPIFNOT_L` - Jump if false (32-bit)
 #[inline]
 pub fn jmpifnot_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    if !engine.pop()?.as_boolean()? {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
+    conditional_jump(engine, instruction, false, long_offset)
+}
+
+/// Pops two integers (`x1` below `x2`) and jumps when `x1 <cmp> x2` holds
+/// (C# `Equal`, `GreaterThan`, ...). `offset` selects the 1-byte or 4-byte
+/// jump distance.
+fn comparison_jump(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    cmp: fn(BigInt, BigInt) -> bool,
+    offset: fn(&Instruction) -> i32,
+) -> VmResult<()> {
+    let x2 = engine.pop()?.into_int()?;
+    let x1 = engine.pop()?.into_int()?;
+    if cmp(x1, x2) {
+        engine.execute_jump_offset(offset(instruction))?;
     }
     Ok(())
 }
 
 /// JMPEQ - Jump if equal
 pub fn jmpeq(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let x2 = engine.pop()?.into_int()?;
-    let x1 = engine.pop()?.into_int()?;
-    if x1 == x2 {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a == b, short_offset)
 }
 
 /// `JMPEQ_L` - Jump if equal (32-bit)
 pub fn jmpeq_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let x2 = engine.pop()?.into_int()?;
-    let x1 = engine.pop()?.into_int()?;
-    if x1 == x2 {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a == b, long_offset)
 }
 
 /// JMPNE - Jump if not equal
 pub fn jmpne(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let x2 = engine.pop()?.into_int()?;
-    let x1 = engine.pop()?.into_int()?;
-    if x1 != x2 {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a != b, short_offset)
 }
 
 /// `JMPNE_L` - Jump if not equal (32-bit)
 pub fn jmpne_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let x2 = engine.pop()?.into_int()?;
-    let x1 = engine.pop()?.into_int()?;
-    if x1 != x2 {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a != b, long_offset)
 }
 
 /// JMPGT - Jump if greater than
 pub fn jmpgt(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int > b_int {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a > b, short_offset)
 }
 
 /// `JMPGT_L` - Jump if greater than (32-bit)
 pub fn jmpgt_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int > b_int {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a > b, long_offset)
 }
 
 /// JMPGE - Jump if greater or equal
 pub fn jmpge(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int >= b_int {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a >= b, short_offset)
 }
 
 /// `JMPGE_L` - Jump if greater or equal (32-bit)
 pub fn jmpge_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int >= b_int {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a >= b, long_offset)
 }
 
 /// JMPLT - Jump if less than
 pub fn jmplt(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int < b_int {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a < b, short_offset)
 }
 
 /// `JMPLT_L` - Jump if less than (32-bit)
 pub fn jmplt_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int < b_int {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a < b, long_offset)
 }
 
 /// JMPLE - Jump if less or equal
 pub fn jmple(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int <= b_int {
-        let offset = i32::from(instruction.token_i8());
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a <= b, short_offset)
 }
 
 /// `JMPLE_L` - Jump if less or equal (32-bit)
 pub fn jmple_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let b = engine.pop()?;
-    let a = engine.pop()?;
-    let a_int = a.into_int()?;
-    let b_int = b.into_int()?;
-    if a_int <= b_int {
-        let offset = instruction.token_i32();
-        engine.execute_jump_offset(offset)?;
-    }
-    Ok(())
+    comparison_jump(engine, instruction, |a, b| a <= b, long_offset)
+}
+
+/// Calls the function at `ip + offset` (C# `Call`/`Call_L`).
+fn call_at(engine: &mut ExecutionEngine, offset: isize) -> VmResult<()> {
+    let context = engine
+        .current_context()
+        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let position = context
+        .instruction_pointer()
+        .checked_add_signed(offset)
+        .ok_or_else(|| VmError::InvalidJump(offset as i32))?;
+    engine.execute_call(position)
 }
 
 /// CALL - Call function
 pub fn call(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let offset = instruction.token_i8() as isize;
-    let context = engine
-        .current_context()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-    let position = context
-        .instruction_pointer()
-        .checked_add_signed(offset)
-        .ok_or_else(|| VmError::InvalidJump(offset as i32))?;
-    engine.execute_call(position)
+    call_at(engine, isize::from(instruction.token_i8()))
 }
 
 /// `CALL_L` - Call function (32-bit)
 pub fn call_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let offset = instruction.token_i32() as isize;
-    let context = engine
-        .current_context()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-    let position = context
-        .instruction_pointer()
-        .checked_add_signed(offset)
-        .ok_or_else(|| VmError::InvalidJump(offset as i32))?;
-    engine.execute_call(position)
+    call_at(engine, instruction.token_i32() as isize)
 }
 
 /// CALLA - Call function at address from stack
@@ -492,44 +433,6 @@ pub fn ret(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult
 pub fn syscall(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
     let descriptor = instruction.token_u32();
     engine.on_syscall(descriptor)
-}
-
-/// Compatibility module exposing the exception-handling ops with explicit names,
-/// matching the helper layout used in the C# test suite.
-pub mod exception_handling {
-    use crate::Instruction;
-    use crate::error::VmResult;
-    use crate::execution_engine::ExecutionEngine;
-
-    /// Executes the TRY opcode for exception handling.
-    pub fn try_op(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::r#try(engine, instruction)
-    }
-
-    /// Executes the TRY_L opcode (long form) for exception handling.
-    pub fn try_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::try_l(engine, instruction)
-    }
-
-    /// Executes the ENDTRY opcode to end a try block.
-    pub fn endtry(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::endtry(engine, instruction)
-    }
-
-    /// Executes the ENDTRY_L opcode (long form) to end a try block.
-    pub fn endtry_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::endtry_l(engine, instruction)
-    }
-
-    /// Executes the ENDFINALLY opcode to end a finally block.
-    pub fn endfinally(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::endfinally(engine, instruction)
-    }
-
-    /// Executes the THROW opcode to throw an exception.
-    pub fn throw(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-        super::throw(engine, instruction)
-    }
 }
 
 #[cfg(test)]

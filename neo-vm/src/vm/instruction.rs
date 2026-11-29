@@ -66,6 +66,26 @@ impl InstructionError {
 /// Result type for shared NeoVM instruction operations.
 pub type InstructionResult<T> = Result<T, InstructionError>;
 
+/// Reads a PUSHDATA payload of `length` bytes starting at `data_start`,
+/// rejecting an overflowing or out-of-bounds operand under the opcode's name.
+fn read_pushdata_operand(
+    script: &[u8],
+    data_start: usize,
+    length: usize,
+    opcode: OpCode,
+) -> InstructionResult<Vec<u8>> {
+    let data_end = data_start.checked_add(length).ok_or_else(|| {
+        InstructionError::parse(format!("{opcode:?} operand size overflowed script bounds"))
+    })?;
+    if data_end > script.len() {
+        return Err(InstructionError::parse(format!(
+            "{opcode:?} operand size exceeds script bounds: {data_start} + {length} > {}",
+            script.len()
+        )));
+    }
+    Ok(script[data_start..data_end].to_vec())
+}
+
 /// Represents a parsed NeoVM instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
@@ -104,17 +124,7 @@ impl Instruction {
                         return Err(InstructionError::parse("PUSHDATA1 missing length byte"));
                     }
                     let length = script[length_prefix_start] as usize;
-                    let data_start = length_prefix_start + 1;
-                    let data_end = data_start.checked_add(length).ok_or_else(|| {
-                        InstructionError::parse("PUSHDATA1 operand size overflowed script bounds")
-                    })?;
-                    if data_end > script.len() {
-                        return Err(InstructionError::parse(format!(
-                            "PUSHDATA1 operand size exceeds script bounds: {data_start} + {length} > {}",
-                            script.len()
-                        )));
-                    }
-                    script[data_start..data_end].to_vec()
+                    read_pushdata_operand(script, length_prefix_start + 1, length, opcode)?
                 }
                 OpCode::PUSHDATA2 => {
                     if length_prefix_start + 1 >= script.len() {
@@ -124,17 +134,7 @@ impl Instruction {
                         script[length_prefix_start],
                         script[length_prefix_start + 1],
                     ]) as usize;
-                    let data_start = length_prefix_start + 2;
-                    let data_end = data_start.checked_add(length).ok_or_else(|| {
-                        InstructionError::parse("PUSHDATA2 operand size overflowed script bounds")
-                    })?;
-                    if data_end > script.len() {
-                        return Err(InstructionError::parse(format!(
-                            "PUSHDATA2 operand size exceeds script bounds: {data_start} + {length} > {}",
-                            script.len()
-                        )));
-                    }
-                    script[data_start..data_end].to_vec()
+                    read_pushdata_operand(script, length_prefix_start + 2, length, opcode)?
                 }
                 OpCode::PUSHDATA4 => {
                     if length_prefix_start + 3 >= script.len() {
@@ -146,17 +146,7 @@ impl Instruction {
                         script[length_prefix_start + 2],
                         script[length_prefix_start + 3],
                     ]) as usize;
-                    let data_start = length_prefix_start + 4;
-                    let data_end = data_start.checked_add(length).ok_or_else(|| {
-                        InstructionError::parse("PUSHDATA4 operand size overflowed script bounds")
-                    })?;
-                    if data_end > script.len() {
-                        return Err(InstructionError::parse(format!(
-                            "PUSHDATA4 operand size exceeds script bounds: {data_start} + {length} > {}",
-                            script.len()
-                        )));
-                    }
-                    script[data_start..data_end].to_vec()
+                    read_pushdata_operand(script, length_prefix_start + 4, length, opcode)?
                 }
                 _ => {
                     return Err(InstructionError::parse(format!(

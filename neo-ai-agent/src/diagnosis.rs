@@ -158,7 +158,9 @@ impl DiagnosisValidator {
             if !actions.insert(recommendation.action) {
                 return Err(DiagnosisError::DuplicateAction(recommendation.action));
             }
-            if recommendation.rationale.trim().is_empty() || recommendation.evidence_refs.is_empty()
+            if recommendation.rationale.trim().is_empty()
+                || recommendation.rationale.len() > 2_048
+                || recommendation.evidence_refs.is_empty()
             {
                 return Err(DiagnosisError::InvalidContent);
             }

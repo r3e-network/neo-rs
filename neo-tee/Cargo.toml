@@ -49,9 +49,6 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-hex = { workspace = true }
-base64 = { workspace = true }
-rand = { workspace = true }
 sha2 = { workspace = true }
 hkdf = "0.12"
 aes-gcm = "0.10"

@@ -2,9 +2,12 @@
 
 use crate::device::{HsmDeviceInfo, HsmDeviceType};
 use crate::error::{HsmError, HsmResult};
-use crate::signer::{HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key};
+use crate::signer::{
+    DeviceState, HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key,
+};
 use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
+use neo_crypto::Hex;
+use parking_lot::Mutex;
 use std::path::Path;
 
 use cryptoki::{
@@ -56,8 +59,7 @@ pub struct Pkcs11Signer {
     /// compound sequences such as "find the key object, then sign with it"
     /// cannot interleave with another caller's PKCS#11 calls.
     session: Mutex<Option<ThreadSafeSession>>,
-    is_ready: RwLock<bool>,
-    is_locked: RwLock<bool>,
+    state: DeviceState,
 }
 
 impl Pkcs11Signer {
@@ -107,8 +109,7 @@ impl Pkcs11Signer {
             ctx: ThreadSafePkcs11(ctx),
             slot_index: slot,
             session: Mutex::new(None),
-            is_ready: RwLock::new(false),
-            is_locked: RwLock::new(true),
+            state: DeviceState::new(),
         })
     }
 
@@ -126,73 +127,47 @@ impl Pkcs11Signer {
             .ok_or_else(|| HsmError::DeviceNotFound(format!("Slot {}", self.slot_index)))
     }
 
-    /// Find a private key by label or ID
-    fn find_private_key(&self, session: &Session, key_id: &str) -> HsmResult<ObjectHandle> {
+    /// Find the object of `class` by its label, or else by its hex-encoded ID.
+    fn find_key(
+        &self,
+        session: &Session,
+        class: ObjectClass,
+        key_id: &str,
+    ) -> HsmResult<ObjectHandle> {
+        let first_match = |template: &[Attribute]| {
+            session
+                .find_objects(template)
+                .map(|objects| objects.first().copied())
+                .map_err(|e| HsmError::Pkcs11Error(e.to_string()))
+        };
+
         // Try to find by label first
-        let template = vec![
-            Attribute::Class(ObjectClass::PRIVATE_KEY),
+        if let Some(obj) = first_match(&[
+            Attribute::Class(class),
             Attribute::Label(key_id.as_bytes().to_vec()),
-        ];
-
-        let objects = session
-            .find_objects(&template)
-            .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
-
-        if let Some(obj) = objects.first() {
-            return Ok(*obj);
+        ])? {
+            return Ok(obj);
         }
 
-        // Try to find by ID (hex-encoded)
-        if let Ok(id_bytes) = hex::decode(key_id) {
-            let template = vec![
-                Attribute::Class(ObjectClass::PRIVATE_KEY),
-                Attribute::Id(id_bytes),
-            ];
-
-            let objects = session
-                .find_objects(&template)
-                .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
-
-            if let Some(obj) = objects.first() {
-                return Ok(*obj);
-            }
+        // Fall back to the ID (hex-encoded)
+        if let Ok(id_bytes) = Hex::try_decode(key_id)
+            && let Some(obj) = first_match(&[Attribute::Class(class), Attribute::Id(id_bytes)])?
+        {
+            return Ok(obj);
         }
 
         Err(HsmError::KeyNotFound(key_id.to_string()))
     }
 
-    /// Find the public key corresponding to a private key
-    fn find_public_key(&self, session: &Session, key_id: &str) -> HsmResult<ObjectHandle> {
-        let template = vec![
-            Attribute::Class(ObjectClass::PUBLIC_KEY),
-            Attribute::Label(key_id.as_bytes().to_vec()),
-        ];
-
-        let objects = session
-            .find_objects(&template)
-            .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
-
-        if let Some(obj) = objects.first() {
-            return Ok(*obj);
-        }
-
-        // Try by ID
-        if let Ok(id_bytes) = hex::decode(key_id) {
-            let template = vec![
-                Attribute::Class(ObjectClass::PUBLIC_KEY),
-                Attribute::Id(id_bytes),
-            ];
-
-            let objects = session
-                .find_objects(&template)
-                .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
-
-            if let Some(obj) = objects.first() {
-                return Ok(*obj);
-            }
-        }
-
-        Err(HsmError::KeyNotFound(key_id.to_string()))
+    /// Runs `operation` while holding the session lock, so that a compound
+    /// sequence of PKCS#11 calls cannot interleave with another caller's.
+    fn with_session<T>(&self, operation: impl FnOnce(&Session) -> HsmResult<T>) -> HsmResult<T> {
+        let guard = self.session.lock();
+        let session = guard
+            .as_ref()
+            .map(|guarded| &guarded.0)
+            .ok_or(HsmError::NotInitialized)?;
+        operation(session)
     }
 
     /// Get key info from a key handle
@@ -223,7 +198,7 @@ impl Pkcs11Signer {
                     label = Some(String::from_utf8_lossy(&l).to_string());
                 }
                 Attribute::Id(id) => {
-                    key_id = Some(hex::encode(&id));
+                    key_id = Some(Hex::encode(&id));
                 }
                 Attribute::EcPoint(point) => {
                     // EC point is DER-encoded, extract the raw point
@@ -325,7 +300,7 @@ impl Pkcs11Signer {
         } else {
             Err(HsmError::InvalidKeyFormat(format!(
                 "Unsupported EC params (expected secp256r1), got {}",
-                hex::encode(params)
+                Hex::encode(params)
             )))
         }
     }
@@ -338,7 +313,7 @@ impl HsmSigner for Pkcs11Signer {
     }
 
     fn is_ready(&self) -> bool {
-        *self.is_ready.read()
+        self.state.is_ready()
     }
 
     async fn unlock(&self, pin: &str) -> HsmResult<()> {
@@ -365,15 +340,7 @@ impl HsmSigner for Pkcs11Signer {
             })?;
 
         *self.session.lock() = Some(ThreadSafeSession(session));
-        *self.is_locked.write() = false;
-        *self.is_ready.write() = true;
-
-        tracing::info!(
-            target: "neo::hsm",
-            "PKCS#11 device ready: {} {}",
-            self.device_info.manufacturer,
-            self.device_info.model
-        );
+        self.state.activated("PKCS#11", &self.device_info);
 
         Ok(())
     }
@@ -382,49 +349,40 @@ impl HsmSigner for Pkcs11Signer {
         if let Some(session) = self.session.lock().take() {
             let _ = session.0.logout();
         }
-        *self.is_locked.write() = true;
-        *self.is_ready.write() = false;
+        self.state.lock();
     }
 
     fn is_locked(&self) -> bool {
-        *self.is_locked.read()
+        self.state.is_locked()
     }
 
     async fn list_keys(&self) -> HsmResult<Vec<HsmKeyInfo>> {
         // Exclusive access: object enumeration walks the session's object list.
-        let session_guard = self.session.lock();
-        let session = session_guard
-            .as_ref()
-            .map(|guarded| &guarded.0)
-            .ok_or(HsmError::NotInitialized)?;
+        self.with_session(|session| {
+            // Find all EC public keys (easier to enumerate than private keys)
+            let template = vec![Attribute::Class(ObjectClass::PUBLIC_KEY)];
 
-        // Find all EC public keys (easier to enumerate than private keys)
-        let template = vec![Attribute::Class(ObjectClass::PUBLIC_KEY)];
+            let objects = session
+                .find_objects(&template)
+                .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
 
-        let objects = session
-            .find_objects(&template)
-            .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
-
-        let mut keys = Vec::new();
-        for obj in objects {
-            if let Ok(key_info) = self.get_key_info_from_handle(session, obj) {
-                keys.push(key_info);
+            let mut keys = Vec::new();
+            for obj in objects {
+                if let Ok(key_info) = self.get_key_info_from_handle(session, obj) {
+                    keys.push(key_info);
+                }
             }
-        }
 
-        Ok(keys)
+            Ok(keys)
+        })
     }
 
     async fn get_key(&self, key_id: &str) -> HsmResult<HsmKeyInfo> {
         // Exclusive access: object lookup and attribute reads share the session.
-        let session_guard = self.session.lock();
-        let session = session_guard
-            .as_ref()
-            .map(|guarded| &guarded.0)
-            .ok_or(HsmError::NotInitialized)?;
-
-        let handle = self.find_public_key(session, key_id)?;
-        self.get_key_info_from_handle(session, handle)
+        self.with_session(|session| {
+            let handle = self.find_key(session, ObjectClass::PUBLIC_KEY, key_id)?;
+            self.get_key_info_from_handle(session, handle)
+        })
     }
 
     async fn sign(&self, key_id: &str, data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -435,23 +393,17 @@ impl HsmSigner for Pkcs11Signer {
         // The guard is held across both the private-key lookup and the signing
         // call: two callers must never operate on the same session handle at the
         // same time.
-        let session_guard = self.session.lock();
-        let session = session_guard
-            .as_ref()
-            .map(|guarded| &guarded.0)
-            .ok_or(HsmError::NotInitialized)?;
+        self.with_session(|session| {
+            let key_handle = self.find_key(session, ObjectClass::PRIVATE_KEY, key_id)?;
 
-        let key_handle = self.find_private_key(session, key_id)?;
+            // Use ECDSA mechanism for secp256r1
+            let mechanism = Mechanism::Ecdsa;
 
-        // Use ECDSA mechanism for secp256r1
-        let mechanism = Mechanism::Ecdsa;
-
-        let digest = Crypto::sha256(data);
-        let signature = session
-            .sign(&mechanism, key_handle, &digest)
-            .map_err(|e| HsmError::SigningFailed(e.to_string()))?;
-
-        Ok(signature)
+            let digest = Crypto::sha256(data);
+            session
+                .sign(&mechanism, key_handle, &digest)
+                .map_err(|e| HsmError::SigningFailed(e.to_string()))
+        })
     }
 
     async fn get_public_key(&self, key_id: &str) -> HsmResult<Vec<u8>> {

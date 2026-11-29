@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_primitives::CallFlags;
 use neo_primitives::ContractParameterType;
 use neo_primitives::TriggerType;
@@ -11,7 +11,6 @@ use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_smart_contract::application_engine::ApplicationEngine;
-use rand::random;
 use serde_json::{Value, json};
 
 use crate::rpc_error::RpcError;
@@ -83,7 +82,7 @@ pub(super) fn invoke_contract_verify(
 
     let mut tx = Transaction::new();
     tx.set_version(0);
-    tx.set_nonce(random());
+    tx.set_nonce(neo_primitives::random::random_u32());
     tx.set_signers(signers);
     tx.set_attributes(Vec::<TransactionAttribute>::new());
     tx.set_witnesses(witnesses);
@@ -134,7 +133,7 @@ pub(super) fn invoke_contract_verify(
     }
 
     let mut result = json!({
-        "script": BASE64_STANDARD.encode(&invocation_script),
+        "script": Base64::encode(&invocation_script),
         "state": state,
         "gasconsumed": engine.fee_consumed().to_string(),
         "exception": exception,

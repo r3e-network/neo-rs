@@ -1,9 +1,8 @@
 use super::*;
 use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_io::BinaryWriter;
+use neo_crypto::Base64;
 use neo_io::SerializableExtensions as SerializableExt;
-use neo_json::JToken;
 use neo_ledger::TransactionVerificationContext;
 use neo_ledger::verify_transaction;
 use neo_native_contracts::native::GasToken;
@@ -14,9 +13,8 @@ use neo_native_contracts::native::PolicyContract;
 use neo_native_contracts::native::helpers::NativeHelpers;
 use neo_native_contracts::native::{Role, RoleManagement};
 use neo_primitives::CallFlags;
-use neo_primitives::TriggerType;
 use neo_primitives::VerifyResult;
-use neo_primitives::{UInt160, UInt256, Verifiable, WitnessScope};
+use neo_primitives::{UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Signer;
@@ -29,82 +27,20 @@ use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::{Block, Header};
 use neo_protocol::witness::{Witness, WitnessData};
 use neo_rpc_client::models::RpcPeers;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::contract::Contract;
 use neo_storage::persistence::StoreCache;
-use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_storage::{StorageItem, StorageKey};
-use neo_system::NeoSystem;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
-use neo_vm::VmState as VMState;
 use neo_wallets::KeyPair;
 use num_bigint::BigInt;
-use std::sync::Arc;
+use std::net::SocketAddr;
 
-fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-        .expect("handler present")
-}
+use crate::test_support::{
+    build_signed_transaction, build_signed_transaction_custom, find_handler, mint_gas,
+    parse_object, persist_transaction_record, sign_transaction, test_system, test_system_with,
+};
 
-fn parse_object(value: &Value) -> neo_json::JObject {
-    let json = serde_json::to_string(value).expect("serialize");
-    let token = JToken::parse(&json, 128).expect("parse");
-    token.as_object().cloned().expect("expected JSON object")
-}
-
-fn build_signed_transaction_custom(
-    settings: &ProtocolSettings,
-    keypair: &KeyPair,
-    nonce: u32,
-    system_fee: i64,
-    network_fee: i64,
-    script: Vec<u8>,
-) -> Transaction {
-    let mut tx = Transaction::new();
-    tx.set_nonce(nonce);
-    tx.set_network_fee(network_fee);
-    tx.set_system_fee(system_fee);
-    tx.set_valid_until_block(1);
-    tx.set_script(script);
-    tx.set_signers(vec![Signer::new(
-        keypair.get_script_hash(),
-        WitnessScope::GLOBAL,
-    )]);
-
-    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
-    let signature = keypair.sign(&sign_data).expect("sign");
-    let mut invocation = Vec::with_capacity(signature.len() + 2);
-    invocation.push(OpCode::PUSHDATA1.byte());
-    invocation.push(signature.len() as u8);
-    invocation.extend_from_slice(&signature);
-    let verification_script = keypair.get_verification_script();
-    tx.set_witnesses(vec![Witness::new_with_scripts(
-        invocation,
-        verification_script,
-    )]);
-    tx
-}
-
-fn build_signed_transaction(
-    settings: &ProtocolSettings,
-    keypair: &KeyPair,
-    nonce: u32,
-    system_fee: i64,
-) -> Transaction {
-    build_signed_transaction_custom(
-        settings,
-        keypair,
-        nonce,
-        system_fee,
-        1_0000_0000,
-        vec![OpCode::PUSH1.byte()],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn build_signed_transaction_with(
     settings: &ProtocolSettings,
     keypair: &KeyPair,
@@ -127,17 +63,7 @@ fn build_signed_transaction_with(
     )]);
     tx.set_attributes(attributes);
 
-    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
-    let signature = keypair.sign(&sign_data).expect("sign");
-    let mut invocation = Vec::with_capacity(signature.len() + 2);
-    invocation.push(OpCode::PUSHDATA1.byte());
-    invocation.push(signature.len() as u8);
-    invocation.extend_from_slice(&signature);
-    let verification_script = keypair.get_verification_script();
-    tx.set_witnesses(vec![Witness::new_with_scripts(
-        invocation,
-        verification_script,
-    )]);
+    sign_transaction(&mut tx, settings, keypair);
     tx
 }
 
@@ -195,60 +121,9 @@ fn build_signed_block(
     block
 }
 
-fn mint_gas(
-    store: &mut neo_storage::persistence::StoreCache,
-    settings: &ProtocolSettings,
-    account: UInt160,
-    amount: BigInt,
-) {
-    let snapshot = Arc::new(store.data_cache().clone());
-    let mut container = Transaction::new();
-    container.set_signers(vec![Signer::new(account, WitnessScope::GLOBAL)]);
-    container.add_witness(Witness::new());
-    let script_container: Arc<dyn Verifiable> = Arc::new(container);
-    let mut engine = ApplicationEngine::new(
-        TriggerType::Application,
-        Some(script_container),
-        snapshot,
-        None,
-        settings.clone(),
-        400_000_000,
-        None,
-        neo_native_contracts::native::composition::default_native_services(),
-    )
-    .expect("engine");
-
-    let gas = GasToken::new();
-    gas.mint(&mut engine, &account, &amount, false)
-        .expect("mint");
-    let tracked = engine.snapshot_cache().tracked_items();
-    apply_tracked_items(store, tracked);
-}
-
-fn persist_transaction_record(store: &mut StoreCache, tx: &Transaction, block_index: u32) {
-    const PREFIX_TRANSACTION: u8 = 0x0b;
-    const RECORD_KIND_TRANSACTION: u8 = 0x01;
-
-    let mut writer = BinaryWriter::new();
-    writer
-        .write_u8(RECORD_KIND_TRANSACTION)
-        .expect("record kind");
-    writer.write_u32(block_index).expect("block index");
-    writer.write_u8(VMState::NONE.to_byte()).expect("vm state");
-    let tx_bytes = tx.to_bytes();
-    writer.write_var_bytes(&tx_bytes).expect("tx bytes");
-
-    let mut key_bytes = Vec::with_capacity(1 + 32);
-    key_bytes.push(PREFIX_TRANSACTION);
-    key_bytes.extend_from_slice(&tx.hash().to_bytes());
-    let key = StorageKey::new(LedgerContract::ID, key_bytes);
-    store.add(key, StorageItem::from_bytes(writer.to_bytes()));
-    store.commit();
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn get_peers_reports_unconnected_queue() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let endpoint: SocketAddr = "127.0.0.1:25000".parse().unwrap();
 
     system
@@ -281,7 +156,7 @@ async fn get_peers_reports_unconnected_queue() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_peers_empty_when_no_queue() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let peers_handler = find_handler(&handlers, "getpeers");
@@ -308,7 +183,7 @@ async fn get_peers_empty_when_no_queue() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_peers_roundtrips_into_client_model() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let endpoint: SocketAddr = "127.0.0.1:25001".parse().unwrap();
     system
         .add_unconnected_peers(vec![endpoint])
@@ -326,7 +201,7 @@ async fn get_peers_roundtrips_into_client_model() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_version_contains_expected_fields() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "getversion");
@@ -367,7 +242,7 @@ async fn get_version_contains_expected_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_version_hardforks_structure() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "getversion");
@@ -405,7 +280,7 @@ async fn get_version_includes_zero_height_hardforks() {
         *height = 0;
     }
     let expected = settings.hardforks.len();
-    let system = NeoSystem::new(settings, None, None).expect("system to start");
+    let system = test_system_with(settings);
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "getversion");
@@ -431,7 +306,7 @@ async fn get_version_includes_zero_height_hardforks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_rejects_null_input() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -444,7 +319,7 @@ async fn send_raw_transaction_rejects_null_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_rejects_empty_input() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -457,7 +332,7 @@ async fn send_raw_transaction_rejects_empty_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_rejects_invalid_base64() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -470,12 +345,12 @@ async fn send_raw_transaction_rejects_invalid_base64() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_rejects_invalid_transaction_bytes() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
 
-    let payload = BASE64_STANDARD.encode([0u8; 4]);
+    let payload = Base64::encode([0u8; 4]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid tx bytes");
     let rpc_error: RpcError = err.into();
@@ -491,7 +366,7 @@ async fn send_raw_transaction_rejects_invalid_transaction_bytes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_accepts_valid_transaction() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -508,7 +383,7 @@ async fn send_raw_transaction_accepts_valid_transaction() {
     store.commit();
 
     let tx = build_signed_transaction(&settings, &keypair, 1, 0);
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let result =
         tokio::task::block_in_place(|| (handler.callback())(&server, &params)).expect("send raw");
@@ -519,7 +394,7 @@ async fn send_raw_transaction_accepts_valid_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_rejects_notary_sponsored_transaction_without_deposit() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -552,7 +427,7 @@ async fn send_raw_transaction_rejects_notary_sponsored_transaction_without_depos
         Witness::new_with_scripts(invocation, payer_key.get_verification_script()),
     ]);
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("missing Notary deposit");
@@ -563,14 +438,14 @@ async fn send_raw_transaction_rejects_notary_sponsored_transaction_without_depos
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_insufficient_funds() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
 
     let keypair = KeyPair::from_private_key(&[0x66u8; 32]).expect("keypair");
     let tx = build_signed_transaction(&settings, &keypair, 3, 0);
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
 
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
@@ -582,7 +457,7 @@ async fn send_raw_transaction_reports_insufficient_funds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_invalid_signature() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -607,7 +482,7 @@ async fn send_raw_transaction_reports_invalid_signature() {
         witness.set_invocation_script(invocation_script);
     }
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid signature");
@@ -618,7 +493,7 @@ async fn send_raw_transaction_reports_invalid_signature() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_invalid_size() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -639,7 +514,7 @@ async fn send_raw_transaction_reports_invalid_size() {
     tx.set_script(vec![OpCode::PUSH0.byte(); u16::MAX as usize]);
     tx.set_witnesses(vec![Witness::empty()]);
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid size");
@@ -650,7 +525,7 @@ async fn send_raw_transaction_reports_invalid_size() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_invalid_script() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -666,7 +541,7 @@ async fn send_raw_transaction_reports_invalid_script() {
         vec![0xff],
         Vec::new(),
     );
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid script");
@@ -677,7 +552,7 @@ async fn send_raw_transaction_reports_invalid_script() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_invalid_attribute() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -704,7 +579,7 @@ async fn send_raw_transaction_reports_invalid_attribute() {
         vec![OpCode::PUSH1.byte()],
         attributes,
     );
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid attribute");
@@ -715,7 +590,7 @@ async fn send_raw_transaction_reports_invalid_attribute() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_expired_transaction() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -731,7 +606,7 @@ async fn send_raw_transaction_reports_expired_transaction() {
         vec![OpCode::PUSH1.byte()],
         Vec::new(),
     );
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("expired transaction");
@@ -742,7 +617,7 @@ async fn send_raw_transaction_reports_expired_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_policy_failed() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -765,7 +640,7 @@ async fn send_raw_transaction_reports_policy_failed() {
         vec![OpCode::PUSH1.byte()],
         Vec::new(),
     );
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("policy failed");
@@ -776,7 +651,7 @@ async fn send_raw_transaction_reports_policy_failed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_already_in_pool() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -799,7 +674,7 @@ async fn send_raw_transaction_reports_already_in_pool() {
     assert_eq!(result, VerifyResult::Succeed);
     drop(pool);
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already in pool");
@@ -810,7 +685,7 @@ async fn send_raw_transaction_reports_already_in_pool() {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_raw_transaction_reports_already_exists() {
     let settings = ProtocolSettings::default();
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "sendrawtransaction");
@@ -820,7 +695,7 @@ async fn send_raw_transaction_reports_already_exists() {
     let mut store = system.context().store_snapshot_cache();
     persist_transaction_record(&mut store, &tx, 1);
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already exists");
@@ -832,7 +707,7 @@ async fn send_raw_transaction_reports_already_exists() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn submit_block_rejects_invalid_base64() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -845,12 +720,12 @@ async fn submit_block_rejects_invalid_base64() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn submit_block_rejects_invalid_block_bytes() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
 
-    let payload = BASE64_STANDARD.encode([0u8; 4]);
+    let payload = Base64::encode([0u8; 4]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid block bytes");
     let rpc_error: RpcError = err.into();
@@ -867,7 +742,7 @@ async fn submit_block_rejects_invalid_block_bytes() {
 async fn submit_block_accepts_valid_block() {
     let validator = KeyPair::from_private_key(&[0x10u8; 32]).expect("validator key");
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -903,7 +778,7 @@ async fn submit_block_accepts_valid_block() {
     let mut block = build_signed_block(&settings, &store, &validator, vec![tx]);
     let expected_hash = Block::hash(&mut block);
 
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block"));
+    let payload = Base64::encode(block.to_array().expect("serialize block"));
     let params = [Value::String(payload)];
     let result = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect("submit block");
@@ -915,7 +790,7 @@ async fn submit_block_accepts_valid_block() {
 async fn submit_block_reports_already_exists() {
     let validator = KeyPair::from_private_key(&[0x11u8; 32]).expect("validator key");
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -942,7 +817,7 @@ async fn submit_block_reports_already_exists() {
     let mut block = build_signed_block(&settings, &store, &validator, vec![tx]);
     block.header.set_index(0);
 
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block"));
+    let payload = Base64::encode(block.to_array().expect("serialize block"));
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already exists");
@@ -954,7 +829,7 @@ async fn submit_block_reports_already_exists() {
 async fn submit_block_reports_invalid_block() {
     let validator = KeyPair::from_private_key(&[0x12u8; 32]).expect("validator key");
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -981,7 +856,7 @@ async fn submit_block_reports_invalid_block() {
     let mut block = build_signed_block(&settings, &store, &validator, vec![tx]);
     block.header.witness = Witness::new();
 
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block"));
+    let payload = Base64::encode(block.to_array().expect("serialize block"));
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid block");
@@ -993,7 +868,7 @@ async fn submit_block_reports_invalid_block() {
 async fn submit_block_reports_invalid_prev_hash() {
     let validator = KeyPair::from_private_key(&[0x13u8; 32]).expect("validator key");
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -1020,7 +895,7 @@ async fn submit_block_reports_invalid_prev_hash() {
     let mut block = build_signed_block(&settings, &store, &validator, vec![tx]);
     block.header.set_prev_hash(UInt256::from([0xABu8; 32]));
 
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block"));
+    let payload = Base64::encode(block.to_array().expect("serialize block"));
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid prev hash");
@@ -1032,7 +907,7 @@ async fn submit_block_reports_invalid_prev_hash() {
 async fn submit_block_reports_invalid_index() {
     let validator = KeyPair::from_private_key(&[0x14u8; 32]).expect("validator key");
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -1059,7 +934,7 @@ async fn submit_block_reports_invalid_index() {
     let mut block = build_signed_block(&settings, &store, &validator, vec![tx]);
     block.header.set_index(block.header.index() + 10);
 
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block"));
+    let payload = Base64::encode(block.to_array().expect("serialize block"));
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid index");
@@ -1069,7 +944,7 @@ async fn submit_block_reports_invalid_index() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn submit_block_rejects_null_input() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -1082,7 +957,7 @@ async fn submit_block_rejects_null_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn submit_block_rejects_empty_input() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system, RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "submitblock");
@@ -1095,7 +970,7 @@ async fn submit_block_rejects_empty_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_connection_count_defaults_to_zero() {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let handler = find_handler(&handlers, "getconnectioncount");
@@ -1133,7 +1008,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
         .expect("notary pubkey");
 
     let settings = single_validator_settings(&validator);
-    let system = NeoSystem::new(settings.clone(), None, None).expect("system to start");
+    let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerNode::register_handlers();
     let send_handler = find_handler(&handlers, "sendrawtransaction");
@@ -1254,7 +1129,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
 
     // Admit both transactions through the real sendrawtransaction handler.
     for (tx, label) in [(&designate_tx, "designate"), (&deposit_tx, "deposit")] {
-        let payload = BASE64_STANDARD.encode(tx.to_bytes());
+        let payload = Base64::encode(tx.to_bytes());
         let params = [Value::String(payload)];
         let result = tokio::task::block_in_place(|| (send_handler.callback())(&server, &params))
             .unwrap_or_else(|error| panic!("{label} transaction rejected: {error:?}"));
@@ -1270,7 +1145,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
         &validator,
         vec![designate_tx, deposit_tx],
     );
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block 1"));
+    let payload = Base64::encode(block.to_array().expect("serialize block 1"));
     let params = [Value::String(payload)];
     let result = tokio::task::block_in_place(|| (submit_handler.callback())(&server, &params))
         .expect("submit block 1");
@@ -1357,7 +1232,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     ]);
 
     let notary_tx_hash = notary_tx.hash().to_string();
-    let payload = BASE64_STANDARD.encode(notary_tx.to_bytes());
+    let payload = Base64::encode(notary_tx.to_bytes());
     let params = [Value::String(payload)];
     let result = tokio::task::block_in_place(|| (send_handler.callback())(&server, &params))
         .expect("notary-assisted transaction should be accepted into the pool");
@@ -1369,7 +1244,7 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     // ---- block 2: submitblock persists the NotaryAssisted transaction ------
     let store = system.context().store_cache();
     let block = build_signed_block(&settings, &store, &validator, vec![notary_tx]);
-    let payload = BASE64_STANDARD.encode(block.to_array().expect("serialize block 2"));
+    let payload = Base64::encode(block.to_array().expect("serialize block 2"));
     let params = [Value::String(payload)];
     let result = tokio::task::block_in_place(|| (submit_handler.callback())(&server, &params))
         .expect("submit block 2");

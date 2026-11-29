@@ -1,5 +1,5 @@
 use super::abi::abi_nesting_exceeds;
-use super::propagate::{contains_compound_id, replace_alias};
+use super::propagate::replace_alias;
 use super::*;
 use alloc::vec;
 
@@ -82,11 +82,6 @@ fn every_walk_over_a_maximum_depth_value_fits_a_small_stack() {
             );
             assert!(!nesting_exceeds(&value, MAX_COMPOUND_NESTING_DEPTH));
             assert!(nesting_exceeds(&value, MAX_COMPOUND_NESTING_DEPTH - 1));
-            assert!(contains_compound_id(&value, 0));
-            assert_eq!(
-                find_affected_indices(0, core::slice::from_ref(&value)),
-                vec![0]
-            );
 
             let copy = value.clone();
             assert_eq!(copy, value);

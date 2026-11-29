@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_json::{JArray, JObject, JToken};
 use neo_primitives::OracleResponseCode;
 use neo_primitives::{UInt160, UInt256};
@@ -95,9 +95,8 @@ pub fn parse_script_hash_or_address(
     value: &str,
     protocol_settings: &ProtocolSettings,
 ) -> Result<UInt160, String> {
-    UInt160::parse(value)
-        .map_err(|err| err.to_string())
-        .or_else(|_| WalletHelper::to_script_hash(value, protocol_settings.address_version))
+    UInt160::parse_hash_or_address(value, protocol_settings.address_version)
+        .ok_or_else(|| "Invalid script hash or address".to_string())
 }
 
 /// Reads a required script-hash-or-address field.
@@ -288,21 +287,19 @@ pub fn parse_base64_token(token: &JToken, field: &str) -> Result<Vec<u8>, String
     let text = token
         .as_string()
         .ok_or_else(|| format!("Field '{field}' must be a base64 string"))?;
-    general_purpose::STANDARD
-        .decode(text.as_bytes())
-        .map_err(|err| format!("Invalid base64 data in '{field}': {err}"))
+    Base64::try_decode(text).map_err(|err| format!("Invalid base64 data in '{field}': {err}"))
 }
 
 /// Builds a base64 string token.
 pub(crate) fn base64_string_token(data: impl AsRef<[u8]>) -> JToken {
-    JToken::String(general_purpose::STANDARD.encode(data.as_ref()))
+    JToken::String(Base64::encode(data.as_ref()))
 }
 
 /// Reads a base64 field while preserving lossy RPC model parsing.
 pub(crate) fn optional_base64_field_lossy(json: &JObject, field: &str) -> Option<Vec<u8>> {
     json.get(field)
         .and_then(JToken::as_string)
-        .and_then(|text| general_purpose::STANDARD.decode(text).ok())
+        .and_then(|text| Base64::try_decode(text).ok())
 }
 
 /// Parses a u32 token that may be encoded as number or string.

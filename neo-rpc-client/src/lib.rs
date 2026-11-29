@@ -16,8 +16,8 @@
 //!
 //! Phase 2 S5: extracted from `neo-rpc::client` into a standalone crate. It
 //! also owns the shared RPC vocabulary (`error`, `error_code`, `serialization`)
-//! consumed by both the client and `neo-rpc-server`. The historical
-//! `neo_rpc::client::*` paths remain available through the `neo-rpc` facade.
+//! consumed by both the client and `neo-rpc-server`; import it from this crate
+//! directly — the `neo-rpc` facade only re-exports the server surface now.
 
 mod client_error;
 mod contract_client;

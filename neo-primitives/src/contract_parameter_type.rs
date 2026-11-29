@@ -47,12 +47,6 @@ impl ContractParameterType {
     pub fn from_string(s: &str) -> Result<Self, String> {
         s.parse()
     }
-
-    /// Compatibility alias for callers that still use the older helper name.
-    #[must_use]
-    pub const fn try_from_u8(value: u8) -> Option<Self> {
-        Self::from_byte(value)
-    }
 }
 
 impl_protocol_enum_from_str! {
@@ -143,15 +137,6 @@ mod tests {
             ContractParameterType::ByteArray
         );
         assert!(ContractParameterType::from_string("Invalid").is_err());
-    }
-
-    #[test]
-    fn test_contract_parameter_type_try_from_u8() {
-        assert_eq!(
-            ContractParameterType::try_from_u8(0x10),
-            Some(ContractParameterType::Boolean)
-        );
-        assert_eq!(ContractParameterType::try_from_u8(0x99), None);
     }
 
     #[test]

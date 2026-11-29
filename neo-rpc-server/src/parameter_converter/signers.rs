@@ -1,17 +1,18 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_crypto::{ECCurve, ECPoint};
 use neo_io::witness_rule::WitnessRule;
 use neo_json::JToken;
 use neo_primitives::WitnessScope;
+use neo_primitives::witness_rule::parse_group_bytes;
 use neo_protocol::payloads::signer::{MAX_SIGNER_SUBITEMS, Signer};
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_ATTRIBUTES;
 use neo_protocol::witness::Witness;
 
 use super::super::model::SignersAndWitnesses;
 use super::super::rpc_exception::RpcException;
+use super::super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
 use super::{
-    ConversionContext, expect_array, expect_object, expect_string, invalid_params, jtoken_to_serde,
-    parse_address, parse_uint160,
+    ConversionContext, expect_array, expect_object, expect_string, jtoken_to_serde, parse_address,
+    parse_uint160,
 };
 
 pub(super) fn parse_signers_and_witnesses(
@@ -108,8 +109,7 @@ fn parse_signer(token: &JToken, ctx: &ConversionContext) -> Result<Signer, RpcEx
                     .as_ref()
                     .ok_or_else(|| invalid_params("Null group entry"))?;
                 let text = expect_string(group, "Allowed group entries must be strings")?;
-                let bytes = hex::decode(text.trim_start_matches("0x"))
-                    .map_err(|_| invalid_params("Invalid ECPoint"))?;
+                let bytes = parse_group_bytes(&text).map_err(invalid_params)?;
                 ECPoint::new(ECCurve::Secp256r1, bytes)
                     .map_err(|e| invalid_params(format!("Invalid ECPoint: {e}")))
             })
@@ -146,9 +146,7 @@ fn parse_witness(token: &JToken) -> Result<Witness, RpcException> {
         .get("invocation")
         .map(|t| {
             let text = expect_string(t, "Invocation script must be a string")?;
-            BASE64_STANDARD
-                .decode(text.trim())
-                .map_err(|_| invalid_params("Invalid invocation script"))
+            decode_trimmed_base64_text(&text, "Invalid invocation script")
         })
         .transpose()?
         .unwrap_or_default();
@@ -157,9 +155,7 @@ fn parse_witness(token: &JToken) -> Result<Witness, RpcException> {
         .get("verification")
         .map(|t| {
             let text = expect_string(t, "Verification script must be a string")?;
-            BASE64_STANDARD
-                .decode(text.trim())
-                .map_err(|_| invalid_params("Invalid verification script"))
+            decode_trimmed_base64_text(&text, "Invalid verification script")
         })
         .transpose()?
         .unwrap_or_default();

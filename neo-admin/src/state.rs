@@ -137,6 +137,15 @@ pub struct AdminActions {
     /// `{ "target" }`. Returns the state of the backup job; the copy itself
     /// runs in the background and `GET /api/backup` reports its progress.
     pub start_backup: Option<AdminAction>,
+    /// Measure how much every table of every store holds: `{}`. Returns the
+    /// state of the measurement job; the scan itself reads every entry of
+    /// every store in the background and `GET /api/storage` reports its result.
+    pub measure_storage: Option<AdminAction>,
+    /// Add or remove an operator ban, as Bitcoin Core's `setban`:
+    /// `{ "ip", "command": "add" | "remove", "bantime"?: seconds, "reason"? }`.
+    /// Returns the bans in force. An added ban also drops the address's live
+    /// connections.
+    pub set_peer_ban: Option<AdminAction>,
 }
 
 /// Where the console reads the profile file it edits.
@@ -160,7 +169,7 @@ pub struct AdminSources {
     pub signers: SignersReport,
     /// TEE posture, immutable after startup.
     pub tee: TeeReport,
-    /// Optional live peer table, refreshed by the status pump.
+    /// Optional live peer table and ban list, refreshed by the status pump.
     pub peers: Option<PeerTableStore>,
     /// Optional node log tail.
     pub logs: Option<LogsSource>,
@@ -174,6 +183,9 @@ pub struct AdminSources {
     pub ai_agent: Option<JsonSource>,
     /// Optional storage backup report (state of the last or running backup).
     pub backup: Option<JsonSource>,
+    /// Optional store sizes report (state of the last or running measurement,
+    /// and its per-table result).
+    pub storage: Option<JsonSource>,
     /// Write-capable operator actions (wallet management, credential
     /// rotation, signer service configuration).
     pub actions: AdminActions,
@@ -245,28 +257,37 @@ pub struct DynamicStatus {
     pub disk_total_gb: Option<f64>,
 }
 
+/// Connected peers and the bans in force, as the embedder last reported them.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PeerTable {
+    /// Connected peers.
+    pub peers: Vec<PeerInfo>,
+    /// Bans in force.
+    pub banned: Vec<BanInfo>,
+}
+
 /// Shared, lock-protected peer table the embedder updates once per second.
 #[derive(Debug, Clone, Default)]
-pub struct PeerTableStore(pub(crate) Arc<RwLock<Vec<PeerInfo>>>);
+pub struct PeerTableStore(pub(crate) Arc<RwLock<PeerTable>>);
 
 impl PeerTableStore {
     /// Creates the store with the initial (empty) table.
     pub fn new() -> Self {
-        Self(Arc::new(RwLock::new(Vec::new())))
+        Self(Arc::new(RwLock::new(PeerTable::default())))
     }
 
     /// Replaces the table.
-    pub async fn update(&self, peers: Vec<PeerInfo>) {
-        *self.0.write().await = peers;
+    pub async fn update(&self, table: PeerTable) {
+        *self.0.write().await = table;
     }
 
     /// Clones the current table.
-    pub async fn read(&self) -> Vec<PeerInfo> {
+    pub async fn read(&self) -> PeerTable {
         self.0.read().await.clone()
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -347,6 +368,19 @@ pub struct PeerInfo {
     pub last_block_index: u32,
     /// Unix second the peer record was last refreshed.
     pub last_seen_unix: u64,
+}
+
+/// One address the node refuses connections from.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BanInfo {
+    /// Banned IP address.
+    pub address: String,
+    /// Unix second the ban was issued.
+    pub banned_at_unix: u64,
+    /// Unix second the ban ends.
+    pub expires_at_unix: u64,
+    /// Why the address was banned.
+    pub reason: String,
 }
 
 /// Tail of the node log file, as resolved by the embedder.
@@ -473,7 +507,9 @@ pub struct PrincipalInfo {
 pub struct TeeReport {
     /// TEE support compiled into the binary.
     pub available: bool,
-    /// Runtime mode: `hardware-sgx`, `simulation`, or `disabled`.
+    /// Runtime mode: `hardware-sgx` (SGX evidence verified at startup),
+    /// `host-sealed` (simulated or debug enclave, or no `tee-sgx` build), or
+    /// `disabled`.
     pub mode: String,
     /// Privacy mode (encrypted mempool intake) enabled.
     pub privacy_enabled: bool,

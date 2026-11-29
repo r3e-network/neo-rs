@@ -49,7 +49,6 @@ fn neofs_json_object_session_target(
     Some(out)
 }
 
-#[allow(dead_code)]
 fn neofs_json_object_id_array(ids: &[neofs_v2::refs::ObjectId]) -> Option<String> {
     if ids.is_empty() {
         return None;

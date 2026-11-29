@@ -11,6 +11,21 @@ pub const SIGNING_SCHEMA_VERSION: u16 = 1;
 /// Neo N3 P-256 signature over the SHA-256 digest of canonical input bytes.
 pub const ALGORITHM_ECDSA_P256_SHA256: &str = "ecdsa-p256-sha256";
 
+/// Hashes one canonical wire tuple into the SHA-256 binding digest shared by
+/// the request, attestation, remote-response and remote-rejection protocols.
+pub(crate) fn protocol_binding_digest(
+    value: &impl serde::Serialize,
+    message_prefix: &str,
+) -> SignResult<[u8; 32]> {
+    let bytes = serde_json::to_vec(value).map_err(|error| {
+        SignError::new(
+            SignErrorCode::InvalidRequest,
+            format!("{message_prefix}: {error}"),
+        )
+    })?;
+    Ok(Crypto::sha256(&bytes))
+}
+
 /// Stable reference to a versioned provider key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KeyRef {
@@ -230,9 +245,7 @@ impl ProviderCapabilities {
             ProviderOutcomeProvenance::RemoteUncertain
         )
     }
-}
 
-impl ProviderCapabilities {
     /// Returns true only when every request dimension is explicitly supported.
     #[must_use]
     pub fn supports(&self, purpose: &SignPurpose, payload: &SignPayload, algorithm: &str) -> bool {
@@ -545,14 +558,8 @@ impl SignRequest {
     /// The absolute deadline is part of the authorization binding. Callers must reuse
     /// the first deadline assigned to an operation rather than refreshing it on retry.
     pub fn binding_digest(&self, context: &AuthenticatedContext) -> SignResult<[u8; 32]> {
-        let bytes = serde_json::to_vec(&(self, context)).map_err(|error| {
-            SignError::new(
-                SignErrorCode::InvalidRequest,
-                format!("failed to canonicalize request binding: {error}"),
-            )
-            .for_request(self.request_id.clone())
-        })?;
-        Ok(Crypto::sha256(&bytes))
+        protocol_binding_digest(&(self, context), "failed to canonicalize request binding")
+            .map_err(|error| error.for_request(self.request_id.clone()))
     }
 }
 

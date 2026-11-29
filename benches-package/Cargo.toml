@@ -27,7 +27,6 @@ neo-vm = { workspace = true }
 neo-wallets = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
-hex = { workspace = true }
 
 # Bench names match what is actually measured (review §4.3.5); the file
 # names are kept for history.

@@ -59,22 +59,8 @@ impl ConsensusService {
         private_key: Vec<u8>,
         event_tx: mpsc::Sender<ConsensusEvent>,
     ) -> Self {
-        #[cfg(not(test))]
-        let _ = private_key;
-        Self {
-            context: ConsensusContext::new(0, validators, my_index, None),
-            network,
-            #[cfg(test)]
-            private_key: Zeroizing::new(private_key),
-            signer: None,
-            event_tx,
-            running: false,
-            is_recovering: false,
-            #[cfg(test)]
-            signature_verification_count: std::cell::Cell::new(0),
-            pending_commits: HashMap::new(),
-            finalization_pending: false,
-        }
+        let context = ConsensusContext::new(0, validators, my_index, None);
+        Self::with_context(network, context, private_key, event_tx)
     }
 
     /// Creates a consensus service from a pre-loaded context (recovery logs).

@@ -107,6 +107,18 @@ pub enum LocalNodeCommand {
         /// Reply channel for removal result.
         reply: oneshot::Sender<bool>,
     },
+    /// Ban an address for a term and drop its live connections. Answered
+    /// once both are done.
+    BanPeer {
+        /// Address to ban.
+        ip: IpAddr,
+        /// How long the ban lasts.
+        duration: Duration,
+        /// Reason recorded with the ban.
+        reason: String,
+        /// Reply channel signalling completion.
+        reply: oneshot::Sender<()>,
+    },
     /// Get list of connected peer addresses.
     GetPeers {
         /// Reply channel for peer addresses.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{read_workspace_file, workspace_root};
 use neo_protocol::ProtocolSettings;
 use std::sync::Mutex;
 use std::{env, fs};
@@ -135,6 +136,7 @@ fn mempool_max_transactions_override_applies_to_protocol_settings() {
     config.mempool = Some(MempoolSection {
         max_transactions: Some(12_345),
         max_transactions_per_sender: None,
+        persistence_path: None,
     });
 
     let settings = config.protocol_settings();
@@ -185,9 +187,7 @@ fn writes_rpc_config_with_restricted_permissions() {
 /// `mainnet-production.toml`) unusable.
 #[test]
 fn shipped_profiles_load_and_validate() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
+    let root = workspace_root();
 
     let mut profiles = Vec::new();
     for dir in ["config", "deployment/mainnet/config"] {
@@ -224,7 +224,7 @@ fn shipped_profiles_load_and_validate() {
 
     for path in &profiles {
         let name = path
-            .strip_prefix(root)
+            .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -254,9 +254,7 @@ fn shipped_profiles_load_and_validate() {
 /// reader who copies the sample could not start the node.
 #[test]
 fn deployment_guide_sample_profile_validates() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
+    let root = workspace_root();
     let guide =
         fs::read_to_string(root.join("docs/DEPLOYMENT.md")).expect("read docs/DEPLOYMENT.md");
 
@@ -754,20 +752,6 @@ fn betterstack_rejects_unknown_fields() {
 // The images are only built by the release workflow, so nothing else notices
 // when they stop tracking the workspace: the root Dockerfile listed three
 // crates that no longer exist and missed thirteen that do.
-
-fn read_workspace_file(relative: &str) -> String {
-    let path = workspace_root().join(relative);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("read {relative}: {err}"))
-        .replace("\r\n", "\n")
-}
-
-fn workspace_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 /// Workspace members as written in Cargo.toml (`tools/validation-diff`, ...).
 fn workspace_members() -> Vec<String> {

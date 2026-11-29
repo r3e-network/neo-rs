@@ -3,6 +3,8 @@ use super::*;
 use super::acceleration::*;
 use super::enums::*;
 
+use crate::test_support::{read_workspace_file, workspace_root};
+use neo_io::CacheCountersSnapshot;
 use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
@@ -78,9 +80,11 @@ fn populated_snapshot() -> AccelerationSnapshot {
     profile.empty_blocks.post_persist = Duration::from_millis(50);
     let acceleration = StoreAccelerationStats {
         read_cache: Some(ReadCacheStatsSnapshot {
-            hits: 100,
-            misses: 20,
-            evictions: 7,
+            counters: CacheCountersSnapshot {
+                hits: 100,
+                misses: 20,
+                evictions: 7,
+            },
             prefetches: 30,
             prefetch_hits: 25,
             inserts: 90,
@@ -659,19 +663,6 @@ const MONITORING_STACKS: &[(&str, &str)] = &[
         "deployment/mainnet/docker-compose.yml",
     ),
 ];
-
-fn workspace_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn read_workspace_file(relative: &str) -> String {
-    fs::read_to_string(workspace_root().join(relative))
-        .unwrap_or_else(|err| panic!("read {relative}: {err}"))
-        .replace("\r\n", "\n")
-}
 
 /// Every file under a workspace directory, as `dir/sub/file.ext`.
 fn workspace_files(dir: &str) -> Vec<String> {

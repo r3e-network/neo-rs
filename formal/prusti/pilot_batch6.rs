@@ -95,7 +95,7 @@ pub fn attr_roundtrip(value: u8) -> bool {
 
 // ---- ContractParameterType (mirror over the wire byte) ----------------------
 
-/// Mirror of `ContractParameterType::try_from_u8`/`from_byte`.
+/// Mirror of `ContractParameterType::from_byte`.
 #[pure]
 #[ensures(result == 0x0100 || result == value as u16)]
 pub fn cpt_from_byte(value: u8) -> u16 {

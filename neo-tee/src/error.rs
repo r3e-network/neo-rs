@@ -1,5 +1,6 @@
 //! TEE Error types
 
+use neo_crypto::Hex;
 use thiserror::Error;
 
 /// Result type for TEE operations
@@ -157,16 +158,16 @@ impl TeeError {
     /// Create a MRENCLAVE mismatch error
     pub fn mrenclave_mismatch(expected: &[u8; 32], actual: &[u8; 32]) -> Self {
         TeeError::MrEnclaveMismatch {
-            expected: hex::encode(expected),
-            actual: hex::encode(actual),
+            expected: Hex::encode(expected),
+            actual: Hex::encode(actual),
         }
     }
 
     /// Create a MRSIGNER mismatch error
     pub fn mrsigner_mismatch(expected: &[u8; 32], actual: &[u8; 32]) -> Self {
         TeeError::MrSignerMismatch {
-            expected: hex::encode(expected),
-            actual: hex::encode(actual),
+            expected: Hex::encode(expected),
+            actual: Hex::encode(actual),
         }
     }
 }
@@ -177,8 +178,8 @@ impl From<serde_json::Error> for TeeError {
     }
 }
 
-impl From<hex::FromHexError> for TeeError {
-    fn from(_e: hex::FromHexError) -> Self {
+impl From<neo_crypto::FromHexError> for TeeError {
+    fn from(_e: neo_crypto::FromHexError) -> Self {
         TeeError::InvalidKeyFormat
     }
 }

@@ -18,7 +18,7 @@ use neo_storage::persistence::StoreCache;
 use std::sync::Arc;
 
 // Re-export mempool services
-pub use crate::mempool::services::{LockedMempoolService, MempoolService};
+pub use crate::mempool::services::MempoolService;
 
 // Re-export network services
 pub use crate::network::p2p::services::PeerManagerService;

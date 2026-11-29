@@ -3,44 +3,10 @@
 //!
 //! Migrated from `neo-core/src/smart_contract/native/neo_token/types.rs`.
 //! Imports preserved verbatim: `super::*` resolves all shared types via
-//! neo_token/mod.rs, and `neo_vm::StackValue` is already a leaf-crate path.
+//! neo_token/mod.rs.
 
 use super::*;
-use neo_vm::StackValue;
-
-fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
-    match value {
-        StackValue::Integer(value) => Ok(BigInt::from(*value)),
-        StackValue::Boolean(value) => Ok(BigInt::from(i32::from(*value))),
-        StackValue::BigInteger(bytes) => Ok(BigInt::from_signed_bytes_le(bytes)),
-        StackValue::ByteString(bytes) | StackValue::Buffer(bytes) if bytes.len() <= 32 => {
-            Ok(BigInt::from_signed_bytes_le(bytes))
-        }
-        _ => Err("cannot convert stack value to integer".to_string()),
-    }
-}
-
-fn stack_value_to_bool(value: &StackValue) -> Result<bool, String> {
-    match value {
-        StackValue::Null => Ok(false),
-        StackValue::Boolean(value) => Ok(*value),
-        StackValue::Integer(value) => Ok(*value != 0),
-        StackValue::BigInteger(bytes) => Ok(bytes.iter().any(|byte| *byte != 0)),
-        StackValue::ByteString(bytes) if bytes.len() <= 32 => {
-            Ok(bytes.iter().any(|byte| *byte != 0))
-        }
-        StackValue::ByteString(_) => {
-            Err("cannot convert oversized byte string to boolean".to_string())
-        }
-        StackValue::Buffer(_) => Ok(true),
-        StackValue::Array(_)
-        | StackValue::Struct(_)
-        | StackValue::Map(_)
-        | StackValue::Pointer(_)
-        | StackValue::Interop(_)
-        | StackValue::Iterator(_) => Ok(true),
-    }
-}
+use crate::native::stack_value_numeric::{stack_value_to_bool, stack_value_to_u32};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NeoAccountState {
@@ -75,14 +41,10 @@ impl NeoAccountState {
                     return Err("NeoAccountState struct missing fields".to_string());
                 }
 
-                let balance = stack_value_to_bigint(&entries[0])
-                    .map_err(|err| format!("invalid balance: {err}"))?;
+                let balance = entries[0].to_bigint().ok_or("invalid balance")?;
 
-                let balance_height_big = stack_value_to_bigint(&entries[1])
-                    .map_err(|err| format!("invalid balance height: {err}"))?;
-                let balance_height = balance_height_big
-                    .to_u32()
-                    .ok_or_else(|| "balance height out of range".to_string())?;
+                let balance_height =
+                    stack_value_to_u32(&entries[1]).ok_or("invalid balance height")?;
 
                 let vote_to = if matches!(entries[2], StackValue::Null) {
                     None
@@ -102,8 +64,8 @@ impl NeoAccountState {
                     )
                 };
 
-                let last_gas_per_vote = stack_value_to_bigint(&entries[3])
-                    .map_err(|err| format!("invalid last gas per vote: {err}"))?;
+                let last_gas_per_vote =
+                    entries[3].to_bigint().ok_or("invalid last gas per vote")?;
 
                 Ok(Self {
                     balance,
@@ -205,8 +167,7 @@ impl CandidateState {
 
         let registered = stack_value_to_bool(&entries[0])
             .map_err(|e| format!("invalid registered field: {e}"))?;
-        let votes =
-            stack_value_to_bigint(&entries[1]).map_err(|e| format!("invalid votes field: {e}"))?;
+        let votes = entries[1].to_bigint().ok_or("invalid votes field")?;
 
         Ok(Self { registered, votes })
     }
@@ -222,11 +183,12 @@ impl CandidateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
     use neo_vm::StackValue;
 
     fn sample_vote_target() -> ECPoint {
         let encoded =
-            hex::decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
+            Hex::try_decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
                 .expect("hex");
         ECPoint::from_bytes(&encoded).expect("valid ECPoint")
     }

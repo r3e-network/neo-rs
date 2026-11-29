@@ -1,11 +1,8 @@
-#![allow(dead_code)]
-
 use super::super::super::super::proto::neofs_v2;
 use super::super::super::helpers::{json_string, push_json_field, token_lifetime_json};
 use super::super::super::object::{neofs_json_owner_id, neofs_json_signature};
 use super::context::neofs_json_session_context_v2;
 
-#[allow(dead_code)]
 pub(crate) fn neofs_json_session_token_v2(
     token: &neofs_v2::session::SessionTokenV2,
 ) -> Option<String> {

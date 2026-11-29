@@ -1,12 +1,11 @@
 use super::*;
+use crate::jump_table::require_context;
 
 /// Implements the NEWARRAY0 operation.
 pub(super) fn new_array0(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     let max_items = engine.limits().max_stack_size as usize;
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     let array = collection_stack_item(crate::semantics::collections::new_array(0, max_items))?;
     context.push(array)?;
@@ -19,11 +18,7 @@ pub(super) fn new_array(engine: &mut ExecutionEngine, _instruction: &Instruction
     let max_items = engine.limits().max_stack_size as usize;
 
     // Pop the count from the stack
-    let count = engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid array size"))?;
+    let count = pop_count(engine, "array")?;
 
     let array = collection_stack_item(crate::semantics::collections::new_array(count, max_items))?;
     // C# v3.11.2: `newArray.StackReferences++`, then
@@ -42,11 +37,7 @@ pub(super) fn new_array_t(engine: &mut ExecutionEngine, instruction: &Instructio
     let max_items = engine.limits().max_stack_size as usize;
 
     // Pop the count from the stack
-    let count = engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid array size"))?;
+    let count = pop_count(engine, "array")?;
 
     // Get the type from the instruction
     let type_byte = instruction
@@ -79,9 +70,7 @@ pub(super) fn new_struct0(
 ) -> VmResult<()> {
     let max_items = engine.limits().max_stack_size as usize;
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     let structure = collection_stack_item(crate::semantics::collections::new_struct(0, max_items))?;
     context.push(structure)?;
@@ -94,11 +83,7 @@ pub(super) fn new_struct(engine: &mut ExecutionEngine, _instruction: &Instructio
     let max_items = engine.limits().max_stack_size as usize;
 
     // Pop the count from the stack
-    let count = engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid struct size"))?;
+    let count = pop_count(engine, "struct")?;
 
     let structure =
         collection_stack_item(crate::semantics::collections::new_struct(count, max_items))?;
@@ -113,9 +98,7 @@ pub(super) fn new_struct(engine: &mut ExecutionEngine, _instruction: &Instructio
 /// Implements the NEWMAP operation.
 pub(super) fn new_map(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // Get the current context
-    let context = engine
-        .current_context_mut()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let context = require_context(engine)?;
 
     let map_value = crate::semantics::collections::pack_map(Vec::new());
     let map = collection_stack_item(Ok(map_value))?;
@@ -123,31 +106,38 @@ pub(super) fn new_map(engine: &mut ExecutionEngine, _instruction: &Instruction) 
 
     Ok(())
 }
-/// Implements the PACKMAP operation.
-pub(super) fn pack_map(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    let r = engine.reference_count();
 
-    // Pop the count from the stack
-    let count = engine
+/// Pops the element count a collection instruction reads; `kind` names the
+/// collection in its fault.
+fn pop_count(engine: &mut ExecutionEngine, kind: &str) -> VmResult<i64> {
+    engine
         .pop()?
         .into_int()?
         .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid map size"))?;
+        .ok_or_else(|| VmError::invalid_operation_msg(format!("Invalid {kind} size")))
+}
+
+/// Pops the element count of the PACK family, where an element takes `per_item`
+/// stack slots; the stack has to hold all of them.
+fn pop_pack_count(engine: &mut ExecutionEngine, kind: &str, per_item: usize) -> VmResult<usize> {
+    let invalid = || VmError::invalid_operation_msg(format!("Invalid {kind} size"));
+    let count = pop_count(engine, kind)?;
     if count < 0 {
-        return Err(VmError::invalid_operation_msg("Invalid map size"));
+        return Err(invalid());
     }
     let count = count as usize;
-    let required = count
-        .checked_mul(2)
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid map size"))?;
-    let stack_len = engine
-        .current_context()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?
-        .evaluation_stack()
-        .len();
+    let required = count.checked_mul(per_item).ok_or_else(invalid)?;
+    let stack_len = require_context(engine)?.evaluation_stack().len();
     if required > stack_len {
         return Err(VmError::stack_underflow_msg(required, stack_len));
     }
+    Ok(count)
+}
+
+/// Implements the PACKMAP operation.
+pub(super) fn pack_map(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    let r = engine.reference_count();
+    let count = pop_pack_count(engine, "map", 2)?;
 
     let map_item = Map::new(crate::VmOrderedDictionary::new());
 
@@ -173,76 +163,41 @@ pub(super) fn pack_map(engine: &mut ExecutionEngine, _instruction: &Instruction)
     Ok(())
 }
 
-/// Implements the PACKSTRUCT operation.
-pub(super) fn pack_struct(
+/// Implements PACK and PACKSTRUCT: `wrap` builds the compound of kind `kind`
+/// from the items it pops without releasing their references.
+fn pack_items(
     engine: &mut ExecutionEngine,
-    _instruction: &Instruction,
+    kind: &str,
+    wrap: impl Fn(Vec<StackItem>) -> StackItem,
 ) -> VmResult<()> {
-    // Pop the count from the stack
-    let count = engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid struct size"))?;
-    if count < 0 {
-        return Err(VmError::invalid_operation_msg("Invalid struct size"));
-    }
-    let count = count as usize;
-    let stack_len = engine
-        .current_context()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?
-        .evaluation_stack()
-        .len();
-    if count > stack_len {
-        return Err(VmError::stack_underflow_msg(count, stack_len));
-    }
+    let count = pop_pack_count(engine, kind, 1)?;
 
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         items.push(engine.pop_no_ref()?);
     }
 
-    let structure = StackItem::Struct(Struct::new(items));
-    add_raw_stack_references(&structure, 1);
-    engine.push_item_counted(structure, 1)?;
+    let item = wrap(items);
+    add_raw_stack_references(&item, 1);
+    engine.push_item_counted(item, 1)?;
     engine.collect_op_length(count as i64);
 
     Ok(())
 }
 
+/// Implements the PACKSTRUCT operation.
+pub(super) fn pack_struct(
+    engine: &mut ExecutionEngine,
+    _instruction: &Instruction,
+) -> VmResult<()> {
+    pack_items(engine, "struct", |items| {
+        StackItem::Struct(Struct::new(items))
+    })
+}
+
 /// Implements the PACK operation.
 pub(super) fn pack(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Pop the count from the stack
-    let count = engine
-        .pop()?
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid array size"))?;
-    if count < 0 {
-        return Err(VmError::invalid_operation_msg("Invalid array size"));
-    }
-    let count = count as usize;
-    let stack_len = engine
-        .current_context()
-        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?
-        .evaluation_stack()
-        .len();
-    if count > stack_len {
-        return Err(VmError::stack_underflow_msg(count, stack_len));
-    }
-
-    // Create a new array
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        items.push(engine.pop_no_ref()?);
-    }
-
-    let array = StackItem::Array(Array::new(items));
-    add_raw_stack_references(&array, 1);
-    engine.push_item_counted(array, 1)?;
-    engine.collect_op_length(count as i64);
-
-    Ok(())
+    pack_items(engine, "array", |items| StackItem::Array(Array::new(items)))
 }
 
 /// Implements the UNPACK operation.

@@ -4,14 +4,14 @@
 //! hardware attestation requires an explicitly installed verifier; this crate
 //! does not treat parsed quote fields as proof.
 
+use super::types::protocol_binding_digest;
 use super::{
     KeyInfo, KeyRef, ProviderSignature, SIGNING_SCHEMA_VERSION, SignError, SignErrorCode,
     SignPayload, SignPurpose, SignResult,
 };
 use async_trait::async_trait;
-use neo_crypto::Crypto;
+use neo_primitives::time_provider::unix_millis;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current remote signer wire protocol version.
 pub const REMOTE_SIGNER_PROTOCOL_VERSION: u16 = 1;
@@ -23,11 +23,7 @@ pub const REMOTE_SIGNER_PROTOCOL_VERSION: u16 = 1;
 /// the epoch reads as `0`, and a millisecond count beyond `i64` reads as
 /// `i64::MAX` instead of wrapping into the past.
 pub fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
+    unix_millis().min(i64::MAX as u64) as i64
 }
 
 /// Challenge generated independently for one key attestation session.
@@ -85,21 +81,17 @@ pub struct AttestationEvidence {
 impl AttestationEvidence {
     /// Computes the required report-data binding for a quote verifier.
     pub fn binding_digest(&self) -> SignResult<[u8; 32]> {
-        let bytes = serde_json::to_vec(&(
-            REMOTE_SIGNER_PROTOCOL_VERSION,
-            self.challenge,
-            &self.session_public_key,
-            &self.service_identity,
-            &self.policy_version,
-            &self.key_ref,
-        ))
-        .map_err(|error| {
-            SignError::new(
-                SignErrorCode::InvalidRequest,
-                format!("failed to encode attestation binding: {error}"),
-            )
-        })?;
-        Ok(Crypto::sha256(&bytes))
+        protocol_binding_digest(
+            &(
+                REMOTE_SIGNER_PROTOCOL_VERSION,
+                self.challenge,
+                &self.session_public_key,
+                &self.service_identity,
+                &self.policy_version,
+                &self.key_ref,
+            ),
+            "failed to encode attestation binding",
+        )
     }
 }
 
@@ -278,23 +270,19 @@ pub struct RemoteSignResponse {
 impl RemoteSignResponse {
     /// Computes the digest authenticated by the attested session key.
     pub fn auth_digest(&self) -> SignResult<[u8; 32]> {
-        let bytes = serde_json::to_vec(&(
-            REMOTE_SIGNER_PROTOCOL_VERSION,
-            &self.request_id,
-            &self.key_ref,
-            self.request_digest,
-            &self.policy_version,
-            &self.service_identity,
-            &self.provider_signature,
-            &self.attestation_session_id,
-        ))
-        .map_err(|error| {
-            SignError::new(
-                SignErrorCode::InvalidRequest,
-                format!("failed to encode remote response binding: {error}"),
-            )
-        })?;
-        Ok(Crypto::sha256(&bytes))
+        protocol_binding_digest(
+            &(
+                REMOTE_SIGNER_PROTOCOL_VERSION,
+                &self.request_id,
+                &self.key_ref,
+                self.request_digest,
+                &self.policy_version,
+                &self.service_identity,
+                &self.provider_signature,
+                &self.attestation_session_id,
+            ),
+            "failed to encode remote response binding",
+        )
     }
 }
 
@@ -329,25 +317,21 @@ pub struct RemoteSignRejection {
 impl RemoteSignRejection {
     /// Computes the digest authenticating the complete rejection and request binding.
     pub fn auth_digest(&self) -> SignResult<[u8; 32]> {
-        let bytes = serde_json::to_vec(&(
-            REMOTE_SIGNER_PROTOCOL_VERSION,
-            &self.request_id,
-            &self.key_ref,
-            self.request_digest,
-            &self.policy_version,
-            &self.service_identity,
-            &self.code,
-            &self.message,
-            self.permanent,
-            &self.attestation_session_id,
-        ))
-        .map_err(|error| {
-            SignError::new(
-                SignErrorCode::InvalidRequest,
-                format!("failed to encode remote rejection binding: {error}"),
-            )
-        })?;
-        Ok(Crypto::sha256(&bytes))
+        protocol_binding_digest(
+            &(
+                REMOTE_SIGNER_PROTOCOL_VERSION,
+                &self.request_id,
+                &self.key_ref,
+                self.request_digest,
+                &self.policy_version,
+                &self.service_identity,
+                &self.code,
+                &self.message,
+                self.permanent,
+                &self.attestation_session_id,
+            ),
+            "failed to encode remote rejection binding",
+        )
     }
 }
 

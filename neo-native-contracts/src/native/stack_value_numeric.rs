@@ -1,33 +1,19 @@
-//! Numeric conversions between VM stack values and `BigInt`.
+//! Stack-value conversions shared by the native contracts.
 //!
-//! Migrated from `neo-core/src/smart_contract/native/stack_value_numeric.rs`.
-//! Only the error import changes: `crate::error::CoreError` becomes
-//! `neo_smart_contract::error::CoreError`. `neo_vm`, `num_bigint`, and
-//! `num_traits` are external crates and keep their paths.
+//! The VM owns the conversion rules (see `StackValue::to_bigint` and
+//! `StackValue::to_bool`); this module only adds the native-contract error
+//! surface and the strict boolean a stored state field accepts.
 
 use neo_vm::StackValue;
-use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 // Phase 9 (F17): only the `experimental` token-management module converts a
 // stack value into a `CoreError`-carrying result.
 #[cfg(feature = "experimental")]
 use neo_smart_contract::error::CoreError;
+#[cfg(feature = "experimental")]
+use num_bigint::BigInt;
 
 pub(crate) const MAX_VM_INTEGER_BYTES: usize = 32;
-
-pub(crate) fn stack_value_to_bigint(value: &StackValue) -> Option<BigInt> {
-    match value {
-        StackValue::Integer(value) => Some(BigInt::from(*value)),
-        StackValue::Boolean(value) => Some(BigInt::from(i32::from(*value))),
-        StackValue::BigInteger(bytes) => Some(BigInt::from_signed_bytes_le(bytes)),
-        StackValue::ByteString(bytes) | StackValue::Buffer(bytes)
-            if bytes.len() <= MAX_VM_INTEGER_BYTES =>
-        {
-            Some(BigInt::from_signed_bytes_le(bytes))
-        }
-        _ => None,
-    }
-}
 
 /// Converts a stack value into a `BigInt`, or a native-contract error.
 ///
@@ -35,53 +21,30 @@ pub(crate) fn stack_value_to_bigint(value: &StackValue) -> Option<BigInt> {
 /// behind the `experimental` feature.
 #[cfg(feature = "experimental")]
 pub(crate) fn stack_value_to_bigint_result(value: &StackValue) -> Result<BigInt, CoreError> {
-    stack_value_to_bigint(value)
+    value
+        .to_bigint()
         .ok_or_else(|| CoreError::native_contract("cannot convert stack value to integer"))
 }
 
 pub(crate) fn stack_value_to_u32(value: &StackValue) -> Option<u32> {
-    stack_value_to_bigint(value)?.to_u32()
+    value.to_bigint()?.to_u32()
+}
+
+/// Reads a stored boolean field.
+///
+/// Follows the VM truthiness rules, except that a byte string above the VM
+/// integer size is rejected instead of being scanned: a state field never
+/// carries one, and accepting it would hide a corrupted value.
+pub(crate) fn stack_value_to_bool(value: &StackValue) -> Result<bool, String> {
+    if matches!(value, StackValue::ByteString(bytes) if bytes.len() > MAX_VM_INTEGER_BYTES) {
+        return Err("cannot convert oversized byte string to boolean".to_string());
+    }
+    Ok(value.to_bool())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn numeric_stack_values_convert_to_bigint() {
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::Integer(-7)),
-            Some(BigInt::from(-7))
-        );
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::Boolean(true)),
-            Some(BigInt::from(1))
-        );
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::BigInteger(vec![0xff])),
-            Some(BigInt::from(-1))
-        );
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::ByteString(vec![0x2a])),
-            Some(BigInt::from(42))
-        );
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::Buffer(vec![0x2a])),
-            Some(BigInt::from(42))
-        );
-    }
-
-    #[test]
-    fn oversized_byte_values_do_not_convert_to_bigint() {
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::ByteString(vec![0; MAX_VM_INTEGER_BYTES + 1])),
-            None
-        );
-        assert_eq!(
-            stack_value_to_bigint(&StackValue::Buffer(vec![0; MAX_VM_INTEGER_BYTES + 1])),
-            None
-        );
-    }
 
     #[test]
     fn stack_values_convert_to_u32_only_when_in_range() {
@@ -93,6 +56,29 @@ mod tests {
         assert_eq!(
             stack_value_to_u32(&StackValue::ByteString(vec![0; MAX_VM_INTEGER_BYTES + 1])),
             None
+        );
+    }
+
+    #[test]
+    fn boolean_fields_follow_vm_truthiness_and_reject_oversized_byte_strings() {
+        assert_eq!(stack_value_to_bool(&StackValue::Null), Ok(false));
+        assert_eq!(stack_value_to_bool(&StackValue::Integer(0)), Ok(false));
+        assert_eq!(stack_value_to_bool(&StackValue::Integer(3)), Ok(true));
+        assert_eq!(
+            stack_value_to_bool(&StackValue::BigInteger(vec![1, 0])),
+            Ok(true)
+        );
+        assert_eq!(
+            stack_value_to_bool(&StackValue::ByteString(vec![0; MAX_VM_INTEGER_BYTES])),
+            Ok(false)
+        );
+        assert_eq!(
+            stack_value_to_bool(&StackValue::ByteString(vec![0; MAX_VM_INTEGER_BYTES + 1])),
+            Err("cannot convert oversized byte string to boolean".to_string())
+        );
+        assert_eq!(
+            stack_value_to_bool(&StackValue::Buffer(Vec::new())),
+            Ok(true)
         );
     }
 }

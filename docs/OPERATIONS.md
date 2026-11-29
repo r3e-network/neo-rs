@@ -19,11 +19,16 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - Backups: a backup is one RocksDB checkpoint per open store, taken by RocksDB itself, plus a `BACKUP_MANIFEST` naming the stores and the block range. Never `tar` or copy the open data directory: such a copy races compaction and WAL rotation and can yield a store that fails to open or lacks its newest blocks. The target directory must not exist and must not lie inside a store; keep it off the data volume.
   - Node running: `make backup-rocksdb`, or `scripts/backup-rocksdb.sh --target /backups/neo-node-$(date +%F)` (`--archive` packs it afterwards). The node must run with `--admin-port` and `--admin-token`; the script reads the token from `NEO_ADMIN_TOKEN`. The admin console's Overview tab has a "back up now" button for the same job.
   - Node stopped: `neo-node --config <profile> --backup-dir /backups/neo-node-$(date +%F)`, or `make db-backup CONFIG=<profile>`; `deployment/mainnet/scripts/backup.sh` stops and restarts the service around it.
+- Store sizes: `neo-node --config <profile> --db-stat` opens the chain store read-only, prints its size on disk and a table of what holds the data (entries, bytes and share per table, largest first), then exits. It starts no node and writes nothing, so it is safe on any store; it needs a build with the RocksDB provider (`full` feature) and covers the chain store only; with a running node the "measure now" button on the admin console's Overview tab measures every open store (`POST /api/storage/measure`, report at `GET /api/storage`). The measurement reads every entry once (minutes on a synced node), so on a running node measure in a quiet moment (the CLI can also read a store that a node holds, while the node keeps writing). The size on disk and the summed bytes are two views of one store: RocksDB adds index, filter and log files, and compression makes the entries smaller on disk.
 - Live checkpoint (short pause, copy, resume): `scripts/checkpoint-live-rocksdb.sh <writer_pid> <rocksdb_path> [checkpoint_root]`.
 - Periodic live checkpoints with rotation: `scripts/checkpoint-live-rocksdb-loop.sh <writer_pid> <rocksdb_path> [interval_secs] [max_checkpoints] [checkpoint_root]` (default interval `1800`, retention `8`).
 - Restore: stop the service first (the script refuses while a `neo-node` process runs), then `scripts/restore-backup.sh /backups/neo-node-2026-11-26` as the `neo` user. The stores go back to the paths recorded in the manifest; directories that are replaced are kept as `<dir>.pre-restore-<timestamp>`. `--dry-run` only prints the plan, `--to <dir>` restores the copies elsewhere first. Then start the service. `.github/workflows/backup-drill.yml` rehearses backup, restore and a node boot on the restored stores on every change to the backup code and once a week.
 - Disk space: keep at least 20% free where RocksDB resides; monitor inode usage.
-- Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network.
+- Network markers: on first boot the node writes `network.meta` (the network magic) into the storage directory; a later boot refuses a directory that is marked for another network, so use a matching directory per network. A directory without a marker is not trusted: before the marker is written, the node opens the store read-only and refuses to start when its block 0 is not the genesis block of the configured network (`Storage genesis mismatch ... holds the chain of another network`). Nothing is written in that case. Fix it by starting with the network the store belongs to, or by moving the store aside; deleting a marker does not turn a store into a first boot. An empty directory is still a first boot.
+- Catch-up and the write-ahead log: while the node lags by more than 5,000 blocks the chain store runs in catch-up mode (large batches, no fsync, WAL on). A node that crashes or is killed while syncing therefore restarts at the last block it logged; the log is not fsynced, so a power failure can undo the last few records, which are fetched again. Leaving catch-up mode below a lag of 500 blocks returns the store to the profile it started with (`NEO_ROCKSDB_BATCH_PROFILE`, `durable` by default), so the profile you chose holds for the whole run.
+- Mempool persistence (opt-in): set `[mempool] persistence_path`, for example `data/mempool.snapshot`. On a clean shutdown the node writes its pooled transactions to that file (temporary file, then rename). At the next start, after any import or fast sync and before it connects to the network, it reads the file back into the unverified set and verifies every transaction against the current chain; transactions that were mined, expired or now conflict are dropped by that pass. A node that is killed writes no snapshot, and the previous file is reused at the next start. Leave the key unset to keep nothing on disk.
+- Refused transactions are not re-verified: a transaction the node refuses (invalid, expired, insufficient funds, pool full, and the like) is remembered by hash until the next block is persisted, and until then an `inv` for it is not requested and a `transaction` message carrying it is dropped. So a valid transaction that was refused for a reason a block can clear (a balance that arrives, a conflict that is mined) is accepted at the next block once a peer announces it again; a wallet should resubmit through `sendrawtransaction`, which is never filtered. Up to 50,000 hashes are kept, the oldest first to go.
+- Peer bans: an address whose reputation falls below the threshold is banned by IP for one hour; trusted peers are never banned automatically. An operator bans or unbans an address by hand on the admin console's Peers tab (`POST /api/peers/setban`); a ban added there also closes the address's open connections and applies to trusted peers. To keep bans across restarts set `[p2p] ban_list_path`, for example `data/banlist.json`: the list is written on a clean shutdown and after every operator change, and read back before the node connects. A node that is killed loses the bans it issued itself since the last write; operator bans are not lost. To clear every ban, stop the node and delete the file.
 - Version markers: the node writes `version.meta`; a stored version that differs from the running binary is reported as a warning (migration may be required).
 - Fail-fast on RocksDB: the node now aborts if RocksDB cannot be opened instead of silently falling back to memory; check permissions and available disk if startup fails.
 - ContractManagement integrity guard: startup validates persisted non-native contract state for malformed payloads and duplicate contract IDs. If the check fails, startup aborts with a corruption error instead of continuing with undefined VM behavior.
@@ -76,6 +81,26 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - Strict TEE mode (fail-closed): `neo-node --config <path> --tee --tee-data-path <path>`.
 - Opportunistic mode (prefer TEE, fallback to ordinary node): `neo-node --config <path> --tee-auto --tee-data-path <path>`.
 - Ordinary mode (no TEE): start without `--tee`/`--tee-auto`.
+- A `hardware_tee` signer provider is accepted only when the node runs with
+  `--tee` from a `tee-sgx` build and the enclave verified its SGX evidence at
+  startup (not a simulated or a debug enclave). The provider must declare
+  `security_level = "hardware_tee"`; it signs through the enclave wallet. With
+  `--tee-auto`, a debug build, a `tee-sgx-sim` build or no TEE, startup fails
+  with "refusing to substitute" instead of using a weaker signer. Such a node
+  keeps `host_sealed_tee` (enclave wallet) or `nep6` for its signer provider.
+- SGX identity pinning (strict mode): set `NEO_TEE_SGX_EXPECTED_MRENCLAVE` and/or
+  `NEO_TEE_SGX_EXPECTED_MRSIGNER` (64 hex chars each) and `NEO_TEE_SGX_MIN_ISV_SVN`
+  (decimal, at least 1) in the service environment. Startup then fails closed
+  unless the verified quote carries exactly that enclave measurement, that
+  signer or at least that security version; without a pin any enclave whose
+  DCAP-verified quote binds the sealing key is accepted. An invalid value, or a
+  pin set while the enclave is simulated (debug build, `tee-sgx-sim` build),
+  refuses initialization instead of being ignored. The pin is compared at
+  startup and again for every quote delivered by the quote service.
+- The admin console **Key Security** tab reports mode `hardware-sgx`, "Attestation:
+  verified" and security level `hardware` only when the enclave verified its SGX
+  evidence on this boot. A simulated or debug enclave reports `host-sealed` and
+  "unverified" with a note, also in a `tee-sgx` build.
 - In strict mode, TEE initialization/self-check/attestation failures stop startup.
 - In opportunistic mode, the node logs a warning and continues without TEE when TEE setup fails.
 - SGX runtime validation loop (includes peer checks, sync progress, repeated RPC validation, and TEE key-export denial checks):
@@ -144,6 +169,45 @@ enabled = true
 - `POST /api/ai-agent/diagnose` ("run diagnosis now" in the console) is
   deterministic — one consensus snapshot export plus stall classification,
   no model call and no restart — safe to run at any time.
+- Stall rule (fixed thresholds, no model): when the node makes no progress for
+  30 s, 90 s or 300 s while peers are connected, the detector reports level 1, 2
+  or 3 and the worker applies `IncreaseSampling`: the sampling interval is
+  halved (100 ms floor) so evidence is collected faster. It returns to
+  `sampling_interval_ms` as soon as the detector sees the chain healthy again.
+  Without connected peers the result is `unknown` and nothing is applied.
+- The stall action, the sender-burst rule and their audit entries are applied
+  before any model call. The advisory model diagnosis runs on its own task, one
+  at a time, so a slow or unreachable provider delays none of them.
+- Model budget: `diagnostics.model_provider.limits` caps the provider per
+  process (`request_budget` = 100 requests and `token_budget` = 100,000
+  estimated tokens by default) and the budget is never reset. Once it is used
+  up the model is not called again until restart (audited as `budget_exhausted`);
+  the deterministic rules keep working. A provider response above 1 MiB is
+  rejected.
+- The audit trail is hash-chained and a journal that fails verification is
+  refused rather than partially trusted. That makes edits evident, not
+  impossible: the chain is not anchored outside the node, so an attacker with
+  write access to `audit_path` can replace it with a consistent chain. Ship it
+  off the host if it has to serve as evidence.
+- Sender admission-burst rule (`sender_burst_window_ms`, `sender_burst_threshold`,
+  `sender_burst_max_quarantined`): the mempool reports every correctly signed
+  admission it refuses, and `sender_burst_threshold` refusals of one sender
+  inside the window produce evidence and an audited finding. The rule is
+  deterministic and makes no model call, so it also works without a model
+  provider credential.
+- The rule only records evidence until `allow_transaction_quarantine = true`
+  and `observe_only = false`. Then up to `sender_burst_max_quarantined` of that
+  sender's pooled transactions are left out of this node's own block proposals
+  until the label expires (30 s at most, 1% of the pool, two episodes per
+  transaction). The transactions stay in the pool, are still relayed and are
+  still included in blocks proposed by other nodes.
+- Watch `admission_failures_observed`, `sender_bursts_detected` and
+  `quarantine_expiries_audited` on the AI Agent tab. The first two rise with
+  evidence only; `quarantine_expiries_audited` rises only while labels were
+  actually applied.
+- An attacker can replay a victim's old signed transactions to make the rule
+  label the victim. The label is short and proposal-local; treat
+  `sender_bursts_detected` as a signal to inspect, not as a block list.
 
 ## Continuous State Root Validation
 Continuous state root validation is handled by the scripts in `scripts/`. The Python validator `scripts/continuous-stateroot-validation.py` continuously compares every local root returned by `getstateroot` to an official Neo RPC snapshot (defaults to `http://seed1.neo.org:10332`) and writes a JSON status file (default `--output /tmp/stateroot-validation.json`) containing `total_compared`, `total_mismatched`, `rate_per_second`, and the last 100 mismatches. Run it with `python3 scripts/continuous-stateroot-validation.py --local http://127.0.0.1:10332 --reference http://seed1.neo.org:10332 --batch 500 --workers 8 --output /tmp/stateroot-validation.json`. The validator will pause when the local node lags, report progress to stdout, and stop automatically if more than 10 mismatches are detected so you can inspect the JSON and log output for the first divergence.

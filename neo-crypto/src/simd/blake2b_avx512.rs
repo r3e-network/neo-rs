@@ -171,14 +171,14 @@ pub fn batch_blake2b(inputs: &[&[u8]]) -> Vec<[u8; BLAKE2B_OUT_BYTES]> {
 mod benchmarks {
     use super::*;
 
-    /// Generate random test data
     #[allow(dead_code)]
+    /// Generate random test data
     fn generate_test_data(size: usize) -> Vec<u8> {
         (0..size).map(|i| (i % 256) as u8).collect()
     }
 
-    /// Measure scalar BLAKE2b hash time
     #[allow(dead_code)]
+    /// Measure scalar BLAKE2b hash time
     fn bench_scalar_iterative(times: usize) -> std::time::Duration {
         let data = generate_test_data(1024);
         let start = std::time::Instant::now();

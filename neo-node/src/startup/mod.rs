@@ -4,9 +4,11 @@
 //! storage selection, service initialization, signal handling, and graceful
 //! shutdown.
 
+pub(crate) mod ban_list_store;
 pub(crate) mod cli;
 mod config;
 mod logging;
+mod mempool_store;
 mod reference_roots;
 mod run;
 pub(crate) mod services;
@@ -15,10 +17,10 @@ mod tasks;
 
 // The admin console (outside this module) needs the task registry and the
 // profile validator, and the profile tests exercise the validator; re-export
-// them instead of widening the modules.
+// them instead of widening the modules. The AI diagnostics host takes the task
+// registry as well, so that re-export is not tied to the admin feature.
 #[cfg(any(feature = "admin", test))]
 pub(crate) use config::validate_node_config;
-#[cfg(feature = "admin")]
 pub(crate) use tasks::BackgroundTasks;
 
 // The storage backup (outside this module) carries the storage marker files

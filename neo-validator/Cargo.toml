@@ -18,10 +18,8 @@ rocksdb = ["neo-storage/rocksdb"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
 clap.workspace = true
 futures.workspace = true
-hex.workspace = true
 http-body = "0.4"
 hyper.workspace = true
 neo-crypto.workspace = true
@@ -39,8 +37,6 @@ parking_lot.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-subtle.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 toml.workspace = true
 tracing.workspace = true

@@ -1,6 +1,7 @@
 use super::*;
 
 use super::worker::SharedModelProvider;
+use crate::DetectionResult;
 
 impl AiAgentRuntime {
     #[doc(hidden)]
@@ -16,45 +17,43 @@ impl AiAgentRuntime {
         mut receiver: EvidenceReceiver,
         mut execution_receiver: mpsc::Receiver<ExecutionObservation>,
         mut probe_completions: Option<mpsc::Receiver<ProbeCompletion>>,
+        mut admission_bursts: mpsc::Receiver<(SenderBurst, u64)>,
         model_provider: Arc<NodeModelProvider>,
     ) -> anyhow::Result<()> {
         let audit = Arc::clone(&self.inner.audit);
         let restart = Arc::clone(&self.inner.worker_restart);
         let weak: Weak<RuntimeInner> = Arc::downgrade(&self.inner);
+        // At most one advisory model diagnosis runs at a time.
+        let diagnosis_permits = Arc::new(tokio::sync::Semaphore::new(1));
         let task = tokio::spawn(async move {
-            let Ok(detector) = StallDetector::new(StallPolicy::default()) else {
+            let provider = SharedModelProvider(model_provider);
+            // The initial worker, every restart and every advisory diagnosis
+            // build the diagnostic agent with the same fixed configuration.
+            let new_agent = |provider: SharedModelProvider, audit: Arc<dyn AuditLog>| {
+                StallDetector::new(StallPolicy::default()).map(|detector| {
+                    DiagnosticAgent::new(detector, provider, audit, DiagnosisValidator::new(2), 512)
+                })
+            };
+            let Ok(mut agent) = new_agent(provider.clone(), Arc::clone(&audit)) else {
                 return;
             };
-            let provider = SharedModelProvider(model_provider);
-            let mut agent = DiagnosticAgent::new(
-                detector,
-                provider.clone(),
-                Arc::clone(&audit),
-                DiagnosisValidator::new(2),
-                512,
-            );
             let mut prefer_evidence = true;
             loop {
                 let input = match receive_worker_event(
                     &mut receiver,
                     &mut execution_receiver,
                     &mut probe_completions,
+                    &mut admission_bursts,
                     &restart,
                     prefer_evidence,
                 )
                 .await
                 {
                     WorkerEvent::Restart => {
-                        let Ok(detector) = StallDetector::new(StallPolicy::default()) else {
-                            return;
+                        agent = match new_agent(provider.clone(), Arc::clone(&audit)) {
+                            Ok(agent) => agent,
+                            Err(_) => return,
                         };
-                        agent = DiagnosticAgent::new(
-                            detector,
-                            provider.clone(),
-                            Arc::clone(&audit),
-                            DiagnosisValidator::new(2),
-                            512,
-                        );
                         continue;
                     }
                     WorkerEvent::ProbeCompletionsClosed => {
@@ -78,6 +77,16 @@ impl AiAgentRuntime {
                         // bounded non-blocking completion stream reaches the
                         // trusted result policy here, not only from tests.
                         let _ = runtime.apply_probe_completion(completion).await;
+                        continue;
+                    }
+                    WorkerInput::AdmissionBurst(burst, observed_at) => {
+                        // Same fixed, model-free path as the transaction
+                        // validation rule: evidence first, effect only on opt-in.
+                        runtime
+                            .inner
+                            .received_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        runtime.handle_sender_burst(&burst, observed_at).await;
                         continue;
                     }
                     WorkerInput::Execution(observation) => {
@@ -154,44 +163,36 @@ impl AiAgentRuntime {
                         .inner
                         .analyzed_events
                         .fetch_add(1, Ordering::Relaxed);
-                    if let Ok(report) = agent.analyze(&observation, &bundle).await
-                        && report.detection.stall_level().is_some()
+                    // The deterministic classification is acted on at once. The
+                    // advisory model diagnosis runs on a task of its own, so a
+                    // slow or unreachable provider cannot hold back the other
+                    // inputs of this worker.
+                    if let Ok((detection, evidence_refs, evidence_hashes)) =
+                        agent.detect(&observation, &bundle).await
                     {
-                        let finding_id = format!("{}:stall-rule", item.id);
-                        let fields = BTreeMap::from([
-                            ("parent_evidence_id".to_string(), json!(item.id)),
-                            (
-                                "detection".to_string(),
-                                json!(format!("{:?}", report.detection)),
-                            ),
-                            (
-                                "rule_version".to_string(),
-                                json!(runtime.inner.config.rule_version),
-                            ),
-                            ("action".to_string(), json!("increase_sampling")),
-                        ]);
-                        if let Ok(finding) = EvidenceItem::new(
-                            finding_id,
-                            EvidenceKind::DetectorFinding,
-                            EvidenceSource::DeterministicDetector,
-                            item.observed_height,
-                            fields,
-                        ) && let Ok(finding_record) = EvidenceRecord::new_with_context(
-                            finding,
-                            EvidenceAuthority::DeterministicRule,
-                            observed_at,
-                            None,
-                            record.tip_height,
-                            record.tip_hash.clone(),
-                            runtime.inner.config.rule_version.clone(),
-                        ) {
-                            runtime.inner.registry.lock().insert(finding_record.clone());
-                            let request = action_request(
-                                OperationalAction::IncreaseSampling,
-                                None,
-                                &finding_record,
-                            );
-                            let _ = runtime.apply_action(request).await;
+                        if detection.stall_level().is_some() {
+                            runtime
+                                .apply_stall_detection(&record, &item, observed_at, &detection)
+                                .await;
+                            if let (Ok(permit), Ok(agent)) = (
+                                diagnosis_permits.clone().try_acquire_owned(),
+                                new_agent(provider.clone(), Arc::clone(&audit)),
+                            ) {
+                                tokio::spawn(async move {
+                                    let _ = agent
+                                        .diagnose(
+                                            &observation,
+                                            &bundle,
+                                            detection,
+                                            evidence_refs,
+                                            evidence_hashes,
+                                        )
+                                        .await;
+                                    drop(permit);
+                                });
+                            }
+                        } else {
+                            runtime.restore_sampling_interval(&detection);
                         }
                     }
                 }
@@ -201,6 +202,115 @@ impl AiAgentRuntime {
         Ok(())
     }
 
+    /// Records the deterministic stall finding and requests faster evidence
+    /// sampling through the audited action path.
+    async fn apply_stall_detection(
+        &self,
+        record: &EvidenceRecord,
+        item: &EvidenceItem,
+        observed_at: u64,
+        detection: &DetectionResult,
+    ) {
+        let fields = BTreeMap::from([
+            ("parent_evidence_id".to_string(), json!(item.id)),
+            ("detection".to_string(), json!(format!("{detection:?}"))),
+            (
+                "rule_version".to_string(),
+                json!(self.inner.config.rule_version),
+            ),
+            ("action".to_string(), json!("increase_sampling")),
+        ]);
+        let Ok(finding) = EvidenceItem::new(
+            format!("{}:stall-rule", item.id),
+            EvidenceKind::DetectorFinding,
+            EvidenceSource::DeterministicDetector,
+            item.observed_height,
+            fields,
+        ) else {
+            return;
+        };
+        let Ok(finding_record) = EvidenceRecord::new_with_context(
+            finding,
+            EvidenceAuthority::DeterministicRule,
+            observed_at,
+            None,
+            record.tip_height,
+            record.tip_hash.clone(),
+            self.inner.config.rule_version.clone(),
+        ) else {
+            return;
+        };
+        self.inner.registry.lock().insert(finding_record.clone());
+        let request = action_request(OperationalAction::IncreaseSampling, None, &finding_record);
+        let _ = self.apply_action(request).await;
+    }
+
+    /// Returns the adaptive sampling interval to its configured base once the
+    /// fixed detector sees the chain healthy again. `IncreaseSampling` only
+    /// lowers the interval, so without this a single stall would leave the node
+    /// at the faster rate until it restarts.
+    fn restore_sampling_interval(&self, detection: &DetectionResult) {
+        if !matches!(detection, DetectionResult::Healthy { .. }) {
+            return;
+        }
+        let base = self.inner.base_sampling_interval_ms.max(1);
+        if self.inner.sampling_interval_ms.swap(base, Ordering::AcqRel) != base {
+            self.inner.sampling_changed.notify_one();
+        }
+    }
+
+    /// Builds a durable audit input with the runtime's shared conventions:
+    /// timestamp now, evidence refs/hashes projected from `records`.
+    pub(super) fn audit_input(
+        &self,
+        kind: AuditEventKind,
+        observed_height: u32,
+        records: &[EvidenceRecord],
+        action: Option<String>,
+        target_hash: Option<String>,
+        rule_version: Option<String>,
+        outcome_code: &str,
+    ) -> AuditInput {
+        AuditInput {
+            timestamp_unix_ms: unix_time_ms(),
+            kind,
+            observed_height,
+            evidence_refs: records.iter().map(|record| record.id.clone()).collect(),
+            evidence_hashes: records
+                .iter()
+                .map(|record| record.content_hash.clone())
+                .collect(),
+            action,
+            target_hash,
+            rule_version,
+            outcome_code: outcome_code.to_owned(),
+        }
+    }
+
+    /// Builds the audit input for an operational-action entry with the shared
+    /// conventions: current chain height, the action label, the request target,
+    /// and the first record's rule version (falling back to the configured one).
+    pub(super) fn operational_action_input(
+        &self,
+        request: &OperationalActionRequest,
+        records: &[EvidenceRecord],
+        kind: AuditEventKind,
+        outcome_code: &str,
+    ) -> AuditInput {
+        self.audit_input(
+            kind,
+            self.inner.host.chain.current_block_index(),
+            records,
+            Some(format!("{:?}", request.action)),
+            request.target.clone(),
+            records
+                .first()
+                .map(|record| record.rule_version.clone())
+                .or_else(|| Some(self.inner.config.rule_version.clone())),
+            outcome_code,
+        )
+    }
+
     async fn audit_detector_rejection(
         &self,
         record: &EvidenceRecord,
@@ -208,17 +318,15 @@ impl AiAgentRuntime {
     ) -> Result<(), crate::AuditError> {
         self.inner
             .audit
-            .append(AuditInput {
-                timestamp_unix_ms: unix_time_ms(),
-                kind: AuditEventKind::DiagnosisRejected,
-                observed_height: record.observed_height,
-                evidence_refs: vec![record.id.clone()],
-                evidence_hashes: vec![record.content_hash.clone()],
-                action: None,
-                target_hash: record.transaction_hash.clone(),
-                rule_version: Some(self.inner.config.rule_version.clone()),
-                outcome_code: outcome_code.to_owned(),
-            })
+            .append(self.audit_input(
+                AuditEventKind::DiagnosisRejected,
+                record.observed_height,
+                std::slice::from_ref(record),
+                None,
+                record.transaction_hash.clone(),
+                Some(self.inner.config.rule_version.clone()),
+                outcome_code,
+            ))
             .await
             .map(|_| ())
     }
@@ -298,6 +406,9 @@ impl AiAgentRuntime {
                             height,
                             fields,
                         );
+                        // Containment that ended by expiry is as much a part
+                        // of the audit trail as containment that began.
+                        runtime.drain_quarantine_expiry_reviews().await;
                     }
                     () = inner.sampling_changed.notified() => {}
                 }
@@ -313,29 +424,14 @@ impl AiAgentRuntime {
         outcome: &str,
         executed: bool,
     ) -> Result<(), crate::AuditError> {
+        let kind = if executed {
+            AuditEventKind::OperationalActionExecuted
+        } else {
+            AuditEventKind::OperationalActionEvaluated
+        };
         self.inner
             .audit
-            .append(AuditInput {
-                timestamp_unix_ms: unix_time_ms(),
-                kind: if executed {
-                    AuditEventKind::OperationalActionExecuted
-                } else {
-                    AuditEventKind::OperationalActionEvaluated
-                },
-                observed_height: self.inner.host.chain.current_block_index(),
-                evidence_refs: records.iter().map(|record| record.id.clone()).collect(),
-                evidence_hashes: records
-                    .iter()
-                    .map(|record| record.content_hash.clone())
-                    .collect(),
-                action: Some(format!("{:?}", request.action)),
-                target_hash: request.target.clone(),
-                rule_version: records
-                    .first()
-                    .map(|record| record.rule_version.clone())
-                    .or_else(|| Some(self.inner.config.rule_version.clone())),
-                outcome_code: outcome.to_string(),
-            })
+            .append(self.operational_action_input(request, records, kind, outcome))
             .await
             .map(|_| ())
     }
@@ -345,32 +441,31 @@ impl AiAgentRuntime {
         self.inner.audit.snapshot().await.unwrap_or_default()
     }
 
-    #[doc(hidden)]
-    pub fn transaction_finding(&self, hash: &str) -> Option<EvidenceRecord> {
+    /// Finds the first registry record matching `predicate` and clones it.
+    fn find_record(&self, predicate: impl Fn(&EvidenceRecord) -> bool) -> Option<EvidenceRecord> {
         self.inner
             .registry
             .lock()
             .records
             .values()
-            .find(|record| {
-                record.authority == EvidenceAuthority::DeterministicRule
-                    && record.transaction_hash.as_deref() == Some(hash)
-            })
+            .find(|record| predicate(record))
             .cloned()
     }
 
     #[doc(hidden)]
+    pub fn transaction_finding(&self, hash: &str) -> Option<EvidenceRecord> {
+        self.find_record(|record| {
+            record.authority == EvidenceAuthority::DeterministicRule
+                && record.transaction_hash.as_deref() == Some(hash)
+        })
+    }
+
+    #[doc(hidden)]
     pub fn execution_observation(&self, hash: &str) -> Option<EvidenceRecord> {
-        self.inner
-            .registry
-            .lock()
-            .records
-            .values()
-            .find(|record| {
-                record.authority == EvidenceAuthority::Observation
-                    && record.kind == EvidenceKind::TransactionExecution
-                    && record.transaction_hash.as_deref() == Some(hash)
-            })
-            .cloned()
+        self.find_record(|record| {
+            record.authority == EvidenceAuthority::Observation
+                && record.kind == EvidenceKind::TransactionExecution
+                && record.transaction_hash.as_deref() == Some(hash)
+        })
     }
 }

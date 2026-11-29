@@ -64,23 +64,11 @@ impl NeoExecutor {
         data_path: &Path,
         batch_durable: bool,
     ) -> Result<Self> {
-        use neo_storage::persistence::providers::rocksdb::{
-            BatchCommitConfig, RocksDBStoreProvider,
-        };
-        use neo_storage::persistence::storage::StorageConfig;
-
-        let config = StorageConfig {
-            path: data_path.to_path_buf(),
-            ..StorageConfig::default()
-        };
-        let mut batch_config = BatchCommitConfig::durable();
-        if batch_durable {
-            batch_config.sync_on_flush = false;
-            batch_config.disable_wal = false;
-        }
-        let provider: Arc<dyn StoreProvider> =
-            Arc::new(RocksDBStoreProvider::new(config).with_batch_config(batch_config));
-        Self::open_with_provider(settings, provider, data_path)
+        Self::open_with_provider(
+            settings,
+            Self::batch_durable_provider(data_path, batch_durable),
+            data_path,
+        )
     }
 
     /// Opens checkpoint-gated offline replay storage without full historical hydration.
@@ -90,6 +78,18 @@ impl NeoExecutor {
         data_path: &Path,
         batch_durable: bool,
     ) -> Result<Self> {
+        Self::open_with_provider_and_hydration(
+            settings,
+            Self::batch_durable_provider(data_path, batch_durable),
+            data_path,
+            true,
+        )
+    }
+
+    /// RocksDB provider keeping the WAL on, synced per batch instead of per block
+    /// when `batch_durable` is set.
+    #[cfg(feature = "rocksdb")]
+    fn batch_durable_provider(data_path: &Path, batch_durable: bool) -> Arc<dyn StoreProvider> {
         use neo_storage::persistence::providers::rocksdb::{
             BatchCommitConfig, RocksDBStoreProvider,
         };
@@ -104,9 +104,7 @@ impl NeoExecutor {
             batch_config.sync_on_flush = false;
             batch_config.disable_wal = false;
         }
-        let provider: Arc<dyn StoreProvider> =
-            Arc::new(RocksDBStoreProvider::new(config).with_batch_config(batch_config));
-        Self::open_with_provider_and_hydration(settings, provider, data_path, true)
+        Arc::new(RocksDBStoreProvider::new(config).with_batch_config(batch_config))
     }
 
     #[cfg(not(feature = "rocksdb"))]

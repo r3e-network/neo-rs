@@ -118,8 +118,49 @@ macro_rules! impl_cache_facade {
     };
 }
 
+/// Generates the shared bounded-cache shape: capacity, key selector and
+/// mutex-guarded BoundedEntries storage plus the common constructor.
+macro_rules! bounded_cache {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        pub struct $name<TKey, TValue>
+        where
+            TKey: Eq + Hash + Clone,
+            TValue: Clone,
+        {
+            max_capacity: usize,
+            key_selector: Arc<dyn Fn(&TValue) -> TKey + Send + Sync>,
+            entries: Mutex<BoundedEntries<TKey, TValue>>,
+        }
+
+        impl<TKey, TValue> $name<TKey, TValue>
+        where
+            TKey: Eq + Hash + Clone,
+            TValue: Clone,
+        {
+            /// Creates a new cache with the specified maximum capacity and key selector.
+            ///
+            /// # Arguments
+            ///
+            /// * `max_capacity` - Maximum number of entries the cache can hold
+            /// * `key_selector` - Function to extract the key from a value
+            pub fn new(
+                max_capacity: usize,
+                key_selector: impl Fn(&TValue) -> TKey + Send + Sync + 'static,
+            ) -> Self {
+                Self {
+                    max_capacity,
+                    key_selector: Arc::new(key_selector),
+                    entries: Mutex::new(BoundedEntries::new(max_capacity)),
+                }
+            }
+        }
+    };
+}
+
 pub mod cache;
 pub(crate) mod cache_entries;
+pub mod cache_stats;
 pub mod ec_point_cache;
 pub mod ecdsa_cache;
 pub mod fifo_cache;

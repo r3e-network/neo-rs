@@ -197,6 +197,19 @@ pub struct RecoveryMessage {
     pub commit_messages: Vec<CommitPayloadCompact>,
 }
 
+/// Rejects a compact payload list that names the same validator twice.
+fn ensure_unique_validators(
+    validator_indexes: impl IntoIterator<Item = u8>,
+) -> ConsensusResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for validator_index in validator_indexes {
+        if !seen.insert(validator_index) {
+            return Err(crate::ConsensusError::DuplicateValidator(validator_index));
+        }
+    }
+    Ok(())
+}
+
 impl RecoveryMessage {
     /// Creates a new empty `RecoveryMessage`.
     #[must_use]
@@ -322,33 +335,21 @@ impl RecoveryMessage {
 
     /// Validates that each compact validator set contains no duplicates.
     pub fn validate(&self) -> ConsensusResult<()> {
-        let mut seen_change_views = std::collections::HashSet::new();
-        for message in &self.change_view_messages {
-            if !seen_change_views.insert(message.validator_index) {
-                return Err(crate::ConsensusError::DuplicateValidator(
-                    message.validator_index,
-                ));
-            }
-        }
-
-        let mut seen_preparations = std::collections::HashSet::new();
-        for message in &self.preparation_messages {
-            if !seen_preparations.insert(message.validator_index) {
-                return Err(crate::ConsensusError::DuplicateValidator(
-                    message.validator_index,
-                ));
-            }
-        }
-
-        let mut seen_commits = std::collections::HashSet::new();
-        for message in &self.commit_messages {
-            if !seen_commits.insert(message.validator_index) {
-                return Err(crate::ConsensusError::DuplicateValidator(
-                    message.validator_index,
-                ));
-            }
-        }
-        Ok(())
+        ensure_unique_validators(
+            self.change_view_messages
+                .iter()
+                .map(|message| message.validator_index),
+        )?;
+        ensure_unique_validators(
+            self.preparation_messages
+                .iter()
+                .map(|message| message.validator_index),
+        )?;
+        ensure_unique_validators(
+            self.commit_messages
+                .iter()
+                .map(|message| message.validator_index),
+        )
     }
 }
 

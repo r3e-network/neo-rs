@@ -36,7 +36,7 @@ impl OracleContract {
 
         if !engine
             .check_committee_witness()
-            .map_err(|err| Error::runtime_error(err.to_string()))?
+            .map_err(|err| Error::native_contract(err.to_string()))?
         {
             return Err(Error::invalid_operation(
                 "Committee authorization required".to_string(),

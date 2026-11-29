@@ -16,7 +16,6 @@ use crate::error::{EnclaveInitError, TeeError, TeeResult};
 use crate::fs_acl;
 use crate::sgx::{
     ENV_SGX_QUOTE_PATH, ENV_SGX_QUOTE_POLL_MS, ENV_SGX_QUOTE_SERVICE, ENV_SGX_QUOTE_TIMEOUT_MS,
-    env_path,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -49,33 +48,26 @@ impl QuoteServiceConfig {
     /// data directory. `NEO_TEE_SGX_QUOTE_PATH` (when set) overrides where
     /// fresh quotes are expected, mirroring the init-time evidence source.
     pub(crate) fn from_env(sealed_data_path: &Path) -> Self {
-        let quote_path =
-            env_path(ENV_SGX_QUOTE_PATH).unwrap_or_else(|| sealed_data_path.join(QUOTE_FILE));
+        let quote_path = neo_primitives::env::value(ENV_SGX_QUOTE_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| sealed_data_path.join(QUOTE_FILE));
         Self {
             request_path: sealed_data_path.join(QUOTE_REQUEST_FILE),
             quote_path,
-            timeout: Duration::from_millis(env_u64(
-                ENV_SGX_QUOTE_TIMEOUT_MS,
-                DEFAULT_QUOTE_TIMEOUT_MS,
-            )),
-            poll_interval: Duration::from_millis(env_u64(
-                ENV_SGX_QUOTE_POLL_MS,
-                DEFAULT_QUOTE_POLL_MS,
-            )),
+            timeout: Duration::from_millis(
+                neo_primitives::env::parse(ENV_SGX_QUOTE_TIMEOUT_MS)
+                    .unwrap_or(DEFAULT_QUOTE_TIMEOUT_MS),
+            ),
+            poll_interval: Duration::from_millis(
+                neo_primitives::env::parse(ENV_SGX_QUOTE_POLL_MS).unwrap_or(DEFAULT_QUOTE_POLL_MS),
+            ),
         }
     }
 }
 
 /// Whether the operator opted into the quote service handshake.
 pub(crate) fn enabled_from_env() -> bool {
-    std::env::var(ENV_SGX_QUOTE_SERVICE)
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    neo_primitives::env::flag(ENV_SGX_QUOTE_SERVICE, false)
 }
 
 /// Write the report data the node needs attested. Owner-only permissions:
@@ -130,13 +122,6 @@ pub(crate) fn poll_for_matching_quote(
 
         std::thread::sleep(config.poll_interval);
     }
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
 }
 
 #[cfg(test)]

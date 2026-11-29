@@ -80,10 +80,15 @@ pub use mpt_trie::{
 };
 pub use murmur::{murmur32, murmur128};
 pub use named_curve_hash::NamedCurveHash;
+/// Decoder error behind [`Hex::try_decode`], so callers never name the codec crate.
+pub use neo_primitives::hex::FromHexError;
 pub use signature::{
     ECC, ECDsa, Ed25519Crypto, NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN,
     Secp256k1Crypto, Secp256r1Crypto,
 };
+/// Constant-time comparison primitives, re-exported so crates comparing
+/// secrets never depend on `subtle` directly.
+pub use subtle::{Choice, ConstantTimeEq};
 
 /// Implements `Default` for a struct by calling `Self::new()`.
 #[macro_export]

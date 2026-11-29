@@ -67,7 +67,10 @@ pub(crate) trait AiAgentRuntimeNodeExt: Sized {
 #[cfg(test)]
 impl AiAgentRuntimeNodeExt for AiAgentRuntime {
     fn new(section: &DiagnosticsSection, system: Arc<NeoSystem>) -> anyhow::Result<Self> {
-        Self::new_with_host(section, runtime_host(system))
+        Self::new_with_host(
+            section,
+            runtime_host(system, crate::startup::BackgroundTasks::new()),
+        )
     }
 
     fn with_audit(
@@ -75,7 +78,12 @@ impl AiAgentRuntimeNodeExt for AiAgentRuntime {
         system: Arc<NeoSystem>,
         audit: Arc<dyn AuditLog>,
     ) -> anyhow::Result<Self> {
-        Self::initialize_with_host(section, runtime_host(system), audit, None)
+        Self::initialize_with_host(
+            section,
+            runtime_host(system, crate::startup::BackgroundTasks::new()),
+            audit,
+            None,
+        )
     }
 
     fn initialize(
@@ -84,7 +92,12 @@ impl AiAgentRuntimeNodeExt for AiAgentRuntime {
         audit: Arc<dyn AuditLog>,
         action_store: Option<Arc<DurableActionStore>>,
     ) -> anyhow::Result<Self> {
-        Self::initialize_with_host(section, runtime_host(system), audit, action_store)
+        Self::initialize_with_host(
+            section,
+            runtime_host(system, crate::startup::BackgroundTasks::new()),
+            audit,
+            action_store,
+        )
     }
 }
 

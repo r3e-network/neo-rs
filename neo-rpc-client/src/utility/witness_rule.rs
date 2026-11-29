@@ -1,6 +1,7 @@
 use neo_crypto::{ECCurve, ECPoint};
 use neo_io::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
 use neo_json::{JArray, JObject};
+use neo_primitives::witness_rule::parse_group_bytes as parse_group_hex;
 use neo_protocol::ProtocolSettings;
 
 pub fn rule_from_json(
@@ -145,11 +146,9 @@ fn parse_composite(
 }
 
 fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
-    let value = value.strip_prefix("0x").unwrap_or(value);
-    let bytes = hex::decode(value).map_err(|err| format!("Invalid hex string: {err}"))?;
-    let point = ECPoint::decode(&bytes, ECCurve::secp256r1())
-        .map_err(|err| format!("Invalid ECPoint: {err}"))?;
-    point
+    let bytes = parse_group_hex(value)?;
+    ECPoint::decode(&bytes, ECCurve::secp256r1())
+        .map_err(|err| format!("Invalid ECPoint: {err}"))?
         .encode_point(true)
         .map_err(|err| format!("Failed to encode ECPoint: {err}"))
 }

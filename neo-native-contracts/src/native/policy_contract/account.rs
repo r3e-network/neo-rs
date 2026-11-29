@@ -261,39 +261,22 @@ impl PolicyContract {
             )));
         }
 
-        let original_depth = engine.invocation_stack().len();
-        engine.call_from_native_contract_dynamic(
+        let balance_item = call_nep17_method(
+            engine,
             &account,
             &token,
             "balanceOf",
             vec![StackItem::ByteString(account.to_bytes().clone())],
+            StackItem::from_int(0),
         )?;
-
-        let state = engine.execute_until_invocation_stack_depth(original_depth);
-        if state == neo_vm::VmState::FAULT {
-            let message = engine
-                .fault_exception()
-                .unwrap_or("VM execution faulted during balanceOf")
-                .to_string();
-            return Err(Error::invalid_operation(message));
-        }
-
-        let stack_len = engine
-            .current_evaluation_stack()
-            .map_or(0, |stack| stack.len());
-        let balance_item = if stack_len > 0 {
-            engine.pop().native_err()?
-        } else {
-            StackItem::from_int(0)
-        };
 
         let balance = balance_item
             .as_int()
             .map_err(|e| Error::native_contract(format!("Invalid balanceOf result: {e}")))?;
 
         if balance > num_bigint::BigInt::ZERO {
-            let original_depth = engine.invocation_stack().len();
-            engine.call_from_native_contract_dynamic(
+            let transfer_item = call_nep17_method(
+                engine,
                 &account,
                 &token,
                 "transfer",
@@ -308,25 +291,8 @@ impl PolicyContract {
                     StackItem::from_int(balance.clone()),
                     StackItem::Null,
                 ],
+                StackItem::from_bool(false),
             )?;
-
-            let state = engine.execute_until_invocation_stack_depth(original_depth);
-            if state == neo_vm::VmState::FAULT {
-                let message = engine
-                    .fault_exception()
-                    .unwrap_or("VM execution faulted during transfer")
-                    .to_string();
-                return Err(Error::invalid_operation(message));
-            }
-
-            let stack_len = engine
-                .current_evaluation_stack()
-                .map_or(0, |stack| stack.len());
-            let transfer_item = if stack_len > 0 {
-                engine.pop().native_err()?
-            } else {
-                StackItem::from_bool(false)
-            };
 
             let transfer_ok = transfer_item
                 .as_bool()
@@ -352,13 +318,28 @@ impl PolicyContract {
 
         Ok(vec![0])
     }
+}
 
-    pub(super) fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
+/// Calls `method` of the NEP-17 `token` on behalf of `account` and returns the
+/// value it leaves on the evaluation stack, or `fallback` if it leaves none.
+fn call_nep17_method(
+    engine: &mut ApplicationEngine,
+    account: &UInt160,
+    token: &UInt160,
+    method: &str,
+    args: Vec<StackItem>,
+    fallback: StackItem,
+) -> Result<StackItem> {
+    crate::native::helpers::NativeHelpers::call_contract_method(
+        engine, account, token, method, args,
+    )?;
+    let has_result = engine
+        .current_evaluation_stack()
+        .map_or(0, |stack| stack.len())
+        > 0;
+    if has_result {
+        engine.pop().native_err()
+    } else {
+        Ok(fallback)
     }
 }

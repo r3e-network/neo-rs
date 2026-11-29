@@ -36,7 +36,6 @@ impl RelayExtensibleEntry {
     }
 
     /// Returns the precomputed hash of the payload.
-    #[allow(dead_code)]
     pub(crate) fn hash(&self) -> UInt256 {
         self.hash
     }

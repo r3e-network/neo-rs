@@ -850,19 +850,8 @@ fn run(args: &Args) -> Result<Report> {
         // The recorded range already covers the whole request: report a clean
         // pass without touching the database again.
         SweepOutcome {
-            compared: 0,
-            matches: 0,
-            mismatches: 0,
-            missing_local: 0,
-            missing_reference: 0,
-            decode_errors: 0,
-            first_local_height: None,
-            last_local_height: None,
-            first_mismatch: None,
-            first_missing_local: None,
-            first_missing_reference: None,
             sweep_complete: true,
-            elapsed: std::time::Duration::ZERO,
+            ..SweepOutcome::default()
         }
     } else {
         let result = sweep_core::sweep(

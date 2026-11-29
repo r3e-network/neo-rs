@@ -8,16 +8,11 @@
 use super::*;
 use crate::native::helpers::encode_bigint;
 use crate::native::security_fixes::{
-    PermissionValidator, ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
+    ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
 };
 
 /// NEP-17 and governance method implementations
 impl NeoToken {
-    /// Decodes bytes to a BigInt amount
-    pub(super) fn decode_amount(data: &[u8]) -> BigInt {
-        BigInt::from_signed_bytes_le(data)
-    }
-
     /// Reads an ECPoint public key from argument bytes
     pub(super) fn read_public_key(&self, data: &[u8]) -> CoreResult<ECPoint> {
         if data.len() != 33 {
@@ -37,29 +32,10 @@ impl NeoToken {
         // Enter reentrancy guard
         let _guard = SecurityContext::enter_guard(ReentrancyGuardType::NeoTransfer)?;
 
-        if args.len() != 4 {
-            return Err(CoreError::native_contract(
-                "transfer expects from, to, amount, data arguments".to_string(),
-            ));
-        }
-
-        let from = Self::ft_read_account(&args[0])?;
-        let to = Self::ft_read_account(&args[1])?;
-        let amount = Self::decode_amount(&args[2]);
-        let data_bytes = args[3].clone();
-        // C# parity: data is parameter type Any — System.Contract.CallNative
-        // serialized the original StackItem via BinarySerializer. Deserialize back
-        // so the queued onNEP17Payment receives the same StackItem type as C#
-        // (e.g. Integer(90) from PUSHINT8 90, not ByteString of 3 serialized bytes).
-        let data_item = if data_bytes.is_empty() {
-            StackItem::null()
-        } else {
-            BinarySerializer::deserialize(&data_bytes, &ExecutionEngineLimits::default(), None)
-                .unwrap_or_else(|_| StackItem::from_byte_string(data_bytes))
-        };
-
-        // Validate amount is non-negative
-        PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
+        let (from, to, amount, data_item) = Self::ft_parse_transfer_args(
+            args,
+            "transfer expects from, to, amount, data arguments",
+        )?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash
         let caller = engine.calling_script_hash();
@@ -172,23 +148,8 @@ impl NeoToken {
             }
         }
 
-        self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
-
-        if ContractManagement::get_contract_from_snapshot(snapshot_ref, &to)
-            .map_err(|e| CoreError::native_contract(e.to_string()))?
-            .is_some()
-        {
-            engine.queue_contract_call_from_native(
-                self.hash(),
-                to,
-                "onNEP17Payment",
-                vec![
-                    StackItem::from_byte_string(from.to_bytes()),
-                    StackItem::from_int(amount.clone()),
-                    data_item,
-                ],
-            );
-        }
+        self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
+        self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
 
         if !gas_distributions.is_empty() {
             let gas_token = GasToken::new();
@@ -319,16 +280,5 @@ impl NeoToken {
         self.write_candidate_state(context, engine, &vote_to, &candidate)?;
 
         Ok(distribution)
-    }
-
-    /// Emits Transfer event (delegates to FungibleToken trait).
-    pub(super) fn emit_transfer_event(
-        &self,
-        engine: &mut ApplicationEngine,
-        from: Option<&UInt160>,
-        to: Option<&UInt160>,
-        amount: &BigInt,
-    ) -> CoreResult<()> {
-        self.ft_emit_transfer(engine, from, to, amount)
     }
 }

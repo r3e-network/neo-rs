@@ -5,30 +5,36 @@ use crate::probe_controller::{
     ProbeContextRechecker, ProbeController, ProbeControllerConfig, ProbeControllerResult,
     ProbeVerdict, probe_context_matches, validate_probe_startup,
 };
+use crate::startup::BackgroundTasks;
 use async_trait::async_trait;
 use neo_ai_agent::{
-    ChainBlockHash, ChainHost, DiagnosticsSection, DurableActionStore, ExecutionObservation,
-    ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion, ProbeControl,
-    ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig,
-    QuarantineMetadata, RuntimeHost, UnsignedTransaction,
+    AdmissionVerdict, ChainBlockHash, ChainHost, DiagnosticsSection, DurableActionStore,
+    ExecutionObservation, ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion,
+    ProbeControl, ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
+    QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
+    UnsignedTransaction, is_sender_authorized_failure,
 };
+use neo_crypto::{Crypto, Hex};
 use neo_io::BinaryWriter;
 use neo_mempool::{
     QuarantineConfig as MempoolQuarantineConfig, QuarantineMetadata as MempoolQuarantineMetadata,
 };
-use neo_primitives::UInt256;
+use neo_primitives::{UInt160, UInt256};
 use neo_probe::{ProbeRequestFrame, SnapshotInput};
 use neo_system::{NeoSystem, TransactionExecutionObservation};
-use sha2::{Digest, Sha256};
+use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 struct SystemAiAgentHost {
     system: Arc<NeoSystem>,
+    /// Node task registry: the two forwarding tasks of this host are tracked
+    /// and stop on the node's cooperative shutdown signal.
+    tasks: BackgroundTasks,
 }
 
-pub(crate) fn runtime_host(system: Arc<NeoSystem>) -> RuntimeHost {
-    let host = Arc::new(SystemAiAgentHost { system });
+pub(crate) fn runtime_host(system: Arc<NeoSystem>, tasks: BackgroundTasks) -> RuntimeHost {
+    let host = Arc::new(SystemAiAgentHost { system, tasks });
     RuntimeHost {
         chain: host.clone(),
         mempool: host.clone(),
@@ -90,7 +96,7 @@ impl ChainHost for SystemAiAgentHost {
         transaction.serialize_unsigned(&mut writer).ok()?;
         Some(UnsignedTransaction {
             bytes: writer.into_bytes(),
-            hash_hex: hex::encode(transaction_hash.to_array()),
+            hash_hex: Hex::encode(transaction_hash.to_array()),
         })
     }
 }
@@ -118,7 +124,7 @@ impl MempoolHost for SystemAiAgentHost {
             .strip_prefix("0x")
             .or_else(|| target.strip_prefix("0X"))
             .unwrap_or(target);
-        let natural = hex::decode(unprefixed)
+        let natural = Hex::decode(unprefixed)
             .ok()
             .and_then(|bytes| UInt256::from_bytes(&bytes).ok())
             .filter(|hash| *hash != display);
@@ -167,6 +173,67 @@ impl MempoolHost for SystemAiAgentHost {
         UInt256::parse(transaction_hash)
             .is_ok_and(|hash| self.system.mempool().lock().release_quarantine(&hash))
     }
+
+    fn observe_admissions(&self, observer: Arc<dyn Fn(AdmissionVerdict) + Send + Sync>) {
+        self.system
+            .mempool()
+            .lock()
+            .set_admission_verdict(Some(Box::new(move |transaction, verdict| {
+                // Runs under the mempool lock: both fields are cached on the
+                // transaction, so this is a read and a hand-off.
+                if !is_sender_authorized_failure(verdict.as_str()) {
+                    return;
+                }
+                let (Some(sender), Ok(hash)) = (transaction.sender(), transaction.try_hash())
+                else {
+                    return;
+                };
+                observer(AdmissionVerdict {
+                    sender: sender.to_string(),
+                    transaction_hash: hash.to_string(),
+                    verdict: verdict.as_str(),
+                });
+            })));
+    }
+
+    fn quarantine_sender(
+        &self,
+        request: SenderQuarantine,
+        now_unix_ms: u64,
+    ) -> Result<usize, String> {
+        let sender = UInt160::from_str(&request.sender).map_err(|error| error.to_string())?;
+        Ok(self
+            .system
+            .mempool()
+            .lock()
+            .quarantine_sender_transactions(
+                &sender,
+                request.limit,
+                request.evidence_refs,
+                &request.context,
+                &request.rule_version,
+                request.ttl_ms,
+                now_unix_ms,
+            )
+            .len())
+    }
+
+    fn take_quarantine_expiry_reviews(
+        &self,
+        now_unix_ms: u64,
+        limit: usize,
+    ) -> Vec<QuarantineExpiryReview> {
+        self.system
+            .mempool()
+            .lock()
+            .take_quarantine_expiry_reviews(now_unix_ms, limit)
+            .into_iter()
+            .map(|review| QuarantineExpiryReview {
+                transaction_hash: review.transaction_hash.to_string(),
+                rule_version: review.rule_version,
+            })
+            .collect()
+    }
 }
 
 impl ExecutionObservationHost for SystemAiAgentHost {
@@ -175,20 +242,20 @@ impl ExecutionObservationHost for SystemAiAgentHost {
         self.system
             .register_transaction_execution_sink(system_sink)
             .map_err(|_| "canonical execution sink is already registered".to_owned())?;
-        // NOTE: this forwarding task is detached on purpose and is *not*
-        // registered with `crate::startup::tasks::BackgroundTasks`: this host is
-        // constructed before the node's task tracker exists and receives no
-        // handle to it. It terminates on its own once either channel side closes
-        // (the execution sink is dropped on system shutdown), so it cannot
-        // outlive the process, but it is a known untracked spawn that should be
-        // migrated to `BackgroundTasks::spawn` once the tracker is plumbed into
-        // `SystemAiAgentHost`.
-        tokio::spawn(async move {
-            while let Some(observation) = system_receiver.recv().await {
-                let observation = plain_execution_observation(observation);
-                match sink.try_send(observation) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+        let shutdown = self.tasks.cancellation_token();
+        self.tasks.spawn("ai-execution-observations", async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    observation = system_receiver.recv() => {
+                        let Some(observation) = observation else {
+                            break;
+                        };
+                        match sink.try_send(plain_execution_observation(observation)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
                 }
             }
         });
@@ -253,11 +320,19 @@ impl ProbeHost for SystemAiAgentHost {
         let mut controller_completions = controller.take_completions().ok_or_else(|| {
             anyhow::anyhow!("restricted probe completion stream was already consumed")
         })?;
-        tokio::spawn(async move {
-            while let Some(result) = controller_completions.recv().await {
-                let completion = plain_probe_completion(result);
-                if completions.send(completion).await.is_err() {
-                    break;
+        let shutdown = self.tasks.cancellation_token();
+        self.tasks.spawn("ai-probe-completions", async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    result = controller_completions.recv() => {
+                        let Some(result) = result else {
+                            break;
+                        };
+                        if completions.send(plain_probe_completion(result)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -286,15 +361,9 @@ fn plain_probe_completion(result: ProbeControllerResult) -> ProbeCompletion {
 }
 
 pub(crate) fn probe_session_config(config: &ProbeControllerConfig) -> Option<ProbeSessionConfig> {
-    let worker_binary_hash = std::fs::read(&config.executable).ok().map(|bytes| {
-        Sha256::digest(&bytes)
-            .iter()
-            .fold(String::new(), |mut output, byte| {
-                use std::fmt::Write as _;
-                write!(output, "{byte:02x}").expect("formatting hex into a String cannot fail");
-                output
-            })
-    })?;
+    let worker_binary_hash = std::fs::read(&config.executable)
+        .ok()
+        .map(|bytes| Hex::encode(Crypto::sha256(&bytes)))?;
     Some(ProbeSessionConfig {
         replay_timeout_ms: u64::try_from(config.replay_timeout.as_millis()).unwrap_or(0),
         frame_limit_bytes: config.frame_limit_bytes,

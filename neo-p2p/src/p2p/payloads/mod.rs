@@ -44,11 +44,6 @@ pub use node_capability::NodeCapability;
 pub use ping_payload::PingPayload;
 pub use version_payload::VersionPayload;
 
-// Re-export core protocol types from neo-protocol
-pub use neo_protocol::payloads::Header;
-pub use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
-pub use neo_protocol::payloads::{Block, Transaction, Witness};
-
 // Re-export InventoryType from parent module for compatibility
 pub use super::InventoryType;
 

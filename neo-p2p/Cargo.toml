@@ -25,8 +25,8 @@ neo-crypto = { workspace = true }
 neo-actors = { workspace = true }
 neo-protocol = { workspace = true }
 
-# Internal crates (path deps, mirroring neo-system)
-neo-ledger = { path = "../neo-ledger" }
+# Internal crates (registered in workspace.dependencies)
+neo-ledger = { workspace = true }
 # Shared caches (HashSetCache/RelayCache) used by the P2P actors. Bound under
 # the historical `neo_io_crate` alias used throughout the moved code.
 neo_io_crate = { path = "../neo-io", package = "neo-io" }
@@ -37,8 +37,7 @@ bitvec = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
-hex = { workspace = true }
-if-addrs = "0.10"
+if-addrs = { workspace = true }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
 quick-xml = { workspace = true, optional = true }

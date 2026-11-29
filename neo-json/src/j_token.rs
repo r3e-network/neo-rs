@@ -358,14 +358,7 @@ impl JToken {
     /// Serializes this token to a UTF-8 byte vector, optionally with indentation.
     pub fn to_byte_array(&self, indented: bool) -> Result<Vec<u8>, JsonError> {
         let mut buffer = Vec::new();
-        if indented {
-            let formatter = PrettyFormatter::with_indent(b"  ");
-            let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
-            self.serialize(&mut serializer)?;
-        } else {
-            let mut serializer = serde_json::Serializer::new(&mut buffer);
-            self.serialize(&mut serializer)?;
-        }
+        self.write(&mut buffer, indented)?;
         Ok(buffer)
     }
 

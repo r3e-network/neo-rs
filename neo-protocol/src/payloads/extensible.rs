@@ -6,11 +6,13 @@
 //! verification) is a higher-layer concern and intentionally not present here;
 //! this leaf depends only on neo-io / neo-crypto / neo-primitives.
 
+use super::{cached_sha256, codec_hash, encode_bytes, encode_hash_data, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_crypto::Crypto;
-use neo_io::serializable::helper::{get_var_size, get_var_size_bytes, get_var_size_str};
+use neo_io::serializable::helper::{
+    get_var_size, get_var_size_bytes, get_var_size_str, serialize_array,
+};
 use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
-use neo_primitives::error::{PrimitiveError, PrimitiveResult};
+use neo_primitives::error::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -129,12 +131,7 @@ impl Extensible {
     /// Gets the hash of the payload, failing closed if unsigned serialization
     /// fails.
     pub fn try_hash(&mut self) -> IoResult<UInt256> {
-        if let Some(hash) = self._hash {
-            return Ok(hash);
-        }
-
-        let hash_data = self.try_get_hash_data()?;
-        let hash = UInt256::from(Crypto::sha256(&hash_data));
+        let hash = cached_sha256(self._hash, || self.try_get_hash_data())?;
         self._hash = Some(hash);
         Ok(hash)
     }
@@ -142,21 +139,15 @@ impl Extensible {
     /// Returns the unsigned serialization used for hashing, or the historical
     /// empty fallback on failure.
     pub fn hash_data(&self) -> Vec<u8> {
-        match self.try_get_hash_data() {
-            Ok(data) => data,
-            Err(err) => {
-                tracing::error!("Failed to serialize extensible payload unsigned data: {err}");
-                Vec::new()
-            }
-        }
+        encode_hash_data("extensible payload", |writer| {
+            self.serialize_unsigned(writer)
+        })
     }
 
     /// Returns the unsigned serialization used for hashing, or an error if the
     /// payload cannot be represented on the wire.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
-        let mut writer = BinaryWriter::new();
-        self.serialize_unsigned(&mut writer)?;
-        Ok(writer.into_bytes())
+        encode_bytes(|writer| self.serialize_unsigned(writer))
     }
 
     fn serialize_unsigned(&self, writer: &mut BinaryWriter) -> IoResult<()> {
@@ -210,19 +201,11 @@ impl SerializablePayload for Extensible {
     }
 
     fn invocation_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            self.witness.invocation_script()
-        } else {
-            &[]
-        }
+        single_witness_script(&self.witness, index, Witness::invocation_script)
     }
 
     fn verification_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            self.witness.verification_script()
-        } else {
-            &[]
-        }
+        single_witness_script(&self.witness, index, Witness::verification_script)
     }
 }
 
@@ -239,10 +222,7 @@ impl neo_primitives::Verifiable for Extensible {
     }
 
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        let mut clone = self.clone();
-        clone
-            .try_hash()
-            .map_err(|e| PrimitiveError::invalid_data(e.to_string()))
+        codec_hash(self.clone().try_hash())
     }
 
     fn hash_data(&self) -> Vec<u8> {
@@ -277,10 +257,7 @@ impl Serializable for Extensible {
 
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.serialize_unsigned(writer)?;
-        // Write witness count (always 1)
-        writer.write_var_uint(1)?;
-        writer.write_serializable(&self.witness)?;
-        Ok(())
+        serialize_array(std::slice::from_ref(&self.witness), writer)
     }
 
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
@@ -306,6 +283,7 @@ impl Default for Extensible {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Crypto;
     use neo_io::SerializableExtensions;
 
     // ---- Preserved from neo-core extensible_payload.rs `mod tests` ----

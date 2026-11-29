@@ -171,7 +171,6 @@ pub trait ResponseTxBuilder: Send + Sync {
     /// [`OracleResponseCode::InsufficientFunds`] when the computed network fee
     /// exceeds the request's `gas_for_response` budget; in both cases the
     /// result embedded in the transaction is cleared.
-    #[allow(clippy::too_many_arguments)]
     fn build_response_tx(
         &self,
         snapshot: &dyn OracleSnapshot,
@@ -200,38 +199,4 @@ pub trait TxRelay: Send + Sync {
 pub trait SignatureVerifier: Send + Sync {
     /// Verifies an ECDSA signature against a public key and message.
     fn verify(&self, public_key: &ECPoint, message: &[u8], signature: &[u8]) -> bool;
-}
-
-/// Combined oracle infrastructure providing all integration points.
-pub trait OracleInfrastructure: Send + Sync {
-    /// The snapshot factory type.
-    type Snapshots: SnapshotFactory;
-    /// The wallet type.
-    type Wallet: OracleWallet;
-    /// The signer type.
-    type Signer: OracleSigner;
-    /// The transaction builder type.
-    type TxBuilder: ResponseTxBuilder;
-    /// The transaction relay type.
-    type Relay: TxRelay;
-    /// The signature verifier type.
-    type Verifier: SignatureVerifier;
-
-    /// Returns the snapshot factory.
-    fn snapshots(&self) -> &Self::Snapshots;
-
-    /// Returns the current wallet, if available.
-    fn wallet(&self) -> Option<&Self::Wallet>;
-
-    /// Returns the signer, if available.
-    fn signer(&self) -> Option<&Self::Signer>;
-
-    /// Returns the transaction builder.
-    fn tx_builder(&self) -> &Self::TxBuilder;
-
-    /// Returns the transaction relay.
-    fn relay(&self) -> &Self::Relay;
-
-    /// Returns the signature verifier.
-    fn verifier(&self) -> &Self::Verifier;
 }

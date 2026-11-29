@@ -20,36 +20,6 @@ pub const DEFAULT_STREAM_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// (neo-go `DefaultHealthcheckTimeout`).
 pub const DEFAULT_HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default number of workers downloading objects (neo-go
-/// `DefaultDownloaderWorkersCount`).
-pub const DEFAULT_DOWNLOADER_WORKERS_COUNT: usize = 500;
-
-/// Default size of the batch to upload in parallel (neo-go
-/// `DefaultBatchSize`).
-pub const DEFAULT_BATCH_SIZE: usize = 128_000;
-
-/// Default attribute name for block objects (neo-go `DefaultBlockAttribute`).
-pub const DEFAULT_BLOCK_ATTRIBUTE: &str = "Block";
-
-/// Default attribute name for state objects (neo-go `DefaultStateAttribute`).
-pub const DEFAULT_STATE_ATTRIBUTE: &str = "State";
-
-/// Default attribute name for state object witnesses (neo-go
-/// `DefaultWitnessAttribute`).
-pub const DEFAULT_WITNESS_ATTRIBUTE: &str = "Witness";
-
-/// Default attribute name for the stateroot field of a state object (neo-go
-/// `DefaultStateRootAttribute`).
-pub const DEFAULT_STATE_ROOT_ATTRIBUTE: &str = "StateRoot";
-
-/// Number of contract storage key-value objects flushed to the node's DB in
-/// one batch (neo-go `DefaultKVBatchSize`).
-pub const DEFAULT_KV_BATCH_SIZE: usize = 1_000;
-
-/// Number of objects to search in one batch (neo-go
-/// `DefaultSearchBatchSize`).
-pub const DEFAULT_SEARCH_BATCH_SIZE: usize = 1_000;
-
 /// Pool configuration (mirrors the neo-go helper's pool options).
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
@@ -106,32 +76,9 @@ impl Pool {
         })
     }
 
-    /// Creates a pool with an explicit configuration.
-    pub fn with_config(config: PoolConfig) -> Result<Self, crate::error::NeoFsError> {
-        if config.addresses.is_empty() {
-            return Err(crate::error::NeoFsError::Client(
-                "address is empty".to_string(),
-            ));
-        }
-        Ok(Self {
-            config: Arc::new(config),
-            current: AtomicUsize::new(0),
-        })
-    }
-
     /// Immutable pool configuration.
     pub fn config(&self) -> &PoolConfig {
         &self.config
-    }
-
-    /// Number of nodes in the pool.
-    pub fn len(&self) -> usize {
-        self.config.addresses.len()
-    }
-
-    /// Whether the pool has any node.
-    pub fn is_empty(&self) -> bool {
-        self.config.addresses.is_empty()
     }
 
     /// The endpoint that the next request should target.

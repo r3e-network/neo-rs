@@ -30,25 +30,7 @@ impl ConsensusService {
 
         // Verify the primary's signature
         // SECURITY: Require non-empty witness and valid signature
-        if payload.witness.is_empty() {
-            warn!(
-                validator = payload.validator_index,
-                "PrepareRequest missing witness"
-            );
-            return Err(ConsensusError::signature_failed(
-                "PrepareRequest missing witness",
-            ));
-        }
-        let sign_data = self.dbft_sign_data(payload)?;
-        if !self.verify_signature(&sign_data, &payload.witness, payload.validator_index) {
-            warn!(
-                validator = payload.validator_index,
-                "PrepareRequest signature verification failed"
-            );
-            return Err(ConsensusError::signature_failed(
-                "PrepareRequest signature invalid",
-            ));
-        }
+        self.verify_payload_signature(payload, "PrepareRequest")?;
 
         // Check if we already received a prepare request
         if self.context.prepare_request_received {
@@ -253,25 +235,7 @@ impl ConsensusService {
 
         // Verify the payload signature
         // SECURITY: Require non-empty witness and valid signature
-        if payload.witness.is_empty() {
-            warn!(
-                validator = payload.validator_index,
-                "PrepareResponse missing witness"
-            );
-            return Err(ConsensusError::signature_failed(
-                "PrepareResponse missing witness",
-            ));
-        }
-        let sign_data = self.dbft_sign_data(payload)?;
-        if !self.verify_signature(&sign_data, &payload.witness, payload.validator_index) {
-            warn!(
-                validator = payload.validator_index,
-                "PrepareResponse signature verification failed"
-            );
-            return Err(ConsensusError::signature_failed(
-                "PrepareResponse signature invalid",
-            ));
-        }
+        self.verify_payload_signature(payload, "PrepareResponse")?;
 
         let msg = PrepareResponseMessage::deserialize_body(
             &payload.data,

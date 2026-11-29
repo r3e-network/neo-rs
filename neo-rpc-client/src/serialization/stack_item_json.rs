@@ -4,7 +4,7 @@
 //! concern, so the renderer lives on the RPC side of the boundary while the
 //! `StackItem` model itself stays in `neo-vm`.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_vm::{StackItem, StackItemType, VmError};
 use serde_json::{Map, Number as JsonNumber, Value};
 use std::collections::HashSet;
@@ -122,6 +122,39 @@ fn render_stack_item(
         Ok(())
     }
 
+    /// Opens an Array or a Struct: its first element is rendered next, and the
+    /// frame resumes the rest once that is done.
+    fn open_list(
+        identity: (usize, StackItemType),
+        obj: Map<String, Value>,
+        len: usize,
+        mut source: std::vec::IntoIter<StackItem>,
+        work: &mut Vec<Work>,
+        context: &mut HashSet<(usize, StackItemType)>,
+        budget: &mut RenderBudget,
+        rendered: &mut Vec<Value>,
+    ) -> Result<(), VmError> {
+        if !context.insert(identity) {
+            return Err(VmError::invalid_operation_msg(
+                "Circular reference in stack item",
+            ));
+        }
+        budget.subtract(2 + len.saturating_sub(1) as isize)?;
+        match source.next() {
+            None => finish(identity, obj, Vec::new(), context, budget, rendered)?,
+            Some(first) => {
+                work.push(Work::Resume(Frame::List {
+                    identity,
+                    obj,
+                    source,
+                    values: Vec::new(),
+                }));
+                work.push(Work::Render(first));
+            }
+        }
+        Ok(())
+    }
+
     fn pop_child(rendered: &mut Vec<Value>) -> Result<Value, VmError> {
         rendered
             .pop()
@@ -152,12 +185,12 @@ fn render_stack_item(
                         value = Some(Value::String(text));
                     }
                     StackItem::ByteString(bytes) => {
-                        let encoded = BASE64_STANDARD.encode(bytes.as_slice());
+                        let encoded = Base64::encode(bytes.as_slice());
                         budget.subtract(2 + encoded.len() as isize)?;
                         value = Some(Value::String(encoded));
                     }
                     StackItem::Buffer(buffer) => {
-                        let encoded = buffer.with_data(|data| BASE64_STANDARD.encode(data));
+                        let encoded = buffer.with_data(|data| Base64::encode(data));
                         budget.subtract(2 + encoded.len() as isize)?;
                         value = Some(Value::String(encoded));
                     }
@@ -167,53 +200,29 @@ fn render_stack_item(
                         value = Some(Value::Number(JsonNumber::from(pos as u64)));
                     }
                     StackItem::Array(array) => {
-                        let identity = (array.id(), StackItemType::Array);
-                        if !context.insert(identity) {
-                            return Err(VmError::invalid_operation_msg(
-                                "Circular reference in stack item",
-                            ));
-                        }
-                        budget.subtract(2 + array.len().saturating_sub(1) as isize)?;
-                        let mut source = array.iter();
-                        match source.next() {
-                            None => {
-                                finish(identity, obj, Vec::new(), context, budget, &mut rendered)?;
-                            }
-                            Some(first) => {
-                                work.push(Work::Resume(Frame::List {
-                                    identity,
-                                    obj,
-                                    source,
-                                    values: Vec::new(),
-                                }));
-                                work.push(Work::Render(first));
-                            }
-                        }
+                        open_list(
+                            (array.id(), StackItemType::Array),
+                            obj,
+                            array.len(),
+                            array.iter(),
+                            &mut work,
+                            context,
+                            budget,
+                            &mut rendered,
+                        )?;
                         continue;
                     }
                     StackItem::Struct(structure) => {
-                        let identity = (structure.id(), StackItemType::Struct);
-                        if !context.insert(identity) {
-                            return Err(VmError::invalid_operation_msg(
-                                "Circular reference in stack item",
-                            ));
-                        }
-                        budget.subtract(2 + structure.len().saturating_sub(1) as isize)?;
-                        let mut source = structure.iter();
-                        match source.next() {
-                            None => {
-                                finish(identity, obj, Vec::new(), context, budget, &mut rendered)?;
-                            }
-                            Some(first) => {
-                                work.push(Work::Resume(Frame::List {
-                                    identity,
-                                    obj,
-                                    source,
-                                    values: Vec::new(),
-                                }));
-                                work.push(Work::Render(first));
-                            }
-                        }
+                        open_list(
+                            (structure.id(), StackItemType::Struct),
+                            obj,
+                            structure.len(),
+                            structure.iter(),
+                            &mut work,
+                            context,
+                            budget,
+                            &mut rendered,
+                        )?;
                         continue;
                     }
                     StackItem::Map(map) => {

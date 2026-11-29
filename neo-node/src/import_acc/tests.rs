@@ -5,6 +5,9 @@ use super::run::*;
 use super::session::*;
 use super::*;
 use crate::import_batching::ImportDrainPolicy;
+use crate::import_telemetry::{
+    FastPathDeltas, ImportCounters, ParallelDeltas, PersistenceProfileDeltas,
+};
 use neo_io::Serializable;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;

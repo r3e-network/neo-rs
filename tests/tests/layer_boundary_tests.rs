@@ -2,6 +2,7 @@
 //! L0: foundations; L1: protocol/execution; L2: services; L3: assembly.
 //! Numeric layer order never grants an edge. Every production edge is reviewed.
 
+use neo_crypto::Hex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -48,6 +49,10 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         | "neo-telemetry" | "neo-tee" | "neo-hsm"
         | "neo-ai-agent" | "neo-probe" | "neo-mempool" | "neo-oracle"
         | "neo-state-service" | "neo-wallets" | "neo-system"
+        // Browser light client and its WebAssembly shell: header chain, state
+        // proofs and transaction signing over the execution vocabulary and the
+        // core wallet; no node, storage backend or sockets.
+        | "neo-light-client" | "neo-web"
         // Node-facing admin console: zero internal dependencies (warp/tokio
         // only), so it declares no ALLOWED_EDGES entry of its own.
         | "neo-admin" => Some(Services),
@@ -123,9 +128,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-consensus", "neo-primitives"),
     ("neo-consensus", "neo-vm"),
     // Phase 2 S5: neo-rpc is a facade shim over the two extracted RPC crates;
-    // it declares only these two dependencies (client non-optional for the
-    // shared error vocabulary, server behind the `server` feature).
-    ("neo-rpc", "neo-rpc-client"),
+    // after the facade narrowed to its consumed server-side surface it declares
+    // only the server dependency behind the `server` feature.
     ("neo-rpc", "neo-rpc-server"),
     // Phase 2 S5: neo-rpc-client extracted from neo-rpc::client. Reviewed
     // downward edges: the client is a transaction-building client (same
@@ -146,6 +150,10 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-client", "neo-smart-contract"),
     ("neo-rpc-client", "neo-native-contracts"),
     ("neo-rpc-client", "neo-wallets"),
+    // The synchronous `RpcClient::send` resolves its request through the
+    // generic sync-to-async bridge (`neo_actors::block_on_send`); no actor
+    // types cross the edge.
+    ("neo-rpc-client", "neo-actors"),
     // Phase 2 S5: neo-rpc-server extracted from neo-rpc::server together with
     // application_logs/tokens_tracker. It consumes the client crate's shared
     // models/serialization/error vocabulary and keeps the heavy system face.
@@ -192,7 +200,12 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-hsm", "neo-wallets"),
     // Test-only edge (kind dev): wallet witness tests use OpCode.
     ("neo-hsm", "neo-vm"),
+    // Diagnostics stores share the durable JSONL journal engine (downward edge)
+    // and the crypto facade for record digests.
+    ("neo-ai-agent", "neo-primitives"),
+    ("neo-ai-agent", "neo-crypto"),
     ("neo-probe", "neo-ai-agent"),
+    ("neo-probe", "neo-crypto"),
     ("neo-probe", "neo-storage"),
     ("neo-probe", "neo-vm"),
     // Probe inspects execution artifacts; reviewed downward edges.
@@ -249,6 +262,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-validator", "neo-system"),
     ("neo-validator", "neo-vm"),
     ("neo-signer-server", "neo-crypto"),
+    ("neo-signer-server", "neo-primitives"),
     ("neo-signer-server", "neo-tee"),
     ("neo-signer-server", "neo-wallets"),
     // Native implementations may use the engine, never the reverse direction.
@@ -360,6 +374,27 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // neo-smart-contract; neo-system binds them directly instead of the
     // neo-core error re-export shim.
     ("neo-system", "neo-smart-contract"),
+    // Browser light client: header chain, state proofs and transaction signing
+    // over the execution vocabulary and the core wallet (same-layer edge, same
+    // pattern as neo-rpc-client -> neo-wallets).
+    ("neo-light-client", "neo-crypto"),
+    ("neo-light-client", "neo-io"),
+    ("neo-light-client", "neo-native-contracts"),
+    ("neo-light-client", "neo-primitives"),
+    ("neo-light-client", "neo-protocol"),
+    ("neo-light-client", "neo-smart-contract"),
+    ("neo-light-client", "neo-vm"),
+    ("neo-light-client", "neo-wallets"),
+    // WebAssembly shell over the light client (same-layer edge).
+    ("neo-web", "neo-crypto"),
+    ("neo-web", "neo-io"),
+    ("neo-web", "neo-light-client"),
+    ("neo-web", "neo-primitives"),
+    ("neo-web", "neo-protocol"),
+    // Test-only edge (kind dev): the transfer witness is checked with the
+    // verifier of the node.
+    ("neo-web", "neo-smart-contract"),
+    ("neo-web", "neo-wallets"),
 ];
 
 // Policy edges that exist ONLY as Cargo dev-dependencies (test-only). Cargo
@@ -1306,8 +1341,8 @@ fn test_primitives_types_usable() {
     assert_eq!(hash256.to_bytes().len(), 32);
 
     // Verify hex encoding works via hex crate
-    let hex160 = hex::encode(hash160.to_bytes());
-    let hex256 = hex::encode(hash256.to_bytes());
+    let hex160 = Hex::encode(hash160.to_bytes());
+    let hex256 = Hex::encode(hash256.to_bytes());
 
     assert_eq!(hex160.len(), 40); // 20 bytes * 2
     assert_eq!(hex256.len(), 64); // 32 bytes * 2

@@ -4,13 +4,73 @@ pub mod block;
 pub mod conflicts;
 pub mod extensible;
 pub mod header;
-pub mod high_priority_attribute;
 pub mod not_valid_before;
 pub mod notary_assisted;
 pub mod oracle_response;
 pub mod signer;
 pub mod transaction;
 pub mod transaction_attribute;
+
+use neo_crypto::Crypto;
+use neo_io::{BinaryWriter, IoResult};
+use neo_primitives::UInt256;
+use neo_primitives::error::{PrimitiveError, PrimitiveResult};
+
+/// The hash preimage a payload writes with `serialize_unsigned`, or the
+/// historical empty fallback (logged as a failure of `what`) when it cannot be
+/// encoded.
+pub(crate) fn encode_hash_data(
+    what: &str,
+    serialize_unsigned: impl FnOnce(&mut BinaryWriter) -> IoResult<()>,
+) -> Vec<u8> {
+    let mut writer = BinaryWriter::new();
+    match serialize_unsigned(&mut writer) {
+        Ok(()) => writer.into_bytes(),
+        Err(err) => {
+            tracing::error!("Failed to serialize {what} unsigned data: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// The hash of a payload as a primitive-level result; an encoding failure is
+/// reported as invalid data.
+pub(crate) fn codec_hash(hash: IoResult<UInt256>) -> PrimitiveResult<UInt256> {
+    hash.map_err(|err| PrimitiveError::invalid_data(format!("Codec error: {err}")))
+}
+
+/// The bytes a `serialize` closure writes to a fresh writer; wire errors are
+/// preserved.
+pub(crate) fn encode_bytes(
+    serialize: impl FnOnce(&mut BinaryWriter) -> IoResult<()>,
+) -> IoResult<Vec<u8>> {
+    let mut writer = BinaryWriter::new();
+    serialize(&mut writer)?;
+    Ok(writer.into_bytes())
+}
+
+/// The single-SHA256 hash of the unsigned preimage returned by `compute`,
+/// unless `cache` already holds it. The caller owns the cache write-back, so
+/// mutex-guarded caches and fail-soft accessors stay in control of it.
+pub(crate) fn cached_sha256(
+    cache: Option<UInt256>,
+    compute: impl FnOnce() -> IoResult<Vec<u8>>,
+) -> IoResult<UInt256> {
+    match cache {
+        Some(hash) => Ok(hash),
+        None => Ok(UInt256::from(Crypto::sha256(&compute()?))),
+    }
+}
+
+/// The `script` of the single `witness` of a payload; any index but `0` selects
+/// none.
+pub(crate) fn single_witness_script(
+    witness: &Witness,
+    index: usize,
+    script: fn(&Witness) -> &[u8],
+) -> &[u8] {
+    if index == 0 { script(witness) } else { &[] }
+}
 
 /// The canonical protocol witness type.
 pub mod witness {
@@ -26,7 +86,6 @@ pub use block::Block;
 pub use conflicts::Conflicts;
 pub use extensible::Extensible;
 pub use header::Header;
-pub use high_priority_attribute::HighPriorityAttribute;
 pub use neo_primitives::{
     Inventory, InventoryType, OracleResponseCode, TransactionAttributeType, WitnessCondition,
     WitnessRule, WitnessRuleAction, WitnessScope,

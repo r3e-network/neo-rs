@@ -4,9 +4,9 @@
 
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_crypto::Crypto;
-use neo_crypto::{ECCurve, ECPoint};
+use neo_crypto::{ECCurve, ECPoint, Hex};
 use neo_primitives::constants::ADDRESS_SIZE;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
@@ -159,12 +159,12 @@ impl Serialize for ContractGroup {
     where
         S: serde::Serializer,
     {
-        let pubkey_hex = hex::encode(
+        let pubkey_hex = Hex::encode(
             self.pub_key
                 .encode_compressed()
                 .map_err(|e| serde::ser::Error::custom(e.to_string()))?,
         );
-        let signature_b64 = general_purpose::STANDARD.encode(&self.signature);
+        let signature_b64 = Base64::encode(&self.signature);
 
         let helper = ContractGroupSerde {
             pubkey: pubkey_hex,
@@ -218,13 +218,12 @@ impl<'de> Deserialize<'de> for ContractGroup {
     {
         let helper = ContractGroupSerde::deserialize(deserializer)?;
 
-        let pubkey_bytes = hex::decode(helper.pubkey)
+        let pubkey_bytes = Hex::try_decode(helper.pubkey)
             .map_err(|e| serde::de::Error::custom(format!("Invalid group pubkey: {e}")))?;
         let pub_key = ECPoint::decode(&pubkey_bytes, ECCurve::secp256r1())
             .map_err(|e| serde::de::Error::custom(format!("Invalid group pubkey: {e}")))?;
 
-        let signature = general_purpose::STANDARD
-            .decode(helper.signature.as_bytes())
+        let signature = Base64::try_decode(&helper.signature)
             .map_err(|e| serde::de::Error::custom(format!("Invalid group signature: {e}")))?;
 
         Ok(Self { pub_key, signature })
@@ -241,10 +240,11 @@ struct ContractGroupSerde {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
 
     fn sample_group() -> ContractGroup {
         let encoded =
-            hex::decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
+            Hex::try_decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")
                 .expect("hex");
         let pub_key = ECPoint::decode(&encoded, ECCurve::secp256r1()).expect("valid ECPoint");
 

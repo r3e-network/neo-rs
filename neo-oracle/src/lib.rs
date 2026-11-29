@@ -74,8 +74,8 @@ pub use filter::{FILTER_MAX_NEST, filter_json};
 pub use https::OracleHttpsProtocol;
 pub use neofs::OracleNeoFsProtocol;
 pub use ports::{
-    OracleInfrastructure, OracleSigner, OracleSnapshot, OracleWallet, ResponseTxBuilder,
-    ResponseTxHost, SignatureVerifier, SnapshotFactory, TxRelay, VerificationOutcome,
+    OracleSigner, OracleSnapshot, OracleWallet, ResponseTxBuilder, ResponseTxHost,
+    SignatureVerifier, SnapshotFactory, TxRelay, VerificationOutcome,
 };
 pub use request::OracleRequest;
 pub use response_tx::{HEADER_SIZE, create_response_tx};

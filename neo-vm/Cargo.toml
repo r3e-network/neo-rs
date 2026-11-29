@@ -14,23 +14,21 @@ readme.workspace = true
 description = "Neo Virtual Machine (NeoVM) runtime for neo-rs"
 
 [dependencies]
-neo-primitives = { path = "../neo-primitives" }
+neo-primitives = { workspace = true }
 neo_io_crate = { path = "../neo-io", package = "neo-io" }
-neo-crypto = { path = "../neo-crypto" }
+neo-crypto = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
-sha2 = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-base64 = { workspace = true }
 bitflags = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-hex = { workspace = true }
-proptest = "1"
+sha2 = { workspace = true }
+proptest = { workspace = true }
 
 [features]
 default = []

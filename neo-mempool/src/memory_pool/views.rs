@@ -9,18 +9,11 @@ impl MemoryPool {
     /// Returns the highest-priority verified transactions, sorted in descending order by fee.
     /// Uses `Arc<Transaction>` to avoid expensive cloning of transaction data.
     pub fn get_sorted_verified_transactions(&self, limit: usize) -> Vec<Arc<Transaction>> {
-        if limit == 0 {
-            return Vec::new();
-        }
-
-        let mut result = Vec::with_capacity(limit.min(self.verified.sorted_len()));
-        result.extend(
-            self.verified
-                .by_priority_descending()
-                .take(limit)
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        result
+        self.verified
+            .by_priority_descending()
+            .take(limit)
+            .map(|item| Arc::clone(&item.transaction))
+            .collect()
     }
 
     /// internal int SortedTxCount => _sortedTransactions.Count;
@@ -136,63 +129,31 @@ impl MemoryPool {
             .map(|item| Arc::clone(&item.transaction))
     }
 
-    /// Returns the highest priority verified transactions, up to `limit`.
-    /// Uses `Arc<Transaction>` to avoid expensive cloning.
-    pub fn sorted_verified_transactions(&self, limit: usize) -> Vec<Arc<Transaction>> {
-        if limit == 0 {
-            return Vec::new();
-        }
-
-        let mut result = Vec::with_capacity(limit.min(self.verified.sorted_len()));
-        result.extend(
-            self.verified
-                .by_priority_descending()
-                .take(limit)
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        result
-    }
-
     /// Returns all verified transactions without any ordering guarantees.
     /// Uses `Arc<Transaction>` to avoid expensive cloning.
     pub fn verified_transactions_vec(&self) -> Vec<Arc<Transaction>> {
-        let mut result = Vec::with_capacity(self.verified.len());
-        result.extend(
-            self.verified
-                .values()
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        result
+        self.verified
+            .values()
+            .map(|item| Arc::clone(&item.transaction))
+            .collect()
     }
 
     /// Returns all unverified transactions currently tracked by the mempool.
     /// Uses `Arc<Transaction>` to avoid expensive cloning.
     pub fn unverified_transactions_vec(&self) -> Vec<Arc<Transaction>> {
-        let mut result = Vec::with_capacity(self.unverified.len());
-        result.extend(
-            self.unverified
-                .values()
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        result
+        self.unverified
+            .values()
+            .map(|item| Arc::clone(&item.transaction))
+            .collect()
     }
 
     /// Returns all transactions (verified followed by unverified) currently tracked by the mempool.
     /// Uses `Arc<Transaction>` to avoid expensive cloning.
     pub fn all_transactions_vec(&self) -> Vec<Arc<Transaction>> {
-        let total_len = self.verified.len() + self.unverified.len();
-        let mut transactions = Vec::with_capacity(total_len);
-        transactions.extend(
-            self.verified
-                .values()
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        transactions.extend(
-            self.unverified
-                .values()
-                .map(|item| Arc::clone(&item.transaction)),
-        );
-        transactions
+        self.verified_transactions_vec()
+            .into_iter()
+            .chain(self.unverified_transactions_vec())
+            .collect()
     }
 
     /// Returns verified and unverified transactions as separate vectors,

@@ -2,6 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use neo_crypto::Hex;
 use neo_io::{MemoryReader, Serializable};
 use neo_json::JToken;
 use neo_ledger::verify_transaction_state_independent;
@@ -273,7 +274,7 @@ fn decode_binary(encoded: &str, label: &str) -> Result<Vec<u8>, ValidationResult
     if hexadecimal.len().is_multiple_of(2)
         && hexadecimal.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return hex::decode(hexadecimal).map_err(|error| {
+        return Hex::try_decode(hexadecimal).map_err(|error| {
             ValidationResult::failure(
                 "DecodeError",
                 format!("failed to decode {label} hex: {error}"),
@@ -286,6 +287,7 @@ fn decode_binary(encoded: &str, label: &str) -> Result<Vec<u8>, ValidationResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
     use neo_io::SerializableExtensions;
     use neo_primitives::WitnessScope;
     use neo_protocol::payloads::Signer;
@@ -325,7 +327,7 @@ mod tests {
         let validator = RustValidator::new(ProtocolSettings::mainnet());
         let bytes = valid_block().to_array().expect("serialize block");
         let hex_result =
-            validator.validate_blocks(&[block_test(format!("0x{}", hex::encode(&bytes)))]);
+            validator.validate_blocks(&[block_test(format!("0x{}", Hex::encode(&bytes)))]);
         let base64_result = validator.validate_blocks(&[BlockValidationTest {
             block_hex: None,
             block_base64: Some(BASE64.encode(bytes)),
@@ -367,7 +369,7 @@ mod tests {
         let validator = RustValidator::new(ProtocolSettings::mainnet());
         let mut bytes = valid_block().to_array().expect("serialize block");
         bytes.push(0);
-        let result = validator.validate_block(&hex::encode(bytes));
+        let result = validator.validate_block(&Hex::encode(bytes));
         assert!(!result.valid);
         assert_eq!(result.error_type.as_deref(), Some("TrailingData"));
     }
@@ -378,10 +380,10 @@ mod tests {
         let bytes = valid_transaction()
             .to_array()
             .expect("serialize transaction");
-        assert!(validator.validate_transaction(&hex::encode(bytes)).valid);
+        assert!(validator.validate_transaction(&Hex::encode(bytes)).valid);
         let mut invalid = valid_transaction();
         invalid.set_witnesses(Vec::new());
-        let result = validator.validate_transaction(&hex::encode(invalid.to_array().unwrap()));
+        let result = validator.validate_transaction(&Hex::encode(invalid.to_array().unwrap()));
         assert!(!result.valid);
     }
 

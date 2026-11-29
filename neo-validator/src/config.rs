@@ -1,12 +1,11 @@
 //! Strict configuration and security-boundary validation.
 
 use anyhow::{Context, Result, bail};
+use neo_crypto::{Crypto, Hex, ct_hash_eq};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use subtle::ConstantTimeEq;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,7 +106,7 @@ impl std::fmt::Debug for TokenDigest {
 
 impl TokenDigest {
     pub fn parse(value: &str, field: &str) -> Result<Self> {
-        let bytes = hex::decode(value).with_context(|| format!("{field} must be hex"))?;
+        let bytes = Hex::decode(value).with_context(|| format!("{field} must be hex"))?;
         let array: [u8; 32] = bytes
             .try_into()
             .map_err(|_| anyhow::anyhow!("{field} must contain exactly 32 bytes"))?;
@@ -115,12 +114,11 @@ impl TokenDigest {
     }
 
     pub fn from_token(token: &str) -> Self {
-        Self(Sha256::digest(token.as_bytes()).into())
+        Self(Crypto::sha256(token.as_bytes()))
     }
 
     pub fn verify(&self, presented: &str) -> bool {
-        let candidate = Sha256::digest(presented.as_bytes());
-        self.0.ct_eq(candidate.as_slice()).into()
+        ct_hash_eq(&self.0, &Crypto::sha256(presented.as_bytes()))
     }
 }
 

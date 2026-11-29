@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
         hold_dispatch: args.hold_dispatch,
     };
     if (args.attest_clock_skew_ms != 0 || args.attest_delay_ms != 0 || args.hold_dispatch)
-        && std::env::var_os("NEO_SIGNER_SERVER_ALLOW_FAULTS").is_none()
+        && !neo_primitives::env::is_set("NEO_SIGNER_SERVER_ALLOW_FAULTS")
     {
         bail!(
             "fault-injection flags require NEO_SIGNER_SERVER_ALLOW_FAULTS=1; \

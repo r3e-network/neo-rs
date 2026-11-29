@@ -3,7 +3,7 @@ use crate::impl_default_via_new;
 use crate::persistence::{
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
     seek_direction::SeekDirection,
-    store::{OnNewSnapshotDelegate, Store},
+    store::{OnNewSnapshotDelegate, SnapshotHandlers, Store},
     store_snapshot::StoreSnapshot,
     write_store::WriteStore,
 };
@@ -35,7 +35,7 @@ pub(crate) fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
 /// An in-memory Store implementation that uses BTreeMap as the underlying storage.
 pub struct MemoryStore {
     inner_data: Arc<RwLock<SharedMap>>,
-    on_new_snapshot: Arc<RwLock<Vec<OnNewSnapshotDelegate>>>,
+    snapshot_handlers: SnapshotHandlers,
     /// Monotonic commit version shared by every clone and snapshot of this store.
     generation: Arc<AtomicU64>,
 }
@@ -45,7 +45,7 @@ impl MemoryStore {
     pub fn new() -> Self {
         Self {
             inner_data: Arc::new(RwLock::new(Arc::new(BTreeMap::new()))),
-            on_new_snapshot: Arc::new(RwLock::new(Vec::new())),
+            snapshot_handlers: SnapshotHandlers::default(),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -227,16 +227,13 @@ impl Store for MemoryStore {
         ));
 
         // Trigger event
-        let handlers = self.on_new_snapshot.read();
-        for handler in handlers.iter() {
-            handler(self, snapshot.clone());
-        }
+        self.snapshot_handlers.trigger(self, snapshot.clone());
 
         snapshot
     }
 
     fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
-        self.on_new_snapshot.write().push(handler);
+        self.snapshot_handlers.register(handler);
     }
 
     fn state_generation(&self) -> u64 {
@@ -252,7 +249,7 @@ impl Clone for MemoryStore {
     fn clone(&self) -> Self {
         Self {
             inner_data: self.inner_data.clone(),
-            on_new_snapshot: Arc::new(RwLock::new(Vec::new())),
+            snapshot_handlers: SnapshotHandlers::default(),
             generation: Arc::clone(&self.generation),
         }
     }

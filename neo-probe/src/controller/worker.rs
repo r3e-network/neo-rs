@@ -79,6 +79,12 @@ async fn execute_item(
         run_id: job.run_id.clone(),
         verdict: ProbeVerdict::Uncertain(reason),
     };
+    // Failing a run also records the uncertain trace in the durable action
+    // store so the log never keeps a dangling running operation.
+    let fail = |reason| {
+        mark_uncertain(action_log, &job.operation_id);
+        uncertain(reason)
+    };
 
     if !context_rechecker.is_current(job) {
         return uncertain(ProbeUncertainReason::ContextChanged);
@@ -88,8 +94,7 @@ async fn execute_item(
     }
 
     let Ok(framed) = encode_frame(&item.request) else {
-        mark_uncertain(action_log, &job.operation_id);
-        return uncertain(ProbeUncertainReason::Protocol);
+        return fail(ProbeUncertainReason::Protocol);
     };
     let suite_deadline = Instant::now() + config.suite_timeout;
     let cancellation = RunCancellation {
@@ -112,36 +117,29 @@ async fn execute_item(
         {
             Ok(output) => output,
             Err(error) => {
-                mark_uncertain(action_log, &job.operation_id);
-                return uncertain(error.reason());
+                return fail(error.reason());
             }
         };
         if oom_indicator(&output.stderr) {
-            mark_uncertain(action_log, &job.operation_id);
-            return uncertain(ProbeUncertainReason::OutOfMemory);
+            return fail(ProbeUncertainReason::OutOfMemory);
         }
         if !output.success {
-            mark_uncertain(action_log, &job.operation_id);
-            return uncertain(ProbeUncertainReason::ProcessFailed);
+            return fail(ProbeUncertainReason::ProcessFailed);
         }
         let Ok(outcome) = decode_frame::<ProbeOutcome>(&output.stdout) else {
-            mark_uncertain(action_log, &job.operation_id);
-            return uncertain(ProbeUncertainReason::Protocol);
+            return fail(ProbeUncertainReason::Protocol);
         };
         if outcome.status != ProbeOutcomeStatus::Succeeded {
-            mark_uncertain(action_log, &job.operation_id);
-            return uncertain(ProbeUncertainReason::WorkerRejected);
+            return fail(ProbeUncertainReason::WorkerRejected);
         }
         outcomes.push(outcome);
     }
 
     if outcomes[0] != outcomes[1] {
-        mark_uncertain(action_log, &job.operation_id);
-        return uncertain(ProbeUncertainReason::ReplayMismatch);
+        return fail(ProbeUncertainReason::ReplayMismatch);
     }
     let Ok(identity) = TrustedLocalDiagnosticsIdentity::from_job(job) else {
-        mark_uncertain(action_log, &job.operation_id);
-        return uncertain(ProbeUncertainReason::BindingMismatch);
+        return fail(ProbeUncertainReason::BindingMismatch);
     };
     let Ok(validated) = ProbeResultValidator.validate_double_replay(
         &identity,
@@ -150,8 +148,7 @@ async fn execute_item(
         outcomes.remove(0),
         unix_time_ms(),
     ) else {
-        mark_uncertain(action_log, &job.operation_id);
-        return uncertain(ProbeUncertainReason::BindingMismatch);
+        return fail(ProbeUncertainReason::BindingMismatch);
     };
     if complete_action(action_log, &job.operation_id).is_err() {
         return uncertain(ProbeUncertainReason::ActionStore);

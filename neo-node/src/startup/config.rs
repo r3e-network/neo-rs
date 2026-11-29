@@ -14,6 +14,10 @@ use std::path::Path;
 use tracing::{info, warn};
 
 #[cfg(feature = "full")]
+use neo_native_contracts::ledger_contract::LedgerContract;
+#[cfg(feature = "full")]
+use neo_storage::persistence::StoreCache;
+#[cfg(feature = "full")]
 use neo_storage::persistence::providers::RocksDBStoreProvider;
 #[cfg(feature = "full")]
 use neo_storage::persistence::providers::rocksdb::BatchCommitConfig;
@@ -263,6 +267,58 @@ pub(crate) fn check_storage_network(
         }
     }
 
+    Ok(())
+}
+
+/// Refuses a store whose block 0 is not the genesis block of `settings`.
+///
+/// [`check_storage_network`] trusts its marker file, and writes one naming
+/// the configured network into a directory that has none. A store of another
+/// network that lost its marker would then be taken for this network's, and
+/// the genesis block would be persisted over its own block 0. The store is the
+/// authority, so it is opened read-only first. Only the block 0 mismatch is an
+/// error here: a store that cannot be inspected is left to the regular open,
+/// which reports the reason.
+#[cfg(feature = "full")]
+pub(crate) fn check_storage_genesis(path: &str, settings: &ProtocolSettings) -> Result<()> {
+    let path = Path::new(path);
+    // Without RocksDB's `CURRENT` file there is no database to inspect.
+    if !path.join("CURRENT").exists() {
+        return Ok(());
+    }
+
+    let config = StorageConfig {
+        path: path.to_path_buf(),
+        read_only: true,
+        ..Default::default()
+    };
+    let Ok(store) = RocksDBStoreProvider::new(config).get_store("") else {
+        return Ok(());
+    };
+    let cache = StoreCache::new_from_snapshot(store.snapshot());
+    let genesis = neo_ledger::create_genesis_block(settings).hash();
+    let Some(first) = LedgerContract::new()
+        .get_block_hash_by_index(&cache, 0)
+        .unwrap_or(None)
+    else {
+        return Ok(());
+    };
+    if first != genesis {
+        anyhow::bail!(
+            "Storage genesis mismatch at {}: block 0 is {first}, not this network's genesis block {genesis}. \
+             This storage directory holds the chain of another network. \
+             Use --storage-path to specify a different location or --network to match the stored chain.",
+            path.display()
+        );
+    }
+
+    Ok(())
+}
+
+/// No persistent store exists without the `full` feature, so there is nothing
+/// to check.
+#[cfg(not(feature = "full"))]
+pub(crate) fn check_storage_genesis(_path: &str, _settings: &ProtocolSettings) -> Result<()> {
     Ok(())
 }
 
@@ -700,13 +756,18 @@ mod tests {
     fn rocksdb_backend_constructs_real_persistent_provider() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = test_storage_config(dir.path().to_path_buf());
-        let provider = select_store_provider(Some("rocksdb"), config)
-            .expect("rocksdb backend must select with the full feature")
-            .expect("rocksdb backend must construct a concrete provider");
-        assert_eq!(provider.name(), "RocksDBStore");
-        let store = provider
-            .get_store(dir.path().to_str().expect("utf-8 temp path"))
-            .expect("rocksdb store construction must succeed");
+        // The provider records a weak handle of every store it opens for the
+        // checkpoint backups. It is dropped before the round-trip, because the
+        // write needs the store as the sole reference, weak ones included.
+        let store = {
+            let provider = select_store_provider(Some("rocksdb"), config)
+                .expect("rocksdb backend must select with the full feature")
+                .expect("rocksdb backend must construct a concrete provider");
+            assert_eq!(provider.name(), "RocksDBStore");
+            provider
+                .get_store(dir.path().to_str().expect("utf-8 temp path"))
+                .expect("rocksdb store construction must succeed")
+        };
         assert_store_roundtrip(store);
         // The store is dropped before the temp dir (reverse declaration order),
         // which is required on Windows to release the database files.
@@ -774,6 +835,85 @@ mod tests {
         assert_eq!(system.block_hash_at(0), Some(expected_genesis_hash));
         assert_eq!(system.current_block_index(), 0);
         system.shutdown().await.expect("shut down reopened system");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn storage_genesis_check_refuses_the_chain_of_another_network() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().to_str().expect("utf-8 temp path").to_string();
+        let other_network = ProtocolSettings::testnet();
+        let settings = ProtocolSettings::mainnet();
+        let foreign = neo_ledger::create_genesis_block(&other_network).hash();
+
+        // Neither a directory that does not exist nor an empty one holds a
+        // chain that could disagree, and nothing is created for either.
+        check_storage_genesis(&format!("{path}/missing"), &settings).expect("absent directory");
+        check_storage_genesis(&path, &settings).expect("empty directory");
+        assert_eq!(
+            std::fs::read_dir(&path).expect("empty directory").count(),
+            0,
+            "nothing may be written into an empty directory"
+        );
+
+        // A store holding block 0 of another network, without a marker file.
+        let store = select_store_provider(
+            Some("rocksdb"),
+            test_storage_config(dir.path().to_path_buf()),
+        )
+        .expect("select RocksDB")
+        .expect("concrete RocksDB provider")
+        .get_store(&path)
+        .expect("open RocksDB store");
+        {
+            let key = StorageKey::create_with_uint32(
+                LedgerContract::ID,
+                neo_native_contracts::ledger_contract::PREFIX_BLOCK_HASH,
+                0,
+            );
+            let mut snapshot = store.snapshot();
+            let snapshot = std::sync::Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+            snapshot
+                .put_sync(key.to_array(), foreign.to_array().to_vec())
+                .expect("stage block 0");
+            snapshot.try_commit().expect("commit block 0");
+        }
+        drop(store);
+
+        // The store is the authority: its own network is accepted...
+        check_storage_genesis(&path, &other_network).expect("the store's own genesis");
+        // ...and any other one is refused before anything is written.
+        let Err(err) = check_storage_genesis(&path, &settings) else {
+            panic!("a store of another network must be refused")
+        };
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&foreign.to_string()) && message.contains("another network"),
+            "the error must name the stored block 0: {message}"
+        );
+        assert!(
+            !dir.path().join(NETWORK_METADATA_FILE).exists(),
+            "the check must not write the network marker"
+        );
+        let listing = || {
+            let mut entries: Vec<_> = std::fs::read_dir(&path)
+                .expect("store directory")
+                .map(|entry| {
+                    let entry = entry.expect("directory entry");
+                    let len = entry.metadata().expect("entry metadata").len();
+                    (entry.file_name(), len)
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before = listing();
+        check_storage_genesis(&path, &other_network).expect("read-only re-check");
+        assert_eq!(
+            listing(),
+            before,
+            "a read-only inspection must leave the store directory as it was"
+        );
     }
 
     #[cfg(not(feature = "full"))]

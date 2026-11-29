@@ -147,58 +147,47 @@ impl WitnessRuleBuilder {
     }
 }
 
-/// Builder for `And` witness conditions.
-#[derive(Default)]
-#[must_use]
-pub struct AndConditionBuilder {
-    conditions: Vec<WitnessCondition>,
-}
-
-impl AndConditionBuilder {
-    /// Creates a new empty AND condition builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn store_condition(&mut self, condition: WitnessCondition) -> &mut Self {
-        self.conditions.push(condition);
-        self
-    }
-
-    impl_witness_condition_builder_methods!();
-
-    /// Builds and returns the AND condition.
-    pub fn build(self) -> WitnessCondition {
-        WitnessCondition::And {
-            conditions: self.conditions,
+/// Generates a composite (`And`/`Or`) witness condition builder: a private
+/// condition list, the shared condition-store surface and a `build()` that
+/// wraps the accumulated conditions in the selected variant.
+macro_rules! composite_condition_builder {
+    ($(#[$doc:meta])* $name:ident, $variant:ident) => {
+        $(#[$doc])*
+        #[derive(Default)]
+        #[must_use]
+        pub struct $name {
+            conditions: Vec<WitnessCondition>,
         }
-    }
-}
 
-/// Builder for `Or` witness conditions.
-#[derive(Default)]
-#[must_use]
-pub struct OrConditionBuilder {
-    conditions: Vec<WitnessCondition>,
-}
+        impl $name {
+            /// Creates a new empty composite condition builder.
+            pub fn new() -> Self {
+                Self::default()
+            }
 
-impl OrConditionBuilder {
-    /// Creates a new empty OR condition builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
+            fn store_condition(&mut self, condition: WitnessCondition) -> &mut Self {
+                self.conditions.push(condition);
+                self
+            }
 
-    fn store_condition(&mut self, condition: WitnessCondition) -> &mut Self {
-        self.conditions.push(condition);
-        self
-    }
+            impl_witness_condition_builder_methods!();
 
-    impl_witness_condition_builder_methods!();
-
-    /// Builds and returns the OR condition.
-    pub fn build(self) -> WitnessCondition {
-        WitnessCondition::Or {
-            conditions: self.conditions,
+            /// Builds and returns the composite condition.
+            pub fn build(self) -> WitnessCondition {
+                WitnessCondition::$variant {
+                    conditions: self.conditions,
+                }
+            }
         }
-    }
+    };
+}
+
+composite_condition_builder! {
+    /// Builder for `And` witness conditions.
+    AndConditionBuilder, And
+}
+
+composite_condition_builder! {
+    /// Builder for `Or` witness conditions.
+    OrConditionBuilder, Or
 }

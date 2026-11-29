@@ -79,13 +79,11 @@ impl PoolIndex {
         self.transactions.reserve(additional);
     }
 
-    pub(super) fn insert(&mut self, hash: UInt256, item: PoolItem) -> Option<PoolItem> {
-        let replaced = self.transactions.insert(hash, item.clone());
-        if let Some(previous) = &replaced {
-            self.sorted.take(previous);
+    pub(super) fn insert(&mut self, hash: UInt256, item: PoolItem) {
+        if let Some(previous) = self.transactions.insert(hash, item.clone()) {
+            self.sorted.take(&previous);
         }
         self.sorted.insert(item);
-        replaced
     }
 
     pub(super) fn remove(&mut self, hash: &UInt256) -> Option<PoolItem> {
@@ -115,7 +113,7 @@ impl PoolIndex {
     pub(super) fn into_transactions(self) -> Vec<Transaction> {
         self.transactions
             .into_values()
-            .map(|item| Arc::try_unwrap(item.transaction).unwrap_or_else(|arc| (*arc).clone()))
+            .map(|item| Arc::unwrap_or_clone(item.transaction))
             .collect()
     }
 }

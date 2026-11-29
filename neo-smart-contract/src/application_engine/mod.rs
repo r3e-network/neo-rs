@@ -218,6 +218,17 @@ fn map_core_error_to_vm_error(error: Error) -> VmError {
         other => VmError::invalid_operation_msg(other.to_string()),
     }
 }
+/// VM fault raised by a failed interop syscall, attributed to `service`.
+fn interop_service_error(service: &str, error: String) -> VmError {
+    VmError::InteropService {
+        service: service.to_string(),
+        error,
+    }
+}
+/// Maps the result of an engine method serving the interop `service`.
+fn interop_service_result(service: &str, result: StdResult<()>) -> VmResult<()> {
+    result.map_err(|error| interop_service_error(service, error))
+}
 struct VmEngineHost {
     engine: ExecutionEngine,
 }

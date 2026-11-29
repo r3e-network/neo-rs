@@ -18,7 +18,7 @@ default = []
 
 [dependencies]
 # HTTP surface (same stack as the node health endpoint and RPC server).
-warp = "0.3"
+warp = { workspace = true }
 # Only `sync` is required: the console shares the caller's tokio runtime.
 tokio = { workspace = true, features = ["sync"] }
 
@@ -27,7 +27,7 @@ serde_json.workspace = true
 # `toml` parses submitted documents during validation; `toml_edit` applies
 # per-key edits while preserving comments and formatting of the profile file.
 toml.workspace = true
-toml_edit = "0.22"
+toml_edit = { workspace = true }
 
 # Constant-time token comparison over SHA-256 digests (validator pattern).
 sha2.workspace = true

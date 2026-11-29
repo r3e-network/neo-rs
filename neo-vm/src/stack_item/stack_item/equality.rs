@@ -337,6 +337,42 @@ impl StackItem {
             }
         }
 
+        /// Compares two element-wise compared compounds (`Array`, `Struct`): unequal
+        /// lengths or an empty pair is decided here, anything else descends into a
+        /// `Frame::Sequence` with the first pair to compare.
+        fn sequence(
+            left_items: Vec<StackItem>,
+            right_items: Vec<StackItem>,
+            key: Option<(CompoundIdentity, CompoundIdentity)>,
+        ) -> Outcome {
+            if left_items.len() != right_items.len() {
+                return Outcome::Decided {
+                    value: false,
+                    release: false,
+                    key,
+                };
+            }
+            let Some(first) = left_items
+                .first()
+                .map(|item| (item.clone(), right_items[0].clone()))
+            else {
+                return Outcome::Decided {
+                    value: true,
+                    release: true,
+                    key,
+                };
+            };
+            Outcome::Descend {
+                frame: Box::new(Frame::Sequence {
+                    left: left_items,
+                    right: right_items,
+                    index: 1,
+                    key,
+                }),
+                first,
+            }
+        }
+
         /// Compares one pair. Growth of the visited set is undone by the
         /// caller, at the point the recursive form did it.
         fn compare_pair(
@@ -397,58 +433,8 @@ impl StackItem {
                 (StackItem::InteropInterface(a), StackItem::InteropInterface(b)) => {
                     decided(Arc::ptr_eq(a, b))
                 }
-                (StackItem::Array(a), StackItem::Array(b)) => {
-                    if a.len() != b.len() {
-                        return Outcome::Decided {
-                            value: false,
-                            release: false,
-                            key,
-                        };
-                    }
-                    let left_items = a.items();
-                    let right_items = b.items();
-                    let Some(first) = left_items
-                        .first()
-                        .map(|item| (item.clone(), right_items[0].clone()))
-                    else {
-                        return decided(true);
-                    };
-                    Outcome::Descend {
-                        frame: Box::new(Frame::Sequence {
-                            left: left_items,
-                            right: right_items,
-                            index: 1,
-                            key,
-                        }),
-                        first,
-                    }
-                }
-                (StackItem::Struct(a), StackItem::Struct(b)) => {
-                    if a.len() != b.len() {
-                        return Outcome::Decided {
-                            value: false,
-                            release: false,
-                            key,
-                        };
-                    }
-                    let left_items = a.items();
-                    let right_items = b.items();
-                    let Some(first) = left_items
-                        .first()
-                        .map(|item| (item.clone(), right_items[0].clone()))
-                    else {
-                        return decided(true);
-                    };
-                    Outcome::Descend {
-                        frame: Box::new(Frame::Sequence {
-                            left: left_items,
-                            right: right_items,
-                            index: 1,
-                            key,
-                        }),
-                        first,
-                    }
-                }
+                (StackItem::Array(a), StackItem::Array(b)) => sequence(a.items(), b.items(), key),
+                (StackItem::Struct(a), StackItem::Struct(b)) => sequence(a.items(), b.items(), key),
                 (StackItem::Map(a), StackItem::Map(b)) => {
                     if a.len() != b.len() {
                         return Outcome::Decided {

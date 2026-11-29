@@ -3,7 +3,7 @@ use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, ActorSystem, Props}
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_system::network::MessageCommand;
 use neo_system::network::p2p::capabilities::NodeCapability;
-use neo_system::network::p2p::payloads::{ExtensiblePayload, VersionPayload};
+use neo_system::network::p2p::payloads::{VersionPayload, extensible_payload::ExtensiblePayload};
 use neo_system::network::p2p::{
     ChannelsConfig, LocalNode, LocalNodeCommand, PeerCommand, PeerTimer, RelayInventory,
     RemoteNodeCommand, RemoteNodeSnapshot,

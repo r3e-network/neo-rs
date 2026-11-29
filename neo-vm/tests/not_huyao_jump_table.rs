@@ -38,11 +38,11 @@ fn not_huyao_table_only_overrides_setitem_and_roll() {
     let not_huyao = JumpTable::not_huyao();
     for opcode in OpCode::ALL {
         let default_address = default_table
-            .get(opcode)
+            .get_handler(opcode)
             .map(|handler| handler as *const () as usize)
             .unwrap_or(0);
         let not_huyao_address = not_huyao
-            .get(opcode)
+            .get_handler(opcode)
             .map(|handler| handler as *const () as usize)
             .unwrap_or(0);
         match opcode {

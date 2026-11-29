@@ -11,8 +11,6 @@ use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 use crate::stack_item::StackItem;
 use num_bigint::BigInt;
 
-const HASH_SIZE: usize = 32;
-
 /// Registers the push operation handlers.
 pub fn register_handlers(jump_table: &mut JumpTable) {
     register_jump_handlers![
@@ -51,58 +49,54 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
     ];
 }
 
-/// Implements the PUSHINT8 operation.
-#[inline]
-fn push_int8(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let value = instruction.read_i8_operand()?;
-    require_context(engine)?.push(StackItem::from_int(value))
+/// Generates the fixed-width small-integer push handlers: each reads its
+/// operand and pushes it as an integer.
+macro_rules! push_small_int {
+    ($($name:ident => $read:ident),* $(,)?) => {
+        $(
+            #[inline]
+            fn $name(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
+                let value = instruction.$read()?;
+                require_context(engine)?.push(StackItem::from_int(value))
+            }
+        )*
+    };
 }
 
-/// Implements the PUSHINT16 operation.
-#[inline]
-fn push_int16(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let value = instruction.read_i16_operand()?;
-    require_context(engine)?.push(StackItem::from_int(value))
+push_small_int! {
+    push_int8 => read_i8_operand,
+    push_int16 => read_i16_operand,
+    push_int32 => read_i32_operand,
+    push_int64 => read_i64_operand,
 }
 
-/// Implements the PUSHINT32 operation.
-#[inline]
-fn push_int32(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let value = instruction.read_i32_operand()?;
-    require_context(engine)?.push(StackItem::from_int(value))
-}
-
-/// Implements the PUSHINT64 operation.
-#[inline]
-fn push_int64(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let value = instruction.read_i64_operand()?;
+/// Pushes the operand as a signed little-endian integer of the opcode's
+/// fixed width (PUSHINT128/PUSHINT256).
+fn push_fixed_width_int(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    width: usize,
+) -> VmResult<()> {
+    let bytes = instruction.operand();
+    if bytes.len() != width {
+        let opcode = width * 8;
+        return Err(VmError::invalid_instruction_msg(format!(
+            "Expected {width} bytes for PUSHINT{opcode}, got {}",
+            bytes.len()
+        )));
+    }
+    let value = BigInt::from_signed_bytes_le(bytes);
     require_context(engine)?.push(StackItem::from_int(value))
 }
 
 /// Implements the PUSHINT128 operation.
 fn push_int128(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let bytes = instruction.operand();
-    if bytes.len() != 16 {
-        return Err(VmError::invalid_instruction_msg(format!(
-            "Expected 16 bytes for PUSHINT128, got {}",
-            bytes.len()
-        )));
-    }
-    let value = BigInt::from_signed_bytes_le(bytes);
-    require_context(engine)?.push(StackItem::from_int(value))
+    push_fixed_width_int(engine, instruction, 16)
 }
 
 /// Implements the PUSHINT256 operation.
 fn push_int256(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    let bytes = instruction.operand();
-    if bytes.len() != HASH_SIZE {
-        return Err(VmError::invalid_instruction_msg(format!(
-            "Expected {HASH_SIZE} bytes for PUSHINT256, got {}",
-            bytes.len()
-        )));
-    }
-    let value = BigInt::from_signed_bytes_le(bytes);
-    require_context(engine)?.push(StackItem::from_int(value))
+    push_fixed_width_int(engine, instruction, 32)
 }
 
 /// Implements the PUSHA operation.
@@ -144,77 +138,37 @@ fn push_data(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResul
 }
 
 // Small integer push operations - all use the same pattern
-#[inline]
-fn push_m1(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(-1))
+/// Generates the fixed-small-integer push handlers: each pushes one constant.
+macro_rules! push_fixed_int {
+    ($($name:ident => $value:expr),* $(,)?) => {
+        $(
+            #[inline]
+            fn $name(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
+                engine.push(StackItem::from_i64($value))
+            }
+        )*
+    };
 }
-#[inline]
-fn push_0(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(0))
-}
-#[inline]
-fn push_1(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(1))
-}
-#[inline]
-fn push_2(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(2))
-}
-#[inline]
-fn push_3(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(3))
-}
-#[inline]
-fn push_4(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(4))
-}
-#[inline]
-fn push_5(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(5))
-}
-#[inline]
-fn push_6(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(6))
-}
-#[inline]
-fn push_7(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(7))
-}
-#[inline]
-fn push_8(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(8))
-}
-#[inline]
-fn push_9(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(9))
-}
-#[inline]
-fn push_10(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(10))
-}
-#[inline]
-fn push_11(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(11))
-}
-#[inline]
-fn push_12(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(12))
-}
-#[inline]
-fn push_13(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(13))
-}
-#[inline]
-fn push_14(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(14))
-}
-#[inline]
-fn push_15(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(15))
-}
-#[inline]
-fn push_16(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    engine.push(StackItem::from_i64(16))
+
+push_fixed_int! {
+    push_m1 => -1,
+    push_0 => 0,
+    push_1 => 1,
+    push_2 => 2,
+    push_3 => 3,
+    push_4 => 4,
+    push_5 => 5,
+    push_6 => 6,
+    push_7 => 7,
+    push_8 => 8,
+    push_9 => 9,
+    push_10 => 10,
+    push_11 => 11,
+    push_12 => 12,
+    push_13 => 13,
+    push_14 => 14,
+    push_15 => 15,
+    push_16 => 16,
 }
 
 /// Implements the PUSHT operation.

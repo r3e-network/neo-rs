@@ -120,7 +120,6 @@ impl ProbeContainmentEvidence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 // Each variant is constructed only on the platforms that can prove or must
 // refuse the profile, so dead-code analysis flags the platform-local one.
-#[allow(dead_code)]
 pub enum ProbeContainmentCapability {
     /// Every property of the exact requested profile is proven.
     // Windows proves the profile through its native Job Object launcher.

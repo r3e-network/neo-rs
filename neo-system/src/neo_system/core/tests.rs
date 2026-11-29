@@ -340,7 +340,6 @@ impl Wallet for DummyWallet {
 }
 
 struct TestWalletProvider {
-    #[allow(clippy::type_complexity)]
     receiver: Mutex<Option<mpsc::Receiver<Option<Arc<dyn Wallet>>>>>,
 }
 
@@ -509,4 +508,64 @@ async fn deferred_genesis_persist_notifies_handlers_registered_after_new() {
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert_eq!(system.current_block_index(), 0);
     system.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn genesis_persist_never_replaces_the_block_zero_of_another_network() {
+    use neo_protocol::execution::conversions::convert_payload_block;
+
+    let other_network = ProtocolSettings::testnet();
+    let settings = ProtocolSettings::mainnet();
+    let foreign = neo_ledger::create_genesis_block(&other_network).hash();
+    let shared_store = Arc::new(MemoryStore::new());
+
+    // The store holds the complete block 0 of another network, as a data
+    // directory copied from one does.
+    {
+        let payload = neo_ledger::create_genesis_block(&other_network);
+        let block = convert_payload_block(&payload);
+        let mut store_cache =
+            StoreCache::new_from_store(Arc::clone(&shared_store) as Arc<dyn Store>, false);
+        let ledger_contract = LedgerContract::new();
+        ledger_contract
+            .store_block_state(store_cache.data_cache(), &block, &[])
+            .expect("store the block 0 of another network");
+        ledger_contract
+            .set_current_block_state(store_cache.data_cache(), &foreign, 0)
+            .expect("store the current block pointer");
+        store_cache.commit();
+    }
+    let provider = Arc::new(SharedMemoryStoreProvider {
+        store: Arc::clone(&shared_store),
+        requested_paths: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    // `NeoSystem::new` persists genesis itself, so the refusal surfaces there.
+    let Err(err) = NeoSystem::new(
+        settings.clone(),
+        Some(provider),
+        Some("t71-foreign-network-store".to_string()),
+    ) else {
+        panic!("a store of another network must be refused")
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains(&foreign.to_string()) && message.contains("another network"),
+        "the error must name the stored block 0: {message}"
+    );
+
+    let cache = StoreCache::new_from_snapshot(shared_store.snapshot());
+    let ledger_contract = LedgerContract::new();
+    assert_eq!(
+        ledger_contract
+            .get_block_hash_by_index(&cache, 0)
+            .expect("block hash at index 0"),
+        Some(foreign),
+        "the stored block 0 must be left as it was"
+    );
+    let genesis = neo_ledger::create_genesis_block(&settings).hash();
+    assert!(
+        !ledger_contract.contains_block(&cache, &genesis),
+        "no genesis block may be written over a foreign chain"
+    );
 }

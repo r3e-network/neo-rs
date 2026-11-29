@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_json::{JObject, JToken};
 use neo_vm::StackValue;
 use num_bigint::BigInt;
@@ -187,27 +187,13 @@ fn parse_stack_sequence(
 }
 
 fn insert_base64_value(json: &mut JObject, bytes: &[u8]) {
-    json.insert(
-        "value".to_string(),
-        JToken::String(general_purpose::STANDARD.encode(bytes)),
-    );
+    json.insert("value".to_string(), JToken::String(Base64::encode(bytes)));
 }
 
 pub fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
-    match value {
-        StackValue::Boolean(value) => Ok(BigInt::from(i32::from(*value))),
-        StackValue::Integer(value) => Ok(BigInt::from(*value)),
-        StackValue::BigInteger(bytes)
-        | StackValue::ByteString(bytes)
-        | StackValue::Buffer(bytes) => Ok(BigInt::from_signed_bytes_le(bytes)),
-        StackValue::Null => Err("Cannot convert Null to Integer".to_string()),
-        StackValue::Array(_)
-        | StackValue::Struct(_)
-        | StackValue::Map(_)
-        | StackValue::Interop(_)
-        | StackValue::Iterator(_)
-        | StackValue::Pointer(_) => Err("Cannot convert to Integer".to_string()),
-    }
+    value
+        .to_bigint()
+        .ok_or_else(|| format!("Cannot convert {} to Integer", stack_value_type_name(value)))
 }
 
 pub fn stack_value_to_bool(value: &StackValue) -> bool {

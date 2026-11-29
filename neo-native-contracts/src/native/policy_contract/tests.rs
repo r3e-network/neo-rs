@@ -41,6 +41,7 @@ use crate::native::{
     AccountState, ContractManagement, GasToken, NativeContract, NativeHelpers, NeoToken,
     TreasuryContract,
 };
+use neo_crypto::Hex;
 use neo_primitives::CallFlags;
 use neo_primitives::TransactionAttributeType;
 use neo_primitives::trigger_type::TriggerType;
@@ -66,7 +67,7 @@ use std::sync::Arc;
 
 #[test]
 fn whitelist_stack_value_roundtrip() {
-    let bytes = hex::decode("1122334455667788990011223344556677889900").unwrap();
+    let bytes = Hex::try_decode("1122334455667788990011223344556677889900").unwrap();
     let contract_hash = UInt160::from_bytes(&bytes).unwrap();
     let method = "testMethod";
     let arg_count = 3;
@@ -94,7 +95,7 @@ fn whitelist_stack_value_roundtrip() {
 
 #[test]
 fn whitelisted_contract_projects_to_neo_vm_rs_stack_value() {
-    let bytes = hex::decode("1122334455667788990011223344556677889900").unwrap();
+    let bytes = Hex::try_decode("1122334455667788990011223344556677889900").unwrap();
     let contract_hash = UInt160::from_bytes(&bytes).unwrap();
     let contract = WhitelistedContract {
         contract_hash,
@@ -116,7 +117,7 @@ fn whitelisted_contract_projects_to_neo_vm_rs_stack_value() {
 
 #[test]
 fn whitelisted_contract_reads_from_neo_vm_rs_stack_value() {
-    let bytes = hex::decode("3344556677889900112233445566778899001122").unwrap();
+    let bytes = Hex::try_decode("3344556677889900112233445566778899001122").unwrap();
     let contract_hash = UInt160::from_bytes(&bytes).unwrap();
     let mut contract = WhitelistedContract::default();
 

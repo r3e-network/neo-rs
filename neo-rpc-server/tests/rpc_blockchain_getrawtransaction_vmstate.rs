@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_io::{BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt};
 use neo_native_contracts::native::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
@@ -12,10 +12,7 @@ use neo_vm::VmState as VMState;
 use serde_json::Value;
 
 fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name == name)
-        .expect("handler")
+    RpcHandler::find(handlers, name).expect("handler")
 }
 
 fn make_transaction(nonce: u32) -> Transaction {
@@ -160,17 +157,16 @@ async fn get_raw_transaction_verbose_confirmed_matches_csharp() {
         "C# v3.10.1 getrawtransaction verbose must not output vmstate"
     );
 
-    let bytes = BASE64_STANDARD
-        .decode(
-            (handler.callback())(
-                &server,
-                &[Value::String(tx.hash().to_string()), Value::Bool(false)],
-            )
-            .expect("base64 response")
-            .as_str()
-            .expect("base64"),
+    let bytes = Base64::decode(
+        (handler.callback())(
+            &server,
+            &[Value::String(tx.hash().to_string()), Value::Bool(false)],
         )
-        .expect("decode");
+        .expect("base64 response")
+        .as_str()
+        .expect("base64"),
+    )
+    .expect("decode");
     let mut reader = MemoryReader::new(&bytes);
     let decoded = <Transaction as Serializable>::deserialize(&mut reader).expect("tx");
     assert_eq!(decoded.hash(), tx.hash());

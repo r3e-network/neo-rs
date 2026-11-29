@@ -25,7 +25,6 @@ pub fn persist_block(
 }
 
 /// Runs the canonical pipeline with optional observation-only stage timings.
-#[allow(clippy::too_many_arguments)]
 pub fn persist_block_profiled(
     block: Block,
     store: &dyn SnapshotStore,
@@ -55,7 +54,6 @@ pub fn persist_block_profiled(
 /// what [`persist_block`] and [`persist_block_profiled`] always use. A supplied
 /// strategy only replaces *where* the transactions execute; the surrounding fourteen
 /// steps, including the store commit and the participant ordering, are untouched.
-#[allow(clippy::too_many_arguments)]
 pub fn persist_block_with_loop_strategy(
     block: Block,
     store: &dyn SnapshotStore,

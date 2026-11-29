@@ -14,12 +14,79 @@ use crate::{
     },
     wallet::TeeWalletProvider,
 };
+use neo_crypto::Hex;
 use parking_lot::RwLock;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tracing::{info, warn};
+
+/// Name of the wallet the startup self-check creates inside the sealed data path.
+const STARTUP_SELF_CHECK_WALLET: &str = "neo-node-tee-startup-self-check";
+
+/// Environment variables pinning the enclave identity accepted in strict SGX mode.
+const ENV_SGX_EXPECTED_MRENCLAVE: &str = "NEO_TEE_SGX_EXPECTED_MRENCLAVE";
+const ENV_SGX_EXPECTED_MRSIGNER: &str = "NEO_TEE_SGX_EXPECTED_MRSIGNER";
+const ENV_SGX_MIN_ISV_SVN: &str = "NEO_TEE_SGX_MIN_ISV_SVN";
+
+/// Operator pins for the enclave identity verified in strict SGX mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SgxIdentityPins {
+    mrenclave: Option<[u8; 32]>,
+    mrsigner: Option<[u8; 32]>,
+    min_isv_svn: u16,
+}
+
+impl SgxIdentityPins {
+    fn is_pinned(&self) -> bool {
+        self.mrenclave.is_some() || self.mrsigner.is_some() || self.min_isv_svn > 1
+    }
+}
+
+/// Reads the SGX identity pins through `read` (absent variables yield `None`).
+///
+/// Without a pin, strict mode accepts any enclave whose DCAP-verified quote
+/// binds the sealing key. A pin narrows that to one enclave build (`MRENCLAVE`),
+/// one signer (`MRSIGNER`) or a minimum security version. Invalid values fail
+/// closed: a pin that cannot be enforced must never be dropped silently.
+fn pinned_sgx_identity(read: impl Fn(&str) -> Option<String>) -> crate::TeeResult<SgxIdentityPins> {
+    let invalid = |name: &str, detail: &str| {
+        crate::TeeError::enclave_init_error(
+            crate::EnclaveInitError::InvalidConfiguration,
+            format!("{name} {detail}"),
+        )
+    };
+    let hash = |name: &str| -> crate::TeeResult<Option<[u8; 32]>> {
+        let Some(value) = read(name) else {
+            return Ok(None);
+        };
+        let bytes: [u8; 32] = Hex::try_decode(value.trim())
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| invalid(name, "must be exactly 32 bytes (64 hex chars)"))?;
+        Ok(Some(bytes))
+    };
+    let min_isv_svn = match read(ENV_SGX_MIN_ISV_SVN) {
+        None => 1,
+        Some(value) => value
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|svn| *svn >= 1)
+            .ok_or_else(|| {
+                invalid(
+                    ENV_SGX_MIN_ISV_SVN,
+                    "must be a decimal security version of at least 1",
+                )
+            })?,
+    };
+    Ok(SgxIdentityPins {
+        mrenclave: hash(ENV_SGX_EXPECTED_MRENCLAVE)?,
+        mrsigner: hash(ENV_SGX_EXPECTED_MRSIGNER)?,
+        min_isv_svn,
+    })
+}
 
 /// Resolved privacy-mode encryption configuration (strictly opt-in).
 ///
@@ -66,7 +133,7 @@ impl PrivacyEncryption {
                          committee_epoch_key_hex (64 hex chars)"
                             .to_string()
                     })?;
-                let bytes = hex::decode(hex_text).map_err(|err| {
+                let bytes = Hex::try_decode(hex_text).map_err(|err| {
                     format!("privacy: committee_epoch_key_hex is not valid hex: {err}")
                 })?;
                 let secret: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
@@ -164,14 +231,22 @@ impl TeeRuntime {
         info!(target: "neo::tee", "Initializing TEE runtime");
 
         // Create enclave configuration
-        let allow_simulation = std::env::var("NEO_TEE_ALLOW_SIMULATION")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let allow_simulation = neo_primitives::env::flag("NEO_TEE_ALLOW_SIMULATION", false);
         let simulation = !cfg!(feature = "tee-sgx");
         if simulation && !cfg!(debug_assertions) && !allow_simulation {
             return Err(crate::TeeError::enclave_init_error(
                 crate::EnclaveInitError::InvalidConfiguration,
                 "TEE simulation mode is not allowed in release builds without NEO_TEE_ALLOW_SIMULATION=1",
+            ));
+        }
+
+        let pins = pinned_sgx_identity(neo_primitives::env::value)?;
+        if pins.is_pinned() && simulation {
+            return Err(crate::TeeError::enclave_init_error(
+                crate::EnclaveInitError::InvalidConfiguration,
+                "SGX identity pins (NEO_TEE_SGX_EXPECTED_MRENCLAVE, NEO_TEE_SGX_EXPECTED_MRSIGNER, \
+                 NEO_TEE_SGX_MIN_ISV_SVN) cannot be enforced by a simulated enclave; \
+                 refusing to initialize without enforcing them",
             ));
         }
 
@@ -182,7 +257,9 @@ impl TeeRuntime {
             tcs_count: 4,
             simulation,
             allow_debug_in_production: cfg!(debug_assertions),
-            ..Default::default()
+            expected_mrenclave: pins.mrenclave,
+            expected_mrsigner: pins.mrsigner,
+            min_isv_svn: pins.min_isv_svn,
         };
 
         // Initialize enclave
@@ -272,6 +349,16 @@ impl TeeRuntime {
         self.privacy.is_some()
     }
 
+    /// Whether the enclave is hardware-attested: an enclave that is neither
+    /// simulated nor a debug enclave. A non-simulated enclave only reaches
+    /// `Ready` after its SGX evidence was verified during initialization, so
+    /// this is the condition under which signatures and sealed data carry a
+    /// hardware TEE boundary rather than a host-sealed one.
+    pub fn hardware_attested(&self) -> bool {
+        let config = self.enclave.config();
+        !config.simulation && !config.debug_mode
+    }
+
     /// The client-facing intake key encapsulation, present only when privacy
     /// mode is enabled. Consumed by the privacy tests and future callers
     /// (e.g. epoch rotation tooling).
@@ -298,9 +385,9 @@ impl TeeRuntime {
     /// - TEE mempool add/order/proof path
     /// - TEE wallet key creation + signature path
     pub fn run_startup_self_checks(&self) -> Result<(), crate::TeeError> {
-        let tx_hash: [u8; 32] = rand::random();
-        let sender: [u8; 20] = rand::random();
-        let payload = b"neo-node-tee-startup-self-check".to_vec();
+        let tx_hash = neo_primitives::random::random_array::<32>();
+        let sender = neo_primitives::random::random_array::<20>();
+        let payload = STARTUP_SELF_CHECK_WALLET.as_bytes().to_vec();
 
         self.mempool
             .add_transaction(tx_hash, payload, 1_000, 0, sender)?;
@@ -347,24 +434,13 @@ impl TeeRuntime {
                         error = %err,
                         "startup self-check wallet is stale for current sealing key; recreating it"
                     );
-                    match std::fs::remove_dir_all(&wallet_path) {
-                        Ok(()) => {}
-                        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
-                        Err(io_err) => {
-                            return Err(crate::TeeError::Other(format!(
-                                "failed to remove stale startup self-check wallet {}: {io_err}",
-                                wallet_path.display()
-                            )));
-                        }
-                    }
-                    self.wallet_provider
-                        .create_wallet("neo-node-tee-startup-self-check", &wallet_path)?
+                    self.recreate_startup_wallet(&wallet_path)?
                 }
                 Err(err) => return Err(err),
             }
         } else {
             self.wallet_provider
-                .create_wallet("neo-node-tee-startup-self-check", &wallet_path)?
+                .create_wallet(STARTUP_SELF_CHECK_WALLET, &wallet_path)?
         };
 
         match run_wallet_signing_self_check(&wallet) {
@@ -376,25 +452,32 @@ impl TeeRuntime {
                     error = %err,
                     "startup self-check wallet key material is stale; recreating and retrying"
                 );
-                match std::fs::remove_dir_all(&wallet_path) {
-                    Ok(()) => {}
-                    Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
-                    Err(io_err) => {
-                        return Err(crate::TeeError::Other(format!(
-                            "failed to remove stale startup self-check wallet {}: {io_err}",
-                            wallet_path.display()
-                        )));
-                    }
-                }
-                let recreated_wallet = self
-                    .wallet_provider
-                    .create_wallet("neo-node-tee-startup-self-check", &wallet_path)?;
+                let recreated_wallet = self.recreate_startup_wallet(&wallet_path)?;
                 run_wallet_signing_self_check(&recreated_wallet)?;
             }
             Err(err) => return Err(err),
         }
 
         Ok(())
+    }
+
+    /// Replaces the stale startup self-check wallet at `wallet_path` with a fresh one.
+    fn recreate_startup_wallet(
+        &self,
+        wallet_path: &Path,
+    ) -> Result<crate::TeeWallet, crate::TeeError> {
+        match std::fs::remove_dir_all(wallet_path) {
+            Ok(()) => {}
+            Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
+            Err(io_err) => {
+                return Err(crate::TeeError::Other(format!(
+                    "failed to remove stale startup self-check wallet {}: {io_err}",
+                    wallet_path.display()
+                )));
+            }
+        }
+        self.wallet_provider
+            .create_wallet(STARTUP_SELF_CHECK_WALLET, wallet_path)
     }
 }
 
@@ -453,6 +536,7 @@ fn parse_ordering_policy(policy: &str) -> FairOrderingPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
     use tempfile::tempdir;
 
     #[test]
@@ -480,6 +564,9 @@ mod tests {
         {
             let runtime = runtime.expect("TEE runtime should initialize in simulation mode");
             assert!(runtime.enclave.is_ready());
+            // Test builds run a simulated debug enclave, which is never a
+            // hardware attestation.
+            assert!(!runtime.hardware_attested());
         }
     }
 
@@ -510,6 +597,34 @@ mod tests {
             runtime
                 .run_startup_self_checks()
                 .expect("TEE startup self-checks should pass");
+        }
+    }
+
+    #[test]
+    fn test_pinned_sgx_identity_parses_and_rejects_invalid_values() {
+        assert!(!pinned_sgx_identity(|_| None).unwrap().is_pinned());
+
+        let pins = pinned_sgx_identity(|name| match name {
+            ENV_SGX_EXPECTED_MRENCLAVE => Some("ab".repeat(32)),
+            ENV_SGX_MIN_ISV_SVN => Some(" 3 ".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(pins.is_pinned());
+        assert_eq!(pins.mrenclave, Some([0xab; 32]));
+        assert_eq!(pins.mrsigner, None);
+        assert_eq!(pins.min_isv_svn, 3);
+
+        for (name, value) in [
+            (ENV_SGX_EXPECTED_MRENCLAVE, "ab".to_owned()),
+            (ENV_SGX_EXPECTED_MRSIGNER, "zz".repeat(32)),
+            (ENV_SGX_MIN_ISV_SVN, "0".to_owned()),
+            (ENV_SGX_MIN_ISV_SVN, "two".to_owned()),
+        ] {
+            assert!(
+                pinned_sgx_identity(|probe| (probe == name).then(|| value.clone())).is_err(),
+                "{name}={value:?} must fail closed"
+            );
         }
     }
 
@@ -603,7 +718,7 @@ mod tests {
         assert!(rendered.contains("42"), "unexpected: {rendered}");
         assert!(!rendered.contains("90, 90"), "secret leaked: {rendered}");
         assert!(
-            !rendered.contains(&hex::encode(secret)),
+            !rendered.contains(&Hex::encode(secret)),
             "secret leaked: {rendered}"
         );
 

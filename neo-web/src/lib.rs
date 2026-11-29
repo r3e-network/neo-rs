@@ -115,9 +115,10 @@ pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
     };
     let response = api::handle(request);
     let length = u32::try_from(response.len()).unwrap_or(u32::MAX);
-    let mut buffer = Vec::with_capacity(4 + usize::try_from(length).expect("u32 fits in usize"));
+    let written = usize::try_from(length).expect("u32 fits in usize");
+    let mut buffer = Vec::with_capacity(4 + written);
     buffer.extend_from_slice(&length.to_le_bytes());
-    buffer.extend_from_slice(&response[..usize::try_from(length).expect("u32 fits in usize")]);
+    buffer.extend_from_slice(&response[..written]);
     let pointer = buffer.as_mut_ptr();
     core::mem::forget(buffer);
     pointer

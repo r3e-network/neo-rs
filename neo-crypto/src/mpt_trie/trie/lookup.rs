@@ -172,36 +172,18 @@ where
                         .take(BRANCH_CHILD_COUNT - 1)
                     {
                         let nibble = i as u8;
-                        match from[offset].cmp(&nibble) {
-                            Ordering::Less => {
-                                let mut new_path = path.clone();
-                                new_path.push(nibble);
-                                // Use Arc::clone for efficient structural sharing
-                                let child = child_slot.as_ref().clone();
-                                Self::traverse(
-                                    cache,
-                                    Some(child),
-                                    new_path,
-                                    from,
-                                    from.len(),
-                                    results,
-                                )?;
-                            }
-                            Ordering::Equal => {
-                                let mut new_path = path.clone();
-                                new_path.push(nibble);
-                                let child = child_slot.as_ref().clone();
-                                Self::traverse(
-                                    cache,
-                                    Some(child),
-                                    new_path,
-                                    from,
-                                    offset + 1,
-                                    results,
-                                )?;
-                            }
-                            Ordering::Greater => {}
-                        }
+                        let next_offset = match from[offset].cmp(&nibble) {
+                            // Below: the whole subtree; equal: next byte;
+                            // greater: skip the subtree.
+                            Ordering::Less => from.len(),
+                            Ordering::Equal => offset + 1,
+                            Ordering::Greater => continue,
+                        };
+                        let mut new_path = path.clone();
+                        new_path.push(nibble);
+                        // Use Arc::clone for efficient structural sharing
+                        let child = child_slot.as_ref().clone();
+                        Self::traverse(cache, Some(child), new_path, from, next_offset, results)?;
                     }
                 } else {
                     let child = node.children[BRANCH_VALUE_INDEX].as_ref().clone();

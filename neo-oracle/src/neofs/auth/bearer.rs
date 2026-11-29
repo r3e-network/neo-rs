@@ -1,5 +1,6 @@
 use super::super::{NeoFsAuth, OracleServiceSettings};
 use super::signing::sign_neofs_bearer;
+use neo_crypto::Hex;
 use neo_wallets::KeyPair;
 
 pub(crate) fn build_neofs_auth(
@@ -33,8 +34,8 @@ pub(crate) fn build_neofs_auth(
             settings.neofs_wallet_connect,
         )
     {
-        signature = Some(hex::encode(sig));
-        signature_key = Some(hex::encode(key_bytes));
+        signature = Some(Hex::encode(sig));
+        signature_key = Some(Hex::encode(key_bytes));
     }
 
     NeoFsAuth {

@@ -19,6 +19,7 @@
 //! - [`Props`] — actor factory, also used to restart an actor after failure.
 //! - [`Scheduler`] / [`ScheduleHandle`] — delayed and recurring messages.
 //! - [`EventStreamHandle`] — type-keyed publish/subscribe over actors.
+//! - [`block_on_send`] — the sync-to-async bridge for synchronous entry points.
 //!
 //! # Example
 //!
@@ -38,6 +39,7 @@ mod event_stream;
 mod mailbox;
 mod message;
 mod props;
+mod runtime_bridge;
 mod scheduler;
 
 pub use actor::{Actor, ActorResult, SupervisorDirective};
@@ -48,6 +50,7 @@ pub use error::{ActorRuntimeError, ActorRuntimeResult};
 pub use event_stream::EventStreamHandle;
 pub use message::{Envelope, MailboxMessage, SystemMessage, Terminated};
 pub use props::Props;
+pub use runtime_bridge::{BlockOnError, block_on_send};
 pub use scheduler::{Cancelable, ScheduleHandle, Scheduler};
 
 #[cfg(test)]

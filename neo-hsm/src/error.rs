@@ -56,14 +56,6 @@ pub enum HsmError {
     #[error("Ledger error: {0}")]
     LedgerError(String),
 
-    /// Operation not supported by this HSM
-    #[error("Unsupported operation: {0}")]
-    UnsupportedOperation(String),
-
-    /// Feature not enabled at compile time
-    #[error("Feature not enabled: {0}")]
-    FeatureNotEnabled(String),
-
     /// Invalid derivation path
     #[error("Invalid derivation path: {0}")]
     InvalidDerivationPath(String),
@@ -72,17 +64,9 @@ pub enum HsmError {
     #[error("Invalid key format: {0}")]
     InvalidKeyFormat(String),
 
-    /// Timeout waiting for device
-    #[error("Device timeout: {0}")]
-    Timeout(String),
-
     /// IO error
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
-
-    /// Cryptographic error
-    #[error("Crypto error: {0}")]
-    CryptoError(String),
 
     /// Other error
     #[error("Other error: {0}")]

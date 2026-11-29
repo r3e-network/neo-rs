@@ -1,11 +1,12 @@
 //! HTTP surface: routes, handlers, and rejection rendering.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::{AdminAuth, AuthDecision, AuthThrottled, ForbiddenSource, Unauthorized};
 use crate::config_api::{self, ConfigChange};
-use crate::state::{AdminAction, AdminServerConfig, AdminSources, SNAPSHOT_STALE_AFTER_SECS};
+use crate::state::{
+    AdminAction, AdminServerConfig, AdminSources, JsonSource, SNAPSHOT_STALE_AFTER_SECS, unix_now,
+};
 use serde_json::json;
 use warp::Filter;
 
@@ -35,6 +36,35 @@ fn body_limit() -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
             }
         })
         .untuple_one()
+}
+
+/// Builds one `/api/<segments...>` POST operator-action route: authenticated,
+/// body-capped, and dispatched to the action the embedder registered for it
+/// (503 when the embedder does not provide that action).
+fn action_route(
+    segments: &[&'static str],
+    auth: impl Filter<Extract = (), Error = warp::Rejection> + Clone + Send + Sync + 'static,
+    action: Option<AdminAction>,
+) -> impl Filter<Extract = impl warp::Reply, Error = warp::Rejection> + Clone {
+    let mut path = warp::path("api").boxed();
+    for segment in segments {
+        path = path.and(warp::path(*segment)).boxed();
+    }
+    path.and(warp::post())
+        .and(auth)
+        .and(body_limit())
+        .and(warp::body::bytes())
+        .and_then(move |body: warp::hyper::body::Bytes| dispatch_action(action.clone(), body))
+        .boxed()
+}
+
+/// The 413 response for a body over [`MAX_BODY_BYTES`], whether declared in
+/// the content-length header or buffered past the cap.
+fn body_limit_error() -> warp::reply::Response {
+    json_error(
+        warp::http::StatusCode::PAYLOAD_TOO_LARGE,
+        format!("request body exceeds the {MAX_BODY_BYTES} byte console limit"),
+    )
 }
 
 /// Shared server state.
@@ -189,6 +219,7 @@ fn api_routes(
     state: Arc<AdminState>,
 ) -> impl Filter<Extract = impl warp::Reply, Error = warp::Rejection> + Clone {
     let auth = require_auth(state.auth.clone());
+    let actions = state.sources.actions.clone();
     let state_filter = warp::any().map(move || state.clone());
 
     // Every GET route is terminated with `path::end()` so a path segment
@@ -311,125 +342,73 @@ fn api_routes(
         .and_then(get_backup)
         .boxed();
 
+    let storage = warp::path("api")
+        .and(warp::path("storage"))
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(auth.clone())
+        .and(state_filter.clone())
+        .and_then(get_storage)
+        .boxed();
+
     // Operator actions: POST endpoints whose side effects live in the
     // embedder. Each dispatches a JSON body to the matching action source.
-    let wallet_create = warp::path("api")
-        .and(warp::path("wallet"))
-        .and(warp::path("create"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.create_wallet.clone(), body)
-        })
-        .boxed();
-
-    let wallet_open = warp::path("api")
-        .and(warp::path("wallet"))
-        .and(warp::path("open"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.open_wallet.clone(), body)
-        })
-        .boxed();
-
-    let wallet_attach = warp::path("api")
-        .and(warp::path("wallet"))
-        .and(warp::path("attach"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.attach_node_wallet.clone(), body)
-        })
-        .boxed();
-
-    let rotate_rpc = warp::path("api")
-        .and(warp::path("security"))
-        .and(warp::path("rotate-rpc-credentials"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.rotate_rpc_credentials.clone(), body)
-        })
-        .boxed();
-
-    let signers_configure = warp::path("api")
-        .and(warp::path("signers"))
-        .and(warp::path("configure"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.configure_signer_service.clone(), body)
-        })
-        .boxed();
-
+    let wallet_create = action_route(
+        &["wallet", "create"],
+        auth.clone(),
+        actions.create_wallet.clone(),
+    );
+    let wallet_open = action_route(
+        &["wallet", "open"],
+        auth.clone(),
+        actions.open_wallet.clone(),
+    );
+    let wallet_attach = action_route(
+        &["wallet", "attach"],
+        auth.clone(),
+        actions.attach_node_wallet.clone(),
+    );
+    let rotate_rpc = action_route(
+        &["security", "rotate-rpc-credentials"],
+        auth.clone(),
+        actions.rotate_rpc_credentials.clone(),
+    );
+    let signers_configure = action_route(
+        &["signers", "configure"],
+        auth.clone(),
+        actions.configure_signer_service.clone(),
+    );
     // Role / telemetry / AI-agent actions follow the same dispatch envelope.
-    let roles_configure = warp::path("api")
-        .and(warp::path("roles"))
-        .and(warp::path("configure"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.configure_role.clone(), body)
-        })
-        .boxed();
-
-    let telemetry_configure = warp::path("api")
-        .and(warp::path("telemetry"))
-        .and(warp::path("configure"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.configure_telemetry.clone(), body)
-        })
-        .boxed();
-
-    let ai_agent_diagnose = warp::path("api")
-        .and(warp::path("ai-agent"))
-        .and(warp::path("diagnose"))
-        .and(warp::post())
-        .and(auth.clone())
-        .and(state_filter.clone())
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.diagnose_ai_agent.clone(), body)
-        })
-        .boxed();
-
-    let backup_start = warp::path("api")
-        .and(warp::path("backup"))
-        .and(warp::path("start"))
-        .and(warp::post())
-        .and(auth)
-        .and(state_filter)
-        .and(body_limit())
-        .and(warp::body::bytes())
-        .and_then(|state: Arc<AdminState>, body: warp::hyper::body::Bytes| {
-            dispatch_action(state.sources.actions.start_backup.clone(), body)
-        })
-        .boxed();
+    let roles_configure = action_route(
+        &["roles", "configure"],
+        auth.clone(),
+        actions.configure_role.clone(),
+    );
+    let telemetry_configure = action_route(
+        &["telemetry", "configure"],
+        auth.clone(),
+        actions.configure_telemetry.clone(),
+    );
+    let ai_agent_diagnose = action_route(
+        &["ai-agent", "diagnose"],
+        auth.clone(),
+        actions.diagnose_ai_agent.clone(),
+    );
+    let backup_start = action_route(
+        &["backup", "start"],
+        auth.clone(),
+        actions.start_backup.clone(),
+    );
+    let storage_measure = action_route(
+        &["storage", "measure"],
+        auth.clone(),
+        actions.measure_storage.clone(),
+    );
+    let peers_setban = action_route(
+        &["peers", "setban"],
+        auth.clone(),
+        actions.set_peer_ban.clone(),
+    );
 
     overview
         .or(config)
@@ -443,6 +422,7 @@ fn api_routes(
         .or(monitoring)
         .or(ai_agent)
         .or(backup)
+        .or(storage)
         .or(wallet_create)
         .or(wallet_open)
         .or(wallet_attach)
@@ -452,6 +432,8 @@ fn api_routes(
         .or(telemetry_configure)
         .or(ai_agent_diagnose)
         .or(backup_start)
+        .or(storage_measure)
+        .or(peers_setban)
 }
 
 async fn config_handler(
@@ -462,10 +444,7 @@ async fn config_handler(
     // Second line of defense for GETs without a content-length header and
     // chunked uploads: the buffered body must fit the same cap.
     if body.len() > MAX_BODY_BYTES as usize {
-        return Ok(json_error(
-            warp::http::StatusCode::PAYLOAD_TOO_LARGE,
-            format!("request body exceeds the {MAX_BODY_BYTES} byte console limit"),
-        ));
+        return Ok(body_limit_error());
     }
     if method == warp::http::Method::GET {
         return get_config(state).await;
@@ -529,10 +508,7 @@ fn require_auth(
 
 async fn get_overview(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
     let snapshot = state.sources.snapshot.read().await;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = unix_now();
     let stale = now.saturating_sub(snapshot.updated_at_unix) > SNAPSHOT_STALE_AFTER_SECS;
     let uptime_secs = now.saturating_sub(snapshot.started_at_unix);
     Ok(json_ok(json!({
@@ -566,34 +542,32 @@ async fn put_config(
         &request.changes,
         state.sources.config.validator.as_ref(),
     ) {
-        Ok(report) => Ok(json_ok(serde_json::to_value(report).unwrap_or_default())),
+        Ok(report) => Ok(json_report(&report)),
         Err(message) => Ok(json_error(warp::http::StatusCode::BAD_REQUEST, message)),
     }
 }
 
 async fn get_keys(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    let report = (state.sources.keys)();
-    Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
+    Ok(json_report(&(state.sources.keys)()))
 }
 
 async fn get_signers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    let report = state.sources.signers.clone();
-    Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
+    Ok(json_report(&state.sources.signers))
 }
 
 async fn get_tee(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    let report = state.sources.tee.clone();
-    Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
+    Ok(json_report(&state.sources.tee))
 }
 
 async fn get_peers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
     match state.sources.peers.as_ref() {
         Some(store) => {
-            let peers = store.read().await;
+            let table = store.read().await;
             Ok(json_ok(json!({
                 "available": true,
-                "count": peers.len(),
-                "peers": peers,
+                "count": table.peers.len(),
+                "peers": table.peers,
+                "banned": table.banned,
             })))
         }
         None => Ok(json_error(
@@ -605,10 +579,7 @@ async fn get_peers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp
 
 async fn get_logs(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
     match state.sources.logs.as_ref() {
-        Some(logs) => {
-            let report = logs();
-            Ok(json_ok(serde_json::to_value(&report).unwrap_or_default()))
-        }
+        Some(logs) => Ok(json_report(&logs())),
         None => Ok(json_error(
             warp::http::StatusCode::SERVICE_UNAVAILABLE,
             "log tail is not available on this node".to_string(),
@@ -638,52 +609,38 @@ async fn get_metrics(state: Arc<AdminState>) -> Result<warp::reply::Response, wa
 }
 
 async fn get_roles(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.roles.as_ref() {
-        Some(source) => {
-            let report = source();
-            Ok(json_ok(report))
-        }
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "roles report is not available on this node".to_string(),
-        )),
-    }
+    Ok(optional_report(
+        state.sources.roles.as_ref(),
+        "roles report",
+    ))
 }
 
 async fn get_monitoring(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.monitoring.as_ref() {
-        Some(source) => {
-            let report = source();
-            Ok(json_ok(report))
-        }
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "monitoring report is not available on this node".to_string(),
-        )),
-    }
+    Ok(optional_report(
+        state.sources.monitoring.as_ref(),
+        "monitoring report",
+    ))
 }
 
 async fn get_ai_agent(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.ai_agent.as_ref() {
-        Some(source) => {
-            let report = source();
-            Ok(json_ok(report))
-        }
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "AI agent report is not available on this node".to_string(),
-        )),
-    }
+    Ok(optional_report(
+        state.sources.ai_agent.as_ref(),
+        "AI agent report",
+    ))
 }
 
 async fn get_backup(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.backup.as_ref() {
-        Some(source) => Ok(json_ok(source())),
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "storage backup is not available on this node".to_string(),
-        )),
-    }
+    Ok(optional_report(
+        state.sources.backup.as_ref(),
+        "storage backup",
+    ))
+}
+
+async fn get_storage(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
+    Ok(optional_report(
+        state.sources.storage.as_ref(),
+        "store sizes",
+    ))
 }
 
 /// Runs one operator action: an empty body counts as `{}`; the sync closure
@@ -696,10 +653,7 @@ async fn dispatch_action(
     // Second line of defense for requests without a content-length header
     // and chunked uploads: the buffered body must fit the same cap.
     if body.len() > MAX_BODY_BYTES as usize {
-        return Ok(json_error(
-            warp::http::StatusCode::PAYLOAD_TOO_LARGE,
-            format!("request body exceeds the {MAX_BODY_BYTES} byte console limit"),
-        ));
+        return Ok(body_limit_error());
     }
     let Some(action) = action else {
         return Ok(json_error(
@@ -739,6 +693,23 @@ fn json_ok(value: serde_json::Value) -> warp::reply::Response {
 fn json_error(status: warp::http::StatusCode, message: String) -> warp::reply::Response {
     use warp::reply::Reply;
     warp::reply::with_status(warp::reply::json(&json!({"error": message})), status).into_response()
+}
+
+/// Serves one embedder-supplied JSON report, or 503 when the embedder does
+/// not provide that source (the console never fabricates data).
+fn optional_report(source: Option<&JsonSource>, label: &str) -> warp::reply::Response {
+    match source {
+        Some(source) => json_ok(source()),
+        None => json_error(
+            warp::http::StatusCode::SERVICE_UNAVAILABLE,
+            format!("{label} is not available on this node"),
+        ),
+    }
+}
+
+/// Serializes a typed report into a JSON 200 response.
+fn json_report<T: serde::Serialize>(report: &T) -> warp::reply::Response {
+    json_ok(serde_json::to_value(report).unwrap_or_default())
 }
 
 async fn handle_rejection(
@@ -781,10 +752,7 @@ async fn handle_rejection(
         ));
     }
     if rejection.find::<BodyTooLarge>().is_some() {
-        return Ok(json_error(
-            warp::http::StatusCode::PAYLOAD_TOO_LARGE,
-            format!("request body exceeds the {MAX_BODY_BYTES} byte console limit"),
-        ));
+        return Ok(body_limit_error());
     }
     if let Some(error) = rejection.find::<warp::filters::body::BodyDeserializeError>() {
         return Ok(json_error(

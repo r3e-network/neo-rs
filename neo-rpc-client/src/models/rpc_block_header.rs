@@ -9,13 +9,12 @@
 // Redistribution and use in source and binary forms with or without
 // modifications are permitted.
 
-use super::super::utility::{RpcUtility, object_array, witness_to_json};
+use super::super::utility::RpcUtility;
 use neo_io::Serializable;
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Header as BlockHeader;
-use neo_wallets::helper::Helper as WalletHelper;
 use serde::{Deserialize, Serialize};
 
 /// RPC block header information matching C# `RpcBlockHeader`
@@ -35,78 +34,6 @@ impl RpcBlockHeader {
     /// Creates from JSON
     /// Matches C# `FromJson`
     pub fn from_json(json: &JObject, protocol_settings: &ProtocolSettings) -> Result<Self, String> {
-        let version = json
-            .get("version")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'version' field")? as u32;
-
-        let previous_hash = json
-            .get("previousblockhash")
-            .and_then(neo_json::JToken::as_string)
-            .and_then(|s| UInt256::parse(&s).ok())
-            .ok_or("Missing or invalid 'previousblockhash' field")?;
-
-        let merkle_root = json
-            .get("merkleroot")
-            .and_then(neo_json::JToken::as_string)
-            .and_then(|s| UInt256::parse(&s).ok())
-            .ok_or("Missing or invalid 'merkleroot' field")?;
-
-        let timestamp = json
-            .get("time")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'time' field")? as u64;
-
-        let nonce_str = json
-            .get("nonce")
-            .and_then(neo_json::JToken::as_string)
-            .ok_or("Missing or invalid 'nonce' field")?;
-        let nonce = u64::from_str_radix(nonce_str.trim_start_matches("0x"), 16)
-            .map_err(|_| format!("Invalid nonce value: {nonce_str}"))?;
-
-        let index = json
-            .get("index")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'index' field")? as u32;
-
-        let primary_index = json
-            .get("primary")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'primary' field")? as u8;
-
-        let next_consensus_str = json
-            .get("nextconsensus")
-            .and_then(neo_json::JToken::as_string)
-            .ok_or("Missing or invalid 'nextconsensus' field")?;
-        let next_consensus = RpcUtility::get_script_hash(&next_consensus_str, protocol_settings)
-            .map_err(|err| format!("Invalid next consensus value: {err}"))?;
-
-        let witnesses = json
-            .get("witnesses")
-            .and_then(|v| v.as_array())
-            .ok_or("Missing 'witnesses' array")?;
-        let mut parsed_witnesses = Vec::with_capacity(witnesses.len());
-        for entry in witnesses.iter() {
-            let witness_token = entry.as_ref().ok_or("Invalid witness entry: null value")?;
-            let witness_obj = witness_token
-                .as_object()
-                .ok_or("Invalid witness entry: expected object")?;
-            parsed_witnesses.push(RpcUtility::witness_from_json(witness_obj)?);
-        }
-
-        let mut header = BlockHeader::new();
-        header.set_version(version);
-        header.set_prev_hash(previous_hash);
-        header.set_merkle_root(merkle_root);
-        header.set_timestamp(timestamp);
-        header.set_nonce(nonce);
-        header.set_index(index);
-        header.set_primary_index(primary_index);
-        header.set_next_consensus(next_consensus);
-        if let Some(witness) = parsed_witnesses.into_iter().next() {
-            header.witness = witness;
-        }
-
         let confirmations = json
             .get("confirmations")
             .and_then(neo_json::JToken::as_number)
@@ -118,7 +45,7 @@ impl RpcBlockHeader {
             .and_then(|s| UInt256::parse(&s).ok());
 
         Ok(Self {
-            header,
+            header: RpcUtility::header_from_json(json, protocol_settings)?,
             confirmations,
             next_block_hash,
         })
@@ -135,45 +62,7 @@ impl RpcBlockHeader {
             JToken::String(header.hash().to_string()),
         );
         json.insert("size".to_string(), JToken::Number(header.size() as f64));
-        json.insert(
-            "version".to_string(),
-            JToken::Number(f64::from(header.version())),
-        );
-        json.insert(
-            "previousblockhash".to_string(),
-            JToken::String(header.prev_hash().to_string()),
-        );
-        json.insert(
-            "merkleroot".to_string(),
-            JToken::String(header.merkle_root().to_string()),
-        );
-        json.insert(
-            "time".to_string(),
-            JToken::Number(header.timestamp() as f64),
-        );
-        json.insert(
-            "nonce".to_string(),
-            JToken::String(format!("{:016X}", header.nonce())),
-        );
-        json.insert(
-            "index".to_string(),
-            JToken::Number(f64::from(header.index())),
-        );
-        json.insert(
-            "primary".to_string(),
-            JToken::Number(f64::from(header.primary_index())),
-        );
-        json.insert(
-            "nextconsensus".to_string(),
-            JToken::String(WalletHelper::to_address(
-                header.next_consensus(),
-                protocol_settings.address_version,
-            )),
-        );
-        json.insert(
-            "witnesses".to_string(),
-            object_array(std::slice::from_ref(&header.witness), witness_to_json),
-        );
+        RpcUtility::insert_header_fields(&mut json, header, protocol_settings);
         json.insert(
             "confirmations".to_string(),
             JToken::Number(f64::from(self.confirmations)),
@@ -192,18 +81,18 @@ impl RpcBlockHeader {
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use neo_json::{JArray, JToken};
+    use neo_crypto::Base64;
+    use neo_json::JArray;
 
     fn sample_witness_json(invocation: &[u8], verification: &[u8]) -> JObject {
         let mut obj = JObject::new();
         obj.insert(
             "invocation".to_string(),
-            JToken::String(BASE64.encode(invocation)),
+            JToken::String(Base64::encode(invocation)),
         );
         obj.insert(
             "verification".to_string(),
-            JToken::String(BASE64.encode(verification)),
+            JToken::String(Base64::encode(verification)),
         );
         obj
     }

@@ -8,10 +8,6 @@ use crate::settings::{MAX_ORACLE_RESPONSE_SIZE, OracleServiceSettings};
 use futures::StreamExt;
 use neo_primitives::OracleResponseCode;
 
-/// Maximum time to wait for response headers.
-#[allow(dead_code)]
-const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Maximum number of redirects to follow.
 const MAX_REDIRECTS: u8 = 2;
 

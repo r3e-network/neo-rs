@@ -4,23 +4,16 @@
 
 use super::*;
 use crate::p2p::{
-    BASE_BAN_DURATION, BanList, DEFAULT_REPUTATION_THRESHOLD, InboundRateLimiter, PeerContribution,
-    PeerFault, PeerReputationTracker,
+    BASE_BAN_DURATION, BanEntry, BanList, DEFAULT_REPUTATION_THRESHOLD, InboundRateLimiter,
+    PeerContribution, PeerFault, PeerReputationTracker,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use neo_primitives::time_provider::unix_secs;
 
 #[derive(Debug, Clone)]
 pub(super) struct RemoteActorEntry {
     pub(super) actor: ActorRef,
     pub(super) snapshot: RemoteNodeSnapshot,
     pub(super) version: VersionPayload,
-}
-
-fn current_unix_timestamp() -> u64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs(),
-        Err(error) => error.duration().as_secs(),
-    }
 }
 
 /// Represents the local node in the P2P network (mirrors C# Neo.Network.P2P.LocalNode).
@@ -79,12 +72,10 @@ impl LocalNode {
 
     /// Creates a new local node matching the behaviour of the C# constructor.
     pub fn new(settings: Arc<ProtocolSettings>, port: u16, user_agent: String) -> Self {
-        let mut nonce_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut nonce_bytes);
         Self {
             settings,
             config: RwLock::new(ChannelsConfig::default()),
-            nonce: u32::from_le_bytes(nonce_bytes),
+            nonce: neo_primitives::random::random_u32(),
             user_agent,
             port: RwLock::new(port),
             capabilities: Arc::new(RwLock::new(vec![
@@ -125,7 +116,7 @@ impl LocalNode {
         services: u64,
         last_block_index: u32,
     ) {
-        let timestamp = current_unix_timestamp();
+        let timestamp = unix_secs();
         let listen_tcp_port = listener_tcp_port.unwrap_or_else(|| remote_address.port());
         let remote_ip = Self::normalize_ip(remote_address);
 
@@ -155,7 +146,7 @@ impl LocalNode {
 
     /// Updates the last known block height for the specified peer.
     pub fn update_peer_height(&self, remote_address: &SocketAddr, last_block_index: u32) {
-        let timestamp = current_unix_timestamp();
+        let timestamp = unix_secs();
         if let Some(snapshot) = self.write_peers().get_mut(remote_address) {
             snapshot.touch(last_block_index, timestamp);
         }
@@ -469,7 +460,7 @@ impl LocalNode {
 
     /// Collapses IPv4-mapped IPv6 addresses so one host cannot hold separate
     /// ban and reputation entries per address family.
-    fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
+    pub(super) fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
         match ip {
             IpAddr::V6(v6) => v6.to_ipv4().map_or(ip, IpAddr::V4),
             IpAddr::V4(_) => ip,
@@ -717,6 +708,21 @@ impl LocalNode {
     /// Unbans a peer and returns true if they were banned.
     pub fn unban_peer(&self, ip: &IpAddr) -> bool {
         self.ban_list.write().unban(&Self::normalize_ip_addr(*ip))
+    }
+
+    /// Returns the bans still in force.
+    pub fn banned_entries(&self) -> Vec<BanEntry> {
+        self.ban_list
+            .read()
+            .active_bans()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Replaces the list with bans read back after a restart.
+    pub fn restore_bans(&self, entries: Vec<BanEntry>) {
+        *self.ban_list.write() = BanList::restore(entries);
     }
 
     /// Returns the number of active bans.

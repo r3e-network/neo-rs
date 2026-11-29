@@ -39,18 +39,6 @@ use neo_vm::StackItem;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-impl LedgerContract {
-    /// Dispatches a native method invocation against this contract.
-    pub fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
-    }
-}
-
 impl NativeContract for LedgerContract {
     impl_native_contract!(hash, "LedgerContract", methods);
 

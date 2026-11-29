@@ -1,11 +1,19 @@
 use super::super::super::proto::neofs_v2;
 use super::super::super::{NeoFsAuth, NeoFsRange, OracleNeoFsProtocol};
-use super::super::auth::{build_neofs_meta_header, build_neofs_request_verification_header};
 use super::super::verify::validate_neofs_response;
+use super::shared::build_signed_request_headers;
 use neo_primitives::OracleResponseCode;
 use neo_primitives::UInt256;
 use neo_wallets::KeyPair;
 use tonic::transport::Channel;
+
+/// Maps a NeoFS checksum to the quoted-hash result payload.
+fn checksum_result(bytes: &[u8]) -> (OracleResponseCode, String) {
+    match UInt256::from_bytes(bytes) {
+        Ok(hash) => (OracleResponseCode::Success, format!("\"{hash}\"")),
+        Err(_) => (OracleResponseCode::Error, String::new()),
+    }
+}
 
 impl OracleNeoFsProtocol {
     pub(in super::super::super) async fn fetch_hash_grpc(
@@ -30,17 +38,9 @@ impl OracleNeoFsProtocol {
                 let Some(checksum) = header.payload_hash.as_ref() else {
                     return (OracleResponseCode::Error, String::new());
                 };
-                let hash =
-                    UInt256::from_bytes(&checksum.sum).map_err(|_| OracleResponseCode::Error);
-                match hash {
-                    Ok(hash) => (OracleResponseCode::Success, format!("\"{hash}\"")),
-                    Err(code) => (code, String::new()),
-                }
+                checksum_result(&checksum.sum)
             }
             Some(range) => {
-                let Ok(meta) = build_neofs_meta_header(auth) else {
-                    return (OracleResponseCode::Error, String::new());
-                };
                 let body = neofs_v2::object::get_range_hash_request::Body {
                     address: Some(address.clone()),
                     ranges: vec![neofs_v2::object::Range {
@@ -50,7 +50,7 @@ impl OracleNeoFsProtocol {
                     salt: Vec::new(),
                     r#type: neofs_v2::refs::ChecksumType::Sha256 as i32,
                 };
-                let Ok(verify) = build_neofs_request_verification_header(&body, &meta, oracle_key)
+                let Ok((meta, verify)) = build_signed_request_headers(auth, &body, oracle_key)
                 else {
                     return (OracleResponseCode::Error, String::new());
                 };
@@ -79,12 +79,7 @@ impl OracleNeoFsProtocol {
                 if body.hash_list.is_empty() {
                     return (OracleResponseCode::Error, String::new());
                 }
-                let hash =
-                    UInt256::from_bytes(&body.hash_list[0]).map_err(|_| OracleResponseCode::Error);
-                match hash {
-                    Ok(hash) => (OracleResponseCode::Success, format!("\"{hash}\"")),
-                    Err(code) => (code, String::new()),
-                }
+                checksum_result(&body.hash_list[0])
             }
         }
     }

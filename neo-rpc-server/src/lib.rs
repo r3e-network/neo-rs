@@ -41,6 +41,8 @@ mod rpc_tls;
 mod rpc_transport;
 mod session;
 pub mod smart_contract;
+#[cfg(test)]
+mod test_support;
 pub mod tokens_tracker;
 pub mod ws;
 

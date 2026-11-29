@@ -51,6 +51,8 @@ COPY neo-smart-contract/ neo-smart-contract/
 COPY neo-p2p/ neo-p2p/
 COPY neo-mempool/ neo-mempool/
 COPY neo-state-service/ neo-state-service/
+COPY neo-light-client/ neo-light-client/
+COPY neo-web/ neo-web/
 COPY neo-rpc-client/ neo-rpc-client/
 COPY neo-rpc-server/ neo-rpc-server/
 COPY neo-rpc/ neo-rpc/

@@ -1,5 +1,6 @@
 use super::super::auth::{salt_message_wallet_connect, strip_bearer_prefix};
 use super::super::json::normalize_neofs_hex_header;
+use neo_crypto::Hex;
 
 #[test]
 fn normalize_neofs_hex_header_strips_prefix() {
@@ -33,7 +34,7 @@ fn salt_message_wallet_connect_includes_salt_and_suffix() {
     assert!(message.starts_with(&[0x01, 0x00, 0x01, 0xf0]));
     assert_eq!(&message[message.len() - 2..], [0x00, 0x00]);
 
-    let salt_hex = hex::encode(salt);
+    let salt_hex = Hex::encode(salt);
     let salt_bytes = salt_hex.as_bytes();
     let contains_salt = message
         .windows(salt_bytes.len())

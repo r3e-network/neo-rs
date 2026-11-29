@@ -1,9 +1,10 @@
 use super::resolver::{LedgerWitnessHashResolver, VerifiableExt};
-use neo_native_contracts::{ContractManagement, composition::standard_native_services};
-use neo_primitives::{
-    CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, UInt256,
-    Verifiable,
+use neo_native_contracts::{
+    ContractManagement,
+    composition::standard_native_services,
+    contract_management::{ContractVerifyMethod, VerifyMethodError},
 };
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::{Witness, WitnessData};
 use neo_smart_contract::application_engine::ApplicationEngine;
@@ -62,11 +63,6 @@ pub fn verify_witness<V: VerifiableExt>(
     witness: &Witness,
     max_gas: i64,
 ) -> CoreResult<i64> {
-    if !is_valid_script(witness.invocation_script()) {
-        return Err(CoreError::invalid_operation(
-            "Invalid invocation script".to_string(),
-        ));
-    }
     let cloned_snapshot = Arc::new(snapshot.clone_cache());
     let container_hash = verifiable
         .hash()
@@ -90,29 +86,7 @@ pub fn verify_witness<V: VerifiableExt>(
         standard_native_services(Arc::new(LedgerWitnessHashResolver)),
     )?;
     if witness.verification_script().is_empty() {
-        let mut contract = ContractManagement::get_contract_from_snapshot(snapshot, hash)?
-            .ok_or_else(|| {
-                CoreError::invalid_operation(format!("Contract not found for hash {hash}"))
-            })?;
-        let verify_method = contract
-            .manifest
-            .abi
-            .get_method(
-                ContractBasicMethod::VERIFY,
-                ContractBasicMethod::VERIFY_P_COUNT,
-            )
-            .cloned()
-            .ok_or_else(|| {
-                CoreError::invalid_operation(
-                    "Contract does not have a valid Verify method".to_string(),
-                )
-            })?;
-        if verify_method.return_type != ContractParameterType::Boolean {
-            return Err(CoreError::invalid_operation(
-                "Verify method must return Boolean".to_string(),
-            ));
-        }
-        engine.load_contract_method(contract, verify_method, CallFlags::READ_ONLY)?;
+        load_contract_verification(&mut engine, snapshot, hash)?;
     } else {
         if engine.is_native_contract_hash(hash) {
             return Err(CoreError::invalid_operation(
@@ -122,11 +96,6 @@ pub fn verify_witness<V: VerifiableExt>(
         if *hash != witness.script_hash() {
             return Err(CoreError::invalid_operation(
                 "Witness script hash mismatch".to_string(),
-            ));
-        }
-        if !is_valid_script(witness.verification_script()) {
-            return Err(CoreError::invalid_operation(
-                "Invalid verification script".to_string(),
             ));
         }
         engine.load_script(
@@ -160,12 +129,32 @@ pub fn verify_witness<V: VerifiableExt>(
     Ok(engine.fee_consumed())
 }
 
-fn is_valid_script(script: &[u8]) -> bool {
-    // Preserve the historical permissive helper; strict validation belongs to the typed paths.
-    if script.is_empty() {
-        return true;
-    }
-    true
+/// Loads the contract `verify` target for the empty-verification-script
+/// witness path into the engine.
+///
+/// One owner for the resolution chain (deployed contract, parameterless
+/// `verify` method, `Boolean` return) shared by the ledger verifiers; the
+/// error texts are the C# `VerifyWitnesses` ones.
+pub(super) fn load_contract_verification(
+    engine: &mut ApplicationEngine,
+    snapshot: &PersistenceDataCache,
+    hash: &UInt160,
+) -> CoreResult<()> {
+    let ContractVerifyMethod { contract, method } =
+        ContractManagement::resolve_verify_method(snapshot, hash).map_err(|error| match error {
+            VerifyMethodError::Lookup(error) => error,
+            VerifyMethodError::ContractNotFound(hash) => {
+                CoreError::invalid_operation(format!("Contract not found for hash {hash}"))
+            }
+            VerifyMethodError::NoVerifyMethod(_) => CoreError::invalid_operation(
+                "Contract does not have a valid Verify method".to_string(),
+            ),
+            VerifyMethodError::NotBoolean(_, _) => {
+                CoreError::invalid_operation("Verify method must return Boolean".to_string())
+            }
+        })?;
+    engine.load_contract_method(contract, method, CallFlags::READ_ONLY)?;
+    Ok(())
 }
 
 struct VerifiableHashContainer {

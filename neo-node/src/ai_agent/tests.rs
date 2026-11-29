@@ -1,9 +1,11 @@
 use super::*;
 use neo_ai_agent::{
-    ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ProbeAction, ProbeBudget,
-    ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus, ProbeResultValidator,
-    ProbeTransaction, RunId, TrustedLocalDiagnosticsIdentity,
+    ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ModelProviderSection, ProbeAction,
+    ProbeBudget, ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus,
+    ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,
+    TrustedLocalDiagnosticsIdentity,
 };
+use neo_crypto::Hex;
 use neo_io::BinaryWriter;
 use neo_native_contracts::native::AccountState;
 use neo_native_contracts::native::NativeContract;
@@ -404,7 +406,7 @@ fn successful_probe_controller_result(
     // hex of the unsigned serialization resolves back to the very same
     // on-chain hash.
     let (transaction_hash, transaction_bytes) = seed_verified_transactions(system, seed);
-    let transaction_hash = hex::encode(transaction_hash.to_array());
+    let transaction_hash = Hex::encode(transaction_hash.to_array());
     let now = unix_time_ms().max(2);
     let operation_id = OperationId::new(format!("task36-operation-{seed}")).unwrap();
     let run_id = RunId::new(format!("task36-run-{seed}")).unwrap();
@@ -582,6 +584,8 @@ async fn fair_receiver_alternates_when_both_bounded_queues_stay_busy() {
             .expect("canonical execution queue");
     }
     let restart = Notify::new();
+    // Kept alive so the idle admission-burst arm never reports a closed channel.
+    let (_admission_sender, mut admission_receiver) = mpsc::channel(1);
     let mut prefer_evidence = true;
     let mut observed = Vec::new();
     for _ in 0..4 {
@@ -589,6 +593,7 @@ async fn fair_receiver_alternates_when_both_bounded_queues_stay_busy() {
             &mut evidence_receiver,
             &mut execution_receiver,
             &mut None,
+            &mut admission_receiver,
             &restart,
             prefer_evidence,
         )
@@ -1086,6 +1091,121 @@ async fn trusted_local_observation_can_trigger_controlled_stall_action() {
         event.kind == AuditEventKind::OperationalActionExecuted
             && event.action.as_deref() == Some("IncreaseSampling")
     }));
+    system.shutdown().await.expect("shutdown");
+}
+
+/// Puts the runtime in the same stalled state as the test above: no local
+/// progress for longer than the level-1 threshold, one peer at the local height.
+fn stalled_since_level1(runtime: &AiAgentRuntime, system: &NeoSystem) {
+    runtime.inner.last_progress_unix_ms.store(
+        unix_time_ms().saturating_sub(StallPolicy::default().level1_after_ms + 1),
+        Ordering::Release,
+    );
+    runtime
+        .inner
+        .observed_peer_height
+        .store(u64::from(system.current_block_index()), Ordering::Release);
+    runtime
+        .inner
+        .observed_peer_count
+        .store(1, Ordering::Release);
+    runtime
+        .inner
+        .peer_observed_at_unix_ms
+        .store(unix_time_ms(), Ordering::Release);
+    runtime
+        .inner
+        .peer_observation_available
+        .store(true, Ordering::Release);
+}
+
+fn consensus_snapshot() -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("view".to_string(), json!(1)),
+        ("active_validators".to_string(), json!(1)),
+        ("expected_validators".to_string(), json!(1)),
+    ])
+}
+
+#[tokio::test]
+async fn stall_action_and_worker_inputs_do_not_wait_for_the_model_provider() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
+    let mut config = section("slow-model-stall");
+    // The endpoint accepts the connection but never answers, so every model
+    // call runs into its timeout.
+    let unreachable = TcpListener::bind("127.0.0.1:0").expect("bind silent endpoint");
+    config.model_provider = Some(ModelProviderSection {
+        kind: ProviderKind::Ollama,
+        endpoint: format!(
+            "http://{}/v1/completions",
+            unreachable.local_addr().expect("address")
+        )
+        .parse()
+        .expect("provider endpoint"),
+        model: "silent-model".to_owned(),
+        credential_env: None,
+        limits: RuntimeLimits {
+            request_timeout_ms: 10_000,
+            ..RuntimeLimits::default()
+        },
+    });
+    let runtime =
+        AiAgentRuntime::with_audit(&config, system.clone(), Arc::new(MemoryAuditLog::default()))
+            .expect("runtime");
+    stalled_since_level1(&runtime, &system);
+
+    assert_eq!(
+        runtime.try_export_consensus_snapshot(consensus_snapshot()),
+        EvidenceSubmitResult::Enqueued
+    );
+    // The deterministic sampling action is applied while the model call is
+    // still pending.
+    wait_until(|| runtime.inner.sampling_interval_ms.load(Ordering::Acquire) == 100).await;
+
+    // The worker keeps consuming inputs behind the pending model call.
+    stalled_since_level1(&runtime, &system);
+    assert_eq!(
+        runtime.try_export_consensus_snapshot(consensus_snapshot()),
+        EvidenceSubmitResult::Enqueued
+    );
+    wait_until(|| runtime.inner.analyzed_events.load(Ordering::Relaxed) == 2).await;
+    assert!(
+        runtime
+            .audit_snapshot()
+            .await
+            .iter()
+            .filter(|event| event.kind == AuditEventKind::ModelRequested)
+            .count()
+            <= 1
+    );
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn sampling_interval_returns_to_its_base_once_the_detector_sees_progress() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
+    let runtime = AiAgentRuntime::with_audit(
+        &section("sampling-restore"),
+        system.clone(),
+        Arc::new(MemoryAuditLog::default()),
+    )
+    .expect("runtime");
+    stalled_since_level1(&runtime, &system);
+    assert_eq!(
+        runtime.try_export_consensus_snapshot(consensus_snapshot()),
+        EvidenceSubmitResult::Enqueued
+    );
+    wait_until(|| runtime.inner.sampling_interval_ms.load(Ordering::Acquire) == 100).await;
+
+    runtime
+        .inner
+        .last_progress_unix_ms
+        .store(unix_time_ms(), Ordering::Release);
+    assert_eq!(
+        runtime.try_export_consensus_snapshot(consensus_snapshot()),
+        EvidenceSubmitResult::Enqueued
+    );
+    wait_until(|| runtime.inner.sampling_interval_ms.load(Ordering::Acquire) == 200).await;
     system.shutdown().await.expect("shutdown");
 }
 
@@ -1851,7 +1971,7 @@ async fn restricted_probe_candidate_triggers_probe_job_submission() {
     assert_eq!(job.action, ProbeAction::TransactionPreflight);
     assert_eq!(
         job.transaction.transaction_hash,
-        hex::encode(transaction_hash.to_array())
+        Hex::encode(transaction_hash.to_array())
     );
     assert!(!job.transaction.transaction_bytes.is_empty());
     assert_eq!(

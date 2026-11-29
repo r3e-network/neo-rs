@@ -23,7 +23,6 @@
 //! `multi_sig_redeem_script`, `MAX_VERIFICATION_GAS`, ...) already lives here.
 
 use crate::application_engine::ApplicationEngine;
-use crate::contract_state::ContractState;
 use crate::error::{CoreError, CoreResult};
 use neo_crypto::ECPoint;
 use neo_primitives::UInt160;
@@ -137,11 +136,6 @@ impl Helper {
         ((product + divisor - 1) / divisor) as i64
     }
 
-    /// Checks if a script is a standard contract
-    pub fn is_standard_contract(script: &[u8]) -> bool {
-        Self::is_signature_contract(script) || Self::is_multi_sig_contract(script)
-    }
-
     /// Checks if a script is a signature contract
     pub fn is_signature_contract(script: &[u8]) -> bool {
         if script.len() != 40 {
@@ -165,11 +159,6 @@ impl Helper {
     /// let a malformed key through the `bool` overload.
     pub fn is_multi_sig_contract(script: &[u8]) -> bool {
         Self::parse_multi_sig_contract(script).is_some()
-    }
-
-    /// Gets the script hash from a contract
-    pub fn to_script_hash(contract: &ContractState) -> UInt160 {
-        contract.hash
     }
 
     /// Creates a signature redeem script
@@ -423,20 +412,21 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
 
     // Valid secp256r1 compressed public keys for testing
     fn test_pubkey() -> Vec<u8> {
-        hex::decode("02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70")
+        Hex::try_decode("02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70")
             .expect("valid hex")
     }
 
     fn test_pubkey2() -> Vec<u8> {
-        hex::decode("024c7b7fb6c310fccf1ba33b082519d82964ea93868d676662d4a59ad548df0e7d")
+        Hex::try_decode("024c7b7fb6c310fccf1ba33b082519d82964ea93868d676662d4a59ad548df0e7d")
             .expect("valid hex")
     }
 
     fn test_pubkey3() -> Vec<u8> {
-        hex::decode("02aaec38470f6aad0042c6e877cfd8087d2676b0f516fddd362801b9bd3936399e")
+        Hex::try_decode("02aaec38470f6aad0042c6e877cfd8087d2676b0f516fddd362801b9bd3936399e")
             .expect("valid hex")
     }
 

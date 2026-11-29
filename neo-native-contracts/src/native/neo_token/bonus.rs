@@ -179,6 +179,7 @@ mod tests {
     use neo_smart_contract::application_engine::ApplicationEngine;
     use neo_smart_contract::binary_serializer::BinarySerializer;
     use neo_storage::persistence::PersistenceDataCache;
+    use neo_vm::ExecutionEngineLimits;
     use std::sync::Arc;
 
     use super::super::governance::GAS_PER_BLOCK_MEMO_HITS;

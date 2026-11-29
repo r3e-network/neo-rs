@@ -5,15 +5,14 @@
 //! a future height, differs from the expected hash, or carries an invalid
 //! validator witness.
 
-use neo_crypto::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
+use neo_crypto::mpt_trie::{MemorySnapshot, Trie};
 use neo_primitives::UInt256;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::store::Store;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache};
 use neo_storage::types::StorageKey;
 use neo_wallets::signing::TrustedSignerClient;
-use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,29 +51,7 @@ impl std::error::Error for StateVerificationError {}
 #[must_use]
 pub fn verify_merkle_proof(root: &UInt256, key: &[u8], proof: &[Vec<u8>]) -> bool {
     let proof_set: HashSet<Vec<u8>> = proof.iter().cloned().collect();
-
-    #[derive(Default)]
-    struct ProofStore {
-        data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-    }
-
-    impl MptStoreSnapshot for ProofStore {
-        fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
-            Ok(self.data.lock().get(key).cloned())
-        }
-
-        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
-            self.data.lock().insert(key, value);
-            Ok(())
-        }
-
-        fn delete(&self, key: Vec<u8>) -> MptResult<()> {
-            self.data.lock().remove(&key);
-            Ok(())
-        }
-    }
-
-    Trie::<ProofStore>::verify_proof(*root, key, &proof_set).is_ok()
+    Trie::<MemorySnapshot>::verify_proof(*root, key, &proof_set).is_ok()
 }
 
 /// Read-side abstraction over persisted state roots and their verification

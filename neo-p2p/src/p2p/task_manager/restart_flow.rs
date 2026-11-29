@@ -1,5 +1,4 @@
 use super::TaskManager;
-use super::peer_commands::send_get_data_groups;
 use crate::p2p::payloads::{InventoryType, inv_payload::InvPayload};
 use neo_actors::ActorRef;
 use neo_primitives::UInt256;
@@ -14,22 +13,13 @@ impl TaskManager {
     ) {
         self.with_session_mut(path, move |entry, this| {
             let actor_ref = entry.actor.clone();
-            let mut scheduled = Vec::with_capacity(hashes.len());
-            for &hash in hashes {
-                if this.increment_inv_task(hash) {
-                    entry.session.register_inv_task(hash);
-                    scheduled.push(hash);
-                }
-            }
-
-            if !scheduled.is_empty() {
-                send_get_data_groups(
-                    &actor_ref,
-                    inventory_type,
-                    scheduled,
-                    "failed to restart inventory fetch from peer",
-                );
-            }
+            this.schedule_inv_requests(
+                entry,
+                &actor_ref,
+                hashes,
+                inventory_type,
+                "failed to restart inventory fetch from peer",
+            );
         });
     }
 

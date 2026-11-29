@@ -11,7 +11,7 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Neo N3 blockchain node daemon"
+description = "AI-driven Neo N3 blockchain full node"
 
 [[bin]]
 name = "neo-node"
@@ -51,7 +51,7 @@ neo-actors = { workspace = true }
 neo-consensus = { workspace = true }
 # Task 177: bind directly to neo-smart-contract instead of neo-core::smart_contract re-exports.
 neo-smart-contract = { workspace = true }
-neo-crypto = { path = "../neo-crypto" }
+neo-crypto = { workspace = true }
 neo-vm = { workspace = true }
 # Task 156: bind directly to the canonical foundation crates instead of the
 # neo-core compatibility re-exports (pure `pub use` paths only).
@@ -59,7 +59,7 @@ neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
 neo-io = { workspace = true }
 neo-storage = { workspace = true }
-neo-rpc = { path = "../neo-rpc", features = ["server"] }
+neo-rpc = { workspace = true, features = ["server"] }
 # System runtime (task 157): consumers bind to neo-system, not neo-core::neo_system.
 # The neo-system crate re-exports the identical canonical types (TypeId-preserving).
 # Task 208: enable the state root verification service moved from neo-core.
@@ -75,7 +75,7 @@ neo-state-service = { workspace = true }
 # `RemoteSignerProvider`, so it activates the wallet's `remote` feature
 # explicitly instead of relying on that crate's default.
 neo-wallets = { workspace = true, features = ["remote"] }
-neo-ledger = { path = "../neo-ledger" }
+neo-ledger = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-ai-agent = { workspace = true }
 neo-probe = { workspace = true }
@@ -101,7 +101,7 @@ neo-hsm = { workspace = true, optional = true }
 neo-fs = { workspace = true, optional = true }
 
 # Oracle dependencies
-percent-encoding = "2.3"
+percent-encoding = { workspace = true }
 
 # NGD data-package fast sync: catalog fetch reuses reqwest; these cover the
 # package ZIP extraction and MD5 verification.
@@ -121,12 +121,10 @@ clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml = "0.9"
-sha2.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 toml.workspace = true
 # Comment-preserving profile edits for the admin console's wallet/signer actions.
-toml_edit = "0.22"
-hex.workspace = true
+toml_edit = { workspace = true }
 prometheus = { workspace = true }
 parking_lot = { workspace = true }
 
@@ -141,7 +139,7 @@ parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["process", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
 hyper.workspace = true
-warp = "0.3"
+warp = { workspace = true }
 
 # Logging
 tracing.workspace = true
@@ -155,11 +153,9 @@ thiserror.workspace = true
 # Utilities
 chrono.workspace = true
 sysinfo.workspace = true
-rand = { workspace = true }
 url = { workspace = true }
 num_cpus = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }
-base64 = { workspace = true }
 dashmap = { workspace = true }
 bincode = { workspace = true }
 

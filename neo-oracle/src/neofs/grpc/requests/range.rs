@@ -1,7 +1,6 @@
 use super::super::super::proto::neofs_v2;
 use super::super::super::{NeoFsAuth, NeoFsRange, OracleNeoFsProtocol};
-use super::super::auth::{build_neofs_meta_header, build_neofs_request_verification_header};
-use super::super::verify::validate_neofs_response;
+use super::shared::{build_signed_request_headers, collect_neofs_stream};
 use neo_primitives::OracleResponseCode;
 use neo_wallets::KeyPair;
 use tonic::transport::Channel;
@@ -15,9 +14,6 @@ impl OracleNeoFsProtocol {
         auth: &NeoFsAuth,
         oracle_key: &KeyPair,
     ) -> (OracleResponseCode, String) {
-        let Ok(meta) = build_neofs_meta_header(auth) else {
-            return (OracleResponseCode::Error, String::new());
-        };
         let body = neofs_v2::object::get_range_request::Body {
             address: Some(address.clone()),
             range: Some(neofs_v2::object::Range {
@@ -26,7 +22,7 @@ impl OracleNeoFsProtocol {
             }),
             raw: false,
         };
-        let Ok(verify) = build_neofs_request_verification_header(&body, &meta, oracle_key) else {
+        let Ok((meta, verify)) = build_signed_request_headers(auth, &body, oracle_key) else {
             return (OracleResponseCode::Error, String::new());
         };
         let request = neofs_v2::object::GetRangeRequest {
@@ -43,47 +39,42 @@ impl OracleNeoFsProtocol {
         let mut payload = vec![0u8; total];
         let mut offset = 0usize;
 
-        loop {
-            match stream.message().await {
-                Ok(Some(mut item)) => {
-                    let Some(body) = item.body.take() else {
-                        return (OracleResponseCode::Error, String::new());
-                    };
-                    if validate_neofs_response(
-                        &body,
-                        item.meta_header.as_ref(),
-                        item.verify_header.as_ref(),
-                    )
-                    .is_err()
-                    {
-                        return (OracleResponseCode::Error, String::new());
-                    }
-                    match body.range_part {
-                        Some(neofs_v2::object::get_range_response::body::RangePart::Chunk(
-                            chunk,
-                        )) => {
-                            if offset > total || offset + chunk.len() > total {
-                                return (OracleResponseCode::Error, String::new());
-                            }
-                            payload[offset..offset + chunk.len()].copy_from_slice(&chunk);
-                            offset += chunk.len();
-                        }
-                        Some(neofs_v2::object::get_range_response::body::RangePart::SplitInfo(
-                            _,
-                        )) => {
-                            return (OracleResponseCode::Error, String::new());
-                        }
-                        None => return (OracleResponseCode::Error, String::new()),
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => return (OracleResponseCode::Error, String::new()),
-            }
+        if let Err(code) = collect_neofs_stream!(stream, |body| handle_range_part(
+            body,
+            total,
+            &mut payload,
+            &mut offset,
+        )) {
+            return (code, String::new());
         }
 
         match String::from_utf8(payload) {
             Ok(text) => (OracleResponseCode::Success, text),
             Err(_) => (OracleResponseCode::Error, String::new()),
         }
+    }
+}
+
+/// Consumes one validated GetRange response body into the accumulating
+/// buffer. A chunk may never write past the requested range.
+fn handle_range_part(
+    body: neofs_v2::object::get_range_response::Body,
+    total: usize,
+    payload: &mut [u8],
+    offset: &mut usize,
+) -> Result<(), OracleResponseCode> {
+    match body.range_part {
+        Some(neofs_v2::object::get_range_response::body::RangePart::Chunk(chunk)) => {
+            if *offset > total || *offset + chunk.len() > total {
+                return Err(OracleResponseCode::Error);
+            }
+            payload[*offset..*offset + chunk.len()].copy_from_slice(&chunk);
+            *offset += chunk.len();
+            Ok(())
+        }
+        Some(neofs_v2::object::get_range_response::body::RangePart::SplitInfo(_)) => {
+            Err(OracleResponseCode::Error)
+        }
+        None => Err(OracleResponseCode::Error),
     }
 }

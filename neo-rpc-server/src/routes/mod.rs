@@ -64,11 +64,7 @@ pub fn build_rpc_routes(
     let rate_limiter = if settings.max_requests_per_second > 0 {
         Some(Arc::new(GovernorRateLimiter::new(RateLimitConfig {
             max_rps: settings.max_requests_per_second,
-            burst: if settings.rate_limit_burst == 0 {
-                settings.max_requests_per_second
-            } else {
-                settings.rate_limit_burst
-            },
+            burst: settings.effective_rate_limit_burst(),
         })))
     } else {
         None

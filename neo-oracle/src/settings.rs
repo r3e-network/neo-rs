@@ -118,37 +118,22 @@ impl OracleServiceSettings {
         true
     }
 
-    /// Validates that a response size is within limits.
-    pub fn is_response_size_allowed(&self, size: usize) -> bool {
-        size <= self.max_response_size
-    }
-
     /// Ensures allowed content types are initialized with defaults.
     pub fn normalize(&mut self) {
         if self.allowed_content_types.is_empty() {
             self.allowed_content_types
                 .push("application/json".to_string());
         }
-        if self
-            .neofs_bearer_token
-            .as_ref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            self.neofs_bearer_token = None;
-        }
-        if self
-            .neofs_bearer_signature
-            .as_ref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            self.neofs_bearer_signature = None;
-        }
-        if self
-            .neofs_bearer_signature_key
-            .as_ref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            self.neofs_bearer_signature_key = None;
+        // Blank NeoFS bearer credentials are normalized to `None` so the
+        // pre-provisioned-auth checks treat them as absent.
+        for value in [
+            &mut self.neofs_bearer_token,
+            &mut self.neofs_bearer_signature,
+            &mut self.neofs_bearer_signature_key,
+        ] {
+            if value.as_ref().is_some_and(|token| token.trim().is_empty()) {
+                *value = None;
+            }
         }
         // Ensure max_response_size has a reasonable minimum
         if self.max_response_size == 0 {

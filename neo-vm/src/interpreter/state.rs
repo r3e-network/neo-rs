@@ -3,7 +3,9 @@ mod call_stack;
 mod try_frame;
 mod try_stack;
 
-use super::runtime_types::{StackValue, compound_id, propagate_aliases_from_sources};
+use super::runtime_types::{
+    StackValue, compound_id, propagate_aliases_from_sources, propagate_update,
+};
 pub(super) use call_stack::CallStack;
 pub(super) use try_frame::TryFrame;
 pub(super) use try_stack::TryStack;
@@ -48,7 +50,6 @@ pub fn last_result_limit() -> u32 {
     LAST_RESULT_LIMIT.load(Ordering::Relaxed)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn propagate_active_aliases_into_saved_frame(
     saved_locals: &mut [StackValue],
     saved_args: &mut [StackValue],
@@ -84,6 +85,21 @@ pub(super) fn remember_consumed_mutation(
     } else {
         consumed_mutations.push(updated.clone());
     }
+}
+
+/// Records `updated` as the new content of its collection and rewrites every
+/// alias of that collection in the active state.
+#[inline]
+pub(super) fn commit_collection_update(
+    updated: &StackValue,
+    stack: &mut [StackValue],
+    locals: &mut [StackValue],
+    args: &mut [StackValue],
+    static_fields: &mut [StackValue],
+    consumed_mutations: &mut Vec<StackValue>,
+) -> Result<(), String> {
+    remember_consumed_mutation(consumed_mutations, updated);
+    propagate_update(updated, stack, locals, args, static_fields)
 }
 
 #[inline]

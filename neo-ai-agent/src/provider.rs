@@ -466,22 +466,55 @@ impl ModelProvider for HttpTransport {
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;
         let status = response.status();
+        let body = read_body_limited(response).await;
         if !status.is_success() {
-            let message = response
-                .text()
-                .await
+            let message = body
+                .as_ref()
+                .map(|body| String::from_utf8_lossy(body).into_owned())
                 .unwrap_or_else(|_| "unreadable response".to_owned());
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 message: message.chars().take(512).collect(),
             });
         }
-        let value = response
-            .json::<Value>()
-            .await
+        let value: Value = serde_json::from_slice(&body?)
             .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
         self.parse_response(value)
     }
+}
+
+/// Largest provider response body read into memory, declared or streamed.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Reads a response body of at most [`MAX_RESPONSE_BYTES`] bytes.
+///
+/// The request timeout bounds time, not size: a provider that answers with an
+/// endless body must not be buffered without limit.
+async fn read_body_limited(response: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+    let oversized = || {
+        ProviderError::InvalidResponse(format!(
+            "response body exceeds the {MAX_RESPONSE_BYTES}-byte limit"
+        ))
+    };
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(oversized());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| ProviderError::Transport(error.to_string()))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 macro_rules! http_provider {
@@ -579,6 +612,83 @@ mod tests {
             system_instruction: "diagnose only".to_owned(),
             evidence_json: "{}".to_owned(),
             max_output_tokens: 16,
+        }
+    }
+
+    fn spawn_body_server(status: &str, chunked: bool) -> (Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind body server");
+        let address = listener.local_addr().expect("body server address");
+        let payload = format!(
+            "{}{}",
+            " ".repeat(MAX_RESPONSE_BYTES),
+            r#"{"choices":[{"message":{"content":"{}"}}]}"#
+        );
+        let body = if chunked {
+            let mut body = format!("{:x}\r\n", payload.len());
+            body.push_str(&payload);
+            body.push_str("\r\n0\r\n\r\n");
+            body
+        } else {
+            payload
+        };
+        let status = status.to_owned();
+        let task = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept provider request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set request read timeout");
+            let mut buffer = [0_u8; 4096];
+            while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).expect("read provider request");
+                if count == 0 {
+                    break;
+                }
+            }
+            let framing = if chunked {
+                "Transfer-Encoding: chunked\r\n".to_owned()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{framing}Connection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+        (
+            Url::parse(&format!("http://{address}/v1/complete")).expect("provider URL"),
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_oversized_success_and_error_bodies() {
+        for (status, chunked, expected) in [
+            ("200 OK", false, "success"),
+            ("200 OK", true, "chunked"),
+            ("500 Internal Server Error", false, "error"),
+        ] {
+            let (endpoint, task) = spawn_body_server(status, chunked);
+            let mut config = provider_config(endpoint, "NEO_TEST_BODY_KEY");
+            // A loopback provider needs no credential.
+            config.credential_env = None;
+            let provider = OllamaProvider::new(config).expect("Ollama provider");
+
+            let result = provider.complete(request()).await;
+            match expected {
+                "error" => assert!(
+                    matches!(result, Err(ProviderError::Http { status: 500, .. })),
+                    "{status} chunked={chunked}: {result:?}"
+                ),
+                _ => assert!(
+                    matches!(
+                        result,
+                        Err(ProviderError::InvalidResponse(ref message)) if message.contains("limit")
+                    ),
+                    "{status} chunked={chunked}: {result:?}"
+                ),
+            }
+            task.join().expect("body server task");
         }
     }
 

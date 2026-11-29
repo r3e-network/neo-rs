@@ -70,32 +70,29 @@ pub trait ConsensusSigner: Send + Sync {
     ) -> ConsensusResult<Vec<u8>>;
 }
 
-impl ConsensusSigner for Box<dyn ConsensusSigner> {
-    fn can_sign(&self, script_hash: &UInt160) -> bool {
-        self.as_ref().can_sign(script_hash)
-    }
+/// Lets a smart pointer holding a signer be used as the signer itself.
+macro_rules! forward_signer {
+    ($($wrapper:ty),* $(,)?) => {
+        $(
+            impl ConsensusSigner for $wrapper {
+                fn can_sign(&self, script_hash: &UInt160) -> bool {
+                    self.as_ref().can_sign(script_hash)
+                }
 
-    fn sign(
-        &self,
-        data: &[u8],
-        script_hash: &UInt160,
-        context: &ConsensusSignContext,
-    ) -> ConsensusResult<Vec<u8>> {
-        self.as_ref().sign(data, script_hash, context)
-    }
+                fn sign(
+                    &self,
+                    data: &[u8],
+                    script_hash: &UInt160,
+                    context: &ConsensusSignContext,
+                ) -> ConsensusResult<Vec<u8>> {
+                    self.as_ref().sign(data, script_hash, context)
+                }
+            }
+        )*
+    };
 }
 
-impl ConsensusSigner for std::sync::Arc<dyn ConsensusSigner> {
-    fn can_sign(&self, script_hash: &UInt160) -> bool {
-        self.as_ref().can_sign(script_hash)
-    }
-
-    fn sign(
-        &self,
-        data: &[u8],
-        script_hash: &UInt160,
-        context: &ConsensusSignContext,
-    ) -> ConsensusResult<Vec<u8>> {
-        self.as_ref().sign(data, script_hash, context)
-    }
-}
+forward_signer!(
+    Box<dyn ConsensusSigner>,
+    std::sync::Arc<dyn ConsensusSigner>
+);

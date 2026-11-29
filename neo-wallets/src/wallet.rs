@@ -328,9 +328,7 @@ impl WalletManager {
         password: &str,
         settings: &Arc<ProtocolSettings>,
     ) -> WalletResult<Box<dyn Wallet>> {
-        let factory = self
-            .get_factory(path)
-            .ok_or_else(|| WalletError::Other("No suitable factory found".to_string()))?;
+        let factory = self.factory_for(path)?;
         factory
             .create_wallet(name, path, password, settings)
             .map_err(WalletError::Other)
@@ -347,9 +345,7 @@ impl WalletManager {
         password: &str,
         settings: &Arc<ProtocolSettings>,
     ) -> WalletResult<Box<dyn Wallet>> {
-        let factory = self
-            .get_factory(path)
-            .ok_or_else(|| WalletError::Other("No suitable factory found".to_string()))?;
+        let factory = self.factory_for(path)?;
         factory
             .open_wallet(path, password, settings)
             .map_err(WalletError::Other)
@@ -404,6 +400,13 @@ impl WalletManager {
             .iter()
             .find(|factory| factory.handle(path))
             .map(|factory| &**factory)
+    }
+
+    /// Resolves the factory handling `path`, reporting a missing one with the
+    /// shared "no suitable factory" error of the `WalletManager` entry points.
+    fn factory_for(&self, path: &str) -> WalletResult<&dyn WalletFactory> {
+        self.get_factory(path)
+            .ok_or_else(|| WalletError::Other("No suitable factory found".to_string()))
     }
 }
 

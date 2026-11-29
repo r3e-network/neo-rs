@@ -14,6 +14,7 @@ use super::{
     ngd_network_key, remove_package_files,
 };
 use md5::{Digest, Md5};
+use neo_crypto::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use tempfile::TempDir;
 
@@ -84,7 +85,7 @@ impl TestHttpServer {
 }
 
 fn md5_hex(bytes: &[u8]) -> String {
-    hex::encode(Md5::digest(bytes))
+    Hex::encode(Md5::digest(bytes))
 }
 
 fn sample_catalog() -> NgdCatalog {

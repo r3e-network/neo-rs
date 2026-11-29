@@ -9,7 +9,7 @@
 //!   crate::smart_contract::env_flags                  -> neo_smart_contract::env_flags
 
 use super::*;
-use crate::native::helpers::encode_bigint;
+use crate::native::helpers::{decode_bigint, encode_bigint};
 use crate::native::security_fixes::{
     ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
 };
@@ -268,14 +268,9 @@ impl NeoToken {
     {
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_CANDIDATE);
         let mut candidates = Vec::new();
-        let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
-        let blocked_started = profiling.then(std::time::Instant::now);
-        let policy = PolicyContract::new();
-        let blocked_accounts = policy.blocked_accounts_snapshot(snapshot);
-        let blocked_ms =
-            blocked_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1_000.0);
+        let (blocked_accounts, blocked_ms, scan_started) =
+            PolicyContract::blocked_accounts_profiled(snapshot);
         let has_blocked_accounts = !blocked_accounts.is_empty();
-        let scan_started = profiling.then(std::time::Instant::now);
         let mut scanned_entries = 0usize;
         for (key, item) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
             scanned_entries += 1;
@@ -508,7 +503,7 @@ impl NeoToken {
         }
 
         let from = Self::ft_read_account(&args[0])?;
-        let amount = Self::decode_amount(&args[1]);
+        let amount = decode_bigint(&args[1]);
         let pubkey = self.read_public_key(&args[2])?;
 
         let snapshot = engine.snapshot_cache();
@@ -849,28 +844,16 @@ impl NeoToken {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        let snapshot = engine.snapshot_cache();
-        // Verify committee witness against current committee address.
-        let committee_address =
-            NativeHelpers::committee_address(engine.protocol_settings(), Some(snapshot.as_ref()));
-        if !engine.check_witness_hash(&committee_address)? {
-            return Err(CoreError::native_contract(
-                "setGasPerBlock requires committee witness".to_string(),
-            ));
-        }
-
-        if args.is_empty() {
-            return Err(CoreError::native_contract(
-                "setGasPerBlock expects gasPerBlock argument".to_string(),
-            ));
-        }
-        let gas_per_block = Self::decode_amount(&args[0]);
+        NativeHelpers::require_committee_witness(engine, "setGasPerBlock")?;
+        let gas_per_block =
+            Self::committee_amount_arg(engine, args, "setGasPerBlock", "gasPerBlock")?;
         if gas_per_block.is_negative() || gas_per_block > BigInt::from(10_00000000i64) {
             return Err(CoreError::native_contract(
                 "Invalid gasPerBlock value (must be 0-10 GAS)".to_string(),
             ));
         }
 
+        let snapshot = engine.snapshot_cache();
         let ledger = LedgerContract::new();
         let fallback_index = ledger
             .current_index(snapshot.as_ref())
@@ -895,21 +878,7 @@ impl NeoToken {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        let snapshot = engine.snapshot_cache();
-        let committee_address =
-            NativeHelpers::committee_address(engine.protocol_settings(), Some(snapshot.as_ref()));
-        if !engine.check_witness_hash(&committee_address)? {
-            return Err(CoreError::native_contract(
-                "setRegisterPrice requires committee witness".to_string(),
-            ));
-        }
-
-        if args.is_empty() {
-            return Err(CoreError::native_contract(
-                "setRegisterPrice expects price argument".to_string(),
-            ));
-        }
-        let price = Self::decode_amount(&args[0]);
+        let price = Self::committee_amount_arg(engine, args, "setRegisterPrice", "price")?;
         if price.is_negative() || price.is_zero() {
             return Err(CoreError::native_contract(
                 "Register price must be positive".to_string(),
@@ -922,5 +891,22 @@ impl NeoToken {
             .to_vec();
         engine.put_storage_item(&context, &key, &encode_bigint(&price))?;
         Ok(vec![])
+    }
+
+    /// Checks the committee witness that the setter `method` requires and
+    /// decodes its single amount argument, named `arg` in error messages.
+    fn committee_amount_arg(
+        engine: &ApplicationEngine,
+        args: &[Vec<u8>],
+        method: &str,
+        arg: &str,
+    ) -> CoreResult<BigInt> {
+        NativeHelpers::require_committee_witness(engine, method)?;
+        if args.is_empty() {
+            return Err(CoreError::native_contract(format!(
+                "{method} expects {arg} argument"
+            )));
+        }
+        Ok(decode_bigint(&args[0]))
     }
 }

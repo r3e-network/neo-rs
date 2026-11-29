@@ -11,7 +11,6 @@
 
 use crate::{RpcClient, RpcError, TransactionManager};
 use neo_protocol::payloads::{Signer, Transaction, TransactionAttribute};
-use rand::Rng;
 use std::sync::Arc;
 
 /// Factory for creating `TransactionManager` instances
@@ -78,8 +77,7 @@ impl TransactionManagerFactory {
         let current_height = block_count.saturating_sub(1);
 
         // Generate random nonce
-        let mut rng = rand::thread_rng();
-        let nonce = rng.r#gen::<u32>();
+        let nonce = neo_primitives::random::random_u32();
 
         // Create transaction
         let mut tx = Transaction::new();

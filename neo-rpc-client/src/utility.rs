@@ -46,11 +46,11 @@ pub use witness::{
 #[allow(unused_imports)]
 pub use witness_rule::rule_from_json;
 
-use neo_crypto::{ECCurve, ECPoint};
+use neo_crypto::{ECCurve, ECPoint, Hex};
 use neo_json::{JObject, JToken};
 use neo_ledger::Block;
 use neo_native_contracts::native::NativeRegistry;
-use neo_primitives::{UInt160, UInt256};
+use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Header as BlockHeader;
 use neo_protocol::payloads::Transaction;
@@ -125,7 +125,7 @@ impl RpcUtility {
             }
             64 => {
                 // Hex private key
-                let bytes = hex::decode(key).map_err(|e| e.to_string())?;
+                let bytes = Hex::try_decode(key).map_err(|e| e.to_string())?;
                 KeyPair::from_private_key(&bytes).map_err(|e| e.to_string())
             }
             _ => Err("Invalid key format".to_string()),
@@ -155,8 +155,8 @@ impl RpcUtility {
             }
             66 => {
                 // Public key - Neo N3 uses secp256r1 (NIST P-256) curve
-                let key_bytes =
-                    hex::decode(account).map_err(|err| format!("Invalid public key hex: {err}"))?;
+                let key_bytes = Hex::try_decode(account)
+                    .map_err(|err| format!("Invalid public key hex: {err}"))?;
                 let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, &key_bytes)
                     .map_err(|err| err.to_string())?;
                 let script = Contract::create_signature_redeem_script(point);
@@ -172,80 +172,22 @@ impl RpcUtility {
         tx_json::block_to_json(block, protocol_settings)
     }
 
+    /// Appends the header fields shared by block and block-header JSON
+    /// (`version` through `witnesses`) to `json`.
+    pub fn insert_header_fields(
+        json: &mut JObject,
+        header: &BlockHeader,
+        protocol_settings: &ProtocolSettings,
+    ) {
+        tx_json::insert_header_fields(json, header, protocol_settings);
+    }
+
     /// Parses a block header from JSON
     pub fn header_from_json(
         json: &JObject,
         protocol_settings: &ProtocolSettings,
     ) -> Result<BlockHeader, String> {
-        let version = json
-            .get("version")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'version' field")? as u32;
-
-        let previous_hash = json
-            .get("previousblockhash")
-            .and_then(neo_json::JToken::as_string)
-            .and_then(|value| UInt256::parse(&value).ok())
-            .ok_or("Missing or invalid 'previousblockhash' field")?;
-
-        let merkle_root = json
-            .get("merkleroot")
-            .and_then(neo_json::JToken::as_string)
-            .and_then(|value| UInt256::parse(&value).ok())
-            .ok_or("Missing or invalid 'merkleroot' field")?;
-
-        let timestamp = json
-            .get("time")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'time' field")? as u64;
-
-        let nonce_token = json
-            .get("nonce")
-            .ok_or("Missing 'nonce' field for header parsing")?;
-        let nonce = parse_nonce_token(nonce_token)?;
-
-        let index = json
-            .get("index")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'index' field")? as u32;
-
-        let primary_index = json
-            .get("primary")
-            .and_then(neo_json::JToken::as_number)
-            .ok_or("Missing or invalid 'primary' field")? as u8;
-
-        let next_consensus_text = json
-            .get("nextconsensus")
-            .and_then(neo_json::JToken::as_string)
-            .ok_or("Missing or invalid 'nextconsensus' field")?;
-        let next_consensus = Self::get_script_hash(&next_consensus_text, protocol_settings)
-            .map_err(|err| format!("Invalid 'nextconsensus' field in block header: {err}"))?;
-
-        let witnesses = parse_optional_token_array_strict(
-            json,
-            "witnesses",
-            "Witness entry must be an object",
-            |token| {
-                let obj = token
-                    .as_object()
-                    .ok_or_else(|| "Witness entry must be an object".to_string())?;
-                Self::witness_from_json(obj)
-            },
-        )?;
-
-        let mut header = BlockHeader::new();
-        header.set_version(version);
-        header.set_prev_hash(previous_hash);
-        header.set_merkle_root(merkle_root);
-        header.set_timestamp(timestamp);
-        header.set_nonce(nonce);
-        header.set_index(index);
-        header.set_primary_index(primary_index);
-        header.set_next_consensus(next_consensus);
-        if let Some(witness) = witnesses.into_iter().next() {
-            header.witness = witness;
-        }
-        Ok(header)
+        tx_json::header_from_json(json, protocol_settings)
     }
 
     /// Converts JSON to a block
@@ -254,7 +196,7 @@ impl RpcUtility {
         json: &JObject,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Block, String> {
-        tx_json::block_from_json(json, protocol_settings, Self::header_from_json)
+        tx_json::block_from_json(json, protocol_settings)
     }
 
     /// Converts a transaction to JSON
@@ -282,7 +224,8 @@ impl RpcUtility {
         stack::stack_item_to_json(item)
     }
 
-    /// Converts an RPC stack value using the same integer rules as local VM clients.
+    /// Converts an RPC stack value with the VM integer rules, which bound a
+    /// byte value to 32 bytes.
     pub fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
         stack::stack_value_to_bigint(value)
     }
@@ -350,8 +293,8 @@ pub fn witness_from_json(json: &JObject) -> Result<Witness, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64;
+    use neo_crypto::Base64;
+    use neo_crypto::Hex;
     use neo_io::witness_rule::WitnessCondition;
     use neo_json::JArray;
     use neo_primitives::{ADDRESS_SIZE, UInt256, WitnessScope};
@@ -377,10 +320,10 @@ mod tests {
     #[test]
     fn get_script_hash_accepts_public_key_hex() {
         let keypair = KeyPair::generate().expect("keypair");
-        let pubkey_hex = hex::encode(keypair.compressed_public_key());
+        let pubkey_hex = Hex::encode(keypair.compressed_public_key());
         let expected_point = ECPoint::decode_compressed_with_curve(
             ECCurve::Secp256r1,
-            &hex::decode(&pubkey_hex).unwrap(),
+            &Hex::try_decode(&pubkey_hex).unwrap(),
         )
         .unwrap();
         let expected_script = Contract::create_signature_redeem_script(expected_point);
@@ -400,7 +343,7 @@ mod tests {
         let parsed = RpcUtility::key_pair(wif).expect("wif parse");
         assert_eq!(parsed, expected);
 
-        let hex_key = hex::encode(expected.private_key());
+        let hex_key = Hex::encode(expected.private_key());
         let parsed = RpcUtility::key_pair(&hex_key).expect("hex parse");
         assert_eq!(parsed, expected);
 
@@ -421,7 +364,7 @@ mod tests {
     #[test]
     fn get_script_hash_accepts_hash_and_rejects_invalid() {
         let hash = UInt160::zero();
-        let hash_string = hex::encode(hash.to_array());
+        let hash_string = Hex::encode(hash.to_array());
 
         let parsed =
             RpcUtility::get_script_hash(&hash_string, &ProtocolSettings::default_settings())
@@ -461,11 +404,11 @@ mod tests {
         let mut obj = JObject::new();
         obj.insert(
             "invocation".to_string(),
-            JToken::String(BASE64.encode(&invocation)),
+            JToken::String(Base64::encode(&invocation)),
         );
         obj.insert(
             "verification".to_string(),
-            JToken::String(BASE64.encode(&verification)),
+            JToken::String(Base64::encode(&verification)),
         );
 
         let witness = RpcUtility::witness_from_json(&obj).expect("witness");
@@ -499,7 +442,7 @@ mod tests {
     #[test]
     fn stack_item_parses_bytestring_and_buffer() {
         let bytes = vec![1u8, 2, 3];
-        let encoded = BASE64.encode(&bytes);
+        let encoded = Base64::encode(bytes.as_slice());
 
         let mut bytestring = JObject::new();
         bytestring.insert("type".to_string(), JToken::String("ByteString".to_string()));
@@ -818,7 +761,7 @@ mod tests {
         oracle.insert("code".to_string(), JToken::String("Timeout".to_string()));
         oracle.insert(
             "result".to_string(),
-            JToken::String(BASE64.encode(b"hello")),
+            JToken::String(Base64::encode(b"hello")),
         );
         let oracle_attr = attribute_from_json(&oracle).unwrap();
         assert!(matches!(
@@ -860,7 +803,7 @@ mod tests {
         key.insert("type".to_string(), JToken::String("ByteString".to_string()));
         key.insert(
             "value".to_string(),
-            JToken::String(BASE64.encode("k".as_bytes())),
+            JToken::String(Base64::encode("k".as_bytes())),
         );
 
         let mut value = JObject::new();

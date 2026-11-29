@@ -31,6 +31,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use md5::{Digest, Md5};
+use neo_crypto::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_system::NeoSystem;
 use serde::Deserialize;
@@ -221,7 +222,7 @@ pub(crate) fn apply_fast_sync_import_defaults() {
     // Tokio worker threads are idle at this point, so no concurrent getenv
     // can race with these writes.
     unsafe {
-        if std::env::var_os("NEO_ROCKSDB_BATCH_PROFILE").is_none() {
+        if !neo_primitives::env::is_set("NEO_ROCKSDB_BATCH_PROFILE") {
             std::env::set_var("NEO_ROCKSDB_BATCH_PROFILE", "high_throughput");
             info!(
                 target: "neo::fast_sync",
@@ -230,7 +231,7 @@ pub(crate) fn apply_fast_sync_import_defaults() {
                  (set NEO_ROCKSDB_BATCH_PROFILE to override)"
             );
         }
-        if std::env::var_os("NEO_IMPORT_EMPTY_BATCH_SIZE").is_none() {
+        if !neo_primitives::env::is_set("NEO_IMPORT_EMPTY_BATCH_SIZE") {
             std::env::set_var("NEO_IMPORT_EMPTY_BATCH_SIZE", FAST_SYNC_EMPTY_BATCH_SIZE);
             info!(
                 target: "neo::fast_sync",
@@ -439,7 +440,7 @@ fn file_md5_hex(path: &Path) -> Result<String> {
         hasher.update(&chunk[..read]);
     }
     let digest = hasher.finalize();
-    Ok(hex::encode(digest))
+    Ok(Hex::encode(digest.as_slice()))
 }
 
 #[cfg(test)]

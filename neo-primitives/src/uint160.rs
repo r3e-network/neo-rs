@@ -38,27 +38,60 @@ impl UInt160 {
         Self::from_bytes(&hash160).unwrap_or_default()
     }
 
-    /// Converts this `UInt160` to a Neo address string.
+    /// Converts this `UInt160` to a Neo address string using the default
+    /// address version.
     #[must_use]
     pub fn to_address(&self) -> String {
-        base58_check::encode_address_payload(crate::constants::ADDRESS_VERSION, &self.to_array())
+        self.to_address_with_version(crate::constants::ADDRESS_VERSION)
     }
 
-    /// Parses a Neo address string to a `UInt160`.
+    /// Converts this script hash to a Neo address for `address_version`.
+    ///
+    /// Workspace-wide single owner of address encoding: protocol JSON,
+    /// contract addresses, and wallet helpers all delegate here.
+    #[must_use]
+    pub fn to_address_with_version(&self, address_version: u8) -> String {
+        base58_check::encode_address_payload(address_version, &self.to_array())
+    }
+
+    /// Parses a Neo address string to a `UInt160` using the default address
+    /// version.
     ///
     /// # Errors
     ///
     /// Returns `PrimitiveError::InvalidFormat` if the address is not valid Base58,
     /// has an incorrect length, has an invalid version byte, or has an invalid checksum.
     pub fn from_address(address: &str) -> crate::PrimitiveResult<Self> {
-        let script_hash =
-            base58_check::decode_address_payload(address, crate::constants::ADDRESS_VERSION)
-                .map_err(map_base58_check_address_error)?;
-        Self::from_bytes(&script_hash)
+        Self::from_address_with_version(address, crate::constants::ADDRESS_VERSION)
+            .map_err(map_base58_check_address_error)
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_possible_wrap)]
+    /// Parses a Neo address for `address_version` into a script hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns the raw [`base58_check::AddressDecodeError`] so callers can map it
+    /// into their own error types.
+    pub fn from_address_with_version(
+        address: &str,
+        address_version: u8,
+    ) -> Result<Self, AddressDecodeError> {
+        let script_hash = base58_check::decode_address_payload(address, address_version)?;
+        Self::from_bytes(&script_hash).map_err(|_| AddressDecodeError::InvalidLength {
+            expected: base58_check::ADDRESS_PAYLOAD_SIZE - 1,
+            actual: base58_check::ADDRESS_PAYLOAD_SIZE - 1,
+        })
+    }
+
+    /// Parses a reversed-hex script hash or, failing that, a Neo address for
+    /// `address_version`. Returns `None` when both interpretations fail.
+    #[must_use]
+    pub fn parse_hash_or_address(value: &str, address_version: u8) -> Option<Self> {
+        Self::parse(value)
+            .ok()
+            .or_else(|| Self::from_address_with_version(value, address_version).ok())
+    }
+
     #[must_use]
     /// Returns a 32-bit hash code for this uint (matches C# `UInt160.GetHashCode`).
     pub const fn hash_code(&self) -> i32 {

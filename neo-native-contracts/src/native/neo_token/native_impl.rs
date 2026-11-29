@@ -18,7 +18,7 @@ use neo_smart_contract::error::ToNativeError;
 use neo_smart_contract::impl_native_contract;
 
 impl NativeContract for NeoToken {
-    impl_native_contract!(*NEO_HASH, Self::NAME, methods);
+    impl_native_contract!(*NEO_HASH, Self::NAME, methods, events = event_descriptors);
 
     fn id(&self) -> i32 {
         Self::ID
@@ -38,14 +38,6 @@ impl NativeContract for NeoToken {
 
     fn supported_standards(&self, settings: &ProtocolSettings, block_height: u32) -> Vec<String> {
         Self::supported_standards_metadata(settings, block_height)
-    }
-
-    fn events(
-        &self,
-        settings: &ProtocolSettings,
-        block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors(settings, block_height)
     }
 
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
@@ -114,7 +106,7 @@ impl NativeContract for NeoToken {
 
             // Mainnet genesis OnPersist emits this mint. The recipient is the
             // standby BFT account and the amount is the NEO total supply.
-            self.emit_transfer_event(engine, None, Some(&account), &total_supply)?;
+            self.ft_emit_transfer(engine, None, Some(&account), &total_supply)?;
         }
 
         Ok(())

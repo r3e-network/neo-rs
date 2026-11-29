@@ -26,7 +26,6 @@ use neo_wallets::signing::{
     RemoteSignRequest, RemoteSignResponse, SecurityLevel, SignError, SignErrorCode, SignPayload,
     SignPurpose, SignResult, TcbStatus, VerifiedAttestation, validate_remote_schema,
 };
-use rand::{RngCore, rngs::OsRng};
 use reqwest::{Certificate, Client, Identity, StatusCode, redirect::Policy};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -309,8 +308,7 @@ impl MtlsSignerClient {
 
     /// Builds a fresh attestation challenge exactly like the node client.
     pub fn make_challenge(&self) -> AttestationChallenge {
-        let mut challenge_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut challenge_bytes);
+        let challenge_bytes = neo_primitives::random::random_array::<32>();
         AttestationChallenge {
             schema_version: REMOTE_SIGNER_PROTOCOL_VERSION,
             challenge: challenge_bytes,

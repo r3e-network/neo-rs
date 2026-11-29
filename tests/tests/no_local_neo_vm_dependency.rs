@@ -1617,6 +1617,11 @@ fn token_management_states_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
     let source =
         read_source(workspace.join("neo-native-contracts/src/native/token_management/state.rs"));
+    // Wave 11 moved the shared balance-only AccountState (also persisted by
+    // GasToken) next to the native contracts; its projections count together
+    // with the TokenManagement-local ones.
+    let account_state =
+        read_source(workspace.join("neo-native-contracts/src/native/account_state.rs"));
     let storage =
         read_source(workspace.join("neo-native-contracts/src/native/token_management/storage.rs"));
     let state_section = source.as_str();
@@ -1626,15 +1631,16 @@ fn token_management_states_project_through_neo_vm_rs_stack_value() {
         "TokenManagement state structs should import neo_vm::StackValue directly for \
          native data projection"
     );
+    let combined = format!("{source}{account_state}");
     assert!(
-        source
+        combined
             .matches("pub fn to_stack_value(&self) -> StackValue")
             .count()
             >= 3,
         "TokenState, AccountState, and NFTState should expose direct StackValue projections"
     );
     assert!(
-        source
+        combined
             .matches(
                 "pub fn from_stack_value(&mut self, stack_value: StackValue) -> Result<(), CoreError>"
             )
@@ -3733,7 +3739,7 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
 
     for required in [
         "pub fn create_response_tx(",
-        "let m = n - (n - 1) / 3;",
+        "let m = required_signatures(n);",
         "while use_current_height && valid_until_block <= height",
         "Contract::create_multi_sig_contract(m, oracle_nodes)",
         "get_fixed_script()",

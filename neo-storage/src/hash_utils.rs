@@ -3,8 +3,6 @@
 //! This module provides hash functions matching the C# Neo implementation,
 //! used for computing storage key hash codes.
 
-use rand::RngCore;
-use rand::rngs::OsRng;
 use std::sync::OnceLock;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -79,11 +77,7 @@ const fn mix_final(hash: u32) -> u32 {
 
 fn global_seed() -> u32 {
     static SEED: OnceLock<u32> = OnceLock::new();
-    *SEED.get_or_init(|| {
-        let mut buffer = [0u8; 4];
-        OsRng.fill_bytes(&mut buffer);
-        u32::from_le_bytes(buffer)
-    })
+    *SEED.get_or_init(neo_primitives::random::random_u32)
 }
 
 #[cfg(test)]

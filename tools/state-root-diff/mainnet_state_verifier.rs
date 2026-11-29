@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessExt, System, SystemExt};
 
 use config::{Args, RpcEndpoint};
-use offline::repair_offline_audit;
+use offline::{read_last_audit_record, repair_offline_audit};
 use offline_run::run_offline;
 use profile::{ExecutionStageProfile, MptNodeCacheProfile, ReplayProfile};
 use verify::{validate_audit_resume_mode, validate_identity, verify_range};
@@ -118,6 +118,64 @@ impl ProcessMemoryMonitor {
     }
 }
 
+/// Configures a freshly opened executor with the shared run options and reads
+/// the local height, failing when it already exceeds the requested target.
+fn configure_executor(
+    executor: &NeoExecutor,
+    mode: ExecutionMode,
+    args: &Args,
+    target: u32,
+) -> Result<(Option<ProcessMemoryMonitor>, Option<u32>)> {
+    executor.set_execution_mode(mode);
+    executor.set_execution_profiling(args.profile_execution);
+    executor.set_mpt_node_cache_enabled(!args.disable_mpt_node_cache);
+    if let Some(capacity) = args.mpt_node_cache_capacity {
+        executor.reset_mpt_node_cache_capacity(capacity);
+    }
+    let process_memory = args
+        .profile_execution
+        .then(ProcessMemoryMonitor::new)
+        .transpose()?;
+    let initial_height = executor.height()?;
+    if initial_height.is_some_and(|height| height > target) {
+        bail!("local height {initial_height:?} exceeds requested target {target}");
+    }
+    Ok((process_memory, initial_height))
+}
+
+/// Flushes durable storage when the batch is durable, then the audit writer,
+/// timing both stages into the replay profile.
+fn flush_durable_and_audit(
+    executor: &NeoExecutor,
+    batch_durable: bool,
+    audit: &mut impl Write,
+    profile: &mut ReplayProfile,
+) -> Result<()> {
+    if batch_durable {
+        let stage = Instant::now();
+        let flushed = executor.flush_durable();
+        profile.durable_flush_seconds += stage.elapsed().as_secs_f64();
+        flushed?;
+    }
+    let stage = Instant::now();
+    let flushed = audit.flush();
+    profile.audit_seconds += stage.elapsed().as_secs_f64();
+    flushed.map_err(Into::into)
+}
+
+/// Opens the append-mode audit file, creating parent directories as needed.
+fn open_audit_file(args: &Args) -> Result<File> {
+    if let Some(parent) = args.audit_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&args.audit_path)
+        .with_context(|| format!("failed to open {}", args.audit_path.display()))
+}
+
 #[derive(Debug, Serialize)]
 struct RunSummary {
     network: String,
@@ -198,20 +256,8 @@ async fn main() -> Result<()> {
         &args.data_path,
         args.batch_durable,
     )?;
-    executor.set_execution_mode(args.execution_mode.into());
-    executor.set_execution_profiling(args.profile_execution);
-    executor.set_mpt_node_cache_enabled(!args.disable_mpt_node_cache);
-    if let Some(capacity) = args.mpt_node_cache_capacity {
-        executor.reset_mpt_node_cache_capacity(capacity);
-    }
-    let mut process_memory = args
-        .profile_execution
-        .then(ProcessMemoryMonitor::new)
-        .transpose()?;
-    let initial_height = executor.height()?;
-    if initial_height.is_some_and(|height| height > target) {
-        bail!("local height {initial_height:?} exceeds requested target {target}");
-    }
+    let (mut process_memory, initial_height) =
+        configure_executor(&executor, args.execution_mode.into(), &args, target)?;
     let checkpoint = executor.checkpoint()?;
     if let Some(checkpoint) = checkpoint.as_ref() {
         let (primary, secondary) = tokio::join!(
@@ -233,15 +279,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(parent) = args.audit_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut audit = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&args.audit_path)
-        .with_context(|| format!("failed to open {}", args.audit_path.display()))?;
+    let mut audit = open_audit_file(&args)?;
     validate_audit_resume_mode(
         &mut audit,
         checkpoint.as_ref(),
@@ -448,15 +486,7 @@ fn validate_audit_resume(
     if length == 0 {
         bail!("validator store has a checkpoint but its audit file is empty");
     }
-    let tail_length = length.min(8192);
-    file.seek(SeekFrom::End(-(tail_length as i64)))?;
-    let mut tail = String::new();
-    file.read_to_string(&mut tail)?;
-    let line = tail
-        .lines()
-        .rfind(|line| !line.trim().is_empty())
-        .context("audit file has no final record")?;
-    let record: AuditRecord = serde_json::from_str(line).context("invalid final audit record")?;
+    let record = read_last_audit_record(file)?;
     if record.height != checkpoint.height
         || record.block_hash != checkpoint.block_hash.to_string()
         || record.state_root != checkpoint.state_root.to_string()
@@ -466,7 +496,6 @@ fn validate_audit_resume(
     if record.receipts_verified != verify_receipts {
         bail!("audit receipt-verification scope differs from the requested scope");
     }
-    file.seek(SeekFrom::End(0))?;
     Ok(())
 }
 

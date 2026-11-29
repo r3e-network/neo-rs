@@ -2,15 +2,15 @@ use super::error::{MptError, MptResult};
 use super::node::Node;
 use super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
 use lru::LruCache;
+use neo_io::caching::cache_stats::{CacheCounters, hit_rate_percent};
 use neo_io::{MemoryReader, Serializable};
 use neo_primitives::UINT256_SIZE;
 use neo_primitives::UInt256;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::num::NonZero;
 
@@ -53,8 +53,7 @@ fn key_with_prefix(prefix: u8, hash: &UInt256) -> Vec<u8> {
 pub struct GlobalNodeCache {
     inner: RwLock<LruCache<UInt256, Arc<Node>>>,
     capacity: NonZero<usize>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    counters: CacheCounters,
 }
 
 impl GlobalNodeCache {
@@ -70,8 +69,7 @@ impl GlobalNodeCache {
         Self {
             inner: RwLock::new(LruCache::new(capacity)),
             capacity,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            counters: CacheCounters::new(),
         }
     }
 
@@ -86,10 +84,10 @@ impl GlobalNodeCache {
     pub fn get(&self, key: &UInt256) -> Option<Arc<Node>> {
         let hit = self.inner.read().peek(key).map(Arc::clone);
         let Some(node) = hit else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.counters.record_miss();
             return None;
         };
-        let hits = self.hits.fetch_add(1, Ordering::Relaxed);
+        let hits = self.counters.record_hit();
         // Every sixteenth hit refreshes the entry's LRU position.
         if hits.trailing_zeros() >= 4 {
             let _ = self.inner.write().get(key);
@@ -112,15 +110,12 @@ impl GlobalNodeCache {
     /// The hit rate is expressed as a percentage (0.0 to 100.0).
     #[must_use]
     pub fn stats(&self) -> (u64, u64, f32) {
-        let hits = self.hits.load(Ordering::Relaxed);
-        let misses = self.misses.load(Ordering::Relaxed);
-        let total = hits + misses;
-        let hit_rate = if total > 0 {
-            hits as f32 / total as f32 * 100.0
-        } else {
-            0.0
-        };
-        (hits, misses, hit_rate)
+        let snapshot = self.counters.snapshot();
+        (
+            snapshot.hits,
+            snapshot.misses,
+            hit_rate_percent(snapshot.hits, snapshot.misses) as f32,
+        )
     }
 
     /// Clears all entries from the cache.
@@ -200,6 +195,38 @@ pub trait MptStoreSnapshot: Send + Sync {
     fn delete(&self, key: Vec<u8>) -> MptResult<()>;
 }
 
+/// A mutex-guarded in-memory node store implementing [`MptStoreSnapshot`].
+///
+/// Used wherever an isolated ephemeral node store is needed: proof
+/// verification in this crate and in the state service, plus tests.
+#[derive(Default)]
+pub struct MemorySnapshot {
+    data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl MemorySnapshot {
+    /// Creates an empty snapshot store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl MptStoreSnapshot for MemorySnapshot {
+    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
+        Ok(self.data.lock().get(key).cloned())
+    }
+
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
+        self.data.lock().insert(key, value);
+        Ok(())
+    }
+
+    fn delete(&self, key: Vec<u8>) -> MptResult<()> {
+        self.data.lock().remove(&key);
+        Ok(())
+    }
+}
+
 struct MptTrackable {
     /// Shared with [`GlobalNodeCache`] until a reference-count update detaches it.
     node: Option<Arc<Node>>,
@@ -236,8 +263,7 @@ where
 }
 
 fn fast_full_state_commit_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT").is_none())
+    !neo_primitives::process_switch!("NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT")
 }
 
 impl<S> MptCache<S>
@@ -276,13 +302,21 @@ where
         node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Self {
         Self {
-            store,
-            prefix,
-            entries: HashMap::new(),
-            use_global_cache: false,
             node_cache,
-            full_state: false,
-            profile: None,
+            ..Self::with_global_cache(store, prefix, false)
+        }
+    }
+
+    /// The store-scoped node cache, or else [`GLOBAL_NODE_CACHE`] when the
+    /// cache was set to read through it.
+    fn active_cache(
+        node_cache: Option<&Arc<GlobalNodeCache>>,
+        use_global_cache: bool,
+    ) -> Option<&GlobalNodeCache> {
+        match node_cache {
+            Some(cache) => Some(cache.as_ref()),
+            None if use_global_cache => Some(&GLOBAL_NODE_CACHE),
+            None => None,
         }
     }
 
@@ -419,13 +453,7 @@ where
 
     /// Flushes the pending changes to the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
-        let active_cache: Option<&GlobalNodeCache> = if let Some(ref cache) = self.node_cache {
-            Some(cache.as_ref())
-        } else if self.use_global_cache {
-            Some(&GLOBAL_NODE_CACHE)
-        } else {
-            None
-        };
+        let active_cache = Self::active_cache(self.node_cache.as_ref(), self.use_global_cache);
 
         for (hash, entry) in &self.entries {
             match entry.state {
@@ -499,13 +527,7 @@ where
         match self.entries.entry(*hash) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let active_cache: Option<&GlobalNodeCache> = if let Some(ref cache) = node_cache {
-                    Some(cache.as_ref())
-                } else if use_global_cache {
-                    Some(&GLOBAL_NODE_CACHE)
-                } else {
-                    None
-                };
+                let active_cache = Self::active_cache(node_cache.as_ref(), use_global_cache);
                 let node = Self::load_from_store_snapshot(
                     &store,
                     prefix,
@@ -525,29 +547,14 @@ where
         active_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
     ) -> MptResult<Option<Arc<Node>>> {
-        let Some(cache) = active_cache else {
-            let key = Self::key_for(prefix, hash);
-            let bytes = {
-                let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
-                store.try_get(&key)?
-            };
-            let Some(bytes) = bytes else {
-                return Ok(None);
-            };
-            let node = {
-                let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
-                let mut reader = MemoryReader::new(&bytes);
-                Node::deserialize(&mut reader).map_err(MptError::from)?
-            };
-            node.set_cached_hash(*hash);
-            return Ok(Some(Arc::new(node)));
-        };
-
-        // The store key is built only after a miss. A hit returns the cached
-        // Arc itself; the caller detaches a node when it needs to mutate one.
-        let cached = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
-            cache.get(hash)
+        // A hit returns the cached Arc itself; the caller detaches a node when
+        // it needs to mutate one. The store key is built only after a miss.
+        let cached = match active_cache {
+            Some(cache) => {
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
+                cache.get(hash)
+            }
+            None => None,
         };
         if let Some(cached_arc) = cached {
             return Ok(Some(cached_arc));
@@ -569,7 +576,9 @@ where
         };
         node.set_cached_hash(*hash);
         let node_arc = Arc::new(node);
-        cache.put(*hash, Arc::clone(&node_arc));
+        if let Some(cache) = active_cache {
+            cache.put(*hash, Arc::clone(&node_arc));
+        }
         Ok(Some(node_arc))
     }
 
@@ -613,8 +622,6 @@ mod tests {
         #[test]
         fn test_cache_initialization() {
             let cache = GlobalNodeCache::test_new();
-            assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
-            assert_eq!(cache.misses.load(Ordering::Relaxed), 0);
             let (hits, misses, rate) = cache.stats();
             assert_eq!(hits, 0);
             assert_eq!(misses, 0);

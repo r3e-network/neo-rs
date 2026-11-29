@@ -38,7 +38,6 @@ pub struct MessageHeader {
 // ---------------------------------------------------------------------------
 
 /// Strongly-typed representation of every payload carried by the Neo P2P protocol.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum ProtocolMessage {
     /// Version handshake payload exchanged when a connection is established.

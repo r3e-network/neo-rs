@@ -76,7 +76,7 @@ pub struct Observation {
 }
 
 /// Everything the JSON result and the exit code are derived from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SweepOutcome {
     /// Heights present on both sides and therefore actually compared.
     pub compared: u64,
@@ -151,21 +151,7 @@ pub fn sweep(
         read_options,
     );
 
-    let mut outcome = SweepOutcome {
-        compared: 0,
-        matches: 0,
-        mismatches: 0,
-        missing_local: 0,
-        missing_reference: 0,
-        decode_errors: 0,
-        first_local_height: None,
-        last_local_height: None,
-        first_mismatch: None,
-        first_missing_local: None,
-        first_missing_reference: None,
-        sweep_complete: false,
-        elapsed: Duration::ZERO,
-    };
+    let mut outcome = SweepOutcome::default();
     let mut expected_next = u64::from(config.start);
     let mut stopped_early = false;
 

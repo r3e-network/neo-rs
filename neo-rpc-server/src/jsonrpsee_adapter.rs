@@ -339,11 +339,7 @@ fn build_rate_limiter(config: &RpcServerConfig) -> Option<Arc<GovernorRateLimite
     let connections = u32::try_from(config.max_concurrent_connections)
         .unwrap_or(u32::MAX)
         .max(1);
-    let burst = if config.rate_limit_burst == 0 {
-        config.max_requests_per_second
-    } else {
-        config.rate_limit_burst
-    };
+    let burst = config.effective_rate_limit_burst();
     let limiter = GovernorRateLimiter::new(RateLimitConfig {
         max_rps: config.max_requests_per_second.saturating_mul(connections),
         burst: burst.saturating_mul(connections),

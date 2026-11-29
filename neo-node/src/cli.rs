@@ -4,7 +4,11 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "neo-node", about = "Neo N3 blockchain node daemon", version)]
+#[command(
+    name = "neo-node",
+    about = "AI-driven Neo N3 blockchain full node",
+    version
+)]
 pub struct NodeCli {
     /// Path to the TOML configuration file.
     #[arg(
@@ -271,6 +275,20 @@ pub struct NodeCli {
         conflicts_with = "import_acc"
     )]
     pub backup_dir: Option<PathBuf>,
+
+    /// Print how much every table of the store holds, then exit.
+    ///
+    /// The store is not split into tables on disk, so every live entry is
+    /// streamed once and grouped by its leading key bytes. That reads the
+    /// whole store: seconds on a small node, minutes on a large one.
+    ///
+    /// No node is started: the store is opened read-only, so the report changes
+    /// nothing. It covers the chain store only and needs the RocksDB backend.
+    /// A store that a running node holds can be read this way too, though the
+    /// figures are then taken while the node writes; the admin console reports
+    /// every open store of a running node.
+    #[arg(long, env = "NEO_DB_STAT", conflicts_with = "import_acc")]
+    pub db_stat: bool,
 
     /// Bootstrap the chain from an NGD data package before networking.
     ///

@@ -52,7 +52,7 @@ impl ReadinessStatus {
     ///
     /// An absent service name means "not probed" and counts as ready; an absent
     /// storage flag likewise defaults to ready. `has_named_service` lets the two
-    /// readiness callers (`NeoSystem` and `NeoSystemContext`) supply their own
+    /// readiness callers ([`ReadinessSource`] implementors) supply their own
     /// registry lookup while sharing this composition.
     pub fn with_service_checks(
         self,
@@ -62,6 +62,62 @@ impl ReadinessStatus {
     ) -> Self {
         let rpc_ready = rpc_service_name.is_none_or(has_named_service);
         self.with_services(rpc_ready, storage_ready.unwrap_or(true))
+    }
+}
+
+/// A system view that reports ledger readiness and can probe its service registry.
+///
+/// [`super::core::NeoSystem`] and [`super::NeoSystemContext`] both implement it,
+/// so the optional RPC-service and storage annotations are composed once here.
+pub trait ReadinessSource {
+    /// Ledger-only readiness snapshot.
+    fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus;
+
+    /// Returns whether a service is registered under `name`.
+    fn has_named_service(&self, name: &str) -> bool;
+
+    /// Configured RPC service name for this network.
+    fn rpc_service_name(&self) -> String;
+
+    /// Readiness snapshot annotated with optional service and storage readiness flags.
+    fn readiness_with_services(
+        &self,
+        max_header_lag: Option<u32>,
+        rpc_service_name: Option<&str>,
+        storage_ready: Option<bool>,
+    ) -> ReadinessStatus {
+        self.readiness(max_header_lag).with_service_checks(
+            rpc_service_name,
+            storage_ready,
+            |name| self.has_named_service(name),
+        )
+    }
+
+    /// Convenience wrapper that uses the configured RPC service name for this network.
+    fn readiness_with_defaults(
+        &self,
+        max_header_lag: Option<u32>,
+        storage_ready: Option<bool>,
+    ) -> ReadinessStatus {
+        self.readiness_with_services(
+            max_header_lag,
+            Some(&self.rpc_service_name()),
+            storage_ready,
+        )
+    }
+}
+
+impl ReadinessSource for super::core::NeoSystem {
+    fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus {
+        super::core::NeoSystem::readiness(self, max_header_lag)
+    }
+
+    fn has_named_service(&self, name: &str) -> bool {
+        super::core::NeoSystem::has_named_service(self, name)
+    }
+
+    fn rpc_service_name(&self) -> String {
+        super::core::NeoSystem::rpc_service_name(self)
     }
 }
 
@@ -83,33 +139,6 @@ impl super::core::NeoSystem {
             rpc_ready: true,
             storage_ready: true,
         }
-    }
-
-    /// Readiness snapshot annotated with optional service and storage readiness flags.
-    pub fn readiness_with_services(
-        &self,
-        max_header_lag: Option<u32>,
-        rpc_service_name: Option<&str>,
-        storage_ready: Option<bool>,
-    ) -> ReadinessStatus {
-        self.readiness(max_header_lag).with_service_checks(
-            rpc_service_name,
-            storage_ready,
-            |name| self.has_named_service(name),
-        )
-    }
-
-    /// Convenience wrapper that uses the configured RPC service name for this network.
-    pub fn readiness_with_defaults(
-        &self,
-        max_header_lag: Option<u32>,
-        storage_ready: Option<bool>,
-    ) -> ReadinessStatus {
-        self.readiness_with_services(
-            max_header_lag,
-            Some(&self.rpc_service_name()),
-            storage_ready,
-        )
     }
 
     /// Returns `true` when the node is considered ready (sync within the given lag).

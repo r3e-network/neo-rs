@@ -1,4 +1,5 @@
 use super::*;
+use neo_crypto::Hex;
 impl TeeMempool {
     /// Phase A decrypt stage: resolve every `Encrypted` entry through the
     /// fail-closed [`ContentState`] state machine.
@@ -50,7 +51,7 @@ impl TeeMempool {
                 }
                 Err(error) => {
                     warn!(
-                        tx_hash = %hex::encode(entry.hash),
+                        tx_hash = %Hex::encode(entry.hash),
                         error = %error,
                         "mempool content decryption failed; rejecting entry (fail-closed)"
                     );

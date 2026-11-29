@@ -1,18 +1,9 @@
 //! Simplified JSONPath compatibility tests.
 
-use neo_json::{JPathToken, JToken, OrderedDictionary};
+mod common;
 
-fn make_object(entries: Vec<(String, Option<JToken>)>) -> JToken {
-    let mut dict = OrderedDictionary::new();
-    for (key, value) in entries {
-        dict.insert(key, value);
-    }
-    JToken::from_object(dict)
-}
-
-fn make_array(items: Vec<Option<JToken>>) -> JToken {
-    JToken::from_array(items)
-}
+use common::make_object;
+use neo_json::{JPathToken, JToken};
 
 #[test]
 fn test_json_path_simple_properties() {
@@ -34,7 +25,7 @@ fn test_json_path_simple_properties() {
 
 #[test]
 fn test_json_path_array_index() {
-    let array = make_array(vec![
+    let array = JToken::from_array(vec![
         Some(JToken::String("first".to_string())),
         Some(JToken::String("second".to_string())),
         Some(JToken::Number(42.0)),
@@ -54,7 +45,7 @@ fn test_json_path_array_index() {
 
 #[test]
 fn test_json_path_wildcard() {
-    let array = make_array(vec![
+    let array = JToken::from_array(vec![
         Some(JToken::String("a".to_string())),
         Some(JToken::String("b".to_string())),
         Some(JToken::String("c".to_string())),

@@ -106,9 +106,9 @@ impl PostCaptureServer {
         while guard.is_empty() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for a POST request");
-            let (guard_next, result) = signal.wait_timeout(guard, remaining).expect("wait");
+            // A wake that is not a timeout may still be spurious; the loop re-checks.
+            let (guard_next, _result) = signal.wait_timeout(guard, remaining).expect("wait");
             guard = guard_next;
-            assert!(result.timed_out() || !guard.is_empty());
         }
         guard[0].clone()
     }

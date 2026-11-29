@@ -478,6 +478,7 @@ impl BinarySerializer {
 mod tests {
     use super::*;
     use crate::ExecutionEngineLimits;
+    use neo_crypto::Hex;
 
     #[test]
     fn deserialize_preserves_map_entry_order_for_roundtrip_bytes() {
@@ -594,7 +595,8 @@ mod tests {
         // data = [Integer(0), [BS(""), BS("")], [GAS, GAS], [Int(100M), Int(100M)],
         //        [Integer(0), Integer(1)], Integer(-1)]
         let limits = ExecutionEngineLimits::default();
-        let gas_hash = hex::decode("cf76e28bd0062c4a478ee35561011319f3cfa4d2").expect("gas hash");
+        let gas_hash =
+            Hex::try_decode("cf76e28bd0062c4a478ee35561011319f3cfa4d2").expect("gas hash");
 
         let inner_hashes = StackItem::from_array(vec![
             StackItem::from_byte_string(gas_hash.clone()),

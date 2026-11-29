@@ -10,12 +10,13 @@ use neo_protocol::ProtocolSettings;
 use neo_rpc::application_logs::ApplicationLogsService;
 use neo_rpc::tokens_tracker::{TokensTracker, TokensTrackerService};
 use neo_state_service::StateServiceSettings;
+use neo_storage::persistence::Store;
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_system::oracle_service::OracleService;
 use neo_system::{NeoSystem, StateServiceVerification};
 use neo_wallets::WalletProvider;
 use neo_wallets::signing::TrustedSignerClient;
-use std::{fs, sync::Arc};
+use std::{any::Any, fs, path::Path, sync::Arc};
 use tracing::{info, warn};
 
 pub(crate) fn validate_contract_management_integrity(system: &Arc<NeoSystem>) -> Result<()> {
@@ -103,10 +104,11 @@ pub(crate) fn maybe_enable_dbft_consensus(
         system.clone(),
         settings.clone(),
     ));
-    system
-        .add_service::<DbftConsensusController, _>(Arc::clone(&controller))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register dBFT consensus service")?;
+    add_service::<DbftConsensusController, _>(
+        system,
+        Arc::clone(&controller),
+        "dBFT consensus service",
+    )?;
     system
         .register_wallet_changed_handler(controller as Arc<dyn WalletChangedHandler + Send + Sync>)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -128,6 +130,81 @@ pub(crate) fn maybe_enable_dbft_consensus(
     Ok(())
 }
 
+/// Registers `service` under `T`, reporting a failure as `failed to register {what}`.
+fn add_service<T, S>(system: &Arc<NeoSystem>, service: S, what: &str) -> Result<()>
+where
+    T: Any + Send + Sync + 'static,
+    S: Into<Arc<T>>,
+{
+    system
+        .add_service::<T, _>(service)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .with_context(|| format!("failed to register {what}"))
+}
+
+/// Whether the optional `feature` is configured for the node's network. A
+/// mismatch only disables the feature and is logged.
+fn network_matches(configured: u32, protocol_settings: &ProtocolSettings, feature: &str) -> bool {
+    if configured == protocol_settings.network {
+        return true;
+    }
+    warn!(
+        target: "neo",
+        configured = format_args!("0x{:08x}", configured),
+        expected = format_args!("0x{:08x}", protocol_settings.network),
+        "{} network mismatch; skipping",
+        feature
+    );
+    false
+}
+
+/// Opens the store of `feature` at `store_path`, creating its parent directory.
+fn open_feature_store(
+    system: &Arc<NeoSystem>,
+    store_path: &Path,
+    feature: &str,
+) -> Result<Arc<dyn Store>> {
+    if let Some(parent) = store_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create {} directory {}",
+                feature,
+                parent.display()
+            )
+        })?;
+    }
+    let path = store_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{feature} path is not valid UTF-8"))?;
+    system
+        .store_provider()
+        .get_store(path)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .with_context(|| format!("failed to open {feature} store"))
+}
+
+/// Registers `handler` for both persistence phases of every block: committing
+/// (state still in the cache) and committed.
+fn register_block_persistence_handler<T>(
+    system: &Arc<NeoSystem>,
+    handler: &Arc<T>,
+    feature: &str,
+) -> Result<()>
+where
+    T: CommittingHandler + CommittedHandler + Send + Sync + 'static,
+{
+    system
+        .register_committing_handler(
+            Arc::clone(handler) as Arc<dyn CommittingHandler + Send + Sync>
+        )
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .with_context(|| format!("failed to register {feature} committing handler"))?;
+    system
+        .register_committed_handler(Arc::clone(handler) as Arc<dyn CommittedHandler + Send + Sync>)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .with_context(|| format!("failed to register {feature} committed handler"))
+}
+
 pub(crate) fn maybe_enable_application_logs(
     node_config: &NodeConfig,
     protocol_settings: &ProtocolSettings,
@@ -137,49 +214,20 @@ pub(crate) fn maybe_enable_application_logs(
         return Ok(None);
     };
 
-    if settings.network != protocol_settings.network {
-        warn!(
-            target: "neo",
-            configured = format_args!("0x{:08x}", settings.network),
-            expected = format_args!("0x{:08x}", protocol_settings.network),
-            "ApplicationLogs network mismatch; skipping"
-        );
+    if !network_matches(settings.network, protocol_settings, "ApplicationLogs") {
         return Ok(None);
     }
 
     let store_path = resolve_application_logs_store_path(&settings);
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create ApplicationLogs directory {}",
-                parent.display()
-            )
-        })?;
-    }
-    let path = store_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("ApplicationLogs path is not valid UTF-8"))?;
-    let store = system
-        .store_provider()
-        .get_store(path)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to open ApplicationLogs store")?;
+    let store = open_feature_store(system, &store_path, "ApplicationLogs")?;
 
     let service = Arc::new(ApplicationLogsService::new(settings.clone(), store));
-    system
-        .add_service::<ApplicationLogsService, _>(Arc::clone(&service))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register ApplicationLogs service")?;
-    system
-        .register_committing_handler(
-            Arc::clone(&service) as Arc<dyn CommittingHandler + Send + Sync>
-        )
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register ApplicationLogs committing handler")?;
-    system
-        .register_committed_handler(Arc::clone(&service) as Arc<dyn CommittedHandler + Send + Sync>)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register ApplicationLogs committed handler")?;
+    add_service::<ApplicationLogsService, _>(
+        system,
+        Arc::clone(&service),
+        "ApplicationLogs service",
+    )?;
+    register_block_persistence_handler(system, &service, "ApplicationLogs")?;
 
     info!(
         target: "neo",
@@ -200,55 +248,22 @@ pub(crate) fn maybe_enable_tokens_tracker(
         return Ok(None);
     };
 
-    if settings.network != protocol_settings.network {
-        warn!(
-            target: "neo",
-            configured = format_args!("0x{:08x}", settings.network),
-            expected = format_args!("0x{:08x}", protocol_settings.network),
-            "TokensTracker network mismatch; skipping"
-        );
+    if !network_matches(settings.network, protocol_settings, "TokensTracker") {
         return Ok(None);
     }
 
     let store_path = resolve_tokens_tracker_store_path(&settings);
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create TokensTracker directory {}",
-                parent.display()
-            )
-        })?;
-    }
-    let path = store_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("TokensTracker path is not valid UTF-8"))?;
-    let store = system
-        .store_provider()
-        .get_store(path)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to open TokensTracker store")?;
+    let store = open_feature_store(system, &store_path, "TokensTracker")?;
 
     let tracker = Arc::new(TokensTracker::new(
         settings.clone(),
         store.clone(),
         system.clone(),
     ));
-    system
-        .register_committing_handler(
-            Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>
-        )
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register TokensTracker committing handler")?;
-    system
-        .register_committed_handler(Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register TokensTracker committed handler")?;
+    register_block_persistence_handler(system, &tracker, "TokensTracker")?;
 
     let service = Arc::new(TokensTrackerService::new(settings.clone(), store));
-    system
-        .add_service::<TokensTrackerService, _>(Arc::clone(&service))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register TokensTracker service")?;
+    add_service::<TokensTrackerService, _>(system, Arc::clone(&service), "TokensTracker service")?;
 
     info!(
         target: "neo",
@@ -278,13 +293,7 @@ pub(crate) fn maybe_enable_oracle_service(
         return Ok(None);
     };
 
-    if settings.network != protocol_settings.network {
-        warn!(
-            target: "neo",
-            configured = format_args!("0x{:08x}", settings.network),
-            expected = format_args!("0x{:08x}", protocol_settings.network),
-            "OracleService network mismatch; skipping"
-        );
+    if !network_matches(settings.network, protocol_settings, "OracleService") {
         return Ok(None);
     }
 
@@ -294,10 +303,7 @@ pub(crate) fn maybe_enable_oracle_service(
     );
     service.set_self_ref();
 
-    system
-        .add_service::<OracleService, _>(Arc::clone(&service))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register OracleService")?;
+    add_service::<OracleService, _>(system, Arc::clone(&service), "OracleService")?;
     system
         .register_committing_handler(
             Arc::clone(&service) as Arc<dyn CommittingHandler + Send + Sync>

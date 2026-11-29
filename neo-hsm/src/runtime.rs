@@ -9,7 +9,9 @@
 //! adapters pass [`ConsoleCredentialProvider`] while library consumers inject
 //! their own credential source.
 
-use crate::credentials::{ConsoleCredentialProvider, CredentialProvider};
+#[cfg(test)]
+use crate::credentials::ConsoleCredentialProvider;
+use crate::credentials::CredentialProvider;
 use crate::{HsmConfig, HsmDeviceInfo, HsmDeviceType, HsmError, HsmKeyInfo, HsmSigner};
 use anyhow::{Context, Result, anyhow, bail};
 use std::future::Future;
@@ -151,17 +153,6 @@ pub async fn initialize_with_config(
         active_key,
         address_version,
     })
-}
-
-/// Convenience wrapper for the default interactive (terminal) credentials.
-///
-/// Node CLI adapters may call this; anything that needs a different credential
-/// source should call [`initialize_with_config`] with its own provider.
-pub async fn initialize_with_config_interactive(
-    config: HsmConfig,
-    address_version: u8,
-) -> Result<HsmRuntime> {
-    initialize_with_config(config, address_version, &ConsoleCredentialProvider).await
 }
 
 async fn authenticate(

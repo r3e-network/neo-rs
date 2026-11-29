@@ -149,14 +149,17 @@ impl JumpTable {
     }
 
     /// Registers a handler for an opcode.
+    ///
+    /// The single way to store a handler: the per-family `register_handlers`
+    /// functions and the pre-`HF_Huyao` overrides all go through it.
+    #[inline]
     pub fn register(&mut self, opcode: OpCode, handler: InstructionHandler) {
-        self.set_handler(opcode, handler);
-    }
-
-    /// Gets the handler for an opcode.
-    #[must_use]
-    pub fn get(&self, opcode: OpCode) -> Option<InstructionHandler> {
-        self.get_handler(opcode)
+        let idx = usize::from(opcode.byte());
+        debug_assert!(idx < self.handlers.len());
+        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
+        unsafe {
+            *self.handlers.get_unchecked_mut(idx) = Some(handler);
+        }
     }
 
     /// Gets the handler for an opcode.
@@ -164,10 +167,7 @@ impl JumpTable {
     #[inline(always)]
     #[must_use]
     pub fn get_handler(&self, opcode: OpCode) -> Option<InstructionHandler> {
-        let idx = usize::from(opcode.byte());
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
-        unsafe { *self.handlers.get_unchecked(idx) }
+        self.get_handler_by_u8(opcode.byte())
     }
 
     /// Gets the handler for a raw `u8` opcode value.
@@ -183,24 +183,6 @@ impl JumpTable {
         // SAFETY: opcode_byte is u8 (0..=255) and handlers has exactly 256 entries,
         // so the index is always in bounds.
         unsafe { *self.handlers.get_unchecked(idx) }
-    }
-
-    /// Sets the handler for an opcode.
-    /// This matches the C# implementation's indexer set accessor.
-    #[inline]
-    pub fn set_handler(&mut self, opcode: OpCode, handler: InstructionHandler) {
-        let idx = usize::from(opcode.byte());
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
-        unsafe {
-            *self.handlers.get_unchecked_mut(idx) = Some(handler);
-        }
-    }
-
-    /// Sets the handler for an opcode.
-    /// Alias for `set_handler` for convenience.
-    pub fn set(&mut self, opcode: OpCode, handler: InstructionHandler) {
-        self.set_handler(opcode, handler);
     }
 
     /// Executes an instruction.
@@ -255,59 +237,7 @@ impl JumpTable {
     }
 }
 
-impl std::ops::Index<OpCode> for JumpTable {
-    type Output = InstructionHandler;
-
-    /// # Panics
-    ///
-    /// Panics if no handler is registered for `opcode`. Production code should
-    /// use [`JumpTable::execute`] instead, which returns a `VmResult`.
-    #[inline]
-    fn index(&self, opcode: OpCode) -> &Self::Output {
-        let idx = usize::from(opcode.byte());
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
-        // The Option::expect is acceptable here because Index must return a reference
-        // and cannot return Result; the execute() method is the safe alternative.
-        unsafe {
-            self.handlers
-                .get_unchecked(idx)
-                .as_ref()
-                .expect("No handler registered for opcode; use JumpTable::execute() in production")
-        }
-    }
-}
-
-impl std::ops::IndexMut<OpCode> for JumpTable {
-    #[inline]
-    fn index_mut(&mut self, opcode: OpCode) -> &mut Self::Output {
-        let idx = usize::from(opcode.byte());
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
-        unsafe {
-            if self.handlers.get_unchecked(idx).is_none() {
-                *self.handlers.get_unchecked_mut(idx) = Some(
-                    |_engine: &mut ExecutionEngine, instruction: &Instruction| -> VmResult<()> {
-                        Err(VmError::unsupported_operation(format!(
-                            "Unsupported opcode: {:?}",
-                            instruction.opcode()
-                        )))
-                    },
-                );
-            }
-
-            // SAFETY: The branch above guarantees the slot is now Some, so
-            // this unwrap is infallible.
-            self.handlers
-                .get_unchecked_mut(idx)
-                .as_mut()
-                .expect("slot was just initialised to Some")
-        }
-    }
-}
-
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
     use super::*;
 
@@ -318,7 +248,7 @@ mod tests {
         // Check that all opcodes have handlers
         for opcode in OpCode::ALL {
             assert!(
-                jump_table.get(opcode).is_some(),
+                jump_table.get_handler(opcode).is_some(),
                 "No handler for opcode: {opcode:?}"
             );
         }
@@ -341,30 +271,9 @@ mod tests {
 
         // Check that the handler was registered
         assert_eq!(
-            jump_table.get(OpCode::NOP).ok_or("Index out of bounds")? as *const () as usize,
-            custom_handler as *const () as usize
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_jump_table_index() -> Result<(), Box<dyn std::error::Error>> {
-        let mut jump_table = JumpTable::new();
-
-        // Define a custom handler
-        fn custom_handler(
-            _engine: &mut ExecutionEngine,
-            _instruction: &Instruction,
-        ) -> VmResult<()> {
-            Ok(())
-        }
-
-        // Set the handler using the index operator
-        jump_table[OpCode::NOP] = custom_handler;
-
-        // Check that the handler was set
-        assert_eq!(
-            jump_table.get(OpCode::NOP).ok_or("Index out of bounds")? as *const () as usize,
+            jump_table
+                .get_handler(OpCode::NOP)
+                .ok_or("Index out of bounds")? as *const () as usize,
             custom_handler as *const () as usize
         );
         Ok(())
@@ -378,7 +287,7 @@ mod tests {
         // Check that all opcodes have handlers
         for opcode in OpCode::ALL {
             assert!(
-                jump_table.get(opcode).is_some(),
+                jump_table.get_handler(opcode).is_some(),
                 "No handler for opcode: {opcode:?}"
             );
         }

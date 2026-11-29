@@ -14,14 +14,13 @@
 //! - When the service is missing or not running, submission is rejected with
 //!   an explicit error instead of being silently accepted.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_crypto::ECPoint;
 use neo_system::oracle_service::{OracleService, OracleServiceError};
 use serde_json::{Value, json};
 
 use super::rpc_error::RpcError;
 use super::rpc_exception::RpcException;
-use super::rpc_helpers::internal_error;
+use super::rpc_helpers::{expect_base64_param, internal_error, invalid_params};
 use super::rpc_server::{RpcHandler, RpcServer};
 
 /// Oracle RPC service implementation.
@@ -74,29 +73,21 @@ impl RpcServerOracle {
             })?;
 
         if params.len() < PARAM_COUNT {
-            return Err(RpcException::from(
-                RpcError::invalid_params().with_data(format!(
-                    "{METHOD} expects {PARAM_COUNT} parameters: oracle public key (base64), request id, transaction signature (base64), message signature (base64)"
-                )),
-            ));
+            return Err(invalid_params(format!(
+                "{METHOD} expects {PARAM_COUNT} parameters: oracle public key (base64), request id, transaction signature (base64), message signature (base64)"
+            )));
         }
 
-        let oracle_pub_bytes = decode_base64_param(params, 0, METHOD)?;
-        let oracle_pub = ECPoint::from_bytes(&oracle_pub_bytes).map_err(|err| {
-            RpcException::from(
-                RpcError::invalid_params().with_data(format!("Invalid oracle public key: {err}")),
-            )
-        })?;
+        let oracle_pub_bytes = expect_base64_param(params, 0, METHOD)?;
+        let oracle_pub = ECPoint::from_bytes(&oracle_pub_bytes)
+            .map_err(|err| invalid_params(format!("Invalid oracle public key: {err}")))?;
 
-        let request_id = params[1].as_u64().ok_or_else(|| {
-            RpcException::from(
-                RpcError::invalid_params()
-                    .with_data(format!("{METHOD} expects a numeric request id")),
-            )
-        })?;
+        let request_id = params[1]
+            .as_u64()
+            .ok_or_else(|| invalid_params(format!("{METHOD} expects a numeric request id")))?;
 
-        let tx_sign = decode_base64_param(params, 2, METHOD)?;
-        let msg_sign = decode_base64_param(params, 3, METHOD)?;
+        let tx_sign = expect_base64_param(params, 2, METHOD)?;
+        let msg_sign = expect_base64_param(params, 3, METHOD)?;
 
         // Delegate to the real oracle service path. The service enforces the
         // authorization chain (designated oracle node, pending request,
@@ -107,24 +98,6 @@ impl RpcServerOracle {
 
         Ok(json!({ "accepted": true }))
     }
-}
-
-/// Decodes the base64 string at `params[index]` into raw bytes.
-fn decode_base64_param(
-    params: &[Value],
-    index: usize,
-    method: &str,
-) -> Result<Vec<u8>, RpcException> {
-    let encoded = params[index].as_str().ok_or_else(|| {
-        RpcException::from(RpcError::invalid_params().with_data(format!(
-            "{method} parameter {index} must be a base64 string"
-        )))
-    })?;
-    BASE64_STANDARD.decode(encoded).map_err(|err| {
-        RpcException::from(RpcError::invalid_params().with_data(format!(
-            "{method} parameter {index} is not valid base64: {err}"
-        )))
-    })
 }
 
 /// Maps an oracle service rejection to an explicit RPC error.
@@ -152,24 +125,16 @@ fn rpc_error_for_service_error(err: OracleServiceError) -> RpcError {
 mod tests {
     use super::*;
     use crate::rpc_server_settings::RpcServerConfig;
-    use neo_protocol::ProtocolSettings;
-    use neo_system::NeoSystem;
+    use crate::test_support::{find_handler, test_system};
+    use neo_crypto::Base64;
     use neo_system::oracle_service::OracleServiceSettings;
     use std::sync::Arc;
-
-    fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-        handlers
-            .iter()
-            .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-            .unwrap_or_else(|| panic!("handler {name} not found"))
-    }
 
     /// Builds an RPC server whose system has a registered-but-unstarted oracle
     /// service (an empty store has no designated oracles, so `start` refuses
     /// and the service stays disabled — the strongest fail-closed baseline).
     fn server_with_registered_oracle_service() -> RpcServer {
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let settings = OracleServiceSettings {
             network: system.settings().network,
             ..Default::default()
@@ -194,18 +159,17 @@ mod tests {
             0x45, 0xd8, 0x98, 0xc2, 0x96,
         ];
         [
-            Value::String(BASE64_STANDARD.encode(oracle_pub)),
+            Value::String(Base64::encode(oracle_pub)),
             Value::Number(serde_json::Number::from(1u64)),
-            Value::String(BASE64_STANDARD.encode([0x33u8; 64])),
-            Value::String(BASE64_STANDARD.encode([0x44u8; 64])),
+            Value::String(Base64::encode([0x33u8; 64])),
+            Value::String(Base64::encode([0x44u8; 64])),
         ]
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn submit_oracle_response_fails_closed_without_service() {
         // No oracle service registered: the method must reject, never accept.
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let server = RpcServer::new(system, RpcServerConfig::default());
         let handlers = RpcServerOracle::register_handlers();
         let handler = find_handler(&handlers, "submitoracleresponse");
@@ -263,7 +227,7 @@ mod tests {
 
         let mut params = submission_params();
         // 32 arbitrary bytes are not a valid secp256r1/r1 point.
-        params[0] = Value::String(BASE64_STANDARD.encode([0x21u8; 32]));
+        params[0] = Value::String(Base64::encode([0x21u8; 32]));
         let err = (handler.callback())(&server, &params).expect_err("invalid public key");
         let rpc_error: RpcError = err.into();
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());

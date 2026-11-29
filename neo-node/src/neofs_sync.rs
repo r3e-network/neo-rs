@@ -90,7 +90,7 @@ pub(crate) async fn run_neofs_block_sync(
     // Public archive containers do not constrain the signer identity, so a
     // fresh ephemeral key authenticates every request (NeoFS rejects
     // unsigned requests) without persisting any secret.
-    let signer = NeoFsSigner::new(&rand::random::<[u8; 32]>())
+    let signer = NeoFsSigner::new(&neo_primitives::random::random_array::<32>())
         .context("neofs sync: failed to derive the ephemeral request signer")?;
 
     let definition = pool_attempt(&pool, "container get", |client| {

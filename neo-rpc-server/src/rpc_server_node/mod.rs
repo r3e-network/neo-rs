@@ -2,11 +2,11 @@
 
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
-use crate::rpc_helpers::{expect_base64_param_with_decode_message, internal_error, invalid_params};
+use crate::rpc_helpers::{
+    block_on_rpc, expect_base64_param_with_decode_message, internal_error, invalid_params,
+};
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
-#[cfg(test)]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_io::{MemoryReader, Serializable};
 use neo_ledger::BlockchainCommand;
 use neo_p2p::p2p::local_node::LocalNode;
@@ -16,10 +16,7 @@ use neo_protocol::payloads::{
     transaction::{MAX_TRANSACTION_SIZE, Transaction},
 };
 use serde_json::{Map, Value, json};
-use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::runtime::Handle;
-use tokio::task::block_in_place;
 
 #[cfg(test)]
 mod tests;
@@ -42,28 +39,13 @@ impl RpcServerNode {
     }
 
     fn get_peers(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
-        let system = server.system();
-        let unconnected_endpoints = {
-            let fut = system.unconnected_peers();
-            if let Ok(handle) = Handle::try_current()
-                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-            {
-                block_in_place(|| handle.block_on(fut))
-            } else {
-                std::thread::scope(|s| {
-                    s.spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|err| internal_error(err.to_string()))?;
-                        Ok::<_, RpcException>(runtime.block_on(fut))
-                    })
-                    .join()
-                    .unwrap_or_else(|_| Err(internal_error("RPC worker thread panicked")))
-                })?
-            }
-        }
-        .map_err(|err| internal_error(err.to_string()))?;
+        let unconnected_endpoints = block_on_rpc(async {
+            server
+                .system()
+                .unconnected_peers()
+                .await
+                .map_err(|err| internal_error(err.to_string()))
+        })?;
 
         Self::with_local_node(server, |node| {
             let unconnected: Vec<Value> = unconnected_endpoints
@@ -258,49 +240,15 @@ impl RpcServerNode {
             return Ok(local);
         }
 
-        let fut = system.local_node_state();
-        let result = if let Ok(handle) = Handle::try_current()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            block_in_place(|| handle.block_on(fut))
-        } else {
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|err| internal_error(err.to_string()))?;
-                    Ok::<_, RpcException>(runtime.block_on(fut))
-                })
-                .join()
-                .unwrap_or_else(|_| Err(internal_error("RPC worker thread panicked")))
-            })?
-        };
-        result.map_err(|err| internal_error(err.to_string()))
+        block_on_rpc(async {
+            system
+                .local_node_state()
+                .await
+                .map_err(|err| internal_error(err.to_string()))
+        })
     }
 
     fn format_hardfork(fork: Hardfork) -> String {
         format!("{fork:?}").trim_start_matches("Hf").to_string()
-    }
-
-    #[allow(dead_code)]
-    fn format_endpoint(endpoint: &str) -> Option<Value> {
-        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-            return Some(json!({
-                "address": addr.ip().to_string(),
-                "port": addr.port(),
-            }));
-        }
-
-        if let Some((host, port)) = endpoint.rsplit_once(':')
-            && let Ok(port) = port.parse::<u16>()
-        {
-            return Some(json!({
-                "address": host.to_string(),
-                "port": port,
-            }));
-        }
-
-        None
     }
 }

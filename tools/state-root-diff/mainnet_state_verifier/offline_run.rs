@@ -55,33 +55,13 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         &args.data_path,
         args.batch_durable,
     )?;
-    executor.set_execution_mode(ExecutionMode::Canonical);
-    executor.set_execution_profiling(args.profile_execution);
-    executor.set_mpt_node_cache_enabled(!args.disable_mpt_node_cache);
-    if let Some(capacity) = args.mpt_node_cache_capacity {
-        executor.reset_mpt_node_cache_capacity(capacity);
-    }
-    let mut process_memory = args
-        .profile_execution
-        .then(ProcessMemoryMonitor::new)
-        .transpose()?;
-    let initial_height = executor.height()?;
-    if initial_height.is_some_and(|height| height > target) {
-        bail!("local height {initial_height:?} exceeds requested target {target}");
-    }
+    let (mut process_memory, initial_height) =
+        configure_executor(&executor, ExecutionMode::Canonical, &args, target)?;
     let checkpoint = executor.checkpoint()?;
     if initial_height.is_some() != checkpoint.is_some() {
         bail!("validator height and checkpoint availability disagree");
     }
-    if let Some(parent) = args.audit_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut audit = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&args.audit_path)
-        .with_context(|| format!("failed to open {}", args.audit_path.display()))?;
+    let mut audit = open_audit_file(&args)?;
     validate_audit_resume(&mut audit, checkpoint.as_ref(), false)?;
     if let Some(checkpoint) = checkpoint.as_ref() {
         let record = read_last_audit_record(&mut audit)?;
@@ -185,18 +165,7 @@ fn replay_offline_range(
             executed,
             profile,
         )
-        .and_then(|()| {
-            if batch_durable {
-                let stage = Instant::now();
-                let flushed = executor.flush_durable();
-                profile.durable_flush_seconds += stage.elapsed().as_secs_f64();
-                flushed?;
-            }
-            let stage = Instant::now();
-            let flushed = audit.flush();
-            profile.audit_seconds += stage.elapsed().as_secs_f64();
-            flushed.map_err(Into::into)
-        });
+        .and_then(|()| flush_durable_and_audit(executor, batch_durable, audit, profile));
         result?;
         if let Some(monitor) = process_memory.as_mut() {
             monitor.sample()?;

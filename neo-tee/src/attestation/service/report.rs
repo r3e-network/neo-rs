@@ -1,4 +1,5 @@
 use super::*;
+use neo_primitives::time_provider::unix_secs;
 impl AttestationService {
     /// Generate an attestation report with custom report data
     pub fn generate_report(&self, user_data: &[u8]) -> TeeResult<AttestationReport> {
@@ -27,7 +28,7 @@ impl AttestationService {
     /// Generate a report binding to a specific public key (for key attestation)
     pub fn attest_key(&self, public_key: &[u8]) -> TeeResult<AttestationReport> {
         // Hash the public key to fit in report data
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-key-attestation");
         hasher.update(public_key);
         let hash = hasher.finalize();
@@ -36,10 +37,7 @@ impl AttestationService {
         report_data[..32].copy_from_slice(&hash);
 
         // Include timestamp in second half
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let timestamp = unix_secs();
         report_data[32..40].copy_from_slice(&timestamp.to_le_bytes());
 
         self.generate_report(&report_data)
@@ -55,10 +53,7 @@ impl AttestationService {
         report_data[..32].copy_from_slice(merkle_root);
         report_data[32..40].copy_from_slice(&batch_id.to_le_bytes());
 
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let timestamp = unix_secs();
         report_data[40..48].copy_from_slice(&timestamp.to_le_bytes());
 
         self.generate_report(&report_data)

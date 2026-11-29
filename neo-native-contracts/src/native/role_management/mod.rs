@@ -24,7 +24,6 @@ use neo_protocol::Hardfork;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result, ToNativeError};
 use neo_smart_contract::impl_native_contract;
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_vm::StackItem;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -52,15 +51,6 @@ impl RoleManagement {
             RoleManagement,
             "0x49cf4e5378ffcd4dec034fd98a174c5491e395e2"
         )
-    }
-
-    fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
     }
 
     fn get_designated_by_role(
@@ -96,7 +86,7 @@ impl RoleManagement {
     ) -> Result<Vec<u8>> {
         if !engine
             .check_committee_witness()
-            .map_err(|err| Error::runtime_error(err.to_string()))?
+            .map_err(|err| Error::native_contract(err.to_string()))?
         {
             return Err(Error::invalid_operation(
                 "Committee authorization required".to_string(),
@@ -233,18 +223,10 @@ impl RoleManagement {
 }
 
 impl NativeContract for RoleManagement {
-    impl_native_contract!(hash, "RoleManagement", methods);
+    impl_native_contract!(hash, "RoleManagement", methods, events = event_descriptors);
 
     fn id(&self) -> i32 {
         self.id
-    }
-
-    fn events(
-        &self,
-        settings: &neo_protocol::ProtocolSettings,
-        block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors(settings, block_height)
     }
 
     fn activations(&self) -> Vec<Hardfork> {

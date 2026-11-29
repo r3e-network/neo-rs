@@ -30,11 +30,8 @@ neo-smart-contract = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
-hex = { workspace = true }
 parking_lot = { workspace = true }
-# No matching [workspace.dependencies] entry; kept inline on purpose.
-percent-encoding = "2.3"
-rand = { workspace = true }
+percent-encoding = { workspace = true }
 # The workspace entry carries json/blocking/stream/gzip; this crate only needs
 # json+stream, but features unify workspace-wide so the superset is accepted.
 reqwest = { workspace = true }
@@ -46,19 +43,17 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 # NeoFS gRPC transport (optional, mirrors neo-core's `neofs-grpc` feature gate).
-# No [workspace.dependencies] entries for tonic/prost; kept inline on purpose.
-tonic = { version = "0.13", features = ["transport", "tls-ring", "tls-webpki-roots"], optional = true }
-prost = { version = "0.13", optional = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
 
 [build-dependencies]
 # NOTE: These are only used when the `neofs-grpc` feature is enabled (build.rs
 # checks CARGO_FEATURE_NEOFS_GRPC). Cargo does not support feature-gating
 # build-deps, so they are always compiled.
-tonic-build = "0.13"
-protoc-bin-vendored = "3.0"
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
-bs58 = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [features]

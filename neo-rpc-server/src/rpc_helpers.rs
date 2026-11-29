@@ -4,13 +4,17 @@
 //! to eliminate code duplication.
 
 use neo_io::Serializable;
-use neo_primitives::{UInt160, UInt256};
+use neo_primitives::{CallFlags, UInt160, UInt256};
+use neo_vm::ScriptBuilder;
 use serde_json::Value;
+use std::future::Future;
 use std::str::FromStr;
+
+use neo_actors::block_on_send;
 
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 
 /// Creates an RpcException for invalid parameters.
 #[inline]
@@ -40,18 +44,51 @@ pub fn new_correlation_id() -> String {
 /// matching log record.
 #[inline]
 pub fn internal_error(message: impl ToString) -> RpcException {
-    let detail = message.to_string();
-    let correlation_id = new_correlation_id();
-    tracing::error!(
-        target: "neo::rpc",
-        correlation_id = %correlation_id,
-        detail = %detail,
-        "internal RPC error"
-    );
-    RpcException::from(
-        RpcError::internal_server_error()
-            .with_data(format!("Internal error. Reference: {correlation_id}")),
+    redacted_internal!(
+        "neo::rpc",
+        RpcError::internal_server_error(),
+        "Internal error",
+        message
     )
+}
+
+/// Logs an internal detail that must not reach the client and answers with
+/// `error` carrying `label` plus a correlation identifier instead.
+///
+/// This is the workspace's one redaction path for internal RPC failures:
+/// every domain that reports a narrower code and log target than
+/// [`internal_error`] expands the same code, and `tracing` needs a constant
+/// target, which is why it is a macro rather than a function.
+macro_rules! redacted_internal {
+    ($target:literal, $error:expr, $label:literal, $detail:expr) => {{
+        let correlation_id = $crate::rpc_helpers::new_correlation_id();
+        ::tracing::error!(
+            target: $target,
+            correlation_id = %correlation_id,
+            detail = %$detail.to_string(),
+            concat!($label, " detail withheld from client")
+        );
+        $crate::rpc_exception::RpcException::from(
+            $error.with_data(format!(concat!($label, ". Reference: {}"), correlation_id)),
+        )
+    }};
+}
+pub(crate) use redacted_internal;
+
+/// Resolves `fut` from synchronous RPC code: inside a multi-thread runtime
+/// through `block_in_place`, otherwise on a fresh single-thread runtime. A
+/// panicking worker is reported as an internal error; the future's own error
+/// keeps the mapping its caller gives it.
+pub(crate) fn block_on_rpc<T, E>(
+    fut: impl Future<Output = Result<T, E>> + Send,
+) -> Result<T, RpcException>
+where
+    T: Send,
+    E: Into<RpcException> + Send,
+{
+    block_on_send(fut)
+        .map_err(|error| internal_error(error.to_string()))?
+        .map_err(Into::into)
 }
 
 /// Serializes a Neo wire-compatible payload and encodes it with standard Base64.
@@ -61,6 +98,28 @@ where
     T: Serializable,
 {
     neo_rpc_client::serialization::serializable_to_base64(value).map_err(internal_error)
+}
+
+/// Emits the tail of a `System.Contract.Call` invocation: the call flags, the
+/// method name, the target contract and the syscall itself.
+///
+/// The caller places the argument array on the stack first; every RPC path
+/// that builds a contract call shares this tail, so the wire shape has one
+/// owner. Fails only when the syscall cannot be encoded.
+pub fn emit_contract_invocation(
+    builder: &mut ScriptBuilder,
+    contract: &UInt160,
+    method: &str,
+    flags: CallFlags,
+) -> Result<(), String> {
+    builder.emit_push_int(i64::from(flags.bits()));
+    builder.emit_push(method.as_bytes());
+    let hash_bytes = contract.to_bytes();
+    builder.emit_push(&hash_bytes);
+    builder
+        .emit_syscall("System.Contract.Call")
+        .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 /// Extracts a string parameter from JSON-RPC params.
@@ -124,9 +183,7 @@ pub fn decode_base64_text(
     text: &str,
     error_message: impl Into<String>,
 ) -> Result<Vec<u8>, RpcException> {
-    BASE64_STANDARD
-        .decode(text)
-        .map_err(|_| invalid_params(error_message.into()))
+    Base64::try_decode(text).map_err(|_| invalid_params(error_message.into()))
 }
 
 /// Decodes a trimmed base64 string with a custom RPC error message.
@@ -185,6 +242,18 @@ pub fn parse_uint256(
         .map_err(|err| invalid_params(format!("invalid UInt256 '{text}': {err}")))
 }
 
+/// Parses a hex-only UInt256 parameter; a value that is not a hash reports
+/// the offending text.
+#[inline]
+pub fn expect_hex_hash_param(
+    params: &[Value],
+    index: usize,
+    method: &str,
+) -> Result<UInt256, RpcException> {
+    let text = expect_string_param(params, index, method)?;
+    UInt256::from_str(&text).map_err(|err| invalid_params(format!("invalid hash '{text}': {err}")))
+}
+
 /// Parses a hash (UInt256) parameter, accepting both hex and base64.
 #[inline]
 pub fn expect_hash_param(
@@ -196,9 +265,7 @@ pub fn expect_hash_param(
     // Try hex first, then base64
     UInt256::from_str(&text)
         .or_else(|_| {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            STANDARD
-                .decode(&text)
+            Base64::try_decode(&text)
                 .ok()
                 .and_then(|bytes| UInt256::from_bytes(&bytes).ok())
                 .ok_or(())

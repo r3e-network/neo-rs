@@ -1,18 +1,8 @@
 //! I/O Module C# Compatibility Test Suite
 //!
-//! This module contains comprehensive tests that ensure full compatibility
-//! with C# Neo's I/O functionality including BinaryReader, BinaryWriter,
-//! and ISerializable implementations.
-
-mod binary_reader_tests;
-mod binary_writer_tests;
-mod memory_reader_tests;
-mod serialization_tests;
-mod simple_io_tests;
-
-// Disabled tests that don't match current API
-mod caching_tests;
-// mod io_helper_tests;
+//! Whole-object serialization workflows modelled on C# Neo's transaction and
+//! block layouts. The per-type suites (`binary_reader_tests.rs`, ...) are
+//! integration test binaries of their own and are not re-declared here.
 
 mod integration_tests {
     use neo_io::{BinaryWriter, MemoryReader, Serializable};

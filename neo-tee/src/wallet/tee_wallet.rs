@@ -3,7 +3,8 @@
 use crate::enclave::TeeEnclave;
 use crate::error::{TeeError, TeeResult};
 use crate::wallet::SealedKey;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_crypto::{Crypto, Hex, Secp256r1Crypto};
+use neo_primitives::time_provider::unix_secs;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +26,8 @@ pub struct TeeWallet {
     default_account: RwLock<Option<[u8; 20]>>,
     /// Whether wallet is locked
     locked: RwLock<bool>,
+    /// Creation time recorded by `create`; later saves keep it
+    created_at: u64,
 }
 
 /// Wallet metadata stored on disk
@@ -54,6 +57,7 @@ impl TeeWallet {
             keys: RwLock::new(HashMap::new()),
             default_account: RwLock::new(None),
             locked: RwLock::new(false),
+            created_at: unix_secs(),
         };
 
         wallet.save_metadata()?;
@@ -108,6 +112,7 @@ impl TeeWallet {
             keys: RwLock::new(keys),
             default_account: RwLock::new(default_account),
             locked: RwLock::new(false),
+            created_at: metadata.created_at,
         })
     }
 
@@ -162,7 +167,7 @@ impl TeeWallet {
         )?;
 
         // Save key to file
-        let key_filename = format!("key_{}.json", hex::encode(&script_hash[..8]));
+        let key_filename = format!("key_{}.json", Hex::encode(&script_hash[..8]));
         let key_path = self.path.join(&key_filename);
         sealed_key.save_to_file(&key_path)?;
 
@@ -201,7 +206,7 @@ impl TeeWallet {
             SealedKey::seal(&self.enclave, private_key, &public_key, &script_hash, label)?;
 
         // Save key to file
-        let key_filename = format!("key_{}.json", hex::encode(&script_hash[..8]));
+        let key_filename = format!("key_{}.json", Hex::encode(&script_hash[..8]));
         let key_path = self.path.join(&key_filename);
         sealed_key.save_to_file(&key_path)?;
 
@@ -234,7 +239,7 @@ impl TeeWallet {
     /// Set the default account
     pub fn set_default_account(&self, script_hash: &[u8; 20]) -> TeeResult<()> {
         if !self.keys.read().contains_key(script_hash) {
-            return Err(TeeError::KeyNotFound(hex::encode(script_hash)));
+            return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
         }
         *self.default_account.write() = Some(*script_hash);
         self.save_metadata()?;
@@ -252,7 +257,7 @@ impl TeeWallet {
             .read()
             .get(script_hash)
             .cloned()
-            .ok_or_else(|| TeeError::KeyNotFound(hex::encode(script_hash)))?;
+            .ok_or_else(|| TeeError::KeyNotFound(Hex::encode(script_hash)))?;
 
         // Unseal the private key inside TEE
         let private_key = sealed_key.unseal(&self.enclave)?;
@@ -270,11 +275,11 @@ impl TeeWallet {
 
         let removed = self.keys.write().remove(script_hash);
         if removed.is_none() {
-            return Err(TeeError::KeyNotFound(hex::encode(script_hash)));
+            return Err(TeeError::KeyNotFound(Hex::encode(script_hash)));
         }
 
         // Delete key file
-        let key_filename = format!("key_{}.json", hex::encode(&script_hash[..8]));
+        let key_filename = format!("key_{}.json", Hex::encode(&script_hash[..8]));
         let key_path = self.path.join(&key_filename);
         if key_path.exists() {
             std::fs::remove_file(&key_path)?;
@@ -286,7 +291,7 @@ impl TeeWallet {
         }
 
         self.save_metadata()?;
-        info!("Deleted key from TEE wallet: {}", hex::encode(script_hash));
+        info!("Deleted key from TEE wallet: {}", Hex::encode(script_hash));
         Ok(())
     }
 
@@ -295,17 +300,14 @@ impl TeeWallet {
             .keys
             .read()
             .keys()
-            .map(|hash| format!("key_{}.json", hex::encode(&hash[..8])))
+            .map(|hash| format!("key_{}.json", Hex::encode(&hash[..8])))
             .collect();
 
         let metadata = WalletMetadata {
             name: self.name.clone(),
             version: "1.0.0".to_string(),
             default_account: self.default_account().map(|k| k.address()),
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            created_at: self.created_at,
             keys,
         };
 
@@ -410,5 +412,25 @@ mod tests {
         let signature = wallet.sign(&key.script_hash, data).unwrap();
 
         assert!(!signature.is_empty());
+    }
+
+    #[test]
+    fn test_created_at_survives_later_saves() {
+        let (temp, enclave) = setup_enclave();
+        let wallet_path = temp.path().join("wallet");
+        let metadata_path = wallet_path.join("wallet.json");
+        TeeWallet::create(Arc::clone(&enclave), "test-wallet", &wallet_path).unwrap();
+        // A creation time no clock can produce during the test.
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        metadata["created_at"] = serde_json::json!(1_000);
+        std::fs::write(&metadata_path, metadata.to_string()).unwrap();
+
+        let wallet = TeeWallet::open(enclave, &wallet_path).unwrap();
+        wallet.create_key(None).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        assert_eq!(saved["created_at"], serde_json::json!(1_000));
     }
 }

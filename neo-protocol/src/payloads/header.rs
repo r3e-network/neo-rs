@@ -1,9 +1,9 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
+use super::{cached_sha256, codec_hash, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_crypto::Crypto;
 use neo_io::IoResult;
-use neo_primitives::error::{PrimitiveError, PrimitiveResult};
+use neo_primitives::PrimitiveResult;
 use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 mod serialization;
@@ -121,11 +121,7 @@ impl Header {
     }
     /// Gets the cached single-SHA256 hash.
     pub fn try_hash(&mut self) -> IoResult<UInt256> {
-        if let Some(hash) = self._hash {
-            return Ok(hash);
-        }
-        let hash_data = self.try_get_hash_data()?;
-        let hash = UInt256::from(Crypto::sha256(&hash_data));
+        let hash = cached_sha256(self._hash, || self.try_get_hash_data())?;
         self._hash = Some(hash);
         Ok(hash)
     }
@@ -140,9 +136,7 @@ impl neo_primitives::Verifiable for Header {
         true
     }
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        self.clone()
-            .try_hash()
-            .map_err(|e| PrimitiveError::invalid_data(format!("Codec error: {e}")))
+        codec_hash(self.clone().try_hash())
     }
     fn hash_data(&self) -> Vec<u8> {
         Header::hash_data(self)
@@ -167,18 +161,10 @@ impl neo_primitives::SerializablePayload for Header {
         1
     }
     fn invocation_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            self.witness.invocation_script()
-        } else {
-            &[]
-        }
+        single_witness_script(&self.witness, index, Witness::invocation_script)
     }
     fn verification_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            self.witness.verification_script()
-        } else {
-            &[]
-        }
+        single_witness_script(&self.witness, index, Witness::verification_script)
     }
 }
 

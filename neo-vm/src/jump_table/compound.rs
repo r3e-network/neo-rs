@@ -156,6 +156,26 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
     ];
 }
 
+/// The byte a `SETITEM` value denotes, or the C# fault for a non-byte value.
+fn set_item_byte(value: &StackItem, opcode: OpCode) -> VmResult<u8> {
+    let not_primitive = || {
+        VmError::invalid_operation_msg(format!(
+            "Only primitive type values can be set in Buffer in {opcode:?}."
+        ))
+    };
+    let byte = value
+        .as_integer()
+        .map_err(|_| not_primitive())?
+        .to_i32()
+        .ok_or_else(not_primitive)?;
+    if !(i32::from(i8::MIN)..=i32::from(u8::MAX)).contains(&byte) {
+        return Err(VmError::invalid_operation_msg(format!(
+            "Overflow in {opcode:?}, {byte} is not a byte type."
+        )));
+    }
+    Ok(byte as u8)
+}
+
 /// Implements the SETITEM operation.
 fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
     let limits = *engine.limits();
@@ -264,25 +284,7 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
             let index = key.as_integer()?;
             match index.to_usize() {
                 Some(idx) if idx < buffer.len() => {
-                    let byte = item.as_integer().map_err(|_| {
-                        VmError::invalid_operation_msg(format!(
-                            "Only primitive type values can be set in Buffer in {:?}.",
-                            instruction.opcode()
-                        ))
-                    })?;
-                    let byte = byte.to_i32().ok_or_else(|| {
-                        VmError::invalid_operation_msg(format!(
-                            "Only primitive type values can be set in Buffer in {:?}.",
-                            instruction.opcode()
-                        ))
-                    })?;
-                    if byte < i32::from(i8::MIN) || byte > i32::from(u8::MAX) {
-                        return Err(VmError::invalid_operation_msg(format!(
-                            "Overflow in {:?}, {byte} is not a byte type.",
-                            instruction.opcode()
-                        )));
-                    }
-                    buffer.set(idx, byte as u8)?;
+                    buffer.set(idx, set_item_byte(&item, instruction.opcode())?)?;
                 }
                 _ => {
                     let r4 = engine.reference_count();
@@ -412,25 +414,7 @@ pub(crate) fn set_item_before_606(
             let index = key.as_integer()?;
             match index.to_usize() {
                 Some(idx) if idx < buffer.len() => {
-                    let byte = value.as_integer().map_err(|_| {
-                        VmError::invalid_operation_msg(format!(
-                            "Only primitive type values can be set in Buffer in {:?}.",
-                            instruction.opcode()
-                        ))
-                    })?;
-                    let byte = byte.to_i32().ok_or_else(|| {
-                        VmError::invalid_operation_msg(format!(
-                            "Only primitive type values can be set in Buffer in {:?}.",
-                            instruction.opcode()
-                        ))
-                    })?;
-                    if byte < i32::from(i8::MIN) || byte > i32::from(u8::MAX) {
-                        return Err(VmError::invalid_operation_msg(format!(
-                            "Overflow in {:?}, {byte} is not a byte type.",
-                            instruction.opcode()
-                        )));
-                    }
-                    buffer.set(idx, byte as u8)?;
+                    buffer.set(idx, set_item_byte(&value, instruction.opcode())?)?;
                 }
                 _ => {
                     let exception = StackItem::from_byte_string(

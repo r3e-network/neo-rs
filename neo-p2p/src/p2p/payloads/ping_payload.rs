@@ -10,6 +10,7 @@
 // modifications are permitted.
 
 use neo_io_crate::impl_serializable;
+use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 
 /// Sent to detect whether the connection has been disconnected.
@@ -29,7 +30,7 @@ pub struct PingPayload {
 impl PingPayload {
     /// Creates a new instance of the PingPayload class.
     pub fn create(height: u32) -> Self {
-        let nonce = rand::random::<u32>();
+        let nonce = neo_primitives::random::random_u32();
         Self::create_with_nonce(height, nonce)
     }
 
@@ -37,10 +38,7 @@ impl PingPayload {
     pub fn create_with_nonce(height: u32, nonce: u32) -> Self {
         Self {
             last_block_index: height,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-                .min(u32::MAX as u64) as u32,
+            timestamp: unix_secs().min(u32::MAX as u64) as u32,
             nonce,
         }
     }

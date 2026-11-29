@@ -66,12 +66,20 @@ impl AttestationService {
 
     /// Verify a quote from raw bytes
     pub fn verify_quote(&self, quote_bytes: &[u8]) -> TeeResult<QuoteValidationResult> {
-        let Some(quote) = Quote::from_bytes(quote_bytes) else {
-            return Err(TeeError::InvalidAttestationReport(
-                "Failed to parse quote from bytes".to_string(),
-            ));
-        };
+        let quote = parse_quote(quote_bytes)?;
+        self.verify_parsed_quote(&quote, quote_bytes)
+    }
 
+    /// Validates the parsed quote against the configured options and, once the
+    /// structural checks pass, verifies its hardware signature over `quote_bytes`.
+    ///
+    /// Structural failures are reported as `Ok(result)`.
+    fn verify_parsed_quote(
+        &self,
+        quote: &Quote,
+        // Only the hardware signature check reads the raw bytes.
+        #[cfg_attr(not(feature = "tee-sgx"), allow(unused_variables))] quote_bytes: &[u8],
+    ) -> TeeResult<QuoteValidationResult> {
         let options = self.config.to_quote_options();
         let result = quote.validate(&options);
         if result != QuoteValidationResult::Valid {
@@ -103,11 +111,7 @@ impl AttestationService {
         quote_bytes: &[u8],
         expected_report_data: Option<&[u8; 64]>,
     ) -> TeeResult<QuoteValidationResult> {
-        let Some(quote) = Quote::from_bytes(quote_bytes) else {
-            return Err(TeeError::InvalidAttestationReport(
-                "Failed to parse quote from bytes".to_string(),
-            ));
-        };
+        let quote = parse_quote(quote_bytes)?;
 
         // Verify report data if provided
         if let Some(expected) = expected_report_data
@@ -117,29 +121,7 @@ impl AttestationService {
             return Ok(QuoteValidationResult::InvalidSignature);
         }
 
-        let options = self.config.to_quote_options();
-        let result = quote.validate(&options);
-        if result != QuoteValidationResult::Valid {
-            return Ok(result);
-        }
-
-        #[cfg(feature = "tee-sgx")]
-        {
-            if let Err(err) = crate::sgx::verify_quote_signature(quote_bytes) {
-                warn!("SGX DCAP quote verification failed: {err}");
-                return Ok(QuoteValidationResult::InvalidSignature);
-            }
-
-            Ok(QuoteValidationResult::Valid)
-        }
-
-        // C-2: see `verify_quote` — structural checks alone must never be
-        // reported as a verified quote.
-        #[cfg(not(feature = "tee-sgx"))]
-        {
-            warn!("SGX quote verification unavailable: neo-tee was built without `tee-sgx`");
-            Err(hardware_verification_unavailable())
-        }
+        self.verify_parsed_quote(&quote, quote_bytes)
     }
     /// Batch verify multiple attestation reports
     pub fn verify_reports_batch(
@@ -155,4 +137,11 @@ impl AttestationService {
             })
             .collect()
     }
+}
+
+/// Parses the wire format of a quote.
+fn parse_quote(quote_bytes: &[u8]) -> TeeResult<Quote> {
+    Quote::from_bytes(quote_bytes).ok_or_else(|| {
+        TeeError::InvalidAttestationReport("Failed to parse quote from bytes".to_string())
+    })
 }

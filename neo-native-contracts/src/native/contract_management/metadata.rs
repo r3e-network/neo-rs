@@ -9,6 +9,7 @@ use super::ContractManagement;
 use crate::native::NativeMethod;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::method_macros::neo_native_methods;
+use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 impl ContractManagement {
@@ -30,7 +31,10 @@ impl ContractManagement {
         ]
     }
 
-    pub(super) fn event_descriptors() -> Vec<ContractEventDescriptor> {
+    pub(super) fn event_descriptors(
+        _settings: &ProtocolSettings,
+        _block_height: u32,
+    ) -> Vec<ContractEventDescriptor> {
         vec![
             event_descriptor!("Deploy", ["Hash" => Hash160]),
             event_descriptor!("Update", ["Hash" => Hash160]),

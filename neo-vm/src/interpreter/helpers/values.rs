@@ -248,40 +248,32 @@ pub(crate) fn stack_item_to_bytes(item: StackValue) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "expected byte memory-compatible item on stack".to_string())
 }
 
-/// Distinguishes short (i8, 1-byte) from long (i32, 4-byte) jump offsets.
-pub(crate) enum Offset {
-    Short,
-    Long,
-}
-
-/// Read a jump/call offset from the script at `ip`.
-/// Returns (signed offset as isize, byte advance for operand).
+/// Read a jump/call offset from the script at `ip`: one byte for the short
+/// form, four for the long one (`is_long`). Returns the signed offset and the
+/// operand width. `name` is the base opcode name, without the `_L` suffix.
 pub(crate) fn read_offset(
     script: &[u8],
     ip: usize,
-    kind: &Offset,
+    is_long: bool,
     name: &str,
 ) -> Result<(isize, usize), String> {
-    match kind {
-        Offset::Short => {
-            if ip + 2 > script.len() {
-                return Err(format!("truncated {name} operand"));
-            }
-            let offset = i8::from_le_bytes([script[ip + 1]]);
-            Ok((offset as isize, 2))
+    if !is_long {
+        if ip + 2 > script.len() {
+            return Err(format!("truncated {name} operand"));
         }
-        Offset::Long => {
-            if ip + 5 > script.len() {
-                return Err(format!("truncated {name}_L operand"));
-            }
-            let offset = i32::from_le_bytes([
-                script[ip + 1],
-                script[ip + 2],
-                script[ip + 3],
-                script[ip + 4],
-            ]);
-            Ok((offset as isize, 5))
+        let offset = i8::from_le_bytes([script[ip + 1]]);
+        Ok((offset as isize, 2))
+    } else {
+        if ip + 5 > script.len() {
+            return Err(format!("truncated {name}_L operand"));
         }
+        let offset = i32::from_le_bytes([
+            script[ip + 1],
+            script[ip + 2],
+            script[ip + 3],
+            script[ip + 4],
+        ]);
+        Ok((offset as isize, 5))
     }
 }
 

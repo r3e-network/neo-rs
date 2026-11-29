@@ -29,7 +29,7 @@ full = ["state-verifier", "upnp"]
 # Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true }
 # Phase 1 S1: P2P actor layer extracted from neo-system::network.
-neo-p2p = { path = "../neo-p2p" }
+neo-p2p = { workspace = true }
 # Phase 1 S2: mempool extracted from neo-system::mempool.
 neo-mempool = { workspace = true }
 # Phase 1 S3: state-root service extracted from neo-system::state_service.
@@ -38,9 +38,9 @@ neo-state-service = { workspace = true }
 # scripts with VM opcodes (PUSHDATA1).
 neo-vm = { workspace = true }
 
-# Internal crates (not yet in workspace.dependencies; registered by task 89)
-neo-ledger = { path = "../neo-ledger" }
-neo-storage = { path = "../neo-storage" }
+# Internal crates (registered in workspace.dependencies)
+neo-ledger = { workspace = true }
+neo-storage = { workspace = true }
 neo-crypto = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-oracle = { workspace = true }
@@ -68,12 +68,10 @@ bytes = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
-hex = { workspace = true }
-if-addrs = "0.10"
+if-addrs = { workspace = true }
 indexmap = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
-rand = { workspace = true }
 # Task 45 (Phase 7B): the speculative transaction scheduler runs independent
 # transactions on the Rayon pool, the same primitive already used for parallel
 # transaction hashing in `neo-ledger`.

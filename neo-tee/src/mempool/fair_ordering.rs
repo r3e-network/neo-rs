@@ -2,8 +2,8 @@
 //!
 //! Implements various ordering strategies to prevent front-running and other MEV attacks.
 
+use neo_crypto::Sha256Hasher;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 
 /// Transaction ordering policy
@@ -129,7 +129,7 @@ pub fn compute_ordering_key(
             // Primary key is sequence number, secondary is random
             OrderingKey {
                 primary: timing.sequence_number,
-                secondary: rand::random(),
+                secondary: neo_primitives::random::random_u64(),
                 tx_hash: *tx_hash,
             }
         }
@@ -137,7 +137,7 @@ pub fn compute_ordering_key(
             // Primary key is batch ID, secondary is random within batch
             OrderingKey {
                 primary: timing.batch_id.unwrap_or(0),
-                secondary: rand::random(),
+                secondary: neo_primitives::random::random_u64(),
                 tx_hash: *tx_hash,
             }
         }
@@ -163,7 +163,7 @@ pub fn compute_ordering_key(
             // encryption this provisional ordering is retained as-is.
             OrderingKey {
                 primary: 0,
-                secondary: rand::random(),
+                secondary: neo_primitives::random::random_u64(),
                 tx_hash: *tx_hash,
             }
         }
@@ -208,7 +208,7 @@ pub fn compute_threshold_decrypted_ordering_key(
     timing: &TransactionTiming,
     tx_hash: &[u8; 32],
 ) -> OrderingKey {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hasher.update(b"neo-tee-threshold-ordering-v1");
     hasher.update(timing.sequence_number.to_le_bytes());
     hasher.update(tx_hash);

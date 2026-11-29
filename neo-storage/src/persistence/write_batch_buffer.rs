@@ -140,7 +140,7 @@ impl WriteBatchStatsSnapshot {
 }
 
 /// Configuration for write batch buffering.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteBatchConfig {
     /// Maximum number of operations before flush
     pub max_batch_size: usize,
@@ -179,6 +179,20 @@ impl WriteBatchConfig {
             max_batch_bytes: 16 * 1024 * 1024, // 16MB
             sync_on_flush: false,
             disable_wal: true,
+        }
+    }
+
+    /// Creates the catch-up configuration: the batching of
+    /// [`Self::high_throughput`] without fsync, but with the WAL kept on.
+    ///
+    /// Blocks persisted by a catching-up node only have to survive a crash of
+    /// the node process; an unsynced tail lost to a power failure is fetched
+    /// from the network again. With the WAL off they live in the memtable
+    /// alone, so a killed process loses every block since the last flush.
+    pub fn catch_up() -> Self {
+        Self {
+            disable_wal: false,
+            ..Self::high_throughput()
         }
     }
 

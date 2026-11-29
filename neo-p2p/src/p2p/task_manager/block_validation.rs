@@ -7,7 +7,6 @@ use neo_primitives::UInt256;
 // outcomes; the enum is constructed once per incoming block, so boxing the
 // payload would add allocation/indirection for no benefit. Lint consciously
 // suppressed.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub(super) enum IncomingBlockOutcome {
     Store {
@@ -56,14 +55,6 @@ impl IncomingBlockDisconnect {
 pub(super) enum PersistedBlockMatch {
     Matches,
     Mismatch,
-    Unhashable(HashComputationError),
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum BlockHashMatch {
-    Matches,
-    DoesNotMatch,
     Unhashable(HashComputationError),
 }
 
@@ -130,30 +121,9 @@ pub(super) fn match_persisted_block(
 }
 
 #[cfg(test)]
-pub(super) fn block_matches_hash(block: &Block, expected_hash: &UInt256) -> BlockHashMatch {
-    let mut candidate = block.clone();
-    match candidate.try_hash() {
-        Ok(candidate_hash) if candidate_hash == *expected_hash => BlockHashMatch::Matches,
-        Ok(_) => BlockHashMatch::DoesNotMatch,
-        Err(error) => BlockHashMatch::Unhashable(error.into()),
-    }
-}
-
-#[cfg(test)]
 mod tests {
+    use super::super::tests::{block_hash, block_with_index_and_nonce};
     use super::*;
-
-    fn block_with_index_and_nonce(index: u32, nonce: u64) -> Block {
-        let mut block = Block::new();
-        block.header.set_index(index);
-        block.header.set_nonce(nonce);
-        block
-    }
-
-    fn block_hash(block: &Block) -> UInt256 {
-        let mut block = block.clone();
-        block.try_hash().expect("block hash")
-    }
 
     #[test]
     fn incoming_block_without_cached_copy_is_stored() {
@@ -208,19 +178,6 @@ mod tests {
         assert_eq!(
             match_persisted_block(block, &conflicting_hash),
             PersistedBlockMatch::Mismatch
-        );
-    }
-
-    #[test]
-    fn block_hash_match_compares_hashes() {
-        let block = block_with_index_and_nonce(7, 1);
-        let hash = block_hash(&block);
-        let other = block_hash(&block_with_index_and_nonce(8, 1));
-
-        assert_eq!(block_matches_hash(&block, &hash), BlockHashMatch::Matches);
-        assert_eq!(
-            block_matches_hash(&block, &other),
-            BlockHashMatch::DoesNotMatch
         );
     }
 

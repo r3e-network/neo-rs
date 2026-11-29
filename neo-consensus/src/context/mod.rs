@@ -6,8 +6,7 @@ use neo_crypto::ECPoint;
 use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -22,21 +21,14 @@ pub const BLOCK_TIME_MS: u64 = DEFAULT_BLOCK_TIME_MS;
 /// Maximum validators in dBFT
 pub const MAX_VALIDATORS: usize = 21;
 
-/// Number of Byzantine validators dBFT tolerates for `validator_count` nodes:
-/// `f = (n - 1) / 3` (C# `ConsensusContext.F`).
-#[must_use]
-pub fn fault_tolerance(validator_count: usize) -> usize {
-    validator_count.saturating_sub(1) / 3
-}
+pub use neo_primitives::consensus::{fault_tolerance, required_signatures};
 
-/// Signatures a dBFT block needs from `validator_count` validators:
-/// `M = n - f` with `f = (n - 1) / 3` (C# `ConsensusContext.M`).
-///
-/// This is the quorum used for the multi-sig witness, so block-size accounting
-/// and witness construction must both take it from here.
-#[must_use]
-pub fn required_signatures(validator_count: usize) -> usize {
-    validator_count - fault_tolerance(validator_count)
+/// The next round's view number: `ViewNumber + 1` (C# `NewViewNumber`).
+/// The u8 view number saturates, so the overflow is an invalid proposal.
+pub(crate) fn next_view_number(view_number: u8) -> ConsensusResult<u8> {
+    view_number
+        .checked_add(1)
+        .ok_or_else(|| ConsensusError::invalid_proposal("View number overflow"))
 }
 
 /// Default value of `ProtocolSettings.MaxTransactionsPerBlock` on Neo N3.

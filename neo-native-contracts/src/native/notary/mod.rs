@@ -235,7 +235,6 @@ impl Notary {
     }
 
     /// Sets deposit for an account.
-    #[allow(dead_code)]
     pub fn set_deposit(
         &self,
         snapshot: &PersistenceDataCache,
@@ -550,14 +549,7 @@ impl Notary {
             )));
         }
 
-        // Verify committee witness against current committee address.
-        let committee_address =
-            NativeHelpers::committee_address(engine.protocol_settings(), Some(snapshot.as_ref()));
-        if !engine.check_witness_hash(&committee_address)? {
-            return Err(Error::native_contract(
-                "setMaxNotValidBeforeDelta requires committee witness".to_string(),
-            ));
-        }
+        NativeHelpers::require_committee_witness(engine, "setMaxNotValidBeforeDelta")?;
 
         let key = Self::max_delta_key();
         let value_bytes = BigInt::from(value).to_signed_bytes_le();

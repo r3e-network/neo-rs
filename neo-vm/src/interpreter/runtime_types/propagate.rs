@@ -10,36 +10,6 @@ pub(crate) fn compound_id(value: &StackValue) -> Option<u64> {
         _ => None,
     }
 }
-pub(crate) fn find_affected_indices(target_id: u64, stack: &[StackValue]) -> Vec<usize> {
-    let mut indices = Vec::with_capacity(stack.len().min(8));
-    for (idx, value) in stack.iter().enumerate() {
-        if contains_compound_id(value, target_id) {
-            indices.push(idx);
-        }
-    }
-    indices
-}
-pub(super) fn contains_compound_id(value: &StackValue, target_id: u64) -> bool {
-    let mut pending: Vec<&StackValue> = vec![value];
-    while let Some(value) = pending.pop() {
-        if compound_id(value) == Some(target_id) {
-            return true;
-        }
-        match value {
-            StackValue::Array(_, items) | StackValue::Struct(_, items) => {
-                pending.extend(items.iter());
-            }
-            StackValue::Map(_, entries) => {
-                for (key, value) in entries {
-                    pending.push(key);
-                    pending.push(value);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
 /// Rewrites every alias of `updated` in the active state.
 ///
 /// Fails, leaving the offending alias untouched, when an alias sits so deep
@@ -50,33 +20,9 @@ pub(crate) fn propagate_update(
     locals: &mut [StackValue],
     args: &mut [StackValue],
     static_fields: &mut [StackValue],
-    affected_stack_indices: Option<&[usize]>,
 ) -> Result<(), String> {
     let mut fits = true;
-    match affected_stack_indices {
-        Some(indices) if !indices.is_empty() => {
-            for &idx in indices {
-                if idx < stack.len() {
-                    fits &= replace_alias(&mut stack[idx], updated, MAX_COMPOUND_NESTING_DEPTH);
-                }
-            }
-        }
-        Some(_) => {
-            // Empty indices - skip stack iteration
-        }
-        None => {
-            for value in stack {
-                fits &= replace_alias(value, updated, MAX_COMPOUND_NESTING_DEPTH);
-            }
-        }
-    }
-    for value in locals {
-        fits &= replace_alias(value, updated, MAX_COMPOUND_NESTING_DEPTH);
-    }
-    for value in args {
-        fits &= replace_alias(value, updated, MAX_COMPOUND_NESTING_DEPTH);
-    }
-    for value in static_fields {
+    for value in [stack, locals, args, static_fields].into_iter().flatten() {
         fits &= replace_alias(value, updated, MAX_COMPOUND_NESTING_DEPTH);
     }
     if fits {

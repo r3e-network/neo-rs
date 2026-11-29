@@ -2,7 +2,32 @@ use futures::StreamExt;
 use neo_crypto::Sha256Hasher;
 use neo_primitives::OracleResponseCode;
 use neo_primitives::UInt256;
+use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
 use reqwest::StatusCode;
+
+use super::super::NeoFsRange;
+
+/// Validates a NeoFS range and renders its HTTP `Range` header value.
+pub(super) fn range_header_value(
+    range: NeoFsRange,
+) -> Result<String, (OracleResponseCode, String)> {
+    if range.length == 0 {
+        return Err((
+            OracleResponseCode::Error,
+            "object range is invalid (expected 'Offset|Length')".to_string(),
+        ));
+    }
+    let end = range
+        .offset
+        .checked_add(range.length.saturating_sub(1))
+        .ok_or_else(|| {
+            (
+                OracleResponseCode::Error,
+                "object range is invalid (expected 'Offset|Length')".to_string(),
+            )
+        })?;
+    Ok(format!("bytes={}-{}", range.offset, end))
+}
 
 pub(crate) fn normalize_neofs_endpoint(endpoint: &str) -> Result<String, String> {
     let trimmed = endpoint.trim();
@@ -67,4 +92,26 @@ pub(super) async fn hash_response_body(
 
     let digest = hasher.finalize();
     UInt256::from_bytes(&digest).map_err(|_| OracleResponseCode::Error)
+}
+
+/// Sends the GET request, maps the NeoFS status and reads the body as a
+/// size-limited UTF-8 result string — the tail shared by the payload and
+/// range fetches.
+pub(super) async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, String) {
+    let Ok(response) = builder.send().await else {
+        return (OracleResponseCode::Timeout, String::new());
+    };
+
+    if let Some(code) = map_neofs_status(response.status()) {
+        return (code, String::new());
+    }
+
+    let body = match read_limited_body(response, MAX_RESULT_SIZE).await {
+        Ok(body) => body,
+        Err(code) => return (code, String::new()),
+    };
+    match String::from_utf8(body) {
+        Ok(text) => (OracleResponseCode::Success, text),
+        Err(_) => (OracleResponseCode::Error, String::new()),
+    }
 }

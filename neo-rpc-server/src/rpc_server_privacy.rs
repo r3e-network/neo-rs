@@ -25,7 +25,7 @@ use crate::rpc_helpers::{
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::transaction::Transaction;
 use serde_json::{Value, json};
@@ -152,7 +152,7 @@ impl RpcServerPrivacy {
         if let Some(object) = result.as_object_mut() {
             object.insert(
                 "attestationreport".to_string(),
-                json!(BASE64_STANDARD.encode(report)),
+                json!(Base64::encode(report)),
             );
         }
 

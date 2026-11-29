@@ -8,6 +8,7 @@
 use super::OracleContract;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::method_macros::neo_native_contract_methods;
+use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 macro_rules! oracle_method_table {
@@ -33,7 +34,10 @@ macro_rules! oracle_method_table {
 neo_native_contract_methods!(OracleContract, table = oracle_method_table);
 
 impl OracleContract {
-    pub(super) fn event_descriptors() -> Vec<ContractEventDescriptor> {
+    pub(super) fn event_descriptors(
+        _settings: &ProtocolSettings,
+        _block_height: u32,
+    ) -> Vec<ContractEventDescriptor> {
         vec![
             event_descriptor!(
                 "OracleRequest",

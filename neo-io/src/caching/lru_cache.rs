@@ -1,18 +1,12 @@
 //! `LRUCache` - matches C# Neo.IO.Caching.LRUCache exactly
 
-use super::cache_entries::LruEntries;
+use super::cache_entries::BoundedEntries;
 use parking_lot::Mutex;
 use std::{hash::Hash, sync::Arc};
 
-/// LRU cache matching C# `LRUCache`<`TKey`, `TValue`>.
-pub struct LRUCache<TKey, TValue>
-where
-    TKey: Eq + Hash + Clone,
-    TValue: Clone,
-{
-    max_capacity: usize,
-    key_selector: Arc<dyn Fn(&TValue) -> TKey + Send + Sync>,
-    entries: Mutex<LruEntries<TKey, TValue>>,
+bounded_cache! {
+    /// LRU cache matching C# `LRUCache`<`TKey`, `TValue`>.
+    LRUCache
 }
 
 impl<TKey, TValue> LRUCache<TKey, TValue>
@@ -20,18 +14,6 @@ where
     TKey: Eq + Hash + Clone,
     TValue: Clone,
 {
-    /// Creates a new LRU cache with the specified max capacity.
-    pub fn new(
-        max_capacity: usize,
-        key_selector: impl Fn(&TValue) -> TKey + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            max_capacity,
-            key_selector: Arc::new(key_selector),
-            entries: Mutex::new(LruEntries::new(max_capacity)),
-        }
-    }
-
     /// Adds an item to the cache.
     pub fn add(&self, item: TValue) {
         let key = (self.key_selector)(&item);

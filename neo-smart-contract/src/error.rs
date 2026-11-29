@@ -210,13 +210,6 @@ impl CoreError {
         }
     }
 
-    /// Create a new deserialization error
-    pub fn deserialization<S: Into<String>>(message: S) -> Self {
-        Self::Codec {
-            message: message.into(),
-        }
-    }
-
     /// Create a new invalid operation error
     pub fn invalid_operation<S: Into<String>>(message: S) -> Self {
         Self::InvalidOperation {
@@ -250,48 +243,6 @@ impl CoreError {
     pub fn cryptographic<S: Into<String>>(message: S) -> Self {
         Self::Cryptographic {
             message: message.into(),
-        }
-    }
-
-    /// Create a new invalid private key error
-    pub fn invalid_private_key<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
-        }
-    }
-
-    /// Create a new invalid NEP-2 key error
-    pub fn invalid_nep2_key<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
-        }
-    }
-
-    /// Create a new invalid WIF error
-    pub fn invalid_wif<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
-        }
-    }
-
-    /// Create a new scrypt error
-    pub fn scrypt<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
-        }
-    }
-
-    /// Create a new AES encryption error
-    pub fn aes<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
-        }
-    }
-
-    /// Create a new invalid password error
-    pub fn invalid_password<S: Into<String>>(msg: S) -> Self {
-        Self::Cryptographic {
-            message: msg.into(),
         }
     }
 
@@ -343,13 +294,6 @@ impl CoreError {
         }
     }
 
-    /// Create a new execution error
-    pub fn runtime_error<S: Into<String>>(message: S) -> Self {
-        Self::Execution {
-            message: message.into(),
-        }
-    }
-
     /// Create a new validation failure error
     pub fn validation_failed<S: Into<String>>(reason: S) -> Self {
         Self::ValidationFailed {
@@ -362,13 +306,6 @@ impl CoreError {
         Self::TypeConversion {
             from: from.into(),
             to: to.into(),
-        }
-    }
-
-    /// Create a new validation error (delegates to `ValidationFailed`)
-    pub fn validation<S: Into<String>>(message: S) -> Self {
-        Self::ValidationFailed {
-            reason: message.into(),
         }
     }
 
@@ -548,7 +485,6 @@ impl From<std::str::Utf8Error> for CoreError {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
     use super::*;
 
@@ -760,26 +696,6 @@ mod tests {
         assert_eq!(
             CoreError::invalid_argument("x"),
             CoreError::invalid_format("x")
-        );
-        assert_eq!(
-            CoreError::deserialization("x"),
-            CoreError::serialization("x")
-        );
-        for error in [
-            CoreError::invalid_private_key("x"),
-            CoreError::invalid_nep2_key("x"),
-            CoreError::invalid_wif("x"),
-            CoreError::scrypt("x"),
-        ] {
-            assert_eq!(error, CoreError::cryptographic("x"));
-        }
-        assert_eq!(
-            CoreError::runtime_error("x"),
-            CoreError::native_contract("x")
-        );
-        assert_eq!(
-            CoreError::validation("x"),
-            CoreError::validation_failed("x")
         );
     }
 

@@ -163,8 +163,7 @@ impl ActorContext {
     where
         M: Send + 'static + std::any::Any,
     {
-        self.scheduler()
-            .schedule_tell_once(delay, target.clone(), message, None)
+        self.schedule_tell_once_cancelable(delay, target, message, None)
     }
 
     /// Schedules a message to be sent repeatedly at a fixed interval.
@@ -189,13 +188,7 @@ impl ActorContext {
     where
         M: Clone + Send + 'static + std::any::Any,
     {
-        self.scheduler().schedule_tell_repeatedly(
-            initial_delay,
-            interval,
-            target.clone(),
-            message,
-            None,
-        )
+        self.schedule_tell_repeatedly_cancelable(initial_delay, interval, target, message, None)
     }
 
     /// Schedules a message to be sent once after a delay with a custom sender.

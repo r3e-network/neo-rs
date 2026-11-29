@@ -18,12 +18,12 @@
 //! - `crate::smart_contract::binary_serializer::BinarySerializer` → `neo_vm::BinarySerializer`
 //! - `crate::smart_contract::find_options::FindOptions` → `neo_primitives::find_options::FindOptions`
 //! - `crate::smart_contract::manifest::ContractEventDescriptor` → `neo_smart_contract::manifest::ContractEventDescriptor`
-//! - `crate::smart_contract::native::stack_value_numeric::{...}` → `super::stack_value_numeric::{...}`
+//! - `crate::smart_contract::native::stack_value_numeric::{...}` → `neo_vm::StackValue` conversions plus `super::stack_value_numeric::stack_value_to_u32`
 //! - `crate::smart_contract::native::{NativeContract, NativeMethod}` → `super::{...}`
 //! - `crate::smart_contract::native::{static_contract_hash, static_native_methods}!` → `super::{...}!`
 //! - `crate::smart_contract::storage_key::StorageKey` → `neo_storage::StorageKey`
 
-use super::stack_value_numeric::{stack_value_to_bigint, stack_value_to_u32};
+use super::stack_value_numeric::stack_value_to_u32;
 use super::{NativeContract, NativeMethod};
 use neo_primitives::TransactionAttributeType;
 use neo_primitives::UInt160;
@@ -33,7 +33,6 @@ use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result, ToNativeError};
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_storage::StorageItem;
 use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
@@ -109,7 +108,7 @@ impl WhitelistedContract {
             self.arg_count = count;
         }
 
-        if let Some(fee) = stack_value_to_bigint(&items[3]).and_then(|value| value.to_i64()) {
+        if let Some(fee) = items[3].to_bigint().and_then(|value| value.to_i64()) {
             self.fixed_fee = fee;
         }
 

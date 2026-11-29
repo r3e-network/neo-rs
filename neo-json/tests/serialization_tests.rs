@@ -1,18 +1,9 @@
 //! Simplified serialization compatibility tests.
 
-use neo_json::{JToken, OrderedDictionary};
+mod common;
 
-fn make_object(entries: Vec<(String, Option<JToken>)>) -> JToken {
-    let mut dict = OrderedDictionary::new();
-    for (key, value) in entries {
-        dict.insert(key, value);
-    }
-    JToken::from_object(dict)
-}
-
-fn make_array(items: Vec<Option<JToken>>) -> JToken {
-    JToken::from_array(items)
-}
+use common::make_object;
+use neo_json::JToken;
 
 #[test]
 fn test_basic_serialization() {
@@ -21,7 +12,7 @@ fn test_basic_serialization() {
         ("count".to_string(), Some(JToken::Number(7.0))),
         (
             "values".to_string(),
-            Some(make_array(vec![
+            Some(JToken::from_array(vec![
                 Some(JToken::Number(1.0)),
                 Some(JToken::Number(2.0)),
                 None,
@@ -42,7 +33,7 @@ fn test_roundtrip_serialization() {
         ("name".to_string(), Some(JToken::String("neo".to_string()))),
         (
             "numbers".to_string(),
-            Some(make_array(vec![
+            Some(JToken::from_array(vec![
                 Some(JToken::Number(10.0)),
                 Some(JToken::Number(20.0)),
             ])),

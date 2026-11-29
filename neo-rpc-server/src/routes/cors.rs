@@ -1,6 +1,6 @@
 use crate::rpc_server_settings::RpcServerConfig;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use subtle::ConstantTimeEq;
+use neo_crypto::Base64;
+use neo_crypto::ct_hash_slice_eq;
 use warp::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue, VARY,
@@ -161,7 +161,7 @@ pub fn verify_basic_auth(header: Option<&str>, auth: &BasicAuth) -> bool {
 
     let value = parts.next().unwrap_or("").trim();
 
-    let Ok(decoded) = BASE64_STANDARD.decode(value) else {
+    let Ok(decoded) = Base64::try_decode(value) else {
         return false;
     };
 
@@ -172,17 +172,5 @@ pub fn verify_basic_auth(header: Option<&str>, auth: &BasicAuth) -> bool {
     let (user, pass) = decoded.split_at(index);
     let pass = &pass[1..];
 
-    constant_time_equals(user, &auth.user) && constant_time_equals(pass, &auth.pass)
-}
-
-fn constant_time_equals(left: &[u8], right: &[u8]) -> bool {
-    // Avoid short-circuiting solely on length before a constant-time body compare.
-    let max = left.len().max(right.len());
-    let mut left_buf = vec![0u8; max.saturating_add(8)];
-    let mut right_buf = vec![0u8; max.saturating_add(8)];
-    left_buf[..left.len()].copy_from_slice(left);
-    right_buf[..right.len()].copy_from_slice(right);
-    left_buf[max..max + 8].copy_from_slice(&(left.len() as u64).to_le_bytes());
-    right_buf[max..max + 8].copy_from_slice(&(right.len() as u64).to_le_bytes());
-    left_buf.ct_eq(right_buf.as_slice()).into()
+    ct_hash_slice_eq(user, &auth.user) && ct_hash_slice_eq(pass, &auth.pass)
 }

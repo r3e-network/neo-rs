@@ -1,8 +1,8 @@
 use super::super::super::json::build_neofs_object_payload;
 use super::super::super::proto::neofs_v2;
 use super::super::super::{NeoFsAuth, OracleNeoFsProtocol};
-use super::super::auth::{build_neofs_meta_header, build_neofs_request_verification_header};
 use super::super::verify::{validate_neofs_response, verify_neofs_signature_bytes};
+use super::shared::build_signed_request_headers;
 use neo_primitives::OracleResponseCode;
 use neo_wallets::KeyPair;
 use prost::Message;
@@ -30,8 +30,8 @@ impl OracleNeoFsProtocol {
             );
         };
         let payload = build_neofs_object_payload(header, &object.payload);
-        use base64::Engine as _;
-        let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload.encode_to_vec());
+        use neo_crypto::Base64;
+        let payload_b64 = Base64::encode(payload.encode_to_vec());
         (OracleResponseCode::Success, payload_b64)
     }
 
@@ -42,13 +42,12 @@ impl OracleNeoFsProtocol {
         auth: &NeoFsAuth,
         oracle_key: &KeyPair,
     ) -> Result<neofs_v2::object::Object, String> {
-        let meta = build_neofs_meta_header(auth)?;
         let body = neofs_v2::object::head_request::Body {
             address: Some(address.clone()),
             main_only: false,
             raw: false,
         };
-        let verify = build_neofs_request_verification_header(&body, &meta, oracle_key)?;
+        let (meta, verify) = build_signed_request_headers(auth, &body, oracle_key)?;
         let request = neofs_v2::object::HeadRequest {
             body: Some(body),
             meta_header: Some(meta),

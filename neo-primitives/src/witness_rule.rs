@@ -193,7 +193,7 @@ impl WitnessCondition {
             }),
             WitnessCondition::Group { group } => json!({
                 "type": "Group",
-                "group": hex::encode(group),
+                "group": crate::hex::encode(group),
             }),
             WitnessCondition::CalledByEntry => json!({
                 "type": "CalledByEntry",
@@ -204,7 +204,7 @@ impl WitnessCondition {
             }),
             WitnessCondition::CalledByGroup { group } => json!({
                 "type": "CalledByGroup",
-                "group": hex::encode(group),
+                "group": crate::hex::encode(group),
             }),
         }
     }
@@ -417,43 +417,32 @@ impl fmt::Display for WitnessRule {
     }
 }
 
-impl Serialize for WitnessCondition {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.to_json().serialize(serializer)
-    }
+/// The JSON serde bridge of the rule types: both delegate to `to_json` and
+/// `from_json` so the JSON form stays in one place.
+macro_rules! json_serde_impls {
+    ($($name:ident),*) => {$(
+        impl Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                self.to_json().serialize(serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let value = Value::deserialize(deserializer)?;
+                $name::from_json(&value).map_err(SerdeDeError::custom)
+            }
+        }
+    )*};
 }
 
-impl<'de> Deserialize<'de> for WitnessCondition {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        WitnessCondition::from_json(&value).map_err(SerdeDeError::custom)
-    }
-}
-
-impl Serialize for WitnessRule {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.to_json().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for WitnessRule {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        WitnessRule::from_json(&value).map_err(SerdeDeError::custom)
-    }
-}
+json_serde_impls!(WitnessCondition, WitnessRule);
 
 /// Encoded size of `value` as a Neo variable-length integer.
 ///
@@ -471,10 +460,14 @@ const fn var_size_usize(value: usize) -> usize {
     }
 }
 
-/// Parses a hex-encoded ECPoint group, validating the byte length.
-fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
+/// Parses a hex-encoded ECPoint group (an optional `0x` prefix is accepted),
+/// validating the byte length.
+///
+/// This is the single parser for witness-rule groups across the workspace: full
+/// ECPoint validation stays with the caller's curve library.
+pub fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
     let stripped = value.strip_prefix("0x").unwrap_or(value);
-    let bytes = hex::decode(stripped).map_err(|e| format!("Invalid hex string: {e}"))?;
+    let bytes = crate::hex::try_decode(stripped).map_err(|e| format!("Invalid hex string: {e}"))?;
     match bytes.len() {
         ECPOINT_COMPRESSED_SIZE | ECPOINT_UNCOMPRESSED_SIZE => Ok(bytes),
         _ => Err(format!(

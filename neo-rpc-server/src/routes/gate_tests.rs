@@ -5,13 +5,12 @@ use super::*;
 use crate::client_identity;
 use crate::rpc_method_attribute::RpcMethodDescriptor;
 use crate::rpc_server::RpcHandler;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use crate::test_support::test_system;
 use bytes::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap};
 use hyper::service::{Service, service_fn};
 use hyper::{Body, Request, Response};
-use neo_protocol::ProtocolSettings;
-use neo_system::NeoSystem;
+use neo_crypto::Base64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -33,7 +32,7 @@ fn secured(settings: RpcServerConfig) -> RpcServerConfig {
 }
 
 fn basic(user: &str, pass: &str) -> String {
-    format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")))
+    format!("Basic {}", Base64::encode(format!("{user}:{pass}")))
 }
 
 /// Missing credentials and wrong credentials.
@@ -140,8 +139,7 @@ impl Harness {
     fn new(settings: RpcServerConfig) -> Self {
         let handler_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&handler_calls);
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let mut server = RpcServer::new(system, settings.clone());
         server.register_handlers(vec![RpcHandler::new(
             RpcMethodDescriptor::new("echo"),
@@ -553,7 +551,7 @@ const NAP: Duration = Duration::from_millis(1500);
 
 /// Starts a real server on an ephemeral loopback port.
 fn start_server(settings: RpcServerConfig) -> (Arc<RwLock<RpcServer>>, SocketAddr) {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(
         system,
         RpcServerConfig {

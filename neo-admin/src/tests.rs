@@ -55,15 +55,24 @@ async fn build_test_sources(profile: std::path::PathBuf) -> AdminSources {
     });
 
     let peers = crate::state::PeerTableStore::new();
+    let banned = crate::state::BanInfo {
+        address: "203.0.113.7".to_string(),
+        banned_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_000_000 + 3600,
+        reason: "banned by operator".to_string(),
+    };
     peers
-        .update(vec![PeerInfo {
-            address: "10.0.0.9:10333".to_string(),
-            listen_port: 10333,
-            version: 3,
-            services: 1,
-            last_block_index: 42,
-            last_seen_unix: 1,
-        }])
+        .update(crate::state::PeerTable {
+            peers: vec![PeerInfo {
+                address: "10.0.0.9:10333".to_string(),
+                listen_port: 10333,
+                version: 3,
+                services: 1,
+                last_block_index: 42,
+                last_seen_unix: 1,
+            }],
+            banned: vec![banned],
+        })
         .await;
 
     AdminSources {
@@ -96,6 +105,7 @@ async fn build_test_sources(profile: std::path::PathBuf) -> AdminSources {
         monitoring: None,
         ai_agent: None,
         backup: None,
+        storage: None,
         actions: crate::state::AdminActions::default(),
     }
 }
@@ -120,6 +130,8 @@ async fn wallet_actions_require_auth() {
         "/api/telemetry/configure",
         "/api/ai-agent/diagnose",
         "/api/backup/start",
+        "/api/storage/measure",
+        "/api/peers/setban",
     ] {
         let response = warp::test::request()
             .method("POST")
@@ -434,6 +446,42 @@ async fn peers_table_served_with_auth() {
     assert_eq!(body["available"], true);
     assert_eq!(body["count"], 1);
     assert_eq!(body["peers"][0]["address"], "10.0.0.9:10333");
+    assert_eq!(body["banned"][0]["address"], "203.0.113.7");
+}
+
+#[tokio::test]
+async fn peers_setban_hands_the_request_to_the_action() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.actions.set_peer_ban = Some(Arc::new(|params: crate::state::JsonValue| {
+        if params["ip"] != "203.0.113.7" || params["command"] != "remove" {
+            return Err("unexpected request".to_string());
+        }
+        Ok(serde_json::json!({ "banned": [] }))
+    }));
+    let routes = routes(Arc::new(state));
+
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/peers/setban")
+        .header("authorization", auth_header())
+        .body(r#"{ "ip": "203.0.113.7", "command": "remove" }"#)
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["data"]["banned"], serde_json::json!([]));
+
+    // The peer table is not shadowed by the action that lives below it.
+    let response = warp::test::request()
+        .path("/api/peers")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
 }
 
 #[tokio::test]
@@ -592,7 +640,7 @@ async fn trusted_proxy_isolates_clients_and_refuses_direct_connections() {
 }
 
 #[tokio::test]
-async fn roles_monitoring_ai_agent_and_backup_reports_absent_answer_503() {
+async fn roles_monitoring_ai_agent_backup_and_storage_reports_absent_answer_503() {
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = routes(test_state(dir.path()).await);
 
@@ -601,6 +649,7 @@ async fn roles_monitoring_ai_agent_and_backup_reports_absent_answer_503() {
         "/api/monitoring",
         "/api/ai-agent",
         "/api/backup",
+        "/api/storage",
     ] {
         let response = warp::test::request()
             .path(path)
@@ -813,6 +862,61 @@ async fn backup_start_hands_the_target_to_the_action() {
 }
 
 #[tokio::test]
+async fn storage_measure_dispatches_and_the_report_is_not_shadowed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut state = crate::api::AdminState::new_for_testing(
+        TEST_TOKEN,
+        build_test_sources(dir.path().join("neo_test.toml")).await,
+    );
+    state.sources.storage = Some(Arc::new(|| {
+        serde_json::json!({
+            "state": "done",
+            "elapsed_ms": 12,
+            "stores": [{
+                "name": "Data",
+                "path": "/var/neo/Data",
+                "disk_bytes": 4096,
+                "entries": 2,
+                "bytes": 3000,
+                "tables": [{ "name": "LedgerContract.Blocks", "prefix": "fcffffff05",
+                             "entries": 1, "bytes": 2000 }],
+            }],
+        })
+    }));
+    state.sources.actions.measure_storage = Some(Arc::new(|_: crate::state::JsonValue| {
+        Ok(serde_json::json!({ "state": "running" }))
+    }));
+    let routes = routes(Arc::new(state));
+
+    // The action takes no parameters: an empty body starts the scan.
+    let response = warp::test::request()
+        .method("POST")
+        .path("/api/storage/measure")
+        .header("authorization", auth_header())
+        .body("")
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["state"], "running");
+
+    // The report route is not shadowed by the action that lives below it.
+    let response = warp::test::request()
+        .path("/api/storage")
+        .header("authorization", auth_header())
+        .reply(&routes)
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
+    assert_eq!(body["state"], "done");
+    assert_eq!(
+        body["stores"][0]["tables"][0]["name"],
+        "LedgerContract.Blocks"
+    );
+}
+
+#[tokio::test]
 async fn auth_failures_engage_throttle_with_429() {
     let dir = tempfile::tempdir().expect("tempdir");
     let routes = routes(test_state(dir.path()).await);
@@ -890,6 +994,8 @@ async fn action_and_report_routes_enforce_methods() {
         "/api/roles/configure",
         "/api/ai-agent/diagnose",
         "/api/backup/start",
+        "/api/storage/measure",
+        "/api/peers/setban",
     ] {
         let response = warp::test::request()
             .path(path)
@@ -906,6 +1012,7 @@ async fn action_and_report_routes_enforce_methods() {
         "/api/roles",
         "/api/ai-agent",
         "/api/backup",
+        "/api/storage",
     ] {
         let response = warp::test::request()
             .method("POST")

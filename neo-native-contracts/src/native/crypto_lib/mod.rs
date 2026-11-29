@@ -39,16 +39,6 @@ impl CryptoLib {
         )
     }
 
-    /// Dispatches a native method invocation against this contract.
-    pub fn invoke_method(
-        &self,
-        engine: &mut ApplicationEngine,
-        method: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        self.dispatch_method(engine, method, args)
-    }
-
     /// SHA256 hash function backed by the shared cryptography crate.
     fn sha256(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
         let data = args

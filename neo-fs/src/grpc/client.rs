@@ -15,10 +15,11 @@ use super::proto::neo::fs::v2::{container, object, refs, session};
 use crate::address::ObjectAddress;
 use crate::error::NeoFsError;
 use crate::ids::{ContainerId, ObjectId};
-use crate::pool::{DEFAULT_DIAL_TIMEOUT, DEFAULT_STREAM_TIMEOUT, DEFAULT_TIMEOUT};
+use crate::pool::{DEFAULT_STREAM_TIMEOUT, DEFAULT_TIMEOUT};
 use crate::retry;
 use crate::signer::{NeoFsSigner, SCHEME_ECDSA_RFC6979_SHA256};
 use neo_crypto::Crypto;
+use neo_crypto::Hex;
 use prost::Message;
 use std::time::Duration;
 use tonic::Request;
@@ -54,9 +55,6 @@ pub const STATUS_CONTAINER_NOT_FOUND: u32 = 3_072;
 /// Wire value of `refs.ChecksumType.SHA256`.
 const CHECKSUM_TYPE_SHA256: i32 = 2;
 
-/// Wire value of `object.MatchType.STRING_EQUAL`.
-const MATCH_TYPE_STRING_EQUAL: i32 = 1;
-
 /// Wire value of `object.MatchType.NUM_GE` (numeric 'greater or equal
 /// than').
 const MATCH_TYPE_NUM_GE: i32 = 6;
@@ -72,17 +70,6 @@ pub struct NeoFsObject {
     pub header: Option<object::Header>,
     /// Payload bytes from all response chunks, in receiving order.
     pub payload: Vec<u8>,
-}
-
-/// HEAD result: the full header with the signed object ID.
-#[derive(Debug, Clone)]
-pub struct NeoFsHead {
-    /// The requested object ID.
-    pub object_id: ObjectId,
-    /// Signature of the object ID.
-    pub signature: Option<refs::Signature>,
-    /// Full object header (`HeaderWithSignature.header`).
-    pub header: object::Header,
 }
 
 /// One SearchV2 result row: object ID plus the values of the requested
@@ -122,16 +109,9 @@ impl NeoFsContainer {
 pub struct NeoFsClient {
     client: object::object_service_client::ObjectServiceClient<Channel>,
     container_client: container::container_service_client::ContainerServiceClient<Channel>,
-    magic_number: u64,
 }
 
 impl NeoFsClient {
-    /// Connects to a storage node with the helper's dial timeout (neo-go
-    /// `GetClient`).
-    pub async fn connect(address: &str) -> Result<Self, NeoFsError> {
-        Self::connect_with_timeout(address, DEFAULT_DIAL_TIMEOUT).await
-    }
-
     /// Connects to a storage node. Addresses accept the SDK pool forms:
     /// `host:port` or `grpc://` (plaintext), and `grpcs://`, `tls://` or
     /// `https://` (TLS).
@@ -157,17 +137,7 @@ impl NeoFsClient {
             container_client: container::container_service_client::ContainerServiceClient::new(
                 channel,
             ),
-            magic_number: 0,
         })
-    }
-
-    /// Sets the NeoFS network magic attached to request meta headers
-    /// (`RequestMetaHeader.magic_number`). Unset (0) matches protocol
-    /// levels that predate the field.
-    #[must_use]
-    pub fn with_magic_number(mut self, magic_number: u64) -> Self {
-        self.magic_number = magic_number;
-        self
     }
 
     /// GET: reads the full object and returns header plus payload (neo-go
@@ -224,89 +194,6 @@ impl NeoFsClient {
         }
         verify_payload_checksum(&result)?;
         Ok(result)
-    }
-
-    /// HEAD: returns the full object header (the `header` command of the
-    /// helper, without the JSON marshaling step).
-    pub async fn head(
-        &mut self,
-        signer: &NeoFsSigner,
-        address: &ObjectAddress,
-    ) -> Result<NeoFsHead, NeoFsError> {
-        let body = object::head_request::Body {
-            address: Some(proto_address(address)),
-            main_only: false,
-            raw: false,
-        };
-        let (meta, verify) = self.signed_parts(signer, &body)?;
-        let mut request = Request::new(object::HeadRequest {
-            body: Some(body),
-            meta_header: Some(meta),
-            verify_header: Some(verify),
-        });
-        request.set_timeout(DEFAULT_TIMEOUT);
-        let response = self
-            .client
-            .head(request)
-            .await
-            .map_err(grpc_error)?
-            .into_inner();
-        check_status(response.meta_header.as_ref())?;
-        let head = response
-            .body
-            .and_then(|body| body.head)
-            .ok_or_else(|| NeoFsError::Client("empty head response".to_string()))?;
-        match head {
-            object::head_response::body::Head::Header(with_signature) => {
-                let header = with_signature.header.ok_or_else(|| {
-                    NeoFsError::Client("head response carries no header".to_string())
-                })?;
-                Ok(NeoFsHead {
-                    object_id: address.object,
-                    signature: with_signature.signature,
-                    header,
-                })
-            }
-            object::head_response::body::Head::ShortHeader(_) => Err(NeoFsError::Client(
-                "unexpected short header response".to_string(),
-            )),
-            object::head_response::body::Head::SplitInfo(info) => {
-                Err(split_object_error(address, &info))
-            }
-        }
-    }
-
-    /// SEARCH: collects every page of SearchV2 results (matching object IDs
-    /// plus the values of `attributes`) by following the continuation
-    /// cursor. `page_size` is clamped to [`SEARCH_PAGE_SIZE_MAX`].
-    pub async fn search(
-        &mut self,
-        signer: &NeoFsSigner,
-        container: &ContainerId,
-        filters: Vec<object::SearchFilter>,
-        attributes: Vec<String>,
-        page_size: u32,
-    ) -> Result<Vec<SearchResultItem>, NeoFsError> {
-        let page_size = page_size.clamp(1, SEARCH_PAGE_SIZE_MAX);
-        let mut results = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let (page, next_cursor) = self
-                .search_page(
-                    signer,
-                    container,
-                    filters.clone(),
-                    attributes.clone(),
-                    page_size,
-                    &cursor,
-                )
-                .await?;
-            results.extend(page);
-            if next_cursor.is_empty() {
-                return Ok(results);
-            }
-            cursor = next_cursor;
-        }
     }
 
     /// SEARCH (one page): executes a single SearchV2 page and returns the
@@ -389,7 +276,8 @@ impl NeoFsClient {
     }
 
     /// Builds the request meta header: version 2.17, TTL 2, epoch unset
-    /// (proto: "Set to 0 if unknown"), optional network magic.
+    /// (proto: "Set to 0 if unknown"), network magic unset (0; protocol
+    /// levels that predate the field).
     fn meta_header(&self) -> session::RequestMetaHeader {
         session::RequestMetaHeader {
             version: Some(refs::Version {
@@ -403,7 +291,7 @@ impl NeoFsClient {
             session_token_v2: None,
             bearer_token: None,
             origin: None,
-            magic_number: self.magic_number,
+            magic_number: 0,
         }
     }
 
@@ -473,15 +361,6 @@ pub async fn get_from_pool(
 pub fn number_ge_filter(key: &str, value: &str) -> object::SearchFilter {
     object::SearchFilter {
         match_type: MATCH_TYPE_NUM_GE,
-        key: key.to_string(),
-        value: value.to_string(),
-    }
-}
-
-/// Builds a `STRING_EQUAL` object attribute filter.
-pub fn string_equal_filter(key: &str, value: &str) -> object::SearchFilter {
-    object::SearchFilter {
-        match_type: MATCH_TYPE_STRING_EQUAL,
         key: key.to_string(),
         value: value.to_string(),
     }
@@ -623,7 +502,7 @@ fn split_object_error(address: &ObjectAddress, info: &object::SplitInfo) -> NeoF
     NeoFsError::Client(match info.first_part.as_ref() {
         Some(first) => format!(
             "object {address} is split; split assembly is not supported (first part {})",
-            hex::encode(&first.value)
+            Hex::encode(&first.value)
         ),
         None => format!("object {address} is split; split assembly is not supported"),
     })

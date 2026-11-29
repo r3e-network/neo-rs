@@ -161,35 +161,19 @@ fn crypto_check_sig_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    match app.crypto_check_sig() {
-        Ok(result) => app
-            .push_boolean(result)
-            .map_err(|e| VmError::InteropService {
-                service: "System.Crypto.CheckSig".to_string(),
-                error: e,
-            }),
-        Err(e) => Err(VmError::InteropService {
-            service: "System.Crypto.CheckSig".to_string(),
-            error: e,
-        }),
-    }
+    let result = app
+        .crypto_check_sig()
+        .and_then(|verified| app.push_boolean(verified));
+    interop_service_result("System.Crypto.CheckSig", result)
 }
 fn crypto_check_multisig_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    match app.crypto_check_multisig() {
-        Ok(result) => app
-            .push_boolean(result)
-            .map_err(|e| VmError::InteropService {
-                service: "System.Crypto.CheckMultisig".to_string(),
-                error: e,
-            }),
-        Err(e) => Err(VmError::InteropService {
-            service: "System.Crypto.CheckMultisig".to_string(),
-            error: e,
-        }),
-    }
+    let result = app
+        .crypto_check_multisig()
+        .and_then(|verified| app.push_boolean(verified));
+    interop_service_result("System.Crypto.CheckMultisig", result)
 }
 /// Registers crypto-related interop services
 pub(crate) fn register_crypto_interops(

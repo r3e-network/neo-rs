@@ -26,6 +26,7 @@ use neo_ledger::persistence::{
     PersistOptions, PersistenceProfiler, PersistenceStage, RuntimeCacheSink, SeededNativeContracts,
     SnapshotStore, SpeculativeExecution, StoreTransactionPort, TransactionLoopStrategy,
 };
+use neo_primitives::time_provider::unix_millis;
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::execution::{ApplicationExecuted, Block};
 use neo_smart_contract::application_engine::execution_strategy::{
@@ -152,12 +153,7 @@ impl EvidenceSink for SystemEvidenceSink {
     }
 
     fn try_emit(&self, observation: &FaultObservation) -> bool {
-        let observed_at_unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let observed_at_unix_ms = unix_millis();
         let exception_category = match observation.category {
             FaultCategory::CaughtVmException => {
                 TransactionExecutionExceptionCategory::CaughtVmException

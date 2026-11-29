@@ -17,7 +17,7 @@
 //!
 //! [`CallFlags`]: neo_primitives::CallFlags
 
-use sha2::{Digest, Sha256};
+use neo_crypto::Crypto;
 
 #[derive(Clone, Copy)]
 #[cfg(test)]
@@ -132,7 +132,7 @@ pub fn interop_hash(name: &str) -> u32 {
         return hash;
     }
 
-    let digest = Sha256::digest(name.as_bytes());
+    let digest = Crypto::sha256(name.as_bytes());
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 

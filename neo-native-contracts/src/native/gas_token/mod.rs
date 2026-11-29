@@ -10,7 +10,6 @@
 //! preserved because the module nesting under `native/` is unchanged.
 
 use super::AccountState;
-use super::contract_management::ContractManagement;
 use super::fungible_token::{FungibleToken, PREFIX_ACCOUNT as ACCOUNT_PREFIX, PREFIX_TOTAL_SUPPLY};
 use super::native_contract::{NativeContract, NativeMethod};
 use super::policy_contract::PolicyContract;
@@ -22,14 +21,13 @@ use neo_primitives::UInt160;
 use neo_protocol::payloads::{Transaction, TransactionAttribute, TransactionAttributeType};
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::binary_serializer::BinarySerializer;
-use neo_smart_contract::error::{CoreError, CoreResult, ToNativeError};
+use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_smart_contract::helper::Helper;
 use neo_smart_contract::storage_context::StorageContext;
 use neo_smart_contract::storage_item::StorageItemExt;
 use neo_storage::StorageItem;
 use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
-use neo_vm::ExecutionEngineLimits;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use num_bigint::BigInt;
@@ -39,6 +37,34 @@ use std::sync::OnceLock;
 
 static GAS_HASH: LazyLock<UInt160> =
     LazyLock::new(|| Helper::get_contract_hash(&UInt160::zero(), 0, "GasToken"));
+
+/// Emits a watched-account trace entry with the fields every GAS watch carries
+/// (block, trigger, transaction), followed by the event-specific `fields`.
+macro_rules! watched_event {
+    ($engine:expr, $($field:tt)*) => {
+        tracing::info!(
+            target: "neo",
+            block_index = $engine.current_block_index(),
+            trigger = ?$engine.trigger(),
+            tx_hash = %Self::watched_tx_hash($engine),
+            $($field)*
+        )
+    };
+}
+/// Traces the mint or burn of `amount` for a watched `account`, with its balance before the change.
+macro_rules! watched_supply_change {
+    ($engine:expr, $account:expr, $amount:expr, $balance:expr, $message:literal) => {
+        if Self::is_watched_account($account) {
+            watched_event!(
+                $engine,
+                account = %$account,
+                amount = %$amount,
+                balance_before = %$balance,
+                $message
+            )
+        }
+    };
+}
 
 /// GAS native token with NEP-17 compliant behaviour.
 pub struct GasToken {
@@ -92,24 +118,8 @@ impl GasToken {
         // Enter reentrancy guard
         let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
 
-        if args.len() != 4 {
-            return Err(CoreError::native_contract(
-                "transfer expects from, to, amount, data".to_string(),
-            ));
-        }
-        let from = Self::ft_read_account(&args[0])?;
-        let to = Self::ft_read_account(&args[1])?;
-        let amount = Self::decode_amount(&args[2]);
-        let data_bytes = args[3].clone();
-        let data_item = if data_bytes.is_empty() {
-            StackItem::null()
-        } else {
-            BinarySerializer::deserialize(&data_bytes, &ExecutionEngineLimits::default(), None)
-                .unwrap_or_else(|_| StackItem::from_byte_string(data_bytes))
-        };
-
-        // Validate amount is non-negative
-        PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
+        let (from, to, amount, data_item) =
+            Self::ft_parse_transfer_args(args, "transfer expects from, to, amount, data")?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash, NOT
         // CurrentScriptHash.  CallingScriptHash is the contract that invoked
@@ -125,11 +135,8 @@ impl GasToken {
         };
 
         if watched_from || watched_to {
-            tracing::info!(
-                target: "neo",
-                block_index = engine.current_block_index(),
-                trigger = ?engine.trigger(),
-                tx_hash = %Self::watched_tx_hash(engine),
+            watched_event!(
+                engine,
                 from = %from,
                 to = %to,
                 caller = %caller,
@@ -142,11 +149,8 @@ impl GasToken {
 
         if !witness_verified {
             if watched_from || watched_to {
-                tracing::info!(
-                    target: "neo",
-                    block_index = engine.current_block_index(),
-                    trigger = ?engine.trigger(),
-                    tx_hash = %Self::watched_tx_hash(engine),
+                watched_event!(
+                    engine,
                     from = %from,
                     to = %to,
                     caller = %caller,
@@ -158,23 +162,8 @@ impl GasToken {
         }
 
         if amount.is_zero() {
-            self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
-            let snapshot = engine.snapshot_cache();
-            if ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &to)
-                .native_err()?
-                .is_some()
-            {
-                engine.queue_contract_call_from_native(
-                    self.hash(),
-                    to,
-                    "onNEP17Payment",
-                    vec![
-                        StackItem::from_byte_string(from.to_bytes()),
-                        StackItem::from_int(amount.clone()),
-                        data_item,
-                    ],
-                );
-            }
+            self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
+            self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
             return Ok(vec![1]);
         }
 
@@ -185,11 +174,8 @@ impl GasToken {
         // Validate balance is sufficient
         if from_balance < amount {
             if watched_from || watched_to {
-                tracing::info!(
-                    target: "neo",
-                    block_index = engine.current_block_index(),
-                    trigger = ?engine.trigger(),
-                    tx_hash = %Self::watched_tx_hash(engine),
+                watched_event!(
+                    engine,
                     from = %from,
                     to = %to,
                     caller = %caller,
@@ -207,29 +193,15 @@ impl GasToken {
         let new_to_balance = SafeArithmetic::safe_add(&to_balance, &amount)?;
 
         if from == to {
-            self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
-            if ContractManagement::get_contract_from_snapshot(snapshot_ref, &to)
-                .native_err()?
-                .is_some()
-            {
-                engine.queue_contract_call_from_native(
-                    self.hash(),
-                    to,
-                    "onNEP17Payment",
-                    vec![
-                        StackItem::from_byte_string(from.to_bytes()),
-                        StackItem::from_int(amount.clone()),
-                        data_item,
-                    ],
-                );
-            }
+            self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
+            self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
             return Ok(vec![1]);
         }
 
         let context = engine.get_native_storage_context(&self.hash())?;
         self.write_account_balance(&context, engine, &from, &new_from_balance)?;
         self.write_account_balance(&context, engine, &to, &new_to_balance)?;
-        self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
+        self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
 
         // Validate state consistency after transfer
         let final_from_balance = self.balance_of_snapshot(snapshot_ref, &from);
@@ -237,28 +209,11 @@ impl GasToken {
         StateValidator::validate_account_state(&final_from_balance, 0, u32::MAX)?;
         StateValidator::validate_account_state(&final_to_balance, 0, u32::MAX)?;
 
-        if ContractManagement::get_contract_from_snapshot(snapshot_ref, &to)
-            .native_err()?
-            .is_some()
-        {
-            engine.queue_contract_call_from_native(
-                self.hash(),
-                to,
-                "onNEP17Payment",
-                vec![
-                    StackItem::from_byte_string(from.to_bytes()),
-                    StackItem::from_int(amount.clone()),
-                    data_item,
-                ],
-            );
-        }
+        self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
 
         if watched_from || watched_to {
-            tracing::info!(
-                target: "neo",
-                block_index = engine.current_block_index(),
-                trigger = ?engine.trigger(),
-                tx_hash = %Self::watched_tx_hash(engine),
+            watched_event!(
+                engine,
                 from = %from,
                 to = %to,
                 caller = %caller,
@@ -330,10 +285,6 @@ impl GasToken {
             .ok_or_else(|| CoreError::native_contract("Notary fee calculation overflow"))
     }
 
-    fn decode_amount(data: &[u8]) -> BigInt {
-        BigInt::from_signed_bytes_le(data)
-    }
-
     fn watched_account() -> Option<&'static UInt160> {
         static WATCHED: OnceLock<Option<UInt160>> = OnceLock::new();
         WATCHED
@@ -385,38 +336,24 @@ impl GasToken {
             BigInt::zero()
         };
         let key = Self::account_suffix(account);
-        if balance.is_zero() {
+        let op = if balance.is_zero() {
             engine.delete_storage_item(context, &key)?;
-            if watched {
-                tracing::info!(
-                    target: "neo",
-                    block_index = engine.current_block_index(),
-                    trigger = ?engine.trigger(),
-                    tx_hash = %Self::watched_tx_hash(engine),
-                    account = %account,
-                    previous_balance = %previous_balance,
-                    next_balance = %balance,
-                    op = "delete",
-                    "watched GAS account balance change"
-                );
-            }
+            "delete"
         } else {
             let state = AccountState::with_balance(balance.clone());
             let bytes = serialize_stack_value_native(&state.to_stack_value())?;
             engine.put_storage_item(context, &key, &bytes)?;
-            if watched {
-                tracing::info!(
-                    target: "neo",
-                    block_index = engine.current_block_index(),
-                    trigger = ?engine.trigger(),
-                    tx_hash = %Self::watched_tx_hash(engine),
-                    account = %account,
-                    previous_balance = %previous_balance,
-                    next_balance = %balance,
-                    op = "put",
-                    "watched GAS account balance change"
-                );
-            }
+            "put"
+        };
+        if watched {
+            watched_event!(
+                engine,
+                account = %account,
+                previous_balance = %previous_balance,
+                next_balance = %balance,
+                op,
+                "watched GAS account balance change"
+            );
         }
         Ok(())
     }
@@ -447,17 +384,6 @@ impl GasToken {
         Ok(updated)
     }
 
-    fn emit_transfer_event(
-        &self,
-        engine: &mut ApplicationEngine,
-        from: Option<&UInt160>,
-        to: Option<&UInt160>,
-        amount: &BigInt,
-    ) -> CoreResult<()> {
-        // Notification shape is owned by `FungibleToken::ft_emit_transfer`.
-        self.ft_emit_transfer(engine, from, to, amount)
-    }
-
     /// Mints new GAS to the specified account.
     pub fn mint(
         &self,
@@ -480,46 +406,19 @@ impl GasToken {
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
         let balance = self.balance_of_snapshot(snapshot_ref, account);
-        let watched = Self::is_watched_account(account);
-        if watched {
-            tracing::info!(
-                target: "neo",
-                block_index = engine.current_block_index(),
-                trigger = ?engine.trigger(),
-                tx_hash = %Self::watched_tx_hash(engine),
-                account = %account,
-                amount = %amount,
-                balance_before = %balance,
-                "watched GAS mint"
-            );
-        }
+        watched_supply_change!(engine, account, amount, balance, "watched GAS mint");
 
         // Use safe arithmetic
         let new_balance = SafeArithmetic::safe_add(&balance, amount)?;
         self.write_account_balance(&context, engine, account, &new_balance)?;
         self.adjust_total_supply(&context, engine, amount)?;
-        self.emit_transfer_event(engine, None, Some(account), amount)?;
+        self.ft_emit_transfer(engine, None, Some(account), amount)?;
 
         // Validate state consistency
         StateValidator::validate_account_state(&new_balance, 0, u32::MAX)?;
 
         if call_on_payment {
-            let snapshot = engine.snapshot_cache();
-            if ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), account)
-                .native_err()?
-                .is_some()
-            {
-                engine.queue_contract_call_from_native(
-                    self.hash(),
-                    *account,
-                    "onNEP17Payment",
-                    vec![
-                        StackItem::null(),
-                        StackItem::from_int(amount.clone()),
-                        StackItem::null(),
-                    ],
-                );
-            }
+            self.ft_queue_nep17_payment(engine, account, None, amount, StackItem::null())?;
         }
         Ok(())
     }
@@ -544,19 +443,7 @@ impl GasToken {
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
         let balance = self.balance_of_snapshot(snapshot_ref, account);
-        let watched = Self::is_watched_account(account);
-        if watched {
-            tracing::info!(
-                target: "neo",
-                block_index = engine.current_block_index(),
-                trigger = ?engine.trigger(),
-                tx_hash = %Self::watched_tx_hash(engine),
-                account = %account,
-                amount = %amount,
-                balance_before = %balance,
-                "watched GAS burn"
-            );
-        }
+        watched_supply_change!(engine, account, amount, balance, "watched GAS burn");
 
         // Validate balance is sufficient
         if balance < *amount {
@@ -572,7 +459,7 @@ impl GasToken {
         self.write_account_balance(&context, engine, account, &new_balance)?;
         let negative = -amount;
         self.adjust_total_supply(&context, engine, &negative)?;
-        self.emit_transfer_event(engine, Some(account), None, amount)?;
+        self.ft_emit_transfer(engine, Some(account), None, amount)?;
 
         // Validate state consistency
         StateValidator::validate_account_state(&new_balance, 0, u32::MAX)?;

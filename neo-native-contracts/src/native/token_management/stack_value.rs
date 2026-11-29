@@ -9,42 +9,21 @@
 //! - `crate::smart_contract::native::stack_value_numeric::*`
 //!   -> `crate::native::stack_value_numeric::*`
 
-use crate::native::stack_value_numeric::{MAX_VM_INTEGER_BYTES, stack_value_to_bigint_result};
+use crate::native::stack_value_numeric::stack_value_to_bool as read_bool;
 use neo_smart_contract::error::CoreError;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use num_bigint::BigInt;
 
-pub(super) fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, CoreError> {
-    stack_value_to_bigint_result(value)
+/// Reads a stored boolean field as a `CoreError`-carrying result.
+pub(super) fn stack_value_to_bool(value: &StackValue) -> Result<bool, CoreError> {
+    read_bool(value).map_err(CoreError::native_contract)
 }
 
 pub(super) fn stack_value_to_bytes(value: &StackValue) -> Result<Vec<u8>, CoreError> {
     value
         .to_byte_string_bytes()
         .ok_or_else(|| CoreError::native_contract("cannot convert stack value to byte array"))
-}
-
-pub(super) fn stack_value_to_bool(value: &StackValue) -> Result<bool, CoreError> {
-    match value {
-        StackValue::Null => Ok(false),
-        StackValue::Boolean(value) => Ok(*value),
-        StackValue::Integer(value) => Ok(*value != 0),
-        StackValue::BigInteger(bytes) => Ok(bytes.iter().any(|byte| *byte != 0)),
-        StackValue::ByteString(bytes) if bytes.len() <= MAX_VM_INTEGER_BYTES => {
-            Ok(bytes.iter().any(|byte| *byte != 0))
-        }
-        StackValue::ByteString(_) => Err(CoreError::native_contract(
-            "cannot convert oversized byte string to boolean",
-        )),
-        StackValue::Buffer(_) => Ok(true),
-        StackValue::Array(_)
-        | StackValue::Struct(_)
-        | StackValue::Map(_)
-        | StackValue::Pointer(_)
-        | StackValue::Interop(_)
-        | StackValue::Iterator(_) => Ok(true),
-    }
 }
 
 pub(super) fn bigint_stack_value(value: &BigInt) -> StackValue {

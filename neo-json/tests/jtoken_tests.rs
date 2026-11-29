@@ -1,18 +1,9 @@
 //! Simplified JToken compatibility tests.
 
-use neo_json::{JToken, OrderedDictionary};
+mod common;
 
-fn make_object(entries: Vec<(String, Option<JToken>)>) -> JToken {
-    let mut dict = OrderedDictionary::new();
-    for (key, value) in entries {
-        dict.insert(key, value);
-    }
-    JToken::from_object(dict)
-}
-
-fn make_array(items: Vec<Option<JToken>>) -> JToken {
-    JToken::from_array(items)
-}
+use common::make_object;
+use neo_json::JToken;
 
 #[test]
 fn test_basic_token_construction() {
@@ -27,7 +18,7 @@ fn test_basic_token_construction() {
 
 #[test]
 fn test_array_behaviour() {
-    let array = make_array(vec![
+    let array = JToken::from_array(vec![
         Some(JToken::Null),
         Some(JToken::Boolean(true)),
         Some(JToken::Number(5.0)),
@@ -68,8 +59,8 @@ fn test_object_behaviour() {
 
 #[test]
 fn test_equality() {
-    let left = make_array(vec![Some(JToken::Number(1.0)), Some(JToken::Number(2.0))]);
-    let right = make_array(vec![Some(JToken::Number(1.0)), Some(JToken::Number(2.0))]);
+    let left = JToken::from_array(vec![Some(JToken::Number(1.0)), Some(JToken::Number(2.0))]);
+    let right = JToken::from_array(vec![Some(JToken::Number(1.0)), Some(JToken::Number(2.0))]);
     assert_eq!(left, right);
 
     let object_a = make_object(vec![("value".to_string(), Some(JToken::Number(10.0)))]);

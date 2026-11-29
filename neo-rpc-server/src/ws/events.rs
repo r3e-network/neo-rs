@@ -1,5 +1,6 @@
 //! WebSocket event types and serialization
 
+use neo_crypto::Hex;
 use neo_primitives::UInt256;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -80,7 +81,7 @@ ws_event_types! {
 }
 
 fn prefixed_hash(hash: &UInt256) -> String {
-    format!("0x{}", hex::encode(hash.as_bytes()))
+    format!("0x{}", Hex::encode(hash.as_bytes()))
 }
 
 /// WebSocket event payload

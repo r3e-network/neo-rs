@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_json::JObject;
 use neo_protocol::witness::Witness;
 use neo_protocol::witness::Witness as PayloadWitness;
@@ -26,11 +26,11 @@ pub fn scripts_to_witness_json(invocation: &[u8], verification: &[u8]) -> neo_js
     let mut json = neo_json::JObject::new();
     json.insert(
         "invocation".to_string(),
-        neo_json::JToken::String(general_purpose::STANDARD.encode(invocation)),
+        neo_json::JToken::String(Base64::encode(invocation)),
     );
     json.insert(
         "verification".to_string(),
-        neo_json::JToken::String(general_purpose::STANDARD.encode(verification)),
+        neo_json::JToken::String(Base64::encode(verification)),
     );
     json
 }

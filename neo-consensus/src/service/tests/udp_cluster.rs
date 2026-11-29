@@ -1,34 +1,8 @@
-use super::helpers::PersistCompletedHarness;
-use crate::messages::{ConsensusPayload, PrepareRequestMessage};
-use crate::{ConsensusEvent, ConsensusMessageType, ConsensusService};
+use super::helpers::{PersistCompletedHarness, deliver, encode};
+use crate::{ConsensusEvent, ConsensusService};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-
-fn encode(payload: &ConsensusPayload) -> Vec<u8> {
-    let message = payload.to_message_bytes();
-    let mut bytes = Vec::with_capacity(4 + 4 + payload.witness.len() + message.len());
-    bytes.extend_from_slice(&payload.network.to_le_bytes());
-    bytes.extend_from_slice(&(payload.witness.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&payload.witness);
-    bytes.extend_from_slice(&message);
-    bytes
-}
-
-fn decode(bytes: &[u8]) -> Option<ConsensusPayload> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let network = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let witness_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let witness_end = 8 + witness_len;
-    if bytes.len() < witness_end + 7 {
-        return None;
-    }
-    let witness = bytes[8..witness_end].to_vec();
-    let message = &bytes[witness_end..];
-    ConsensusPayload::from_message_bytes(network, message, witness).ok()
-}
 
 async fn run_node(
     mut service: ConsensusService,
@@ -42,7 +16,8 @@ async fn run_node(
         tokio::select! {
             event = events.recv() => {
                 match event {
-                    Some(ConsensusEvent::BroadcastMessage(payload)) => {                        let bytes = encode(&payload);
+                    Some(ConsensusEvent::BroadcastMessage(payload)) => {
+                        let bytes = encode(&payload);
                         for peer in &peers {
                             let _ = socket.send_to(&bytes, *peer).await;
                         }
@@ -60,23 +35,7 @@ async fn run_node(
             }
             received = socket.recv_from(&mut buf) => {
                 let Ok((len, _from)) = received else { continue };
-                let Some(payload) = decode(&buf[..len]) else { continue };                let prepare = if payload.message_type == ConsensusMessageType::PrepareRequest {
-                    PrepareRequestMessage::deserialize_body(
-                        &payload.data,
-                        payload.block_index,
-                        payload.view_number,
-                        payload.validator_index,
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                if service.process_message(payload).is_err() {
-                    continue;
-                }
-                if let Some(prepare) = prepare {
-                    let _ = service.on_transactions_received(prepare.transaction_hashes);
-                }
+                deliver(&mut service, &buf[..len]);
             }
         }
     }

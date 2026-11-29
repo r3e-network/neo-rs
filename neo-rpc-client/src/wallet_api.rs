@@ -310,7 +310,6 @@ impl WalletApi {
         Ok((tx, hash.to_string()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Transfer NEP17 token from multi-sig account.
     /// Matches C# `TransferAsync` multi-sig overload.
     pub async fn transfer_multi_sig(

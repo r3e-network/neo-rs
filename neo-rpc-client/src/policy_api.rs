@@ -13,6 +13,7 @@ use crate::{ContractClient, RpcClient, RpcError, RpcUtility};
 use neo_native_contracts::NativeContract;
 use neo_native_contracts::native::PolicyContract;
 use neo_primitives::UInt160;
+use num_bigint::BigInt;
 use num_traits::cast::ToPrimitive;
 use std::sync::Arc;
 
@@ -36,46 +37,45 @@ impl PolicyApi {
         }
     }
 
+    /// Invokes the no-argument `method` of the policy contract and reads the
+    /// integer it returns.
+    async fn invoke_integer(&self, method: &str) -> Result<BigInt, RpcError> {
+        let result = self
+            .contract_client
+            .test_invoke(&self.script_hash, method, vec![])
+            .await?;
+        let stack_item = result.stack.first().ok_or("No result returned")?;
+        Ok(RpcUtility::stack_value_to_bigint(stack_item)?)
+    }
+
     /// Get Fee Factor
     /// Matches C# `GetExecFeeFactorAsync`
     pub async fn get_exec_fee_factor(&self) -> Result<u32, RpcError> {
-        let result = self
-            .contract_client
-            .test_invoke(&self.script_hash, "getExecFeeFactor", vec![])
-            .await?;
-
-        let stack_item = result.stack.first().ok_or("No result returned")?;
-
-        let value = RpcUtility::stack_value_to_bigint(stack_item)?;
-        Ok(value.to_u32().ok_or("Invalid fee factor value")?)
+        Ok(self
+            .invoke_integer("getExecFeeFactor")
+            .await?
+            .to_u32()
+            .ok_or("Invalid fee factor value")?)
     }
 
     /// Get Storage Price
     /// Matches C# `GetStoragePriceAsync`
     pub async fn get_storage_price(&self) -> Result<u32, RpcError> {
-        let result = self
-            .contract_client
-            .test_invoke(&self.script_hash, "getStoragePrice", vec![])
-            .await?;
-
-        let stack_item = result.stack.first().ok_or("No result returned")?;
-
-        let value = RpcUtility::stack_value_to_bigint(stack_item)?;
-        Ok(value.to_u32().ok_or("Invalid storage price value")?)
+        Ok(self
+            .invoke_integer("getStoragePrice")
+            .await?
+            .to_u32()
+            .ok_or("Invalid storage price value")?)
     }
 
     /// Get Network Fee Per Byte
     /// Matches C# `GetFeePerByteAsync`
     pub async fn get_fee_per_byte(&self) -> Result<i64, RpcError> {
-        let result = self
-            .contract_client
-            .test_invoke(&self.script_hash, "getFeePerByte", vec![])
-            .await?;
-
-        let stack_item = result.stack.first().ok_or("No result returned")?;
-
-        let value = RpcUtility::stack_value_to_bigint(stack_item)?;
-        Ok(value.to_i64().ok_or("Invalid fee per byte value")?)
+        Ok(self
+            .invoke_integer("getFeePerByte")
+            .await?
+            .to_i64()
+            .ok_or("Invalid fee per byte value")?)
     }
 
     /// Get Policy Blocked Accounts
@@ -99,33 +99,29 @@ impl PolicyApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{localhost_binding_permitted, rpc_response};
+    use crate::contract_script::build_dynamic_call_script;
+    use crate::test_helpers::{
+        integer_stack_item, invoke_response, localhost_binding_permitted, mock_invokescript,
+    };
     use base64::{Engine as _, engine::general_purpose};
-    use mockito::{Matcher, Server};
-    use neo_json::{JArray, JObject, JToken};
-    use neo_vm::OpCode;
-    use neo_vm::ScriptBuilder;
-    use regex::escape;
+    use mockito::Server;
+    use neo_json::{JObject, JToken};
+    use neo_primitives::CallFlags;
     use reqwest::Url;
     use std::sync::Arc;
 
-    fn invoke_response(stack_item: JObject) -> String {
-        let mut result = JObject::new();
-        result.insert("script".to_string(), JToken::String("00".to_string()));
-        result.insert("state".to_string(), JToken::String("HALT".to_string()));
-        result.insert("gasconsumed".to_string(), JToken::String("0".to_string()));
-        result.insert(
-            "stack".to_string(),
-            JToken::Array(JArray::from(vec![JToken::Object(stack_item)])),
-        );
-        rpc_response(JToken::Object(result))
+    fn policy_script(operation: &str, args: &[serde_json::Value]) -> Vec<u8> {
+        build_dynamic_call_script(
+            &PolicyContract::new().hash(),
+            operation,
+            args,
+            CallFlags::ALL,
+        )
+        .expect("policy script")
     }
 
-    fn integer_stack_item(value: i64) -> JObject {
-        let mut item = JObject::new();
-        item.insert("type".to_string(), JToken::String("Integer".to_string()));
-        item.insert("value".to_string(), JToken::String(value.to_string()));
-        item
+    fn invoke_response_item(stack_item: JObject) -> String {
+        invoke_response(vec![JToken::Object(stack_item)], 0)
     }
 
     fn boolean_stack_item(value: bool) -> JObject {
@@ -135,79 +131,6 @@ mod tests {
         item
     }
 
-    fn emit_argument(sb: &mut ScriptBuilder, arg: &serde_json::Value) -> Result<(), String> {
-        match arg {
-            serde_json::Value::Null => {
-                sb.emit_opcode(OpCode::PUSHNULL);
-                Ok(())
-            }
-            serde_json::Value::Bool(b) => {
-                sb.emit_push_bool(*b);
-                Ok(())
-            }
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    sb.emit_push_int(i);
-                    Ok(())
-                } else if let Some(u) = n.as_u64() {
-                    sb.emit_push_int(u as i64);
-                    Ok(())
-                } else {
-                    Err("Invalid number format".to_string())
-                }
-            }
-            serde_json::Value::String(s) => {
-                sb.emit_push(s.as_bytes());
-                Ok(())
-            }
-            serde_json::Value::Array(arr) => {
-                for item in arr.iter().rev() {
-                    emit_argument(sb, item)?;
-                }
-                sb.emit_push_int(arr.len() as i64);
-                sb.emit_pack();
-                Ok(())
-            }
-            _ => Err("Unsupported argument type".to_string()),
-        }
-    }
-
-    fn build_policy_script(operation: &str, args: &[serde_json::Value]) -> Vec<u8> {
-        let mut sb = ScriptBuilder::new();
-
-        if args.is_empty() {
-            sb.emit_opcode(OpCode::NEWARRAY0);
-        } else {
-            for arg in args.iter().rev() {
-                emit_argument(&mut sb, arg).expect("emit argument");
-            }
-            sb.emit_push_int(args.len() as i64);
-            sb.emit_pack();
-        }
-
-        sb.emit_push_int(neo_primitives::CallFlags::ALL.bits() as i64);
-        sb.emit_push(operation.as_bytes());
-        sb.emit_push(&PolicyContract::new().hash().to_array());
-        sb.emit_syscall("System.Contract.Call").expect("syscall");
-
-        sb.to_array()
-    }
-
-    fn mock_invokescript(server: &mut Server, script_b64: &str, response_body: &str) {
-        let pattern = format!(
-            r#""method"\s*:\s*"invokescript".*"params"\s*:\s*\[\s*"{script}""#,
-            script = escape(script_b64),
-        );
-        let _m = server
-            .mock("POST", "/")
-            .match_body(Matcher::Regex(pattern))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body)
-            .expect(1)
-            .create();
-    }
-
     #[tokio::test]
     async fn policy_api_get_exec_fee_factor_reads_integer() {
         if !localhost_binding_permitted() {
@@ -215,9 +138,9 @@ mod tests {
         }
 
         let mut server = Server::new_async().await;
-        let script = build_policy_script("getExecFeeFactor", &[]);
+        let script = policy_script("getExecFeeFactor", &[]);
         let script_b64 = general_purpose::STANDARD.encode(script);
-        let response = invoke_response(integer_stack_item(30));
+        let response = invoke_response_item(integer_stack_item(30));
         mock_invokescript(&mut server, &script_b64, &response);
 
         let url = Url::parse(&server.url()).expect("server url");
@@ -235,9 +158,9 @@ mod tests {
         }
 
         let mut server = Server::new_async().await;
-        let script = build_policy_script("getStoragePrice", &[]);
+        let script = policy_script("getStoragePrice", &[]);
         let script_b64 = general_purpose::STANDARD.encode(script);
-        let response = invoke_response(integer_stack_item(100_000));
+        let response = invoke_response_item(integer_stack_item(100_000));
         mock_invokescript(&mut server, &script_b64, &response);
 
         let url = Url::parse(&server.url()).expect("server url");
@@ -255,9 +178,9 @@ mod tests {
         }
 
         let mut server = Server::new_async().await;
-        let script = build_policy_script("getFeePerByte", &[]);
+        let script = policy_script("getFeePerByte", &[]);
         let script_b64 = general_purpose::STANDARD.encode(script);
-        let response = invoke_response(integer_stack_item(1_000));
+        let response = invoke_response_item(integer_stack_item(1_000));
         mock_invokescript(&mut server, &script_b64, &response);
 
         let url = Url::parse(&server.url()).expect("server url");
@@ -277,9 +200,9 @@ mod tests {
         let mut server = Server::new_async().await;
         let account = UInt160::zero();
         let args = vec![serde_json::json!(account.to_string())];
-        let script = build_policy_script("isBlocked", &args);
+        let script = policy_script("isBlocked", &args);
         let script_b64 = general_purpose::STANDARD.encode(script);
-        let response = invoke_response(boolean_stack_item(true));
+        let response = invoke_response_item(boolean_stack_item(true));
         mock_invokescript(&mut server, &script_b64, &response);
 
         let url = Url::parse(&server.url()).expect("server url");

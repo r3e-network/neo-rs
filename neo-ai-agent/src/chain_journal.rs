@@ -1,0 +1,381 @@
+//! Hash-chained, rotated JSONL journal shared by the audit, action and
+//! durable-action stores.
+//!
+//! Every line is a [`ChainedRecord`]: it carries its global `sequence`, the
+//! hash of its predecessor and its own hash, so all retained files form one
+//! verifiable SHA-256 chain. The journal owns the open / verify / rotate /
+//! append sequence; a store contributes its record type, a replay hook for its
+//! own state, and its error enum. The active file is a
+//! [`JsonlJournal`], which owns the JSON-lines format and the tail repair.
+
+use crate::store_files::{StoreFileError, discover_generations, generation_path};
+use neo_primitives::durable_fs::{AppendError, JsonlJournal};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// `previous_hash` of the very first record of a journal.
+pub(crate) const GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+/// Rotate once the active file reaches this many bytes (16 MiB).
+pub(crate) const DEFAULT_ROTATE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Rotate once the active file holds this many records.
+pub(crate) const DEFAULT_ROTATE_MAX_ENTRIES: u64 = 100_000;
+/// Number of rotated generations retained on disk (`.1` is the most recent).
+pub(crate) const DEFAULT_ROTATE_GENERATIONS: u32 = 2;
+
+/// Rotation thresholds and retention count of a chained journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RotationPolicy {
+    /// Rotate once the active file reaches this many bytes.
+    pub max_bytes: u64,
+    /// Rotate once the active file holds this many records (checkpoint included).
+    pub max_entries: u64,
+    /// Number of rotated generations retained on disk; `.1` is the most recent.
+    pub generations: u32,
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_ROTATE_MAX_BYTES,
+            max_entries: DEFAULT_ROTATE_MAX_ENTRIES,
+            generations: DEFAULT_ROTATE_GENERATIONS,
+        }
+    }
+}
+
+impl RotationPolicy {
+    fn is_valid(self) -> bool {
+        self.generations != 0 && self.max_bytes != 0 && self.max_entries != 0
+    }
+}
+
+/// Rotation checkpoint opening a fresh journal file. `previous_tail_hash` carries the
+/// `entry_hash` of the final entry of the previous generation file and must mirror
+/// the entry's `previous_hash`, keeping the hash chain continuous across files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RotationCheckpoint {
+    pub(crate) previous_tail_hash: String,
+}
+
+/// Rotation knobs shared by [`crate::action_store::DurableActionStore`] and
+/// [`crate::durable_actions::DurableActionLog`], which run on the same rotated,
+/// hash-chained journal layout.
+///
+/// The journal rotates once the active file reaches the byte or entry threshold
+/// (16 MiB / 100_000 entries by default). On rotation the active file is renamed to
+/// `<path>.1` — up to `generations` (default 2) rotated copies are retained, `.1`
+/// being the most recent — and the new active file opens with a *rotation checkpoint*
+/// entry whose `previous_hash` and carried `previous_tail_hash` equal the final entry
+/// hash of the previous generation, keeping the SHA-256 chain continuous across
+/// files. Opening re-verifies every retained generation and fails closed on
+/// corruption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatingJournalOptions {
+    /// Rotate once the active file reaches this many bytes.
+    pub rotate_max_bytes: u64,
+    /// Rotate once the active file holds this many journal entries (checkpoint included).
+    pub rotate_max_entries: u64,
+    /// Number of rotated generations retained on disk; `.1` is the most recent.
+    pub generations: u32,
+}
+
+impl Default for RotatingJournalOptions {
+    fn default() -> Self {
+        RotationPolicy::default().into()
+    }
+}
+
+impl From<RotationPolicy> for RotatingJournalOptions {
+    fn from(policy: RotationPolicy) -> Self {
+        Self {
+            rotate_max_bytes: policy.max_bytes,
+            rotate_max_entries: policy.max_entries,
+            generations: policy.generations,
+        }
+    }
+}
+
+impl RotatingJournalOptions {
+    pub(crate) fn rotation_policy(&self) -> RotationPolicy {
+        RotationPolicy {
+            max_bytes: self.rotate_max_bytes,
+            max_entries: self.rotate_max_entries,
+            generations: self.generations,
+        }
+    }
+}
+
+/// One JSONL line of a [`ChainJournal`].
+pub(crate) trait ChainedRecord: Serialize + DeserializeOwned + Sized {
+    /// The store's own error type.
+    type Error: StoreFileError;
+
+    /// The only schema version the store accepts on replay.
+    const SCHEMA_VERSION: u16;
+
+    fn schema_version(&self) -> u16;
+    fn sequence(&self) -> u64;
+    fn previous_hash(&self) -> &str;
+    /// The recorded self-hash; set by [`ChainJournal::append`].
+    fn hash(&self) -> &str;
+    fn set_hash(&mut self, hash: String);
+    /// Hash of everything but [`Self::hash`].
+    fn compute_hash(&self) -> Result<String, Self::Error>;
+    /// The checkpoint opening a fresh file, linked to `tail_hash` at `sequence`.
+    fn rotation_checkpoint(sequence: u64, tail_hash: &str) -> Result<Self, Self::Error>;
+    /// The previous generation's tail hash a checkpoint carries; `None` for
+    /// payload records. It must mirror [`Self::previous_hash`].
+    fn carried_tail_hash(&self) -> Option<&str>;
+    /// Whether the record carries a store payload; a checkpoint never does.
+    fn carries_payload(&self) -> bool;
+
+    fn is_checkpoint(&self) -> bool {
+        self.carried_tail_hash().is_some()
+    }
+}
+
+/// Active-file state of a rotated hash-chained journal.
+#[derive(Debug)]
+pub(crate) struct ChainJournal {
+    path: PathBuf,
+    file: JsonlJournal,
+    policy: RotationPolicy,
+    /// Size of the active journal file in bytes.
+    file_bytes: u64,
+    /// Records in the active file, including its leading rotation checkpoint.
+    file_entries: u64,
+    /// Global record count across all retained generations (checkpoints included).
+    total_entries: u64,
+    /// Hash of the most recent record, or the genesis hash when empty.
+    tail_hash: String,
+}
+
+impl ChainJournal {
+    /// Opens (or creates) the journal at `path` and replays every retained
+    /// record through `replay`.
+    ///
+    /// Fails closed when any retained generation or the cross-file checkpoint
+    /// chain is broken. `replay` receives each verified record together with
+    /// `history_pruned`, which is set when the retained history begins with a
+    /// checkpoint because older generations were pruned by retention. If a
+    /// previous rotation was interrupted between the rename and the checkpoint
+    /// write (the active file is missing or empty while generations remain), the
+    /// active file is re-created with the checkpoint linking to the retained tail.
+    pub(crate) fn open<R, F>(
+        path: &Path,
+        policy: RotationPolicy,
+        mut replay: F,
+    ) -> Result<Self, R::Error>
+    where
+        R: ChainedRecord,
+        F: FnMut(&R, bool) -> Result<(), R::Error>,
+    {
+        if !policy.is_valid() {
+            return Err(R::Error::invalid_options());
+        }
+        // Also repairs a torn trailing record before the file is replayed.
+        let file = JsonlJournal::create(path).map_err(|_| R::Error::unavailable())?;
+        // Chronological order: oldest retained generation first, active file last.
+        let mut files: Vec<PathBuf> = discover_generations(path).into_iter().rev().collect();
+        let active_bytes = if path.exists() {
+            std::fs::metadata(path)
+                .map_err(|_| R::Error::unavailable())?
+                .len()
+        } else {
+            0
+        };
+        if active_bytes > 0 {
+            files.push(path.to_path_buf());
+        }
+        let mut tail_hash = GENESIS_HASH.to_owned();
+        let mut total_entries = 0u64;
+        let mut active_file_entries = 0u64;
+        // Set once the retained history begins with a checkpoint because older
+        // generations were pruned; it then holds for every later file too, since
+        // an operation's earlier entries may lie in any pruned generation.
+        let mut history_pruned = false;
+        for (index, file_path) in files.iter().enumerate() {
+            let records = read_records::<R>(file_path)?;
+            if records.is_empty() {
+                // Retained generation files are never empty: they were fully
+                // synced before being rotated. An empty file indicates corruption.
+                return Err(R::Error::broken(total_entries));
+            }
+            let first_retained = index == 0;
+            if first_retained {
+                // The first retained record of an operation then acts as its anchor.
+                history_pruned = records[0].is_checkpoint();
+            }
+            if index + 1 == files.len() && active_bytes > 0 {
+                active_file_entries = records.len() as u64;
+            }
+            for (position, record) in records.iter().enumerate() {
+                verify_record(
+                    record,
+                    position == 0,
+                    first_retained,
+                    &tail_hash,
+                    total_entries,
+                )?;
+                tail_hash = record.hash().to_owned();
+                total_entries = record.sequence() + 1;
+                replay(record, history_pruned)?;
+            }
+        }
+        let mut journal = Self {
+            path: path.to_path_buf(),
+            file,
+            policy,
+            file_bytes: active_bytes,
+            file_entries: active_file_entries,
+            total_entries,
+            tail_hash,
+        };
+        if active_bytes == 0 && !files.is_empty() {
+            // A rotation was interrupted between the rename and the checkpoint
+            // write: re-create the active file with the linking checkpoint.
+            journal.rotation_checkpoint::<R>()?;
+        }
+        Ok(journal)
+    }
+
+    /// Sequence the next record takes.
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.total_entries
+    }
+
+    /// Hash the next record links to.
+    pub(crate) fn tail_hash(&self) -> &str {
+        &self.tail_hash
+    }
+
+    /// Rotates the active file once it reached a rotation threshold.
+    pub(crate) fn rotate_if_full<R: ChainedRecord>(&mut self) -> Result<(), R::Error> {
+        if self.file_entries > 0
+            && (self.file_entries >= self.policy.max_entries
+                || self.file_bytes >= self.policy.max_bytes)
+        {
+            self.rotate::<R>()?;
+        }
+        Ok(())
+    }
+
+    /// Renames the active file to `<path>.1` and opens the fresh active file
+    /// with the checkpoint linking it to the retained tail.
+    pub(crate) fn rotate<R: ChainedRecord>(&mut self) -> Result<(), R::Error> {
+        self.shift_generations::<R::Error>()?;
+        self.rotation_checkpoint::<R>().map(|_| ())
+    }
+
+    /// Appends the checkpoint that links the active file to the retained tail.
+    pub(crate) fn rotation_checkpoint<R: ChainedRecord>(&mut self) -> Result<R, R::Error> {
+        let mut checkpoint = R::rotation_checkpoint(self.total_entries, &self.tail_hash)?;
+        self.append(&mut checkpoint)?;
+        Ok(checkpoint)
+    }
+
+    /// Renames the active file to generation `.1`, shifts the retained
+    /// generations down one slot, drops anything past the retention count, and
+    /// installs a fresh empty active file.
+    fn shift_generations<E: StoreFileError>(&mut self) -> Result<(), E> {
+        self.file.sync().map_err(|_| E::unavailable())?;
+        // Close the active handle so the rename is portable across platforms.
+        self.file.close();
+        // Drop generations beyond the retention count (e.g. after the policy shrank).
+        let mut stale = self.policy.generations + 1;
+        loop {
+            let candidate = generation_path(&self.path, stale);
+            if !candidate.exists() {
+                break;
+            }
+            std::fs::remove_file(candidate).map_err(|_| E::unavailable())?;
+            stale += 1;
+        }
+        // Drop the oldest retained generation and shift the remaining ones down.
+        let generations = self.policy.generations;
+        let oldest = generation_path(&self.path, generations);
+        if oldest.exists() {
+            std::fs::remove_file(oldest).map_err(|_| E::unavailable())?;
+        }
+        for generation in (2..=generations).rev() {
+            let from = generation_path(&self.path, generation - 1);
+            if from.exists() {
+                std::fs::rename(&from, generation_path(&self.path, generation))
+                    .map_err(|_| E::unavailable())?;
+            }
+        }
+        std::fs::rename(&self.path, generation_path(&self.path, 1))
+            .map_err(|_| E::unavailable())?;
+        self.file.reopen().map_err(|_| E::unavailable())?;
+        self.file_bytes = 0;
+        self.file_entries = 0;
+        Ok(())
+    }
+
+    /// Hashes `record`, appends it to the active file and synchronizes it.
+    pub(crate) fn append<R: ChainedRecord>(&mut self, record: &mut R) -> Result<(), R::Error> {
+        let hash = record.compute_hash()?;
+        record.set_hash(hash);
+        let written = self.file.append(record).map_err(|error| match error {
+            AppendError::Encode(_) => R::Error::serialization(),
+            AppendError::Io(_) => R::Error::unavailable(),
+        })?;
+        self.file_bytes += written as u64;
+        self.file_entries += 1;
+        self.total_entries = record.sequence() + 1;
+        self.tail_hash = record.hash().to_owned();
+        Ok(())
+    }
+}
+
+/// Verifies `record` as part of the global chain.
+///
+/// Every file after the chronologically oldest retained one must open with a
+/// rotation checkpoint whose carried hash equals the running tail; the oldest
+/// may anchor on a checkpoint whose predecessor was pruned by retention, so its
+/// link cannot be re-verified.
+fn verify_record<R: ChainedRecord>(
+    record: &R,
+    first_in_file: bool,
+    first_retained: bool,
+    tail_hash: &str,
+    total_entries: u64,
+) -> Result<(), R::Error> {
+    let broken = || R::Error::broken(record.sequence());
+    if record.schema_version() != R::SCHEMA_VERSION {
+        return Err(R::Error::unsupported_version(record.schema_version()));
+    }
+    if first_in_file && !first_retained && !record.is_checkpoint() {
+        // Chain discontinuity: a rotated file must open with a checkpoint.
+        return Err(broken());
+    }
+    if record.is_checkpoint()
+        && (record.carries_payload() || record.carried_tail_hash() != Some(record.previous_hash()))
+    {
+        return Err(broken());
+    }
+    let anchored = first_in_file && first_retained && record.is_checkpoint();
+    if !anchored && (record.sequence() != total_entries || record.previous_hash() != tail_hash) {
+        return Err(broken());
+    }
+    if record.compute_hash()? != record.hash() {
+        return Err(broken());
+    }
+    Ok(())
+}
+
+/// Reads the JSONL records of a single journal file (empty when it does not exist).
+pub(crate) fn read_records<R: ChainedRecord>(path: &Path) -> Result<Vec<R>, R::Error> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    std::fs::read(path)
+        .map_err(|_| R::Error::unavailable())?
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).map_err(|_| R::Error::serialization()))
+        .collect()
+}

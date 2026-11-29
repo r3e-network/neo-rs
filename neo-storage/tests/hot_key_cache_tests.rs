@@ -58,8 +58,8 @@ fn committed_reads_are_served_by_the_hot_key_cache() {
     let stats = cache
         .hot_key_cache_stats()
         .expect("hot-key cache is enabled");
-    assert_eq!(stats.misses, 1);
-    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.counters.misses, 1);
+    assert_eq!(stats.counters.hits, 1);
     assert_eq!(stats.retained_entries, 1);
     assert_eq!(stats.capacity, 4096);
 }
@@ -147,7 +147,7 @@ fn hot_key_cache_never_exceeds_its_bound() {
         "retained {} entries for an 8 entry bound",
         stats.retained_entries
     );
-    assert!(stats.evictions > 0);
+    assert!(stats.counters.evictions > 0);
 }
 
 #[test]
@@ -186,8 +186,8 @@ fn backing_store_generation_change_drops_hot_entries() {
     let stats = cache
         .hot_key_cache_stats()
         .expect("hot-key cache is enabled");
-    assert_eq!(stats.misses, 2);
-    assert_eq!(stats.hits, 0);
+    assert_eq!(stats.counters.misses, 2);
+    assert_eq!(stats.counters.hits, 0);
     assert_eq!(stats.retained_entries, 1);
 }
 
@@ -216,6 +216,6 @@ fn concurrent_readers_share_one_committed_entry() {
         .hot_key_cache_stats()
         .expect("hot-key cache is enabled");
     assert_eq!(stats.retained_entries, 1);
-    assert_eq!(stats.hits + stats.misses, 8 * 64);
-    assert!(stats.hits > 0);
+    assert_eq!(stats.counters.hits + stats.counters.misses, 8 * 64);
+    assert!(stats.counters.hits > 0);
 }

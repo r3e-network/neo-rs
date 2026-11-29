@@ -22,6 +22,10 @@
 //! The self-referential `$crate::native::method_macros::*` paths require task-89's
 //! `native/mod.rs` to declare `pub(crate) mod method_macros;` (mirroring the
 //! source module root).
+//!
+//! `neo_native_contract_methods!` also owns the `invoke_method` wrapper that
+//! forwards to the generated `dispatch_method`, so table-driven contracts do
+//! not hand-write it.
 
 macro_rules! neo_native_methods {
     (
@@ -217,6 +221,16 @@ macro_rules! neo_native_contract_methods {
                     aliases = [$($alias => $alias_kind $alias_handler),*],
                     unknown = $unknown
                 )
+            }
+
+            /// Dispatches a native method invocation against this contract.
+            pub fn invoke_method(
+                &self,
+                engine: &mut neo_smart_contract::application_engine::ApplicationEngine,
+                method: &str,
+                args: &[::std::vec::Vec<u8>],
+            ) -> neo_smart_contract::error::CoreResult<::std::vec::Vec<u8>> {
+                self.dispatch_method(engine, method, args)
             }
         }
     };

@@ -16,17 +16,22 @@
 use super::GasToken;
 use crate::native::fungible_token::PREFIX_ACCOUNT as ACCOUNT_PREFIX;
 use crate::native::{LedgerContract, NativeContract, NativeHelpers, NeoToken, PolicyContract};
+use neo_crypto::Hex;
 use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_smart_contract::impl_native_contract;
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
 use num_bigint::BigInt;
 
 impl NativeContract for GasToken {
-    impl_native_contract!(*super::GAS_HASH, Self::NAME, methods);
+    impl_native_contract!(
+        *super::GAS_HASH,
+        Self::NAME,
+        methods,
+        events = event_descriptors
+    );
 
     fn id(&self) -> i32 {
         Self::ID
@@ -38,14 +43,6 @@ impl NativeContract for GasToken {
 
     fn supported_standards(&self, _settings: &ProtocolSettings, _block_height: u32) -> Vec<String> {
         Self::supported_standards_metadata()
-    }
-
-    fn events(
-        &self,
-        _settings: &ProtocolSettings,
-        _block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors()
     }
 
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
@@ -107,7 +104,7 @@ impl NativeContract for GasToken {
                     block_hash = %block_hash,
                     tx_hash = %tx.hash(),
                     sender = %sender,
-                    sender_balance_key = %format!("0x{}", hex::encode(&sender_balance_key)),
+                    sender_balance_key = %format!("0x{}", Hex::encode(&sender_balance_key)),
                     system_fee = tx.system_fee(),
                     network_fee = tx.network_fee(),
                     burn_amount = %burn_amount,

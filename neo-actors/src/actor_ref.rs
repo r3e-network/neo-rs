@@ -84,22 +84,22 @@ impl ActorRef {
             .map_err(|e| ActorRuntimeError::send(e.to_string()))
     }
 
+    /// Delivers a system command to the actor's mailbox without blocking; a
+    /// full or closed mailbox is reported as a send error.
+    fn send_system(&self, message: SystemMessage) -> ActorRuntimeResult<()> {
+        self.mailbox
+            .try_send(MailboxCommand::Message(MailboxMessage::System(message)))
+            .map_err(|e| ActorRuntimeError::send(e.to_string()))
+    }
+
     /// Registers `watcher` to receive a [`Terminated`](super::Terminated) message when this actor stops.
     pub fn watch(&self, watcher: ActorRef) -> ActorRuntimeResult<()> {
-        self.mailbox
-            .try_send(MailboxCommand::Message(MailboxMessage::System(
-                SystemMessage::Watch(watcher),
-            )))
-            .map_err(|e| ActorRuntimeError::send(e.to_string()))
+        self.send_system(SystemMessage::Watch(watcher))
     }
 
     /// Removes `watcher` from the current actor's watch list.
     pub fn unwatch(&self, watcher: ActorRef) -> ActorRuntimeResult<()> {
-        self.mailbox
-            .try_send(MailboxCommand::Message(MailboxMessage::System(
-                SystemMessage::Unwatch(watcher),
-            )))
-            .map_err(|e| ActorRuntimeError::send(e.to_string()))
+        self.send_system(SystemMessage::Unwatch(watcher))
     }
 
     /// Sends a message that expects a response.
@@ -130,11 +130,7 @@ impl ActorRef {
 
     /// Commands the actor to stop. This is asynchronous and returns immediately.
     pub fn stop(&self) -> ActorRuntimeResult<()> {
-        self.mailbox
-            .try_send(MailboxCommand::Message(MailboxMessage::System(
-                SystemMessage::Stop,
-            )))
-            .map_err(|e| ActorRuntimeError::send(e.to_string()))
+        self.send_system(SystemMessage::Stop)
     }
 
     /// Returns a clone of this actor's path.

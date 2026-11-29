@@ -320,8 +320,5 @@ impl ApplicationEngine {
 }
 
 fn contract_call_vm_error(error: String) -> VmError {
-    VmError::InteropService {
-        service: "System.Contract.Call".to_string(),
-        error,
-    }
+    interop_service_error("System.Contract.Call", error)
 }

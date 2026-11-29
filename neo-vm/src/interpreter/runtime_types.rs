@@ -1,4 +1,5 @@
 use crate::StackValue as AbiStackValue;
+use crate::tree_convert::{Compound, Step, TreeWalk, map_entries, rebuild_tree};
 use alloc::{string::String, vec, vec::Vec};
 use core::fmt;
 
@@ -12,9 +13,7 @@ pub(crate) use abi::{
     discard_abi_values, ensure_abi_nesting, into_abi_value, to_abi_stack, to_abi_value,
 };
 pub(crate) use counted::counted_items;
-pub(crate) use propagate::{
-    compound_id, find_affected_indices, propagate_aliases_from_sources, propagate_update,
-};
+pub(crate) use propagate::{compound_id, propagate_aliases_from_sources, propagate_update};
 
 /// Deepest compound nesting the lightweight interpreter lets a value reach.
 ///
@@ -52,15 +51,6 @@ pub(crate) enum StackValue {
     Interop(u64),
     Iterator(u64),
     Null,
-}
-
-/// Moves `len` trailing values of `built` into a vector of their own.
-///
-/// The ABI walkers below build their result bottom-up on `built`; taking the
-/// tail is how a compound picks up the children it just finished converting.
-fn take_tail<T>(built: &mut Vec<T>, len: usize) -> Vec<T> {
-    let start = built.len() - len;
-    built.split_off(start)
 }
 
 impl StackValue {
@@ -101,84 +91,14 @@ impl StackValue {
 /// onto an explicit work list here, so only two frames are ever live.
 impl Drop for StackValue {
     fn drop(&mut self) {
-        let mut pending = self.take_children();
-        while let Some(mut value) = pending.pop() {
-            let children = value.take_children();
-            pending.extend(children);
-        }
+        release_values(self.take_children());
     }
 }
 
 /// Copies a value without recursing on its nesting depth.
 impl Clone for StackValue {
     fn clone(&self) -> Self {
-        enum Step<'a> {
-            Enter(&'a StackValue),
-            Array(u64, usize),
-            Struct(u64, usize),
-            Map(u64, usize),
-        }
-
-        let mut steps = vec![Step::Enter(self)];
-        let mut built: Vec<StackValue> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(value) => match value {
-                    StackValue::Integer(value) => built.push(StackValue::Integer(*value)),
-                    StackValue::BigInteger(bytes) => {
-                        built.push(StackValue::BigInteger(bytes.clone()));
-                    }
-                    StackValue::ByteString(bytes) => {
-                        built.push(StackValue::ByteString(bytes.clone()));
-                    }
-                    StackValue::Boolean(value) => built.push(StackValue::Boolean(*value)),
-                    StackValue::Pointer(value) => built.push(StackValue::Pointer(*value)),
-                    StackValue::Buffer(id, bytes) => {
-                        built.push(StackValue::Buffer(*id, bytes.clone()));
-                    }
-                    StackValue::Interop(handle) => built.push(StackValue::Interop(*handle)),
-                    StackValue::Iterator(handle) => built.push(StackValue::Iterator(*handle)),
-                    StackValue::Null => built.push(StackValue::Null),
-                    StackValue::Array(id, items) => {
-                        steps.push(Step::Array(*id, items.len()));
-                        for item in items.iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    StackValue::Struct(id, items) => {
-                        steps.push(Step::Struct(*id, items.len()));
-                        for item in items.iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    StackValue::Map(id, entries) => {
-                        steps.push(Step::Map(*id, entries.len()));
-                        for (key, value) in entries.iter().rev() {
-                            steps.push(Step::Enter(value));
-                            steps.push(Step::Enter(key));
-                        }
-                    }
-                },
-                Step::Array(id, len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(StackValue::Array(id, items));
-                }
-                Step::Struct(id, len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(StackValue::Struct(id, items));
-                }
-                Step::Map(id, len) => {
-                    let mut flat = take_tail(&mut built, len.saturating_mul(2));
-                    let mut entries = Vec::with_capacity(len);
-                    let mut rest = flat.drain(..);
-                    while let (Some(key), Some(value)) = (rest.next(), rest.next()) {
-                        entries.push((key, value));
-                    }
-                    built.push(StackValue::Map(id, entries));
-                }
-            }
-        }
-        built.pop().expect("clone builds exactly one value")
+        copy_value(self, None)
     }
 }
 
@@ -395,6 +315,75 @@ pub(crate) fn ensure_nestable(value: &StackValue) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies `value` without recursing on its nesting depth.
+///
+/// With an allocator the compound copies and buffers get fresh identities (a
+/// deep clone); without it they keep the identities of the originals (a plain
+/// clone, which shares nothing but is compared by identity).
+fn copy_value(value: &StackValue, ids: Option<&mut CompoundIds>) -> StackValue {
+    /// Copies one value; a compound gets its identity before its children are
+    /// copied.
+    struct Copier<'a> {
+        ids: Option<&'a mut CompoundIds>,
+    }
+
+    impl<'a> TreeWalk<&'a StackValue, StackValue, (Compound, u64)> for Copier<'a> {
+        type Error = !;
+
+        fn enter(
+            &mut self,
+            value: &'a StackValue,
+        ) -> Result<Step<&'a StackValue, StackValue, (Compound, u64)>, !> {
+            Ok(match value {
+                StackValue::Integer(value) => Step::Leaf(StackValue::Integer(*value)),
+                StackValue::BigInteger(bytes) => Step::Leaf(StackValue::BigInteger(bytes.clone())),
+                StackValue::ByteString(bytes) => Step::Leaf(StackValue::ByteString(bytes.clone())),
+                StackValue::Boolean(value) => Step::Leaf(StackValue::Boolean(*value)),
+                StackValue::Pointer(value) => Step::Leaf(StackValue::Pointer(*value)),
+                StackValue::Buffer(id, bytes) => {
+                    Step::Leaf(StackValue::Buffer(self.fresh_id(*id), bytes.clone()))
+                }
+                StackValue::Interop(handle) => Step::Leaf(StackValue::Interop(*handle)),
+                StackValue::Iterator(handle) => Step::Leaf(StackValue::Iterator(*handle)),
+                StackValue::Null => Step::Leaf(StackValue::Null),
+                StackValue::Array(id, items) => Step::Compound(
+                    (Compound::Array, self.fresh_id(*id)),
+                    items.iter().collect(),
+                ),
+                StackValue::Struct(id, items) => Step::Compound(
+                    (Compound::Struct, self.fresh_id(*id)),
+                    items.iter().collect(),
+                ),
+                StackValue::Map(id, entries) => Step::Compound(
+                    (Compound::Map, self.fresh_id(*id)),
+                    entries
+                        .iter()
+                        .flat_map(|(key, value)| [key, value])
+                        .collect(),
+                ),
+            })
+        }
+
+        fn close(&mut self, kind: (Compound, u64), children: Vec<StackValue>) -> StackValue {
+            match kind {
+                (Compound::Array, id) => StackValue::Array(id, children),
+                (Compound::Struct, id) => StackValue::Struct(id, children),
+                (Compound::Map, id) => StackValue::Map(id, map_entries(children)),
+            }
+        }
+    }
+
+    impl Copier<'_> {
+        /// The identity of the copy of the compound or buffer `id`: a fresh one
+        /// from the allocator, else `id`.
+        fn fresh_id(&mut self, id: u64) -> u64 {
+            self.ids.as_deref_mut().map_or(id, CompoundIds::alloc)
+        }
+    }
+
+    rebuild_tree(value, &mut Copier { ids })
+}
+
 #[derive(Default)]
 pub(crate) struct CompoundIds {
     next: u64,
@@ -424,181 +413,80 @@ impl CompoundIds {
         StackValue::Map(self.alloc(), items)
     }
 
-    /// Clones a value for storage by APPEND, SETITEM or VALUES.
-    ///
-    /// Mirrors C# `Struct.Clone` (neo-vm v3.10.1): a struct is copied because
-    /// it is a mutable value type, and the copy copies the structs nested in
-    /// it. Every other item, including an Array or a Map held by the copied
-    /// struct, is shared with the value that was stored.
+    /// Clones a value for storage by APPEND, SETITEM or VALUES: a struct is
+    /// copied, everything else is shared.
     pub(crate) fn clone_struct_for_storage(&mut self, value: &StackValue) -> StackValue {
-        enum Step<'a> {
-            Enter(&'a StackValue),
-            Struct(u64, usize),
-        }
-
-        let mut steps = vec![Step::Enter(value)];
-        let mut built: Vec<StackValue> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(StackValue::Struct(_, items)) => {
-                    let id = self.alloc();
-                    steps.push(Step::Struct(id, items.len()));
-                    for item in items.iter().rev() {
-                        steps.push(Step::Enter(item));
-                    }
-                }
-                Step::Enter(shared) => built.push(shared.clone()),
-                Step::Struct(id, len) => {
-                    let children = take_tail(&mut built, len);
-                    built.push(StackValue::Struct(id, children));
-                }
-            }
-        }
-        built
-            .pop()
-            .expect("clone_struct_for_storage builds exactly one value")
+        rebuild_tree(value, self)
     }
 
     pub(crate) fn deep_clone(&mut self, value: &StackValue) -> StackValue {
-        enum Step<'a> {
-            Enter(&'a StackValue),
-            Array(usize),
-            Struct(usize),
-            Map(usize),
-        }
-
-        let mut steps = vec![Step::Enter(value)];
-        let mut built: Vec<StackValue> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(value) => match value {
-                    StackValue::Integer(value) => built.push(StackValue::Integer(*value)),
-                    StackValue::BigInteger(bytes) => {
-                        built.push(StackValue::BigInteger(bytes.clone()));
-                    }
-                    StackValue::ByteString(bytes) => {
-                        built.push(StackValue::ByteString(bytes.clone()));
-                    }
-                    StackValue::Boolean(value) => built.push(StackValue::Boolean(*value)),
-                    StackValue::Pointer(value) => built.push(StackValue::Pointer(*value)),
-                    StackValue::Buffer(_, bytes) => {
-                        let bytes = bytes.clone();
-                        built.push(StackValue::Buffer(self.alloc(), bytes));
-                    }
-                    StackValue::Interop(handle) => built.push(StackValue::Interop(*handle)),
-                    StackValue::Iterator(handle) => built.push(StackValue::Iterator(*handle)),
-                    StackValue::Null => built.push(StackValue::Null),
-                    StackValue::Array(_, items) => {
-                        steps.push(Step::Array(items.len()));
-                        for item in items.iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    StackValue::Struct(_, items) => {
-                        steps.push(Step::Struct(items.len()));
-                        for item in items.iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    StackValue::Map(_, entries) => {
-                        steps.push(Step::Map(entries.len()));
-                        for (key, value) in entries.iter().rev() {
-                            steps.push(Step::Enter(value));
-                            steps.push(Step::Enter(key));
-                        }
-                    }
-                },
-                Step::Array(len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(self.array(items));
-                }
-                Step::Struct(len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(self.r#struct(items));
-                }
-                Step::Map(len) => {
-                    let mut flat = take_tail(&mut built, len.saturating_mul(2));
-                    let mut entries = Vec::with_capacity(len);
-                    let mut rest = flat.drain(..);
-                    while let (Some(key), Some(value)) = (rest.next(), rest.next()) {
-                        entries.push((key, value));
-                    }
-                    built.push(self.map(entries));
-                }
-            }
-        }
-        built.pop().expect("deep_clone builds exactly one value")
+        copy_value(value, Some(self))
     }
 
     /// Imports a value that crossed the host boundary.
     pub(crate) fn import_abi(&mut self, value: AbiStackValue) -> StackValue {
-        enum Step {
-            Enter(AbiStackValue),
-            Array(usize),
-            Struct(usize),
-            Map(usize),
-        }
+        rebuild_tree(value, self)
+    }
+}
 
-        let mut steps = vec![Step::Enter(value)];
-        let mut built: Vec<StackValue> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(value) => match value {
-                    AbiStackValue::Integer(value) => built.push(StackValue::Integer(value)),
-                    AbiStackValue::BigInteger(bytes) => {
-                        built.push(StackValue::BigInteger(bytes));
-                    }
-                    AbiStackValue::ByteString(bytes) => built.push(StackValue::ByteString(bytes)),
-                    AbiStackValue::Boolean(value) => built.push(StackValue::Boolean(value)),
-                    AbiStackValue::Pointer(value) => {
-                        built.push(StackValue::Pointer(value as usize));
-                    }
-                    AbiStackValue::Buffer(bytes) => {
-                        built.push(StackValue::Buffer(self.alloc(), bytes));
-                    }
-                    AbiStackValue::Interop(handle) => built.push(StackValue::Interop(handle)),
-                    AbiStackValue::Iterator(handle) => built.push(StackValue::Iterator(handle)),
-                    AbiStackValue::Null => built.push(StackValue::Null),
-                    AbiStackValue::Array(items) => {
-                        steps.push(Step::Array(items.len()));
-                        for item in items.into_iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    AbiStackValue::Struct(items) => {
-                        steps.push(Step::Struct(items.len()));
-                        for item in items.into_iter().rev() {
-                            steps.push(Step::Enter(item));
-                        }
-                    }
-                    AbiStackValue::Map(entries) => {
-                        steps.push(Step::Map(entries.len()));
-                        for (key, value) in entries.into_iter().rev() {
-                            steps.push(Step::Enter(value));
-                            steps.push(Step::Enter(key));
-                        }
-                    }
-                },
-                Step::Array(len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(self.array(items));
-                }
-                Step::Struct(len) => {
-                    let items = take_tail(&mut built, len);
-                    built.push(self.r#struct(items));
-                }
-                Step::Map(len) => {
-                    let mut flat = take_tail(&mut built, len.saturating_mul(2));
-                    let mut entries = Vec::with_capacity(len);
-                    let mut rest = flat.drain(..);
-                    while let (Some(key), Some(value)) = (rest.next(), rest.next()) {
-                        entries.push((key, value));
-                    }
-                    built.push(self.map(entries));
-                }
-            }
+/// The walk behind `clone_struct_for_storage`.
+///
+/// Mirrors C# `Struct.Clone` (neo-vm v3.10.1): a struct is copied because
+/// it is a mutable value type, and the copy copies the structs nested in
+/// it. Every other item, including an Array or a Map held by the copied
+/// struct, is shared with the value that was stored.
+impl<'a> TreeWalk<&'a StackValue, StackValue, u64> for CompoundIds {
+    type Error = !;
+
+    fn enter(&mut self, value: &'a StackValue) -> Result<Step<&'a StackValue, StackValue, u64>, !> {
+        Ok(match value {
+            StackValue::Struct(_, items) => Step::Compound(self.alloc(), items.iter().collect()),
+            shared => Step::Leaf(shared.clone()),
+        })
+    }
+
+    fn close(&mut self, id: u64, children: Vec<StackValue>) -> StackValue {
+        StackValue::Struct(id, children)
+    }
+}
+
+/// The walk behind `import_abi`: every compound and buffer of the imported
+/// value gets a fresh identity.
+impl TreeWalk<AbiStackValue, StackValue, Compound> for CompoundIds {
+    type Error = !;
+
+    fn enter(
+        &mut self,
+        value: AbiStackValue,
+    ) -> Result<Step<AbiStackValue, StackValue, Compound>, !> {
+        Ok(match value {
+            AbiStackValue::Integer(value) => Step::Leaf(StackValue::Integer(value)),
+            AbiStackValue::BigInteger(bytes) => Step::Leaf(StackValue::BigInteger(bytes)),
+            AbiStackValue::ByteString(bytes) => Step::Leaf(StackValue::ByteString(bytes)),
+            AbiStackValue::Boolean(value) => Step::Leaf(StackValue::Boolean(value)),
+            AbiStackValue::Pointer(value) => Step::Leaf(StackValue::Pointer(value as usize)),
+            AbiStackValue::Buffer(bytes) => Step::Leaf(StackValue::Buffer(self.alloc(), bytes)),
+            AbiStackValue::Interop(handle) => Step::Leaf(StackValue::Interop(handle)),
+            AbiStackValue::Iterator(handle) => Step::Leaf(StackValue::Iterator(handle)),
+            AbiStackValue::Null => Step::Leaf(StackValue::Null),
+            AbiStackValue::Array(items) => Step::Compound(Compound::Array, items),
+            AbiStackValue::Struct(items) => Step::Compound(Compound::Struct, items),
+            AbiStackValue::Map(entries) => Step::Compound(
+                Compound::Map,
+                entries
+                    .into_iter()
+                    .flat_map(|(key, value)| [key, value])
+                    .collect(),
+            ),
+        })
+    }
+
+    fn close(&mut self, kind: Compound, children: Vec<StackValue>) -> StackValue {
+        match kind {
+            Compound::Array => self.array(children),
+            Compound::Struct => self.r#struct(children),
+            Compound::Map => self.map(map_entries(children)),
         }
-        built.pop().expect("import_abi builds exactly one value")
     }
 }
 
@@ -626,12 +514,11 @@ pub(crate) fn structurally_equal(left: &StackValue, right: &StackValue) -> bool 
                 if left.len() != right.len() {
                     return false;
                 }
-                for ((left_key, left_value), (right_key, right_value)) in
-                    left.iter().zip(right.iter())
-                {
-                    pending.push((left_value, right_value));
-                    pending.push((left_key, right_key));
-                }
+                pending.extend(left.iter().zip(right).flat_map(
+                    |((left_key, left_value), (right_key, right_value))| {
+                        [(left_value, right_value), (left_key, right_key)]
+                    },
+                ));
             }
             _ => return false,
         }

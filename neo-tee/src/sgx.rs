@@ -5,9 +5,10 @@
 use crate::attestation::Quote;
 use crate::error::{EnclaveInitError, TeeError, TeeResult};
 use libloading::{Library, Symbol};
-use sha2::{Digest, Sha256};
+use neo_crypto::Hex;
+use neo_crypto::Sha256Hasher;
+use neo_primitives::time_provider::unix_secs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, os::raw::c_long};
 use tracing::{debug, info, warn};
 
@@ -119,8 +120,8 @@ pub(crate) fn verify_quote_signature(quote: &[u8]) -> TeeResult<DcapVerification
     let outcome = verify_quote_with_dcap(quote)?;
     enforce_dcap_policy(
         outcome,
-        read_bool_env(ENV_SGX_ALLOW_NON_TERMINAL_QV),
-        read_bool_env(ENV_SGX_ALLOW_EXPIRED_COLLATERAL),
+        neo_primitives::env::flag(ENV_SGX_ALLOW_NON_TERMINAL_QV, false),
+        neo_primitives::env::flag(ENV_SGX_ALLOW_EXPIRED_COLLATERAL, false),
     )?;
     Ok(outcome)
 }
@@ -147,8 +148,8 @@ pub(crate) fn verify_quote_evidence(
     let outcome = verify_quote_with_dcap(quote)?;
     enforce_dcap_policy(
         outcome,
-        read_bool_env(ENV_SGX_ALLOW_NON_TERMINAL_QV),
-        read_bool_env(ENV_SGX_ALLOW_EXPIRED_COLLATERAL),
+        neo_primitives::env::flag(ENV_SGX_ALLOW_NON_TERMINAL_QV, false),
+        neo_primitives::env::flag(ENV_SGX_ALLOW_EXPIRED_COLLATERAL, false),
     )?;
 
     if let Some(expected) = expected_mrenclave
@@ -228,7 +229,7 @@ fn ensure_hardware_prerequisites() -> TeeResult<()> {
 fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
     if let Ok(hex_quote) = std::env::var(ENV_SGX_QUOTE_HEX) {
         let trimmed = normalize_hex_input(&hex_quote);
-        let decoded = hex::decode(trimmed).map_err(|e| {
+        let decoded = Hex::try_decode(trimmed).map_err(|e| {
             TeeError::enclave_init_error(
                 EnclaveInitError::HardwareUnavailable,
                 format!("{ENV_SGX_QUOTE_HEX} is not valid hex: {e}"),
@@ -243,8 +244,9 @@ fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
         return Ok(decoded);
     }
 
-    let quote_path =
-        env_path(ENV_SGX_QUOTE_PATH).unwrap_or_else(|| sealed_data_path.join("sgx.quote"));
+    let quote_path = neo_primitives::env::value(ENV_SGX_QUOTE_PATH)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sealed_data_path.join("sgx.quote"));
     let quote = fs::read(&quote_path).map_err(|e| {
         TeeError::enclave_init_error(
             EnclaveInitError::HardwareUnavailable,
@@ -266,9 +268,7 @@ fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
 }
 
 fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
-    let allow_host_key = std::env::var("NEO_TEE_ALLOW_HOST_SEALING_KEY")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let allow_host_key = neo_primitives::env::flag("NEO_TEE_ALLOW_HOST_SEALING_KEY", false);
     if !allow_host_key {
         return Err(TeeError::enclave_init_error(
             EnclaveInitError::HardwareUnavailable,
@@ -285,7 +285,8 @@ fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
         });
     }
 
-    let key_path = env_path(ENV_SGX_SEALING_KEY_PATH)
+    let key_path = neo_primitives::env::value(ENV_SGX_SEALING_KEY_PATH)
+        .map(PathBuf::from)
         .unwrap_or_else(|| sealed_data_path.join("sgx.sealing_key"));
     let raw = fs::read(&key_path).map_err(|e| {
         TeeError::enclave_init_error(
@@ -321,7 +322,7 @@ fn parse_key_file_contents(data: &[u8]) -> Option<[u8; 32]> {
 
 fn decode_sealing_key_from_hex(input: &str) -> Result<[u8; 32], String> {
     let normalized = normalize_hex_input(input);
-    let bytes = hex::decode(normalized).map_err(|e| e.to_string())?;
+    let bytes = Hex::try_decode(normalized).map_err(|e| e.to_string())?;
     if bytes.len() != 32 {
         return Err(format!("expected 32 bytes, got {}", bytes.len()));
     }
@@ -338,13 +339,10 @@ fn normalize_hex_input(input: &str) -> &str {
 }
 
 fn derive_key_binding_digest(key: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hasher.update(b"neo-tee-sgx-sealing-key-v1");
     hasher.update(key);
-    let digest = hasher.finalize();
-    let mut output = [0u8; 32];
-    output.copy_from_slice(&digest);
-    output
+    hasher.finalize()
 }
 
 fn verify_quote_with_dcap(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
@@ -366,10 +364,7 @@ fn verify_quote_with_dcap(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
         })?
     };
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = unix_secs();
     let expiration_check_date = now.try_into().unwrap_or(c_long::MAX);
 
     let mut collateral_expiration_status = 1u32;
@@ -525,26 +520,6 @@ fn qv_error_description(error: u32) -> &'static str {
         0x0000_E040 => "service unavailable",
         _ => "unknown",
     }
-}
-
-pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-fn read_bool_env(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

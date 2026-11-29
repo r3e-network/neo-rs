@@ -3,6 +3,8 @@ use super::super::super::json::build_neofs_header_payload;
 #[cfg(feature = "neofs-grpc")]
 use base64::Engine as _;
 #[cfg(feature = "neofs-grpc")]
+use neo_crypto::Base58;
+#[cfg(feature = "neofs-grpc")]
 use reqwest::header::{HeaderMap, HeaderValue};
 
 #[cfg(feature = "neofs-grpc")]
@@ -11,9 +13,9 @@ fn build_neofs_header_payload_includes_fields() {
     let container_bytes = [1u8; 32];
     let object_bytes = [2u8; 32];
     let owner_bytes = [3u8; 25];
-    let container = bs58::encode(container_bytes).into_string();
-    let object = bs58::encode(object_bytes).into_string();
-    let owner = bs58::encode(owner_bytes).into_string();
+    let container = Base58::encode(&container_bytes);
+    let object = Base58::encode(&object_bytes);
+    let owner = Base58::encode(&owner_bytes);
     let container_b64 = base64::engine::general_purpose::STANDARD.encode(container_bytes);
     let object_b64 = base64::engine::general_purpose::STANDARD.encode(object_bytes);
     let owner_b64 = base64::engine::general_purpose::STANDARD.encode(owner_bytes);
@@ -47,7 +49,7 @@ fn build_neofs_header_payload_includes_fields() {
 #[test]
 fn build_neofs_header_payload_falls_back_to_attribute_headers() {
     let container_bytes = [1u8; 32];
-    let container = bs58::encode(container_bytes).into_string();
+    let container = Base58::encode(&container_bytes);
     let container_b64 = base64::engine::general_purpose::STANDARD.encode(container_bytes);
     let mut headers = HeaderMap::new();
     headers.insert("X-Container-Id", HeaderValue::from_str(&container).unwrap());

@@ -63,10 +63,11 @@
 //!   a documented gap (see the crate-level SGX status notes).
 
 use crate::error::{TeeError, TeeResult};
-use sha2::{Digest, Sha256};
+use neo_crypto::Crypto;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use super::TeeEnclave;
 
 /// File name of the rollback floor witness inside the sealed-data directory.
 pub const FLOOR_FILE_NAME: &str = ".rollback_floor";
@@ -95,7 +96,7 @@ fn encode(value: u64) -> [u8; FLOOR_FILE_LEN] {
     buf[4] = VERSION;
     // buf[5..8] stay zero (reserved, must verify zero on load)
     buf[8..HEADER_LEN].copy_from_slice(&value.to_le_bytes());
-    let digest = Sha256::digest(&buf[..HEADER_LEN]);
+    let digest = Crypto::sha256(&buf[..HEADER_LEN]);
     buf[HEADER_LEN..].copy_from_slice(&digest);
     buf
 }
@@ -125,8 +126,8 @@ fn decode(bytes: &[u8]) -> TeeResult<u64> {
     if bytes[5..8].iter().any(|b| *b != 0) {
         return Err(corrupt("reserved bytes are non-zero"));
     }
-    let digest = Sha256::digest(&bytes[..HEADER_LEN]);
-    if &bytes[HEADER_LEN..] != digest.as_slice() {
+    let digest = Crypto::sha256(&bytes[..HEADER_LEN]);
+    if bytes[HEADER_LEN..] != digest {
         return Err(corrupt("digest mismatch"));
     }
 
@@ -151,96 +152,65 @@ pub fn load(path: &Path) -> TeeResult<Option<u64>> {
 
 /// Atomically persist the rollback floor witness.
 ///
-/// Write-through order (mirrors the `put_sync`/durable-rename pattern used by
-/// `neo-consensus` and `neo-core`'s durable stores):
-///
-/// 1. write `path + ".tmp"` in the same directory,
-/// 2. `sync_all` so the content reaches storage before the swap,
-/// 3. durable replace of the target (POSIX `rename` + parent-dir `sync_all`;
-///    Windows `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING |
-///    MOVEFILE_WRITE_THROUGH`),
-/// 4. owner-only ACL on the witness.
-///
-/// The temporary file lives in the same directory so the rename is atomic on
-/// both platforms; a crash at any point leaves either the old or the new
-/// complete floor file, never a torn one.
+/// The content is swapped in through
+/// [`neo_primitives::durable_fs::write_file_durable`] and then restricted to
+/// the owner. A crash at any point leaves either the old or the new complete
+/// floor file, never a torn one.
 pub fn store(path: &Path, value: u64) -> TeeResult<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let encoded = encode(value);
-    let mut temp_path = path.as_os_str().to_os_string();
-    temp_path.push(".tmp");
-    let temp_path = PathBuf::from(temp_path);
-
-    let result = (|| -> TeeResult<()> {
-        let mut file = fs::File::create(&temp_path)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
-        replace_file_durable(&temp_path, path)?;
-        crate::fs_acl::restrict_owner_only(path)?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        // Best-effort cleanup; the next successful store overwrites it anyway.
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
+    neo_primitives::durable_fs::write_file_durable(path, &encode(value))?;
+    crate::fs_acl::restrict_owner_only(path)?;
+    Ok(())
 }
 
-#[cfg(not(windows))]
-fn replace_file_durable(temp_path: &Path, path: &Path) -> TeeResult<()> {
-    fs::rename(temp_path, path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::File::open(parent)?.sync_all()?;
+/// T43: raise the EXTERNAL rollback floor to cover a freshly sealed blob.
+///
+/// The floor is persisted next to the sealed blobs, so a later rollback of
+/// the host-side counter state can be detected at unseal time. Fail closed:
+/// if the floor cannot be loaded (corrupt) or persisted, the caller refuses
+/// to hand out the blob.
+pub(crate) fn raise_to_cover(sealed_data_path: &Path, counter: u64) -> TeeResult<()> {
+    let floor_path = floor_path(sealed_data_path);
+    let current_floor = load(&floor_path)?.unwrap_or(0);
+    if counter > current_floor {
+        store(&floor_path, counter)?;
     }
     Ok(())
 }
 
-#[cfg(windows)]
-fn replace_file_durable(temp_path: &Path, path: &Path) -> TeeResult<()> {
-    use std::os::windows::ffi::OsStrExt;
+/// T43 acceptance rule for one sealed blob:
+/// `blob_counter <= floor <= enclave.current_counter()`, enforced against the
+/// external floor witness. Every inconsistency fails closed.
+///
+/// `blob_kind` names the blob in error messages ("sealed blob", "sealed KEM
+/// blob"), `missing_detail` extends the missing-witness message, and `verb`
+/// names the refused operation ("unseal", "decapsulate").
+pub(crate) fn enforce_blob_counter(
+    enclave: &TeeEnclave,
+    blob_counter: u64,
+    blob_kind: &str,
+    missing_detail: &str,
+    verb: &str,
+) -> TeeResult<()> {
+    let floor_path = floor_path(enclave.config().sealed_data_path.as_path());
+    let enclave_counter = enclave.current_counter()?;
+    let floor = load(&floor_path)?.ok_or_else(|| {
+        TeeError::RollbackProtection(format!(
+            "rollback floor witness {floor_path:?} is missing while a {blob_kind} exists{missing_detail}; refusing to {verb} (fail-closed)"
+        ))
+    })?;
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(
-            existing_file_name: *const u16,
-            new_file_name: *const u16,
-            flags: u32,
-        ) -> i32;
+    if floor > enclave_counter {
+        return Err(TeeError::RollbackProtection(format!(
+            "sealed-data state was rolled back: rollback floor {floor} is ahead of the enclave monotonic counter {enclave_counter}; refusing to {verb} (fail-closed)"
+        )));
     }
 
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let source: Vec<u16> = temp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let target: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: both paths are valid, NUL-terminated UTF-16 buffers for the
-    // duration of the call, and the final pointer is not retained.
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        return Err(TeeError::IoError(std::io::Error::last_os_error()));
+    if blob_counter > floor {
+        return Err(TeeError::RollbackProtection(format!(
+            "{blob_kind} counter {blob_counter} is ahead of the rollback floor {floor}; the floor witness was rolled back or the blob is foreign; refusing to {verb} (fail-closed)"
+        )));
     }
+
     Ok(())
 }
 

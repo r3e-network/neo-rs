@@ -1,11 +1,11 @@
 use crate::persistence::data_cache::prefetch::PrefetchConfig;
 use crate::persistence::read_cache::ReadCacheConfig;
-use crate::types::{StorageItem, StorageKey};
+use crate::types::StorageKey;
 use std::collections::HashMap;
 use thiserror::Error;
 
 /// Represents an entry in the cache.
-pub type Trackable = crate::cache::TrackableEntry<StorageItem>;
+pub use crate::cache::Trackable;
 
 /// Internal state protected by RwLock for thread-safe Copy-on-Write
 pub(crate) struct InnerState {

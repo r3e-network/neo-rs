@@ -62,37 +62,22 @@ impl RemoteNode {
         let now = std::time::Instant::now();
         let mut hashes = Vec::with_capacity(payload.hashes.len());
 
-        match payload.inventory_type {
-            InventoryType::Block => {
-                for hash in payload.hashes.iter().copied() {
-                    if self.should_skip_inventory(&hash) {
-                        continue;
-                    }
-                    if self.system.contains_block(&hash) {
-                        continue;
-                    }
-                    hashes.push(hash);
-                }
+        for hash in payload.hashes.iter().copied() {
+            if self.should_skip_inventory(&hash) {
+                continue;
             }
-            InventoryType::Transaction => {
-                for hash in payload.hashes.iter().copied() {
-                    if self.should_skip_inventory(&hash) {
-                        continue;
-                    }
-                    if self.system.contains_ledger_transaction(&hash) {
-                        continue;
-                    }
-                    hashes.push(hash);
+            let known = match payload.inventory_type {
+                InventoryType::Block => self.system.contains_block(&hash),
+                InventoryType::Transaction => {
+                    self.system.contains_ledger_transaction(&hash)
+                        || self.system.is_recently_rejected(&hash)
                 }
+                _ => false,
+            };
+            if known {
+                continue;
             }
-            _ => {
-                for hash in payload.hashes.iter().copied() {
-                    if self.should_skip_inventory(&hash) {
-                        continue;
-                    }
-                    hashes.push(hash);
-                }
-            }
+            hashes.push(hash);
         }
 
         if hashes.is_empty() {
@@ -135,6 +120,58 @@ impl RemoteNode {
         }
     }
 
+    /// Admits a received payload by the `hash` it computed, provided this
+    /// session is the first to see it: a hash failure is logged and the payload
+    /// rejected, an already admitted hash is dropped, and otherwise the
+    /// inventory task waiting on the payload is released.
+    fn admit_received_hash(
+        &mut self,
+        hash: neo_io_crate::IoResult<UInt256>,
+        what: &str,
+        ctx: &neo_actors::ActorContext,
+    ) -> Option<UInt256> {
+        let hash = match hash {
+            Ok(hash) => hash,
+            Err(error) => {
+                warn!(
+                    target: "neo",
+                    endpoint = %self.endpoint,
+                    error = %error,
+                    "{what} hash computation failed, rejecting"
+                );
+                return None;
+            }
+        };
+        if !self.known_hashes.try_add(hash) {
+            return None;
+        }
+        self.pending_known_hashes.remove(&hash);
+        self.notify_inventory_completed(hash, None, None, ctx);
+        Some(hash)
+    }
+
+    /// Sends `block` to the peer, filtered through its bloom filter when one is
+    /// registered and in full otherwise; a filter payload that cannot be built
+    /// is logged and the block skipped.
+    async fn send_block(&mut self, block: Block, hash: UInt256) -> neo_actors::ActorResult {
+        let message = match self.bloom_filter_flags(&block) {
+            Some(flags) => match MerkleBlockPayload::try_create(&block, flags) {
+                Ok(payload) => ProtocolMessage::MerkleBlock(payload),
+                Err(error) => {
+                    warn!(
+                        target: "neo",
+                        hash = %hash,
+                        error = %error,
+                        "failed to build merkle block payload"
+                    );
+                    return Ok(());
+                }
+            },
+            None => ProtocolMessage::Block(block),
+        };
+        self.enqueue_immediate(NetworkMessage::new(message)).await
+    }
+
     pub(super) async fn on_transaction(
         &mut self,
         transaction: Transaction,
@@ -153,24 +190,14 @@ impl RemoteNode {
             return Ok(());
         }
 
-        let hash = match transaction.try_hash() {
-            Ok(hash) => hash,
-            Err(error) => {
-                warn!(
-                    target: "neo",
-                    endpoint = %self.endpoint,
-                    error = %error,
-                    "transaction hash computation failed, rejecting"
-                );
-                return Ok(());
-            }
-        };
-        if !self.known_hashes.try_add(hash) {
+        let Some(hash) = self.admit_received_hash(transaction.try_hash(), "transaction", ctx)
+        else {
             return Ok(());
-        }
-        self.pending_known_hashes.remove(&hash);
-        self.notify_inventory_completed(hash, None, None, ctx);
+        };
 
+        // Refused since the last block: the refusal still holds, so the
+        // verification is not repeated for another peer.
+        let recently_rejected = self.system.is_recently_rejected(&hash);
         let contains = self.system.contains_transaction(&hash);
         let signer_accounts: Vec<UInt160> = transaction
             .signers()
@@ -180,13 +207,14 @@ impl RemoteNode {
         let has_conflict = !signer_accounts.is_empty()
             && self.system.contains_conflict_hash(&hash, &signer_accounts);
 
-        if contains != ContainsTransactionType::NotExist || has_conflict {
+        if recently_rejected || contains != ContainsTransactionType::NotExist || has_conflict {
             trace!(
                 target: "neo",
                 hash = %hash,
                 contains = ?contains,
                 has_conflict,
-                "transaction skipped because it is already known or conflicts on-chain"
+                recently_rejected,
+                "transaction skipped because it is already known, recently refused or conflicts on-chain"
             );
             return Ok(());
         }
@@ -304,23 +332,10 @@ impl RemoteNode {
         mut payload: ExtensiblePayload,
         ctx: &mut neo_actors::ActorContext,
     ) -> neo_actors::ActorResult {
-        let hash = match payload.try_hash() {
-            Ok(hash) => hash,
-            Err(error) => {
-                warn!(
-                    target: "neo",
-                    endpoint = %self.endpoint,
-                    error = %error,
-                    "extensible payload hash computation failed, rejecting"
-                );
-                return Ok(());
-            }
-        };
-        if !self.known_hashes.try_add(hash) {
+        let Some(hash) = self.admit_received_hash(payload.try_hash(), "extensible payload", ctx)
+        else {
             return Ok(());
-        }
-        self.pending_known_hashes.remove(&hash);
-        self.notify_inventory_completed(hash, None, None, ctx);
+        };
         trace!(target: "neo", hash = %hash, "extensible payload received");
         if let Err(err) = self
             .system
@@ -389,29 +404,7 @@ impl RemoteNode {
                         continue;
                     }
                     if let Some(block) = self.system.try_get_block(&hash) {
-                        if let Some(flags) = self.bloom_filter_flags(&block) {
-                            let payload = match MerkleBlockPayload::try_create(&block, flags) {
-                                Ok(payload) => payload,
-                                Err(error) => {
-                                    warn!(
-                                        target: "neo",
-                                        hash = %hash,
-                                        error = %error,
-                                        "failed to build merkle block payload"
-                                    );
-                                    continue;
-                                }
-                            };
-                            self.enqueue_immediate(NetworkMessage::new(
-                                ProtocolMessage::MerkleBlock(payload),
-                            ))
-                            .await?;
-                        } else {
-                            self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Block(
-                                block,
-                            )))
-                            .await?;
-                        }
+                        self.send_block(block, hash).await?;
                     } else {
                         not_found.push(hash);
                     }
@@ -491,26 +484,7 @@ impl RemoteNode {
             let Some(block) = self.system.try_get_block(&hash) else {
                 break;
             };
-
-            if let Some(flags) = self.bloom_filter_flags(&block) {
-                let payload = match MerkleBlockPayload::try_create(&block, flags) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        warn!(
-                            target: "neo",
-                            hash = %hash,
-                            error = %error,
-                            "failed to build merkle block payload"
-                        );
-                        continue;
-                    }
-                };
-                self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::MerkleBlock(payload)))
-                    .await?;
-            } else {
-                self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Block(block)))
-                    .await?;
-            }
+            self.send_block(block, hash).await?;
         }
 
         Ok(())

@@ -1,49 +1,12 @@
 //! Integration tests for Treasury native contract.
 
+mod common;
+
+use common::make_test_engine;
 use neo_native_contracts::{NativeContract, TreasuryContract};
-use neo_protocol::execution::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_storage::persistence::PersistenceDataCache;
 use std::sync::Arc;
-
-fn make_test_settings() -> ProtocolSettings {
-    ProtocolSettings::default()
-}
-
-fn make_test_block(index: u32) -> Block {
-    let header = neo_protocol::execution::BlockHeader::new(
-        0,                               // version
-        neo_primitives::UInt256::zero(), // previous_hash
-        neo_primitives::UInt256::zero(), // merkle_root
-        1468595301000,                   // timestamp
-        0,                               // nonce
-        index,                           // index
-        0,                               // primary_index
-        neo_primitives::UInt160::zero(), // next_consensus
-        vec![],                          // witnesses
-    );
-    Block::new(header, vec![])
-}
-
-fn make_test_engine(snapshot: Arc<PersistenceDataCache>) -> ApplicationEngine {
-    let settings = make_test_settings();
-    let block = make_test_block(0);
-
-    ApplicationEngine::new(
-        neo_primitives::trigger_type::TriggerType::Application,
-        None,
-        snapshot,
-        Some(neo_protocol::execution::conversions::convert_ledger_block(
-            block,
-        )),
-        settings,
-        i64::MAX,
-        None,
-        neo_native_contracts::composition::default_native_services(),
-    )
-    .expect("create engine")
-}
 
 #[test]
 fn treasury_has_correct_id() {
@@ -93,14 +56,13 @@ fn treasury_supports_nep_standards() {
 }
 
 #[test]
-fn treasury_verify_method_exists() {
+fn treasury_verify_rejects_a_call_without_committee_witness() {
     let treasury = TreasuryContract::new();
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let mut engine = make_test_engine(snapshot);
 
-    // Should not panic - method exists
-    let result = treasury.invoke(&mut engine, "verify", &[]);
-    assert!(result.is_ok() || result.is_err()); // Either succeeds or fails validation
+    let result = treasury.invoke(&mut engine, "verify", &[]).expect("verify");
+    assert_eq!(result, vec![0]);
 }
 
 #[test]

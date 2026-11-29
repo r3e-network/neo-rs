@@ -20,7 +20,6 @@ crate::uint_type! {
 }
 
 impl UInt256 {
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
     /// Returns a 32-bit hash code for this uint (matches C# `UInt256.GetHashCode`).
     pub const fn hash_code(&self) -> i32 {

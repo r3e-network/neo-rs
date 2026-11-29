@@ -110,7 +110,6 @@ impl Default for HardforkManager {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
     use super::*;
 

@@ -11,19 +11,15 @@
 //!
 
 use super::*;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::impl_native_contract;
-use neo_smart_contract::manifest::ContractEventDescriptor;
 use neo_smart_contract::storage_context::StorageContext;
 use neo_vm::BinarySerializer;
 use neo_vm::ExecutionEngineLimits;
 use neo_vm::Interoperable;
-use std::sync::OnceLock;
 
 fn contract_query_cache_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NEO_RS_DISABLE_CONTRACT_QUERY_CACHE").is_none())
+    !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_QUERY_CACHE")
 }
 
 fn put_storage_if_changed(
@@ -41,8 +37,16 @@ fn put_storage_if_changed(
     Ok(())
 }
 
+/// Serializes a deployed contract's state for the `getContract`-family
+/// responses.
+fn serialize_contract_state(contract: &ContractState) -> Result<Vec<u8>> {
+    let item = contract.to_stack_item()?;
+    BinarySerializer::serialize(&item, &ExecutionEngineLimits::default())
+        .map_err(|e| Error::serialization(format!("Failed to serialize contract state: {e}")))
+}
+
 impl NativeContract for ContractManagement {
-    impl_native_contract!(metadata_only: hash, "ContractManagement", methods);
+    impl_native_contract!(metadata_only: hash, "ContractManagement", methods, events = event_descriptors);
 
     fn id(&self) -> i32 {
         self.id
@@ -50,14 +54,6 @@ impl NativeContract for ContractManagement {
 
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         self.hydrate_from_engine(engine)
-    }
-
-    fn events(
-        &self,
-        _settings: &ProtocolSettings,
-        _block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors()
     }
 
     fn invoke(
@@ -83,17 +79,7 @@ impl NativeContract for ContractManagement {
                     engine.snapshot_cache().as_ref(),
                     &hash,
                 )? {
-                    Some(contract) => {
-                        let item = contract.to_stack_item()?;
-                        let bytes =
-                            BinarySerializer::serialize(&item, &ExecutionEngineLimits::default())
-                                .map_err(|e| {
-                                Error::serialization(format!(
-                                    "Failed to serialize contract state: {e}"
-                                ))
-                            })?;
-                        Some(bytes)
-                    }
+                    Some(contract) => Some(serialize_contract_state(&contract)?),
                     None => None,
                 };
                 if cache_enabled {
@@ -228,17 +214,7 @@ impl NativeContract for ContractManagement {
                     .ok_or_else(|| Error::invalid_argument("Invalid contract ID".to_string()))?;
                 match Self::get_contract_by_id_from_snapshot(engine.snapshot_cache().as_ref(), id)?
                 {
-                    Some(contract) => {
-                        let item = contract.to_stack_item()?;
-                        let bytes =
-                            BinarySerializer::serialize(&item, &ExecutionEngineLimits::default())
-                                .map_err(|e| {
-                                Error::serialization(format!(
-                                    "Failed to serialize contract state: {e}"
-                                ))
-                            })?;
-                        Ok(bytes)
-                    }
+                    Some(contract) => Ok(serialize_contract_state(&contract)?),
                     None => Ok(vec![]),
                 }
             }

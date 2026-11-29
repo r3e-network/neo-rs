@@ -1,4 +1,4 @@
-use futures::stream;
+use futures::Stream;
 use hyper::server::accept::from_stream;
 use hyper::service::{make_service_fn, service_fn};
 use neo_system::NeoSystem;
@@ -13,7 +13,6 @@ use rustls::ServerConfig;
 use serde_json::Value;
 use std::sync::LazyLock;
 use tokio::{
-    net::TcpListener,
     sync::{Semaphore, oneshot},
     task::JoinHandle,
     time::sleep,
@@ -36,7 +35,9 @@ use super::session::Session;
 use crate::client_identity;
 use crate::rpc_exception::RpcException;
 use crate::rpc_method_attribute::RpcMethodDescriptor;
-use crate::rpc_transport::{PlainConnection, TlsConnection, apply_tcp_keepalive, log_join_error};
+use crate::rpc_transport::{
+    PlainConnection, RpcConnection, TlsConnection, bind_listener, log_join_error, spawn_accept_loop,
+};
 use warp::Filter;
 use warp::filters::compression;
 
@@ -125,6 +126,15 @@ impl RpcHandler {
     pub fn callback(&self) -> Arc<RpcCallback> {
         Arc::clone(&self.callback)
     }
+
+    /// Finds the handler registered for `method`, matching ASCII
+    /// case-insensitively.
+    #[must_use]
+    pub fn find<'a>(handlers: &'a [RpcHandler], method: &str) -> Option<&'a RpcHandler> {
+        handlers
+            .iter()
+            .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(method))
+    }
 }
 
 pub(crate) fn rpc_handler(
@@ -162,6 +172,56 @@ pub static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     }
     counter
 });
+
+/// Serves `routes` on the accepted connections until `shutdown_rx` fires.
+///
+/// Every request goes through the admission gate bound to its connection's
+/// peer address (R-7(d)), so handlers that create iterator sessions can
+/// enforce per-client quotas without access to the HTTP request. `accept_task`,
+/// the detached accept loop, is aborted with the server.
+fn serve_connections<C, I>(
+    connections: I,
+    routes: warp::filters::BoxedFilter<(impl warp::Reply + 'static,)>,
+    gate: Arc<HttpGate>,
+    settings: &RpcServerConfig,
+    shutdown_rx: oneshot::Receiver<()>,
+    accept_task: Option<JoinHandle<()>>,
+) -> JoinHandle<()>
+where
+    C: RpcConnection,
+    I: Stream<Item = io::Result<C>> + Send + 'static,
+{
+    let svc = warp::service(routes);
+    let make_svc = make_service_fn(move |conn: &C| {
+        let remote_addr = conn.remote_addr();
+        let svc = svc.clone();
+        let gate = Arc::clone(&gate);
+
+        async move {
+            Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
+                Arc::clone(&gate).serve_scoped(remote_addr, req, svc.clone())
+            }))
+        }
+    });
+
+    let mut builder = hyper::Server::builder(from_stream(connections)).http1_only(true);
+    if settings.request_headers_timeout > 0 {
+        builder = builder.http1_header_read_timeout(settings.request_headers_timeout_duration());
+    }
+
+    let server = builder.serve(make_svc);
+    let server = server.with_graceful_shutdown(async move {
+        let _ = shutdown_rx.await;
+        if let Some(accept_task) = accept_task {
+            accept_task.abort();
+        }
+    });
+    tokio::spawn(async move {
+        if let Err(err) = server.await {
+            error!("RPC server error: {err}");
+        }
+    })
+}
 
 pub struct RpcServer {
     system: Arc<NeoSystem>,
@@ -330,7 +390,6 @@ impl RpcServer {
         } else {
             rpc_routes.boxed()
         };
-        let svc = warp::service(routes);
         // R-9: admission limit and Basic auth run on the request head, ahead
         // of the routes and therefore ahead of any body read or parse.
         let gate = Arc::new(HttpGate::new(auth, &self.settings));
@@ -344,30 +403,8 @@ impl RpcServer {
                 );
             }
 
-            let std_listener = match std::net::TcpListener::bind(address) {
-                Ok(listener) => listener,
-                Err(err) => {
-                    error!("error binding RPC TLS server to {address}: {err}");
-                    return;
-                }
-            };
-            let bound_addr = match std_listener.local_addr() {
-                Ok(addr) => addr,
-                Err(err) => {
-                    error!("error getting RPC TLS bound address: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = std_listener.set_nonblocking(true) {
-                error!("error configuring RPC TLS listener: {err}");
+            let Some((listener, bound_addr)) = bind_listener(address, "RPC TLS") else {
                 return;
-            }
-            let listener = match TcpListener::from_std(std_listener) {
-                Ok(listener) => listener,
-                Err(err) => {
-                    error!("error initializing RPC TLS listener: {err}");
-                    return;
-                }
             };
 
             let tls_acceptor = TlsAcceptor::from(tls_config);
@@ -378,179 +415,74 @@ impl RpcServer {
             const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
             let (conn_tx, conn_rx) =
                 futures::channel::mpsc::unbounded::<Result<TlsConnection, io::Error>>();
-            let accept_loop = {
-                let conn_tx = conn_tx.clone();
-                tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((stream, remote_addr)) => {
-                                apply_tcp_keepalive(&stream, keepalive);
-                                let Ok(permit) = connection_limiter.clone().try_acquire_owned()
-                                else {
-                                    debug!(
-                                        "RPC max concurrent connections reached; dropping {remote_addr}"
-                                    );
-                                    continue;
-                                };
-                                let tls_acceptor = tls_acceptor.clone();
-                                let conn_tx = conn_tx.clone();
-                                tokio::spawn(async move {
-                                    match tokio::time::timeout(
-                                        TLS_HANDSHAKE_DEADLINE,
-                                        tls_acceptor.accept(stream),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(tls_stream)) => {
-                                            let conn =
-                                                TlsConnection::new(tls_stream, remote_addr, permit);
-                                            // If the receiver is gone (server shutting
-                                            // down) `conn` drops here, releasing the permit.
-                                            let _ = conn_tx.unbounded_send(Ok(conn));
-                                        }
-                                        Ok(Err(err)) => {
-                                            warn!(
-                                                "RPC TLS handshake failed for {remote_addr}: {err}"
-                                            );
-                                        }
-                                        Err(_) => {
-                                            debug!("RPC TLS handshake timed out for {remote_addr}");
-                                        }
-                                    }
-                                });
+            let accept_loop = spawn_accept_loop(
+                listener,
+                Arc::clone(&connection_limiter),
+                keepalive,
+                "RPC TLS",
+                move |stream, remote_addr, permit| {
+                    let tls_acceptor = tls_acceptor.clone();
+                    let conn_tx = conn_tx.clone();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(
+                            TLS_HANDSHAKE_DEADLINE,
+                            tls_acceptor.accept(stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(tls_stream)) => {
+                                let conn = TlsConnection::new(tls_stream, remote_addr, permit);
+                                // If the receiver is gone (server shutting
+                                // down) `conn` drops here, releasing the permit.
+                                let _ = conn_tx.unbounded_send(Ok(conn));
                             }
-                            Err(err) => {
-                                error!("RPC TLS accept error: {err}");
-                                sleep(Duration::from_millis(250)).await;
+                            Ok(Err(err)) => {
+                                warn!("RPC TLS handshake failed for {remote_addr}: {err}");
+                            }
+                            Err(_) => {
+                                debug!("RPC TLS handshake timed out for {remote_addr}");
                             }
                         }
-                    }
-                })
-            };
-            drop(conn_tx);
-            let incoming = from_stream(conn_rx);
-            let svc = svc;
-            let make_svc = make_service_fn(move |conn: &TlsConnection| {
-                let remote_addr = conn.remote_addr();
-                let svc = svc.clone();
-                let gate = Arc::clone(&gate);
-
-                async move {
-                    Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                        // R-7(d): the gate binds the peer identity around the
-                        // whole call so handlers that create iterator sessions
-                        // can enforce per-client quotas without access to the
-                        // HTTP request.
-                        Arc::clone(&gate).serve_scoped(remote_addr, req, svc.clone())
-                    }))
-                }
-            });
-
-            let mut builder = hyper::Server::builder(incoming).http1_only(true);
-            if self.settings.request_headers_timeout > 0 {
-                builder = builder
-                    .http1_header_read_timeout(self.settings.request_headers_timeout_duration());
-            }
-
-            let server = builder.serve(make_svc);
-            let server = server.with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-                // Stop the detached TLS accept loop with the server.
-                accept_loop.abort();
-            });
-            let task = tokio::spawn(async move {
-                if let Err(err) = server.await {
-                    error!("RPC server error: {err}");
-                }
-            });
+                    });
+                },
+            );
+            let task = serve_connections(
+                conn_rx,
+                routes,
+                gate,
+                &self.settings,
+                shutdown_rx,
+                Some(accept_loop),
+            );
             (task, bound_addr)
         } else {
-            let svc = svc;
-            let std_listener = match std::net::TcpListener::bind(address) {
-                Ok(listener) => listener,
-                Err(err) => {
-                    error!("error binding RPC server to {address}: {err}");
-                    return;
-                }
-            };
-            let bound_addr = match std_listener.local_addr() {
-                Ok(addr) => addr,
-                Err(err) => {
-                    error!("error getting RPC bound address: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = std_listener.set_nonblocking(true) {
-                error!("error configuring RPC listener: {err}");
+            let Some((listener, bound_addr)) = bind_listener(address, "RPC") else {
                 return;
-            }
-            let listener = match TcpListener::from_std(std_listener) {
-                Ok(listener) => listener,
-                Err(err) => {
-                    error!("error initializing RPC listener: {err}");
-                    return;
-                }
             };
 
             let keepalive = self.settings.keep_alive_timeout_duration();
-            let incoming = stream::unfold(listener, move |listener| {
-                let connection_limiter = connection_limiter.clone();
-                async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((stream, remote_addr)) => {
-                                apply_tcp_keepalive(&stream, keepalive);
-                                let Ok(permit) = connection_limiter.clone().try_acquire_owned()
-                                else {
-                                    debug!(
-                                        "RPC max concurrent connections reached; dropping {remote_addr}"
-                                    );
-                                    continue;
-                                };
-                                let conn = PlainConnection::new(stream, remote_addr, permit);
-                                return Some((Ok::<PlainConnection, io::Error>(conn), listener));
-                            }
-                            Err(err) => {
-                                error!("RPC accept error: {err}");
-                                sleep(Duration::from_millis(250)).await;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            });
-            let incoming = from_stream(incoming);
-            let make_svc = make_service_fn(move |conn: &PlainConnection| {
-                let remote_addr = conn.remote_addr();
-                let svc = svc.clone();
-                let gate = Arc::clone(&gate);
-
-                async move {
-                    Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                        // R-7(d): the gate binds the peer identity around the
-                        // whole call so handlers that create iterator sessions
-                        // can enforce per-client quotas without access to the
-                        // HTTP request.
-                        Arc::clone(&gate).serve_scoped(remote_addr, req, svc.clone())
-                    }))
-                }
-            });
-
-            let mut builder = hyper::Server::builder(incoming).http1_only(true);
-            if self.settings.request_headers_timeout > 0 {
-                builder = builder
-                    .http1_header_read_timeout(self.settings.request_headers_timeout_duration());
-            }
-
-            let server = builder.serve(make_svc);
-            let server = server.with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            });
-            let task = tokio::spawn(async move {
-                if let Err(err) = server.await {
-                    error!("RPC server error: {err}");
-                }
-            });
+            let (conn_tx, conn_rx) =
+                futures::channel::mpsc::unbounded::<Result<PlainConnection, io::Error>>();
+            let accept_loop = spawn_accept_loop(
+                listener,
+                Arc::clone(&connection_limiter),
+                keepalive,
+                "RPC",
+                move |stream, remote_addr, permit| {
+                    let conn = PlainConnection::new(stream, remote_addr, permit);
+                    // If the receiver is gone (server shutting down) `conn` drops
+                    // here, releasing the permit.
+                    let _ = conn_tx.unbounded_send(Ok(conn));
+                },
+            );
+            let task = serve_connections(
+                conn_rx,
+                routes,
+                gate,
+                &self.settings,
+                shutdown_rx,
+                Some(accept_loop),
+            );
             (task, bound_addr)
         };
 

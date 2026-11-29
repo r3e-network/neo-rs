@@ -14,9 +14,10 @@ use super::{
     SignatureVerifier, SnapshotFactory, TxRelay,
 };
 
-use base64::Engine as _;
-use neo_crypto::{Crypto, ECPoint};
+use neo_crypto::Base64;
+use neo_crypto::{Crypto, ECPoint, Hex};
 use neo_primitives::UInt160;
+use neo_primitives::consensus::required_signatures;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Transaction;
 use neo_smart_contract::contract::Contract;
@@ -25,6 +26,18 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use tokio::task::JoinHandle;
+
+/// Builds the `submitoracleresponse` message body: the submitting oracle's
+/// public key, the request id in little-endian and the transaction signature.
+/// The sender (`send_response_signature`) and the verifier
+/// (`submit_oracle_response`) must agree on this layout byte-for-byte.
+fn submission_message(public_key: &ECPoint, request_id: u64, tx_sign: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(public_key.as_bytes().len() + 8 + tx_sign.len());
+    message.extend_from_slice(public_key.as_bytes());
+    message.extend_from_slice(&request_id.to_le_bytes());
+    message.extend_from_slice(tx_sign);
+    message
+}
 
 impl<S, W, Sig, TB, R, V> OracleService<S, W, Sig, TB, R, V>
 where
@@ -39,7 +52,6 @@ where
     /// Records a signature for `request_id`, validating and aggregating it
     /// into the pending queue, and relays the response transaction once the
     /// multi-sig threshold is reached.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_response_tx_sign(
         &self,
         snapshot: &S::Snapshot,
@@ -183,7 +195,7 @@ where
             return false;
         }
 
-        let needed_threshold = oracle_nodes.len() - (oracle_nodes.len() - 1) / 3;
+        let needed_threshold = required_signatures(oracle_nodes.len());
         if signs.len() < needed_threshold {
             return false;
         }
@@ -228,14 +240,11 @@ where
         account: UInt160,
         public_key: ECPoint,
     ) -> Result<JoinHandle<()>, OracleServiceError> {
-        let mut message = Vec::with_capacity(public_key.as_bytes().len() + 8 + tx_sign.len());
-        message.extend_from_slice(public_key.as_bytes());
-        message.extend_from_slice(&request_id.to_le_bytes());
-        message.extend_from_slice(&tx_sign);
+        let message = submission_message(&public_key, request_id, &tx_sign);
         let operation_id = format!(
             "oracle-submission:{}:{request_id}:{account}:{}",
             self.settings.network,
-            hex::encode(Crypto::sha256(&message)),
+            Hex::encode(Crypto::sha256(&message)),
         );
         let sign = self
             .sign_neo_payload(
@@ -247,7 +256,7 @@ where
                     ("request_id".to_string(), request_id.to_string()),
                     (
                         "oracle_public_key".to_string(),
-                        hex::encode(public_key.as_bytes()),
+                        Hex::encode(public_key.as_bytes()),
                     ),
                 ]),
             )
@@ -262,10 +271,10 @@ where
                 "jsonrpc": "2.0",
                 "method": "submitoracleresponse",
                 "params": [
-                    base64::engine::general_purpose::STANDARD.encode(public_key.as_bytes()),
+                    Base64::encode(public_key.as_bytes()),
                     request_id,
-                    base64::engine::general_purpose::STANDARD.encode(&tx_sign),
-                    base64::engine::general_purpose::STANDARD.encode(&sign)
+                    Base64::encode(&tx_sign),
+                    Base64::encode(&sign)
                 ]
             });
 
@@ -336,10 +345,7 @@ where
             return Err(OracleServiceError::RequestNotFound);
         }
 
-        let mut message = Vec::with_capacity(oracle_pub.as_bytes().len() + 8 + tx_sign.len());
-        message.extend_from_slice(oracle_pub.as_bytes());
-        message.extend_from_slice(&request_id.to_le_bytes());
-        message.extend_from_slice(&tx_sign);
+        let message = submission_message(&oracle_pub, request_id, &tx_sign);
 
         if !self.verify_oracle_signature(&oracle_pub, &message, &msg_sign) {
             return Err(OracleServiceError::InvalidSignature(format!(

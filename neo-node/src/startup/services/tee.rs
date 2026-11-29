@@ -98,35 +98,7 @@ pub(crate) fn maybe_enable_tee_runtime(
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("TEE startup self-check failed")
     {
-        if cli.tee_auto {
-            if privacy_on {
-                if let Err(shutdown_err) = runtime.shutdown() {
-                    warn!(
-                        target: "neo::tee",
-                        error = %shutdown_err,
-                        "failed to shut down privacy-mode runtime after self-check failure"
-                    );
-                }
-                return Err(err.context(
-                    "privacy mode is enabled; refusing to continue without passing TEE self-checks",
-                ));
-            }
-            if let Err(shutdown_err) = runtime.shutdown() {
-                warn!(
-                    target: "neo::tee",
-                    error = %shutdown_err,
-                    "TEE auto mode: failed to shut down runtime after startup self-check failure"
-                );
-            }
-            warn!(
-                target: "neo::tee",
-                error = %err,
-                "TEE auto mode: startup self-checks failed; continuing without TEE"
-            );
-            crate::tee_integration::clear_active_runtime();
-            return Ok(None);
-        }
-        return Err(err);
+        return resolve_tee_stage_failure(&runtime, err, cli, privacy_on, "startup self-check");
     }
     info!(target: "neo::tee", "TEE startup self-checks passed");
 
@@ -136,35 +108,15 @@ pub(crate) fn maybe_enable_tee_runtime(
         .context("failed to generate TEE attestation report")
     {
         Ok(report) => report,
-        Err(err) if cli.tee_auto => {
-            if privacy_on {
-                if let Err(shutdown_err) = runtime.shutdown() {
-                    warn!(
-                        target: "neo::tee",
-                        error = %shutdown_err,
-                        "failed to shut down privacy-mode runtime after attestation failure"
-                    );
-                }
-                return Err(
-                    err.context("privacy mode is enabled; refusing to continue without a TEE attestation report")
-                );
-            }
-            if let Err(shutdown_err) = runtime.shutdown() {
-                warn!(
-                    target: "neo::tee",
-                    error = %shutdown_err,
-                    "TEE auto mode: failed to shut down runtime after attestation failure"
-                );
-            }
-            warn!(
-                target: "neo::tee",
-                error = %err,
-                "TEE auto mode: attestation generation failed; continuing without TEE"
+        Err(err) => {
+            return resolve_tee_stage_failure(
+                &runtime,
+                err,
+                cli,
+                privacy_on,
+                "attestation generation",
             );
-            crate::tee_integration::clear_active_runtime();
-            return Ok(None);
         }
-        Err(err) => return Err(err),
     };
     info!(
         target: "neo::tee",
@@ -187,6 +139,53 @@ pub(crate) fn maybe_enable_tee_runtime(
     }
 
     Ok(Some(runtime))
+}
+
+/// Resolves a failure of the TEE startup `stage` under the requested TEE mode.
+///
+/// Strict mode returns the error as is. Auto mode shuts the runtime down and
+/// continues without TEE, unless privacy mode is on — then it refuses, because
+/// privacy mode must never fall back to running without a TEE runtime.
+#[cfg(feature = "tee")]
+fn resolve_tee_stage_failure(
+    runtime: &Arc<crate::tee_integration::TeeRuntime>,
+    err: anyhow::Error,
+    cli: &NodeCli,
+    privacy_on: bool,
+    stage: &str,
+) -> Result<Option<Arc<crate::tee_integration::TeeRuntime>>> {
+    if !cli.tee_auto {
+        return Err(err);
+    }
+
+    if let Err(shutdown_err) = runtime.shutdown() {
+        if privacy_on {
+            warn!(
+                target: "neo::tee",
+                error = %shutdown_err,
+                "failed to shut down privacy-mode runtime after {stage} failure"
+            );
+        } else {
+            warn!(
+                target: "neo::tee",
+                error = %shutdown_err,
+                "TEE auto mode: failed to shut down runtime after {stage} failure"
+            );
+        }
+    }
+    if privacy_on {
+        return Err(err.context(format!(
+            "privacy mode is enabled; refusing to continue after the TEE {stage} failed"
+        )));
+    }
+
+    warn!(
+        target: "neo::tee",
+        error = %err,
+        "TEE auto mode: {stage} failed; continuing without TEE"
+    );
+    crate::tee_integration::clear_active_runtime();
+    Ok(None)
 }
 #[cfg(feature = "tee")]
 fn install_tee_mempool_bridge(

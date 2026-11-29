@@ -1,8 +1,9 @@
 use super::{LocalNode, LocalNodeCommand, RelayInventory, RemoteNodeSnapshot};
 use crate::p2p::{ChannelsConfig, PeerCommand};
 use neo_actors::{ActorRef, ActorRuntimeError, ActorRuntimeResult};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// Typed facade for sending commands to the local node actor.
@@ -98,6 +99,23 @@ impl LocalNodeHandle {
     pub async fn remove_peer(&self, remote_address: SocketAddr) -> ActorRuntimeResult<bool> {
         self.ask(|reply| LocalNodeCommand::RemovePeer {
             remote_address,
+            reply,
+        })
+        .await
+    }
+
+    /// Bans an address for `duration` and disconnects its live sessions.
+    /// Resolves once both are done.
+    pub async fn ban_peer(
+        &self,
+        ip: IpAddr,
+        duration: Duration,
+        reason: impl Into<String>,
+    ) -> ActorRuntimeResult<()> {
+        self.ask(|reply| LocalNodeCommand::BanPeer {
+            ip,
+            duration,
+            reason: reason.into(),
             reply,
         })
         .await

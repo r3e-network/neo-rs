@@ -57,7 +57,7 @@ pub fn execute_request(request: &ProbeRequestFrame) -> Result<ProbeOutcome, Work
     let snapshot_entries_hash = snapshot_entries_hash(&request.snapshot.entries);
 
     let overlay = snapshot.disposable_overlay();
-    let transaction_digest = Sha256::digest(&request.job.transaction.transaction_bytes);
+    let transaction_digest = Crypto::sha256(&request.job.transaction.transaction_bytes);
     let mut marker_suffix = Vec::with_capacity(1 + transaction_digest.len());
     marker_suffix.push(0x29);
     marker_suffix.extend_from_slice(&transaction_digest);
@@ -224,9 +224,26 @@ impl VmProbeReport {
         vm_state: &'static str,
         memory_footprint_bytes: u64,
     ) -> Self {
+        Self::fault_report(category, message, 0, vm_state, memory_footprint_bytes)
+    }
+
+    /// Populates the deterministic-fault fields; `gas_consumed` participates in
+    /// the fault fingerprint and is 0 for faults detected before execution began.
+    fn fault_report(
+        category: &str,
+        message: &str,
+        gas_consumed: i64,
+        vm_state: &'static str,
+        memory_footprint_bytes: u64,
+    ) -> Self {
         let mut report = Self::base(vm_state, "deterministic_fault", memory_footprint_bytes);
         report.fault_category = Some(category.to_owned());
-        report.fault_fingerprint = Some(vm_fault_fingerprint(category, message, 0, vm_state));
+        report.fault_fingerprint = Some(vm_fault_fingerprint(
+            category,
+            message,
+            gas_consumed,
+            vm_state,
+        ));
         report.fault_message = Some(fault_excerpt(message));
         report
     }
@@ -438,17 +455,13 @@ fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeRepor
     } else if state == VmState::HALT {
         VmProbeReport::completed(memory)
     } else if state == VmState::FAULT {
-        let category = fault_category_of(message);
-        let mut report = VmProbeReport::base(vm_state, "deterministic_fault", memory);
-        report.fault_category = Some(category.to_owned());
-        report.fault_fingerprint = Some(vm_fault_fingerprint(
-            category,
+        VmProbeReport::fault_report(
+            fault_category_of(message),
             message,
             gas_consumed,
             vm_state,
-        ));
-        report.fault_message = Some(fault_excerpt(message));
-        report
+            memory,
+        )
     } else {
         VmProbeReport::uncertain("non_final_vm_state", vm_state, memory)
     };

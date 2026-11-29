@@ -1,11 +1,13 @@
 //! Main node startup orchestration.
 
+use super::ban_list_store::{persist_ban_list, restore_ban_list};
 use super::cli::{apply_cli_overrides, apply_import_memtable_default};
 use super::config::{
     build_feature_summary, build_state_service_settings, check_storage_access,
-    check_storage_network, select_store_provider, validate_node_config,
+    check_storage_genesis, check_storage_network, select_store_provider, validate_node_config,
 };
 use super::logging::{spawn_metrics_pump, start_health_endpoint_if_enabled};
+use super::mempool_store::{persist_mempool, restore_mempool};
 use super::reference_roots::configure_live_reference_roots;
 use super::services::{
     apply_mempool_policy, build_channels_config, maybe_enable_application_logs,
@@ -37,6 +39,16 @@ use tokio::sync::RwLock;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
+
+/// Shuts the node's system down, failing with the shared
+/// "failed to shut down NeoSystem" context plus the caller's tail phrase.
+async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
+    system
+        .shutdown()
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context(format!("failed to shut down NeoSystem {tail}"))
+}
 
 pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // Handle migration if requested
@@ -116,6 +128,30 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         return Ok(());
     }
 
+    // The report opens the store read-only and starts no node. Nothing below
+    // may run first: a start writes to a store (network markers, the genesis
+    // block, repairs) before anything is read, and a report must change nothing.
+    if cli.db_stat {
+        #[cfg(not(feature = "full"))]
+        anyhow::bail!("--db-stat needs a build with the RocksDB provider ('full' feature)");
+
+        #[cfg(feature = "full")]
+        {
+            let backend = backend_name.as_deref().unwrap_or("memory");
+            let Some(path) = storage_path.as_deref() else {
+                anyhow::bail!("--db-stat requires a storage path (--storage or [storage.path])");
+            };
+            if !backend.eq_ignore_ascii_case("rocksdb") {
+                anyhow::bail!(
+                    "--db-stat requires the rocksdb storage backend (configured '{backend}')"
+                );
+            }
+            let report = crate::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
+            print!("{}", crate::store_stat::format_report(&report));
+            return Ok(());
+        }
+    }
+
     info!(
         target: "neo",
         seeds = ?protocol_settings.seed_list,
@@ -172,6 +208,14 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     let store_provider = select_store_provider(backend_name.as_deref(), storage_config)?;
     if let (Some(_provider), Some(path)) = (&store_provider, &storage_path) {
+        // An unmarked directory receives the marker of the configured network
+        // below, so the store itself has to confirm that network first.
+        if !std::path::Path::new(path)
+            .join(super::config::NETWORK_METADATA_FILE)
+            .exists()
+        {
+            check_storage_genesis(path, &protocol_settings)?;
+        }
         // The marker files are only written into a directory that exists, and
         // they are what tells a later boot which network the data belongs to.
         // Creating the directory first marks a first boot too, instead of
@@ -267,10 +311,17 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     apply_mempool_policy(&node_config, &system);
 
+    // Every startup service task joins this registry so the node shuts them
+    // down cooperatively; it has to exist before the first service starts.
+    let background_tasks = BackgroundTasks::new();
+
     let diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
     let ai_agent_runtime = Arc::new(
-        AiAgentRuntime::new_with_host(&diagnostics_config, runtime_host(system.clone()))
-            .context("failed to initialize AI diagnostics runtime")?,
+        AiAgentRuntime::new_with_host(
+            &diagnostics_config,
+            runtime_host(system.clone(), background_tasks.clone()),
+        )
+        .context("failed to initialize AI diagnostics runtime")?,
     );
     ai_agent_runtime
         .configure_mempool(&diagnostics_config)
@@ -298,8 +349,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         logs.flush();
     }
 
-    let rewrite_vmstate = std::env::var_os("NEO_REWRITE_PERSIST_VMSTATE").is_some();
-    let rewrite_gas_exception = std::env::var_os("NEO_REWRITE_GAS_EXCEPTION").is_some();
+    let rewrite_vmstate = neo_primitives::env::is_set("NEO_REWRITE_PERSIST_VMSTATE");
+    let rewrite_gas_exception = neo_primitives::env::is_set("NEO_REWRITE_GAS_EXCEPTION");
     if rewrite_vmstate || rewrite_gas_exception {
         if rewrite_vmstate {
             let rewritten = _application_logs_service
@@ -332,24 +383,16 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         if let Some(logs) = _application_logs_service.as_ref() {
             logs.flush();
         }
-        system
-            .shutdown()
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-            .context("failed to shut down NeoSystem after application log rewrite")?;
+        shut_down(system, "after application log rewrite").await?;
         return Ok(());
     }
 
-    if std::env::var_os("NEO_EXIT_AFTER_GENESIS").is_some() {
+    if neo_primitives::env::is_set("NEO_EXIT_AFTER_GENESIS") {
         info!(
             target: "neo",
             "genesis persisted and NEO_EXIT_AFTER_GENESIS is set; shutting down"
         );
-        system
-            .shutdown()
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-            .context("failed to shut down NeoSystem after genesis persist")?;
+        shut_down(system, "after genesis persist").await?;
         return Ok(());
     }
 
@@ -365,11 +408,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
                     "storage backup written; shutting down"
                 )
             });
-        system
-            .shutdown()
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-            .context("failed to shut down NeoSystem after storage backup")?;
+        shut_down(system, "after storage backup").await?;
         backup.map_err(anyhow::Error::msg)?;
         return Ok(());
     }
@@ -558,11 +597,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
                 target: "neo",
                 "import completed and --import-only is set; shutting down"
             );
-            system
-                .shutdown()
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))
-                .context("failed to shut down NeoSystem after import")?;
+            shut_down(system, "after import").await?;
             return Ok(());
         }
     }
@@ -606,6 +641,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
+
+    // After every bootstrap above: the snapshot is verified against the chain
+    // the node starts with, and before the network can fill the pool.
+    restore_mempool(&node_config, &system);
+    // Before the network can connect: a banned address stays banned.
+    restore_ban_list(&node_config, &system);
 
     let channels_config = build_channels_config(&node_config);
     system
@@ -683,17 +724,37 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         active_signer_backend = Some(ActiveSignerBackend {
             kind: SignerProviderKind::Hsm,
             security_level: SecurityLevel::Hsm,
+            hardware_attested: false,
         });
     }
     if tee_wallet_enabled {
-        active_signer_backend = Some(ActiveSignerBackend {
-            kind: SignerProviderKind::HostSealedTee,
-            security_level: SecurityLevel::HostSealed,
+        // The enclave wallet only carries the hardware TEE boundary when the
+        // enclave evidence was verified; a simulated or debug enclave stays
+        // host-sealed, so a `hardware_tee` provider is refused against it.
+        #[cfg(feature = "tee")]
+        let hardware_attested = tee_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.hardware_attested());
+        #[cfg(not(feature = "tee"))]
+        let hardware_attested = false;
+        active_signer_backend = Some(if hardware_attested {
+            ActiveSignerBackend {
+                kind: SignerProviderKind::HardwareTee,
+                security_level: SecurityLevel::HardwareTee,
+                hardware_attested,
+            }
+        } else {
+            ActiveSignerBackend {
+                kind: SignerProviderKind::HostSealedTee,
+                security_level: SecurityLevel::HostSealed,
+                hardware_attested,
+            }
         });
     } else if nep6_wallet_enabled {
         active_signer_backend = Some(ActiveSignerBackend {
             kind: SignerProviderKind::Nep6,
             security_level: SecurityLevel::Software,
+            hardware_attested: false,
         });
     }
 
@@ -769,7 +830,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     .context("failed to initialise dBFT consensus")?;
 
     let health_state = Arc::new(RwLock::new(crate::health::HealthState::default()));
-    let background_tasks = BackgroundTasks::new();
     start_health_endpoint_if_enabled(&background_tasks, &cli, &node_config, health_state.clone());
     spawn_metrics_pump(
         &background_tasks,
@@ -786,6 +846,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         let tee_runtime_active = tee_runtime.is_some();
         #[cfg(not(feature = "tee"))]
         let tee_runtime_active = false;
+        #[cfg(feature = "tee")]
+        let tee_hardware_attested = tee_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.hardware_attested());
+        #[cfg(not(feature = "tee"))]
+        let tee_hardware_attested = false;
         crate::admin::start_admin_console_if_enabled(
             &background_tasks,
             &cli,
@@ -800,6 +866,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             _betterstack_status.clone(),
             crate::admin::AdminNodeFacts {
                 tee_runtime_active,
+                tee_hardware_attested,
                 tee_wallet_enabled,
                 hsm_wallet_enabled,
                 nep6_wallet_enabled,
@@ -836,6 +903,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     {
         guard.stop_rpc_server();
     }
+
+    // While the system still owns the pool and nothing can add to it.
+    persist_mempool(&node_config, &system);
+    persist_ban_list(&node_config, &system);
 
     #[cfg(feature = "tee")]
     if let Some(runtime) = tee_runtime.as_ref() {

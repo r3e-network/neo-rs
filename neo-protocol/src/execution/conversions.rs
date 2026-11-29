@@ -34,10 +34,7 @@ pub fn convert_payload_block(block: &Block) -> ExecutionBlock {
 }
 /// Converts an execution witness to a payload witness with a fresh hash cache.
 pub fn convert_witness(witness: Witness) -> Witness {
-    Witness::new_with_scripts(
-        witness.invocation_script().to_vec(),
-        witness.verification_script().to_vec(),
-    )
+    convert_payload_witness(&witness)
 }
 /// Converts a list-witness header, selecting the first witness or an empty one.
 pub fn convert_ledger_header(header: BlockHeader) -> Header {

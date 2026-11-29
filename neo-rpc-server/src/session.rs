@@ -20,7 +20,6 @@ use neo_storage::persistence::StoreCache;
 use neo_system::NeoSystem;
 use neo_vm::StackItem;
 use neo_vm::stack_item::InteropInterface as VmInteropInterface;
-use rand::random;
 use uuid::Uuid;
 
 use crate::diagnostic::Diagnostic;
@@ -101,7 +100,6 @@ impl SessionIterator for StorageSessionIterator {
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         system: Arc<NeoSystem>,
         script: Vec<u8>,
@@ -116,7 +114,7 @@ impl Session {
         let tx_container = signers.as_ref().map(|signer_list| {
             let mut tx = Transaction::new();
             tx.set_version(0);
-            tx.set_nonce(random());
+            tx.set_nonce(neo_primitives::random::random_u32());
             let valid_until = LedgerContract::new()
                 .current_index(&store_cache)
                 .unwrap_or(0)
@@ -277,16 +275,14 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_system;
     use neo_primitives::FindOptions;
-    use neo_protocol::ProtocolSettings;
     use neo_storage::{StorageItem, StorageKey};
-    use neo_system::NeoSystem;
     use neo_vm::OpCode;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn session_registers_and_traverses_storage_iterator() {
-        let settings = ProtocolSettings::default();
-        let system = NeoSystem::new(settings, None, None).expect("system");
+        let system = test_system();
         let session = Session::new(
             system,
             vec![OpCode::RET.byte()],
@@ -339,8 +335,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn absolute_lifetime_cannot_be_extended_by_activity() {
-        let settings = ProtocolSettings::default();
-        let system = NeoSystem::new(settings, None, None).expect("system");
+        let system = test_system();
         let mut session = Session::new(
             system,
             vec![OpCode::RET.byte()],

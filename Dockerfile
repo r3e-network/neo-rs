@@ -46,6 +46,8 @@ COPY neo-smart-contract/ neo-smart-contract/
 COPY neo-p2p/ neo-p2p/
 COPY neo-mempool/ neo-mempool/
 COPY neo-state-service/ neo-state-service/
+COPY neo-light-client/ neo-light-client/
+COPY neo-web/ neo-web/
 COPY neo-rpc-client/ neo-rpc-client/
 COPY neo-rpc-server/ neo-rpc-server/
 COPY neo-rpc/ neo-rpc/
@@ -149,7 +151,7 @@ CMD []
 
 # Metadata
 LABEL org.opencontainers.image.title="Neo-Rust-Node"
-LABEL org.opencontainers.image.description="Production-ready Rust implementation of the Neo N3 blockchain protocol"
+LABEL org.opencontainers.image.description="AI-driven Neo N3 blockchain full node"
 LABEL org.opencontainers.image.url="https://github.com/r3e-network/neo-rs"
 LABEL org.opencontainers.image.documentation="https://github.com/r3e-network/neo-rs/blob/master/README.md"
 LABEL org.opencontainers.image.source="https://github.com/r3e-network/neo-rs"

@@ -1,8 +1,7 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
 
-use hex::{decode as hex_decode, encode as hex_encode};
-use neo_crypto::{ECCurve, ECPoint};
+use neo_crypto::{ECCurve, ECPoint, Hex};
 use neo_io::serializable::helper::{
     deserialize_array, deserialize_array_with, get_var_size_for_slice,
     get_var_size_serializable_slice, serialize_array, serialize_array_with,
@@ -120,7 +119,7 @@ impl Signer {
             let groups: Vec<_> = self
                 .allowed_groups
                 .iter()
-                .map(|g| serde_json::Value::String(hex_encode(g.as_bytes())))
+                .map(|g| serde_json::Value::String(Hex::encode(g.as_bytes())))
                 .collect();
             json.insert(
                 "allowedgroups".to_string(),
@@ -137,6 +136,26 @@ impl Signer {
         }
         serde_json::Value::Object(json)
     }
+    /// Extracts a scope-gated JSON array field, enforcing the shared
+    /// `MAX_SUBITEMS` bound and the canonical per-field error messages.
+    fn json_scope_array<'a>(
+        obj: &'a serde_json::Map<String, serde_json::Value>,
+        field: &str,
+        scope_name: &str,
+        too_many: &str,
+    ) -> Result<&'a Vec<serde_json::Value>, String> {
+        let value = obj
+            .get(field)
+            .ok_or_else(|| format!("{field} must be provided when {scope_name} scope is set"))?;
+        let array = value
+            .as_array()
+            .ok_or_else(|| format!("{field} must be an array"))?;
+        if array.len() > MAX_SUBITEMS {
+            return Err(too_many.to_string());
+        }
+        Ok(array)
+    }
+
     /// Creates a signer from a JSON object.
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
         let obj = json
@@ -157,15 +176,12 @@ impl Signer {
             .map_err(|e| format!("Invalid witness scope: {e}"))?;
         let mut signer = Self::new(account, scopes);
         if scopes.contains(WitnessScope::CUSTOM_CONTRACTS) {
-            let value = obj.get("allowedcontracts").ok_or_else(|| {
-                "allowedcontracts must be provided when CustomContracts scope is set".to_string()
-            })?;
-            let array = value
-                .as_array()
-                .ok_or_else(|| "allowedcontracts must be an array".to_string())?;
-            if array.len() > MAX_SUBITEMS {
-                return Err("Too many allowed contracts".to_string());
-            }
+            let array = Self::json_scope_array(
+                obj,
+                "allowedcontracts",
+                "CustomContracts",
+                "Too many allowed contracts",
+            )?;
             signer.allowed_contracts = array
                 .iter()
                 .map(|value| {
@@ -180,37 +196,26 @@ impl Signer {
                 .collect::<Result<Vec<_>, _>>()?;
         }
         if scopes.contains(WitnessScope::CUSTOM_GROUPS) {
-            let value = obj.get("allowedgroups").ok_or_else(|| {
-                "allowedgroups must be provided when CustomGroups scope is set".to_string()
-            })?;
-            let array = value
-                .as_array()
-                .ok_or_else(|| "allowedgroups must be an array".to_string())?;
-            if array.len() > MAX_SUBITEMS {
-                return Err("Too many allowed groups".to_string());
-            }
+            let array = Self::json_scope_array(
+                obj,
+                "allowedgroups",
+                "CustomGroups",
+                "Too many allowed groups",
+            )?;
             signer.allowed_groups = array
                 .iter()
                 .map(|value| {
                     let text = value
                         .as_str()
                         .ok_or_else(|| "allowedgroups items must be strings".to_string())?;
-                    let bytes = hex_decode(text.trim_start_matches("0x"))
-                        .map_err(|e| format!("Invalid ECPoint hex: {e}"))?;
+                    let bytes = neo_primitives::witness_rule::parse_group_bytes(text)?;
                     ECPoint::from_bytes(&bytes).map_err(|e| format!("Invalid ECPoint: {e}"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
         }
         if scopes.contains(WitnessScope::WITNESS_RULES) {
-            let value = obj.get("rules").ok_or_else(|| {
-                "rules must be provided when WitnessRules scope is set".to_string()
-            })?;
-            let array = value
-                .as_array()
-                .ok_or_else(|| "rules must be an array".to_string())?;
-            if array.len() > MAX_SUBITEMS {
-                return Err("Too many witness rules".to_string());
-            }
+            let array =
+                Self::json_scope_array(obj, "rules", "WitnessRules", "Too many witness rules")?;
             signer.rules = array
                 .iter()
                 .map(|value| {

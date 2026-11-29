@@ -40,7 +40,6 @@ pub static TELEMETRY: LazyLock<Arc<Telemetry>> =
     LazyLock::new(|| Arc::new(Telemetry::new("neo-node", env!("CARGO_PKG_VERSION"))));
 
 /// Returns the global telemetry instance
-#[allow(dead_code)]
 pub fn telemetry() -> &'static Arc<Telemetry> {
     &TELEMETRY
 }

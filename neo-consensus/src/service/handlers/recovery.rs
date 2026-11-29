@@ -6,8 +6,8 @@ use crate::messages::{
     ConsensusPayload, PreparationPayloadCompact, PrepareRequestMessage, PrepareResponseMessage,
     RecoveryMessage,
 };
-use crate::{ChangeViewReason, ConsensusError, ConsensusMessageType, ConsensusResult};
-use tracing::{debug, info, warn};
+use crate::{ChangeViewReason, ConsensusMessageType, ConsensusResult};
+use tracing::{debug, info};
 
 impl ConsensusService {
     /// Handles `RecoveryRequest` message
@@ -22,25 +22,7 @@ impl ConsensusService {
         );
 
         // SECURITY: Verify the requestor's signature
-        if payload.witness.is_empty() {
-            warn!(
-                validator = payload.validator_index,
-                "RecoveryRequest missing witness"
-            );
-            return Err(ConsensusError::signature_failed(
-                "RecoveryRequest missing witness",
-            ));
-        }
-        let sign_data = self.dbft_sign_data(payload)?;
-        if !self.verify_signature(&sign_data, &payload.witness, payload.validator_index) {
-            warn!(
-                validator = payload.validator_index,
-                "RecoveryRequest signature verification failed"
-            );
-            return Err(ConsensusError::signature_failed(
-                "RecoveryRequest signature invalid",
-            ));
-        }
+        self.verify_payload_signature(payload, "RecoveryRequest")?;
 
         if !self.should_send_recovery_response(payload.validator_index)? {
             return Ok(());
@@ -70,25 +52,7 @@ impl ConsensusService {
     fn on_recovery_message_inner(&mut self, payload: &ConsensusPayload) -> ConsensusResult<()> {
         // Verify the payload signature
         // SECURITY: Require non-empty witness and valid signature
-        if payload.witness.is_empty() {
-            warn!(
-                validator = payload.validator_index,
-                "RecoveryMessage missing witness"
-            );
-            return Err(ConsensusError::signature_failed(
-                "RecoveryMessage missing witness",
-            ));
-        }
-        let sign_data = self.dbft_sign_data(payload)?;
-        if !self.verify_signature(&sign_data, &payload.witness, payload.validator_index) {
-            warn!(
-                validator = payload.validator_index,
-                "RecoveryMessage signature verification failed"
-            );
-            return Err(ConsensusError::signature_failed(
-                "RecoveryMessage signature invalid",
-            ));
-        }
+        self.verify_payload_signature(payload, "RecoveryMessage")?;
 
         debug!(
             block_index = self.context.block_index,
@@ -161,16 +125,14 @@ impl ConsensusService {
                         cv.timestamp,
                         reason,
                     );
-                    let candidate = ConsensusPayload {
-                        network: self.network,
-                        block_index: payload.block_index,
-                        validator_index: cv.validator_index,
-                        view_number: cv.original_view_number,
-                        message_type: ConsensusMessageType::ChangeView,
-                        data: msg.serialize(),
-                        witness: witness.clone(),
-                        commit_persistence: None,
-                    };
+                    let candidate = self.recovered_payload(
+                        payload.block_index,
+                        cv.validator_index,
+                        cv.original_view_number,
+                        ConsensusMessageType::ChangeView,
+                        msg.serialize(),
+                        &witness,
+                    );
                     if let Ok(sign_data) = self.dbft_sign_data(&candidate)
                         && self.verify_signature(&sign_data, &candidate.witness, cv.validator_index)
                     {
@@ -197,31 +159,26 @@ impl ConsensusService {
             && !commit_sent
             && !self.context.not_accepting_payloads_due_to_view_changing()
         {
-            #[allow(clippy::collapsible_if)]
-            if !self.context.prepare_request_received {
-                if let Some(ref prep_req) = recovery.prepare_request_message {
-                    let primary_index = self.context.primary_index();
-                    if let Some(primary_prep) = recovery
-                        .preparation_messages
-                        .iter()
-                        .find(|p| p.validator_index == primary_index)
-                    {
-                        if let Some(signature) =
-                            signature_from_invocation_script(&primary_prep.invocation_script)
-                        {
-                            let recovered = ConsensusPayload {
-                                network: self.network,
-                                block_index: prep_req.block_index,
-                                validator_index: prep_req.validator_index,
-                                view_number: prep_req.view_number,
-                                message_type: ConsensusMessageType::PrepareRequest,
-                                data: prep_req.serialize(),
-                                witness: signature.to_vec(),
-                                commit_persistence: None,
-                            };
-                            self.reprocess_recovery_payload(recovered);
-                        }
-                    }
+            if !self.context.prepare_request_received
+                && let Some(ref prep_req) = recovery.prepare_request_message
+            {
+                let primary_index = self.context.primary_index();
+                if let Some(primary_prep) = recovery
+                    .preparation_messages
+                    .iter()
+                    .find(|p| p.validator_index == primary_index)
+                    && let Some(signature) =
+                        signature_from_invocation_script(&primary_prep.invocation_script)
+                {
+                    let recovered = self.recovered_payload(
+                        prep_req.block_index,
+                        prep_req.validator_index,
+                        prep_req.view_number,
+                        ConsensusMessageType::PrepareRequest,
+                        prep_req.serialize(),
+                        signature,
+                    );
+                    self.reprocess_recovery_payload(recovered);
                 }
             }
 
@@ -251,16 +208,14 @@ impl ConsensusService {
                         prep.validator_index,
                         prep_hash,
                     );
-                    let recovered = ConsensusPayload {
-                        network: self.network,
-                        block_index: payload.block_index,
-                        validator_index: prep.validator_index,
-                        view_number: message_view,
-                        message_type: ConsensusMessageType::PrepareResponse,
-                        data: msg.serialize(),
-                        witness: signature.to_vec(),
-                        commit_persistence: None,
-                    };
+                    let recovered = self.recovered_payload(
+                        payload.block_index,
+                        prep.validator_index,
+                        message_view,
+                        ConsensusMessageType::PrepareResponse,
+                        msg.serialize(),
+                        signature,
+                    );
                     self.reprocess_recovery_payload(recovered);
                 }
             }
@@ -281,16 +236,14 @@ impl ConsensusService {
                     commit.validator_index,
                     commit.signature.clone(),
                 );
-                let recovered = ConsensusPayload {
-                    network: self.network,
-                    block_index: payload.block_index,
-                    validator_index: commit.validator_index,
-                    view_number: commit.view_number,
-                    message_type: ConsensusMessageType::Commit,
-                    data: msg.serialize(),
-                    witness: signature.to_vec(),
-                    commit_persistence: None,
-                };
+                let recovered = self.recovered_payload(
+                    payload.block_index,
+                    commit.validator_index,
+                    commit.view_number,
+                    ConsensusMessageType::Commit,
+                    msg.serialize(),
+                    signature,
+                );
                 self.reprocess_recovery_payload(recovered);
             }
         }
@@ -312,6 +265,30 @@ impl ConsensusService {
         }
 
         Ok(())
+    }
+
+    /// Wraps a recovered message body and the signature extracted from its
+    /// compact payload into the payload shape the handlers re-dispatch on.
+    /// Recovery payloads are never gated by a persistence permit.
+    fn recovered_payload(
+        &self,
+        block_index: u32,
+        validator_index: u8,
+        view_number: u8,
+        message_type: ConsensusMessageType,
+        data: Vec<u8>,
+        signature: &[u8],
+    ) -> ConsensusPayload {
+        ConsensusPayload {
+            network: self.network,
+            block_index,
+            validator_index,
+            view_number,
+            message_type,
+            data,
+            witness: signature.to_vec(),
+            commit_persistence: None,
+        }
     }
 
     pub(in crate::service) fn reprocess_recovery_payload(&mut self, payload: ConsensusPayload) {

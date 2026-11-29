@@ -352,35 +352,29 @@ impl ApplicationEngine {
         Ok(())
     }
 }
-fn map_runtime_result(service: &str, result: Result<(), String>) -> VmResult<()> {
-    result.map_err(|error| VmError::InteropService {
-        service: service.to_string(),
-        error,
-    })
-}
 fn runtime_platform_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.Platform", app.runtime_platform())
+    interop_service_result("System.Runtime.Platform", app.runtime_platform())
 }
 fn runtime_get_trigger_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.GetTrigger", app.runtime_get_trigger())
+    interop_service_result("System.Runtime.GetTrigger", app.runtime_get_trigger())
 }
 fn runtime_get_network_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.GetNetwork", app.runtime_get_network())
+    interop_service_result("System.Runtime.GetNetwork", app.runtime_get_network())
 }
 fn runtime_get_address_version_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetAddressVersion",
         app.runtime_get_address_version(),
     )
@@ -389,13 +383,13 @@ fn runtime_get_time_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.GetTime", app.runtime_get_time())
+    interop_service_result("System.Runtime.GetTime", app.runtime_get_time())
 }
 fn runtime_get_script_container_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetScriptContainer",
         app.runtime_get_script_container(),
     )
@@ -404,19 +398,10 @@ fn runtime_load_script_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let args = app.pop_array().map_err(|e| VmError::InteropService {
-        service: "System.Runtime.LoadScript".to_string(),
-        error: e,
-    })?;
-    let call_flags_value = app.pop_integer().map_err(|e| VmError::InteropService {
-        service: "System.Runtime.LoadScript".to_string(),
-        error: e,
-    })?;
-    let script = app.pop_bytes().map_err(|e| VmError::InteropService {
-        service: "System.Runtime.LoadScript".to_string(),
-        error: e,
-    })?;
     let result = (|| {
+        let args = app.pop_array()?;
+        let call_flags_value = app.pop_integer()?;
+        let script = app.pop_bytes()?;
         if call_flags_value < 0 || call_flags_value > u8::MAX as i64 {
             return Err("Invalid call flags value".to_string());
         }
@@ -426,13 +411,13 @@ fn runtime_load_script_handler(
         };
         app.runtime_load_script(script, call_flags, args)
     })();
-    map_runtime_result("System.Runtime.LoadScript", result)
+    interop_service_result("System.Runtime.LoadScript", result)
 }
 fn runtime_get_executing_script_hash_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetExecutingScriptHash",
         app.runtime_get_executing_script_hash(),
     )
@@ -441,7 +426,7 @@ fn runtime_get_calling_script_hash_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetCallingScriptHash",
         app.runtime_get_calling_script_hash(),
     )
@@ -450,7 +435,7 @@ fn runtime_get_entry_script_hash_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetEntryScriptHash",
         app.runtime_get_entry_script_hash(),
     )
@@ -459,13 +444,13 @@ fn runtime_check_witness_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.CheckWitness", app.runtime_check_witness())
+    interop_service_result("System.Runtime.CheckWitness", app.runtime_check_witness())
 }
 fn runtime_get_invocation_counter_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetInvocationCounter",
         app.runtime_get_invocation_counter(),
     )
@@ -474,28 +459,28 @@ fn runtime_get_random_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.GetRandom", app.runtime_get_random())
+    interop_service_result("System.Runtime.GetRandom", app.runtime_get_random())
 }
 fn runtime_gas_left_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.GasLeft", app.runtime_gas_left())
+    interop_service_result("System.Runtime.GasLeft", app.runtime_gas_left())
 }
 fn runtime_log_handler(app: &mut ApplicationEngine, _engine: &mut ExecutionEngine) -> VmResult<()> {
-    map_runtime_result("System.Runtime.Log", app.runtime_log())
+    interop_service_result("System.Runtime.Log", app.runtime_log())
 }
 fn runtime_notify_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result("System.Runtime.Notify", app.runtime_notify())
+    interop_service_result("System.Runtime.Notify", app.runtime_notify())
 }
 fn runtime_get_notifications_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.GetNotifications",
         app.runtime_get_notifications(),
     )
@@ -505,20 +490,19 @@ fn runtime_burn_gas_handler(
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let amount_item = engine.pop()?;
-    let amount = amount_item
-        .into_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::InteropService {
-            service: "System.Runtime.BurnGas".to_string(),
-            error: "Gas amount does not fit into i64".to_string(),
-        })?;
-    map_runtime_result("System.Runtime.BurnGas", app.runtime_burn_gas(amount))
+    let amount = amount_item.into_int()?.to_i64().ok_or_else(|| {
+        interop_service_error(
+            "System.Runtime.BurnGas",
+            "Gas amount does not fit into i64".to_string(),
+        )
+    })?;
+    interop_service_result("System.Runtime.BurnGas", app.runtime_burn_gas(amount))
 }
 fn runtime_current_signers_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    map_runtime_result(
+    interop_service_result(
         "System.Runtime.CurrentSigners",
         app.runtime_current_signers(),
     )

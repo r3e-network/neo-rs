@@ -99,8 +99,8 @@ impl ServiceRegistry {
         Ok(())
     }
 
-    /// Registers a typed service without a name.
     #[allow(dead_code)]
+    /// Registers a typed service without a name.
     pub(crate) fn register_typed<T>(&self, service: Arc<T>) -> CoreResult<()>
     where
         T: Any + Send + Sync + 'static,

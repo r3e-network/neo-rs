@@ -505,8 +505,7 @@ fn external_result_stack_limit(rvcount: i32, shares_caller_stack: bool) -> Optio
 }
 
 fn external_vm_trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::env_flags::env_flag_enabled("NEO_TRACE_EXTERNAL_VM", false))
+    neo_primitives::process_flag!("NEO_TRACE_EXTERNAL_VM", false)
 }
 
 fn external_vm_fault_message(message: Option<String>, ip: Option<u32>) -> String {

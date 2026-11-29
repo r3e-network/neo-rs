@@ -1,14 +1,12 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_json::{JArray, JObject, JToken, MAX_SAFE_INTEGER};
 use neo_primitives::UInt160;
 use neo_smart_contract::contract_parameter::ContractParameter;
-use neo_wallets::helper::Helper as WalletHelper;
 use std::str::FromStr;
 use uuid::Uuid;
 
 use super::model::{Address, BlockHashOrIndex, ContractNameOrHashOrId, SignersAndWitnesses};
-use super::rpc_error::RpcError;
 use super::rpc_exception::RpcException;
+use super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
 
 mod signers;
 #[cfg(test)]
@@ -100,9 +98,7 @@ impl_numeric_convertible!(i8, u8, i16, u16, i32, u32, i64, u64, f64);
 impl RpcConvertible for Vec<u8> {
     fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         let text = expect_string(token, "Expected Base64 string")?;
-        BASE64_STANDARD
-            .decode(text.trim())
-            .map_err(|_| invalid_params("Invalid Base64-encoded bytes"))
+        decode_trimmed_base64_text(&text, "Invalid Base64-encoded bytes")
     }
 }
 
@@ -129,65 +125,27 @@ impl RpcConvertible for Vec<Address> {
 
 impl RpcConvertible for BlockHashOrIndex {
     fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
-        match token {
-            JToken::Number(value) => {
-                if value.is_nan() || value.is_infinite() {
-                    return Err(invalid_params(format!(
-                        "Invalid block index value: {}",
-                        token.to_string_value()
-                    )));
-                }
-                let rounded = value.round();
-                if (value - rounded).abs() > f64::EPSILON {
-                    return Err(invalid_params(format!(
-                        "Invalid block index value: {}",
-                        token.to_string_value()
-                    )));
-                }
-                if rounded < 0.0 || rounded > f64::from(u32::MAX) {
-                    return Err(invalid_params(format!(
-                        "Invalid block index value: {}",
-                        token.to_string_value()
-                    )));
-                }
-                Ok(Self::from_index(rounded as u32))
-            }
-            JToken::String(text) => Self::try_parse(text)
-                .ok_or_else(|| invalid_params(format!("Invalid block hash or index: {text}"))),
-            _ => Err(invalid_params("Expected block hash or index string")),
-        }
+        number_or_text(
+            token,
+            "block hash or index",
+            0.0,
+            f64::from(u32::MAX),
+            |index| Self::from_index(index as u32),
+            Self::try_parse,
+        )
     }
 }
 
 impl RpcConvertible for ContractNameOrHashOrId {
     fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
-        match token {
-            JToken::Number(value) => {
-                if value.is_nan() || value.is_infinite() {
-                    return Err(invalid_params(format!(
-                        "Invalid contract identifier: {}",
-                        token.to_string_value()
-                    )));
-                }
-                let rounded = value.round();
-                if (value - rounded).abs() > f64::EPSILON {
-                    return Err(invalid_params(format!(
-                        "Invalid contract identifier: {}",
-                        token.to_string_value()
-                    )));
-                }
-                if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
-                    return Err(invalid_params(format!(
-                        "Invalid contract identifier: {}",
-                        token.to_string_value()
-                    )));
-                }
-                Ok(Self::from_id(rounded as i32))
-            }
-            JToken::String(text) => Self::try_parse(text)
-                .ok_or_else(|| invalid_params(format!("Invalid contract identifier: {text}"))),
-            _ => Err(invalid_params("Expected contract identifier string")),
-        }
+        number_or_text(
+            token,
+            "contract identifier",
+            f64::from(i32::MIN),
+            f64::from(i32::MAX),
+            |id| Self::from_id(id as i32),
+            Self::try_parse,
+        )
     }
 }
 
@@ -222,27 +180,45 @@ impl RpcConvertible for Vec<ContractParameter> {
     }
 }
 
-pub(super) fn parse_address(text: &str, address_version: u8) -> Result<Address, RpcException> {
-    let mut result = None;
-    if UInt160::try_parse(text, &mut result)
-        && let Some(hash) = result
-    {
-        return Ok(Address::new(hash, address_version));
+/// A JSON number in `token` as a whole number within `min..=max`, mapped by
+/// `from_number`, or a string parsed by `from_text`. A non-finite, fractional
+/// or out-of-range number, an unparsable string or any other token is an
+/// invalid `{what}`.
+fn number_or_text<T>(
+    token: &JToken,
+    what: &str,
+    min: f64,
+    max: f64,
+    from_number: impl Fn(f64) -> T,
+    from_text: fn(&str) -> Option<T>,
+) -> Result<T, RpcException> {
+    let invalid = || invalid_params(format!("Invalid {what}: {}", token.to_string_value()));
+    match token {
+        JToken::Number(value) => {
+            let rounded = value.round();
+            if !value.is_finite()
+                || (value - rounded).abs() > f64::EPSILON
+                || !(min..=max).contains(&rounded)
+            {
+                return Err(invalid());
+            }
+            Ok(from_number(rounded))
+        }
+        JToken::String(text) => {
+            from_text(text).ok_or_else(|| invalid_params(format!("Invalid {what}: {text}")))
+        }
+        _ => Err(invalid_params(format!("Expected {what}"))),
     }
+}
 
-    WalletHelper::to_script_hash(text, address_version)
+pub(super) fn parse_address(text: &str, address_version: u8) -> Result<Address, RpcException> {
+    UInt160::parse_hash_or_address(text, address_version)
         .map(|hash| Address::new(hash, address_version))
-        .map_err(|_| invalid_params(format!("Invalid address: {text}")))
+        .ok_or_else(|| invalid_params(format!("Invalid address: {text}")))
 }
 
 pub(super) fn parse_uint160(text: &str) -> Result<UInt160, RpcException> {
-    let mut result = None;
-    if UInt160::try_parse(text, &mut result)
-        && let Some(value) = result
-    {
-        return Ok(value);
-    }
-    Err(invalid_params(format!("Invalid UInt160 value: {text}")))
+    UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid UInt160 value: {text}")))
 }
 
 /// Converts a `JToken` into a `serde_json::Value` for downstream APIs that expect serde JSON.
@@ -315,8 +291,4 @@ pub(super) fn numeric_from_token(token: &JToken) -> Result<f64, RpcException> {
             .as_number()
             .ok_or_else(|| invalid_params("Expected numeric value")),
     }
-}
-
-pub(super) fn invalid_params<T: Into<String>>(message: T) -> RpcException {
-    RpcException::from(RpcError::invalid_params().with_data(message.into()))
 }

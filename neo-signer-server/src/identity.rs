@@ -208,6 +208,7 @@ fn decode_directory_string(tag: u8, value: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
 
     fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
@@ -254,7 +255,7 @@ mod tests {
         23278e462c56317db536180f151afcd15f0876bc9634";
 
     fn openssl_v1_certificate() -> Vec<u8> {
-        hex::decode(OPENSSL_V1_CERTIFICATE).expect("certificate hex")
+        Hex::try_decode(OPENSSL_V1_CERTIFICATE).expect("certificate hex")
     }
 
     fn common_name_certificate(tag: u8, value: &[u8]) -> Vec<u8> {

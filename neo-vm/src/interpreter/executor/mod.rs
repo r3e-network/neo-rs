@@ -10,8 +10,7 @@ mod stack_ops;
 use super::helpers::*;
 use super::opcodes::*;
 use super::runtime_types::{
-    CompoundIds, ITEM_COUNT_ERROR, NESTING_DEPTH_ERROR, StackValue, counted_items,
-    ensure_abi_nesting, to_abi_value,
+    CompoundIds, ITEM_COUNT_ERROR, StackValue, counted_items, ensure_abi_nesting, to_abi_value,
 };
 use super::state::*;
 use crate::{
@@ -113,6 +112,70 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         };
     }
 
+    /// Suspends the current frame, to be resumed at `return_ip` by RET.
+    macro_rules! enter_call {
+        ($return_ip:expr) => {{
+            let saved_init = slots_initialized;
+            reset_consumed_mutations(&mut consumed_mutations);
+            #[cfg(target_arch = "riscv32")]
+            {
+                call_stack.push_frame_refs($return_ip, &locals, &args, saved_init)?;
+                // The frame has been encoded into RETAINED_CALL_STACK_BUF. Avoid
+                // moving or dropping active Vecs immediately after host calls on
+                // PolkaVM/riscv32; the VM allocator is reset per execution.
+                unsafe {
+                    core::ptr::write(&mut locals, Vec::new());
+                    core::ptr::write(&mut args, Vec::new());
+                }
+            }
+            #[cfg(not(target_arch = "riscv32"))]
+            {
+                let saved_locals = core::mem::take(&mut locals);
+                let saved_args = core::mem::take(&mut args);
+                call_stack.push_frame($return_ip, saved_locals, saved_args, saved_init)?;
+            }
+            slots_initialized = false;
+        }};
+    }
+
+    /// Makes the slots of the caller's `frame` active again, with the aliases the
+    /// callee changed folded into them. Evaluates to the address to resume at.
+    macro_rules! restore_frame {
+        ($frame:expr) => {{
+            let (return_ip, mut saved_locals, mut saved_args, saved_init) = $frame;
+            let current_mutations = core::mem::take(&mut consumed_mutations);
+            propagate_active_aliases_into_saved_frame(
+                &mut saved_locals,
+                &mut saved_args,
+                &stack,
+                &locals,
+                &args,
+                &static_fields,
+                &current_mutations,
+            )?;
+            locals = saved_locals;
+            args = saved_args;
+            reset_consumed_mutations(&mut consumed_mutations);
+            slots_initialized = saved_init;
+            return_ip
+        }};
+    }
+
+    /// Reads the short or long form of jump `name` and jumps to its target when
+    /// `condition` holds; otherwise continues past the operand. The long form is
+    /// selected when `$opcode` is `$long`.
+    macro_rules! jump_if {
+        ($opcode:expr, $name:literal, $long:ident, $condition:expr) => {{
+            let (offset, advance) = read_offset(script, ip, $opcode == $long, $name)?;
+            if $condition {
+                ip = compute_jump_target_offset(ip, offset, script.len(), $name)?;
+            } else {
+                ip += advance;
+            }
+            continue;
+        }};
+    }
+
     'main_loop: loop {
         if pending_error.is_some() {
             item_budget = 0;
@@ -122,23 +185,8 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     .get_mut(frame_index)
                     .map_or(call_stack.len(), |frame| frame.call_depth);
                 while call_stack.len() > frame_call_depth {
-                    if let Some((_, mut saved_locals, mut saved_args, saved_init)) =
-                        call_stack.pop_and_restore()?
-                    {
-                        let current_mutations = core::mem::take(&mut consumed_mutations);
-                        propagate_active_aliases_into_saved_frame(
-                            &mut saved_locals,
-                            &mut saved_args,
-                            &stack,
-                            &locals,
-                            &args,
-                            &static_fields,
-                            &current_mutations,
-                        )?;
-                        locals = saved_locals;
-                        args = saved_args;
-                        reset_consumed_mutations(&mut consumed_mutations);
-                        slots_initialized = saved_init;
+                    if let Some(frame) = call_stack.pop_and_restore()? {
+                        restore_frame!(frame);
                     }
                 }
                 while try_frames.len > frame_index + 1 {
@@ -248,61 +296,12 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 apply_dispatch!(push_ops::execute(opcode, script, &mut ip, &mut stack)?);
             }
             // FLOW CONTROL OPCODES (0x21-0x40)
-            JMP | JMP_L => {
-                let is_long = opcode == JMP_L;
-                let (offset, _advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMP",
-                )?;
-                ip = compute_jump_target_offset(ip, offset, script.len(), "JMP")?;
-                continue;
-            }
-            JMPIF | JMPIF_L => {
-                let is_long = opcode == JMPIF_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPIF",
-                )?;
-                let condition = pop_boolean(&mut stack)?;
-                if condition {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPIF")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
-            }
+            JMP | JMP_L => jump_if!(opcode, "JMP", JMP_L, true),
+            JMPIF | JMPIF_L => jump_if!(opcode, "JMPIF", JMPIF_L, pop_boolean(&mut stack)?),
             JMPEQ | JMPEQ_L => {
-                let is_long = opcode == JMPEQ_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPEQ",
-                )?;
                 let right = pop_item(&mut stack)?;
                 let left = pop_item(&mut stack)?;
-                if vm_equal(&left, &right)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPEQ")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
+                jump_if!(opcode, "JMPEQ", JMPEQ_L, vm_equal(&left, &right)?)
             }
             ABORT => {
                 // ABORT is uncatchable — always FAULT. Return via the Ok(Fault) channel
@@ -350,10 +349,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut consumed_mutations,
                     &mut ids,
                 ) {
-                    if try_frames.is_empty() || e == NESTING_DEPTH_ERROR {
-                        return Err(e);
-                    }
-                    pending_error = Some(PendingException::message(e));
+                    control::route_host_error(e, &try_frames, &mut pending_error)?;
                     continue;
                 }
                 ip += 5;
@@ -375,10 +371,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut consumed_mutations,
                     &mut ids,
                 ) {
-                    if try_frames.is_empty() || e == NESTING_DEPTH_ERROR {
-                        return Err(e);
-                    }
-                    pending_error = Some(PendingException::message(e));
+                    control::route_host_error(e, &try_frames, &mut pending_error)?;
                     continue;
                 }
                 previous_opcode_was_callt = true;
@@ -386,9 +379,11 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 continue;
             }
             NOP => {}
-            DEPTH | DROP | DUP | SWAP => {
+            DEPTH | DROP | DUP | SWAP | NIP | OVER | PICK | ROT | ROLL | REVERSE3 | REVERSE4
+            | REVERSEN | TUCK | XDROP | CLEAR => {
                 apply_dispatch!(stack_ops::execute(opcode, &mut stack)?);
             }
+            // Slots: static fields, locals and arguments.
             INITSSLOT
             | INITSLOT
             | LDSFLD0..=LDSFLD6
@@ -398,7 +393,11 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             | STLOC0..=STLOC6
             | STSFLD0..=STSFLD6
             | STSFLD
-            | STLOC => {
+            | STLOC
+            | LDARG0..=LDARG6
+            | LDARG
+            | STARG0..=STARG6
+            | STARG => {
                 apply_dispatch!(slot_ops::execute(
                     opcode,
                     script,
@@ -413,7 +412,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     callt_result_pending_store,
                 )?);
             }
-            CAT | LEFT | NEWBUFFER => {
+            CAT | LEFT | NEWBUFFER | RIGHT | SUBSTR | MEMCPY => {
                 apply_dispatch!(byte_ops::execute(
                     opcode,
                     &mut stack,
@@ -426,12 +425,13 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             }
             INVERT | AND | OR | XOR | NUMEQUAL | NUMNOTEQUAL | EQUAL | NOTEQUAL | LT | LE | GT
             | GE | SIGN | ABS | NEGATE | ADD | INC | SUB | POW | SQRT | MODMUL | MODPOW | SHL
-            | SHR | NOT => {
+            | SHR | NOT | MUL | DIV | MOD | DEC | BOOLAND | BOOLOR | NZ | MIN | MAX | WITHIN => {
                 apply_dispatch!(numeric_ops::execute(opcode, &mut stack, semantics)?);
             }
             PACKMAP | PACKSTRUCT | PACK | UNPACK | NEWARRAY0 | NEWARRAY | NEWARRAY_T
             | NEWSTRUCT0 | NEWSTRUCT | NEWMAP | SIZE | HASKEY | KEYS | VALUES | APPEND
-            | PICKITEM | SETITEM | REMOVE | CLEARITEMS | POPITEM | CONVERT | REVERSEITEMS => {
+            | PICKITEM | SETITEM | REMOVE | CLEARITEMS | POPITEM | CONVERT | REVERSEITEMS
+            | ISTYPE | ISNULL => {
                 apply_dispatch!(compound_ops::execute(
                     opcode,
                     script,
@@ -465,90 +465,10 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 pending_error = Some(PendingException::thrown_value(msg));
                 continue;
             }
-            MUL | DIV | MOD | DEC | BOOLAND | BOOLOR | NZ | MIN | MAX | WITHIN => {
-                apply_dispatch!(numeric_ops::execute(opcode, &mut stack, semantics)?);
-            }
-            RIGHT | SUBSTR | MEMCPY => {
-                apply_dispatch!(byte_ops::execute(
-                    opcode,
-                    &mut stack,
-                    &mut ids,
-                    &mut locals,
-                    &mut args,
-                    &mut static_fields,
-                    &mut consumed_mutations,
-                )?);
-            }
-            ISTYPE | ISNULL => {
-                apply_dispatch!(compound_ops::execute(
-                    opcode,
-                    script,
-                    &mut ip,
-                    &mut stack,
-                    &mut ids,
-                    &mut locals,
-                    &mut args,
-                    &mut static_fields,
-                    &mut consumed_mutations,
-                    &mut try_frames,
-                    &mut pending_error,
-                    semantics,
-                )?);
-            }
-            NIP | OVER | PICK | ROT | ROLL | REVERSE3 | REVERSE4 | REVERSEN | TUCK | XDROP => {
-                apply_dispatch!(stack_ops::execute(opcode, &mut stack)?);
-            }
-            LDARG0..=LDARG6 | LDARG | STARG0..=STARG6 | STARG => {
-                apply_dispatch!(slot_ops::execute(
-                    opcode,
-                    script,
-                    &mut ip,
-                    &mut stack,
-                    &mut locals,
-                    &mut args,
-                    &mut static_fields,
-                    &mut slots_initialized,
-                    &mut static_fields_initialized,
-                    &mut ids,
-                    callt_result_pending_store,
-                )?);
-            }
-            CLEAR => {
-                apply_dispatch!(stack_ops::execute(opcode, &mut stack)?);
-            }
             CALL | CALL_L => {
-                let is_long = opcode == CALL_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "CALL",
-                )?;
+                let (offset, advance) = read_offset(script, ip, opcode == CALL_L, "CALL")?;
                 let return_ip = ip + advance;
-                let saved_init = slots_initialized;
-                reset_consumed_mutations(&mut consumed_mutations);
-                #[cfg(target_arch = "riscv32")]
-                {
-                    call_stack.push_frame_refs(return_ip, &locals, &args, saved_init)?;
-                    // The frame has been encoded into RETAINED_CALL_STACK_BUF. Avoid
-                    // moving or dropping active Vecs immediately after host calls on
-                    // PolkaVM/riscv32; the VM allocator is reset per execution.
-                    unsafe {
-                        core::ptr::write(&mut locals, Vec::new());
-                        core::ptr::write(&mut args, Vec::new());
-                    }
-                }
-                #[cfg(not(target_arch = "riscv32"))]
-                {
-                    let saved_locals = core::mem::take(&mut locals);
-                    let saved_args = core::mem::take(&mut args);
-                    call_stack.push_frame(return_ip, saved_locals, saved_args, saved_init)?;
-                }
-                slots_initialized = false;
+                enter_call!(return_ip);
                 ip = compute_jump_target_offset(ip, offset, script.len(), "CALL")?;
                 continue;
             }
@@ -558,23 +478,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     return Err("CALLA expects a pointer".to_string());
                 };
                 let return_ip = ip + 1;
-                let saved_init = slots_initialized;
-                reset_consumed_mutations(&mut consumed_mutations);
-                #[cfg(target_arch = "riscv32")]
-                {
-                    call_stack.push_frame_refs(return_ip, &locals, &args, saved_init)?;
-                    unsafe {
-                        core::ptr::write(&mut locals, Vec::new());
-                        core::ptr::write(&mut args, Vec::new());
-                    }
-                }
-                #[cfg(not(target_arch = "riscv32"))]
-                {
-                    let saved_locals = core::mem::take(&mut locals);
-                    let saved_args = core::mem::take(&mut args);
-                    call_stack.push_frame(return_ip, saved_locals, saved_args, saved_init)?;
-                }
-                slots_initialized = false;
+                enter_call!(return_ip);
                 if offset > script.len() {
                     return Err("CALLA target out of bounds".to_string());
                 }
@@ -600,147 +504,46 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 }
             }
             JMPIFNOT | JMPIFNOT_L => {
-                let is_long = opcode == JMPIFNOT_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPIFNOT",
-                )?;
-                let condition = pop_boolean(&mut stack)?;
-                if !condition {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPIFNOT")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
+                jump_if!(opcode, "JMPIFNOT", JMPIFNOT_L, !pop_boolean(&mut stack)?)
             }
             JMPNE | JMPNE_L => {
-                let is_long = opcode == JMPNE_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPNE",
-                )?;
                 let right = pop_item(&mut stack)?;
                 let left = pop_item(&mut stack)?;
-                if !vm_equal(&left, &right)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPNE")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
+                jump_if!(opcode, "JMPNE", JMPNE_L, !vm_equal(&left, &right)?)
             }
-            JMPGT | JMPGT_L => {
-                let is_long = opcode == JMPGT_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPGT",
-                )?;
-                if pop_jump_comparison(&mut stack, comparison_rules::greater_than_values)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPGT")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
-            }
-            JMPGE | JMPGE_L => {
-                let is_long = opcode == JMPGE_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPGE",
-                )?;
-                if pop_jump_comparison(&mut stack, comparison_rules::greater_or_equal_values)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPGE")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
-            }
-            JMPLT | JMPLT_L => {
-                let is_long = opcode == JMPLT_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPLT",
-                )?;
-                if pop_jump_comparison(&mut stack, comparison_rules::less_than_values)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPLT")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
-            }
-            JMPLE | JMPLE_L => {
-                let is_long = opcode == JMPLE_L;
-                let (offset, advance) = read_offset(
-                    script,
-                    ip,
-                    if is_long {
-                        &Offset::Long
-                    } else {
-                        &Offset::Short
-                    },
-                    "JMPLE",
-                )?;
-                if pop_jump_comparison(&mut stack, comparison_rules::less_or_equal_values)? {
-                    ip = compute_jump_target_offset(ip, offset, script.len(), "JMPLE")?;
-                    continue;
-                }
-                ip += advance;
-                continue;
-            }
+            JMPGT | JMPGT_L => jump_if!(
+                opcode,
+                "JMPGT",
+                JMPGT_L,
+                pop_jump_comparison(&mut stack, comparison_rules::greater_than_values)?
+            ),
+            JMPGE | JMPGE_L => jump_if!(
+                opcode,
+                "JMPGE",
+                JMPGE_L,
+                pop_jump_comparison(&mut stack, comparison_rules::greater_or_equal_values)?
+            ),
+            JMPLT | JMPLT_L => jump_if!(
+                opcode,
+                "JMPLT",
+                JMPLT_L,
+                pop_jump_comparison(&mut stack, comparison_rules::less_than_values)?
+            ),
+            JMPLE | JMPLE_L => jump_if!(
+                opcode,
+                "JMPLE",
+                JMPLE_L,
+                pop_jump_comparison(&mut stack, comparison_rules::less_or_equal_values)?
+            ),
             RET => {
-                if let Some((return_ip, mut saved_locals, mut saved_args, saved_init)) =
-                    call_stack.pop_and_restore()?
-                {
-                    let current_mutations = core::mem::take(&mut consumed_mutations);
-                    propagate_active_aliases_into_saved_frame(
-                        &mut saved_locals,
-                        &mut saved_args,
-                        &stack,
-                        &locals,
-                        &args,
-                        &static_fields,
-                        &current_mutations,
-                    )?;
-                    locals = saved_locals;
-                    args = saved_args;
-                    reset_consumed_mutations(&mut consumed_mutations);
-                    slots_initialized = saved_init;
+                if let Some(frame) = call_stack.pop_and_restore()? {
+                    ip = restore_frame!(frame);
                     while try_frames
                         .last_mut()
                         .is_some_and(|frame| frame.call_depth > call_stack.len())
                     {
                         try_frames.pop();
                     }
-                    ip = return_ip;
                     continue;
                 }
                 if running_initializer {

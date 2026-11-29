@@ -109,13 +109,13 @@ pub struct RpcServerConfig {
     pub request_body_idle_timeout: u64,
     #[serde(
         default = "RpcServerConfig::default_max_gas_invocation",
-        deserialize_with = "deserialize_max_gas_invoke",
+        deserialize_with = "deserialize_gas_value",
         alias = "MaxGasInvoke"
     )]
     pub max_gas_invoke: i64,
     #[serde(
         default = "RpcServerConfig::default_max_fee",
-        deserialize_with = "deserialize_max_fee",
+        deserialize_with = "deserialize_gas_value",
         alias = "MaxFee"
     )]
     pub max_fee: i64,
@@ -289,6 +289,18 @@ impl RpcServerConfig {
     /// method tier does for a client that stays within them.
     const ADMISSION_HEADROOM: u32 = 4;
 
+    /// Burst capacity of the per-method rate limiter: an unset burst (`0`)
+    /// falls back to `max_requests_per_second`, so the bucket holds at least
+    /// one second's worth of requests.
+    #[must_use]
+    pub const fn effective_rate_limit_burst(&self) -> u32 {
+        if self.rate_limit_burst == 0 {
+            self.max_requests_per_second
+        } else {
+            self.rate_limit_burst
+        }
+    }
+
     /// Resolved `(requests per second, burst)` of the pre-authentication
     /// admission limiter, or `None` when it is disabled.
     ///
@@ -301,11 +313,7 @@ impl RpcServerConfig {
         let (rate, default_burst) = match self.admission_requests_per_second {
             Some(rate) => (rate, rate),
             None => {
-                let method_burst = if self.rate_limit_burst == 0 {
-                    self.max_requests_per_second
-                } else {
-                    self.rate_limit_burst
-                };
+                let method_burst = self.effective_rate_limit_burst();
                 (
                     self.max_requests_per_second
                         .saturating_mul(Self::ADMISSION_HEADROOM),
@@ -354,15 +362,10 @@ impl RpcServerConfig {
 
 const GAS_UNIT_THRESHOLD: i64 = 1_000;
 
-fn deserialize_max_gas_invoke<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    parse_gas_value(value).map_err(de::Error::custom)
-}
-
-fn deserialize_max_fee<'de, D>(deserializer: D) -> Result<i64, D::Error>
+/// Both gas-denominated fields (`MaxGasInvoke`, `MaxFee`) share one
+/// deserializer; values below the GAS unit threshold are scaled to datoshi
+/// by [`parse_gas_value`].
+fn deserialize_gas_value<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {

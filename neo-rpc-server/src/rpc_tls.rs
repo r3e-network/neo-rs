@@ -1,4 +1,5 @@
 use super::rpc_server_settings::RpcServerConfig;
+use neo_crypto::Hex;
 use p12::PFX;
 use rustls::server::AllowAnyAuthenticatedClient;
 use rustls::{Certificate, PrivateKey, RootCertStore, ServerConfig};
@@ -102,7 +103,7 @@ fn thumbprint_hex(cert_der: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(cert_der);
     let digest = hasher.finalize();
-    hex::encode_upper(digest)
+    Hex::encode_upper(digest)
 }
 
 fn normalize_thumbprint(value: &str) -> String {

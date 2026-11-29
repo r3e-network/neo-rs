@@ -383,53 +383,23 @@ impl RpcServerWallet {
     fn await_signer_future(
         future: impl Future<Output = SignResult<SignResponse>> + Send + 'static,
     ) -> Result<SignResponse, RpcException> {
-        let result = if let Ok(handle) = Handle::try_current() {
-            match handle.runtime_flavor() {
-                RuntimeFlavor::CurrentThread => std::thread::spawn(move || {
-                    RuntimeBuilder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| {
-                            neo_wallets::signing::SignError::new(
-                                neo_wallets::signing::SignErrorCode::ProviderFailure,
-                                error.to_string(),
-                            )
-                        })?
-                        .block_on(future)
-                })
-                .join()
-                .map_err(|_| internal_error("signer runtime thread panicked".to_string()))?,
-                RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(move || handle.block_on(future))
-                }
-                _ => tokio::task::block_in_place(move || handle.block_on(future)),
-            }
-        } else {
-            RuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| internal_error(error.to_string()))?
-                .block_on(future)
-        };
-        result.map_err(|error| {
-            internal_error(format!(
-                "signer service rejected transaction authorization ({:?}): {}",
-                error.code, error.message
-            ))
+        block_on_rpc(async move {
+            future.await.map_err(|error| {
+                internal_error(format!(
+                    "signer service rejected transaction authorization ({:?}): {}",
+                    error.code, error.message
+                ))
+            })
         })
     }
 }
 pub(super) fn signature_contract_pubkey(script: &[u8]) -> Result<Vec<u8>, RpcException> {
     if !ContractHelper::is_signature_contract(script) {
-        return Err(RpcException::from(
-            RpcError::invalid_params().with_data("Unsupported contract script for signing"),
-        ));
+        return Err(invalid_params("Unsupported contract script for signing"));
     }
 
     if script.len() < 35 {
-        return Err(RpcException::from(
-            RpcError::invalid_params().with_data("Invalid signature contract script"),
-        ));
+        return Err(invalid_params("Invalid signature contract script"));
     }
 
     Ok(script[2..35].to_vec())

@@ -1,4 +1,7 @@
 //! Durable append-only signing state for production integrations.
+//!
+//! The journal file itself is a [`JsonlJournal`]; this module adds the fence
+//! lock and the replay that rebuilds [`SigningState`] from the events.
 
 use super::error::{SignError, SignErrorCode, SignResult};
 use super::state::{BeginCheck, SigningState};
@@ -8,10 +11,10 @@ use super::store::{
 };
 use super::types::SignResponse;
 use async_trait::async_trait;
+use neo_primitives::durable_fs::{AppendError, JsonlJournal, OpenError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +38,7 @@ enum JournalEvent {
 
 #[derive(Debug)]
 struct DurableInner {
-    file: File,
+    journal: JsonlJournal,
     state: SigningState,
 }
 
@@ -84,57 +87,37 @@ impl DurableSigningStore {
     }
 
     fn open_fenced(path: &Path, lock_path: PathBuf, lock_file: File) -> SignResult<Self> {
-        let mut bytes = Vec::new();
-        if path.exists() {
-            File::open(path)
-                .and_then(|mut file| file.read_to_end(&mut bytes))
-                .map_err(|error| {
-                    storage_error(format!("failed to read signing journal: {error}"))
-                })?;
-        }
-        let (state, valid_prefix_len) = replay_journal(&bytes)?;
-        if valid_prefix_len != bytes.len() {
-            let repair = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)
-                .and_then(|file| {
-                    file.set_len(valid_prefix_len as u64)?;
-                    file.sync_all()
-                })
-                .map_err(|error| {
-                    storage_error(format!(
-                        "failed to truncate partial signing journal tail: {error}"
-                    ))
-                });
-            repair?;
-            sync_parent_directory(path)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|error| storage_error(format!("failed to open signing journal: {error}")))?;
+        let mut state = SigningState::default();
+        let journal =
+            JsonlJournal::open(path, |event| replay_event(&mut state, event)).map_err(|error| {
+                match error {
+                    OpenError::Io(error) => {
+                        storage_error(format!("failed to open signing journal: {error}"))
+                    }
+                    OpenError::Corrupt { source, .. } => storage_error(format!(
+                        "signing journal contains a corrupt event: {source}"
+                    )),
+                    OpenError::Replay(error) => error,
+                }
+            })?;
 
         Ok(Self {
-            inner: Mutex::new(DurableInner { file, state }),
+            inner: Mutex::new(DurableInner { journal, state }),
             lock_path,
             _lock_file: lock_file,
         })
     }
 
     fn append(inner: &mut DurableInner, event: &JournalEvent) -> SignResult<()> {
-        let mut encoded = serde_json::to_vec(event)
-            .map_err(|error| storage_error(format!("failed to encode signing state: {error}")))?;
-        encoded.push(b'\n');
-        inner
-            .file
-            .write_all(&encoded)
-            .and_then(|()| inner.file.sync_all())
-            .map_err(|error| {
+        inner.journal.append(event).map_err(|error| match error {
+            AppendError::Encode(error) => {
+                storage_error(format!("failed to encode signing state: {error}"))
+            }
+            AppendError::Io(error) => {
                 storage_error(format!("failed to durably append signing state: {error}"))
-            })
+            }
+        })?;
+        Ok(())
     }
 }
 
@@ -216,97 +199,50 @@ impl SigningStore for DurableSigningStore {
     }
 }
 
-fn replay_journal(bytes: &[u8]) -> SignResult<(SigningState, usize)> {
-    let mut state = SigningState::default();
-    let mut valid_prefix_len = 0usize;
-    for raw_line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        if !raw_line.ends_with(b"\n") {
-            break;
-        }
-        valid_prefix_len = valid_prefix_len.saturating_add(raw_line.len());
-        let line = &raw_line[..raw_line.len() - 1];
-        if line.is_empty() {
-            continue;
-        }
-        let event: JournalEvent = serde_json::from_slice(line).map_err(|error| {
-            storage_error(format!("signing journal contains a corrupt event: {error}"))
-        })?;
-        match event {
-            JournalEvent::Begin { request } => {
-                if request.quota.window_ms <= 0 {
-                    return Err(storage_error(
-                        "signing journal contains an invalid quota window",
-                    ));
-                }
-                if state.record(&request.request.request_id).is_some() {
-                    return Err(storage_error(
-                        "signing journal contains a duplicate begin event",
-                    ));
-                }
-                let plan = state
-                    .replay_plan(&request)
-                    .ok_or_else(|| storage_error("signing journal quota counter overflow"))?;
-                state.apply_begin(request, plan);
+/// Applies one journaled event to the replayed state.
+fn replay_event(state: &mut SigningState, event: JournalEvent) -> SignResult<()> {
+    match event {
+        JournalEvent::Begin { request } => {
+            if request.quota.window_ms <= 0 {
+                return Err(storage_error(
+                    "signing journal contains an invalid quota window",
+                ));
             }
-            JournalEvent::Complete {
-                request_id,
-                response,
-            } => {
-                let Some(record) = state.record(&request_id) else {
-                    return Err(storage_error(
-                        "signing journal completes an unknown request",
-                    ));
-                };
-                if record.state != SigningRequestState::Pending
-                    || !record.response_matches(&response)
-                {
-                    return Err(storage_error(
-                        "signing journal contains a mismatched completion binding",
-                    ));
-                }
-                state.apply_completion(&request_id, response);
+            if state.record(&request.request.request_id).is_some() {
+                return Err(storage_error(
+                    "signing journal contains a duplicate begin event",
+                ));
             }
-            JournalEvent::Fail { request_id, error } => {
-                if state.record(&request_id).is_none() {
-                    return Err(storage_error("signing journal fails an unknown request"));
-                }
-                state.apply_failure(&request_id, error);
-            }
-            JournalEvent::Audit { .. } => {}
+            let plan = state
+                .replay_plan(&request)
+                .ok_or_else(|| storage_error("signing journal quota counter overflow"))?;
+            state.apply_begin(request, plan);
         }
+        JournalEvent::Complete {
+            request_id,
+            response,
+        } => {
+            let Some(record) = state.record(&request_id) else {
+                return Err(storage_error(
+                    "signing journal completes an unknown request",
+                ));
+            };
+            if record.state != SigningRequestState::Pending || !record.response_matches(&response) {
+                return Err(storage_error(
+                    "signing journal contains a mismatched completion binding",
+                ));
+            }
+            state.apply_completion(&request_id, response);
+        }
+        JournalEvent::Fail { request_id, error } => {
+            if state.record(&request_id).is_none() {
+                return Err(storage_error("signing journal fails an unknown request"));
+            }
+            state.apply_failure(&request_id, error);
+        }
+        JournalEvent::Audit { .. } => {}
     }
-    Ok((state, valid_prefix_len))
-}
-
-fn sync_parent_directory(path: &Path) -> SignResult<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    #[cfg(windows)]
-    let directory = {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)
-    };
-    #[cfg(not(windows))]
-    let directory = File::open(parent);
-    match directory.and_then(|directory| directory.sync_all()) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            // Windows commonly rejects FlushFileBuffers for directory handles even
-            // with FILE_FLAG_BACKUP_SEMANTICS. The journal file itself has already
-            // been synchronized, which durably commits this in-place truncation.
-            Ok(())
-        }
-        Err(error) => Err(storage_error(format!(
-            "failed to synchronize signing journal directory: {error}"
-        ))),
-    }
+    Ok(())
 }
 
 fn storage_error(message: impl Into<String>) -> SignError {
@@ -322,6 +258,7 @@ mod tests {
         SignPurpose, SignRequest,
     };
     use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
     use tempfile::tempdir;
 
     fn begin_request(id: &str) -> BeginSigningRequest {
@@ -518,6 +455,33 @@ mod tests {
         let store = DurableSigningStore::open(&path).expect("repaired journal replays");
         assert!(store.load("first").await.expect("first load").is_some());
         assert!(store.load("second").await.expect("second load").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_complete_record_without_its_line_break_is_kept() {
+        let directory = tempdir().expect("temp dir");
+        let path = directory.path().join("signing.jsonl");
+        {
+            let store = DurableSigningStore::open(&path).expect("open");
+            store.begin(begin_request("first")).await.expect("begin");
+        }
+        // The crash happened after the record was written but before its line break.
+        let mut bytes = fs::read(&path).expect("read journal");
+        bytes.pop();
+        fs::write(&path, bytes).expect("drop the line break");
+
+        let store = DurableSigningStore::open(&path).expect("repair and reopen");
+        assert_eq!(
+            store
+                .status("first", "wallet", [7; 32])
+                .await
+                .expect("the reserved request stays pending"),
+            SigningRequestStatus::Pending
+        );
+        store
+            .complete("first", response("first"))
+            .await
+            .expect("append after repair");
     }
 
     #[test]

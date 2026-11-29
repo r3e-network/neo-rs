@@ -217,49 +217,28 @@ impl GovernorRateLimiter {
     /// silently produced a Standard burst of 200.
     #[must_use]
     pub fn new(config: RateLimitConfig) -> Self {
-        let enabled = config.max_rps > 0 && config.burst > 0;
-        let mut tier_configs = HashMap::new();
-
-        tier_configs.insert(
-            RateLimitTier::Cheap,
-            RateLimitConfig {
-                max_rps: config.max_rps.saturating_mul(2),
-                burst: config.burst.saturating_mul(2),
-            },
-        );
-        tier_configs.insert(RateLimitTier::Standard, config.clone());
-        tier_configs.insert(
-            RateLimitTier::Expensive,
-            RateLimitConfig {
-                max_rps: scale_down(config.max_rps, 5),
-                burst: scale_down(config.burst, 5),
-            },
-        );
-        tier_configs.insert(
-            RateLimitTier::Write,
-            RateLimitConfig {
-                max_rps: scale_down(config.max_rps, 10),
-                burst: scale_down(config.burst, 10),
-            },
-        );
-
-        let tier_limiters = build_tier_limiters(&config, &tier_configs);
-        Self {
-            tier_configs,
-            tier_limiters,
-            last_access: DashMap::new(),
-            last_cleanup: parking_lot::Mutex::new(
-                Instant::now()
-                    .checked_sub(Duration::from_secs(60))
-                    .unwrap_or_else(Instant::now),
-            ),
-            enabled,
-        }
+        // No per-tier overrides: every tier resolves from the preset ratios
+        // relative to the caller's config, the Standard tier.
+        let overrides = HashMap::new();
+        let tier_configs = RATE_LIMIT_TIERS
+            .into_iter()
+            .map(|tier| (tier, resolved_tier_config(&config, &overrides, tier)))
+            .collect();
+        Self::build(config, tier_configs)
     }
 
     /// Create a new rate limiter with per-tier configurations
     #[must_use]
     pub fn with_tier_configs(
+        default_config: RateLimitConfig,
+        tier_configs: HashMap<RateLimitTier, RateLimitConfig>,
+    ) -> Self {
+        Self::build(default_config, tier_configs)
+    }
+
+    /// Shared constructor: `default_config` is the Standard tier and fills
+    /// in any tier the given map does not override.
+    fn build(
         default_config: RateLimitConfig,
         tier_configs: HashMap<RateLimitTier, RateLimitConfig>,
     ) -> Self {

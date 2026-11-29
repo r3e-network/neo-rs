@@ -139,6 +139,31 @@ pub struct LogsDeltas {
     pub pending_records: u64,
 }
 
+/// Outcome of one offline `.acc` import run.
+///
+/// Defined here, next to the telemetry it carries, so that the RocksDB-backed
+/// importer and the stub importer return the same type.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportSummary {
+    pub declared_start: u32,
+    pub declared_count: u32,
+    pub imported: u64,
+    pub skipped: u64,
+    pub final_height: u32,
+    pub elapsed_secs: f64,
+    /// Run-cumulative block/transaction counters. Skipped archive records are
+    /// never counted here.
+    pub counters: ImportCounters,
+    /// Fast-path counter delta measured across this run.
+    pub fast_path: FastPathDeltas,
+    /// Speculative-scheduler counter delta measured across this run.
+    pub parallel: ParallelDeltas,
+    /// Opt-in persistence-profile delta measured across this run.
+    pub profile: PersistenceProfileDeltas,
+    /// ApplicationLogs write coalescing measured across this run.
+    pub logs: LogsDeltas,
+}
+
 fn u64_delta(current: u64, earlier: u64) -> u64 {
     current.saturating_sub(earlier)
 }

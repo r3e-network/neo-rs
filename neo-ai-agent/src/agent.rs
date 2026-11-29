@@ -50,11 +50,32 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
         }
     }
 
+    /// One complete analysis: the fixed deterministic detection followed, when it
+    /// reports a stall, by the advisory model diagnosis.
     pub async fn analyze(
         &self,
         observation: &ConsensusObservation,
         evidence: &EvidenceBundle,
     ) -> Result<DiagnosticReport, AgentError> {
+        let (detection, evidence_refs, evidence_hashes) =
+            self.detect(observation, evidence).await?;
+        self.diagnose(
+            observation,
+            evidence,
+            detection,
+            evidence_refs,
+            evidence_hashes,
+        )
+        .await
+    }
+
+    /// The fixed deterministic detection and its audit entry. No model is
+    /// called, so a caller can act on the result before any provider responds.
+    pub async fn detect(
+        &self,
+        observation: &ConsensusObservation,
+        evidence: &EvidenceBundle,
+    ) -> Result<(DetectionResult, Vec<String>, Vec<String>), AgentError> {
         evidence.validate()?;
         if evidence.tip_height != observation.local_height {
             return Err(AgentError::EvidenceHeightMismatch {
@@ -72,22 +93,32 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
         let evidence_hashes = evidence
             .items
             .iter()
-            .map(super::evidence::EvidenceItem::content_hash)
+            .map(crate::evidence::EvidenceItem::content_hash)
             .collect::<Result<Vec<_>, _>>()?;
         self.audit
-            .append(AuditInput {
-                timestamp_unix_ms: observation.observed_at_unix_ms,
-                kind: AuditEventKind::DetectionCompleted,
-                observed_height: observation.local_height,
-                evidence_refs: evidence_refs.clone(),
-                evidence_hashes: evidence_hashes.clone(),
-                action: None,
-                target_hash: None,
-                rule_version: None,
-                outcome_code: detection_code(&detection).to_owned(),
-            })
+            .append(observation_audit_input(
+                observation,
+                AuditEventKind::DetectionCompleted,
+                evidence_refs.clone(),
+                evidence_hashes.clone(),
+                detection_code(&detection),
+            ))
             .await?;
+        Ok((detection, evidence_refs, evidence_hashes))
+    }
 
+    /// The advisory model diagnosis of an already audited `detection`.
+    ///
+    /// It performs no local effect: the provider output is validated and only
+    /// reported, so it may run on a task of its own.
+    pub async fn diagnose(
+        &self,
+        observation: &ConsensusObservation,
+        evidence: &EvidenceBundle,
+        detection: DetectionResult,
+        evidence_refs: Vec<String>,
+        evidence_hashes: Vec<String>,
+    ) -> Result<DiagnosticReport, AgentError> {
         let Some(level) = detection.stall_level() else {
             return Ok(DiagnosticReport {
                 detection,
@@ -96,18 +127,21 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
             });
         };
 
+        if evidence.tip_height != observation.local_height {
+            return Err(AgentError::EvidenceHeightMismatch {
+                evidence: evidence.tip_height,
+                observation: observation.local_height,
+            });
+        }
+
         self.audit
-            .append(AuditInput {
-                timestamp_unix_ms: observation.observed_at_unix_ms,
-                kind: AuditEventKind::ModelRequested,
-                observed_height: observation.local_height,
-                evidence_refs: evidence_refs.clone(),
-                evidence_hashes: evidence_hashes.clone(),
-                action: None,
-                target_hash: None,
-                rule_version: None,
-                outcome_code: "requested".to_owned(),
-            })
+            .append(observation_audit_input(
+                observation,
+                AuditEventKind::ModelRequested,
+                evidence_refs.clone(),
+                evidence_hashes.clone(),
+                "requested",
+            ))
             .await?;
 
         #[derive(Serialize)]
@@ -135,17 +169,13 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
             Ok(response) => response,
             Err(error) => {
                 self.audit
-                    .append(AuditInput {
-                        timestamp_unix_ms: observation.observed_at_unix_ms,
-                        kind: AuditEventKind::ProviderFailed,
-                        observed_height: observation.local_height,
-                        evidence_hashes,
+                    .append(observation_audit_input(
+                        observation,
+                        AuditEventKind::ProviderFailed,
                         evidence_refs,
-                        action: None,
-                        target_hash: None,
-                        rule_version: None,
-                        outcome_code: provider_error_code(&error).to_owned(),
-                    })
+                        evidence_hashes,
+                        provider_error_code(&error),
+                    ))
                     .await?;
                 return Ok(DiagnosticReport {
                     detection,
@@ -163,17 +193,13 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
         ) {
             Ok(diagnosis) => {
                 self.audit
-                    .append(AuditInput {
-                        timestamp_unix_ms: observation.observed_at_unix_ms,
-                        kind: AuditEventKind::DiagnosisAccepted,
-                        observed_height: observation.local_height,
-                        evidence_hashes,
+                    .append(observation_audit_input(
+                        observation,
+                        AuditEventKind::DiagnosisAccepted,
                         evidence_refs,
-                        action: None,
-                        target_hash: None,
-                        rule_version: None,
-                        outcome_code: "accepted".to_owned(),
-                    })
+                        evidence_hashes,
+                        "accepted",
+                    ))
                     .await?;
                 Ok(DiagnosticReport {
                     detection,
@@ -183,17 +209,13 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
             }
             Err(error) => {
                 self.audit
-                    .append(AuditInput {
-                        timestamp_unix_ms: observation.observed_at_unix_ms,
-                        kind: AuditEventKind::DiagnosisRejected,
-                        observed_height: observation.local_height,
-                        evidence_hashes,
+                    .append(observation_audit_input(
+                        observation,
+                        AuditEventKind::DiagnosisRejected,
                         evidence_refs,
-                        action: None,
-                        target_hash: None,
-                        rule_version: None,
-                        outcome_code: "policy_rejected".to_owned(),
-                    })
+                        evidence_hashes,
+                        "policy_rejected",
+                    ))
                     .await?;
                 Ok(DiagnosticReport {
                     detection,
@@ -202,6 +224,29 @@ impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
                 })
             }
         }
+    }
+}
+
+/// Builds an observation-bound audit input with the agent's fixed
+/// conventions: timestamp and height come from the observation, and
+/// action/target/rule version stay unset.
+fn observation_audit_input(
+    observation: &ConsensusObservation,
+    kind: AuditEventKind,
+    evidence_refs: Vec<String>,
+    evidence_hashes: Vec<String>,
+    outcome_code: &str,
+) -> AuditInput {
+    AuditInput {
+        timestamp_unix_ms: observation.observed_at_unix_ms,
+        kind,
+        observed_height: observation.local_height,
+        evidence_refs,
+        evidence_hashes,
+        action: None,
+        target_hash: None,
+        rule_version: None,
+        outcome_code: outcome_code.to_owned(),
     }
 }
 

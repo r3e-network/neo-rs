@@ -1,3 +1,4 @@
+use neo_crypto::Hex;
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::protocol_settings::ProtocolSettings;
 
@@ -53,7 +54,7 @@ fn mainnet_runtime_settings_match_shared_config_source() {
     let encoded_committee = core
         .standby_committee
         .iter()
-        .map(|point| hex::encode(point.to_bytes()))
+        .map(|point| Hex::encode(point.to_bytes()))
         .collect::<Vec<_>>();
     assert_eq!(encoded_committee, official_committee);
     assert_eq!(
@@ -114,7 +115,7 @@ fn testnet_runtime_settings_match_neo_cli_3_10_2() {
     let encoded_committee = core
         .standby_committee
         .iter()
-        .map(|point| hex::encode(point.to_bytes()))
+        .map(|point| Hex::encode(point.to_bytes()))
         .collect::<Vec<_>>();
     assert_eq!(encoded_committee, official_committee);
     assert_eq!(

@@ -25,7 +25,6 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 // dataless states; boxing `NetworkMessage` would add an indirection on the
 // P2P receive hot path for no runtime benefit, so the lint is consciously
 // suppressed here.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum ReceiveStep {
     /// A complete message was decoded.
@@ -237,6 +236,17 @@ impl PeerConnection {
         self.stats
     }
 
+    /// Rejects operations on a connection that can no longer send or receive.
+    fn ensure_active(&self) -> NetworkResult<()> {
+        if self.state.is_active() {
+            Ok(())
+        } else {
+            Err(NetworkError::ConnectionError(
+                "Connection not active".to_string(),
+            ))
+        }
+    }
+
     /// Sends a message to the peer (matches C# RemoteNode.SendMessage exactly)
     ///
     /// Optimizations:
@@ -245,11 +255,7 @@ impl PeerConnection {
     /// - Efficient timeout handling
     #[tracing::instrument(name = "p2p_send_message", skip(self, message), fields(remote = %self.address, command = ?message.command()))]
     pub async fn send_message(&mut self, message: &NetworkMessage) -> NetworkResult<()> {
-        if !self.state.is_active() {
-            return Err(NetworkError::ConnectionError(
-                "Connection not active".to_string(),
-            ));
-        }
+        self.ensure_active()?;
 
         let command = message.command();
         let bytes = message.to_bytes(self.compression_allowed)?;
@@ -290,11 +296,7 @@ impl PeerConnection {
     /// This is more efficient than sending messages individually when
     /// multiple messages are ready to be sent at once.
     pub async fn send_messages_batch(&mut self, messages: &[NetworkMessage]) -> NetworkResult<()> {
-        if !self.state.is_active() {
-            return Err(NetworkError::ConnectionError(
-                "Connection not active".to_string(),
-            ));
-        }
+        self.ensure_active()?;
 
         if messages.is_empty() {
             return Ok(());
@@ -340,11 +342,7 @@ impl PeerConnection {
         &mut self,
         handshake_complete: bool,
     ) -> NetworkResult<NetworkMessage> {
-        if !self.state.is_active() {
-            return Err(NetworkError::ConnectionError(
-                "Connection not active".to_string(),
-            ));
-        }
+        self.ensure_active()?;
 
         let message_bytes = self
             .frame_reader
@@ -384,11 +382,7 @@ impl PeerConnection {
         &mut self,
         handshake_complete: bool,
     ) -> NetworkResult<ReceiveStep> {
-        if !self.state.is_active() {
-            return Err(NetworkError::ConnectionError(
-                "Connection not active".to_string(),
-            ));
-        }
+        self.ensure_active()?;
 
         match self
             .frame_reader

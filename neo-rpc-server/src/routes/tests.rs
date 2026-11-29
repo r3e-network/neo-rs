@@ -7,24 +7,15 @@ use crate::rpc_server::RpcHandler;
 use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;
 use crate::rpc_server_settings::RpcServerConfig;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use neo_io::BinaryWriter;
-use neo_native_contracts::native::LedgerContract;
-use neo_primitives::WitnessScope;
+use neo_crypto::Base64;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::get_sign_data_vec;
-use neo_protocol::payloads::Signer;
-use neo_protocol::payloads::transaction::Transaction;
-use neo_protocol::witness::Witness;
-use neo_storage::{StorageItem, StorageKey};
-use neo_system::NeoSystem;
-use neo_vm::OpCode;
-use neo_vm::VmState as VMState;
 use neo_wallets::KeyPair;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use warp::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
+
+use crate::test_support::{build_signed_transaction, persist_transaction_record, test_system};
 
 fn build_test_routes(
     settings: RpcServerConfig,
@@ -36,7 +27,7 @@ fn build_test_routes(
 }
 
 fn build_filters_with_handlers() -> (Arc<RwLock<RpcServer>>, RpcFilters) {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     server.register_handlers(RpcServerBlockchain::register_handlers());
     server.register_handlers(RpcServerNode::register_handlers());
@@ -101,7 +92,7 @@ fn rate_limit_check_result_is_handled_properly() {
 }
 
 fn build_filters_with_panic_handler() -> (Arc<RwLock<RpcServer>>, RpcFilters) {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     server.register_handlers(RpcServerBlockchain::register_handlers());
     server.register_handlers(vec![RpcHandler::new(
@@ -124,7 +115,7 @@ fn build_filters_with_panic_handler() -> (Arc<RwLock<RpcServer>>, RpcFilters) {
 fn build_filters_with_counting_handler(
     invocations: Arc<AtomicUsize>,
 ) -> (Arc<RwLock<RpcServer>>, RpcFilters) {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     server.register_handlers(vec![RpcHandler::new(
         RpcMethodDescriptor::new("ping"),
@@ -150,7 +141,7 @@ fn build_filters_with_auth(
     auth: Arc<Option<BasicAuth>>,
     include_wallet: bool,
 ) -> (Arc<RwLock<RpcServer>>, RpcFilters) {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     server.register_handlers(RpcServerBlockchain::register_handlers());
     server.register_handlers(RpcServerNode::register_handlers());
@@ -176,7 +167,7 @@ fn verify_basic_auth_accepts_valid_credentials() {
         user: b"testuser".to_vec(),
         pass: b"testpass".to_vec(),
     };
-    let header = format!("Basic {}", BASE64_STANDARD.encode("testuser:testpass"));
+    let header = format!("Basic {}", Base64::encode("testuser:testpass"));
     assert!(verify_basic_auth(Some(&header), &auth));
 }
 
@@ -186,9 +177,9 @@ fn verify_basic_auth_rejects_invalid_credentials() {
         user: b"testuser".to_vec(),
         pass: b"testpass".to_vec(),
     };
-    let wrong_user = format!("Basic {}", BASE64_STANDARD.encode("wrong:testpass"));
-    let wrong_pass = format!("Basic {}", BASE64_STANDARD.encode("testuser:wrong"));
-    let wrong_scheme = format!("Bearer {}", BASE64_STANDARD.encode("testuser:testpass"));
+    let wrong_user = format!("Basic {}", Base64::encode("wrong:testpass"));
+    let wrong_pass = format!("Basic {}", Base64::encode("testuser:wrong"));
+    let wrong_scheme = format!("Bearer {}", Base64::encode("testuser:testpass"));
 
     assert!(!verify_basic_auth(Some(&wrong_user), &auth));
     assert!(!verify_basic_auth(Some(&wrong_pass), &auth));
@@ -386,7 +377,7 @@ async fn process_body_authenticates_notifications_without_json_response() {
     assert!(response.is_none());
     assert_eq!(invocations.load(Ordering::SeqCst), 0);
 
-    let header = format!("Basic {}", BASE64_STANDARD.encode("testuser:testpass"));
+    let header = format!("Basic {}", Base64::encode("testuser:testpass"));
     let (response, unauthorized) = process_body(&filters, Some(&header), body, None);
     assert!(!unauthorized);
     assert!(response.is_none());
@@ -426,7 +417,7 @@ async fn process_body_reports_already_exists_for_sendrawtransaction() {
     let mut store = server.read().system().context().store_snapshot_cache();
     persist_transaction_record(&mut store, &tx, 1);
 
-    let payload = BASE64_STANDARD.encode(tx.to_bytes());
+    let payload = Base64::encode(tx.to_bytes());
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -454,69 +445,13 @@ async fn process_body_reports_already_exists_for_sendrawtransaction() {
     assert!(message.contains(RpcError::already_exists().message()));
 }
 
-fn build_signed_transaction(
-    settings: &ProtocolSettings,
-    keypair: &KeyPair,
-    nonce: u32,
-    system_fee: i64,
-) -> Transaction {
-    let mut tx = Transaction::new();
-    tx.set_nonce(nonce);
-    tx.set_network_fee(1_0000_0000);
-    tx.set_system_fee(system_fee);
-    tx.set_valid_until_block(1);
-    tx.set_script(vec![OpCode::PUSH1.byte()]);
-    tx.set_signers(vec![Signer::new(
-        keypair.get_script_hash(),
-        WitnessScope::GLOBAL,
-    )]);
-
-    let sign_data = get_sign_data_vec(&tx, settings.network).expect("sign data");
-    let signature = keypair.sign(&sign_data).expect("sign");
-    let mut invocation = Vec::with_capacity(signature.len() + 2);
-    invocation.push(OpCode::PUSHDATA1.byte());
-    invocation.push(signature.len() as u8);
-    invocation.extend_from_slice(&signature);
-    let verification_script = keypair.get_verification_script();
-    tx.set_witnesses(vec![Witness::new_with_scripts(
-        invocation,
-        verification_script,
-    )]);
-    tx
-}
-
-fn persist_transaction_record(
-    store: &mut neo_storage::persistence::StoreCache,
-    tx: &Transaction,
-    block_index: u32,
-) {
-    const PREFIX_TRANSACTION: u8 = 0x0b;
-    const RECORD_KIND_TRANSACTION: u8 = 0x01;
-
-    let mut writer = BinaryWriter::new();
-    writer
-        .write_u8(RECORD_KIND_TRANSACTION)
-        .expect("record kind");
-    writer.write_u32(block_index).expect("block index");
-    writer.write_u8(VMState::NONE.to_byte()).expect("vm state");
-    let tx_bytes = tx.to_bytes();
-    writer.write_var_bytes(&tx_bytes).expect("tx bytes");
-
-    let mut key_bytes = Vec::with_capacity(1 + 32);
-    key_bytes.push(PREFIX_TRANSACTION);
-    key_bytes.extend_from_slice(&tx.hash().to_bytes());
-    let key = StorageKey::new(LedgerContract::ID, key_bytes);
-    store.add(key, StorageItem::from_bytes(writer.to_bytes()));
-    store.commit();
-}
-
 /// Registers a public `ping` and a protected `secret`, each counting how often
 /// its handler body actually runs.
 fn build_server_with_protected_counter(
     public_calls: Arc<AtomicUsize>,
     protected_calls: Arc<AtomicUsize>,
 ) -> Arc<RwLock<RpcServer>> {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+    let system = test_system();
     let mut server = RpcServer::new(system, RpcServerConfig::default());
     server.register_handlers(vec![
         RpcHandler::new(
@@ -568,7 +503,7 @@ fn test_credentials() -> BasicAuth {
 }
 
 fn basic_header(user: &str, pass: &str) -> String {
-    format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")))
+    format!("Basic {}", Base64::encode(format!("{user}:{pass}")))
 }
 
 fn error_code(response: &Value) -> Option<i64> {
@@ -892,7 +827,7 @@ async fn process_body_rejects_invalid_auth_header() {
     let (_server, filters) = build_filters_with_auth(auth, false);
     let body = br#"{"jsonrpc": "2.0", "method": "getblockcount", "params": [], "id": 1}"#;
 
-    let header = format!("Basic {}", BASE64_STANDARD.encode("testuser:wrongpass"));
+    let header = format!("Basic {}", Base64::encode("testuser:wrongpass"));
     let (response, unauthorized) = process_body(&filters, Some(&header), body, None);
     assert!(unauthorized);
 
@@ -939,7 +874,7 @@ async fn process_body_accepts_valid_auth_header() {
     let (_server, filters) = build_filters_with_auth(auth, false);
     let body = br#"{"jsonrpc": "2.0", "method": "getblockcount", "params": [], "id": 1}"#;
 
-    let header = format!("Basic {}", BASE64_STANDARD.encode("testuser:testpass"));
+    let header = format!("Basic {}", Base64::encode("testuser:testpass"));
     let (response, unauthorized) = process_body(&filters, Some(&header), body, None);
     assert!(!unauthorized);
 

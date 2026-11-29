@@ -81,7 +81,7 @@
 //! │        │    │  [block, txs, timestamp]  │                         │
 //! │        │    │                           │                         │
 //! │   T+?  │    │<── PrepareResponse ───────│  (validate & ack)       │
-//! │        │    │        [signature]         │  M = (n+f)/2 responses  │
+//! │        │    │        [signature]         │  M = n - f responses    │
 //! │        │    │                           │                         │
 //! │   T+?  │    │<──────── Commit ──────────│  (when M responses)     │
 //! │        │    │         [signature]        │                         │
@@ -93,8 +93,7 @@
 //! │        │                                                           │
 //! └──────────────────────────────────────────────────────────────────┘
 //!
-//! M = Minimum consensus nodes required = (n + f) / 2 + 1
-//!   = (2n + 1) / 3  (same as 2f + 1)
+//! M = Minimum consensus nodes required = n - f = n - (n - 1) / 3
 //!
 //! Where:
 //!   n = Total number of validators
@@ -254,6 +253,10 @@ pub mod service;
 
 /// Consensus signer for message signing.
 pub mod signer;
+
+/// Fixtures shared by the unit-test modules of this crate.
+#[cfg(test)]
+mod test_support;
 
 // ============================================================================
 // Public Re-exports - Types

@@ -1,5 +1,6 @@
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
+use neo_crypto::Base64;
 use neo_native_contracts::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
 use neo_primitives::{ContractParameterType, FindOptions, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
@@ -22,7 +23,6 @@ use neo_wallets::helper::Helper as WalletHelper;
 use neo_wallets::wallet::{Wallet, WalletError, WalletResult};
 use neo_wallets::{KeyPair, StandardWalletAccount, WalletAccount};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use neo_vm::stack_item::InteropInterface as VmInteropInterface;
 use neo_vm::{BinarySerializer, ExecutionEngineLimits, Interoperable, OpCode, ScriptBuilder};
 use num_bigint::BigInt;
@@ -31,20 +31,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::session::Session;
-
-fn find_handler<'a>(
-    handlers: &'a [crate::rpc_server::RpcHandler],
-    name: &str,
-) -> &'a crate::rpc_server::RpcHandler {
-    handlers
-        .iter()
-        .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-        .expect("handler present")
-}
+use crate::test_support::{find_handler, test_system};
 
 fn make_server(config: RpcServerConfig) -> crate::rpc_server::RpcServer {
-    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
-    crate::rpc_server::RpcServer::new(system, config)
+    crate::rpc_server::RpcServer::new(test_system(), config)
 }
 
 fn assert_invalid_params_data(err: &crate::rpc_exception::RpcException, data: &str) {
@@ -312,7 +302,7 @@ async fn invokescript_returns_fault_state_in_result() {
     let invokescript = find_handler(&handlers, "invokescript");
 
     let script = vec![OpCode::ABORT.byte()];
-    let params = [Value::String(BASE64_STANDARD.encode(script))];
+    let params = [Value::String(Base64::encode(script))];
     let result = (invokescript.callback())(&server, &params).expect("invoke result");
 
     let state = result
@@ -760,7 +750,7 @@ async fn invokescript_faults_when_gas_limit_exceeded() {
     builder.emit_jump(OpCode::JMP_L, 0).expect("jump loop");
     let script = builder.to_array();
 
-    let params = [Value::String(BASE64_STANDARD.encode(script))];
+    let params = [Value::String(Base64::encode(script))];
     let result = (invokescript.callback())(&server, &params).expect("invoke loop");
 
     let state = result.get("state").and_then(Value::as_str).expect("state");
@@ -871,7 +861,7 @@ async fn invokefunction_rejects_invalid_witness_invocation() {
         },
         "witness": {
             "invocation": "!@#$",
-            "verification": BASE64_STANDARD.encode([0x01])
+            "verification": Base64::encode([0x01])
         }
     }]);
     let params = [
@@ -896,7 +886,7 @@ async fn invokefunction_rejects_invalid_witness_verification() {
             "scopes": "CalledByEntry"
         },
         "witness": {
-            "invocation": BASE64_STANDARD.encode([0x01]),
+            "invocation": Base64::encode([0x01]),
             "verification": "!@#$"
         }
     }]);
@@ -1173,13 +1163,13 @@ async fn traverse_iterator_returns_items_and_can_terminate_session() {
             .first()
             .and_then(|item| item.get("value"))
             .and_then(Value::as_str)
-            .map(|s| BASE64_STANDARD.decode(s).expect("base64 key"))
+            .map(|s| Base64::decode(s).expect("base64 key"))
             .expect("key bytes");
         let value_bytes = values
             .get(1)
             .and_then(|item| item.get("value"))
             .and_then(Value::as_str)
-            .map(|s| BASE64_STANDARD.decode(s).expect("base64 value"))
+            .map(|s| Base64::decode(s).expect("base64 value"))
             .expect("value bytes");
         assert_eq!(key_bytes, expected_key);
         assert_eq!(value_bytes, expected_value);
@@ -1283,7 +1273,7 @@ async fn invokescript_never_builds_a_signing_context_for_a_locked_signer() {
         }
     }]);
     let params = [
-        Value::String(BASE64_STANDARD.encode([OpCode::PUSH1.byte()])),
+        Value::String(Base64::encode([OpCode::PUSH1.byte()])),
         signers,
     ];
     let result = (invokescript.callback())(&server, &params).expect("invoke result");

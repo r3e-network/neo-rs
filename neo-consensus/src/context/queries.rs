@@ -163,32 +163,37 @@ impl ConsensusContext {
     /// Returns the timeout used after a primary sends `PrepareRequest`.
     #[must_use]
     pub fn prepare_request_timeout(&self) -> u64 {
-        let base = if self.expected_block_time > 0 {
+        let base = self.effective_block_time();
+        self.shifted_timeout(self.view_number)
+            .saturating_sub(if self.view_number == 0 { base } else { 0 })
+    }
+
+    /// The configured block interval, falling back to
+    /// [`DEFAULT_BLOCK_TIME_MS`] when no policy value is available.
+    pub(super) fn effective_block_time(&self) -> u64 {
+        if self.expected_block_time > 0 {
             self.expected_block_time
         } else {
             DEFAULT_BLOCK_TIME_MS
-        };
-        let shift = (u32::from(self.view_number) + 1).min(63);
-        let timeout = base.saturating_mul(1u64 << shift);
-        timeout.saturating_sub(if self.view_number == 0 { base } else { 0 })
+        }
+    }
+
+    /// The C# view backoff `TimePerBlock << (viewNumber + 1)`, with the shift
+    /// clamped so late views cannot overflow the multiplication.
+    pub(super) fn shifted_timeout(&self, view_number: u8) -> u64 {
+        let shift = (u32::from(view_number) + 1).min(63);
+        self.effective_block_time().saturating_mul(1u64 << shift)
     }
 
     /// Gets the timeout before any explicit timer rescheduling.
     fn base_timeout(&self) -> u64 {
-        // Use configured expected_block_time when provided (mirrors C# TimePerBlock overrides).
-        let base = if self.expected_block_time > 0 {
-            self.expected_block_time
-        } else {
-            DEFAULT_BLOCK_TIME_MS
-        };
         // C# dBFT InitializeConsensus: a primary at view 0 starts with a single
         // TimePerBlock after the previous block persisted; every other case
         // (backup, later views) uses TimePerBlock << (viewNumber + 1).
         if self.is_primary() && self.view_number == 0 {
-            return base;
+            return self.effective_block_time();
         }
-        let shift = (self.view_number as u32 + 1).min(63);
-        base.saturating_mul(1u64 << shift)
+        self.shifted_timeout(self.view_number)
     }
 
     /// Checks if the current view has timed out.

@@ -10,8 +10,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use hkdf::Hkdf;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use neo_primitives::random;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
@@ -113,6 +112,21 @@ pub fn seal_data(
     seal_data_with_context(plaintext, sealing_key, aad, counter, "default")
 }
 
+/// Build the AES-256-GCM cipher for a derived sealing key.
+fn aead_cipher(derived_key: &[u8; 32]) -> TeeResult<Aes256Gcm> {
+    Aes256Gcm::new_from_slice(derived_key)
+        .map_err(|e| TeeError::CryptoError(format!("Failed to create cipher: {e}")))
+}
+
+/// R16: bind the replay-protection counter into the authenticated data.
+/// Without this, `SealedData::counter` can be rewritten to any value
+/// without detection, silently disabling counter-based rollback defenses.
+fn counter_bound_aad(aad: &[u8], counter: u64) -> Vec<u8> {
+    let mut bound_aad = aad.to_vec();
+    bound_aad.extend_from_slice(&counter.to_be_bytes());
+    bound_aad
+}
+
 /// Seal data with context-specific key derivation
 ///
 /// This provides better security by using HKDF to derive unique
@@ -126,23 +140,19 @@ pub fn seal_data_with_context(
     context: &str,
 ) -> TeeResult<SealedData> {
     // Derive context-specific key using HKDF
-    let derived_key = derive_sealing_key(sealing_key, context)?;
+    let mut derived_key = derive_sealing_key(sealing_key, context)?;
 
     // R16: bind the replay-protection counter into the authenticated data.
     // Without this, `SealedData::counter` can be rewritten to any value
     // without detection, silently disabling counter-based rollback defenses.
-    let mut bound_aad = aad.to_vec();
-    bound_aad.extend_from_slice(&counter.to_be_bytes());
+    let bound_aad = counter_bound_aad(aad, counter);
 
-    // Generate random nonce using cryptographically secure RNG
-    // SECURITY: Must use OsRng for AES-GCM nonce generation
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    // Generate random nonce via the workspace RNG owner (OsRng-backed).
+    let nonce_bytes = random::random_array::<12>();
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     // Create cipher with derived key
-    let cipher = Aes256Gcm::new_from_slice(&derived_key)
-        .map_err(|e| TeeError::CryptoError(format!("Failed to create cipher: {e}")))?;
+    let cipher = aead_cipher(&derived_key)?;
 
     // Encrypt with AAD
     let ciphertext = cipher
@@ -156,8 +166,7 @@ pub fn seal_data_with_context(
         .map_err(|e| TeeError::SealingFailed(format!("Encryption failed: {e}")))?;
 
     // Zeroize derived key after use
-    let mut key_copy = derived_key;
-    key_copy.zeroize();
+    derived_key.zeroize();
 
     Ok(SealedData {
         ciphertext,
@@ -196,17 +205,15 @@ pub fn unseal_data(
     let context = sealed.context.as_deref().unwrap_or("default");
 
     // Derive the same context-specific key used for sealing
-    let derived_key = derive_sealing_key(sealing_key, context)?;
+    let mut derived_key = derive_sealing_key(sealing_key, context)?;
 
     // Create cipher with derived key
-    let cipher = Aes256Gcm::new_from_slice(&derived_key)
-        .map_err(|e| TeeError::CryptoError(format!("Failed to create cipher: {e}")))?;
+    let cipher = aead_cipher(&derived_key)?;
 
     // Recompute the counter-bound AAD (see `seal_data_with_context`): the
     // counter participates in the AEAD tag, so a tampered counter field fails
     // decryption instead of silently weakening replay protection.
-    let mut bound_aad = sealed.aad.clone();
-    bound_aad.extend_from_slice(&sealed.counter.to_be_bytes());
+    let bound_aad = counter_bound_aad(&sealed.aad, sealed.counter);
 
     // Decrypt with AAD verification
     let nonce = Nonce::from_slice(&sealed.nonce);
@@ -221,20 +228,17 @@ pub fn unseal_data(
         .map_err(|e| TeeError::UnsealingFailed(format!("Decryption failed: {e}")))?;
 
     // Zeroize derived key after use
-    let mut key_copy = derived_key;
-    key_copy.zeroize();
+    derived_key.zeroize();
 
     Ok(plaintext)
 }
 
 /// Secure key container that zeros memory on drop
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct SecureKey {
     key: [u8; 32],
 }
 
-#[allow(dead_code)]
 impl SecureKey {
     /// Create a new secure key container
     pub fn new(key: [u8; 32]) -> Self {
@@ -273,10 +277,11 @@ impl Drop for SecureKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
 
     #[test]
     fn test_seal_unseal() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"Hello, TEE world!";
         let aad = b"additional data";
 
@@ -288,7 +293,7 @@ mod tests {
 
     #[test]
     fn test_seal_unseal_with_context() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"secret data";
         let aad = b"additional data";
 
@@ -303,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_context_domain_separation() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"secret data";
 
         // Seal with different contexts
@@ -324,7 +329,7 @@ mod tests {
 
     #[test]
     fn test_hkdf_key_derivation() {
-        let base_key: [u8; 32] = rand::random();
+        let base_key = random::random_array::<32>();
 
         // Derive two keys with different contexts
         let params1 = KeyDerivationParams {
@@ -358,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_hkdf_salt_domain_separation() {
-        let base_key: [u8; 32] = rand::random();
+        let base_key = random::random_array::<32>();
 
         // Same context, different salts should produce different keys
         let params1 = KeyDerivationParams {
@@ -380,7 +385,7 @@ mod tests {
 
     #[test]
     fn test_replay_protection() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"secret data";
 
         let sealed = seal_data(plaintext, &key, &[], 5).unwrap();
@@ -395,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_tamper_detection() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"important data";
 
         let mut sealed = seal_data(plaintext, &key, &[], 1).unwrap();
@@ -409,7 +414,7 @@ mod tests {
 
     #[test]
     fn test_aad_integrity() {
-        let key: [u8; 32] = rand::random();
+        let key = random::random_array::<32>();
         let plaintext = b"important data";
         let aad = b"binding data";
 
@@ -424,7 +429,7 @@ mod tests {
 
     #[test]
     fn test_secure_key_zeroize() {
-        let key_bytes: [u8; 32] = rand::random();
+        let key_bytes = random::random_array::<32>();
         let key = SecureKey::new(key_bytes);
 
         // Clone and verify
@@ -452,12 +457,12 @@ mod tests {
         // No raw key/salt bytes may appear in any rendering (decimal lists or hex).
         assert!(!rendered.contains("195, 195"), "key leaked: {rendered}");
         assert!(
-            !rendered.contains(&hex::encode(base_key)),
+            !rendered.contains(&Hex::encode(base_key)),
             "key leaked: {rendered}"
         );
         assert!(!rendered.contains("126, 126"), "salt leaked: {rendered}");
         assert!(
-            !rendered.contains(&hex::encode(salt)),
+            !rendered.contains(&Hex::encode(salt)),
             "salt leaked: {rendered}"
         );
 

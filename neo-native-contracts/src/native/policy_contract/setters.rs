@@ -14,6 +14,17 @@ use super::*;
 use crate::native::security_fixes::{PermissionValidator, ReentrancyGuardType, SecurityContext};
 
 impl PolicyContract {
+    /// Returns the single value argument of a `set*` method, faulting with the
+    /// shared arity diagnostic when the call passed anything else.
+    fn single_value_argument<'a>(args: &'a [Vec<u8>], method_name: &str) -> Result<&'a Vec<u8>> {
+        if args.len() != 1 {
+            return Err(Error::native_contract(format!(
+                "{method_name} requires value argument"
+            )));
+        }
+        Ok(&args[0])
+    }
+
     pub(super) fn set_fee_per_byte(
         &self,
         engine: &mut ApplicationEngine,
@@ -22,13 +33,8 @@ impl PolicyContract {
         // Enter reentrancy guard
         let _guard = SecurityContext::enter_guard(ReentrancyGuardType::PolicyUpdate)?;
 
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setFeePerByte requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_i64_argument(&args[0], "value")?;
+        let value =
+            Self::parse_i64_argument(Self::single_value_argument(args, "setFeePerByte")?, "value")?;
 
         // Validate range using security validator
         PermissionValidator::validate_range(value, 0, 100_000_000, "FeePerByte")
@@ -36,9 +42,8 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::fee_per_byte_key().suffix(),
             &Self::encode_i64(value),
         )?;
@@ -51,13 +56,10 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setExecFeeFactor requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_u32_argument(&args[0], "value")?;
+        let value = Self::parse_u32_argument(
+            Self::single_value_argument(args, "setExecFeeFactor")?,
+            "value",
+        )?;
 
         let max_value = if engine.is_hardfork_enabled(Hardfork::HfFaun) {
             Self::MAX_EXEC_FEE_FACTOR * neo_smart_contract::application_engine::FEE_FACTOR as u32
@@ -65,17 +67,12 @@ impl PolicyContract {
             Self::MAX_EXEC_FEE_FACTOR
         };
 
-        if value == 0 || value > max_value {
-            return Err(Error::invalid_operation(format!(
-                "ExecFeeFactor must be between [1, {max_value}], got {value}"
-            )));
-        }
+        Self::ensure_setting_in_range("ExecFeeFactor", value, max_value)?;
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::exec_fee_factor_key().suffix(),
             &Self::encode_u32(value),
         )?;
@@ -87,25 +84,16 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setStoragePrice requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_u32_argument(&args[0], "value")?;
-        if value == 0 || value > Self::MAX_STORAGE_PRICE {
-            return Err(Error::invalid_operation(format!(
-                "StoragePrice must be between [1, {}], got {value}",
-                Self::MAX_STORAGE_PRICE
-            )));
-        }
+        let value = Self::parse_u32_argument(
+            Self::single_value_argument(args, "setStoragePrice")?,
+            "value",
+        )?;
+        Self::ensure_setting_in_range("StoragePrice", value, Self::MAX_STORAGE_PRICE)?;
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::storage_price_key().suffix(),
             &Self::encode_u32(value),
         )?;
@@ -117,19 +105,15 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setMillisecondsPerBlock requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_u32_argument(&args[0], "value")?;
-        if value == 0 || value > Self::MAX_MILLISECONDS_PER_BLOCK {
-            return Err(Error::invalid_operation(format!(
-                "MillisecondsPerBlock must be between [1, {}], got {value}",
-                Self::MAX_MILLISECONDS_PER_BLOCK
-            )));
-        }
+        let value = Self::parse_u32_argument(
+            Self::single_value_argument(args, "setMillisecondsPerBlock")?,
+            "value",
+        )?;
+        Self::ensure_setting_in_range(
+            "MillisecondsPerBlock",
+            value,
+            Self::MAX_MILLISECONDS_PER_BLOCK,
+        )?;
 
         Self::assert_committee(engine)?;
 
@@ -139,9 +123,8 @@ impl PolicyContract {
             engine.protocol_settings().milliseconds_per_block,
         )?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::milliseconds_per_block_key().suffix(),
             &Self::encode_u32(value),
         )?;
@@ -165,19 +148,15 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setMaxValidUntilBlockIncrement requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_u32_argument(&args[0], "value")?;
-        if value == 0 || value > Self::MAX_MAX_VALID_UNTIL_BLOCK_INCREMENT {
-            return Err(Error::invalid_operation(format!(
-                "MaxValidUntilBlockIncrement must be between [1, {}], got {value}",
-                Self::MAX_MAX_VALID_UNTIL_BLOCK_INCREMENT
-            )));
-        }
+        let value = Self::parse_u32_argument(
+            Self::single_value_argument(args, "setMaxValidUntilBlockIncrement")?,
+            "value",
+        )?;
+        Self::ensure_setting_in_range(
+            "MaxValidUntilBlockIncrement",
+            value,
+            Self::MAX_MAX_VALID_UNTIL_BLOCK_INCREMENT,
+        )?;
 
         let max_traceable_blocks = self.read_u32_setting(
             engine,
@@ -192,9 +171,8 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::max_valid_until_block_increment_key().suffix(),
             &Self::encode_u32(value),
         )?;
@@ -206,19 +184,11 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 1 {
-            return Err(Error::native_contract(
-                "setMaxTraceableBlocks requires value argument".to_string(),
-            ));
-        }
-
-        let value = Self::parse_u32_argument(&args[0], "value")?;
-        if value == 0 || value > Self::MAX_MAX_TRACEABLE_BLOCKS {
-            return Err(Error::invalid_operation(format!(
-                "MaxTraceableBlocks must be between [1, {}], got {value}",
-                Self::MAX_MAX_TRACEABLE_BLOCKS
-            )));
-        }
+        let value = Self::parse_u32_argument(
+            Self::single_value_argument(args, "setMaxTraceableBlocks")?,
+            "value",
+        )?;
+        Self::ensure_setting_in_range("MaxTraceableBlocks", value, Self::MAX_MAX_TRACEABLE_BLOCKS)?;
 
         let old_value = self.read_u32_setting(
             engine,
@@ -244,13 +214,91 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             Self::max_traceable_blocks_key().suffix(),
             &Self::encode_u32(value),
         )?;
         Ok(Vec::new())
+    }
+
+    /// Rejects a policy setting value outside `[1, max]`.
+    fn ensure_setting_in_range(name: &str, value: u32, max: u32) -> Result<()> {
+        if value == 0 || value > max {
+            return Err(Error::invalid_operation(format!(
+                "{name} must be between [1, {max}], got {value}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes a policy setting into this contract's storage.
+    fn put_setting(
+        &self,
+        engine: &mut ApplicationEngine,
+        key_suffix: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        let context = engine.get_native_storage_context(&self.hash)?;
+        engine.put_storage_item(&context, key_suffix, value)
+    }
+
+    /// Storage key of a deployed method, resolved for whitelist fee entries.
+    fn whitelist_entry_key(
+        &self,
+        engine: &ApplicationEngine,
+        contract_hash: &UInt160,
+        method: &str,
+        arg_count: u32,
+    ) -> Result<StorageKey> {
+        let contract =
+            crate::native::contract_management::ContractManagement::get_contract_from_snapshot(
+                engine.snapshot_cache().as_ref(),
+                contract_hash,
+            )?
+            .ok_or_else(|| Error::invalid_operation("Is not a valid contract"))?;
+        let method_descriptor = contract
+            .manifest
+            .abi
+            .methods
+            .iter()
+            .find(|m| m.name == method && m.parameters.len() == arg_count as usize)
+            .ok_or_else(|| {
+                Error::invalid_operation(format!(
+                    "Method {method} with {arg_count} args was not found in {contract_hash}"
+                ))
+            })?;
+        Ok(Self::whitelist_fee_contract_key(
+            contract_hash,
+            method_descriptor.offset,
+        ))
+    }
+
+    /// Emits `WhitelistFeeChanged`; `fixed_fee` is `None` for removals.
+    fn notify_whitelist_fee_changed(
+        &self,
+        engine: &mut ApplicationEngine,
+        contract_hash: &UInt160,
+        method: &str,
+        arg_count: u32,
+        fixed_fee: Option<i64>,
+    ) -> Result<()> {
+        let fixed_fee = match fixed_fee {
+            Some(fee) => StackItem::from_int(fee),
+            None => StackItem::Null,
+        };
+        engine
+            .send_notification(
+                self.hash,
+                "WhitelistFeeChanged".to_string(),
+                vec![
+                    StackItem::ByteString(contract_hash.to_bytes().clone()),
+                    StackItem::ByteString(method.as_bytes().to_vec()),
+                    StackItem::from_int(arg_count),
+                    fixed_fee,
+                ],
+            )
+            .native_err()
     }
 
     pub(super) fn set_attribute_fee(
@@ -278,9 +326,8 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(
-            &context,
+        self.put_setting(
+            engine,
             &Self::attribute_fee_suffix(attribute_type),
             &Self::encode_u32(value),
         )?;
@@ -314,26 +361,7 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let contract =
-            crate::native::contract_management::ContractManagement::get_contract_from_snapshot(
-                engine.snapshot_cache().as_ref(),
-                &contract_hash,
-            )?
-            .ok_or_else(|| Error::invalid_operation("Is not a valid contract"))?;
-
-        let method_descriptor = contract
-            .manifest
-            .abi
-            .methods
-            .iter()
-            .find(|m| m.name == method && m.parameters.len() == arg_count as usize)
-            .ok_or_else(|| {
-                Error::invalid_operation(format!(
-                    "Method {method} with {arg_count} args was not found in {contract_hash}"
-                ))
-            })?;
-
-        let key = Self::whitelist_fee_contract_key(&contract_hash, method_descriptor.offset);
+        let key = self.whitelist_entry_key(engine, &contract_hash, method, arg_count)?;
 
         let whitelisted = WhitelistedContract {
             contract_hash,
@@ -344,23 +372,15 @@ impl PolicyContract {
 
         let bytes = Self::serialize_whitelisted_contract(&whitelisted)?;
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        engine.put_storage_item(&context, key.suffix(), &bytes)?;
+        self.put_setting(engine, key.suffix(), &bytes)?;
 
-        // Emit event
-        // WhitelistChangedEventName = "WhitelistFeeChanged"
-        engine
-            .send_notification(
-                self.hash,
-                "WhitelistFeeChanged".to_string(),
-                vec![
-                    StackItem::ByteString(contract_hash.to_bytes().clone()),
-                    StackItem::ByteString(method.as_bytes().to_vec()),
-                    StackItem::from_int(arg_count),
-                    StackItem::from_int(fixed_fee),
-                ],
-            )
-            .native_err()?;
+        self.notify_whitelist_fee_changed(
+            engine,
+            &contract_hash,
+            method,
+            arg_count,
+            Some(fixed_fee),
+        )?;
 
         Ok(Vec::new())
     }
@@ -384,26 +404,7 @@ impl PolicyContract {
 
         Self::assert_committee(engine)?;
 
-        let contract =
-            crate::native::contract_management::ContractManagement::get_contract_from_snapshot(
-                engine.snapshot_cache().as_ref(),
-                &contract_hash,
-            )?
-            .ok_or_else(|| Error::invalid_operation("Is not a valid contract"))?;
-
-        let method_descriptor = contract
-            .manifest
-            .abi
-            .methods
-            .iter()
-            .find(|m| m.name == method && m.parameters.len() == arg_count as usize)
-            .ok_or_else(|| {
-                Error::invalid_operation(format!(
-                    "Method {method} with {arg_count} args was not found in {contract_hash}"
-                ))
-            })?;
-
-        let key = Self::whitelist_fee_contract_key(&contract_hash, method_descriptor.offset);
+        let key = self.whitelist_entry_key(engine, &contract_hash, method, arg_count)?;
 
         let context = engine.get_native_storage_context(&self.hash)?;
 
@@ -414,18 +415,7 @@ impl PolicyContract {
 
         engine.delete_storage_item(&context, key.suffix())?;
 
-        engine
-            .send_notification(
-                self.hash,
-                "WhitelistFeeChanged".to_string(),
-                vec![
-                    StackItem::ByteString(contract_hash.to_bytes().clone()),
-                    StackItem::ByteString(method.as_bytes().to_vec()),
-                    StackItem::from_int(arg_count),
-                    StackItem::Null,
-                ],
-            )
-            .native_err()?;
+        self.notify_whitelist_fee_changed(engine, &contract_hash, method, arg_count, None)?;
 
         Ok(Vec::new())
     }
@@ -453,18 +443,13 @@ impl PolicyContract {
 
             let whitelist = Self::deserialize_whitelisted_contract(&bytes)?;
 
-            engine
-                .send_notification(
-                    self.hash,
-                    "WhitelistFeeChanged".to_string(),
-                    vec![
-                        StackItem::ByteString(contract.hash.to_bytes().clone()),
-                        StackItem::ByteString(whitelist.method.as_bytes().to_vec()),
-                        StackItem::from_int(whitelist.arg_count),
-                        StackItem::Null,
-                    ],
-                )
-                .native_err()?;
+            self.notify_whitelist_fee_changed(
+                engine,
+                &contract.hash,
+                &whitelist.method,
+                whitelist.arg_count,
+                None,
+            )?;
         }
 
         Ok(count)

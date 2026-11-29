@@ -4,7 +4,7 @@ use super::super::super::super::object::neofs_json_owner_id;
 use super::super::context::{
     neofs_json_container_session_context, neofs_json_object_session_context,
 };
-use base64::Engine as _;
+use neo_crypto::Base64;
 
 pub(super) fn neofs_json_session_token_body(
     body: &neofs_v2::session::session_token::Body,
@@ -13,7 +13,7 @@ pub(super) fn neofs_json_session_token_body(
     let mut first = true;
 
     if !body.id.is_empty() {
-        let id_b64 = base64::engine::general_purpose::STANDARD.encode(&body.id);
+        let id_b64 = Base64::encode(&body.id);
         push_json_field(&mut out, &mut first, "id", &json_string(&id_b64));
     }
     if let Some(owner) = body.owner_id.as_ref().and_then(neofs_json_owner_id) {
@@ -27,7 +27,7 @@ pub(super) fn neofs_json_session_token_body(
         push_json_field(&mut out, &mut first, "lifetime", &lifetime);
     }
     if !body.session_key.is_empty() {
-        let key_b64 = base64::engine::general_purpose::STANDARD.encode(&body.session_key);
+        let key_b64 = Base64::encode(&body.session_key);
         push_json_field(&mut out, &mut first, "sessionKey", &json_string(&key_b64));
     }
     if let Some(context) = body.context.as_ref() {

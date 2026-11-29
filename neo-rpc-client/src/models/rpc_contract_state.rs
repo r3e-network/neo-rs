@@ -144,7 +144,7 @@ fn normalize_numeric_json(value: JsonValue) -> JsonValue {
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
     use super::*;
-    use base64::{Engine as _, engine::general_purpose};
+    use neo_crypto::Base64;
     use neo_json::{JArray, JToken};
     use neo_smart_contract::contract_state::NefFile;
     use neo_smart_contract::manifest::ContractManifest;
@@ -172,7 +172,7 @@ mod tests {
         nef_json.insert("tokens".to_string(), JToken::Array(JArray::new()));
         nef_json.insert(
             "script".to_string(),
-            JToken::String(general_purpose::STANDARD.encode(&nef.script)),
+            JToken::String(Base64::encode(&nef.script)),
         );
         nef_json.insert("checksum".to_string(), JToken::Number(nef.checksum as f64));
         json.insert("nef".to_string(), JToken::Object(nef_json));

@@ -10,6 +10,7 @@
 //!   (25 bytes).
 
 use crate::error::{NeoFsError, NeoFsResult};
+use crate::ids::impl_base58_fmt;
 use neo_crypto::{Crypto, Secp256r1Crypto};
 use zeroize::Zeroizing;
 
@@ -54,41 +55,9 @@ impl UserId {
         Self(id)
     }
 
-    /// Builds a user ID from raw 25 address bytes (SDK `user.DecodeBytes`
-    /// semantics, without the zero-ID check).
-    pub fn from_bytes(value: &[u8]) -> NeoFsResult<Self> {
-        if value.len() != USER_ID_SIZE {
-            return Err(NeoFsError::Client(format!(
-                "invalid length {}, expected {USER_ID_SIZE}",
-                value.len()
-            )));
-        }
-        if value[0] != NEO3_ADDRESS_PREFIX {
-            return Err(NeoFsError::Client(format!(
-                "invalid prefix byte 0x{:X}, expected 0x{NEO3_ADDRESS_PREFIX:X}",
-                value[0]
-            )));
-        }
-        let expected = address_checksum(&value[..21]);
-        if value[21..] != expected {
-            return Err(NeoFsError::Client("checksum mismatch".to_string()));
-        }
-        let mut id = [0u8; USER_ID_SIZE];
-        id.copy_from_slice(value);
-        Ok(Self(id))
-    }
-
     /// Raw 25 address bytes (SDK `OwnerID.value` wire form).
     pub fn as_bytes(&self) -> &[u8; USER_ID_SIZE] {
         &self.0
-    }
-
-    /// The 20-byte script hash portion.
-    #[must_use]
-    pub fn script_hash(&self) -> [u8; 20] {
-        let mut hash = [0u8; 20];
-        hash.copy_from_slice(&self.0[1..21]);
-        hash
     }
 
     /// Canonical base58 string form (SDK `user.ID.EncodeToString`).
@@ -97,17 +66,7 @@ impl UserId {
     }
 }
 
-impl std::fmt::Debug for UserId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "UserId({})", self.to_base58())
-    }
-}
-
-impl std::fmt::Display for UserId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_base58())
-    }
-}
+impl_base58_fmt!(UserId);
 
 /// NeoFS signer (SDK `user.NewAutoIDSignerRFC6979`): a secp256r1 key pair
 /// with the `ECDSA_DETERMINISTIC_SHA256` scheme and the user ID resolved
@@ -142,13 +101,6 @@ impl NeoFsSigner {
             public_key: compressed,
             user_id,
         })
-    }
-
-    /// Signature scheme identifier (SDK `Signer.Scheme`): deterministic
-    /// ECDSA over SHA-256 (NeoFS `ECDSA_RFC6979_SHA256`, wire value 1).
-    #[must_use]
-    pub const fn scheme(&self) -> i32 {
-        SCHEME_ECDSA_RFC6979_SHA256
     }
 
     /// Compressed public key bytes (SDK `Signer.Public` encoding).

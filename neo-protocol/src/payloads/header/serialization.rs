@@ -1,24 +1,18 @@
 // The common unsigned layout is owned by crate::header_wire.
+use super::super::{encode_bytes, encode_hash_data};
 use super::{Header, Witness};
 use crate::header_wire::UnsignedHeader;
+use neo_io::serializable::helper::serialize_array;
 use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 
 impl Header {
     /// Returns unsigned bytes, or the historical empty fallback on failure.
     pub fn hash_data(&self) -> Vec<u8> {
-        match self.try_get_hash_data() {
-            Ok(data) => data,
-            Err(err) => {
-                tracing::error!("Failed to serialize header unsigned data: {err}");
-                Vec::new()
-            }
-        }
+        encode_hash_data("header", |writer| self.serialize_unsigned(writer))
     }
     /// Returns the unsigned hash preimage with low-level wire errors.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
-        let mut writer = BinaryWriter::new();
-        self.serialize_unsigned(&mut writer)?;
-        Ok(writer.into_bytes())
+        encode_bytes(|writer| self.serialize_unsigned(writer))
     }
     pub(super) fn serialize_unsigned(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.unsigned().write(writer)
@@ -44,9 +38,7 @@ impl Serializable for Header {
     }
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.serialize_unsigned(writer)?;
-        writer.write_var_uint(1)?;
-        writer.write_serializable(&self.witness)?;
-        Ok(())
+        serialize_array(std::slice::from_ref(&self.witness), writer)
     }
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         let fields = UnsignedHeader::read(reader)?;

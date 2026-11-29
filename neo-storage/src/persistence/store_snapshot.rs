@@ -46,3 +46,26 @@ pub trait StoreSnapshot:
         })
     }
 }
+
+/// Runs `write` on the snapshot in `snapshot`, provided no other owner still
+/// shares it; otherwise a failure of `what` (`"application logs write"`) is
+/// returned.
+pub fn with_exclusive_snapshot<T>(
+    snapshot: &mut Arc<dyn StoreSnapshot>,
+    what: &str,
+    write: impl FnOnce(&mut dyn StoreSnapshot) -> Result<T, String>,
+) -> Result<T, String> {
+    let snapshot =
+        Arc::get_mut(snapshot).ok_or_else(|| format!("{what} failed: snapshot is still shared"))?;
+    write(snapshot)
+}
+
+/// Commits the changes of `snapshot`. A shared snapshot or a failed commit is
+/// reported as a failure of `what` (`"snapshot commit"`).
+pub fn commit_snapshot(snapshot: &mut Arc<dyn StoreSnapshot>, what: &str) -> Result<(), String> {
+    with_exclusive_snapshot(snapshot, what, |snapshot| {
+        snapshot
+            .try_commit()
+            .map_err(|err| format!("{what} failed: {err}"))
+    })
+}

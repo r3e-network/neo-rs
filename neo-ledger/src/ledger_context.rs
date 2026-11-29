@@ -478,10 +478,7 @@ impl LedgerContext {
         }
 
         match indexed {
-            WindowInsert::Indexed => {
-                self.best_height.fetch_max(index, Ordering::Relaxed);
-                self.best_header.fetch_max(index, Ordering::Relaxed);
-            }
+            WindowInsert::Indexed => self.record_tip(index),
             WindowInsert::Stale => {
                 tracing::debug!(
                     target: "neo::ledger",

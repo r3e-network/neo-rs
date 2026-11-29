@@ -175,16 +175,20 @@ fn collect_reachable_endpoints(addresses: Vec<NetworkAddressWithTime>) -> Vec<So
 #[cfg(test)]
 mod tests {
     use super::{collect_reachable_endpoints, normalize_request};
+    use crate::p2p::payloads::NodeCapability;
     use crate::p2p::payloads::network_address_with_time::NetworkAddressWithTime;
-    use crate::p2p::payloads::node_capability::tcp_server;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     fn address(ip: [u8; 4], port: u16) -> NetworkAddressWithTime {
-        NetworkAddressWithTime::new(0, IpAddr::V4(Ipv4Addr::from(ip)), vec![tcp_server(port)])
+        NetworkAddressWithTime::new(
+            0,
+            IpAddr::V4(Ipv4Addr::from(ip)),
+            vec![NodeCapability::tcp_server(port)],
+        )
     }
 
     fn address6(ip: Ipv6Addr, port: u16) -> NetworkAddressWithTime {
-        NetworkAddressWithTime::new(0, IpAddr::V6(ip), vec![tcp_server(port)])
+        NetworkAddressWithTime::new(0, IpAddr::V6(ip), vec![NodeCapability::tcp_server(port)])
     }
 
     #[test]

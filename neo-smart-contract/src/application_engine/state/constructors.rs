@@ -35,6 +35,40 @@ impl ApplicationEngine {
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
     ) -> CoreResult<Self> {
+        Self::with_state(
+            trigger,
+            script_container,
+            snapshot_cache,
+            persisting_block,
+            protocol_settings,
+            gas_limit,
+            HashMap::new(),
+            Arc::new(Mutex::new(NativeContractsCache::default())),
+            diagnostic,
+            native_services,
+            true,
+        )
+    }
+
+    /// Shared constructor body.
+    ///
+    /// `contracts` and `native_contract_cache` are supplied by the caller. The
+    /// default constructors pass empty containers with `register_natives` set so
+    /// the native contracts are installed; the preloaded variants receive state
+    /// that already contains them.
+    fn with_state(
+        trigger: TriggerType,
+        script_container: Option<Arc<dyn Verifiable>>,
+        snapshot_cache: Arc<PersistenceDataCache>,
+        persisting_block: Option<Arc<Block>>,
+        protocol_settings: ProtocolSettings,
+        gas_limit: i64,
+        contracts: HashMap<UInt160, Arc<ContractState>>,
+        native_contract_cache: Arc<Mutex<NativeContractsCache>>,
+        diagnostic: Option<Box<dyn Diagnostic>>,
+        native_services: EngineNativeServices,
+        register_natives: bool,
+    ) -> CoreResult<Self> {
         let nonce_data =
             Self::initialize_nonce_data(script_container.as_ref(), persisting_block.as_deref());
         let original_snapshot_cache = Arc::clone(&snapshot_cache);
@@ -68,8 +102,8 @@ impl ApplicationEngine {
             chain_queries: None,
             policy_hash: native_services.policy_hash,
             policy_hardfork_heights: OnceLock::new(),
-            native_contract_cache: Arc::new(Mutex::new(NativeContractsCache::default())),
-            contracts: HashMap::new(),
+            native_contract_cache,
+            contracts,
             contract_query_results: HashMap::new(),
             native_fee_whitelist: HashMap::new(),
             native_fee_cache_dirty: false,
@@ -98,7 +132,9 @@ impl ApplicationEngine {
         // No `attach_host` here: the engine is returned by value, so a pointer
         // taken now would dangle the moment the caller receives it. The host
         // pointer is attached at the entry points that actually execute the VM.
-        app.register_native_contracts();
+        if register_natives {
+            app.register_native_contracts();
+        }
         app.refresh_policy_settings();
         app.install_default_interops()?;
         // Ignore any fees incurred during engine initialization (native contract setup, policy reads).
@@ -112,7 +148,6 @@ impl ApplicationEngine {
     }
     /// Creates a new application engine with preloaded contract states and a
     /// shared native-contract cache (used by hosts/tests that seed state).
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_preloaded_native(
         trigger: TriggerType,
         script_container: Option<Arc<dyn Verifiable>>,
@@ -147,7 +182,6 @@ impl ApplicationEngine {
     ///
     /// Cloning the map only bumps `Arc` references; the NEF scripts and
     /// manifests are not copied per transaction.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_preloaded_native_shared(
         trigger: TriggerType,
         script_container: Option<Arc<dyn Verifiable>>,
@@ -160,80 +194,19 @@ impl ApplicationEngine {
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
     ) -> CoreResult<Self> {
-        let nonce_data =
-            Self::initialize_nonce_data(script_container.as_ref(), persisting_block.as_deref());
-        let original_snapshot_cache = Arc::clone(&snapshot_cache);
-        let engine = ExecutionEngine::new(Some(JumpTable::default()));
-        let mut app = Self {
+        Self::with_state(
             trigger,
             script_container,
+            snapshot_cache,
             persisting_block,
             protocol_settings,
             gas_limit,
-            gas_consumed: 0,
-            fee_amount: gas_limit.saturating_mul(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER),
-            fee_consumed: 0,
-            exec_fee_factor: native_services.default_exec_fee_factor * (FEE_FACTOR as u32),
-            dynamic_price_table: &super::op_code_prices_v1::DEFAULT_DYNAMIC_PRICE_TABLE,
-            use_dynamic_pricing: false,
-            fee_whitelist_context: 0,
-            fee_whitelist_flag: false,
-            whitelisted: false,
-            storage_price: native_services.default_storage_price,
-            call_flags: CallFlags::ALL,
-            vm_engine: VmEngineHost::new(engine),
-            interop_handlers: Arc::new(HashMap::new()),
-            snapshot_cache,
-            original_snapshot_cache,
-            notifications: Vec::new(),
-            logs: Vec::new(),
-            native_registry: native_services.registry,
-            native_state_reader: native_services.state_reader,
-            witness_hash_resolver: native_services.witness_hash_resolver,
-            chain_queries: None,
-            policy_hash: native_services.policy_hash,
-            policy_hardfork_heights: OnceLock::new(),
-            native_contract_cache,
             contracts,
-            contract_query_results: HashMap::new(),
-            native_fee_whitelist: HashMap::new(),
-            native_fee_cache_dirty: false,
-            parsed_contract_scripts: HashMap::new(),
-            storage_iterators: HashMap::new(),
-            next_iterator_id: 1,
-            current_script_hash: None,
-            calling_script_hash: None,
-            native_calling_override: None,
-            entry_script_hash: None,
-            invocation_counter: HashMap::new(),
-            pending_native_calls: Vec::new(),
-            nonce_data,
-            random_times: 0,
+            native_contract_cache,
             diagnostic,
-            fault_exception: None,
-            unknown_hardfork_fault: None,
-            states: HashMap::new(),
-            event_observer: None,
-            profiler: None,
-            rw_set_tracker: Mutex::new(None),
-            rw_set_tracking: AtomicBool::new(false),
-        };
-        // A05/R06: persist path must apply hardfork-dependent VM semantics
-        // (e.g. Gorgon zero-shift typing), matching `new` / `new_with_shared_block`.
-        app.select_hardfork_vm_semantics();
-
-        // See the note in `new_with_shared_block`: attaching here would leave a
-        // dangling pointer behind, because the engine moves when it is returned.
-        app.refresh_policy_settings();
-        app.install_default_interops()?;
-        // Ignore any fees incurred during engine initialization.
-        app.fee_consumed = 0;
-        app.gas_consumed = 0;
-        if let Some(mut diagnostic) = app.diagnostic.take() {
-            diagnostic.initialized(&mut app);
-            app.diagnostic = Some(diagnostic);
-        }
-        Ok(app)
+            native_services,
+            false,
+        )
     }
     /// Points the VM's interop host at this engine, so syscalls dispatch back
     /// into it.
@@ -276,22 +249,7 @@ impl ApplicationEngine {
         call_flags: CallFlags,
         handler: InteropHandler,
     ) -> VmResult<()> {
-        let interop_service = self
-            .vm_engine
-            .engine_mut()
-            .interop_service_mut()
-            .ok_or_else(|| VmError::invalid_operation_msg("Interop service not configured"))?;
-        let hash = interop_service.register_host_descriptor(name, price, call_flags)?;
-        Arc::make_mut(&mut self.interop_handlers).insert(
-            hash,
-            HostInteropHandler {
-                price,
-                huyao_price: None,
-                required_call_flags: call_flags,
-                handler,
-            },
-        );
-        Ok(())
+        self.register_host_service_with_huyao_price(name, price, None, call_flags, handler)
     }
     /// Registers a host service whose `HF_Huyao` fixed price (1e-11 GAS units,
     /// C# `InteropPriceAttribute.Coefficient`) replaces the base price once
@@ -301,6 +259,24 @@ impl ApplicationEngine {
         name: &str,
         price: i64,
         huyao_price: i64,
+        call_flags: CallFlags,
+        handler: InteropHandler,
+    ) -> VmResult<()> {
+        self.register_host_service_with_huyao_price(
+            name,
+            price,
+            Some(huyao_price),
+            call_flags,
+            handler,
+        )
+    }
+    /// Registers a host service descriptor and its handler; `huyao_price`
+    /// replaces `price` once `HF_Huyao` is active.
+    fn register_host_service_with_huyao_price(
+        &mut self,
+        name: &str,
+        price: i64,
+        huyao_price: Option<i64>,
         call_flags: CallFlags,
         handler: InteropHandler,
     ) -> VmResult<()> {
@@ -314,7 +290,7 @@ impl ApplicationEngine {
             hash,
             HostInteropHandler {
                 price,
-                huyao_price: Some(huyao_price),
+                huyao_price,
                 required_call_flags: call_flags,
                 handler,
             },

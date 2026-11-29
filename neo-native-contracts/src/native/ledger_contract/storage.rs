@@ -23,6 +23,7 @@ use super::state::{
 };
 use super::{HashOrIndex, LedgerContract, PersistedTransactionState};
 use crate::native::{policy_contract::PolicyContract, trimmed_block::TrimmedBlock};
+use neo_crypto::Hex;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;
@@ -214,7 +215,7 @@ impl LedgerContract {
         tracing::debug!(
             contract_id = self.id,
             block_hash = %hash,
-            storage_key = %hex::encode(key.to_array()),
+            storage_key = %Hex::encode(key.to_array()),
             "querying trimmed block from storage"
         );
         let Some(item) = snapshot.try_get(&key) else {
@@ -293,7 +294,7 @@ impl LedgerContract {
         tracing::debug!(
             contract_id = self.id,
             block_hash = %block_hash,
-            storage_key = %hex::encode(block_key.to_array()),
+            storage_key = %Hex::encode(block_key.to_array()),
             "persisting trimmed block to storage"
         );
         put_item(snapshot, block_key, StorageItem::from_bytes(block_bytes));
@@ -329,17 +330,6 @@ impl LedgerContract {
         index: u32,
     ) -> Result<()> {
         self.update_current_block_state(snapshot, hash, index)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn persist_transaction_states(
-        &self,
-        snapshot: &PersistenceDataCache,
-        states: &[PersistedTransactionState],
-    ) -> Result<()> {
-        let tx_records = self.prepare_transaction_records(states)?;
-        self.put_transaction_records(snapshot, tx_records);
-        Ok(())
     }
 
     #[allow(dead_code)]

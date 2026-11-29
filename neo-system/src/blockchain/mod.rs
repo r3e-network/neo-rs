@@ -27,7 +27,7 @@ use crate::events::PluginEvent;
 use crate::neo_system::NeoSystemContext;
 use crate::network::p2p::{
     local_node::RelayInventory,
-    payloads::{InventoryType, Transaction, extensible_payload::ExtensiblePayload},
+    payloads::{InventoryType, extensible_payload::ExtensiblePayload, transaction::Transaction},
 };
 use crate::state_service::{STATE_SERVICE_CATEGORY, StateRoot};
 use async_trait::async_trait;
@@ -324,9 +324,9 @@ mod transaction;
 
 // Re-export types from neo-ledger
 pub use neo_ledger::blockchain::{
-    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportCompleted,
-    ImportError, ImportResult, InventoryPayload, PersistCompleted, PersistFailed,
-    PreverifyCompleted, RelayResult, Reverify, ReverifyItem,
+    BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportError,
+    ImportResult, InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted,
+    RelayResult, Reverify, ReverifyItem,
 };
 
 #[cfg(test)]

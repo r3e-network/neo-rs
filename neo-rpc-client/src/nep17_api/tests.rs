@@ -1,144 +1,20 @@
 use super::*;
-use crate::test_helpers::{localhost_binding_permitted, rpc_response};
+use crate::contract_script::build_dynamic_call_script;
+use crate::test_helpers::{
+    invoke_response_empty, invoke_response_integer, localhost_binding_permitted, mock_block_count,
+    mock_calculate_network_fee, mock_invokescript,
+};
 use base64::{Engine as _, engine::general_purpose};
 use mockito::{Matcher, Server};
-use neo_json::{JArray, JObject, JToken};
+use neo_json::JToken;
 use neo_native_contracts::NativeContract;
 use neo_native_contracts::native::GasToken;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
-use regex::escape;
 use reqwest::Url;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-fn invoke_response(stack: Vec<JToken>, gas_consumed: i64) -> String {
-    let mut result = JObject::new();
-    result.insert("script".to_string(), JToken::String("00".to_string()));
-    result.insert("state".to_string(), JToken::String("HALT".to_string()));
-    result.insert(
-        "gasconsumed".to_string(),
-        JToken::String(gas_consumed.to_string()),
-    );
-    result.insert("stack".to_string(), JToken::Array(JArray::from(stack)));
-
-    rpc_response(JToken::Object(result))
-}
-
-fn invoke_response_integer(value: i64) -> String {
-    let mut item = JObject::new();
-    item.insert("type".to_string(), JToken::String("Integer".to_string()));
-    item.insert("value".to_string(), JToken::String(value.to_string()));
-    invoke_response(vec![JToken::Object(item)], 0)
-}
-
-fn invoke_response_empty(gas_consumed: i64) -> String {
-    invoke_response(Vec::new(), gas_consumed)
-}
-
-fn emit_argument(sb: &mut ScriptBuilder, arg: &serde_json::Value) -> Result<(), RpcError> {
-    match arg {
-        serde_json::Value::Null => {
-            sb.emit_opcode(OpCode::PUSHNULL);
-            Ok(())
-        }
-        serde_json::Value::Bool(b) => {
-            sb.emit_push_bool(*b);
-            Ok(())
-        }
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                sb.emit_push_int(i);
-                Ok(())
-            } else if let Some(u) = n.as_u64() {
-                sb.emit_push_int(u as i64);
-                Ok(())
-            } else {
-                Err("Invalid number format".into())
-            }
-        }
-        serde_json::Value::String(s) => {
-            sb.emit_push(s.as_bytes());
-            Ok(())
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter().rev() {
-                emit_argument(sb, item)?;
-            }
-            sb.emit_push_int(arr.len() as i64);
-            sb.emit_pack();
-            Ok(())
-        }
-        _ => Err("Unsupported argument type".into()),
-    }
-}
-
-fn build_dynamic_call_script(
-    script_hash: &UInt160,
-    operation: &str,
-    args: &[serde_json::Value],
-) -> Vec<u8> {
-    let mut sb = ScriptBuilder::new();
-
-    if args.is_empty() {
-        sb.emit_opcode(OpCode::NEWARRAY0);
-    } else {
-        for arg in args.iter().rev() {
-            emit_argument(&mut sb, arg).expect("emit argument");
-        }
-        sb.emit_push_int(args.len() as i64);
-        sb.emit_pack();
-    }
-
-    sb.emit_push_int(CallFlags::ALL.bits() as i64);
-    sb.emit_push(operation.as_bytes());
-    sb.emit_push(&script_hash.to_array());
-    sb.emit_syscall("System.Contract.Call").expect("syscall");
-
-    sb.to_array()
-}
-
-fn mock_invokescript(server: &mut Server, script_b64: &str, response_body: &str) {
-    let pattern = format!(
-        r#""method"\s*:\s*"invokescript".*"params"\s*:\s*\[\s*"{script}""#,
-        script = escape(script_b64),
-    );
-    let _m = server
-        .mock("POST", "/")
-        .match_body(Matcher::Regex(pattern))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(response_body)
-        .expect(1)
-        .create();
-}
-
-fn mock_block_count(server: &mut Server, count: u32) {
-    let _m = server
-        .mock("POST", "/")
-        .match_body(Matcher::Regex(r#""method"\s*:\s*"getblockcount""#.into()))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(rpc_response(JToken::Number(count as f64)))
-        .expect(1)
-        .create();
-}
-
-fn mock_calculate_network_fee(server: &mut Server, fee: i64) {
-    let mut result = JObject::new();
-    result.insert("networkfee".to_string(), JToken::Number(fee as f64));
-    let _m = server
-        .mock("POST", "/")
-        .match_body(Matcher::Regex(
-            r#""method"\s*:\s*"calculatenetworkfee""#.into(),
-        ))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(rpc_response(JToken::Object(result)))
-        .expect_at_least(1)
-        .create();
-}
 
 fn load_contract_state_case(manifest_name: &str) -> Option<(String, String)> {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -371,7 +247,9 @@ async fn token_info_with_balance_fetches_balance() {
     let account =
         WalletHelper::to_script_hash(&address, settings.address_version).expect("account");
     let balance_args = vec![serde_json::json!(account.to_string())];
-    let balance_script = build_dynamic_call_script(&script_hash, "balanceOf", &balance_args);
+    let balance_script =
+        build_dynamic_call_script(&script_hash, "balanceOf", &balance_args, CallFlags::ALL)
+            .expect("balance script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
     mock_invokescript(&mut server, &balance_script_b64, invoke_balance_response);
     let info = api
@@ -521,8 +399,13 @@ async fn create_transfer_tx_with_from_builds_transaction() {
     mock_invokescript(&mut server, &transfer_script_b64, &invoke_response_empty(0));
 
     let balance_args = vec![serde_json::json!(from.to_string())];
-    let balance_script =
-        build_dynamic_call_script(&GasToken::new().hash(), "balanceOf", &balance_args);
+    let balance_script = build_dynamic_call_script(
+        &GasToken::new().hash(),
+        "balanceOf",
+        &balance_args,
+        CallFlags::ALL,
+    )
+    .expect("balance script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
     mock_invokescript(
         &mut server,
@@ -587,8 +470,13 @@ async fn create_transfer_tx_multi_sig_builds_transaction() {
     mock_invokescript(&mut server, &transfer_script_b64, &invoke_response_empty(0));
 
     let balance_args = vec![serde_json::json!(sender.to_string())];
-    let balance_script =
-        build_dynamic_call_script(&GasToken::new().hash(), "balanceOf", &balance_args);
+    let balance_script = build_dynamic_call_script(
+        &GasToken::new().hash(),
+        "balanceOf",
+        &balance_args,
+        CallFlags::ALL,
+    )
+    .expect("balance script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
     mock_invokescript(
         &mut server,

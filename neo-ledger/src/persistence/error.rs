@@ -66,34 +66,19 @@ pub enum LedgerError {
         /// Underlying store failure message.
         message: String,
     },
-    /// The runtime cache / tip update failed after a successful store commit
-    /// (step 14). Staged participants are discarded in reverse order.
-    #[error("failed to update runtime block cache for block {index}: {message}")]
-    RuntimeCache {
-        /// Height of the block whose runtime cache update failed.
-        index: u32,
-        /// Underlying runtime cache failure message.
-        message: String,
-    },
     /// The store commit **succeeded** and only the runtime cache / tip update
     /// failed (step 14).
     ///
-    /// This is deliberately distinct from [`LedgerError::RuntimeCache`] and from
-    /// [`LedgerError::StoreCommit`]: the block state is durable, so no rollback is
-    /// possible or attempted, and a caller must not treat the block as uncommitted
-    /// (retrying it would replay an already-committed height). The local runtime
+    /// This is deliberately distinct from [`LedgerError::StoreCommit`]: the block
+    /// state is durable, so no rollback is possible or attempted, and a caller
+    /// must not treat the block as uncommitted (retrying it would replay an
+    /// already-committed height). The local runtime
     /// view is stale until the process reloads or the cache is repaired.
     #[error("block {index} was durably committed but the runtime cache update failed: {message}")]
     PostCommitCacheFailure {
         /// Height of the durably committed block whose cache update failed.
         index: u32,
         /// Underlying runtime cache failure message.
-        message: String,
-    },
-    /// Fast-path execution validation failed, triggering fallback to full VM.
-    #[error("fast-path validation failed: {message}")]
-    FastPathError {
-        /// Validation failure message.
         message: String,
     },
     /// A transaction faulted by raising `Policy.activateHardfork` with an

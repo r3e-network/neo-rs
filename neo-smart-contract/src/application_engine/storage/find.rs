@@ -1,106 +1,78 @@
 use super::*;
+/// Pops and validates the `FindOptions` argument of a storage find syscall.
+fn pop_find_options(app: &mut ApplicationEngine, method: &str) -> VmResult<FindOptions> {
+    let options_bits = app
+        .pop_integer()
+        .map_err(|e| interop_service_error(method, e))?;
+    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
+        interop_service_error(method, format!("Invalid FindOptions value: {options_bits}"))
+    })?;
+    options
+        .validate()
+        .map_err(|e| interop_service_error(method, e))?;
+    Ok(options)
+}
+/// Registers a storage iterator and pushes it on the evaluation stack.
+fn push_storage_iterator(
+    app: &mut ApplicationEngine,
+    method: &str,
+    iterator: StorageIterator,
+) -> VmResult<()> {
+    let iterator_id = app
+        .store_storage_iterator(iterator)
+        .map_err(|e| interop_service_error(method, e))?;
+    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
+        .map_err(|e| interop_service_error(method, e))
+}
 pub(super) fn storage_find_local_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     // FindLocal(prefix, options) follows the same declaration-order popping
     // convention as Find(context, prefix, options).
+    const METHOD: &str = "System.Storage.Local.Find";
     let prefix = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
-    let options_bits = app
-        .pop_integer()
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
-    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
-        map_storage_error(
-            "System.Storage.Local.Find",
-            format!("Invalid FindOptions value: {options_bits}"),
-        )
-    })?;
-    options
-        .validate()
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    let options = pop_find_options(app, METHOD)?;
     let iterator = app
         .storage_find_local(prefix, options)
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
-    let iterator_id = app
-        .store_storage_iterator(iterator)
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
-    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
-        .map_err(|e| map_storage_error("System.Storage.Local.Find", e))?;
-    Ok(())
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    push_storage_iterator(app, METHOD, iterator)
 }
 pub(super) fn storage_find_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let context_item = app
-        .pop()
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    let context = StorageContext::from_stack_item(&context_item)
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
+    const METHOD: &str = "System.Storage.Find";
+    let context = pop_storage_context(app, METHOD)?;
     let prefix = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    let options_bits = app
-        .pop_integer()
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
-        map_storage_error(
-            "System.Storage.Find",
-            format!("Invalid FindOptions value: {options_bits}"),
-        )
-    })?;
-    options
-        .validate()
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    let options = pop_find_options(app, METHOD)?;
     let iterator = app
-        .storage_find(context, prefix.clone(), options)
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    let iterator_id = app
-        .store_storage_iterator(iterator)
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
-        .map_err(|e| map_storage_error("System.Storage.Find", e))?;
-    Ok(())
+        .storage_find(context, prefix, options)
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    push_storage_iterator(app, METHOD, iterator)
 }
 pub(super) fn storage_find_with_start_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     // FindWithStart(context, prefix, start, options) pops in declaration order.
-    let context_item = app
-        .pop()
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    let context = StorageContext::from_stack_item(&context_item)
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
+    const METHOD: &str = "System.Storage.FindWithStart";
+    let context = pop_storage_context(app, METHOD)?;
     let prefix = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
     let start = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    let options_bits = app
-        .pop_integer()
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
-        map_storage_error(
-            "System.Storage.FindWithStart",
-            format!("Invalid FindOptions value: {options_bits}"),
-        )
-    })?;
-    options
-        .validate()
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    let options = pop_find_options(app, METHOD)?;
     let iterator = app
         .storage_find_with_start(context, prefix, start, options)
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    let iterator_id = app
-        .store_storage_iterator(iterator)
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
-        .map_err(|e| map_storage_error("System.Storage.FindWithStart", e))?;
-    Ok(())
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    push_storage_iterator(app, METHOD, iterator)
 }
 pub(super) fn storage_find_local_with_start_handler(
     app: &mut ApplicationEngine,
@@ -108,31 +80,16 @@ pub(super) fn storage_find_local_with_start_handler(
 ) -> VmResult<()> {
     // FindLocalWithStart(prefix, start, options) follows the same
     // declaration-order popping convention as FindWithStart.
+    const METHOD: &str = "System.Storage.Local.FindWithStart";
     let prefix = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
     let start = app
         .pop_bytes()
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
-    let options_bits = app
-        .pop_integer()
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
-    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
-        map_storage_error(
-            "System.Storage.Local.FindWithStart",
-            format!("Invalid FindOptions value: {options_bits}"),
-        )
-    })?;
-    options
-        .validate()
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    let options = pop_find_options(app, METHOD)?;
     let iterator = app
         .storage_find_local_with_start(prefix, start, options)
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
-    let iterator_id = app
-        .store_storage_iterator(iterator)
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
-    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
-        .map_err(|e| map_storage_error("System.Storage.Local.FindWithStart", e))?;
-    Ok(())
+        .map_err(|e| interop_service_error(METHOD, e))?;
+    push_storage_iterator(app, METHOD, iterator)
 }

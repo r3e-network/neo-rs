@@ -5,6 +5,7 @@ use crate::error::{HsmError, HsmResult};
 use async_trait::async_trait;
 use neo_crypto::{Base58, Crypto};
 use neo_smart_contract::helper::Helper as ContractHelper;
+pub(crate) use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 /// Information about a key stored in the HSM
@@ -62,6 +63,54 @@ impl HsmKeyInfo {
     }
 }
 
+/// Ready/locked state shared by the device signers.
+///
+/// A device starts locked and unusable; only a successful
+/// [`HsmSigner::unlock`] makes it ready, and [`HsmSigner::lock`] reverses that.
+pub(crate) struct DeviceState {
+    is_ready: RwLock<bool>,
+    is_locked: RwLock<bool>,
+}
+
+impl DeviceState {
+    pub(crate) fn new() -> Self {
+        Self {
+            is_ready: RwLock::new(false),
+            is_locked: RwLock::new(true),
+        }
+    }
+
+    /// Whether the device is ready for operations.
+    pub(crate) fn is_ready(&self) -> bool {
+        *self.is_ready.read()
+    }
+
+    /// Whether the device is locked.
+    pub(crate) fn is_locked(&self) -> bool {
+        *self.is_locked.read()
+    }
+
+    /// Marks the device unlocked and ready, announcing `device` as usable.
+    pub(crate) fn activated(&self, what: &str, device: &HsmDeviceInfo) {
+        *self.is_locked.write() = false;
+        *self.is_ready.write() = true;
+
+        tracing::info!(
+            target: "neo::hsm",
+            "{} device ready: {} {}",
+            what,
+            device.manufacturer,
+            device.model
+        );
+    }
+
+    /// Marks the device locked and no longer ready.
+    pub(crate) fn lock(&self) {
+        *self.is_locked.write() = true;
+        *self.is_ready.write() = false;
+    }
+}
+
 /// Common interface for all HSM implementations
 #[async_trait]
 pub trait HsmSigner: Send + Sync {
@@ -112,7 +161,7 @@ pub fn script_hash_from_public_key(public_key: &[u8]) -> HsmResult<[u8; 20]> {
     Ok(Crypto::hash160(&script))
 }
 
-pub fn signature_redeem_script(public_key: &[u8]) -> HsmResult<Vec<u8>> {
+fn signature_redeem_script(public_key: &[u8]) -> HsmResult<Vec<u8>> {
     let compressed = normalize_public_key(public_key)?;
     if compressed.len() != 33 || (compressed[0] != 0x02 && compressed[0] != 0x03) {
         return Err(HsmError::InvalidKeyFormat(
@@ -155,6 +204,7 @@ fn compress_uncompressed_key(uncompressed_xy: &[u8]) -> HsmResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neo_crypto::Hex;
     use neo_crypto::Secp256r1Crypto;
 
     const SAMPLE_PRIVATE_KEY: [u8; 32] = [1u8; 32];
@@ -164,7 +214,7 @@ mod tests {
     fn script_hash_matches_neo_signature_contract() {
         let public_key = Secp256r1Crypto::derive_public_key(&SAMPLE_PRIVATE_KEY).expect("pubkey");
         let script_hash = script_hash_from_public_key(&public_key).expect("script hash");
-        assert_eq!(hex::encode(script_hash), SAMPLE_SCRIPT_HASH);
+        assert_eq!(Hex::encode(script_hash), SAMPLE_SCRIPT_HASH);
         assert_ne!(script_hash, Crypto::hash160(&public_key));
     }
 

@@ -24,7 +24,7 @@ use crate::ports::{
 use crate::request::OracleRequest;
 
 use async_trait::async_trait;
-use neo_crypto::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
+use neo_crypto::{Crypto, ECCurve, ECPoint, Hex, Secp256r1Crypto};
 use neo_primitives::{OracleResponseCode, UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -472,7 +472,7 @@ async fn send_response_signature_signs_the_canonical_submission_message() {
     message.extend_from_slice(&tx_sign);
     let expected_operation_id = format!(
         "oracle-submission:{TEST_NETWORK}:{request_id}:{account}:{}",
-        hex::encode(Crypto::sha256(&message)),
+        Hex::encode(Crypto::sha256(&message)),
     );
 
     assert_eq!(
@@ -486,7 +486,7 @@ async fn send_response_signature_signs_the_canonical_submission_message() {
                 ("request_id".to_string(), request_id.to_string()),
                 (
                     "oracle_public_key".to_string(),
-                    hex::encode(public_key.as_bytes())
+                    Hex::encode(public_key.as_bytes())
                 ),
             ]),
         }]

@@ -20,15 +20,6 @@ pub(crate) fn attach_system_context(context: Arc<dyn SystemContext>) {
         .expect("system context lock poisoned") = Some(context);
 }
 
-/// Returns the attached system context, if one has been set.
-#[allow(dead_code)]
-pub(crate) fn context() -> Option<Arc<dyn SystemContext>> {
-    SYSTEM_CONTEXT
-        .read()
-        .expect("system context lock poisoned")
-        .clone()
-}
-
 /// Detaches `context` during shutdown without clearing a newer active system.
 ///
 /// The registry owns a strong reference to the context, which in turn owns the

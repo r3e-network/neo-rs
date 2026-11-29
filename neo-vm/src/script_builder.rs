@@ -370,7 +370,6 @@ fn pad_signed(bytes: &[u8], target_len: usize, negative: bool) -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
     use super::*;
 

@@ -327,17 +327,19 @@ fn parse_host(scheme: &str, host: &str) -> Result<(), String> {
     }
 }
 
-/// Validates a host substring the way `unescape(_, encodeHost)` does:
-/// ASCII bytes Go would escape are rejected outright, and `%XX` escapes
-/// may only introduce non-ASCII bytes (RFC 3986 §3.2.2) except `%25`.
-fn validate_host(s: &str) -> Result<(), String> {
+/// Validates a host or zone substring the way `unescape(_, mode)` does: raw
+/// ASCII bytes Go would escape are rejected, and a `%XX` escape is only
+/// accepted when `accepts` takes its decoded byte (RFC 3986 §3.2.2). `%25`
+/// is always accepted.
+fn validate_host_part(s: &str, accepts: impl Fn(u8) -> bool) -> Result<(), String> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                let (hi, _) = escape_hex(bytes, i)?;
-                if unhex(hi) < 8 && !s[i..].starts_with("%25") {
+                let (hi, lo) = escape_hex(bytes, i)?;
+                let decoded = (unhex(hi) << 4) | unhex(lo);
+                if !s[i..].starts_with("%25") && !accepts(decoded) {
                     return Err(format!(
                         "invalid URL escape {}",
                         go_quote_bytes(&bytes[i..i + 3])
@@ -357,35 +359,18 @@ fn validate_host(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a host substring the way `unescape(_, encodeHost)` does:
+/// ASCII bytes Go would escape are rejected outright, and `%XX` escapes
+/// may only introduce non-ASCII bytes.
+fn validate_host(s: &str) -> Result<(), String> {
+    validate_host_part(s, |decoded| decoded >= 0x80)
+}
+
 /// Validates a zone identifier the way `unescape(_, encodeZone)` does:
 /// host-legal raw bytes, plus `%XX` escapes for anything host-legal once
 /// decoded (spaces allowed, per RFC 6874's Windows reality).
 fn validate_zone(s: &str) -> Result<(), String> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let (hi, lo) = escape_hex(bytes, i)?;
-                let decoded = (unhex(hi) << 4) | unhex(lo);
-                if !s[i..].starts_with("%25") && decoded != b' ' && should_escape_host(decoded) {
-                    return Err(format!(
-                        "invalid URL escape {}",
-                        go_quote_bytes(&bytes[i..i + 3])
-                    ));
-                }
-                i += 3;
-            }
-            b if b < 0x80 && should_escape_host(b) => {
-                return Err(format!(
-                    "invalid character {} in host name",
-                    go_quote_bytes(&bytes[i..i + 1])
-                ));
-            }
-            _ => i += 1,
-        }
-    }
-    Ok(())
+    validate_host_part(s, |decoded| decoded == b' ' || !should_escape_host(decoded))
 }
 
 /// Validates percent-escapes the way `unescape` does for the path,

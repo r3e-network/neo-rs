@@ -329,55 +329,29 @@ fn decode_retained_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, Strin
     Ok(data)
 }
 
-fn decode_retained_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, String> {
-    ensure_retained_input(bytes, *pos, 1)?;
-    let value = bytes[*pos];
-    *pos += 1;
+/// Reads the `N` little-endian bytes of a number at `pos`.
+fn retained_bytes<const N: usize>(bytes: &[u8], pos: &mut usize) -> Result<[u8; N], String> {
+    ensure_retained_input(bytes, *pos, N)?;
+    let mut value = [0u8; N];
+    value.copy_from_slice(&bytes[*pos..*pos + N]);
+    *pos += N;
     Ok(value)
+}
+
+fn decode_retained_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, String> {
+    Ok(retained_bytes::<1>(bytes, pos)?[0])
 }
 
 fn decode_retained_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
-    ensure_retained_input(bytes, *pos, 4)?;
-    let value = u32::from_le_bytes([
-        bytes[*pos],
-        bytes[*pos + 1],
-        bytes[*pos + 2],
-        bytes[*pos + 3],
-    ]);
-    *pos += 4;
-    Ok(value)
+    Ok(u32::from_le_bytes(retained_bytes(bytes, pos)?))
 }
 
 fn decode_retained_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
-    ensure_retained_input(bytes, *pos, 8)?;
-    let value = u64::from_le_bytes([
-        bytes[*pos],
-        bytes[*pos + 1],
-        bytes[*pos + 2],
-        bytes[*pos + 3],
-        bytes[*pos + 4],
-        bytes[*pos + 5],
-        bytes[*pos + 6],
-        bytes[*pos + 7],
-    ]);
-    *pos += 8;
-    Ok(value)
+    Ok(u64::from_le_bytes(retained_bytes(bytes, pos)?))
 }
 
 fn decode_retained_i64(bytes: &[u8], pos: &mut usize) -> Result<i64, String> {
-    ensure_retained_input(bytes, *pos, 8)?;
-    let value = i64::from_le_bytes([
-        bytes[*pos],
-        bytes[*pos + 1],
-        bytes[*pos + 2],
-        bytes[*pos + 3],
-        bytes[*pos + 4],
-        bytes[*pos + 5],
-        bytes[*pos + 6],
-        bytes[*pos + 7],
-    ]);
-    *pos += 8;
-    Ok(value)
+    Ok(i64::from_le_bytes(retained_bytes(bytes, pos)?))
 }
 
 fn ensure_retained_input(bytes: &[u8], pos: usize, needed: usize) -> Result<(), String> {

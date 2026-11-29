@@ -1,4 +1,5 @@
 use super::*;
+use neo_crypto::Hex;
 impl TeeMempool {
     /// Create a new TEE mempool.
     ///
@@ -197,7 +198,7 @@ impl TeeMempool {
 
         debug!(
             "Added transaction {} with sequence {sequence} to batch {batch_id}",
-            hex::encode(&tx_hash[..8])
+            Hex::encode(&tx_hash[..8])
         );
 
         Ok(sequence)

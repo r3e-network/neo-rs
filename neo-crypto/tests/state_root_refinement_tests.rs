@@ -5,19 +5,9 @@
 
 use neo_crypto::MptResult;
 use neo_crypto::Trie;
-use neo_primitives::UInt256;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Generate random hash value
-#[allow(dead_code)]
-fn generate_random_hash() -> UInt256 {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let bytes: [u8; 32] = std::array::from_fn(|_| rng.r#gen());
-    UInt256::from(bytes)
-}
 
 /// Mock store for testing - matches internal test pattern
 struct MockStore {
@@ -29,11 +19,6 @@ impl MockStore {
         Self {
             data: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    #[allow(dead_code)]
-    fn get_data(&self) -> HashMap<Vec<u8>, Vec<u8>> {
-        self.data.lock().clone()
     }
 }
 

@@ -32,6 +32,12 @@ pub struct AiAgentStatusSnapshot {
     pub observed_peer_height: u64,
     pub peer_observed_at_unix_ms: u64,
     pub audit_append_failures: u64,
+    /// Refusals the mempool reported after the sender's witnesses verified.
+    pub admission_failures_observed: u64,
+    /// Sender bursts handed to the worker.
+    pub sender_bursts_detected: u64,
+    /// Quarantine episodes that expired and were audited.
+    pub quarantine_expiries_audited: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -91,6 +97,15 @@ impl AiAgentRuntime {
             observed_peer_height: self.inner.observed_peer_height.load(Ordering::Acquire),
             peer_observed_at_unix_ms: self.inner.peer_observed_at_unix_ms.load(Ordering::Acquire),
             audit_append_failures: self.inner.audit_append_failures.load(Ordering::Acquire),
+            admission_failures_observed: self
+                .inner
+                .admission_failures_observed
+                .load(Ordering::Acquire),
+            sender_bursts_detected: self.inner.sender_bursts_detected.load(Ordering::Acquire),
+            quarantine_expiries_audited: self
+                .inner
+                .quarantine_expiries_audited
+                .load(Ordering::Acquire),
         }
     }
 
@@ -209,116 +224,10 @@ impl AiAgentRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{enabled_section, host, runtime};
     use super::*;
-    use crate::MemoryAuditLog;
     use crate::{StallLevel, UnknownReason};
     use std::time::Duration;
-
-    struct MockChain {
-        height: u32,
-        peers: Option<PeerObservation>,
-    }
-
-    #[async_trait]
-    impl ChainHost for MockChain {
-        fn current_block_index(&self) -> u32 {
-            self.height
-        }
-
-        fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash> {
-            Some(ChainBlockHash {
-                display: format!("hash-{height}"),
-                canonical: format!("canonical-{height}"),
-            })
-        }
-
-        async fn peer_observation(&self) -> Option<PeerObservation> {
-            self.peers
-        }
-
-        fn unsigned_transaction(
-            &self,
-            _transaction_hash: &str,
-            _observed_height: u32,
-        ) -> Option<UnsignedTransaction> {
-            None
-        }
-    }
-
-    struct MockMempool;
-
-    impl MempoolHost for MockMempool {
-        fn configure(&self, _config: QuarantineConfig, _now_unix_ms: u64) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn resolve_target(&self, _target: &str, _now_unix_ms: u64) -> Option<String> {
-            None
-        }
-
-        fn is_quarantined(&self, _transaction_hash: &str, _now_unix_ms: u64) -> bool {
-            false
-        }
-
-        fn quarantine(
-            &self,
-            _metadata: QuarantineMetadata,
-            _now_unix_ms: u64,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn release(&self, _transaction_hash: &str) -> bool {
-            false
-        }
-    }
-
-    struct MockExecution;
-
-    impl ExecutionObservationHost for MockExecution {
-        fn register_sink(&self, _sink: mpsc::Sender<ExecutionObservation>) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct MockProbe;
-
-    impl ProbeHost for MockProbe {
-        fn start(
-            &self,
-            _section: &DiagnosticsSection,
-            _action_store: Option<&Arc<DurableActionStore>>,
-            _completions: mpsc::Sender<ProbeCompletion>,
-        ) -> anyhow::Result<Option<ProbeSession>> {
-            Ok(None)
-        }
-    }
-
-    fn host(height: u32, peers: Option<PeerObservation>) -> RuntimeHost {
-        RuntimeHost {
-            chain: Arc::new(MockChain { height, peers }),
-            mempool: Arc::new(MockMempool),
-            execution: Arc::new(MockExecution),
-            probe: Arc::new(MockProbe),
-        }
-    }
-
-    fn runtime(section: &DiagnosticsSection, host: RuntimeHost) -> AiAgentRuntime {
-        AiAgentRuntime::initialize_with_host(
-            section,
-            host,
-            Arc::new(MemoryAuditLog::default()),
-            None,
-        )
-        .expect("runtime initializes")
-    }
-
-    fn enabled_section() -> DiagnosticsSection {
-        DiagnosticsSection {
-            enabled: true,
-            ..DiagnosticsSection::default()
-        }
-    }
 
     #[test]
     fn status_snapshot_reports_disabled_defaults() {

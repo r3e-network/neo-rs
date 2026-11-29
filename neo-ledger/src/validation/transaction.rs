@@ -20,6 +20,18 @@ pub fn transaction_sign_data(transaction: &Transaction, network: u32) -> CoreRes
         .map_err(|error| CoreError::invalid_operation(error.to_string()))
 }
 
+/// Computes the transaction sign data, warning and reporting `None` on
+/// failure — the shared failure surface of both verification paths.
+fn transaction_sign_data_or_invalid(transaction: &Transaction, network: u32) -> Option<Vec<u8>> {
+    match transaction_sign_data(transaction, network) {
+        Ok(data) => Some(data),
+        Err(error) => {
+            tracing::warn!("Failed to get transaction sign data: {error:?}");
+            None
+        }
+    }
+}
+
 pub fn verify_transaction(
     transaction: &Transaction,
     settings: &ProtocolSettings,
@@ -56,12 +68,11 @@ pub fn verify_transaction_state_dependent_at_height(
     transaction: &Transaction,
     settings: &ProtocolSettings,
     snapshot: &PersistenceDataCache,
-    current_height: u32,
+    height: u32,
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[Transaction],
 ) -> VerifyResult {
     let policy = PolicyContract::new();
-    let height = current_height;
     let max_increment = policy
         .get_max_valid_until_block_increment_snapshot(snapshot, settings)
         .unwrap_or(settings.max_valid_until_block_increment);
@@ -117,12 +128,8 @@ pub fn verify_transaction_state_dependent_at_height(
             (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
                 * neo_smart_contract::application_engine::FEE_FACTOR as u32) as i64,
         );
-    let sign_data = match transaction_sign_data(transaction, settings.network) {
-        Ok(data) => data,
-        Err(error) => {
-            tracing::warn!("Failed to get transaction sign data: {error:?}");
-            return VerifyResult::Invalid;
-        }
+    let Some(sign_data) = transaction_sign_data_or_invalid(transaction, settings.network) else {
+        return VerifyResult::Invalid;
     };
     for (i, hash) in hashes.iter().enumerate() {
         let witness = &transaction.witnesses()[i];
@@ -183,12 +190,8 @@ pub fn verify_transaction_state_independent(
     if hashes.len() != transaction.witnesses().len() {
         return VerifyResult::Invalid;
     }
-    let sign_data = match transaction_sign_data(transaction, settings.network) {
-        Ok(data) => data,
-        Err(error) => {
-            tracing::warn!("Failed to get transaction sign data: {error:?}");
-            return VerifyResult::Invalid;
-        }
+    let Some(sign_data) = transaction_sign_data_or_invalid(transaction, settings.network) else {
+        return VerifyResult::Invalid;
     };
     for (i, hash) in hashes.iter().enumerate() {
         let witness = &transaction.witnesses()[i];

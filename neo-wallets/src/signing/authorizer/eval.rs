@@ -111,22 +111,21 @@ impl TransactionAuthorizer {
             .map(|entry| (&entry.account, &entry.context))
     }
 
+    /// Returns the resolved entry of one signer, if any.
+    fn resolved_entry(&self, account: &UInt160) -> Option<&SignerEntry> {
+        self.entries.iter().find(|entry| entry.account == *account)
+    }
+
     /// Returns the signature context of one signer, if resolved.
     #[must_use]
     pub fn entry(&self, account: &UInt160) -> Option<&ContractSignatureContext> {
-        self.entries
-            .iter()
-            .find(|entry| entry.account == *account)
-            .map(|entry| &entry.context)
+        self.resolved_entry(account).map(|entry| &entry.context)
     }
 
     /// Returns the resolved contract of one signer, if any.
     #[must_use]
     pub fn contract(&self, account: &UInt160) -> Option<&Contract> {
-        self.entries
-            .iter()
-            .find(|entry| entry.account == *account)
-            .map(|entry| &entry.contract)
+        self.resolved_entry(account).map(|entry| &entry.contract)
     }
 
     /// Returns the transaction signers that still have no contract.
@@ -169,9 +168,7 @@ impl TransactionAuthorizer {
         account: &UInt160,
     ) -> Result<SignerRequest<'_>, TransactionAuthorizationError> {
         let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.account == *account)
+            .resolved_entry(account)
             .ok_or(TransactionAuthorizationError::UnresolvedSigner(*account))?;
         let sign_data = get_sign_data_vec(&self.tx, self.network)
             .map_err(|err| TransactionAuthorizationError::InvalidTransaction(err.to_string()))?;
@@ -385,14 +382,7 @@ impl TransactionAuthorizer {
                 "Invalid network fee".to_string(),
             ));
         }
-        self.tx
-            .system_fee()
-            .checked_add(self.tx.network_fee())
-            .ok_or_else(|| {
-                TransactionAuthorizationError::InvalidTransaction(
-                    "Combined transaction fee overflow".to_string(),
-                )
-            })?;
+        self.required_fee_total()?;
         if self.tx.network_fee() > self.limits.max_network_fee {
             return Err(TransactionAuthorizationError::FeeLimitExceeded {
                 network_fee: self.tx.network_fee(),

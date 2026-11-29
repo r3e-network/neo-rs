@@ -1,34 +1,9 @@
 use crate::{IoError, IoResult, MemoryReader};
-use hex::{decode as hex_decode, encode as hex_encode};
 
-pub use neo_primitives::witness_rule::{ECPOINT_COMPRESSED_SIZE, ECPOINT_UNCOMPRESSED_SIZE};
-
-fn strip_0x(value: &str) -> &str {
-    value.strip_prefix("0x").unwrap_or(value)
-}
-
-/// Encodes bytes as a lowercase hex string.
-pub fn encode_hex(bytes: &[u8]) -> String {
-    hex_encode(bytes)
-}
-
-fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
-    hex_decode(strip_0x(value)).map_err(|e| format!("Invalid hex string: {e}"))
-}
-
-/// Parses a hex-encoded ECPoint group, validating the byte length.
-pub fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
-    let bytes = decode_hex(value)?;
-    // Validate compressed/uncompressed ECPoint length without ECCurve dependency.
-    // Full ECPoint validation is performed in neo-core at deserialization time.
-    match bytes.len() {
-        ECPOINT_COMPRESSED_SIZE | ECPOINT_UNCOMPRESSED_SIZE => Ok(bytes),
-        _ => Err(format!(
-            "Invalid ECPoint length: expected {ECPOINT_COMPRESSED_SIZE} or {ECPOINT_UNCOMPRESSED_SIZE} bytes, got {}",
-            bytes.len()
-        )),
-    }
-}
+// The witness-group sizes and the hex group parser belong to the protocol model.
+pub use neo_primitives::witness_rule::{
+    ECPOINT_COMPRESSED_SIZE, ECPOINT_UNCOMPRESSED_SIZE, parse_group_bytes,
+};
 
 /// Reads a group (ECPoint) from the reader, validating the encoding prefix.
 pub fn read_group_bytes(reader: &mut MemoryReader) -> IoResult<Vec<u8>> {

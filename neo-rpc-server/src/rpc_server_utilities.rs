@@ -2,8 +2,8 @@ use serde_json::{Value, json};
 
 use neo_wallets::Helper as WalletHelper;
 
-use super::rpc_error::RpcError;
 use super::rpc_exception::RpcException;
+use super::rpc_helpers::invalid_params;
 use super::rpc_server::{RpcHandler, RpcServer};
 use crate::application_logs::ApplicationLogsService;
 use crate::tokens_tracker::TokensTrackerService;
@@ -26,9 +26,10 @@ impl RpcServerUtilities {
         server: &RpcServer,
         params: &[Value],
     ) -> Result<Value, RpcException> {
-        let address = params.first().and_then(|v| v.as_str()).ok_or_else(|| {
-            RpcException::from(RpcError::invalid_params().with_data("address parameter required"))
-        })?;
+        let address = params
+            .first()
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid_params("address parameter required"))?;
         Ok(server.validate_address(address))
     }
 }
@@ -159,23 +160,14 @@ fn normalize_version(version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc_server::RpcHandler;
+    use crate::rpc_error::RpcError;
     use crate::rpc_server_settings::RpcServerConfig;
+    use crate::test_support::{find_handler, test_system};
     use neo_primitives::UInt160;
-    use neo_protocol::ProtocolSettings;
-    use neo_system::NeoSystem;
-
-    fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a RpcHandler {
-        handlers
-            .iter()
-            .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(name))
-            .unwrap_or_else(|| panic!("handler {name} not found"))
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn list_plugins_returns_empty() {
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let server = RpcServer::new(system, RpcServerConfig::default());
         let handlers = RpcServerUtilities::register_handlers();
         let handler = find_handler(&handlers, "listplugins");
@@ -190,8 +182,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn validate_address_variants() {
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let server = RpcServer::new(system, RpcServerConfig::default());
         let handlers = RpcServerUtilities::register_handlers();
         let handler = find_handler(&handlers, "validateaddress");
@@ -240,8 +231,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn validate_address_requires_param() {
-        let system =
-            NeoSystem::new(ProtocolSettings::default(), None, None).expect("system to start");
+        let system = test_system();
         let server = RpcServer::new(system, RpcServerConfig::default());
         let handlers = RpcServerUtilities::register_handlers();
         let handler = find_handler(&handlers, "validateaddress");

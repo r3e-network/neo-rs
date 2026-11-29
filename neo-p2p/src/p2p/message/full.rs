@@ -170,22 +170,31 @@ impl Message {
         &self.payload_compressed
     }
 
+    /// Selects the wire payload: compressed bytes unless the caller forbids
+    /// compression, in which case the raw payload is written with no flag.
+    fn wire_parts(&self, enable_compression: bool) -> (MessageFlags, &[u8]) {
+        if enable_compression || !self.is_compressed() {
+            (self.flags, self.payload_compressed())
+        } else {
+            (MessageFlags::NONE, self.payload())
+        }
+    }
+
+    /// Total wire size of a message carrying a `payload_len`-byte payload.
+    fn wire_len(payload_len: usize) -> usize {
+        1 + 1 + neo_io_crate::var_int::encoded_len(payload_len as u64) + payload_len
+    }
+
     /// Serialises the message to bytes, optionally forcing decompression.
     ///
     /// Optimizations:
     /// - Pre-calculates required capacity to avoid buffer growth
     /// - Uses single allocation for the output buffer
     pub fn to_bytes(&self, enable_compression: bool) -> IoResult<Vec<u8>> {
-        let (flags, payload) = if enable_compression || !self.is_compressed() {
-            (self.flags, self.payload_compressed())
-        } else {
-            (MessageFlags::NONE, self.payload())
-        };
+        let (flags, payload) = self.wire_parts(enable_compression);
 
         // Calculate exact size needed to avoid reallocations
-        let total_size =
-            1 + 1 + neo_io_crate::var_int::encoded_len(payload.len() as u64) + payload.len();
-        let mut writer = BinaryWriter::with_capacity(total_size);
+        let mut writer = BinaryWriter::with_capacity(Self::wire_len(payload.len()));
 
         writer.write_u8(flags.to_byte())?;
         writer.write_u8(self.command.to_byte())?;
@@ -205,16 +214,10 @@ impl Message {
         enable_compression: bool,
     ) -> IoResult<usize> {
         let start_len = buffer.len();
-        let (flags, payload) = if enable_compression || !self.is_compressed() {
-            (self.flags, self.payload_compressed())
-        } else {
-            (MessageFlags::NONE, self.payload())
-        };
+        let (flags, payload) = self.wire_parts(enable_compression);
 
         // Reserve capacity to avoid reallocations
-        let required =
-            1 + 1 + neo_io_crate::var_int::encoded_len(payload.len() as u64) + payload.len();
-        buffer.reserve(required);
+        buffer.reserve(Self::wire_len(payload.len()));
 
         buffer.push(flags.to_byte());
         buffer.push(self.command.to_byte());
@@ -260,9 +263,7 @@ impl Message {
 
     /// Get payload size (matches C# `Size` property).
     pub fn size(&self) -> usize {
-        1 + 1
-            + neo_io_crate::var_int::encoded_len(self.payload_compressed.len() as u64)
-            + self.payload_compressed.len()
+        Self::wire_len(self.payload_compressed.len())
     }
 
     /// Attempts to deserialize the payload into a strongly typed representation.

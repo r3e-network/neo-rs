@@ -1,6 +1,6 @@
 use super::MemoryPool;
 use crate::pool_item::PoolItem;
-use neo_primitives::UInt256;
+use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use std::sync::Arc;
 use thiserror::Error;
@@ -219,6 +219,50 @@ impl MemoryPool {
         metadata.cumulative_active_ms = history.cumulative_ms;
         self.quarantine.insert(metadata.transaction_hash, metadata);
         Ok(())
+    }
+
+    /// Starts one bounded episode for at most `limit` verified transactions whose
+    /// sender is `sender`, highest priority first, and returns the labelled hashes.
+    ///
+    /// A hash that is already labelled or out of episodes is skipped. The first
+    /// other refusal ends the pass, because [`Self::quarantine_transaction`]
+    /// applies the capacity and one-percent impact ceilings to the pool as a whole.
+    pub fn quarantine_sender_transactions(
+        &mut self,
+        sender: &UInt160,
+        limit: usize,
+        evidence_refs: Vec<String>,
+        context: &str,
+        rule_version: &str,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Vec<UInt256> {
+        let candidates = self
+            .verified
+            .by_priority_descending()
+            .filter(|item| item.transaction.sender() == Some(*sender))
+            .filter_map(|item| item.transaction.try_hash().ok())
+            .take(limit)
+            .collect::<Vec<_>>();
+        let mut quarantined = Vec::with_capacity(candidates.len());
+        for hash in candidates {
+            let metadata = QuarantineMetadata {
+                transaction_hash: hash,
+                evidence_refs: evidence_refs.clone(),
+                context: context.to_owned(),
+                created_at_unix_ms: now_unix_ms,
+                expires_at_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                rule_version: rule_version.to_owned(),
+                episode: 0,
+                cumulative_active_ms: 0,
+            };
+            match self.quarantine_transaction(metadata, now_unix_ms) {
+                Ok(()) => quarantined.push(hash),
+                Err(QuarantineError::AlreadyActive | QuarantineError::LifetimeExhausted) => {}
+                Err(_) => break,
+            }
+        }
+        quarantined
     }
 
     /// Removes a node-local quarantine label without touching transaction state.

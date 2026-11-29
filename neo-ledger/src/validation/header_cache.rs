@@ -1,7 +1,6 @@
 use neo_protocol::payloads::Header;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::VecDeque;
-use std::iter::FromIterator;
 
 pub const MAX_HEADERS: usize = 50_000;
 

@@ -62,7 +62,7 @@ pub use persistence::{
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,
 };
 pub use registry::ServiceRegistry;
-pub use system::{ReadinessStatus, STATE_STORE_SERVICE};
+pub use system::{ReadinessSource, ReadinessStatus, STATE_STORE_SERVICE};
 
 // Re-export ProtocolSettings for convenience
 pub use neo_protocol::protocol_settings::ProtocolSettings;

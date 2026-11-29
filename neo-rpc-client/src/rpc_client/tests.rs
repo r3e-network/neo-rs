@@ -24,9 +24,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::oneshot;
 
-fn localhost_binding_permitted() -> bool {
-    TcpListener::bind("127.0.0.1:0").is_ok()
-}
+use crate::test_helpers::localhost_binding_permitted;
 
 /// Synthetic basic-auth fixture values, composed at runtime so no
 /// credential-shaped literal appears in source. They only ever reach the

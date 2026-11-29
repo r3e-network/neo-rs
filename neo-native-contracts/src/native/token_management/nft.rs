@@ -94,14 +94,7 @@ impl TokenManagement {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        if args.len() != 2 {
-            return Err(CoreError::native_contract(
-                "TokenManagement.mintNFT: invalid arguments",
-            ));
-        }
-
-        let asset_id = parse_uint160_arg(&args[0], "asset ID")?;
-        let account = parse_uint160_arg(&args[1], "account")?;
+        let (asset_id, account) = Self::parse_asset_and_account_args("mintNFT", args)?;
 
         let context = engine.get_native_storage_context(&self.hash())?;
         let token_key = Self::token_state_key_suffix(&asset_id);
@@ -160,8 +153,22 @@ impl TokenManagement {
         let account_state = AccountState::with_balance(account_balance);
         self.write_account_state(&context, engine, &account, &asset_id, &account_state)?;
 
-        self.add_nft_to_asset_index(&context, engine, &asset_id, &unique_id)?;
-        self.add_nft_to_owner_index(&context, engine, &account, &unique_id)?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_ASSET_ID_UNIQUE_ID_INDEX,
+            &asset_id,
+            &unique_id,
+            true,
+        )?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_OWNER_UNIQUE_ID_INDEX,
+            &account,
+            &unique_id,
+            true,
+        )?;
 
         self.emit_transfer_event(engine, None, Some(&account), &BigInt::from(1))?;
 
@@ -224,8 +231,22 @@ impl TokenManagement {
 
         engine.delete_storage_item(&context, &nft_key)?;
 
-        self.remove_nft_from_asset_index(&context, engine, &nft_state.asset_id, &nft_id)?;
-        self.remove_nft_from_owner_index(&context, engine, &nft_state.owner, &nft_id)?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_ASSET_ID_UNIQUE_ID_INDEX,
+            &nft_state.asset_id,
+            &nft_id,
+            false,
+        )?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_OWNER_UNIQUE_ID_INDEX,
+            &nft_state.owner,
+            &nft_id,
+            false,
+        )?;
 
         self.emit_transfer_event(engine, Some(&nft_state.owner), None, &BigInt::from(1))?;
 
@@ -284,8 +305,22 @@ impl TokenManagement {
         nft_state.owner = to;
         self.put_nft_state(&context, engine, &nft_id, &nft_state)?;
 
-        self.remove_nft_from_owner_index(&context, engine, &from, &nft_id)?;
-        self.add_nft_to_owner_index(&context, engine, &to, &nft_id)?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_OWNER_UNIQUE_ID_INDEX,
+            &from,
+            &nft_id,
+            false,
+        )?;
+        self.set_nft_index(
+            &context,
+            engine,
+            PREFIX_NFT_OWNER_UNIQUE_ID_INDEX,
+            &to,
+            &nft_id,
+            true,
+        )?;
 
         self.update_account_balance(&context, engine, &from, &nft_state.asset_id, -1)?;
         self.update_account_balance(&context, engine, &to, &nft_state.asset_id, 1)?;

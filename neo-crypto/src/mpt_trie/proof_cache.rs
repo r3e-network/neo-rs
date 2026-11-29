@@ -317,11 +317,7 @@ impl ProofCacheStats {
     /// Returns the hit rate as a percentage in `0.0..=100.0`.
     #[must_use]
     pub fn hit_rate_percent(&self) -> f64 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            return 0.0;
-        }
-        self.hits as f64 / total as f64 * 100.0
+        neo_io::caching::cache_stats::hit_rate_percent(self.hits, self.misses)
     }
 }
 

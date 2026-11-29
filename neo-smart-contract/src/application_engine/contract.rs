@@ -1,12 +1,11 @@
 //! ApplicationEngine.Contract - ports Neo.SmartContract.ApplicationEngine.Contract.cs
 use super::native_interop::Bls12381Interop;
 use super::*;
-use crate::env_flags::env_flag_enabled;
 use crate::iterators::IteratorInterop;
+use neo_crypto::Hex;
 use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
 use num_traits::Zero;
-use std::sync::OnceLock;
 const SYSTEM_CONTRACT_CALL_PRICE: i64 = 1 << 15;
 /// Bitmask tracking which native-call args were originally `StackItem::Null`.
 ///
@@ -18,8 +17,7 @@ const SYSTEM_CONTRACT_CALL_PRICE: i64 = 1 << 15;
 /// at the `Vec<u8>` args layer — see `OracleContract::request` filter handling).
 pub struct NativeArgNullMask(pub u32);
 fn native_call_trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag_enabled("NEO_TRACE_CALL_NATIVE", false))
+    neo_primitives::process_flag!("NEO_TRACE_CALL_NATIVE", false)
 }
 pub(crate) fn register_contract_interops(
     engine: &mut dyn super::state::InteropRegistration,
@@ -73,12 +71,6 @@ pub(crate) fn register_contract_interops(
     )?;
     Ok(())
 }
-fn map_contract_result(service: &str, result: Result<(), String>) -> VmResult<()> {
-    result.map_err(|error| VmError::InteropService {
-        service: service.to_string(),
-        error,
-    })
-}
 fn contract_call_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
@@ -88,23 +80,11 @@ fn contract_call_handler(
     // parameters are consumed in declaration order:
     //   CallContract(UInt160 contractHash, string method, CallFlags callFlags, Array args)
     // so we must pop: hash -> method -> flags -> args.
-    let hash_bytes = app.pop_bytes().map_err(|e| VmError::InteropService {
-        service: "System.Contract.Call".to_string(),
-        error: e,
-    })?;
-    let method = app.pop_string().map_err(|e| VmError::InteropService {
-        service: "System.Contract.Call".to_string(),
-        error: e,
-    })?;
-    let call_flags_value = app.pop_integer().map_err(|e| VmError::InteropService {
-        service: "System.Contract.Call".to_string(),
-        error: e,
-    })?;
-    let args = app.pop_array().map_err(|e| VmError::InteropService {
-        service: "System.Contract.Call".to_string(),
-        error: e,
-    })?;
     let result = (|| {
+        let hash_bytes = app.pop_bytes()?;
+        let method = app.pop_string()?;
+        let call_flags_value = app.pop_integer()?;
+        let args = app.pop_array()?;
         if hash_bytes.len() != 20 {
             return Err("Contract hash must be 20 bytes".to_string());
         }
@@ -118,7 +98,7 @@ fn contract_call_handler(
         app.call_contract_dynamic(&contract_hash, &method, call_flags, args)
             .map_err(|e| e.to_string())
     })();
-    map_contract_result("System.Contract.Call", result)
+    interop_service_result("System.Contract.Call", result)
 }
 fn contract_get_call_flags_handler(
     app: &mut ApplicationEngine,
@@ -129,27 +109,20 @@ fn contract_get_call_flags_handler(
         app.push_integer(i64::from(flags.bits()))?;
         Ok(())
     })();
-    map_contract_result("System.Contract.GetCallFlags", result)
+    interop_service_result("System.Contract.GetCallFlags", result)
 }
 fn contract_create_standard_account_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    let pub_key_bytes = app.pop_bytes().map_err(|e| VmError::InteropService {
-        service: "System.Contract.CreateStandardAccount".to_string(),
-        error: e,
-    })?;
-    let result = match app.create_standard_account(&pub_key_bytes) {
-        Ok(account) => app
-            .push_bytes(account.to_bytes())
-            .map_err(|e| VmError::InteropService {
-                service: "System.Contract.CreateStandardAccount".to_string(),
-                error: e,
-            })
-            .map_err(|e| e.to_string()),
-        Err(err) => Err(err.to_string()),
-    };
-    map_contract_result("System.Contract.CreateStandardAccount", result)
+    let result = (|| {
+        let pub_key_bytes = app.pop_bytes()?;
+        let account = app
+            .create_standard_account(&pub_key_bytes)
+            .map_err(|e| e.to_string())?;
+        app.push_bytes(account.to_bytes())
+    })();
+    interop_service_result("System.Contract.CreateStandardAccount", result)
 }
 fn contract_create_multisig_account_handler(
     app: &mut ApplicationEngine,
@@ -159,15 +132,9 @@ fn contract_create_multisig_account_handler(
     //   CreateMultisigAccount(int m, ECPoint[] pubKeys)
     // Parameters are consumed in declaration order: pop m first (top of stack),
     // then pubKeys. Caller's SWAP between LDLOC0/LDARG0 confirms m-on-top layout.
-    let m = app.pop_integer().map_err(|e| VmError::InteropService {
-        service: "System.Contract.CreateMultisigAccount".to_string(),
-        error: e,
-    })?;
-    let public_keys_items = app.pop_array().map_err(|e| VmError::InteropService {
-        service: "System.Contract.CreateMultisigAccount".to_string(),
-        error: e,
-    })?;
     let result = (|| {
+        let m = app.pop_integer()?;
+        let public_keys_items = app.pop_array()?;
         // C# v3.11.2: a negative `m` reaches `CreateMultisigAccount` and fails
         // its combined parameter validation.
         if m > i32::MAX as i64 {
@@ -179,7 +146,7 @@ fn contract_create_multisig_account_handler(
         app.push_bytes(account.to_bytes()).map_err(|e| e.clone())?;
         Ok(())
     })();
-    map_contract_result("System.Contract.CreateMultisigAccount", result)
+    interop_service_result("System.Contract.CreateMultisigAccount", result)
 }
 fn contract_call_native_handler(
     app: &mut ApplicationEngine,
@@ -260,7 +227,7 @@ fn contract_call_native_handler(
                     "call_native arg[{index}] type={:?} len={} preview=0x{}",
                     parameter_types.get(index),
                     bytes.len(),
-                    hex::encode(&bytes[..preview_len])
+                    Hex::encode(&bytes[..preview_len])
                 );
             }
             args.push(bytes);
@@ -274,7 +241,7 @@ fn contract_call_native_handler(
             eprintln!(
                 "call_native result contract={script_hash} method={method_name} len={} preview=0x{}",
                 result_bytes.len(),
-                hex::encode(&result_bytes[..preview_len])
+                Hex::encode(&result_bytes[..preview_len])
             );
         }
         {
@@ -293,7 +260,7 @@ fn contract_call_native_handler(
             .map_err(|e| e.to_string())?;
         Ok(())
     })();
-    map_contract_result("System.Contract.CallNative", result)
+    interop_service_result("System.Contract.CallNative", result)
 }
 fn push_native_result(
     engine: &mut ExecutionEngine,
@@ -411,14 +378,14 @@ fn contract_native_on_persist_handler(
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let result = app.native_on_persist().map_err(|e| e.to_string());
-    map_contract_result("System.Contract.NativeOnPersist", result)
+    interop_service_result("System.Contract.NativeOnPersist", result)
 }
 fn contract_native_post_persist_handler(
     app: &mut ApplicationEngine,
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let result = app.native_post_persist().map_err(|e| e.to_string());
-    map_contract_result("System.Contract.NativePostPersist", result)
+    interop_service_result("System.Contract.NativePostPersist", result)
 }
 #[cfg(test)]
 mod tests {

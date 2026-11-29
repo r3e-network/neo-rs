@@ -1,13 +1,14 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use super::{Header, Transaction};
+use super::{Header, Transaction, codec_hash};
 use crate::witness::{Witness, WitnessData};
 use neo_crypto::MerkleTree;
 use neo_io::{IoResult, Serializable};
-use neo_primitives::error::{PrimitiveError, PrimitiveResult};
+use neo_primitives::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::iter::once;
 mod serialization;
 mod structural;
 pub use serialization::BLOCK_MAX_TX_WIRE_LIMIT;
@@ -140,9 +141,7 @@ impl neo_primitives::Verifiable for Block {
         true
     }
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        self.clone()
-            .try_hash()
-            .map_err(|e| PrimitiveError::invalid_data(format!("Codec error: {e}")))
+        codec_hash(self.clone().try_hash())
     }
     fn hash_data(&self) -> Vec<u8> {
         self.header.hash_data()
@@ -172,28 +171,29 @@ impl SerializablePayload for Block {
             .sum::<usize>()
     }
     fn invocation_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            return self.header.invocation_script(0);
-        }
-        let mut offset = 1;
-        for tx in &self.transactions {
-            let count = tx.witness_count();
-            if index < offset + count {
-                return tx.invocation_script(index - offset);
-            }
-            offset += count;
-        }
-        &[]
+        self.witness_script(index, |payload, index| payload.invocation_script(index))
     }
     fn verification_script(&self, index: usize) -> &[u8] {
-        if index == 0 {
-            return self.header.verification_script(0);
-        }
-        let mut offset = 1;
-        for tx in &self.transactions {
-            let count = tx.witness_count();
+        self.witness_script(index, |payload, index| payload.verification_script(index))
+    }
+}
+impl Block {
+    /// Routes the witness `index` through the header witness and then the
+    /// transaction witnesses, reading `script` from the witness it lands on.
+    fn witness_script(
+        &self,
+        index: usize,
+        script: fn(&dyn SerializablePayload, usize) -> &[u8],
+    ) -> &[u8] {
+        let mut offset = 0;
+        for payload in once(&self.header as &dyn SerializablePayload).chain(
+            self.transactions
+                .iter()
+                .map(|tx| tx as &dyn SerializablePayload),
+        ) {
+            let count = payload.witness_count();
             if index < offset + count {
-                return tx.verification_script(index - offset);
+                return script(payload, index - offset);
             }
             offset += count;
         }

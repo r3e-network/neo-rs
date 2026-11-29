@@ -12,7 +12,7 @@
 use super::models::{RpcFoundStates, RpcStateRoot};
 use super::utility::base64_string_token;
 use crate::{RpcClient, RpcError};
-use base64::{Engine as _, engine::general_purpose};
+use neo_crypto::Base64;
 use neo_json::JToken;
 use neo_primitives::{UInt160, UInt256};
 use std::sync::Arc;
@@ -26,9 +26,7 @@ pub struct StateApi {
 
 fn decode_base64_rpc_result(result: &JToken) -> Result<Vec<u8>, RpcError> {
     let value = result.as_string().ok_or("Invalid response format")?;
-    general_purpose::STANDARD
-        .decode(value)
-        .map_err(std::convert::Into::into)
+    Base64::try_decode(value).map_err(std::convert::Into::into)
 }
 
 impl StateApi {
@@ -52,10 +50,10 @@ impl StateApi {
         RpcStateRoot::from_json(obj).map_err(std::convert::Into::into)
     }
 
-    /// Get proof for a storage key
-    /// Matches C# `GetProofAsync`
-    pub async fn get_proof(
+    /// Sends `method` for `(root_hash, script_hash, key)` and decodes the base64 result.
+    async fn get_keyed_bytes(
         &self,
+        method: &str,
         root_hash: &UInt256,
         script_hash: &UInt160,
         key: &[u8],
@@ -63,7 +61,7 @@ impl StateApi {
         let result = self
             .rpc_client
             .rpc_send_async(
-                "getproof",
+                method,
                 vec![
                     JToken::String(root_hash.to_string()),
                     JToken::String(script_hash.to_string()),
@@ -73,6 +71,18 @@ impl StateApi {
             .await?;
 
         decode_base64_rpc_result(&result)
+    }
+
+    /// Get proof for a storage key
+    /// Matches C# `GetProofAsync`
+    pub async fn get_proof(
+        &self,
+        root_hash: &UInt256,
+        script_hash: &UInt160,
+        key: &[u8],
+    ) -> Result<Vec<u8>, RpcError> {
+        self.get_keyed_bytes("getproof", root_hash, script_hash, key)
+            .await
     }
 
     /// Verify a proof
@@ -170,19 +180,8 @@ impl StateApi {
         script_hash: &UInt160,
         key: &[u8],
     ) -> Result<Vec<u8>, RpcError> {
-        let result = self
-            .rpc_client
-            .rpc_send_async(
-                "getstate",
-                vec![
-                    JToken::String(root_hash.to_string()),
-                    JToken::String(script_hash.to_string()),
-                    base64_string_token(key),
-                ],
-            )
-            .await?;
-
-        decode_base64_rpc_result(&result)
+        self.get_keyed_bytes("getstate", root_hash, script_hash, key)
+            .await
     }
 }
 
@@ -190,15 +189,11 @@ impl StateApi {
 mod tests {
     use super::*;
     use crate::RpcClient;
+    use crate::test_helpers::localhost_binding_permitted;
     use mockito::{Matcher, Server};
     use regex::escape;
     use reqwest::Url;
-    use std::net::TcpListener;
     use std::sync::Arc;
-
-    fn localhost_binding_permitted() -> bool {
-        TcpListener::bind("127.0.0.1:0").is_ok()
-    }
 
     #[tokio::test]
     async fn state_api_get_state_root_parses_response() {
@@ -268,8 +263,8 @@ mod tests {
         let script_hash = UInt160::zero();
         let key = b"state-key";
         let value = b"value";
-        let key_b64 = general_purpose::STANDARD.encode(key);
-        let value_b64 = general_purpose::STANDARD.encode(value);
+        let key_b64 = Base64::encode(key);
+        let value_b64 = Base64::encode(value);
 
         let _m = server
             .mock("POST", "/")
@@ -307,10 +302,10 @@ mod tests {
         let script_hash = UInt160::zero();
         let key = b"proof-key";
         let proof = b"proof-data";
-        let key_b64 = general_purpose::STANDARD.encode(key);
-        let proof_b64 = general_purpose::STANDARD.encode(proof);
+        let key_b64 = Base64::encode(key);
+        let proof_b64 = Base64::encode(proof);
         let value = b"verified";
-        let value_b64 = general_purpose::STANDARD.encode(value);
+        let value_b64 = Base64::encode(value);
 
         let _m_get = server
             .mock("POST", "/")
@@ -368,15 +363,15 @@ mod tests {
         let script_hash = UInt160::zero();
         let prefix = b"pre";
         let from = b"from";
-        let prefix_b64 = general_purpose::STANDARD.encode(prefix);
-        let from_b64 = general_purpose::STANDARD.encode(from);
+        let prefix_b64 = Base64::encode(prefix);
+        let from_b64 = Base64::encode(from);
 
         let response = format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":{{"truncated":false,"results":[{{"key":"{key}","value":"{value}"}}],"firstProof":"{first}","lastProof":"{last}"}}}}"#,
-            key = general_purpose::STANDARD.encode(b"k"),
-            value = general_purpose::STANDARD.encode(b"v"),
-            first = general_purpose::STANDARD.encode(b"first"),
-            last = general_purpose::STANDARD.encode(b"last"),
+            key = Base64::encode(b"k"),
+            value = Base64::encode(b"v"),
+            first = Base64::encode(b"first"),
+            last = Base64::encode(b"last"),
         );
 
         let _m = server
@@ -419,13 +414,7 @@ mod tests {
         assert_eq!(params.len(), 4);
         assert_eq!(params[0].as_string().unwrap(), root_hash.to_string());
         assert_eq!(params[1].as_string().unwrap(), script_hash.to_string());
-        assert_eq!(
-            params[2].as_string().unwrap(),
-            general_purpose::STANDARD.encode(b"prefix")
-        );
-        assert_eq!(
-            params[3].as_string().unwrap(),
-            general_purpose::STANDARD.encode(b"")
-        );
+        assert_eq!(params[2].as_string().unwrap(), Base64::encode(b"prefix"));
+        assert_eq!(params[3].as_string().unwrap(), Base64::encode(b""));
     }
 }

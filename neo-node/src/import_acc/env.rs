@@ -118,25 +118,23 @@ pub(super) fn indexed_resume_position(
 }
 
 pub(super) fn import_stop_height_from_env() -> Option<u32> {
-    std::env::var("NEO_IMPORT_STOP_HEIGHT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
+    neo_primitives::env::parse("NEO_IMPORT_STOP_HEIGHT")
+}
+
+/// Reads `name` as a positive integer; an absent, unparsable or zero value
+/// yields `default`.
+fn positive_env_u64(name: &str, default: u64) -> u64 {
+    neo_primitives::env::parse::<u64>(name)
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
 }
 
 pub(super) fn import_progress_interval_from_env() -> u64 {
-    std::env::var("NEO_IMPORT_PROGRESS_INTERVAL")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1_000)
+    positive_env_u64("NEO_IMPORT_PROGRESS_INTERVAL", 1_000)
 }
 
 pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {
-    std::env::var("NEO_IMPORT_PROGRESS_HEARTBEAT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(60)
+    positive_env_u64("NEO_IMPORT_PROGRESS_HEARTBEAT_SECS", 60)
 }
 
 /// Returns how many consecutive transaction-free blocks one write-back carries.
@@ -146,18 +144,11 @@ pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {
 /// of that length; anything above what the persistence layer accepts is clamped
 /// by [`clamp_empty_batch_size`] before it reaches a write-back.
 pub(super) fn import_empty_batch_size_from_env() -> usize {
-    std::env::var("NEO_IMPORT_EMPTY_BATCH_SIZE")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+    neo_primitives::env::parse("NEO_IMPORT_EMPTY_BATCH_SIZE").unwrap_or(0)
 }
 
 pub(super) fn import_flush_interval_from_env() -> u64 {
-    std::env::var("NEO_IMPORT_FLUSH_INTERVAL")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(10_000)
+    positive_env_u64("NEO_IMPORT_FLUSH_INTERVAL", 10_000)
 }
 
 /// Returns whether a one-time full-range compaction must run before importing.
@@ -167,15 +158,7 @@ pub(super) fn import_flush_interval_from_env() -> u64 {
 /// once up front is much cheaper than paying the read amplification on every
 /// subsequent block, so it is available as an explicit opt-in maintenance step.
 pub(super) fn import_compact_on_start_from_env() -> bool {
-    std::env::var("NEO_IMPORT_COMPACT_ON_START")
-        .ok()
-        .map(|raw| {
-            let value = raw.trim();
-            value.eq_ignore_ascii_case("1")
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+    neo_primitives::env::flag("NEO_IMPORT_COMPACT_ON_START", false)
 }
 
 /// Returns whether persistence-stage profiling was requested for this import.
@@ -185,16 +168,9 @@ pub(super) fn import_compact_on_start_from_env() -> bool {
 /// import starts its own sample so the reported deltas describe exactly this
 /// run instead of the process lifetime.
 pub(super) fn import_persistence_profile_from_env() -> bool {
-    std::env::var("NEO_IMPORT_PERSISTENCE_PROFILE")
-        .ok()
-        .map(|raw| {
-            let value = raw.trim();
-            value.eq_ignore_ascii_case("1")
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+    neo_primitives::env::flag("NEO_IMPORT_PERSISTENCE_PROFILE", false)
 }
+
 /// Returns the accepted-record byte cap an import session uses.
 ///
 /// `NEO_IMPORT_LOGS_BYTE_CAP` bounds how much application-log data one session
@@ -202,8 +178,5 @@ pub(super) fn import_persistence_profile_from_env() -> bool {
 /// which is the historical per-block write pattern; the default is
 /// [`DEFAULT_ACCEPTED_BYTE_CAP`].
 pub(super) fn import_logs_byte_cap_from_env() -> u64 {
-    std::env::var("NEO_IMPORT_LOGS_BYTE_CAP")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_ACCEPTED_BYTE_CAP)
+    neo_primitives::env::parse("NEO_IMPORT_LOGS_BYTE_CAP").unwrap_or(DEFAULT_ACCEPTED_BYTE_CAP)
 }

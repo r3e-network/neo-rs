@@ -8,9 +8,10 @@
 //! - `crate::smart_contract::interoperable::Interoperable` -> `neo_vm::Interoperable`
 
 use super::stack_value::{
-    bigint_stack_value, stack_item_to_stack_value, stack_value_to_bigint, stack_value_to_bool,
-    stack_value_to_bytes, stack_value_to_stack_item,
+    bigint_stack_value, stack_item_to_stack_value, stack_value_to_bool, stack_value_to_bytes,
+    stack_value_to_stack_item,
 };
+use crate::native::stack_value_numeric::stack_value_to_bigint_result as stack_value_to_bigint;
 use neo_primitives::UInt160;
 use neo_smart_contract::error::CoreError;
 use neo_vm::Interoperable;
@@ -154,45 +155,12 @@ impl TokenState {
 }
 
 /// Fungible token account state holding the current balance.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AccountState {
-    /// The account's token balance.
-    pub balance: BigInt,
-}
-
-impl AccountState {
-    /// Creates an account state with a zero balance.
-    pub fn new() -> Self {
-        Self {
-            balance: BigInt::from(0),
-        }
-    }
-
-    /// Creates an account state with the given balance.
-    pub fn with_balance(balance: BigInt) -> Self {
-        Self { balance }
-    }
-}
-
-impl_state_interoperable!(AccountState, "AccountState");
-
-impl AccountState {
-    /// Populates the balance from a `Struct` stack value produced by the contract.
-    pub fn from_stack_value(&mut self, stack_value: StackValue) -> Result<(), CoreError> {
-        if let StackValue::Struct(items) = stack_value
-            && let Some(first) = items.first()
-            && let Ok(integer) = stack_value_to_bigint(first)
-        {
-            self.balance = integer;
-        }
-        Ok(())
-    }
-
-    /// Serializes the balance into a `Struct` stack value for contract interop.
-    pub fn to_stack_value(&self) -> StackValue {
-        StackValue::Struct(vec![bigint_stack_value(&self.balance)])
-    }
-}
+///
+/// The canonical account projection from [`crate::native::account_state`] is
+/// reused here: both contracts persist the same
+/// `Struct(BigInteger(balance))` stack-value encoding, so one type and one
+/// [`Interoperable`] implementation serve both.
+impl_state_interoperable!(crate::native::account_state::AccountState, "AccountState");
 
 /// Non-fungible token state describing an asset, its owner, and its properties.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

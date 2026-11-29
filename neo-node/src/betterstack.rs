@@ -19,10 +19,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Result, bail};
+use neo_primitives::time_provider::unix_millis;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -86,7 +87,7 @@ impl BetterStackStatus {
         self.batches.fetch_add(1, Ordering::Relaxed);
         self.sent_lines.fetch_add(line_count, Ordering::Relaxed);
         self.last_success_unix_ms
-            .store(unix_time_ms(), Ordering::Relaxed);
+            .store(unix_millis(), Ordering::Relaxed);
     }
 
     fn note_error(&self, message: String) {
@@ -333,13 +334,6 @@ async fn send_batch(
         "Better Stack log batch dropped after all send attempts failed"
     );
     batch.clear();
-}
-
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

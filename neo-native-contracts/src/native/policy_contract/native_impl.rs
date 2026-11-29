@@ -14,18 +14,10 @@ use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::impl_native_contract;
 
 impl NativeContract for PolicyContract {
-    impl_native_contract!(hash, "PolicyContract", methods);
+    impl_native_contract!(hash, "PolicyContract", methods, events = event_descriptors);
 
     fn id(&self) -> i32 {
         self.id
-    }
-
-    fn events(
-        &self,
-        settings: &ProtocolSettings,
-        block_height: u32,
-    ) -> Vec<ContractEventDescriptor> {
-        Self::event_descriptors(settings, block_height)
     }
 
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {

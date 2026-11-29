@@ -112,7 +112,7 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
     let store_cache = system.store_cache();
     let snapshot = store_cache.data_cache().clone();
     tracker.reset_batch();
-    tracker.on_persist(system.as_ref(), &block, &snapshot, &executed);
+    tracker.on_persist(&block, &snapshot, &executed);
     tracker.commit().expect("commit tracker batch");
 
     let (_, sent_prefix, received_prefix) = Nep17Tracker::rpc_prefixes();

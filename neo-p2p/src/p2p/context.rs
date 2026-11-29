@@ -91,6 +91,11 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// Returns true when a conflicting transaction hash is tracked.
     fn contains_conflict_hash(&self, hash: &UInt256, signers: &[UInt160]) -> bool;
 
+    /// Returns true when the transaction was refused since the last block was
+    /// persisted. Nothing about it can have changed in between, so it is not
+    /// requested or verified again until then.
+    fn is_recently_rejected(&self, hash: &UInt256) -> bool;
+
     /// Returns the hashes of all relayable mempool transactions.
     fn mempool_transaction_hashes(&self) -> Vec<UInt256>;
 

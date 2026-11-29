@@ -27,7 +27,6 @@ async-trait = { workspace = true }
 # Serialization
 serde = { workspace = true }
 bincode = { workspace = true }
-rand = { workspace = true }
 lru = { workspace = true }
 
 # Security
@@ -40,7 +39,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { workspace = true }
 
 [features]
 default = []

@@ -4,7 +4,7 @@ use super::block_validation::{
 };
 use super::peer_commands::disconnect as disconnect_peer;
 use super::{HEADER_TASK_HASH, TaskManager};
-use crate::p2p::{PeerFault, payloads::Block};
+use crate::p2p::{PeerFault, payloads::block::Block};
 use neo_actors::ActorRef;
 use neo_primitives::{RelayError, UInt256};
 use std::sync::atomic::{AtomicU64, Ordering};

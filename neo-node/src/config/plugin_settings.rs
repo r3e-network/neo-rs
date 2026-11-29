@@ -21,45 +21,17 @@ fn plugins_directory() -> PathBuf {
 }
 
 pub(super) fn config_directory() -> PathBuf {
-    plugins_directory().join("RpcServer")
+    plugin_directory("RpcServer")
 }
 
-fn application_logs_config_path() -> PathBuf {
-    plugins_directory()
-        .join("ApplicationLogs")
-        .join("ApplicationLogs.json")
+/// Data directory of `plugin` below the plugins root.
+fn plugin_directory(plugin: &str) -> PathBuf {
+    plugins_directory().join(plugin)
 }
 
-fn application_logs_directory() -> PathBuf {
-    plugins_directory().join("ApplicationLogs")
-}
-
-fn state_service_config_path() -> PathBuf {
-    plugins_directory()
-        .join("StateService")
-        .join("StateService.json")
-}
-
-fn tokens_tracker_config_path() -> PathBuf {
-    plugins_directory()
-        .join("TokensTracker")
-        .join("TokensTracker.json")
-}
-
-fn tokens_tracker_directory() -> PathBuf {
-    plugins_directory().join("TokensTracker")
-}
-
-fn oracle_service_config_path() -> PathBuf {
-    plugins_directory()
-        .join("OracleService")
-        .join("OracleService.json")
-}
-
-fn dbft_config_path() -> PathBuf {
-    plugins_directory()
-        .join("DBFTPlugin")
-        .join("DBFTPlugin.json")
+/// `<plugin>/<plugin>.json` config file of `plugin`.
+fn plugin_config_path(plugin: &str) -> PathBuf {
+    plugin_directory(plugin).join(format!("{plugin}.json"))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -250,7 +222,7 @@ pub(super) fn load_application_logs_plugin_settings(
     default_network: u32,
 ) -> Result<Option<ApplicationLogsSettings>> {
     let Some(section) = load_plugin_section!(
-        application_logs_config_path(),
+        plugin_config_path("ApplicationLogs"),
         ApplicationLogsPluginSection,
         "ApplicationLogs"
     )?
@@ -271,7 +243,7 @@ pub(super) fn load_state_service_plugin_settings(
     default_network: u32,
 ) -> Result<Option<StateServiceSettings>> {
     let Some(section) = load_plugin_section!(
-        state_service_config_path(),
+        plugin_config_path("StateService"),
         StateServicePluginSection,
         "StateService"
     )?
@@ -293,7 +265,7 @@ pub(super) fn load_tokens_tracker_plugin_settings(
     default_network: u32,
 ) -> Result<Option<TokensTrackerSettings>> {
     let Some(section) = load_plugin_section!(
-        tokens_tracker_config_path(),
+        plugin_config_path("TokensTracker"),
         TokensTrackerPluginSection,
         "TokensTracker"
     )?
@@ -315,7 +287,7 @@ pub(super) fn load_oracle_service_plugin_settings(
     default_network: u32,
 ) -> Result<Option<OracleServiceSettings>> {
     let Some(section) = load_plugin_section!(
-        oracle_service_config_path(),
+        plugin_config_path("OracleService"),
         OracleServicePluginSection,
         "OracleService"
     )?
@@ -338,7 +310,11 @@ pub(super) fn load_oracle_service_plugin_settings(
 }
 
 pub(super) fn load_dbft_plugin_settings(default_network: u32) -> Result<Option<DbftSettings>> {
-    let Some(section) = load_plugin_section!(dbft_config_path(), DbftPluginSection, "DBFTPlugin")?
+    let Some(section) = load_plugin_section!(
+        plugin_config_path("DBFTPlugin"),
+        DbftPluginSection,
+        "DBFTPlugin"
+    )?
     else {
         return Ok(None);
     };
@@ -354,22 +330,22 @@ pub(super) fn load_dbft_plugin_settings(default_network: u32) -> Result<Option<D
     )))
 }
 
-pub fn resolve_application_logs_store_path(settings: &ApplicationLogsSettings) -> PathBuf {
-    let path = PathBuf::from(format_network_path(&settings.path, settings.network));
+/// Resolves a `{0}` network-templated plugin store path against `plugin`'s data directory.
+fn resolve_plugin_store_path(template: &str, network: u32, plugin: &str) -> PathBuf {
+    let path = PathBuf::from(format_network_path(template, network));
     if path.is_absolute() {
         path
     } else {
-        application_logs_directory().join(path)
+        plugin_directory(plugin).join(path)
     }
 }
 
+pub fn resolve_application_logs_store_path(settings: &ApplicationLogsSettings) -> PathBuf {
+    resolve_plugin_store_path(&settings.path, settings.network, "ApplicationLogs")
+}
+
 pub fn resolve_tokens_tracker_store_path(settings: &TokensTrackerSettings) -> PathBuf {
-    let path = PathBuf::from(format_network_path(&settings.db_path, settings.network));
-    if path.is_absolute() {
-        path
-    } else {
-        tokens_tracker_directory().join(path)
-    }
+    resolve_plugin_store_path(&settings.db_path, settings.network, "TokensTracker")
 }
 
 fn format_network_path(template: &str, network: u32) -> String {
@@ -447,7 +423,6 @@ fn build_tokens_tracker_settings(
     settings
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_dbft_settings(
     default_network: u32,
     recovery_logs: Option<String>,
@@ -492,7 +467,6 @@ fn build_dbft_settings(
     settings
 }
 
-#[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
 fn build_oracle_service_settings(
     default_network: u32,
     network: Option<u32>,

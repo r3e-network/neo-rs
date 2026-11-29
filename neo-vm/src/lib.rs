@@ -243,6 +243,7 @@ mod host;
 mod interpreter;
 mod runtime;
 pub mod semantics;
+mod tree_convert;
 mod vm;
 
 // Full public re-export surface (mirrors the vendored crate's `lib.rs`).

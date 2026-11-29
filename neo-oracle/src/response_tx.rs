@@ -19,6 +19,7 @@ use neo_crypto::ECPoint;
 use neo_io::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
+use neo_primitives::consensus::required_signatures;
 use neo_primitives::{OracleResponseCode, UInt160};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::payloads::{
@@ -62,7 +63,7 @@ pub fn create_response_tx(
             "oracle nodes not designated".to_string(),
         ));
     }
-    let m = n - (n - 1) / 3;
+    let m = required_signatures(n);
     let oracle_sign_contract = Contract::create_multi_sig_contract(m, oracle_nodes);
     let oracle_contract_hash = host.oracle_contract_hash();
 

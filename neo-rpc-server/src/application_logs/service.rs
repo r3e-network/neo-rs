@@ -8,7 +8,9 @@ use neo_protocol::execution::Block as ExecutionBlock;
 use neo_rpc_client::serialization::stack_item_json::{
     stack_item_rpc_json, stack_items_rpc_json_per_item,
 };
-use neo_storage::persistence::{PersistenceDataCache, Store, StoreSnapshot};
+use neo_storage::persistence::{
+    PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
+};
 use neo_system::NeoSystem;
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
 use neo_vm::NotifyEventArgs;
@@ -227,20 +229,18 @@ impl ApplicationLogsService {
     /// Writes one batch of accepted records through a single store commit.
     fn write_accepted(&self, records: &[StagedLog]) -> Result<(), String> {
         let mut write = self.store.snapshot();
-        let Some(snapshot) = Arc::get_mut(&mut write) else {
-            return Err("application logs flush failed: snapshot is still shared".to_string());
-        };
         // The records stay owned by the pending set until the commit succeeds, so
         // the bytes are copied into the snapshot instead of being moved.
-        for record in records {
+        with_exclusive_snapshot(&mut write, "application logs flush", |snapshot| {
+            for record in records {
+                snapshot
+                    .put(record.key.clone(), record.value.clone())
+                    .map_err(|err| format!("failed to write staged application log: {err}"))?;
+            }
             snapshot
-                .put(record.key.clone(), record.value.clone())
-                .map_err(|err| format!("failed to write staged application log: {err}"))?;
-        }
-        snapshot
-            .try_commit()
-            .map_err(|err| format!("application logs flush commit failed: {err}"))?;
-        Ok(())
+                .try_commit()
+                .map_err(|err| format!("application logs flush failed: {err}"))
+        })
     }
 
     /// Returns records of a failed commit to the pending set.
@@ -375,39 +375,7 @@ impl ApplicationLogsService {
     /// store when native persist succeeded, so `BREAK` there is that initial
     /// state, not a breakpoint.
     pub fn rewrite_native_persist_break_to_halt(&self) -> Result<u64, String> {
-        use neo_storage::persistence::seek_direction::SeekDirection;
-
-        let prefix = vec![Self::PREFIX_BLOCK];
-        let read = self.store.snapshot();
-        let matched: Vec<(Vec<u8>, Vec<u8>)> = read
-            .find(Some(&prefix), SeekDirection::Forward)
-            .take_while(|(key, _)| key.first().copied() == Some(Self::PREFIX_BLOCK))
-            .collect();
-        drop(read);
-
-        let mut changed = 0u64;
-        let mut write = self.store.snapshot();
-        let Some(snapshot) = Arc::get_mut(&mut write) else {
-            return Err("application logs rewrite failed: snapshot is still shared".to_string());
-        };
-        for (key, raw) in matched {
-            let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
-                continue;
-            };
-            if !promote_native_persist_vmstate(&mut value) {
-                continue;
-            }
-            let bytes = serde_json::to_vec(&value)
-                .map_err(|err| format!("failed to serialize rewritten application log: {err}"))?;
-            snapshot
-                .put(key, bytes)
-                .map_err(|err| format!("failed to rewrite application log: {err}"))?;
-            changed += 1;
-        }
-        snapshot
-            .try_commit()
-            .map_err(|err| format!("application logs rewrite commit failed: {err}"))?;
-        Ok(changed)
+        self.rewrite_stored_logs(&[Self::PREFIX_BLOCK], promote_native_persist_vmstate)
     }
 
     /// Rewrites stored fault exception text so it matches the C# application log.
@@ -416,44 +384,55 @@ impl ApplicationLogsService {
     /// suffix is removed, and a missing-method fault drops the Rust
     /// `System.Contract.Call` wrapper. See `csharp_fault_exception_message`.
     pub fn rewrite_fault_exception_messages(&self) -> Result<u64, String> {
+        self.rewrite_stored_logs(
+            &[Self::PREFIX_BLOCK, Self::PREFIX_TX],
+            normalize_stored_fault_exceptions,
+        )
+    }
+
+    /// Rewrites every stored log under `prefixes` that `rewrite` changes, in
+    /// one store commit; returns how many logs changed.
+    fn rewrite_stored_logs(
+        &self,
+        prefixes: &[u8],
+        rewrite: impl Fn(&mut Value) -> bool,
+    ) -> Result<u64, String> {
         use neo_storage::persistence::seek_direction::SeekDirection;
 
-        let prefixes = [Self::PREFIX_BLOCK, Self::PREFIX_TX];
         let mut matched = Vec::new();
         {
             let read = self.store.snapshot();
-            for prefix in prefixes {
-                let prefix_key = vec![prefix];
+            for &prefix in prefixes {
                 matched.extend(
-                    read.find(Some(&prefix_key), SeekDirection::Forward)
+                    read.find(Some(&vec![prefix]), SeekDirection::Forward)
                         .take_while(|(key, _)| key.first().copied() == Some(prefix)),
                 );
             }
         }
 
-        let mut changed = 0u64;
         let mut write = self.store.snapshot();
-        let Some(snapshot) = Arc::get_mut(&mut write) else {
-            return Err("application logs rewrite failed: snapshot is still shared".to_string());
-        };
-        for (key, raw) in matched {
-            let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
-                continue;
-            };
-            if !normalize_stored_fault_exceptions(&mut value) {
-                continue;
+        with_exclusive_snapshot(&mut write, "application logs rewrite", |snapshot| {
+            let mut changed = 0u64;
+            for (key, raw) in matched {
+                let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                if !rewrite(&mut value) {
+                    continue;
+                }
+                let bytes = serde_json::to_vec(&value).map_err(|err| {
+                    format!("failed to serialize rewritten application log: {err}")
+                })?;
+                snapshot
+                    .put(key, bytes)
+                    .map_err(|err| format!("failed to rewrite application log: {err}"))?;
+                changed += 1;
             }
-            let bytes = serde_json::to_vec(&value)
-                .map_err(|err| format!("failed to serialize rewritten application log: {err}"))?;
             snapshot
-                .put(key, bytes)
-                .map_err(|err| format!("failed to rewrite application log: {err}"))?;
-            changed += 1;
-        }
-        snapshot
-            .try_commit()
-            .map_err(|err| format!("application logs rewrite commit failed: {err}"))?;
-        Ok(changed)
+                .try_commit()
+                .map_err(|err| format!("application logs rewrite failed: {err}"))?;
+            Ok(changed)
+        })
     }
 
     fn commit_batch(&self) -> Result<(), String> {
@@ -469,15 +448,10 @@ impl ApplicationLogsService {
             }
         }
         let mut guard = self.snapshot.lock();
-        let Some(snapshot_arc) = guard.as_mut() else {
-            return Ok(());
-        };
-        let Some(snapshot) = Arc::get_mut(snapshot_arc) else {
-            return Err("application logs commit failed: snapshot is still shared".to_string());
-        };
-        snapshot
-            .try_commit()
-            .map_err(|err| format!("application logs commit failed: {err}"))
+        match guard.as_mut() {
+            Some(snapshot) => commit_snapshot(snapshot, "application logs commit"),
+            None => Ok(()),
+        }
     }
 
     fn handle_panic(&self, payload: Box<dyn Any + Send>, phase: &'static str) {
@@ -535,13 +509,11 @@ impl ApplicationLogsService {
         let Some(snapshot_arc) = guard.as_mut() else {
             return Ok(());
         };
-        let Some(snapshot) = Arc::get_mut(snapshot_arc) else {
-            return Err("application logs write failed: snapshot is still shared".to_string());
-        };
-        snapshot
-            .put(key, bytes)
-            .map_err(|err| format!("failed to write application log to storage: {err}"))?;
-        Ok(())
+        with_exclusive_snapshot(snapshot_arc, "application logs write", |snapshot| {
+            snapshot
+                .put(key, bytes)
+                .map_err(|err| format!("failed to write application log to storage: {err}"))
+        })
     }
 
     fn read_log(&self, prefix: u8, hash: &UInt256) -> Option<Value> {

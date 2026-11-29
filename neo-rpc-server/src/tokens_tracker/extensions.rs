@@ -2,7 +2,6 @@
 //!
 //! Utility functions for serialization size calculation and database queries.
 
-use base64::Engine;
 use neo_io::serializable::helper::get_var_size_bytes;
 use neo_io::{MemoryReader, Serializable};
 use neo_storage::persistence::{SeekDirection, Store};
@@ -22,15 +21,6 @@ pub fn scan_limit(max_results: usize) -> usize {
     max_results
         .saturating_mul(SCAN_LIMIT_MULTIPLIER)
         .max(max_results)
-}
-
-/// Converts a byte slice to a Base64 string (empty slice -> empty string).
-pub fn to_base64(data: &[u8]) -> String {
-    if data.is_empty() {
-        String::new()
-    } else {
-        base64::engine::general_purpose::STANDARD.encode(data)
-    }
 }
 
 /// Returns the Neo var-size contribution of a BigInt.

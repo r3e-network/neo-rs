@@ -1951,16 +1951,18 @@ pub(crate) mod mpt_tests {
         let mut profiled =
             Trie::new_with_node_cache(store.clone(), Some(previous_root), true, None)
                 .with_profile(Arc::clone(&profile));
-        profiled.put(b"alpha", b"updated").unwrap();
-        profiled.put(b"delta", b"four").unwrap();
-        profiled.commit().unwrap();
-        let actual_root = profiled.root_hash();
-
         let mut canonical = Trie::new_with_node_cache(store, Some(previous_root), true, None);
-        canonical.put(b"alpha", b"updated").unwrap();
-        canonical.put(b"delta", b"four").unwrap();
-        canonical.commit().unwrap();
-        assert_eq!(actual_root, canonical.root_hash());
+        // The profile sums wall-clock durations, and one short stage can round
+        // to zero on a coarse clock, so every stage is sampled many times.
+        for round in 0..64 {
+            let (key, value) = (format!("delta-{round}"), format!("value-{round}"));
+            for trie in [&mut profiled, &mut canonical] {
+                trie.put(b"alpha", value.as_bytes()).unwrap();
+                trie.put(key.as_bytes(), value.as_bytes()).unwrap();
+                trie.commit().unwrap();
+            }
+        }
+        assert_eq!(profiled.root_hash(), canonical.root_hash());
 
         let detail = profile.snapshot();
         assert!(!detail.update.is_zero());

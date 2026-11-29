@@ -11,8 +11,8 @@ The console covers node operation end to end:
 
 | Tab | Content |
 |-----|---------|
-| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity with active-role chips, storage backup status with a "back up now" button |
-| Peers | summary tiles (highest/average peer height) plus a sortable, searchable peer table (address, listen port, version, services, height, lag vs local, last seen) |
+| Overview | stat tiles (block/header height, peer lag, peers, mempool, uptime, storage volume, execution mode) with sparklines, live line charts for block/header height, peers and mempool, service chips, node identity with active-role chips, storage backup status with a "back up now" button, store sizes per table with a "measure now" button |
+| Peers | summary tiles (highest/average peer height), a sortable, searchable peer table (address, listen port, version, services, height, lag vs local, last seen) with a `ban` button per row, and a banned-addresses card (add a ban for 1 hour to 30 days, lift a ban) |
 | Configuration | the full node profile as editable typed fields with key search, per-field revert, pending-change tracking, a review-and-apply diff modal, and a raw masked-TOML view |
 | Identity | network identity (name, magic, listen port, seeds) and node data identity (storage, backend, build, profile path) |
 | Node Roles | per-role cards (oracle incl. NeoFS sub-form, consensus, state service, RPC, signer service, AI agent) showing live running state vs profile configuration, with typed forms that write the matching TOML sections |
@@ -157,7 +157,7 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/keys` | token | Wallet backend + account metadata (read-only) |
 | GET | `/api/signers` | token | Signer service report (providers, purposes, principals) |
 | GET | `/api/tee` | token | TEE mode, privacy posture, attestation state |
-| GET | `/api/peers` | token | Connected-peer table: address, listen port, version, services, reported height, last seen (503 when unavailable) |
+| GET | `/api/peers` | token | Connected-peer table: address, listen port, version, services, reported height, last seen; `banned` lists the bans in force (503 when unavailable) |
 | GET | `/api/logs` | token | Bounded tail of the node's log file (last 256 KiB, ≤ 400 entries; 503 when file logging is off) |
 | GET | `/api/metrics` | token | Prometheus text exposition (503 when metrics are off) |
 | GET | `/api/roles` | token | Per-role live state vs profile configuration for the six node roles (oracle incl. NeoFS, consensus incl. `[dbft]` mirror, state service, RPC, signer service, AI agent) |
@@ -165,6 +165,9 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/ai-agent` | token | Diagnostics worker status snapshot, `[diagnostics]` configuration (incl. model provider metadata — never the credential), and a bounded audit-trail tail |
 | GET | `/api/backup` | token | Storage backup job: `state` (`idle`, `running`, `done`, `failed`), target, stores, block heights, elapsed time, error |
 | POST | `/api/backup/start` | token | Copy every open store with a RocksDB checkpoint into `target` (see [Storage backup](#storage-backup)) |
+| GET | `/api/storage` | token | Store sizes: per store the size on disk, entries, key and value bytes, and its tables with entries, bytes and share (see [Store sizes](#store-sizes)) |
+| POST | `/api/storage/measure` | token | Measure every open store; answers the running job |
+| POST | `/api/peers/setban` | token | Ban or unban one IP address (see [Peer bans](#peer-bans)) |
 | POST | `/api/wallet/create` | token | Create a NEP-6 wallet with a freshly generated key (NEP-2 encrypted on write; private key never displayed or logged) |
 | POST | `/api/wallet/open` | token | Open an existing NEP-6 wallet, verify the password, list public account metadata |
 | POST | `/api/wallet/attach` | token | Point `[unlock_wallet]` in the profile at a wallet file (password is never written; see below) |
@@ -173,6 +176,25 @@ Editing goes through a deliberately narrow pipeline:
 | POST | `/api/roles/configure` | token | Write the TOML section for one role (`oracle`, `consensus`, `state_service`, `rpc`, `signer_service`, `ai_agent`) from a whitelisted field set; validated, `.bak` backup, atomic replace, restart required |
 | POST | `/api/telemetry/configure` | token | Write `[telemetry.metrics]` and the non-secret `[telemetry.betterstack]` fields (the source token itself is never written — it stays in the environment variable) |
 | POST | `/api/ai-agent/diagnose` | token | Run one deterministic on-demand diagnosis (consensus snapshot export + stall classification); no model call, no profile write, no restart required |
+
+## Peer bans
+
+The node bans an address by itself when its reputation score falls below the
+threshold (one hour; trusted peers are never banned automatically). An operator
+can do the same by hand, as Bitcoin Core's `setban` and `listbanned`:
+
+- `GET /api/peers` lists the bans in force under `banned`: address, reason,
+  issue time and end time.
+- `POST /api/peers/setban` with `{"ip": "203.0.113.7", "command": "add"}` bans
+  one IP address. `bantime` (seconds, default 86400) sets the term and
+  `reason` (default `banned by operator`) is kept with it. `"command":
+  "remove"` lifts the ban. The answer is the list in force after the change.
+- An added ban takes effect at once: the address's open connections are closed
+  and new ones are refused until the term ends. It applies to trusted peers
+  as well, so unban a seed node after an investigation instead of waiting.
+- With `[p2p] ban_list_path` set, the list is written to that file on a clean
+  shutdown and right after an operator change, and read back before the node
+  connects at the next start (`docs/OPERATIONS.md`).
 
 ## Storage backup
 
@@ -201,6 +223,49 @@ by design: stop the node and run `scripts/restore-backup.sh <backup>`.
 `scripts/backup-rocksdb.sh` wraps the two endpoints for cron jobs, and
 `neo-node --backup-dir <directory>` writes the same layout with the node
 stopped. `docs/OPERATIONS.md` has the runbook.
+
+## Store sizes
+
+RocksDB keeps a store in one column family, so a table is neither a file nor
+a column that could be asked for its size. What tells tables apart is the
+leading key bytes. A measurement therefore streams every live entry of every
+open store once and sums the key and value lengths per group of leading key
+bytes (as `reth db stat`):
+
+- `POST /api/storage/measure` starts a measurement and answers the running
+  job; poll `GET /api/storage` until `state` is `done` or `failed`. The
+  report holds, per store, the size of its directory on disk, the number of
+  entries, the summed key and value bytes, and its tables largest first,
+  each with entries, bytes and share. A second measurement is refused while
+  one is running.
+- It reads every store: seconds on a small node, minutes on a synced one.
+  The scan takes no snapshot and bypasses the block cache, so it pins nothing
+  and the node's working set stays cached. The node keeps writing meanwhile,
+  so the figures are a close estimate and not one point in time.
+- The size on disk and the summed key and value bytes are two views of one
+  store, and either can be the larger: RocksDB adds index, filter and log
+  files, and its compression makes the entries smaller on disk (a synced
+  testnet store: 166 MiB on disk, 178 MiB of entries).
+- Tables are named after what keyed them. In the chain store the ledger's
+  four tables are `LedgerContract.Blocks`, `LedgerContract.Block hashes`,
+  `LedgerContract.Transactions` and `LedgerContract.Current block`, any other
+  table of a native contract is `<contract>.0x<prefix>` (the storage prefix
+  that follows the contract id), the state service's records are
+  `State service.State trie nodes`, `State service.State roots` and so on,
+  and a deployed contract's is `Contract <id> 0x<prefix>`. Every other table
+  shows its key prefix in hex, as do the tables of stores that are not keyed
+  by contract id (such as `ApplicationLogs`).
+- The Overview tab lists the twelve largest tables per store and has a
+  "measure now" button. The report lives in memory and is lost on restart.
+  A node without a RocksDB store answers `failed`.
+- `neo-node --db-stat` prints the chain store's report in the same layout and
+  exits (`docs/OPERATIONS.md`). It starts no node: the store is opened
+  read-only, so the report changes nothing, whatever the profile says about
+  the network. It covers the chain store only, and needs a build with the
+  RocksDB provider (`full` feature). A store that a running node holds can be
+  read this way too, though the figures are then taken while the node writes
+  and a compaction during the scan can make it fail; for a running node, the
+  console's measurement is the better tool.
 
 ## Operator actions
 
@@ -251,6 +316,10 @@ Security invariants for every action:
   deterministic stall classification — no model provider call, no node
   mutation, no restart. The scheduled worker (and any configured model
   provider) is untouched.
+- **Peer bans are explicit and live.** `POST /api/peers/setban` changes the
+  running node at once, unlike the profile actions above: one IP address,
+  one term in seconds, no subnet form and no permanent ban. The action never
+  touches the profile; the ban list file is the only thing it writes.
 
 Typical flow: create (or open) a wallet on the Keys & Wallets tab → "use as
 node wallet" → set `NEO_WALLET_PASSWORD` in the node environment → restart →
@@ -284,17 +353,19 @@ closures, metrics provider). `neo-node/src/admin.rs` is the only adapter:
 The console runs as a `BackgroundTasks` entry ("admin console") and shuts
 down with the node's graceful shutdown sequence.
 
-The eight operator actions are injected as `AdminActions` closures by
+The operator actions are injected as `AdminActions` closures by
 `neo-node/src/admin.rs`: wallet create/open against the protocol settings,
 attach/rotation against the profile path with the shared config validator,
 signer configuration built from the wallet's default key-backed account
 using the canonical encoding and algorithm constants from `neo-wallets`, role
 and telemetry writes against the profile with the same validator, and
-on-demand diagnosis against the live `AiAgentRuntime` handle.
+on-demand diagnosis against the live `AiAgentRuntime` handle, storage backups
+against the `BackupController`, store measurements against the
+`StoreStatController`, and peer bans against the local node's live ban list.
 
 ## Test coverage
 
-- `cargo test -p neo-admin` — 53 tests:
+- `cargo test -p neo-admin` — 56 tests:
   - auth: 401 without/wrong token; brute-force throttling over HTTP (429 +
     `Retry-After` after the grace, the correct token refused inside the
     window) and at the state-machine level (a single-source flood never trips
@@ -315,6 +386,9 @@ on-demand diagnosis against the live `AiAgentRuntime` handle.
   - config view: recursive masking with extended secret names and the
     placeholder refused, permission-preserving atomic writes, type checks,
     null-removal, comment preservation and validator failure;
+  - the store size report and its action: 405 on the wrong method, 503
+    without a source, the measure action needs the token and its answer is
+    not shadowed by the report source;
   - UI guards embedded in the tests: no server data inside inline handlers,
     http(s)-only links.
 - `cargo test -p neo-ai-agent` — 69 tests, including `status()` snapshot

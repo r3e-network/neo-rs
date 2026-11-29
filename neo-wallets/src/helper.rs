@@ -12,17 +12,18 @@
 use crate::key_pair::KeyPair;
 use crate::transfer_output::TransferOutput;
 use crate::wallet::{Wallet, WalletError};
+use neo_crypto::Hex;
 use neo_io::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
 use neo_native_contracts::{
     ContractManagement, GasToken, LedgerContract, NativeContract, PolicyContract,
     composition::default_native_services,
+    contract_management::{ContractVerifyMethod, VerifyMethodError},
 };
 use neo_primitives::base58_check::{self, AddressDecodeError, Base58CheckDecodeError};
 use neo_primitives::{
-    CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, UInt256,
-    Verifiable, WitnessScope,
+    CallFlags, ContractParameterType, TriggerType, UInt160, UInt256, Verifiable, WitnessScope,
 };
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
@@ -34,8 +35,6 @@ use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{OpCode, ScriptBuilder, VmState};
 use num_bigint::{BigInt, Sign};
-use rand::RngCore;
-use rand::rngs::OsRng;
 use std::sync::Arc;
 
 const SIGNATURE_INVOCATION_SCRIPT_LENGTH: usize = 2 + 64;
@@ -64,7 +63,7 @@ impl Helper {
     /// Converts the specified script hash to a Neo address (C# `ToAddress`).
     #[must_use]
     pub fn to_address(script_hash: &UInt160, version: u8) -> String {
-        base58_check::encode_address_payload(version, &script_hash.to_array())
+        script_hash.to_address_with_version(version)
     }
 
     /// Converts the specified Neo address to a script hash (C# `ToScriptHash`).
@@ -74,9 +73,7 @@ impl Helper {
     /// Returns a human readable error when the address is not valid Base58Check,
     /// has an unexpected length, or carries a different address version.
     pub fn to_script_hash(address: &str, version: u8) -> Result<UInt160, String> {
-        let script_hash =
-            base58_check::decode_address_payload(address, version).map_err(map_address_error)?;
-        UInt160::from_bytes(&script_hash).map_err(|e| e.to_string())
+        UInt160::from_address_with_version(address, version).map_err(map_address_error)
     }
 
     /// Creates a signature redeem (verification) script for a public key.
@@ -180,7 +177,6 @@ impl Helper {
     ///
     /// Returns [`WalletError`] when accounts lack funds or the transaction cannot
     /// be assembled / priced.
-    #[allow(clippy::too_many_arguments)]
     pub fn make_transfer_transaction(
         wallet: &dyn Wallet,
         snapshot: &PersistenceDataCache,
@@ -191,20 +187,7 @@ impl Helper {
         persisting_block: Option<&neo_protocol::block::Block>,
         max_gas: i64,
     ) -> Result<Transaction, WalletError> {
-        let accounts: Vec<UInt160> = if let Some(sender) = from {
-            vec![sender]
-        } else {
-            wallet
-                .get_accounts()
-                .into_iter()
-                .filter(|a| !a.is_locked() && a.has_key())
-                .map(|a| a.script_hash())
-                .collect()
-        };
-
-        if accounts.is_empty() {
-            return Err(WalletError::InsufficientFunds);
-        }
+        let accounts = signing_accounts(wallet, from)?;
 
         let mut cosigner_map: std::collections::HashMap<UInt160, Signer> = cosigners
             .map(|list| list.iter().cloned().map(|s| (s.account, s)).collect())
@@ -302,34 +285,14 @@ impl Helper {
             }
         }
 
-        let balances_gas = balances_gas.unwrap_or_else(|| {
-            accounts
-                .iter()
-                .filter_map(|account| {
-                    let gas = GasToken::new().balance_of_snapshot(snapshot, account);
-                    if gas.sign() == Sign::Plus {
-                        Some((*account, gas))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        });
+        let balances_gas =
+            balances_gas.unwrap_or_else(|| positive_gas_balances(snapshot, &accounts));
 
         let mut tx = Transaction::new();
-        tx.set_nonce(OsRng.next_u32());
+        tx.set_nonce(neo_primitives::random::random_u32());
         tx.set_script(script_builder.to_array());
 
-        let ledger = LedgerContract::new();
-        let policy = PolicyContract::new();
-        let current_height = ledger
-            .current_index(snapshot)
-            .map_err(|e| WalletError::Other(e.to_string()))?;
-        let valid_until = current_height
-            + policy
-                .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-                .unwrap_or(settings.max_valid_until_block_increment);
-        tx.set_valid_until_block(valid_until);
+        tx.set_valid_until_block(max_valid_until_block(snapshot, settings)?);
 
         let signers = reorder_signers(
             from.unwrap_or(accounts[0]),
@@ -337,45 +300,18 @@ impl Helper {
         );
         tx.set_signers(signers);
 
-        // Execute script to calculate system fee
-        let script_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
-        let mut engine = ApplicationEngine::new(
-            TriggerType::Application,
-            Some(script_container),
-            Arc::new(snapshot.clone_cache()),
-            persisting_block.cloned(),
-            settings.clone(),
-            max_gas,
-            None,
-            default_native_services(),
-        )
-        .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-        engine
-            .load_script(tx.script().to_vec(), CallFlags::ALL, None)
-            .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-        engine
-            .execute()
-            .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-        if engine.state() == VmState::FAULT {
-            return Err(WalletError::TransactionCreationFailed(
-                "Smart contract execution failed.".to_string(),
-            ));
-        }
-        tx.set_system_fee(engine.fee_consumed());
-
-        let network_fee = Helper::calculate_network_fee_with_wallet(
-            &tx,
+        price_transaction(
+            &mut tx,
+            wallet,
             snapshot,
             settings,
-            Some(wallet),
+            persisting_block,
             max_gas,
-        )
-        .map_err(WalletError::TransactionCreationFailed)?;
-        tx.set_network_fee(network_fee);
+        )?;
 
         // Ensure gas balances can pay for fees
         for (_, gas_balance) in balances_gas {
-            if gas_balance >= BigInt::from(tx.system_fee() + tx.network_fee()) {
+            if covers_fees(&gas_balance, &tx) {
                 return Ok(tx);
             }
         }
@@ -389,7 +325,6 @@ impl Helper {
     ///
     /// Returns [`WalletError`] when accounts lack funds or the transaction cannot
     /// be assembled / priced.
-    #[allow(clippy::too_many_arguments)]
     pub fn make_transaction(
         wallet: &dyn Wallet,
         snapshot: &PersistenceDataCache,
@@ -401,101 +336,141 @@ impl Helper {
         persisting_block: Option<&neo_protocol::block::Block>,
         max_gas: i64,
     ) -> Result<Transaction, WalletError> {
-        let accounts: Vec<UInt160> = if let Some(sender) = sender {
-            vec![sender]
-        } else {
-            wallet
-                .get_accounts()
-                .into_iter()
-                .filter(|a| !a.is_locked() && a.has_key())
-                .map(|a| a.script_hash())
-                .collect()
-        };
-
-        if accounts.is_empty() {
-            return Err(WalletError::InsufficientFunds);
-        }
-
-        let gas = GasToken::new();
-        let balances_gas: Vec<(UInt160, BigInt)> = accounts
-            .iter()
-            .filter_map(|account| {
-                let balance = gas.balance_of_snapshot(snapshot, account);
-                if balance.sign() == Sign::Plus {
-                    Some((*account, balance))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let accounts = signing_accounts(wallet, sender)?;
+        let balances_gas = positive_gas_balances(snapshot, &accounts);
 
         if balances_gas.is_empty() {
             return Err(WalletError::InsufficientFunds);
         }
 
-        let ledger = LedgerContract::new();
-        let policy = PolicyContract::new();
-        let current_height = ledger
-            .current_index(snapshot)
-            .map_err(|e| WalletError::Other(e.to_string()))?;
-        let valid_until = current_height
-            + policy
-                .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-                .unwrap_or(settings.max_valid_until_block_increment);
+        let valid_until = max_valid_until_block(snapshot, settings)?;
 
         let attributes = attributes.unwrap_or(&[]);
         let cosigners = cosigners.unwrap_or(&[]);
 
         for (account, balance) in balances_gas {
             let mut tx = Transaction::new();
-            tx.set_nonce(OsRng.next_u32());
+            tx.set_nonce(neo_primitives::random::random_u32());
             tx.set_script(script.to_vec());
             tx.set_valid_until_block(valid_until);
             tx.set_signers(reorder_signers(account, cosigners.to_vec()));
             tx.set_attributes(attributes.to_vec());
 
-            let script_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
-            let mut engine = ApplicationEngine::new(
-                TriggerType::Application,
-                Some(script_container),
-                Arc::new(snapshot.clone_cache()),
-                persisting_block.cloned(),
-                settings.clone(),
-                max_gas,
-                None,
-                default_native_services(),
-            )
-            .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-            engine
-                .load_script(tx.script().to_vec(), CallFlags::ALL, None)
-                .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-            engine
-                .execute()
-                .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-            if engine.state() == VmState::FAULT {
-                return Err(WalletError::TransactionCreationFailed(
-                    "Smart contract execution failed.".to_string(),
-                ));
-            }
-            tx.set_system_fee(engine.fee_consumed());
-
-            let network_fee = Helper::calculate_network_fee_with_wallet(
-                &tx,
+            price_transaction(
+                &mut tx,
+                wallet,
                 snapshot,
                 settings,
-                Some(wallet),
+                persisting_block,
                 max_gas,
-            )
-            .map_err(WalletError::TransactionCreationFailed)?;
-            tx.set_network_fee(network_fee);
+            )?;
 
-            if balance >= BigInt::from(tx.system_fee() + tx.network_fee()) {
+            if covers_fees(&balance, &tx) {
                 return Ok(tx);
             }
         }
 
         Err(WalletError::InsufficientFunds)
     }
+}
+
+/// Accounts allowed to sign and pay for a new transaction: the explicit sender,
+/// or every unlocked account holding a key (C# `GetSigningAccounts`).
+fn signing_accounts(
+    wallet: &dyn Wallet,
+    sender: Option<UInt160>,
+) -> Result<Vec<UInt160>, WalletError> {
+    let accounts: Vec<UInt160> = if let Some(sender) = sender {
+        vec![sender]
+    } else {
+        wallet
+            .get_accounts()
+            .into_iter()
+            .filter(|a| !a.is_locked() && a.has_key())
+            .map(|a| a.script_hash())
+            .collect()
+    };
+    if accounts.is_empty() {
+        return Err(WalletError::InsufficientFunds);
+    }
+    Ok(accounts)
+}
+
+/// Accounts holding a positive GAS balance, in the given order.
+fn positive_gas_balances(
+    snapshot: &PersistenceDataCache,
+    accounts: &[UInt160],
+) -> Vec<(UInt160, BigInt)> {
+    let gas = GasToken::new();
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let balance = gas.balance_of_snapshot(snapshot, account);
+            (balance.sign() == Sign::Plus).then_some((*account, balance))
+        })
+        .collect()
+}
+
+/// Highest `ValidUntilBlock` a transaction built at the current height may carry.
+fn max_valid_until_block(
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+) -> Result<u32, WalletError> {
+    let current_height = LedgerContract::new()
+        .current_index(snapshot)
+        .map_err(|e| WalletError::Other(e.to_string()))?;
+    Ok(current_height
+        + PolicyContract::new()
+            .get_max_valid_until_block_increment_snapshot(snapshot, settings)
+            .unwrap_or(settings.max_valid_until_block_increment))
+}
+
+/// Runs the transaction script in a fresh engine to measure its system fee and
+/// prices its witnesses, storing both fees on `tx` (C# `Wallet.MakeTransaction`).
+fn price_transaction(
+    tx: &mut Transaction,
+    wallet: &dyn Wallet,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+    persisting_block: Option<&neo_protocol::block::Block>,
+    max_gas: i64,
+) -> Result<(), WalletError> {
+    let creation_failed = |e: String| WalletError::TransactionCreationFailed(e);
+    let script_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(script_container),
+        Arc::new(snapshot.clone_cache()),
+        persisting_block.cloned(),
+        settings.clone(),
+        max_gas,
+        None,
+        default_native_services(),
+    )
+    .map_err(|e| creation_failed(e.to_string()))?;
+    engine
+        .load_script(tx.script().to_vec(), CallFlags::ALL, None)
+        .map_err(|e| creation_failed(e.to_string()))?;
+    engine
+        .execute()
+        .map_err(|e| creation_failed(e.to_string()))?;
+    if engine.state() == VmState::FAULT {
+        return Err(creation_failed(
+            "Smart contract execution failed.".to_string(),
+        ));
+    }
+    tx.set_system_fee(engine.fee_consumed());
+
+    let network_fee =
+        Helper::calculate_network_fee_with_wallet(tx, snapshot, settings, Some(wallet), max_gas)
+            .map_err(WalletError::TransactionCreationFailed)?;
+    tx.set_network_fee(network_fee);
+    Ok(())
+}
+
+/// Whether a GAS balance pays for both fees of the priced transaction.
+fn covers_fees(gas_balance: &BigInt, tx: &Transaction) -> bool {
+    *gas_balance >= BigInt::from(tx.system_fee() + tx.network_fee())
 }
 
 fn calculate_network_fee_impl(
@@ -550,34 +525,26 @@ fn calculate_network_fee_impl(
         let witness_script = witness_script.unwrap_or_default();
 
         if witness_script.is_empty() {
-            let contract = ContractManagement::get_contract_from_snapshot(snapshot, hash)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| {
-                    format!(
-                        "The smart contract or address {} ({}) is not found. If this is your wallet address and you want to sign a transaction with it, make sure you have opened this wallet.",
-                        hash.to_hex_string(),
-                        Helper::to_address(hash, settings.address_version)
-                    )
-                })?;
+            let ContractVerifyMethod { contract, method } = ContractManagement::resolve_verify_method(
+                snapshot,
+                hash,
+            )
+            .map_err(|error| match error {
+                VerifyMethodError::Lookup(error) => error.to_string(),
+                VerifyMethodError::ContractNotFound(hash) => format!(
+                    "The smart contract or address {} ({}) is not found. If this is your wallet address and you want to sign a transaction with it, make sure you have opened this wallet.",
+                    hash.to_hex_string(),
+                    Helper::to_address(&hash, settings.address_version)
+                ),
+                VerifyMethodError::NoVerifyMethod(hash) => {
+                    format!("The smart contract {hash} haven't got verify method")
+                }
+                VerifyMethodError::NotBoolean(_, _) => {
+                    "The verify method doesn't return boolean value.".to_string()
+                }
+            })?;
 
             let contract_hash = contract.hash;
-            let mut abi = contract.manifest.abi.clone();
-            let method = abi
-                .get_method(
-                    ContractBasicMethod::VERIFY,
-                    ContractBasicMethod::VERIFY_P_COUNT,
-                )
-                .ok_or_else(|| {
-                    format!(
-                        "The smart contract {} haven't got verify method",
-                        contract.hash
-                    )
-                })?
-                .clone();
-
-            if method.return_type != ContractParameterType::Boolean {
-                return Err("The verify method doesn't return boolean value.".to_string());
-            }
 
             if !method.parameters.is_empty() && invocation_script.is_none() {
                 let mut builder = ScriptBuilder::new();
@@ -694,7 +661,7 @@ fn calculate_network_fee_impl(
         } else {
             return Err(format!(
                 "Contract-based verification for script hash {} is not yet supported in this build.",
-                hex::encode(hash.to_array())
+                Hex::encode(hash.to_array())
             ));
         }
     }
@@ -789,8 +756,6 @@ pub fn emit_transfer(
     amount: &BigInt,
     data: Option<&dyn std::any::Any>,
 ) -> Result<(), WalletError> {
-    let mut arg_count = 0usize;
-
     if let Some(extra) = data {
         if let Some(bytes) = extra.downcast_ref::<Vec<u8>>() {
             builder.emit_push(bytes);
@@ -802,25 +767,17 @@ pub fn emit_transfer(
     } else {
         builder.emit_opcode(OpCode::PUSHNULL);
     }
-    arg_count += 1;
 
     builder
         .emit_push_bigint(amount.clone())
         .map_err(|e| WalletError::TransactionCreationFailed(e.to_string()))?;
-    arg_count += 1;
 
     builder.emit_push(&to.to_bytes());
-    arg_count += 1;
-
     builder.emit_push(&from.to_bytes());
-    arg_count += 1;
 
-    if arg_count == 0 {
-        builder.emit_opcode(OpCode::NEWARRAY0);
-    } else {
-        builder.emit_push_int(arg_count as i64);
-        builder.emit_opcode(OpCode::PACK);
-    }
+    // Packed argument array: data, amount, to, from.
+    builder.emit_push_int(4);
+    builder.emit_opcode(OpCode::PACK);
 
     builder.emit_push_int(CallFlags::ALL.bits() as i64);
     builder.emit_push("transfer".as_bytes());

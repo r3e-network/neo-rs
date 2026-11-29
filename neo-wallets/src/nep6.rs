@@ -18,6 +18,7 @@ use crate::helper::Helper;
 use crate::key_pair::KeyPair;
 use crate::nep2::ScryptParameters;
 use crate::wallet::{Version, Wallet, WalletError, WalletFactory, WalletResult};
+use neo_crypto::Hex;
 use neo_primitives::{ContractParameterType, UInt160};
 use neo_protocol::ProtocolSettings;
 use serde::{Deserialize, Serialize};
@@ -700,7 +701,7 @@ fn build_account(
 }
 
 fn contract_from_file(file: &Nep6ContractFile) -> WalletResult<Contract> {
-    let script = hex::decode(&file.script)
+    let script = Hex::try_decode(&file.script)
         .map_err(|e| WalletError::Other(format!("bad script hex: {e}")))?;
 
     // Convert NEP-6 parameter names to ContractParameterType
@@ -778,7 +779,7 @@ fn persisted_nep2_key(
 
 fn contract_to_file(contract: &Contract) -> Nep6ContractFile {
     Nep6ContractFile {
-        script: hex::encode(&contract.script),
+        script: Hex::encode(&contract.script),
         parameters: contract
             .parameter_list
             .iter()

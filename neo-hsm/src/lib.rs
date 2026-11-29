@@ -53,10 +53,7 @@ pub use error::{HsmError, HsmResult};
 #[cfg(feature = "hsm")]
 pub use pin::prompt_pin;
 #[cfg(feature = "hsm")]
-pub use runtime::{
-    HsmRuntime, initialize_with_config, initialize_with_config_interactive, print_hsm_status,
-    run_hardware_operation,
-};
+pub use runtime::{HsmRuntime, initialize_with_config, print_hsm_status, run_hardware_operation};
 #[cfg(feature = "hsm")]
 pub use signer::{HsmKeyInfo, HsmSigner};
 #[cfg(feature = "hsm")]

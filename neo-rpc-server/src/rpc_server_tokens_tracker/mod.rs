@@ -2,21 +2,17 @@ use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::internal_error;
 use crate::rpc_server::{RpcHandler, RpcServer};
-use crate::tokens_tracker::{
-    Nep11BalanceKey, Nep11Tracker, Nep17BalanceKey, Nep17Tracker, TokenBalance, find_prefix,
-};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use neo_native_contracts::native::contract_management::ContractManagement;
+use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
+use crate::tokens_tracker::{Nep11BalanceKey, Nep17BalanceKey};
+use neo_crypto::Base64;
 use neo_primitives::CallFlags;
-use neo_primitives::TriggerType;
-use neo_primitives::UInt160;
-use neo_smart_contract::application_engine::{ApplicationEngine, TEST_MODE_GAS};
+use neo_primitives::time_provider::unix_millis;
+use neo_smart_contract::application_engine::TEST_MODE_GAS;
+use neo_vm::ScriptBuilder;
+use neo_vm::StackItem;
 use neo_vm::VmState as VMState;
-use neo_vm::{ScriptBuilder, StackItem};
 use neo_wallets::helper::Helper as WalletHelper;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::sync::Arc;
 
 mod helpers;
 #[cfg(test)]
@@ -27,6 +23,9 @@ use helpers::*;
 pub struct RpcServerTokensTracker;
 
 const NEP11_PROPERTIES: [&str; 4] = ["name", "description", "image", "tokenURI"];
+
+/// Width of the transfer window when no `starttime` is given: seven days.
+const DEFAULT_TRANSFER_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 impl RpcServerTokensTracker {
     pub fn register_handlers() -> Vec<RpcHandler> {
@@ -40,140 +39,54 @@ impl RpcServerTokensTracker {
     }
 
     fn get_nep11_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let service = tracker_service(server)?;
-        if !service.settings().enabled_nep11() {
-            return Err(RpcException::from(RpcError::method_not_found()));
-        }
-
+        let (script_hash, assets) = asset_balances::<Nep11BalanceKey>(server, params, NEP_11)?;
         let address_version = server.system().settings().address_version;
-        let script_hash = parse_address_param(params, 0, "getnep11balances", address_version)?;
 
-        let (balance_prefix, _, _) = Nep11Tracker::rpc_prefixes();
-        let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
-        prefix.push(balance_prefix);
-        prefix.extend_from_slice(&script_hash.to_bytes());
-
-        let max_results = service.settings().max_results as usize;
-        // R-6: bound the scan itself - the contract/metadata lookups below drop
-        // rows, so the raw read must never be unbounded.
-        let balances = find_prefix::<Nep11BalanceKey, TokenBalance>(
-            service.store().as_ref(),
-            &prefix,
-            max_results,
-        )
-        .map_err(internal_error)?;
-
-        let store_cache = server.system().store_cache();
-        let snapshot = Arc::new(store_cache.data_cache().clone());
-
-        let mut grouped: HashMap<UInt160, Vec<(String, TokenBalance)>> = HashMap::new();
-        let mut count = 0usize;
-
-        for (key, value) in balances {
-            if count >= max_results {
-                break;
-            }
-            let Some(_) = ContractManagement::get_contract_from_snapshot(
-                snapshot.as_ref(),
-                &key.asset_script_hash,
-            )
-            .map_err(|err| internal_error(err.to_string()))?
-            else {
-                continue;
-            };
-
-            grouped
-                .entry(key.asset_script_hash)
-                .or_default()
-                .push((hex::encode(&key.token), value));
-            count += 1;
-        }
-
-        let mut results = Vec::new();
-        for (asset, tokens) in grouped {
-            let Some(contract) =
-                ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &asset)
-                    .map_err(|err| internal_error(err.to_string()))?
-            else {
-                continue;
-            };
-
-            let Some((symbol, decimals)) =
-                query_asset_metadata(snapshot.as_ref(), server.system().settings(), &asset)
-            else {
-                continue;
-            };
-
-            let token_entries = tokens
-                .into_iter()
-                .map(|(token_id, balance)| {
-                    json!({
-                        "tokenid": token_id,
-                        "amount": balance.balance.to_string(),
-                        "lastupdatedblock": balance.last_updated_block,
-                    })
-                })
-                .collect::<Vec<_>>();
-
-            results.push(json!({
-                "assethash": asset.to_string(),
-                "name": contract.manifest.name,
-                "symbol": symbol,
-                "decimals": decimals.to_string(),
-                "tokens": token_entries,
-            }));
-        }
+        let balance = assets
+            .into_iter()
+            .map(|asset| {
+                let mut row = asset.head;
+                row.insert(
+                    "tokens".to_string(),
+                    Value::Array(asset.entries.into_iter().map(Value::Object).collect()),
+                );
+                Value::Object(row)
+            })
+            .collect::<Vec<_>>();
 
         Ok(json!({
             "address": WalletHelper::to_address(&script_hash, address_version),
-            "balance": results,
+            "balance": balance,
         }))
     }
 
     fn get_nep11_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let service = tracker_service(server)?;
-        if !service.settings().enabled_nep11() || !service.settings().track_history {
-            return Err(RpcException::from(RpcError::method_not_found()));
-        }
+        get_transfers(server, params, NEP_11)
+    }
 
+    fn get_nep17_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        let (script_hash, assets) = asset_balances::<Nep17BalanceKey>(server, params, NEP_17)?;
         let address_version = server.system().settings().address_version;
-        let script_hash = parse_address_param(params, 0, "getnep11transfers", address_version)?;
 
-        let now_ms = current_time_millis();
-        let start = parse_optional_u64_field(params.get(1))?
-            .unwrap_or_else(|| now_ms.saturating_sub(7 * 24 * 60 * 60 * 1000));
-        let end = parse_optional_u64_field(params.get(2))?.unwrap_or(now_ms);
-        if end < start {
-            return Err(RpcException::from(RpcError::invalid_params()));
-        }
-
-        let (_, sent_prefix, received_prefix) = Nep11Tracker::rpc_prefixes();
-        let max_results = service.settings().max_results as usize;
-
-        let sent = collect_nep11_transfers(
-            service.store().as_ref(),
-            sent_prefix,
-            &script_hash,
-            start,
-            end,
-            address_version,
-            max_results,
-        )?;
-        let received = collect_nep11_transfers(
-            service.store().as_ref(),
-            received_prefix,
-            &script_hash,
-            start,
-            end,
-            address_version,
-            max_results,
-        )?;
+        let balance = assets
+            .into_iter()
+            .map(|mut asset| {
+                let mut row = asset.head;
+                if let [entry] = asset.entries.as_mut_slice() {
+                    row.append(entry);
+                }
+                Value::Object(row)
+            })
+            .collect::<Vec<_>>();
 
         Ok(json!({
             "address": WalletHelper::to_address(&script_hash, address_version),
-            "sent": sent,
-            "received": received,
+            "balance": balance,
         }))
+    }
+
+    fn get_nep17_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        get_transfers(server, params, NEP_17)
     }
 
     fn get_nep11_properties(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
@@ -196,24 +109,16 @@ impl RpcServerTokensTracker {
         )?;
 
         let store_cache = server.system().store_cache();
-        let snapshot = Arc::new(store_cache.data_cache().clone());
-        let mut engine = ApplicationEngine::new(
-            TriggerType::Application,
+        let snapshot = store_cache.data_cache().clone();
+        let engine = TrackerBase::run_script(
+            &snapshot,
             None,
-            snapshot,
-            None,
-            server.system().settings().clone(),
+            server.system().settings(),
             TEST_MODE_GAS,
-            None,
-            neo_native_contracts::native::composition::default_native_services(),
+            &script.to_array(),
+            Some(script_hash),
         )
-        .map_err(|err| internal_error(err.to_string()))?;
-        engine
-            .load_script(script.to_array(), CallFlags::ALL, Some(script_hash))
-            .map_err(|err| internal_error(err.to_string()))?;
-        engine
-            .execute()
-            .map_err(|err| internal_error(err.to_string()))?;
+        .map_err(internal_error)?;
 
         if engine.state() != VMState::HALT {
             return Ok(Value::Object(Map::new()));
@@ -260,122 +165,68 @@ impl RpcServerTokensTracker {
                 let value_bytes = value
                     .as_bytes()
                     .map_err(|err| internal_error(err.to_string()))?;
-                let encoded = BASE64_STANDARD.encode(value_bytes);
+                let encoded = Base64::encode(value_bytes);
                 result.insert(key_text, Value::String(encoded));
             }
         }
 
         Ok(Value::Object(result))
     }
+}
 
-    fn get_nep17_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let service = tracker_service(server)?;
-        if !service.settings().enabled_nep17() {
-            return Err(RpcException::from(RpcError::method_not_found()));
-        }
-
-        let address_version = server.system().settings().address_version;
-        let script_hash = parse_address_param(params, 0, "getnep17balances", address_version)?;
-
-        let (balance_prefix, _, _) = Nep17Tracker::rpc_prefixes();
-        let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
-        prefix.push(balance_prefix);
-        prefix.extend_from_slice(&script_hash.to_bytes());
-
-        let max_results = service.settings().max_results as usize;
-        // R-6: bound the scan itself - the contract/metadata lookups below drop
-        // rows, so the raw read must never be unbounded.
-        let balances = find_prefix::<Nep17BalanceKey, TokenBalance>(
-            service.store().as_ref(),
-            &prefix,
-            max_results,
-        )
-        .map_err(internal_error)?;
-
-        let store_cache = server.system().store_cache();
-        let snapshot = Arc::new(store_cache.data_cache().clone());
-        let mut results = Vec::new();
-
-        for (key, value) in balances {
-            if results.len() >= max_results {
-                break;
-            }
-            let Some(contract) = ContractManagement::get_contract_from_snapshot(
-                snapshot.as_ref(),
-                &key.asset_script_hash,
-            )
-            .map_err(|err| internal_error(err.to_string()))?
-            else {
-                continue;
-            };
-
-            let Some((symbol, decimals)) = query_asset_metadata(
-                snapshot.as_ref(),
-                server.system().settings(),
-                &key.asset_script_hash,
-            ) else {
-                continue;
-            };
-
-            results.push(json!({
-                "assethash": key.asset_script_hash.to_string(),
-                "name": contract.manifest.name,
-                "symbol": symbol,
-                "decimals": decimals.to_string(),
-                "amount": value.balance.to_string(),
-                "lastupdatedblock": value.last_updated_block,
-            }));
-        }
-
-        Ok(json!({
-            "address": WalletHelper::to_address(&script_hash, address_version),
-            "balance": results,
-        }))
+/// `getnep11transfers` and `getnep17transfers`: the newest transfers of an
+/// account within a timestamp window, per direction.
+fn get_transfers(
+    server: &RpcServer,
+    params: &[Value],
+    standard: TokenStandard,
+) -> Result<Value, RpcException> {
+    let service = tracker_service(server)?;
+    if !(standard.enabled)(service.settings()) || !service.settings().track_history {
+        return Err(RpcException::from(RpcError::method_not_found()));
     }
 
-    fn get_nep17_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
-        let service = tracker_service(server)?;
-        if !service.settings().enabled_nep17() || !service.settings().track_history {
-            return Err(RpcException::from(RpcError::method_not_found()));
-        }
+    let address_version = server.system().settings().address_version;
+    let script_hash = parse_address_param(
+        params,
+        0,
+        &format!("{}transfers", standard.family),
+        address_version,
+    )?;
 
-        let address_version = server.system().settings().address_version;
-        let script_hash = parse_address_param(params, 0, "getnep17transfers", address_version)?;
-
-        let now_ms = current_time_millis();
-        let start = parse_optional_u64_field(params.get(1))?
-            .unwrap_or_else(|| now_ms.saturating_sub(7 * 24 * 60 * 60 * 1000));
-        let end = parse_optional_u64_field(params.get(2))?.unwrap_or(now_ms);
-        if end < start {
-            return Err(RpcException::from(RpcError::invalid_params()));
-        }
-
-        let (_, sent_prefix, received_prefix) = Nep17Tracker::rpc_prefixes();
-        let max_results = service.settings().max_results as usize;
-
-        let sent = collect_transfers(
-            service.store().as_ref(),
-            sent_prefix,
-            &script_hash,
-            start,
-            end,
-            address_version,
-            max_results,
-        )?;
-        let received = collect_transfers(
-            service.store().as_ref(),
-            received_prefix,
-            &script_hash,
-            start,
-            end,
-            address_version,
-            max_results,
-        )?;
-
-        Ok(json!({
-            "address": WalletHelper::to_address(&script_hash, address_version),
-            "sent": sent,
-            "received": received,
-        }))
+    let now_ms = unix_millis();
+    let start = parse_optional_u64_field(params.get(1))?
+        .unwrap_or_else(|| now_ms.saturating_sub(DEFAULT_TRANSFER_WINDOW_MS));
+    let end = parse_optional_u64_field(params.get(2))?.unwrap_or(now_ms);
+    if end < start {
+        return Err(RpcException::from(RpcError::invalid_params()));
     }
+
+    let (_, sent_prefix, received_prefix) = (standard.prefixes)();
+    let max_results = service.settings().max_results as usize;
+    let store = service.store();
+    let sent = (standard.transfers)(
+        store.as_ref(),
+        sent_prefix,
+        &script_hash,
+        start,
+        end,
+        address_version,
+        max_results,
+    )?;
+    let received = (standard.transfers)(
+        store.as_ref(),
+        received_prefix,
+        &script_hash,
+        start,
+        end,
+        address_version,
+        max_results,
+    )?;
+
+    Ok(json!({
+        "address": WalletHelper::to_address(&script_hash, address_version),
+        "sent": sent,
+        "received": received,
+    }))
 }

@@ -4,7 +4,10 @@ use crate::config::{SignerProviderKind, SignerServiceSection};
 use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use neo_crypto::Hex;
 use neo_primitives::UInt160;
+#[cfg(test)]
+use neo_primitives::time_provider::unix_millis;
 use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_wallets::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AuthenticatedContext, AuthorizedSignRequest, DefaultSignerService,
@@ -33,6 +36,9 @@ pub(crate) const NODE_SIGNING_TENANT: &str = "neo-node";
 pub(crate) struct ActiveSignerBackend {
     pub(crate) kind: SignerProviderKind,
     pub(crate) security_level: SecurityLevel,
+    /// The wallet's enclave verified its hardware evidence at startup; a
+    /// simulated or debug enclave reports `false`.
+    pub(crate) hardware_attested: bool,
 }
 
 /// Shared signer service and immutable entry-point configuration.
@@ -124,18 +130,7 @@ impl WalletSignerProvider {
     ) -> Result<Self> {
         let mut keys = BTreeMap::new();
         for key in &provider.keys {
-            let account = UInt160::from_str(&key.account).with_context(|| {
-                format!(
-                    "signer provider '{}' key '{}' has invalid account",
-                    provider.id, key.key_id
-                )
-            })?;
-            let public_key = hex::decode(&key.public_key_hex).with_context(|| {
-                format!(
-                    "signer provider '{}' key '{}' has invalid public key",
-                    provider.id, key.key_id
-                )
-            })?;
+            let (account, public_key) = parse_provider_key(provider, key)?;
             keys.insert(
                 KeyRef::new(&provider.id, &key.key_id, key.version),
                 (account, public_key),
@@ -257,6 +252,27 @@ impl SignerProvider for WalletSignerProvider {
     }
 }
 
+/// Decodes one configured provider key — the account hash and the compressed
+/// public key — with the shared context messages on either failure.
+fn parse_provider_key(
+    provider: &crate::config::SignerProviderSection,
+    key: &crate::config::SignerKeySection,
+) -> Result<(UInt160, Vec<u8>)> {
+    let account = UInt160::from_str(&key.account).with_context(|| {
+        format!(
+            "signer provider '{}' key '{}' has invalid account",
+            provider.id, key.key_id
+        )
+    })?;
+    let public_key = Hex::decode(&key.public_key_hex).with_context(|| {
+        format!(
+            "signer provider '{}' key '{}' has invalid public key",
+            provider.id, key.key_id
+        )
+    })?;
+    Ok((account, public_key))
+}
+
 pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<()> {
     // Also exercised by the admin console before persisting a generated
     // `[signer_service]` section, so the profile cannot become unbootable.
@@ -297,18 +313,7 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
             );
         }
         for key in &provider.keys {
-            UInt160::from_str(&key.account).with_context(|| {
-                format!(
-                    "signer provider '{}' key '{}' has invalid account",
-                    provider.id, key.key_id
-                )
-            })?;
-            let public_key = hex::decode(&key.public_key_hex).with_context(|| {
-                format!(
-                    "signer provider '{}' key '{}' has invalid public key",
-                    provider.id, key.key_id
-                )
-            })?;
+            let (_, public_key) = parse_provider_key(provider, key)?;
             if key.key_id.trim().is_empty()
                 || key.version == 0
                 || key.purposes.is_empty()
@@ -346,6 +351,48 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
     Ok(())
 }
 
+/// Binds `provider` to the loaded local wallet. The caller has already
+/// matched its kind and security level against the active backend.
+fn local_wallet_provider(
+    wallet: Option<&Arc<dyn Wallet>>,
+    provider: &crate::config::SignerProviderSection,
+) -> Result<Arc<dyn SignerProvider>> {
+    Ok(Arc::new(WalletSignerProvider::new(
+        Arc::clone(wallet.context("local wallet is missing")?),
+        provider,
+    )?))
+}
+
+/// Admits a `hardware_tee` provider only against the enclave wallet of a
+/// hardware-attested TEE runtime that itself carries the `hardware_tee`
+/// level. Any other backend is a refused substitution, never a downgrade.
+fn require_hardware_tee_backend(
+    active_backend: Option<ActiveSignerBackend>,
+    provider: &crate::config::SignerProviderSection,
+) -> Result<()> {
+    let attested = active_backend.is_some_and(|backend| {
+        backend.kind == SignerProviderKind::HardwareTee
+            && backend.hardware_attested
+            && provider.security_level == Some(SecurityLevel::HardwareTee)
+    });
+    if attested {
+        return Ok(());
+    }
+    match active_backend {
+        Some(backend) => bail!(
+            "signer provider '{}' is a hardware_tee provider declaring {:?}, but the active wallet is {:?}/{:?}; refusing to substitute an HSM or software signer",
+            provider.id,
+            provider.security_level,
+            backend.kind,
+            backend.security_level
+        ),
+        None => bail!(
+            "signer provider '{}' requests a locally attested hardware TEE, but no attested local TEE provider is available; refusing to substitute an HSM or software signer",
+            provider.id
+        ),
+    }
+}
+
 pub(crate) fn initialize_signer_service(
     config: Option<&SignerServiceSection>,
     network: u32,
@@ -366,12 +413,18 @@ pub(crate) fn initialize_signer_service(
         .copied()
         .find(|provider| provider.default)
         .context("validated signer configuration has no default provider")?;
+    // Checked before the wallet resolves so a missing TEE is reported as
+    // such instead of as a missing wallet.
+    for provider in &enabled {
+        if provider.kind == SignerProviderKind::HardwareTee {
+            require_hardware_tee_backend(active_backend, provider)?;
+        }
+    }
+    // A `hardware_tee` provider signs through the enclave wallet as well.
     let has_local = enabled.iter().any(|provider| {
         !matches!(
             provider.kind,
-            SignerProviderKind::Remote
-                | SignerProviderKind::RemoteTee
-                | SignerProviderKind::HardwareTee
+            SignerProviderKind::Remote | SignerProviderKind::RemoteTee
         )
     });
     let wallet = if has_local {
@@ -417,10 +470,8 @@ pub(crate) fn initialize_signer_service(
                 )?)
             }
             SignerProviderKind::HardwareTee => {
-                bail!(
-                    "signer provider '{}' requests a locally attested hardware TEE, but no attested local TEE provider is available; refusing to substitute an HSM or software signer",
-                    provider.id
-                );
+                // Admitted against the attested enclave wallet above.
+                local_wallet_provider(wallet.as_ref(), provider)?
             }
             _ => {
                 let active_backend = active_backend
@@ -437,10 +488,7 @@ pub(crate) fn initialize_signer_service(
                         active_backend.security_level
                     );
                 }
-                Arc::new(WalletSignerProvider::new(
-                    Arc::clone(wallet.as_ref().context("local wallet is missing")?),
-                    provider,
-                )?)
+                local_wallet_provider(wallet.as_ref(), provider)?
             }
         };
         registry
@@ -451,7 +499,7 @@ pub(crate) fn initialize_signer_service(
     let mut key_bindings = Vec::new();
     for provider in &enabled {
         for key in &provider.keys {
-            let public_key = hex::decode(&key.public_key_hex)?;
+            let public_key = Hex::decode(&key.public_key_hex)?;
             let key_ref = KeyRef::new(&provider.id, &key.key_id, key.version);
             for purpose in &key.purposes {
                 key_bindings.push(SigningKeyBinding {
@@ -588,7 +636,7 @@ mod tests {
             keys: vec![SignerKeySection {
                 key_id: "transaction-key".to_string(),
                 version: 2,
-                public_key_hex: hex::encode(public_key),
+                public_key_hex: Hex::encode(public_key),
                 account: account.to_string(),
                 purposes: vec![SignPurpose::Transaction],
             }],
@@ -616,11 +664,9 @@ mod tests {
                 fields: BTreeMap::new(),
             },
             policy_version: "policy-v1".to_string(),
-            deadline_unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64
-                + 60_000,
+            deadline_unix_ms: i64::try_from(unix_millis())
+                .unwrap_or(i64::MAX)
+                .saturating_add(60_000),
             idempotency: IdempotencyInfo {
                 schema_version: SIGNING_SCHEMA_VERSION,
                 key: "startup-transaction-idempotency".to_string(),
@@ -633,8 +679,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn local_wallet_runtime_signs_through_policy_and_durable_store() {
+    /// A wallet-backed signer runtime whose single provider is `kind` at
+    /// `security_level`, bound to the same `ActiveSignerBackend` startup would
+    /// select. The directory is kept alive for as long as the store is open.
+    struct WalletRuntime {
+        _directory: tempfile::TempDir,
+        runtime: Arc<NodeSignerRuntime>,
+        public_key: Vec<u8>,
+        account_hash: String,
+    }
+
+    fn wallet_runtime(
+        kind: SignerProviderKind,
+        security_level: SecurityLevel,
+        hardware_attested: bool,
+    ) -> WalletRuntime {
         let settings = Arc::new(ProtocolSettings::mainnet());
         let wallet = Arc::new(Nep6Wallet::create(
             Some("startup".to_string()),
@@ -653,27 +712,39 @@ mod tests {
         let provider = NodeWalletProvider::new();
         provider.set_wallet(Some(wallet));
         let directory = tempfile::tempdir().expect("tempdir");
-        let state_path = directory.path().join("signing.journal");
-        let config = service_section(
-            provider_section(&public_key, &account_hash),
-            &state_path.to_string_lossy(),
+        let mut section = provider_section(&public_key, &account_hash);
+        section.kind = kind;
+        section.security_level = Some(security_level);
+        let mut config = service_section(
+            section,
+            &directory.path().join("signing.journal").to_string_lossy(),
         );
+        config.required_security_level = Some(security_level);
         let runtime = initialize_signer_service(
             Some(&config),
             860_833_102,
             Some(&Arc::new(provider)),
             Some(ActiveSignerBackend {
-                kind: SignerProviderKind::Nep6,
-                security_level: SecurityLevel::Software,
+                kind,
+                security_level,
+                hardware_attested,
             }),
         )
         .expect("initialize")
         .expect("runtime");
-        let client = runtime
+        WalletRuntime {
+            _directory: directory,
+            runtime,
+            public_key,
+            account_hash,
+        }
+    }
+
+    async fn assert_signs_through_policy(runtime: &NodeSignerRuntime, key: &WalletRuntime) {
+        let response = runtime
             .trusted_client(RPC_SIGNING_PRINCIPAL, "node-local-test", "sign:transaction")
-            .expect("trusted client");
-        let response = client
-            .sign(signing_request(&account_hash))
+            .expect("trusted client")
+            .sign(signing_request(&key.account_hash))
             .await
             .expect("authorized signature");
         assert_eq!(response.signature.len(), 64);
@@ -685,10 +756,26 @@ mod tests {
                     .as_slice()
                     .try_into()
                     .expect("64-byte signature"),
-                &public_key,
+                &key.public_key,
             )
             .expect("verification")
         );
+    }
+
+    #[tokio::test]
+    async fn local_wallet_runtime_signs_through_policy_and_durable_store() {
+        let key = wallet_runtime(SignerProviderKind::Nep6, SecurityLevel::Software, false);
+        assert_signs_through_policy(&key.runtime, &key).await;
+    }
+
+    #[tokio::test]
+    async fn hardware_tee_signs_through_the_wallet_when_the_tee_is_attested() {
+        let key = wallet_runtime(
+            SignerProviderKind::HardwareTee,
+            SecurityLevel::HardwareTee,
+            true,
+        );
+        assert_signs_through_policy(&key.runtime, &key).await;
     }
 
     #[test]
@@ -703,9 +790,44 @@ mod tests {
         );
         config.required_purposes.clear();
         config.required_security_level = None;
-        let error = initialize_signer_service(Some(&config), 860_833_102, None, None)
-            .expect_err("unavailable attested hardware must fail");
-        assert!(error.to_string().contains("refusing to substitute"));
+        let refused = |config: &SignerServiceSection, backend: Option<ActiveSignerBackend>| {
+            initialize_signer_service(Some(config), 860_833_102, None, backend)
+                .expect_err("unavailable attested hardware must fail")
+                .to_string()
+        };
+        let host_sealed = ActiveSignerBackend {
+            kind: SignerProviderKind::HostSealedTee,
+            security_level: SecurityLevel::HostSealed,
+            hardware_attested: false,
+        };
+        let unattested = ActiveSignerBackend {
+            kind: SignerProviderKind::HardwareTee,
+            security_level: SecurityLevel::HardwareTee,
+            hardware_attested: false,
+        };
+        let software = ActiveSignerBackend {
+            kind: SignerProviderKind::Nep6,
+            security_level: SecurityLevel::Software,
+            hardware_attested: false,
+        };
+        for backend in [None, Some(host_sealed), Some(unattested), Some(software)] {
+            let error = refused(&config, backend);
+            assert!(error.contains("refusing to substitute"), "{error}");
+        }
+
+        // An attested enclave still refuses a provider that declares a lower
+        // level than the boundary it would actually run in.
+        config.providers[0].security_level = Some(SecurityLevel::HostSealed);
+        config.required_security_level = Some(SecurityLevel::HostSealed);
+        let error = refused(
+            &config,
+            Some(ActiveSignerBackend {
+                kind: SignerProviderKind::HardwareTee,
+                security_level: SecurityLevel::HardwareTee,
+                hardware_attested: true,
+            }),
+        );
+        assert!(error.contains("refusing to substitute"), "{error}");
     }
 
     #[test]

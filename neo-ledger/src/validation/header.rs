@@ -1,13 +1,9 @@
 use super::header_cache::HeaderCache;
 use super::resolver::LedgerWitnessHashResolver;
 use super::rules::{BlockValidationError, validate_primary_index, validate_timestamp_progression};
-use neo_native_contracts::{
-    ContractManagement, LedgerContract, composition::standard_native_services,
-};
-use neo_primitives::{
-    CallFlags, ContractBasicMethod, ContractParameterType, TriggerType, UInt160, UInt256,
-    Verifiable,
-};
+use super::witness::load_contract_verification;
+use neo_native_contracts::{LedgerContract, composition::standard_native_services};
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::Header;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
@@ -154,32 +150,8 @@ pub fn verify_header_witness_against_hash(
     };
     let verification_script = witness.verification_script().to_vec();
     if verification_script.is_empty() {
-        let Ok(Some(contract)) =
-            ContractManagement::get_contract_from_snapshot(snapshot, script_hash)
-        else {
-            debug!(target: "neo", %script_hash, "contract not found for verification");
-            return false;
-        };
-        let mut abi = contract.manifest.abi.clone();
-        let method = match abi.get_method(
-            ContractBasicMethod::VERIFY,
-            ContractBasicMethod::VERIFY_P_COUNT,
-        ) {
-            Some(descriptor) => descriptor.clone(),
-            None => {
-                debug!(target: "neo", %script_hash, "verify method not found in contract ABI");
-                return false;
-            }
-        };
-        if method.return_type != ContractParameterType::Boolean {
-            debug!(target: "neo", %script_hash, return_type = ?method.return_type, "verify method return type is not boolean");
-            return false;
-        }
-        if engine
-            .load_contract_method(contract, method, CallFlags::READ_ONLY)
-            .is_err()
-        {
-            debug!(target: "neo", %script_hash, "failed to load contract verification method");
+        if let Err(error) = load_contract_verification(&mut engine, snapshot, script_hash) {
+            debug!(target: "neo", %script_hash, error = %error, "contract verification could not be loaded");
             return false;
         }
     } else {

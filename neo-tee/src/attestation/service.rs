@@ -1,13 +1,12 @@
 //! Attestation service for generating and verifying reports
 
-#[allow(unused_imports)]
 use crate::attestation::report::ReportType;
 use crate::attestation::report::{
     AttestationReport, Quote, QuoteValidationOptions, QuoteValidationResult,
 };
 use crate::enclave::TeeEnclave;
 use crate::error::{TeeError, TeeResult};
-use sha2::{Digest, Sha256};
+use neo_crypto::Sha256Hasher;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};

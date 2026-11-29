@@ -10,8 +10,8 @@ use super::*;
 mod tests {
     use super::*;
     use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
-    use crate::p2p::{DEFAULT_REPUTATION_THRESHOLD, PeerFault};
-    use std::net::SocketAddr;
+    use crate::p2p::{BanEntry, DEFAULT_REPUTATION_THRESHOLD, PeerFault};
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -199,6 +199,33 @@ mod tests {
         );
         assert!(node.unban_peer(&ip));
         assert!(node.validate_inbound_connection(&remote).is_ok());
+    }
+
+    #[test]
+    fn bans_read_back_after_a_restart_are_enforced_and_listed() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let running: IpAddr = "198.51.100.12".parse().unwrap();
+        let lapsed: IpAddr = "198.51.100.13".parse().unwrap();
+        let remote: SocketAddr = "198.51.100.12:20333".parse().unwrap();
+
+        node.ban_peer(running, Duration::from_secs(60), "operator");
+        let written = node.banned_entries();
+        node.unban_peer(&running);
+        assert!(node.banned_entries().is_empty());
+
+        let mut read_back = written;
+        read_back.push(BanEntry::new(lapsed, Duration::ZERO, "lapsed"));
+        node.restore_bans(read_back);
+
+        assert_eq!(
+            node.validate_inbound_connection(&remote),
+            Err("peer is banned")
+        );
+        let banned = node.banned_entries();
+        assert_eq!(banned.len(), 1);
+        assert_eq!(banned[0].ip, running);
+        assert_eq!(banned[0].reason, "operator");
     }
 
     #[test]

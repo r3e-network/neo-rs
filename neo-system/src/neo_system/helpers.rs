@@ -19,7 +19,6 @@ use super::NeoSystem;
 ///
 /// This function broadcasts the NodeStarted event. The plugin system
 /// has been removed and replaced with simple event logging.
-#[allow(unused_variables)]
 pub(crate) fn initialise_plugins(system: &Arc<NeoSystem>) -> CoreResult<()> {
     info!(target: "neo", "Node starting, broadcasting NodeStarted event");
     broadcast_plugin_event(&PluginEvent::NodeStarted {

@@ -396,67 +396,26 @@ impl BaseNativeContract {
 ///   Generates everything except `invoke()`, for contracts whose dispatch does
 ///   not follow the `self.invoke_method(engine, method, args)` convention and
 ///   therefore keeps a hand-written `invoke()`.
+///
+/// Any form may end with `, events = descriptor_fn` to forward the trait's
+/// `events()` to `Self::descriptor_fn(settings, block_height)`.
 #[macro_export]
 macro_rules! impl_native_contract {
-    // Arm 1: hash is a struct field (ident) — generates `self.$hash_field`
-    ($hash_field:ident, $name:expr_2021, $methods_field:ident) => {
+    // Shared `hash` body reading a struct field — the macro is expanded
+    // inside an impl block, so binder and use live in the same expansion.
+    (@hash_field $hash_field:ident) => {
         fn hash(&self) -> ::neo_primitives::UInt160 {
             self.$hash_field
         }
-
-        fn name(&self) -> &str {
-            $name
-        }
-
-        fn methods(&self) -> &[$crate::application_engine::NativeMethod] {
-            &self.$methods_field
-        }
-
-        fn invoke(
-            &self,
-            engine: &mut $crate::application_engine::ApplicationEngine,
-            method: &str,
-            args: &[::std::vec::Vec<u8>],
-        ) -> $crate::error::CoreResult<::std::vec::Vec<u8>> {
-            self.invoke_method(engine, method, args)
-        }
-
-        fn as_any(&self) -> &dyn ::std::any::Any {
-            self
-        }
     };
-    // Arm 2: metadata only (hash is a struct field), hand-written `invoke`
-    (metadata_only: $hash_field:ident, $name:expr_2021, $methods_field:ident) => {
-        fn hash(&self) -> ::neo_primitives::UInt160 {
-            self.$hash_field
-        }
-
-        fn name(&self) -> &str {
-            $name
-        }
-
-        fn methods(&self) -> &[$crate::application_engine::NativeMethod] {
-            &self.$methods_field
-        }
-
-        fn as_any(&self) -> &dyn ::std::any::Any {
-            self
-        }
-    };
-    // Arm 3: hash is an arbitrary expression
-    ($hash:expr_2021, $name:expr_2021, $methods_field:ident) => {
+    // ...and for an arbitrary hash expression.
+    (@hash_expr $hash:expr_2021) => {
         fn hash(&self) -> ::neo_primitives::UInt160 {
             $hash
         }
-
-        fn name(&self) -> &str {
-            $name
-        }
-
-        fn methods(&self) -> &[$crate::application_engine::NativeMethod] {
-            &self.$methods_field
-        }
-
+    };
+    // The `invoke` following the `self.invoke_method` convention.
+    (@invoke) => {
         fn invoke(
             &self,
             engine: &mut $crate::application_engine::ApplicationEngine,
@@ -465,10 +424,45 @@ macro_rules! impl_native_contract {
         ) -> $crate::error::CoreResult<::std::vec::Vec<u8>> {
             self.invoke_method(engine, method, args)
         }
+    };
+    // The metadata methods every form shares.
+    (@rest $name:expr_2021, $methods_field:ident $(, events = $events:ident)?) => {
+        fn name(&self) -> &str {
+            $name
+        }
+
+        fn methods(&self) -> &[$crate::application_engine::NativeMethod] {
+            &self.$methods_field
+        }
 
         fn as_any(&self) -> &dyn ::std::any::Any {
             self
         }
+
+        $(fn events(
+            &self,
+            settings: &::neo_protocol::ProtocolSettings,
+            block_height: u32,
+        ) -> ::std::vec::Vec<$crate::manifest::ContractEventDescriptor> {
+            Self::$events(settings, block_height)
+        })?
+    };
+    // Arm 1: hash is a struct field (ident) — generates `self.$hash_field`
+    ($hash_field:ident, $name:expr_2021, $methods_field:ident $(, events = $events:ident)?) => {
+        impl_native_contract!(@hash_field $hash_field);
+        impl_native_contract!(@rest $name, $methods_field $(, events = $events)?);
+        impl_native_contract!(@invoke);
+    };
+    // Arm 2: metadata only (hash is a struct field), hand-written `invoke`
+    (metadata_only: $hash_field:ident, $name:expr_2021, $methods_field:ident $(, events = $events:ident)?) => {
+        impl_native_contract!(@hash_field $hash_field);
+        impl_native_contract!(@rest $name, $methods_field $(, events = $events)?);
+    };
+    // Arm 3: hash is an arbitrary expression
+    ($hash:expr_2021, $name:expr_2021, $methods_field:ident $(, events = $events:ident)?) => {
+        impl_native_contract!(@hash_expr $hash);
+        impl_native_contract!(@rest $name, $methods_field $(, events = $events)?);
+        impl_native_contract!(@invoke);
     };
 }
 

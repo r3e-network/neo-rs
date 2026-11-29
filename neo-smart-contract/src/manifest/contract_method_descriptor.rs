@@ -2,7 +2,10 @@
 
 use crate::error::CoreError;
 use crate::manifest::ContractParameterDefinition;
-use crate::manifest::stack_value_helpers::{decode_stack_value_objects, required_struct_fields};
+use crate::manifest::stack_value_helpers::{
+    name_and_parameters_stack_items, parse_name_and_parameters, required_struct_fields,
+    update_name_and_parameters,
+};
 use neo_primitives::ContractParameterType;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
@@ -79,22 +82,7 @@ impl ContractMethodDescriptor {
     /// Creates from JSON
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
         let obj = json.as_object().ok_or("Expected object")?;
-
-        let name = obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing name")?
-            .to_string();
-
-        let parameters = obj
-            .get("parameters")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| ContractParameterDefinition::from_json(p).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (name, parameters) = parse_name_and_parameters(obj)?;
 
         let return_type = obj
             .get("returntype")
@@ -138,36 +126,20 @@ impl ContractMethodDescriptor {
 
     /// Converts to a neo-vm-rs stack value (matches C# `ContractMethodDescriptor.ToStackItem` layout).
     pub fn to_stack_value(&self) -> StackValue {
-        StackValue::Struct(vec![
-            StackValue::ByteString(self.name.as_bytes().to_vec()),
-            StackValue::Array(
-                self.parameters
-                    .iter()
-                    .map(ContractParameterDefinition::to_stack_value)
-                    .collect(),
-            ),
+        let mut items = name_and_parameters_stack_items(&self.name, &self.parameters);
+        items.extend([
             StackValue::Integer(self.return_type as u8 as i64),
             StackValue::Integer(i64::from(self.offset)),
             StackValue::Boolean(self.safe),
-        ])
+        ]);
+        StackValue::Struct(items)
     }
 
     /// Updates this method descriptor from a neo-vm-rs stack value.
     pub fn from_stack_value(&mut self, stack_value: StackValue) -> Result<(), CoreError> {
         let items = required_struct_fields(stack_value, "ContractMethodDescriptor", 5)?;
 
-        if let Some(bytes) = items[0].to_byte_string_bytes()
-            && let Ok(name) = String::from_utf8(bytes)
-        {
-            self.name = name;
-        }
-
-        if let Some(parameters) = decode_stack_value_objects(
-            items[1].clone(),
-            ContractParameterDefinition::from_stack_value,
-        )? {
-            self.parameters = parameters;
-        }
+        update_name_and_parameters(&items, &mut self.name, &mut self.parameters)?;
 
         if let Some(integer) = items[2].to_i128()
             && let Ok(byte_val) = u8::try_from(integer)

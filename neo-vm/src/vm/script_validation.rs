@@ -66,9 +66,10 @@ pub fn parse_script_instructions(script: &[u8]) -> ValidationResult<Vec<ScriptIn
     Ok(instructions)
 }
 
-/// Calculates the absolute target for a jump-like instruction.
-pub fn instruction_jump_target(instruction: &Instruction) -> ValidationResult<usize> {
-    let offset = match instruction.opcode() {
+/// The size in bytes of the offset operand of a jump-like instruction: 1 for the
+/// short forms, 4 for `_L` forms and `PUSHA`, `None` for every other opcode.
+fn jump_operand_size(opcode: OpCode) -> Option<usize> {
+    match opcode {
         OpCode::JMP
         | OpCode::JMPIF
         | OpCode::JMPIFNOT
@@ -79,7 +80,7 @@ pub fn instruction_jump_target(instruction: &Instruction) -> ValidationResult<us
         | OpCode::JMPLT
         | OpCode::JMPLE
         | OpCode::CALL
-        | OpCode::ENDTRY => i64::from(read_i8(instruction, 0)?),
+        | OpCode::ENDTRY => Some(1),
         OpCode::PUSHA
         | OpCode::JMP_L
         | OpCode::JMPIF_L
@@ -91,9 +92,21 @@ pub fn instruction_jump_target(instruction: &Instruction) -> ValidationResult<us
         | OpCode::JMPLT_L
         | OpCode::JMPLE_L
         | OpCode::CALL_L
-        | OpCode::ENDTRY_L => i64::from(read_i32(instruction, 0)?),
-        opcode => {
-            return Err(format!("not a jump instruction: {opcode:?}"));
+        | OpCode::ENDTRY_L => Some(4),
+        _ => None,
+    }
+}
+
+/// Calculates the absolute target for a jump-like instruction.
+pub fn instruction_jump_target(instruction: &Instruction) -> ValidationResult<usize> {
+    let offset = match jump_operand_size(instruction.opcode()) {
+        Some(1) => i64::from(read_i8(instruction, 0)?),
+        Some(4) => i64::from(read_i32(instruction, 0)?),
+        _ => {
+            return Err(format!(
+                "not a jump instruction: {:?}",
+                instruction.opcode()
+            ));
         }
     };
 
@@ -126,34 +139,10 @@ fn validate_instruction(
     instruction: &ScriptInstruction,
     instruction_offsets: &BTreeSet<usize>,
 ) -> ValidationResult<()> {
+    if jump_operand_size(instruction.opcode()).is_some() {
+        validate_jump_target(instruction, instruction_offsets)?;
+    }
     match instruction.opcode() {
-        OpCode::JMP
-        | OpCode::JMPIF
-        | OpCode::JMPIFNOT
-        | OpCode::JMPEQ
-        | OpCode::JMPNE
-        | OpCode::JMPGT
-        | OpCode::JMPGE
-        | OpCode::JMPLT
-        | OpCode::JMPLE
-        | OpCode::CALL
-        | OpCode::ENDTRY => {
-            validate_jump_target(instruction, instruction_offsets)?;
-        }
-        OpCode::PUSHA
-        | OpCode::JMP_L
-        | OpCode::JMPIF_L
-        | OpCode::JMPIFNOT_L
-        | OpCode::JMPEQ_L
-        | OpCode::JMPNE_L
-        | OpCode::JMPGT_L
-        | OpCode::JMPGE_L
-        | OpCode::JMPLT_L
-        | OpCode::JMPLE_L
-        | OpCode::CALL_L
-        | OpCode::ENDTRY_L => {
-            validate_jump_target(instruction, instruction_offsets)?;
-        }
         OpCode::TRY => {
             validate_try_targets(instruction, instruction_offsets)?;
         }

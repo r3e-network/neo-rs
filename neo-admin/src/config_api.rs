@@ -155,15 +155,7 @@ fn mask_value(key: &str, value: &mut toml_edit::Value) {
 /// Builds the per-key descriptor consumed by the UI.
 fn describe_value(value: &toml_edit::Value, masked: bool) -> serde_json::Value {
     use toml_edit::Value as TomlValue;
-    let kind = match value {
-        TomlValue::String(_) => "string",
-        TomlValue::Integer(_) => "integer",
-        TomlValue::Float(_) => "float",
-        TomlValue::Boolean(_) => "boolean",
-        TomlValue::Datetime(_) => "datetime",
-        TomlValue::Array(_) => "array",
-        TomlValue::InlineTable(_) => "table",
-    };
+    let kind = toml_kind(value);
     let rendered = match value {
         TomlValue::String(s) => serde_json::Value::String(s.value().clone()),
         TomlValue::Integer(i) => {

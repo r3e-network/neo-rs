@@ -9,8 +9,9 @@
 //!
 
 use super::*;
-use neo_primitives::FindOptions;
+use neo_primitives::{ContractBasicMethod, ContractParameterType, FindOptions};
 use neo_smart_contract::iterators::storage_iterator::StorageIterator;
+use neo_smart_contract::manifest::contract_method_descriptor::ContractMethodDescriptor;
 use neo_storage::StorageItem;
 use neo_storage::persistence::{ReadOnlyStoreGeneric, SeekDirection};
 use std::collections::HashMap;
@@ -340,5 +341,81 @@ impl ContractManagement {
         )?;
 
         Ok(())
+    }
+}
+
+/// The parameterless `verify` method of a deployed contract, resolved for
+/// witness verification (the empty-verification-script path).
+pub struct ContractVerifyMethod {
+    /// The deployed contract state.
+    pub contract: ContractState,
+    /// The `verify` method descriptor.
+    pub method: ContractMethodDescriptor,
+}
+
+/// Why a contract's parameterless `verify` method could not be resolved.
+#[derive(Debug)]
+pub enum VerifyMethodError {
+    /// The persisted contract record could not be read.
+    Lookup(Error),
+    /// No contract is deployed at the hash.
+    ContractNotFound(UInt160),
+    /// The deployed contract has no parameterless `verify` method.
+    NoVerifyMethod(UInt160),
+    /// The `verify` method does not return `Boolean`.
+    NotBoolean(UInt160, ContractParameterType),
+}
+
+impl std::fmt::Display for VerifyMethodError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lookup(error) => write!(f, "contract lookup failed: {error}"),
+            Self::ContractNotFound(hash) => write!(f, "no contract is deployed at {hash}"),
+            Self::NoVerifyMethod(hash) => {
+                write!(f, "contract {hash} has no parameterless verify method")
+            }
+            Self::NotBoolean(hash, return_type) => {
+                write!(
+                    f,
+                    "verify method of contract {hash} returns {return_type:?}, not Boolean"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for VerifyMethodError {}
+
+impl ContractManagement {
+    /// Resolves the deployed contract at `hash` and its parameterless
+    /// `verify` method.
+    ///
+    /// One owner for the empty-verification-script witness path: the
+    /// contract must be deployed and expose a `verify` method with
+    /// [`ContractBasicMethod::VERIFY_P_COUNT`] parameters that returns
+    /// [`ContractParameterType::Boolean`]. Callers map the typed failure
+    /// onto their own error surface.
+    pub fn resolve_verify_method(
+        snapshot: &PersistenceDataCache,
+        hash: &UInt160,
+    ) -> std::result::Result<ContractVerifyMethod, VerifyMethodError> {
+        let Some(mut contract) =
+            Self::get_contract_from_snapshot(snapshot, hash).map_err(VerifyMethodError::Lookup)?
+        else {
+            return Err(VerifyMethodError::ContractNotFound(*hash));
+        };
+        let method = contract
+            .manifest
+            .abi
+            .get_method(
+                ContractBasicMethod::VERIFY,
+                ContractBasicMethod::VERIFY_P_COUNT,
+            )
+            .cloned()
+            .ok_or(VerifyMethodError::NoVerifyMethod(*hash))?;
+        if method.return_type != ContractParameterType::Boolean {
+            return Err(VerifyMethodError::NotBoolean(*hash, method.return_type));
+        }
+        Ok(ContractVerifyMethod { contract, method })
     }
 }

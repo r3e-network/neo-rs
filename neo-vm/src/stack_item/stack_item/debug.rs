@@ -94,6 +94,34 @@ impl fmt::Debug for StackItem {
             out.push(text(","));
         }
 
+        /// Opens the `pretty` form of a node: its name and item struct, the
+        /// `inner: Mutex` and the `data: <inner>` struct whose `items:` follow.
+        fn push_node_head(out: &mut Vec<Task>, kind: &str, inner: &str, indent: usize) {
+            out.push(Task::Text(format!("{kind}(")));
+            out.push(Task::Indent(indent + 4));
+            out.push(Task::Text(format!("{kind} {{")));
+            out.push(Task::Indent(indent + 8));
+            out.push(text("inner: Mutex {"));
+            out.push(Task::Indent(indent + 12));
+            out.push(Task::Text(format!("data: {inner} {{")));
+            out.push(Task::Indent(indent + 16));
+            out.push(text("items: "));
+        }
+
+        /// The `is_read_only` field, then the braces that close the node's structs.
+        fn push_node_tail(out: &mut Vec<Task>, is_read_only: bool, indent: usize) {
+            out.push(Task::Indent(indent + 16));
+            out.push(text("is_read_only: "));
+            out.push(Task::Bool(is_read_only));
+            out.push(text(","));
+            for level in [12, 8, 4] {
+                out.push(Task::Indent(indent + level));
+                out.push(text("},"));
+            }
+            out.push(Task::Indent(indent));
+            out.push(text(")"));
+        }
+
         /// One `Array`/`Struct` node, in print order.
         fn list_node(
             kind: &str,
@@ -106,31 +134,12 @@ impl fmt::Debug for StackItem {
         ) -> Vec<Task> {
             let mut out = Vec::new();
             if pretty {
-                out.push(Task::Text(format!("{kind}(")));
-                out.push(Task::Indent(indent + 4));
-                out.push(Task::Text(format!("{kind} {{")));
-                out.push(Task::Indent(indent + 8));
-                out.push(text("inner: Mutex {"));
-                out.push(Task::Indent(indent + 12));
-                out.push(text("data: CompoundInner {"));
-                out.push(Task::Indent(indent + 16));
-                out.push(text("items: "));
+                push_node_head(&mut out, kind, "CompoundInner", indent);
                 push_list(&mut out, items, indent + 16, pretty);
                 out.push(text(","));
                 push_num_field(&mut out, "stack_references", stack_references, indent + 16);
                 push_num_field(&mut out, "id", id as isize, indent + 16);
-                out.push(Task::Indent(indent + 16));
-                out.push(text("is_read_only: "));
-                out.push(Task::Bool(is_read_only));
-                out.push(text(","));
-                out.push(Task::Indent(indent + 12));
-                out.push(text("},"));
-                out.push(Task::Indent(indent + 8));
-                out.push(text("},"));
-                out.push(Task::Indent(indent + 4));
-                out.push(text("},"));
-                out.push(Task::Indent(indent));
-                out.push(text(")"));
+                push_node_tail(&mut out, is_read_only, indent);
                 return out;
             }
 
@@ -159,15 +168,7 @@ impl fmt::Debug for StackItem {
         ) -> Vec<Task> {
             let mut out = Vec::new();
             if pretty {
-                out.push(text("Map("));
-                out.push(Task::Indent(indent + 4));
-                out.push(text("Map {"));
-                out.push(Task::Indent(indent + 8));
-                out.push(text("inner: Mutex {"));
-                out.push(Task::Indent(indent + 12));
-                out.push(text("data: MapInner {"));
-                out.push(Task::Indent(indent + 16));
-                out.push(text("items: "));
+                push_node_head(&mut out, "Map", "MapInner", indent);
                 if entries.is_empty() {
                     out.push(text("{}"));
                 } else {
@@ -185,18 +186,7 @@ impl fmt::Debug for StackItem {
                 out.push(text(","));
                 push_num_field(&mut out, "id", id as isize, indent + 16);
                 push_num_field(&mut out, "stack_references", stack_references, indent + 16);
-                out.push(Task::Indent(indent + 16));
-                out.push(text("is_read_only: "));
-                out.push(Task::Bool(is_read_only));
-                out.push(text(","));
-                out.push(Task::Indent(indent + 12));
-                out.push(text("},"));
-                out.push(Task::Indent(indent + 8));
-                out.push(text("},"));
-                out.push(Task::Indent(indent + 4));
-                out.push(text("},"));
-                out.push(Task::Indent(indent));
-                out.push(text(")"));
+                push_node_tail(&mut out, is_read_only, indent);
                 return out;
             }
 

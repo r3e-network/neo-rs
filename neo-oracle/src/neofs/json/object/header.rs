@@ -89,8 +89,8 @@ pub fn neofs_json_header(header: &neofs_v2::object::Header) -> Option<String> {
 }
 
 fn neofs_json_checksum(checksum: &neofs_v2::refs::Checksum) -> Option<String> {
-    use base64::Engine as _;
-    let sum = base64::engine::general_purpose::STANDARD.encode(&checksum.sum);
+    use neo_crypto::Base64;
+    let sum = Base64::encode(&checksum.sum);
     let hash_type = match neofs_v2::refs::ChecksumType::try_from(checksum.r#type) {
         Ok(neofs_v2::refs::ChecksumType::Sha256) => "SHA256",
         _ => "UNKNOWN",

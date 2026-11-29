@@ -56,9 +56,7 @@ impl ChangeViewMessage {
 
     /// `NewViewNumber` is always `ViewNumber + 1` (matches C# `DBFTPlugin`).
     pub fn new_view_number(&self) -> ConsensusResult<u8> {
-        self.view_number
-            .checked_add(1)
-            .ok_or_else(|| crate::ConsensusError::invalid_proposal("View number overflow"))
+        crate::context::next_view_number(self.view_number)
     }
 
     /// Returns the message type

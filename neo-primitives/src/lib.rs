@@ -34,15 +34,21 @@ pub mod base58_check;
 pub mod big_decimal;
 pub mod blockchain;
 pub mod call_flags;
+pub mod consensus;
 pub mod constants;
 pub mod contains_transaction_type;
 pub mod contract_basic_method;
 pub mod contract_parameter_type;
 pub mod contract_task;
+/// Crash-safe replacement of a file by its synchronized temporary sibling.
+pub mod durable_fs;
+/// Process configuration read from the environment.
+pub mod env;
 pub mod error;
 pub mod extensions;
 pub mod find_options;
 pub mod hardfork;
+pub mod hex;
 pub mod inventory;
 pub mod inventory_type;
 pub mod log_event_args;
@@ -53,6 +59,7 @@ pub mod macros;
 pub mod network_error;
 pub mod node_capability_type;
 pub mod oracle_response_code;
+pub mod random;
 /// JSON-RPC exception type shared across the workspace.
 pub mod rpc_exception;
 pub mod serializable_payload;

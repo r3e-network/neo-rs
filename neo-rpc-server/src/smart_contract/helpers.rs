@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use neo_crypto::Base64;
 use neo_json::JToken;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
@@ -45,7 +45,6 @@ pub(super) fn final_rpc_vm_state_string(state: VmState) -> Result<String, RpcExc
         .ok_or_else(|| internal_error(format!("non-final VM state for RPC result: {state:?}")))
 }
 
-#[allow(clippy::type_complexity)]
 pub(super) fn parse_signers_and_witnesses(
     server: &RpcServer,
     value: Option<&Value>,
@@ -93,12 +92,13 @@ pub(super) fn build_dynamic_call_script(
         builder.emit_opcode(neo_vm::OpCode::PACK);
     }
 
-    builder.emit_push_int(i64::from(CallFlags::ALL.bits()));
-    builder.emit_push(operation.as_bytes());
-    builder.emit_push(script_hash.to_bytes().as_ref());
-    builder
-        .emit_syscall("System.Contract.Call")
-        .map_err(|err| internal_error(err.to_string()))?;
+    crate::rpc_helpers::emit_contract_invocation(
+        &mut builder,
+        &script_hash,
+        operation,
+        CallFlags::ALL,
+    )
+    .map_err(internal_error)?;
 
     Ok(builder.to_array())
 }
@@ -296,8 +296,8 @@ pub(super) fn diagnostic_storage_changes(engine: &ApplicationEngine) -> Value {
         .map(|(key, trackable)| {
             json!({
                 "state": format!("{:?}", trackable.state),
-                "key": BASE64_STANDARD.encode(key.to_array()),
-                "value": BASE64_STANDARD.encode(&*trackable.item.value_bytes()),
+                "key": Base64::encode(key.to_array()),
+                "value": Base64::encode(&*trackable.item.value_bytes()),
             })
         })
         .collect::<Vec<_>>();

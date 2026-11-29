@@ -2,6 +2,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 use core::convert::TryInto;
+use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
 use crate::semantics::numeric;
@@ -460,6 +461,29 @@ impl StackValue {
         }
     }
 
+    /// Convert this value to a NeoVM integer when possible.
+    ///
+    /// `Integer`, `BigInteger`, `Boolean`, `ByteString` and `Buffer` convert.
+    /// Byte values follow little-endian two's complement and, like
+    /// [`StackItem::as_int`](crate::StackItem::as_int), may not exceed the VM
+    /// integer size.
+    #[must_use]
+    pub fn to_bigint(&self) -> Option<BigInt> {
+        let bytes = match self {
+            Self::Integer(value) => return Some(BigInt::from(*value)),
+            Self::Boolean(value) => return Some(BigInt::from(i32::from(*value))),
+            Self::BigInteger(bytes) | Self::ByteString(bytes) | Self::Buffer(bytes) => bytes,
+            Self::Null
+            | Self::Array(_)
+            | Self::Struct(_)
+            | Self::Map(_)
+            | Self::Interop(_)
+            | Self::Iterator(_)
+            | Self::Pointer(_) => return None,
+        };
+        numeric::decode_signed_le_bytes_bigint(bytes).ok()
+    }
+
     /// Borrow byte content from byte-like values.
     #[must_use]
     pub fn as_bytes(&self) -> Option<&[u8]> {
@@ -513,6 +537,7 @@ impl StackValue {
 #[cfg(test)]
 mod tests {
     use alloc::{vec, vec::Vec};
+    use num_bigint::BigInt;
 
     use super::StackValue;
 
@@ -527,6 +552,31 @@ mod tests {
         );
         assert_eq!(StackValue::ByteString(vec![0xff; 16]).to_i128(), Some(-1));
         assert_eq!(StackValue::ByteString(vec![0x00; 17]).to_i128(), None);
+    }
+
+    #[test]
+    fn integers_convert_through_the_shared_size_limit() {
+        assert_eq!(StackValue::Integer(-7).to_bigint(), Some(BigInt::from(-7)));
+        assert_eq!(StackValue::Boolean(true).to_bigint(), Some(BigInt::from(1)));
+        assert_eq!(
+            StackValue::BigInteger(vec![0xff]).to_bigint(),
+            Some(BigInt::from(-1))
+        );
+        assert_eq!(
+            StackValue::ByteString(vec![0x80]).to_bigint(),
+            Some(BigInt::from(-128))
+        );
+        assert_eq!(
+            StackValue::Buffer(vec![0x2a]).to_bigint(),
+            Some(BigInt::from(42))
+        );
+        assert_eq!(
+            StackValue::ByteString(vec![0; crate::semantics::numeric::MAX_INTEGER_SIZE + 1])
+                .to_bigint(),
+            None
+        );
+        assert_eq!(StackValue::Null.to_bigint(), None);
+        assert_eq!(StackValue::Array(Vec::new()).to_bigint(), None);
     }
 
     #[test]

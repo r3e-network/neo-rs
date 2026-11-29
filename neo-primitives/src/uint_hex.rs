@@ -11,14 +11,14 @@ pub(crate) fn parse_reversed_hex<const N: usize>(s: &str) -> PrimitiveResult<[u8
     }
 
     let mut bytes = [0u8; N];
-    hex::decode_to_slice(s, &mut bytes).map_err(|_| invalid_format())?;
+    crate::hex::decode_to_slice(s, &mut bytes).map_err(|_| invalid_format())?;
     bytes.reverse();
     Ok(bytes)
 }
 
 pub(crate) fn format_reversed_hex<const N: usize>(mut bytes: [u8; N]) -> String {
     bytes.reverse();
-    format!("0x{}", hex::encode(bytes))
+    format!("0x{}", crate::hex::encode(bytes))
 }
 
 fn invalid_format() -> PrimitiveError {

@@ -16,9 +16,6 @@ pub const BACKOFF_FACTOR: u32 = 2;
 /// Maximum backoff duration (neo-go `MaxBackoff`).
 pub const MAX_BACKOFF: Duration = Duration::from_secs(20);
 
-/// Number of waits the retry loop performs at most (`MaxRetries - 1`).
-pub const MAX_RETRY_WAITS: u32 = MAX_RETRIES - 1;
-
 /// Returns the backoff delay before retry wait number `wait_index`
 /// (0-based), exactly as neo-go's retry loop accumulates it: start at
 /// [`INITIAL_BACKOFF`], multiply by [`BACKOFF_FACTOR`] after every
@@ -33,15 +30,6 @@ pub fn backoff_delay(wait_index: u32) -> Duration {
         }
     }
     backoff
-}
-
-/// Reports whether an error text represents a context cancellation,
-/// mirroring neo-go's `IsContextCanceledErr` (checks for the exact
-/// `context canceled` error or the substring, ref.
-/// nspcc-dev/neofs-sdk-go#624).
-#[must_use]
-pub fn is_context_canceled_err(err_text: &str) -> bool {
-    err_text == "context canceled" || err_text.contains("context canceled")
 }
 
 /// Runs `action` with neo-go's retry policy: at most [`MAX_RETRIES`]

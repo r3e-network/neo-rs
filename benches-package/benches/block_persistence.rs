@@ -5,27 +5,19 @@
 //! are intentionally excluded; this isolates the block pipeline overhead that
 //! every block pays before transaction execution.
 
+mod common;
+
+use common::{bench_chain_state, bench_runtime, empty_block};
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use neo_native_contracts::native::NativeHelpers;
 use neo_primitives::UInt160;
-use neo_primitives::UInt256;
 use neo_primitives::WitnessScope;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::Signer;
-use neo_protocol::payloads::{block::Block, transaction::Transaction};
+use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
 use neo_system::NeoSystem;
-
-fn empty_block(index: u32, prev_hash: UInt256, timestamp: u64) -> Block {
-    let mut block = Block::new();
-    block.header.set_index(index);
-    block.header.set_prev_hash(prev_hash);
-    block.header.set_merkle_root(UInt256::zero());
-    block.header.set_timestamp(timestamp);
-    block.header.set_next_consensus(UInt160::zero());
-    block
-}
 
 fn ret_transaction(height: u32, committee: UInt160) -> Transaction {
     let mut tx = Transaction::new();
@@ -40,17 +32,11 @@ fn ret_transaction(height: u32, committee: UInt160) -> Transaction {
 }
 
 fn bench_persist_empty_block(c: &mut Criterion) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let runtime = bench_runtime();
     let _guard = runtime.enter();
 
     let system = NeoSystem::new(ProtocolSettings::testnet(), None, None).expect("neo system");
-    let mut height = system.context().ledger().current_height();
-    let genesis = system.genesis_block().as_ref().clone();
-    let mut prev_hash = genesis.hash();
-    let mut timestamp = 1_700_000_000_000u64;
+    let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
 
     c.bench_function("persist_empty_block", |b| {
         b.iter(|| {
@@ -67,19 +53,13 @@ fn bench_persist_empty_block(c: &mut Criterion) {
 }
 
 fn bench_persist_one_ret_transaction(c: &mut Criterion) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let runtime = bench_runtime();
     let _guard = runtime.enter();
 
     let settings = ProtocolSettings::testnet();
     let committee = NativeHelpers::committee_address(&settings, None);
     let system = NeoSystem::new(settings, None, None).expect("neo system");
-    let mut height = system.context().ledger().current_height();
-    let genesis = system.genesis_block().as_ref().clone();
-    let mut prev_hash = genesis.hash();
-    let mut timestamp = 1_700_000_000_000u64;
+    let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
 
     c.bench_function("persist_block_one_ret_tx", |b| {
         b.iter(|| {
@@ -98,19 +78,13 @@ fn bench_persist_one_ret_transaction(c: &mut Criterion) {
 }
 
 fn bench_persist_ten_ret_transactions(c: &mut Criterion) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let runtime = bench_runtime();
     let _guard = runtime.enter();
 
     let settings = ProtocolSettings::testnet();
     let committee = NativeHelpers::committee_address(&settings, None);
     let system = NeoSystem::new(settings, None, None).expect("neo system");
-    let mut height = system.context().ledger().current_height();
-    let genesis = system.genesis_block().as_ref().clone();
-    let mut prev_hash = genesis.hash();
-    let mut timestamp = 1_700_000_000_000u64;
+    let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
 
     c.bench_function("persist_block_ten_ret_txs", |b| {
         b.iter(|| {
@@ -131,17 +105,11 @@ fn bench_persist_ten_ret_transactions(c: &mut Criterion) {
 }
 
 fn bench_persist_consecutive_empty_blocks(c: &mut Criterion) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let runtime = bench_runtime();
     let _guard = runtime.enter();
 
     let system = NeoSystem::new(ProtocolSettings::testnet(), None, None).expect("neo system");
-    let mut height = system.context().ledger().current_height();
-    let genesis = system.genesis_block().as_ref().clone();
-    let mut prev_hash = genesis.hash();
-    let mut timestamp = 1_700_000_000_000u64;
+    let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
 
     c.bench_function("persist_consecutive_empty_blocks_32", |b| {
         b.iter(|| {

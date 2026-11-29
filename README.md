@@ -4,7 +4,7 @@
 
 # neo-rs
 
-Professional Rust implementation of the Neo N3 blockchain node and CLI tools.
+AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -448,5 +448,6 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 - For a systemd-based setup, see `docs/DEPLOYMENT.md` for a sample unit and checklist.
 - For day-to-day operations (health checks, backups, upgrades), see `docs/OPERATIONS.md`.
 - Backups: `make backup-rocksdb` (or `scripts/backup-rocksdb.sh --target <new dir>`) asks a running node for a RocksDB checkpoint of every open store through its admin console; `make db-backup` writes the same layout with the node stopped (`neo-node --backup-dir <new dir>`). Never `tar` or copy the open data directory. Restore with `make db-restore` or `scripts/restore-backup.sh <backup_dir>`, and keep backups off the data volume.
+- Store sizes: `neo-node --db-stat` opens the chain store read-only (no node is started, nothing is written), prints how much every table holds (entries, bytes and share per table) and exits; a running node measures every open store on demand through its admin console ("measure now" on the Overview tab, report at `GET /api/storage`). The measurement reads every entry once, so on a running node measure in a quiet moment.
 - Monitoring: see `docs/MONITORING.md` for suggested signals and alerts.
 - Releases: `docs/RELEASE.md` covers tagging and the GHCR publish workflow.

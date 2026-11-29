@@ -54,18 +54,16 @@ impl TrimmedBlock {
         &self.hashes
     }
 
-    fn u64_stack_integer(value: u64) -> StackValue {
-        i64::try_from(value).map_or_else(
-            |_| StackValue::BigInteger(BigInt::from(value).to_signed_bytes_le()),
-            StackValue::Integer,
-        )
-    }
-
-    fn usize_stack_integer(value: usize) -> StackValue {
-        i64::try_from(value).map_or_else(
-            |_| StackValue::BigInteger(BigInt::from(value).to_signed_bytes_le()),
-            StackValue::Integer,
-        )
+    /// Converts a `u64` or `usize` into a stack integer, or into a big integer
+    /// when it does not fit an `i64`.
+    fn wide_stack_integer<T>(value: T) -> StackValue
+    where
+        T: Copy + TryInto<i64> + Into<BigInt>,
+    {
+        match TryInto::<i64>::try_into(value) {
+            Ok(value) => StackValue::Integer(value),
+            Err(_) => StackValue::BigInteger(Into::<BigInt>::into(value).to_signed_bytes_le()),
+        }
     }
 
     /// Converts to a neo-vm-rs stack value.
@@ -75,12 +73,12 @@ impl TrimmedBlock {
             StackValue::Integer(i64::from(self.header.version)),
             StackValue::ByteString(self.header.previous_hash.to_bytes()),
             StackValue::ByteString(self.header.merkle_root.to_bytes()),
-            Self::u64_stack_integer(self.header.timestamp),
-            Self::u64_stack_integer(self.header.nonce),
+            Self::wide_stack_integer(self.header.timestamp),
+            Self::wide_stack_integer(self.header.nonce),
             StackValue::Integer(i64::from(self.header.index)),
             StackValue::Integer(i64::from(self.header.primary_index)),
             StackValue::ByteString(self.header.next_consensus.to_bytes()),
-            Self::usize_stack_integer(self.hashes.len()),
+            Self::wide_stack_integer(self.hashes.len()),
         ])
     }
 }

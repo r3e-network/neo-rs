@@ -5,7 +5,7 @@
 //! `neo_smart_contract::error::*`, and the shared numeric stack-value helpers
 //! live at `crate::native::stack_value_numeric`.
 
-use crate::native::stack_value_numeric::{stack_value_to_bigint, stack_value_to_u32};
+use crate::native::stack_value_numeric::stack_value_to_u32;
 use neo_smart_contract::error::{CoreError, CoreError as Error, CoreResult as Result};
 use neo_vm::StackValue;
 use num_bigint::BigInt;
@@ -43,7 +43,7 @@ impl Deposit {
                 return Ok(());
             }
 
-            if let Some(amount) = stack_value_to_bigint(&items[0]) {
+            if let Some(amount) = items[0].to_bigint() {
                 self.amount = amount;
             }
 
