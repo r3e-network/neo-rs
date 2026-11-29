@@ -40,6 +40,8 @@ allow = [
     "0BSD",
     "BSL-1.0",
     "Unlicense",
+    # webpki-roots 1.x is distributed under this permissive data license.
+    "CDLA-Permissive-2.0",
 ]
 
 [licenses.private]

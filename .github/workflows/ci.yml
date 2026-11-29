@@ -14,6 +14,10 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
+  # RocksDB 8.1 (librocksdb-sys 0.11) uses uint64_t without including
+  # <cstdint>, which the libstdc++ 15 of the ubuntu-26.04 runners no longer
+  # pulls in transitively.
+  CXXFLAGS: -include cstdint
 jobs:
   fmt:
     name: Format
