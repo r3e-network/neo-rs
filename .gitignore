@@ -171,6 +171,14 @@ formal/consensus/model/states/
 # Local verification logs (not sources)
 /.audit-logs/
 .target-*/
+/.target-*.txt
+
+# Session scratch at the repository root: per-task build environments, verify
+# launchers and captures, saved commit messages. Never sources.
+/.t[0-9]*-env.ps1
+/.t[0-9]*-verify-*
+/.commit-msg-*.txt
+/fix-neo-core.sh
 
 # Local database artifacts
 ApplicationLogs_*/
@@ -183,6 +191,8 @@ Data_MPT_*/
 /.t30-live/logs/
 /.t30-live/nodes/
 /.t30-live/validator-data/
+/.t30-live/*.jsonl
+/.t30-live/*.png
 
 # Admin-console live-verification scratch (local node profile, storage, logs,
 # headless-browser harness and screenshots). Regenerable; never a source.
