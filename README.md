@@ -443,7 +443,7 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 - Ensure the log directory exists and is writable for the configured path (default `/data/Logs` in the production TOML).
 - Keep plugin configs on persistent storage; set `NEO_PLUGINS_DIR` when running from a read-only prefix (containers, packages).
 - Tune OS limits: increase `nofile` and `nproc`, and run under a service manager (systemd, supervisord) with restart policies.
-- Set logging via `RUST_LOG=info` (or `debug` when diagnosing); rotate `Logs/` via your log manager.
+- Set logging via `RUST_LOG=info` (or `debug` when diagnosing). The file log rotates by size on its own (`[logging] max_file_size`, default `50MB`, and `max_files`, default `5`); to rotate it with your own log manager set `max_file_size = "0"`.
 - Keep peers and network magic consistent with your target network; verify via the TOML files.
 - For a systemd-based setup, see `docs/DEPLOYMENT.md` for a sample unit and checklist.
 - For day-to-day operations (health checks, backups, upgrades), see `docs/OPERATIONS.md`.

@@ -194,6 +194,16 @@ fn resolved_tier_config(
         })
 }
 
+/// When the housekeeping passes of [`GovernorRateLimiter`] last ran. One lock
+/// covers both, so two threads never sweep at the same time.
+#[derive(Default)]
+struct Housekeeping {
+    /// When addresses unused for ten minutes were last dropped.
+    stale_sweep: Option<Instant>,
+    /// When the addresses used least recently were last dropped.
+    eviction: Option<Instant>,
+}
+
 /// Concurrent per-IP rate limiter using keyed `governor` limiters.
 ///
 /// Uses `governor`'s GCRA rate limiter with automatic cleanup of stale entries.
@@ -202,7 +212,7 @@ pub struct GovernorRateLimiter {
     tier_configs: HashMap<RateLimitTier, RateLimitConfig>,
     tier_limiters: HashMap<RateLimitTier, TierLimiter>,
     last_access: DashMap<IpAddr, Instant>,
-    last_cleanup: parking_lot::Mutex<Instant>,
+    housekeeping: parking_lot::Mutex<Housekeeping>,
     /// Whether rate limiting is enabled
     enabled: bool,
 }
@@ -248,11 +258,7 @@ impl GovernorRateLimiter {
             tier_configs,
             tier_limiters,
             last_access: DashMap::new(),
-            last_cleanup: parking_lot::Mutex::new(
-                Instant::now()
-                    .checked_sub(Duration::from_secs(60))
-                    .unwrap_or_else(Instant::now),
-            ),
+            housekeeping: parking_lot::Mutex::new(Housekeeping::default()),
             enabled,
         }
     }
@@ -287,8 +293,8 @@ impl GovernorRateLimiter {
             return RateLimitCheckResult::Disabled;
         }
 
-        // Cleanup stale entries periodically
-        self.cleanup_stale_entries();
+        // Keep the address tables within bounds.
+        self.run_housekeeping();
 
         let Some(tier_limiter) = self.tier_limiters.get(&tier) else {
             return RateLimitCheckResult::Blocked;
@@ -313,32 +319,81 @@ impl GovernorRateLimiter {
         }
     }
 
-    /// Remove entries that haven't been accessed in 10 minutes
-    fn cleanup_stale_entries(&self) {
+    /// Drops addresses nobody used for ten minutes, and, when a client keeps
+    /// arriving from new addresses faster than that, the ones used least
+    /// recently. Nothing runs while few addresses are tracked, and each pass
+    /// runs on one thread at a time.
+    fn run_housekeeping(&self) {
         const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+        /// Up to this many addresses are all kept, however long they were unused.
         const MAX_ENTRIES: usize = 4096;
+        /// What the stale sweep may leave: above it the least recently used
+        /// addresses go, so the memory a flood of addresses can hold is capped.
+        const HARD_CAP: usize = 4 * MAX_ENTRIES;
+        /// The least often the overflow of `HARD_CAP` is trimmed. Between two
+        /// trims the count can grow past the cap by what one second brings.
+        const EVICTION_INTERVAL: Duration = Duration::from_secs(1);
 
         if self.last_access.len() <= MAX_ENTRIES {
             return;
         }
 
         let now = Instant::now();
-        {
-            let Some(mut last_cleanup) = self.last_cleanup.try_lock() else {
-                return;
-            };
-            if now.duration_since(*last_cleanup) < CLEANUP_INTERVAL {
-                return;
-            }
-            *last_cleanup = now;
+        let Some(mut housekeeping) = self.housekeeping.try_lock() else {
+            return;
+        };
+        let sweep = housekeeping
+            .stale_sweep
+            .is_none_or(|at| now.duration_since(at) >= CLEANUP_INTERVAL);
+        let evict = self.last_access.len() > HARD_CAP
+            && housekeeping
+                .eviction
+                .is_none_or(|at| now.duration_since(at) >= EVICTION_INTERVAL);
+        if !sweep && !evict {
+            return;
         }
+        if sweep {
+            housekeeping.stale_sweep = Some(now);
+        }
+        if evict {
+            housekeeping.eviction = Some(now);
+        }
+        drop(housekeeping);
 
-        self.last_access
-            .retain(|_, last_access| now.duration_since(*last_access) < STALE_AFTER);
+        if sweep {
+            self.last_access
+                .retain(|_, last_access| now.duration_since(*last_access) < STALE_AFTER);
+        }
+        if evict {
+            self.evict_least_recently_used(MAX_ENTRIES);
+        }
         for tier_limiter in self.tier_limiters.values() {
             tier_limiter.limiter.retain_recent();
-            tier_limiter.limiter.shrink_to_fit();
+            if sweep {
+                tier_limiter.limiter.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Forgets the addresses that were used least recently until `keep` are
+    /// left. Their buckets are not touched: one that refilled is the same as a
+    /// fresh one, and one that did not keeps limiting its address.
+    fn evict_least_recently_used(&self, keep: usize) {
+        let mut by_age: Vec<(Instant, IpAddr)> = self
+            .last_access
+            .iter()
+            .map(|entry| (*entry.value(), *entry.key()))
+            .collect();
+        let excess = by_age.len().saturating_sub(keep);
+        if excess == 0 {
+            return;
+        }
+        // Partitions so that the `excess` oldest come first.
+        by_age.select_nth_unstable_by_key(excess - 1, |(at, _)| *at);
+        for (at, ip) in &by_age[..excess] {
+            // The address may have been used again since the table was read.
+            let _ = self.last_access.remove_if(ip, |_, current| current == at);
         }
     }
 
@@ -516,6 +571,59 @@ mod tests {
         assert_eq!(limiter.check(active_ip), RateLimitCheckResult::Allowed);
 
         assert_eq!(limiter.tracked_ips(), 1);
+    }
+
+    fn address(index: u32) -> IpAddr {
+        IpAddr::from([
+            10,
+            ((index >> 16) & 0xff) as u8,
+            ((index >> 8) & 0xff) as u8,
+            (index & 0xff) as u8,
+        ])
+    }
+
+    #[test]
+    fn test_addresses_past_the_hard_cap_drop_the_least_recently_used() {
+        // One token per second: a bucket that was used stays unrefilled.
+        let limiter = GovernorRateLimiter::new(RateLimitConfig {
+            max_rps: 1,
+            burst: 2,
+        });
+        let limited = IpAddr::from([198, 51, 100, 1]);
+        assert!(limiter.check(limited).is_allowed());
+        assert!(limiter.check(limited).is_allowed());
+        assert!(limiter.check(limited).is_blocked());
+
+        // Four times the sweep threshold, none of them stale.
+        let recently = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        for index in 0..=16384u32 {
+            limiter.last_access.insert(
+                address(index),
+                recently + Duration::from_millis(index.into()),
+            );
+        }
+        limiter.last_access.insert(limited, recently);
+
+        let newcomer = IpAddr::from([192, 0, 2, 1]);
+        assert_eq!(limiter.check(newcomer), RateLimitCheckResult::Allowed);
+
+        // The newcomer is tracked after the trim; the oldest addresses are not.
+        assert_eq!(limiter.tracked_ips(), 4097);
+        assert!(!limiter.last_access.contains_key(&limited));
+        assert!(!limiter.last_access.contains_key(&address(0)));
+        assert!(limiter.last_access.contains_key(&address(16384)));
+        // Forgetting an address does not refill its bucket.
+        assert!(limiter.check(limited).is_blocked());
+
+        // The trim runs at most once a second, so more new addresses raise
+        // the count past the cap until the next one.
+        for index in 16385..=25000u32 {
+            limiter
+                .last_access
+                .insert(address(index), Instant::now() + Duration::from_millis(10));
+        }
+        assert_eq!(limiter.check(newcomer), RateLimitCheckResult::Allowed);
+        assert!(limiter.tracked_ips() > 4096 + 1);
     }
 
     #[test]

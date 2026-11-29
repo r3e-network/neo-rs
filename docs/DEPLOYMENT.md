@@ -723,24 +723,35 @@ Log configuration in TOML:
 level = "info"              # trace, debug, info, warn, error
 format = "json"             # json, pretty, compact
 file_path = "/var/log/neo/node.log"
-max_file_size = "100MB"
-max_files = 10
+max_file_size = "100MB"     # a number with B, KB, MB, GB or TB; 0 switches the limit off
+max_files = 10               # files kept besides the current one; 0 keeps any number
 ```
 
-Log rotation with logrotate (`/etc/logrotate.d/neo-node`):
-```
-/var/log/neo/*.log {
+The node rotates its own file log. When the file reaches `max_file_size`
+(default `50MB`) it is moved aside as `node.log.1`, the previous `.1` to `.2`,
+and so on; at most `max_files` files besides the current one are kept (default
+`5`). The newest log is always at the configured path. A file may pass the limit
+by the lines of one write, and a line longer than the limit is never split. A
+rotation that fails (a reader holds the file open, a full disk) loses no line: the
+log goes on to the current file and the rotation is retried a minute later, with
+a line on stderr.
+
+`file_path` may name a directory instead; the node writes
+`neo-node-<start date>.log` into it. Such files are named per start date and
+are not rotated away, so name a file for a long-running node.
+
+To rotate with logrotate instead, set `max_file_size = "0"` and use
+`copytruncate` (`/etc/logrotate.d/neo-node`): the node does not reopen its log
+file on `systemctl reload`.
+```logrotate
+/var/log/neo/node.log {
     daily
     rotate 14
     compress
     delaycompress
     missingok
     notifempty
-    create 0644 neo neo
-    sharedscripts
-    postrotate
-        systemctl reload neo-node || true
-    endscript
+    copytruncate
 }
 ```
 
@@ -1012,7 +1023,7 @@ grep -A5 '\[rpc\]' /opt/neo/config.toml
 - [ ] Enable TLS for RPC (via reverse proxy)
 - [ ] Restrict RPC bind address to localhost
 - [ ] Disable risky RPC methods (`disabled_methods`)
-- [ ] Set up log rotation
+- [ ] Set `max_file_size` / `max_files` in `[logging]` (the node rotates its file log by size)
 - [ ] Configure automated backups
 - [ ] Enable monitoring and alerting
 - [ ] Keep system packages updated

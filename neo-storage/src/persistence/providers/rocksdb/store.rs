@@ -418,7 +418,7 @@ impl Store for RocksDbStore {
     }
 
     fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<StoreKeySpaceReport> {
-        Ok(RocksDbStore::key_space_sizes(self, prefix_len))
+        RocksDbStore::key_space_sizes(self, prefix_len)
     }
 
     fn state_generation(&self) -> u64 {

@@ -300,6 +300,59 @@ async fn process_body_rejects_empty_batch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn process_body_charges_the_standard_tier_for_batches_no_entry_of_which_runs() {
+    let (_server, mut filters) = build_filters_with_handlers();
+    filters.rate_limiter = Some(Arc::new(GovernorRateLimiter::new(RateLimitConfig {
+        max_rps: 1,
+        burst: 2,
+    })));
+    filters.max_batch_size = 2;
+    let client_ip = "127.0.0.1".parse().expect("client IP");
+    let code = |body: &[u8]| {
+        let (response, unauthorized) = process_body(&filters, None, body, Some(client_ip));
+        assert!(!unauthorized);
+        let response = response.expect("response");
+        response
+            .get("error")
+            .and_then(Value::as_object)
+            .expect("error object")
+            .get("code")
+            .and_then(Value::as_i64)
+            .expect("code")
+    };
+
+    // An empty batch, then one over the limit: two charges, both allowed.
+    assert_eq!(code(b"[]"), RpcError::invalid_request().code() as i64);
+    assert_eq!(
+        code(b"[1, 2, 3]"),
+        RpcError::new(
+            -32600,
+            "Batch too large: 3 entries exceeds maximum of 2",
+            None
+        )
+        .code() as i64
+    );
+    // The burst is spent: the third charge is refused.
+    assert_eq!(code(b"[]"), RpcError::too_many_requests().code() as i64);
+
+    // An entry that is not a request is charged the same way, one by one.
+    let (response, _) = process_body(&filters, None, b"[1, 2]", Some(client_ip));
+    let response = response.expect("response");
+    let batch = response.as_array().expect("batch array");
+    assert_eq!(batch.len(), 2);
+    let refused = RpcError::too_many_requests().code() as i64;
+    for entry in batch {
+        assert_eq!(
+            entry
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64),
+            Some(refused)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn process_body_mixed_batch() {
     let (_server, filters) = build_filters_with_handlers();
     let body = br#"[

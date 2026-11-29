@@ -513,10 +513,8 @@ pub(crate) fn validate_node_config(
     }
 
     // Validate logging configuration
-    if logging_discards_everything(&config.logging) {
-        warn!(
-            "[logging] disables both the console and the file; the node will run without writing any log"
-        );
+    for warning in logging_warnings(&config.logging) {
+        warn!("{warning}");
     }
 
     // Validate consensus configuration
@@ -628,6 +626,29 @@ fn logging_discards_everything(logging: &crate::config::LoggingSection) -> bool 
     logging.active && !logging.console_output && !logging.file_enabled
 }
 
+/// What `[logging]` gets wrong in a way that is worth a line, not a refusal.
+fn logging_warnings(logging: &crate::config::LoggingSection) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if logging_discards_everything(logging) {
+        warnings.push(
+            "[logging] disables both the console and the file; the node will run without writing any log"
+                .to_string(),
+        );
+    }
+    // The file sink then keeps each file at the default size.
+    if let Some(size) = logging.max_file_size.as_deref().map(str::trim)
+        && !size.is_empty()
+        && crate::logging::parse_log_size(size).is_none()
+    {
+        warnings.push(format!(
+            "[logging] max_file_size = {size:?} is not a size such as \"100MB\" or \"0\" to switch it off; \
+             each log file is limited to the default of {} MB",
+            crate::logging::LogRotation::DEFAULT_MAX_BYTES / (1 << 20)
+        ));
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +673,28 @@ mod tests {
         logging.file_enabled = false;
         logging.active = false;
         assert!(!logging_discards_everything(&logging));
+    }
+
+    #[test]
+    fn a_max_file_size_that_is_not_a_size_is_flagged() {
+        let mut logging = crate::config::LoggingSection::default();
+        assert!(logging_warnings(&logging).is_empty());
+
+        // Unset, and every size the file sink reads, is the profile's choice.
+        for size in ["", "  ", "0", "100MB", "1.5 GB", "512kb"] {
+            logging.max_file_size = Some(size.to_string());
+            assert!(logging_warnings(&logging).is_empty(), "{size:?}");
+        }
+
+        logging.max_file_size = Some("100 MB/day".to_string());
+        let warnings = logging_warnings(&logging);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("max_file_size = \"100 MB/day\""),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("default of 50 MB"), "{}", warnings[0]);
     }
 
     fn test_storage_config(path: PathBuf) -> StorageConfig {

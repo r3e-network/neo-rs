@@ -254,7 +254,7 @@ pub(crate) fn start_admin_console_if_enabled(
         signers: signers_report(node_config, signer_runtime.as_deref(), &facts),
         tee: tee_report(node_config, &facts),
         peers: Some(peer_store),
-        logs: logs_source(node_config),
+        logs: logs_source(),
         metrics: Some(Arc::new(|| {
             String::from_utf8_lossy(&crate::metrics::gather_prometheus()).into_owned()
         })),
@@ -529,32 +529,14 @@ fn keys_source(
     })
 }
 
-/// Log tail source: resolves the log file exactly the way `init_tracing`
-/// does (file sink enabled + path either pointing at a file or a directory
-/// holding the dated `neo-node-*.log`) and re-reads a bounded tail on every
-/// request. A missing or unreadable file surfaces as an empty report, never
-/// as a fabricated one.
-fn logs_source(node_config: &NodeConfig) -> Option<LogsSource> {
-    let logging = &node_config.logging;
-    if !logging.active || !logging.file_enabled {
-        return None;
-    }
-    let provided = logging
-        .file_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("Logs");
-    let provided = std::path::Path::new(provided);
-    let file_path = if provided.is_file() || provided.extension().is_some() {
-        provided.to_path_buf()
-    } else {
-        provided.join(format!(
-            "neo-node-{}.log",
-            chrono::Local::now().format("%Y-%m-%d")
-        ))
-    };
-    let path = file_path.display().to_string();
+/// Log tail source: the file the log sink was opened on, read again for a
+/// bounded tail on every request. `None` while the node writes no file log. A
+/// missing or unreadable file surfaces as an empty report, never as a
+/// fabricated one.
+fn logs_source() -> Option<LogsSource> {
+    // The path the sink was opened on, not one worked out from the profile:
+    // the default name carries the date the node started.
+    let path = crate::logging::log_file()?.display().to_string();
     Some(Arc::new(move || read_log_tail(&path)))
 }
 

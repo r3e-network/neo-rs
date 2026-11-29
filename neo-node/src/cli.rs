@@ -402,7 +402,7 @@ mod tests {
         // anyone able to run the binary would read credentials out of the
         // environment it was started from.
         let command = NodeCli::command();
-        let mut guarded = 0;
+        let mut guarded = Vec::new();
         for argument in command.get_arguments() {
             let Some(variable) = argument.get_env() else {
                 continue;
@@ -420,11 +420,21 @@ mod tests {
                 !argument.is_hide_env_set(),
                 "--{name} should still name its variable so operators can find it"
             );
-            guarded += 1;
+            guarded.push(variable.to_string());
         }
-        assert!(
-            guarded >= 4,
-            "expected the RPC, TLS and wallet credentials to be scanned, found {guarded}"
+        // The exact set, in every feature combination.
+        let mut expected = vec![
+            "NEO_RPC_PASS".to_string(),
+            "NEO_RPC_TLS_PASS".to_string(),
+            "NEO_WALLET_PASSWORD".to_string(),
+        ];
+        #[cfg(feature = "admin")]
+        expected.push("NEO_ADMIN_TOKEN".to_string());
+        guarded.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            guarded, expected,
+            "the credential environment overrides are not all guarded"
         );
     }
 

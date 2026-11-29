@@ -13,6 +13,7 @@ use neo_io::{BinaryWriter, Serializable};
 use neo_mempool::MemoryPool;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_system::NeoSystem;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -27,28 +28,9 @@ pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
     let Some(path) = configured_path(node_config) else {
         return;
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            warn!(
-                target: "neo",
-                path = %path.display(),
-                %error,
-                "mempool snapshot not read; starting with an empty pool"
-            );
-            return;
-        }
-    };
-    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-        warn!(
-            target: "neo",
-            path = %path.display(),
-            bytes = bytes.len(),
-            "mempool snapshot is larger than the node reads; starting with an empty pool"
-        );
+    let Some(bytes) = read_bounded(&path, MAX_SNAPSHOT_BYTES, "mempool snapshot") else {
         return;
-    }
+    };
     let mempool = system.mempool();
     let (restored, skipped) = {
         let mut pool = mempool.lock();
@@ -71,7 +53,7 @@ pub(crate) fn persist_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
     };
     let transactions = system.mempool().lock().all_transactions_vec();
     let bytes = encode(&transactions);
-    if let Err(error) = write_snapshot(&path, &bytes) {
+    if let Err(error) = neo_primitives::durable_fs::write_file_durable(&path, &bytes) {
         warn!(
             target: "neo",
             path = %path.display(),
@@ -123,10 +105,8 @@ fn encode(transactions: &[Arc<Transaction>]) -> Vec<u8> {
 fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
     let text = String::from_utf8_lossy(bytes);
     let (mut restored, mut skipped) = (0, 0);
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    for line in lines.by_ref() {
         let decoded = Hex::decode(line)
             .ok()
             .and_then(|raw| Transaction::from_bytes(&raw).ok());
@@ -134,28 +114,64 @@ fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
             skipped += 1;
             continue;
         };
-        if pool.contains_key(&transaction.hash()) || !pool.insert_unverified(transaction) {
+        if pool.contains_key(&transaction.hash()) {
             skipped += 1;
             continue;
+        }
+        if !pool.insert_unverified(transaction) {
+            // Only a full pool refuses a transaction. The rest of the file is
+            // neither decoded nor hashed: it stays for the next start.
+            skipped += 1 + lines.count();
+            break;
         }
         restored += 1;
     }
     (restored, skipped)
 }
 
-/// Writes a snapshot beside the configured file and renames it into place,
-/// so a crash mid-write leaves the previous snapshot whole. Shared with the
-/// ban list, which is written the same way.
-pub(super) fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+/// Reads the file at `path` when it holds at most `max_bytes`. The size is taken
+/// from the directory entry first, so a file that is too large for `label` is
+/// never read into memory. Returns `None` when there is nothing to read: the
+/// file is missing, unreadable or too large (the last two are reported).
+/// Shared with the ban list, which is read the same way.
+pub(super) fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Option<Vec<u8>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(target: "neo", path = %path.display(), %error, "{label} not read");
+            return None;
+        }
+    };
+    let too_large = |bytes: u64| {
+        warn!(
+            target: "neo",
+            path = %path.display(),
+            bytes,
+            max_bytes,
+            "{label} is larger than the node reads; it is skipped"
+        );
+    };
+    if let Ok(size) = file.metadata()
+        && size.len() > max_bytes
     {
-        std::fs::create_dir_all(parent)?;
+        too_large(size.len());
+        return None;
     }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)?;
-    Ok(())
+    let mut bytes = Vec::new();
+    // Bounding the read itself holds even when the file grows after `metadata`.
+    if let Err(error) = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        warn!(target: "neo", path = %path.display(), %error, "{label} not read");
+        return None;
+    }
+    if bytes.len() as u64 > max_bytes {
+        too_large(bytes.len() as u64);
+        return None;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -219,24 +235,34 @@ mod tests {
 
     #[test]
     fn load_stops_when_the_pool_is_full() {
-        let bytes = (30..33).map(transaction).map(Arc::new).collect::<Vec<_>>();
+        let bytes = (30..35).map(transaction).map(Arc::new).collect::<Vec<_>>();
         let bytes = encode(&bytes);
 
         let mut pool = pool_with_capacity(2);
-        assert_eq!(load(&bytes, &mut pool), (2, 1));
+        // The three lines after the full pool are counted, not decoded.
+        assert_eq!(load(&bytes, &mut pool), (2, 3));
         assert_eq!(pool.count(), 2);
     }
 
     #[test]
-    fn write_replaces_the_previous_snapshot_and_creates_the_directory() {
+    fn read_bounded_returns_a_small_file_and_skips_an_oversized_one() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("nested").join("mempool.snapshot");
+        let path = directory.path().join("mempool.snapshot");
+        assert!(
+            read_bounded(&path, 16, "mempool snapshot").is_none(),
+            "a missing file is the normal first start"
+        );
 
-        write_snapshot(&path, b"first\n").expect("first write");
-        write_snapshot(&path, b"second\n").expect("second write");
-
-        assert_eq!(std::fs::read(&path).expect("read"), b"second\n");
-        assert!(!path.with_extension("tmp").exists());
+        std::fs::write(&path, b"abc").expect("write");
+        assert_eq!(
+            read_bounded(&path, 3, "mempool snapshot").as_deref(),
+            Some(b"abc".as_slice()),
+            "the cap is inclusive"
+        );
+        assert!(
+            read_bounded(&path, 2, "mempool snapshot").is_none(),
+            "a file over the cap is not returned"
+        );
     }
 
     #[test]

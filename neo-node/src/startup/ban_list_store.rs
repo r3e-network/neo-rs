@@ -34,28 +34,9 @@ pub(crate) fn restore_ban_list(node_config: &NodeConfig, system: &NeoSystem) {
     let Some(path) = configured_path(node_config) else {
         return;
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            warn!(
-                target: "neo",
-                path = %path.display(),
-                %error,
-                "ban list not read; starting with no bans"
-            );
-            return;
-        }
-    };
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        warn!(
-            target: "neo",
-            path = %path.display(),
-            bytes = bytes.len(),
-            "ban list is larger than the node reads; starting with no bans"
-        );
+    let Some(bytes) = super::mempool_store::read_bounded(&path, MAX_FILE_BYTES, "ban list") else {
         return;
-    }
+    };
     let Some(local_node) = local_node(system) else {
         return;
     };
@@ -105,7 +86,7 @@ pub(crate) fn write_ban_list(path: &Path, entries: &[BanEntry]) {
             ),
         }
     }
-    if let Err(error) = super::mempool_store::write_snapshot(path, &bytes) {
+    if let Err(error) = neo_primitives::durable_fs::write_file_durable(path, &bytes) {
         warn!(
             target: "neo",
             path = %path.display(),

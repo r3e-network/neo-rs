@@ -139,19 +139,30 @@ impl RocksDbStore {
     /// node, and it bypasses the block cache, so the scan does not evict the
     /// node's working set. Entries still waiting in the write buffer are not
     /// counted. Entries arrive in key order, so a group is one contiguous run.
-    pub fn key_space_sizes(&self, prefix_len: usize) -> StoreKeySpaceReport {
-        let options = provider::build_read_options(
+    ///
+    /// A read error ends the scan and is returned: a partial report is never
+    /// presented as the whole database.
+    pub fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<StoreKeySpaceReport> {
+        let read_ahead_config = ReadAheadConfig {
+            fill_cache: false,
+            ..self.read_ahead_config
+        };
+        let iterator = provider::iterator_from(
+            &self.db,
             None,
-            &ReadAheadConfig {
-                fill_cache: false,
-                ..self.read_ahead_config
-            },
+            &[],
+            crate::persistence::seek_direction::SeekDirection::Forward,
+            &read_ahead_config,
         );
-        let mut iterator = self.db.raw_iterator_opt(options);
-        iterator.seek_to_first();
 
         let mut report = StoreKeySpaceReport::default();
-        while let (Some(key), Some(value)) = (iterator.key(), iterator.value()) {
+        for row in iterator {
+            let (key, value) = row.map_err(|err| StorageError::Backend {
+                message: format!(
+                    "RocksDB key-space scan failed after {} entries: {err}",
+                    report.entries
+                ),
+            })?;
             let bytes = (key.len() + value.len()) as u64;
             let prefix = &key[..prefix_len.min(key.len())];
             let same_group = report
@@ -171,13 +182,12 @@ impl RocksDbStore {
             group.bytes += bytes;
             report.entries += 1;
             report.bytes += bytes;
-            iterator.next();
         }
         // A stable sort: groups of equal size keep their key order.
         report
             .groups
             .sort_by_key(|group| std::cmp::Reverse(group.bytes));
-        report
+        Ok(report)
     }
 
     /// Flushes buffered writes and makes them durable.

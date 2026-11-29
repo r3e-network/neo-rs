@@ -264,7 +264,8 @@ bytes (as `reth db stat`):
   the network. It covers the chain store only, and needs a build with the
   RocksDB provider (`full` feature). A store that a running node holds can be
   read this way too, though the figures are then taken while the node writes
-  and a compaction during the scan can make it fail; for a running node, the
+  and a compaction during the scan can make it fail, in which case the command
+  reports the error and prints no table; for a running node, the
   console's measurement is the better tool.
 
 ## Operator actions
@@ -337,9 +338,11 @@ closures, metrics provider). `neo-node/src/admin.rs` is the only adapter:
   storage-volume figures) into a `NodeSnapshotStore` and `PeerTableStore`;
   snapshots older than 10 s are flagged stale in `/api/overview`;
 - the config validator re-uses startup validation;
-- the log tail source resolves the log file exactly like `init_tracing`
-  (file logging enabled + file path or dated `neo-node-*.log`) and re-reads a
-  bounded tail per request — JSON lines are parsed into structured entries;
+- the log tail source reads the file the log sink was opened on (the path
+  `init_tracing` resolved, fixed for the run; a daemon's redirected console
+  log included) and re-reads a bounded tail per request — JSON lines are
+  parsed into structured entries. The sink rotates the file by size underneath
+  (`docs/DEPLOYMENT.md`); the newest log stays at that path;
 - wallet/signer/TEE reports are assembled from the live runtime handles
   (`NodeWalletProvider`, `NodeSignerRuntime`, TEE facts passed at startup);
 - the roles report merges profile TOML state with the live facts passed at

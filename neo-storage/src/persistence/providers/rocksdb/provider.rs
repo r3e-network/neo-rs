@@ -360,13 +360,17 @@ impl StoreProvider for RocksDBStoreProvider {
                 "RocksDB provider has no open store to measure",
             ));
         }
-        Ok(live
-            .into_iter()
-            .map(|(source_path, store)| StoreSizes {
-                source_path,
-                report: store.key_space_sizes(prefix_len),
+        // A scan that stops early reports sizes that are wrong, not merely
+        // incomplete: a store's failure is returned instead of being skipped.
+        live.into_iter()
+            .map(|(source_path, store)| {
+                let report = store.key_space_sizes(prefix_len)?;
+                Ok(StoreSizes {
+                    source_path,
+                    report,
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

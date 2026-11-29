@@ -107,9 +107,10 @@ fn charge_standard_rate_limit(
     }
 }
 
-/// Answers a rejected request: the Standard-tier limiter is charged first
-/// so an unparsable or over-limit request cannot bypass rate limiting, then
-/// `error` becomes the response.
+/// Answers a rejected request, or a batch that is refused whole: the Standard
+/// tier limiter is charged once, so an unparsable or over-limit request, or a
+/// batch no entry of which is handed to `process_object`, cannot bypass rate
+/// limiting. `error` is the answer unless that charge is refused.
 fn rejected_request(
     filters: &RpcFilters,
     client_ip: Option<IpAddr>,
@@ -152,28 +153,24 @@ fn process_array(
     auth_header: Option<&str>,
     client_ip: Option<IpAddr>,
 ) -> (Option<Value>, bool) {
+    // Refused whole, so each is charged once at the Standard tier.
     if entries.is_empty() {
-        return (
-            Some(error_response(None, RpcError::invalid_request())),
-            false,
-        );
+        return rejected_request(filters, client_ip, RpcError::invalid_request());
     }
 
     if entries.len() > filters.max_batch_size {
-        return (
-            Some(error_response(
-                None,
-                RpcError::new(
-                    -32600,
-                    format!(
-                        "Batch too large: {} entries exceeds maximum of {}",
-                        entries.len(),
-                        filters.max_batch_size
-                    ),
-                    None,
+        return rejected_request(
+            filters,
+            client_ip,
+            RpcError::new(
+                -32600,
+                format!(
+                    "Batch too large: {} entries exceeds maximum of {}",
+                    entries.len(),
+                    filters.max_batch_size
                 ),
-            )),
-            false,
+                None,
+            ),
         );
     }
 
@@ -188,7 +185,16 @@ fn process_array(
                     responses.push(response);
                 }
             }
-            _ => responses.push(error_response(None, RpcError::invalid_request())),
+            // Not a request: charged at the Standard tier, as an unparsable
+            // request is. A refused charge is that entry's response; the
+            // entries after it are still judged by their own tiers.
+            _ => {
+                let outcome = charge_standard_rate_limit(filters, client_ip).unwrap_or_else(|| {
+                    RequestOutcome::error(error_response(None, RpcError::invalid_request()), false)
+                });
+                unauthorized |= outcome.unauthorized;
+                responses.extend(outcome.response);
+            }
         }
     }
 

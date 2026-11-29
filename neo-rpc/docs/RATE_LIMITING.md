@@ -10,6 +10,7 @@ The Neo RPC server includes comprehensive rate limiting to protect against DoS a
 - Each client IP address has independent rate limit buckets
 - Uses the `governor` crate with token bucket algorithm
 - Automatic cleanup of stale IP entries (10 minute timeout)
+- Bounded memory: above 16,384 tracked addresses, the ones used least recently are dropped (their buckets keep their state until they refill). An attacker rotating source addresses cannot grow the table without limit.
 
 ### Tiered Rate Limits
 
@@ -121,7 +122,7 @@ Example response:
 
 1. **Per-Request**: Each valid RPC request consumes tokens from the appropriate tier bucket
 2. **Batch Requests**: Each call in a batch is rate-limited independently
-3. **Invalid Requests**: Malformed requests are charged at the Standard tier to prevent bypass
+3. **Invalid Requests**: Malformed requests are charged at the Standard tier to prevent bypass. The same holds for a batch that is refused whole (empty, or over `max_batch_size`) and for batch entries that are not JSON objects: charged once, each, at the Standard tier.
 4. **Pre-Method Resolution**: Rate limiting happens before method execution, minimizing resource waste
 
 ## Security Considerations
@@ -205,16 +206,17 @@ After ~100 requests, you should receive `-32429` errors.
 
 ### Code Organization
 
-- **Middleware**: `neo-rpc/src/server/middleware/rate_limiter.rs`
+- **Middleware**: `neo-rpc-server/src/middleware/rate_limiter.rs`
   - `GovernorRateLimiter`: Main rate limiter implementation
   - `RateLimitConfig`: Configuration structure
   - `RateLimitTier`: Tier classification
 
-- **Integration**: `neo-rpc/src/server/routes/handlers.rs`
-  - `process_object`: Per-method rate limiting (lines 253-259)
-  - `charge_standard_rate_limit`: Standard tier enforcement
+- **Integration**: `neo-rpc-server/src/routes/handlers.rs`
+  - `process_request`: Per-method rate limiting
+  - `charge_standard_rate_limit`: Standard tier enforcement (malformed requests, refused batches)
 
-- **Configuration**: `neo-rpc/src/server/rpc_server_settings.rs`
+- **Admission**: `neo-rpc-server/src/routes/gate.rs` applies the per-IP admission limit (`admission_requests_per_second`) from the request head alone, before the body is read
+- **Configuration**: `neo-rpc-server/src/rpc_server_settings.rs`
   - `RpcServerConfig`: Configuration deserialization
   - Default values and validation
 
@@ -232,7 +234,7 @@ The implementation uses a token bucket algorithm via the `governor` crate:
 Rate limiting overhead is minimal:
 - O(1) per-request lookup using keyed rate limiter
 - Concurrent access via lock-free data structures
-- Periodic cleanup prevents memory growth
+- Periodic cleanup prevents memory growth, and the table of tracked addresses is capped (see above)
 
 ## Troubleshooting
 
