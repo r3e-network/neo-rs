@@ -296,7 +296,9 @@ fn truncate_tail(path: &Path, valid_length: u64, replayed_length: u64) -> io::Re
     sync_parent_directory(path)
 }
 
-#[cfg(test)]
+// Miri has no `fsync` for directories, which the tail repairs synchronize, so
+// these tests are not compiled for it.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use serde::Deserialize;

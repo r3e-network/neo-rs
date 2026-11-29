@@ -156,7 +156,9 @@ mod platform {
     }
 }
 
-#[cfg(test)]
+// Miri has no `fsync` for directories, which every swap here synchronizes, so
+// these tests are not compiled for it.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::{replace_file_durable, write_file_durable};
     use std::fs;

@@ -593,7 +593,9 @@ mod tests {
     #[cfg(unix)]
     fn set_writable(dir: &Path, writable: bool) {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(dir).expect("directory permissions");
+        let mut permissions = fs::metadata(dir)
+            .expect("directory permissions")
+            .permissions();
         permissions.set_mode(if writable { 0o755 } else { 0o555 });
         fs::set_permissions(dir, permissions).expect("directory permissions set");
     }
