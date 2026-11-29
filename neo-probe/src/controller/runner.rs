@@ -15,6 +15,8 @@ pub(super) enum LaunchError {
     Cancelled,
     Deadline,
     Spawn,
+    // Only the Windows Job Object containment can fail after the spawn.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Containment,
     Io,
     OutputTooLarge,

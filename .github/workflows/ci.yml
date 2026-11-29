@@ -73,7 +73,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The whole workspace is compiled twice (test profile with debuginfo, then
+    # doctests); a cold cache did not finish building within 15 minutes.
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
     - name: Reclaim runner disk space
@@ -154,7 +156,8 @@ jobs:
     - name: Run consensus integration tests
       run: cargo nextest run -p neo-tests --no-fail-fast
     - name: Run neo-rpc server tests
-      run: cargo nextest run -p neo-rpc --all-targets --features server --no-fail-fast
+      # The tests live in neo-rpc-server; the neo-rpc facade has none of its own.
+      run: cargo nextest run -p neo-rpc-server --all-targets --no-fail-fast
     - name: Run independent state-validator tests
       run: cargo nextest run -p neo-validator --all-targets --no-fail-fast
   fuzz-smoke:
@@ -307,7 +310,7 @@ jobs:
         - "neo-node --all-targets --no-default-features --features hsm-pkcs11"
         - "neo-node --all-targets --no-default-features --features full"
         - "neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11"
-        - "neo-rpc --all-targets --no-default-features --features client"
+        - "neo-rpc-client --all-targets --no-default-features"
         - "neo-rpc --all-targets --no-default-features --features server"
         - "neo-rpc --all-targets --no-default-features --features jsonrpsee-server"
         - "neo-system --all-targets --no-default-features --features state-verifier"
@@ -325,8 +328,9 @@ jobs:
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
+        # libudev-dev: hidapi (hsm-ledger) builds its C sources and needs it.
         packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
-          libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
+          libsnappy-dev libssl-dev libudev-dev libzstd-dev pkg-config zlib1g-dev
         version: 1.0
     - uses: dtolnay/rust-toolchain@master
       with:

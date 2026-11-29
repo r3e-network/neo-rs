@@ -93,5 +93,9 @@ jobs:
       # Miri interprets machine code, so only crates with a pure-Rust dependency
       # tree are eligible: neo-io links zstd's C library and neo-crypto links
       # blst and secp256k1. rust-toolchain.toml pins 1.100.0, hence `+nightly`.
+      # The durable-store tests write real files, which Miri only permits with
+      # its host isolation disabled.
       - name: Run Miri
         run: cargo +nightly miri test -p neo-primitives -p neo-json
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation

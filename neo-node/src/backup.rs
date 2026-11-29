@@ -145,16 +145,40 @@ pub(crate) fn create_backup(
 }
 
 /// Resolves the backup target to an absolute, lexically normalized path.
+///
+/// `std::path::absolute` removes `.` and `..` on Windows only; on Unix it only
+/// prepends the working directory, so the normalization is done here and the
+/// result is the same on every platform. Symbolic links are not resolved: the
+/// target does not exist yet.
 fn absolute_target(target: &Path) -> Result<PathBuf, String> {
     if target.as_os_str().is_empty() {
         return Err("backup target is empty".to_string());
     }
-    std::path::absolute(target).map_err(|err| {
+    let absolute = std::path::absolute(target).map_err(|err| {
         format!(
             "cannot resolve the backup target {}: {err}",
             target.display()
         )
-    })
+    })?;
+    Ok(normalize_lexically(&absolute))
+}
+
+/// Removes `.` components and lets `..` cancel the component before it, without
+/// touching the filesystem. A leading `..` that has nothing to cancel is kept.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
 }
 
 /// The store that holds the chain, and the directory its copy landed in.
@@ -180,10 +204,14 @@ fn primary_store<'a>(
         .or(first)
 }
 
-/// Whether two paths name the same location. Both are made absolute first,
-/// so a relative storage path and an absolute one still match.
+/// Whether two paths name the same location. Both are made absolute and
+/// lexically normalized first, so a relative storage path and an absolute one
+/// still match.
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    let resolve = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolve = |path: &Path| match std::path::absolute(path) {
+        Ok(absolute) => normalize_lexically(&absolute),
+        Err(_) => path.to_path_buf(),
+    };
     resolve(a) == resolve(b)
 }
 

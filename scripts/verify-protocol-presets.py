@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify neo-config protocol presets against live Neo N3 nodes.
+"""Verify the embedded protocol presets against live Neo N3 nodes.
 
-Compares every consensus-relevant field in ``neo-config/src/protocol.rs``
-(``mainnet()`` / ``testnet()``) with what a live C# node reports over
+Compares every consensus-relevant field in ``neo-protocol/src/config.rs``
+(``ProtocolConfigData::mainnet()`` / ``testnet()``, the source the normative
+``ProtocolSettings`` are built from) with what a live C# node reports over
 ``getversion``. Any mismatch here means the Rust node would fork from the
 network, so this check must stay green across releases.
 
@@ -22,7 +23,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PROTOCOL_RS = REPO_ROOT / "neo-config" / "src" / "protocol.rs"
+PROTOCOL_RS = REPO_ROOT / "neo-protocol" / "src" / "config.rs"
 
 DEFAULT_MAINNET = "http://seed1.neo.org:10332"
 DEFAULT_TESTNET = "http://seed1t5.neo.org:20332"
@@ -38,10 +39,10 @@ HF_ORDER = [
     "huyao",
 ]
 
+# Protocol fields that `getversion` reports as they are configured.
 FIELD_MAP = {
     "network": "network",
     "address_version": "addressversion",
-    "ms_per_block": "msperblock",
     "max_valid_until_block_increment": "maxvaliduntilblockincrement",
     "validators_count": "validatorscount",
     "max_transactions_per_block": "maxtransactionsperblock",
@@ -74,13 +75,17 @@ def parse_preset(kind: str) -> dict:
         raise SystemExit(f"cannot locate {kind}() in {PROTOCOL_RS}")
     body = m.group(1)
     nums: dict[str, int | None] = {}
-    for name in FIELD_MAP:
-        mm = re.search(r"%s: ([\d_]+)" % name, body)
-        if mm:
-            nums[name] = int(mm.group(1).replace("_", ""))
-    av = re.search(r"address_version: (0x[0-9a-fA-F]+|\d+)", body)
-    if av:
-        nums["address_version"] = int(av.group(1), 0)
+    # Every field must be found: a renamed one would otherwise read as a
+    # mismatch against the live value instead of as a broken check.
+    for name in (*FIELD_MAP, "ms_per_block"):
+        mm = re.search(r"\b%s: ([\d_]+)," % name, body)
+        if not mm:
+            raise SystemExit(f"cannot find {name} in {kind}() in {PROTOCOL_RS}")
+        nums[name] = int(mm.group(1).replace("_", ""))
+    av = re.search(r"\baddress_version: (0x[0-9a-fA-F]+|\d+),", body)
+    if not av:
+        raise SystemExit(f"cannot find address_version in {kind}() in {PROTOCOL_RS}")
+    nums["address_version"] = int(av.group(1), 0)
     return {
         "nums": nums,
         "keys": re.findall(r'"([0-9a-f]{66})"\.to_string\(\)', body),
@@ -95,7 +100,7 @@ def check(label: str, url: str, kind: str) -> bool:
     ok = True
 
     print("\n" + "=" * 64)
-    print(f"{label}   (neo-config::{kind}()   vs   {url})")
+    print(f"{label}   (neo-protocol::{kind}()   vs   {url})")
     print("=" * 64)
 
     for rust_key, live_key in FIELD_MAP.items():
@@ -103,6 +108,15 @@ def check(label: str, url: str, kind: str) -> bool:
         good = r == l
         ok &= good
         print(f"  [{'OK      ' if good else 'MISMATCH'}] {rust_key:34s} rust={r}  live={l}")
+
+    # `getversion` reports the policy contract's effective block interval, which
+    # the committee may change on-chain, not the protocol default. From the
+    # Echidna hardfork on this node reads that on-chain value first too, so the
+    # two are not comparable here.
+    print(
+        f"  [info    ] {'ms_per_block':34s} protocol default="
+        f"{rust['nums']['ms_per_block']}  live policy value={live.get('msperblock')}"
+    )
 
     rk, lk = rust["keys"], live["standbycommittee"]
     if rk == lk:
