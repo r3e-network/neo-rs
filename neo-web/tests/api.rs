@@ -16,6 +16,19 @@ use serde_json::{Value, json};
 const NETWORK: u32 = 860_833_102;
 const NEO_HASH: &str = "0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5";
 
+/// The handle table of the module is shared by every test of this binary, and a
+/// closed handle is handed on at once: asked for again after another test has
+/// opened a chain, it names that chain. The tests that work with chains hold
+/// this lock, so that they run one at a time.
+static HANDLE_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Taken even if an earlier test panicked while holding it.
+fn lock_handle_table() -> std::sync::MutexGuard<'static, ()> {
+    HANDLE_TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Sends a request through the C ABI, the way the page does.
 fn call(request: &Value) -> Value {
     let bytes = request.to_string().into_bytes();
@@ -136,6 +149,7 @@ fn creates_a_key_that_imports_back() {
 
 #[test]
 fn chain_verifies_mainnet_headers_through_the_abi() {
+    let _handle_table = lock_handle_table();
     let opened = ok(json!({ "method": "chain_open", "anchor": fixture(999)["raw"] }));
     let chain = opened["chain"].clone();
 
@@ -248,6 +262,7 @@ fn state_root_signed_by(root: &Value, signer: &KeyPair) -> Value {
 
 #[test]
 fn verifies_only_state_roots_the_designated_validators_signed() {
+    let _handle_table = lock_handle_table();
     let validator = KeyPair::from_private_key(&[7u8; 32]).expect("key");
     let public_key = format!("0x{}", Hex::encode(validator.compressed_public_key()));
     let root_hash = format!("0x{}", "22".repeat(32));

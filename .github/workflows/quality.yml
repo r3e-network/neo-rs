@@ -97,5 +97,8 @@ jobs:
         run: cargo +nightly miri test -p neo-primitives -p neo-json
         env:
           # proptest replays persisted failures from a file below the working
-          # directory, which Miri's host isolation refuses.
+          # directory, which Miri's host isolation refuses. Turning that off
+          # takes the variable in the interpreted program, and under isolation
+          # Miri passes no environment variable but its own.
           PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
+          MIRIFLAGS: -Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE
