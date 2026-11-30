@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "neo-actors"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "neo-admin"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bytes",
  "hex",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "neo-ai-agent"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "neo-benches"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "criterion",
  "neo-crypto",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "neo-consensus"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "neo-crypto"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "bitvec",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "neo-fs"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "neo-crypto",
  "prost",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "neo-hsm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "neo-io"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "neo-json"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "hashbrown 0.14.5",
  "indexmap 2.8.0",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "neo-ledger"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "dashmap",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "neo-light-client"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "neo-crypto",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "neo-mempool"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "neo-ledger",
  "neo-native-contracts",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "neo-native-contracts"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "blst",
  "memchr",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "neo-node"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "neo-oracle"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "neo-p2p"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "bitvec",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "neo-primitives"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bitflags 2.13.2",
  "bs58",
@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "neo-probe"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "neo-ai-agent",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "neo-protocol"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "neo-crypto",
  "neo-io",
@@ -2866,14 +2866,14 @@ dependencies = [
 
 [[package]]
 name = "neo-rpc"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "neo-rpc-server",
 ]
 
 [[package]]
 name = "neo-rpc-client"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "neo-rpc-server"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "neo-signer-server"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "neo-smart-contract"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "dashmap",
  "indexmap 2.8.0",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "neo-state-service"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "neo-crypto",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "neo-storage"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "fastbloom",
  "hashbrown 0.14.5",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "neo-system"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "neo-tee"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "neo-tests"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "criterion",
  "neo-consensus",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "neo-validator"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "neo-vm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bitflags 2.13.2",
  "neo-crypto",
@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "neo-wallets"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "neo-web"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",

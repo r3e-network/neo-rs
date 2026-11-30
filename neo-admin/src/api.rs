@@ -903,7 +903,7 @@ pub(crate) fn snapshot_store_for_testing() -> crate::state::NodeSnapshotStore {
 fn test_snapshot() -> crate::state::NodeSnapshot {
     use crate::state::NodeSnapshot;
     NodeSnapshot {
-        version: "0.22.0".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         network_name: "privatenet".to_string(),
         network_magic: "0x4e454f50".to_string(),
         started_at_unix: 0,

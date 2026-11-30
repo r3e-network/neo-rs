@@ -333,7 +333,7 @@ async fn overview_returns_snapshot_with_token() {
         .await;
     assert_eq!(response.status(), 200);
     let body: serde_json::Value = serde_json::from_slice(response.body()).expect("overview json");
-    assert_eq!(body["snapshot"]["version"], "0.22.0");
+    assert_eq!(body["snapshot"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["stale"].is_boolean());
     assert!(body["uptime_secs"].is_u64());
 }

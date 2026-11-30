@@ -1,7 +1,7 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 0.22.0
-> **Last Updated**: 2026-11-24
+> **Version**: 0.23.0
+> **Last Updated**: 2026-11-30
 > **Target Compatibility**: Neo N3 v3.11.2
 
 Comprehensive deployment documentation for the Neo N3 Rust node implementation.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-11-30
+
 ### Added
 - Web admin console for the node daemon ([docs/admin-console.md](docs/admin-console.md)): dashboard with live charts, node roles, peer table, log viewer, configuration editing with a diff to review before applying, and the signer / TEE posture.
 - Health listener routes: `/live` (liveness, 200 while the process runs) and `/ready`, `/readyz` (aliases of `/healthz`). The container health check probes `/live`, so a node that is still syncing reports `healthy`.

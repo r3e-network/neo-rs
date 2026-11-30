@@ -133,7 +133,8 @@ what is trusted and how to embed the module.
 
 | neo-rs Version | Neo N3 Version | C# Reference                                                                                      |
 | -------------- | -------------- | ------------------------------------------------------------------------------------------------- |
-| Unreleased     | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (`ASSERTMSG`/`ABORTMSG` message semantics, content-based script equality for `CALLA`, P2P payload size limits) |
+| Unreleased     | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (no additional behavioural delta yet) |
+| 0.23.0         | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (`ASSERTMSG`/`ABORTMSG` message semantics, content-based script equality for `CALLA`, P2P payload size limits; NEP-2 standard keys) |
 | 0.22.0         | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) (HF_Iara / HF_Jackalope, TemporaryStorage, Huyao dynamic pricing) |
 | 0.21.0         | 3.10.2         | [v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2) |
 | 0.20.0         | 3.10.2         | [v3.10.2](https://github.com/neo-project/neo/releases/tag/v3.10.2) (multisig public-key check; NeoVM stays v3.10.1; Rust 1.99) |
