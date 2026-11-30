@@ -60,4 +60,3 @@ jobs:
         # OCI attestations (`docker buildx imagetools inspect <ref>`).
         provenance: true
         sbom: true
-        timeout-minutes: 60
