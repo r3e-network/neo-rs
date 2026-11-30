@@ -166,9 +166,9 @@ $checks = [ordered]@{
     deny = {
         if (-not (Has 'cargo-deny')) { Skip 'cargo-deny is not installed' }
         Cargo deny check licenses bans sources
-        # Soft on purpose, as in CI: the step fails on "unmaintained" crates that
-        # have no fixed release. The list is in the `deny` job of ci.yml.
-        if ($LASTEXITCODE -ne 0) { Write-Host 'advisories are open: see the deny job in .github/workflows/ci.yml' }
+        # Hard, as in CI: the only tolerated notices are the documented
+        # "unmaintained" entries in the `ignore` list of deny.toml.
+        Cargo deny check advisories
     }
     stable = {
         if (-not $rustup) { Skip 'rustup is not installed' }

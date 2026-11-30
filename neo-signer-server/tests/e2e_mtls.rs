@@ -15,6 +15,8 @@
 //! * [`replayed_attestation_challenge_is_refused`] — single-use nonces;
 //! * [`client_without_certificate_is_refused`] — mTLS enforcement plus a
 //!   plaintext request against the TLS-only listener;
+//! * [`an_http2_connection_is_refused`] — an HTTP/2 preface over TLS is
+//!   answered as HTTP/1 or closed, never upgraded;
 //! * [`sealed_signing_key_survives_a_server_restart`] — SealedKey-backed key
 //!   persists across restarts and keeps signing under the same public key.
 
@@ -385,6 +387,71 @@ async fn client_without_certificate_is_refused() {
         "plaintext must never receive an HTTP response, got {} bytes: {:?}",
         received.len(),
         String::from_utf8_lossy(&received)
+    );
+
+    harness.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_http2_connection_is_refused() {
+    let harness = start_signer(FaultPolicy::default()).await;
+
+    // A raw TLS client that presents the node certificate exactly like the
+    // real transport, but writes bytes itself: the HTTP/2 connection preface.
+    let ca = harness.pki.ca_cert_pem.clone();
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls_pemfile::certs(&mut ca.as_slice()) {
+        roots
+            .add(certificate.expect("CA certificate"))
+            .expect("root store");
+    }
+    let client_cert_pem = harness.pki.client_cert_pem.clone();
+    let client_certs = rustls_pemfile::certs(&mut client_cert_pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .expect("client certificate PEM");
+    let client_key_pem = harness.pki.client_key_pem.clone();
+    let client_key = rustls_pemfile::pkcs8_private_keys(&mut client_key_pem.as_slice())
+        .next()
+        .expect("client private key")
+        .expect("client private key PEM");
+    let tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            client_certs,
+            rustls::pki_types::PrivateKeyDer::Pkcs8(client_key),
+        )
+        .expect("client configuration");
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+    let server_name =
+        rustls::pki_types::ServerName::try_from("localhost".to_string()).expect("server name");
+    let tcp = tokio::net::TcpStream::connect(harness.server.local_addr())
+        .await
+        .expect("TCP connect");
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("TLS handshake");
+
+    // The HTTP/2 connection preface, exactly as a client sends it.
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .expect("preface write");
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 256];
+    loop {
+        match tls.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => received.extend_from_slice(&buffer[..read]),
+        }
+    }
+    let received = String::from_utf8_lossy(&received);
+    // The preface is either answered with an HTTP/1 error or met with a
+    // close. An HTTP/2-capable listener would answer with a SETTINGS frame,
+    // which is neither.
+    assert!(
+        received.is_empty() || received.starts_with("HTTP/1.1 4"),
+        "no upgrade, no HTTP/2 frames: {}",
+        received.escape_debug()
     );
 
     harness.server.shutdown().await;

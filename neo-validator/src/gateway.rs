@@ -20,6 +20,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 /// Reply body of both listeners: a complete JSON document.
@@ -28,26 +29,68 @@ type Reply = Full<Bytes>;
 /// Deadline for a request head; a connection that sends nothing is dropped.
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Connections one listener serves at once; one over the cap is closed
+/// without being read, as in the admin console.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Pause after a failed accept, so a persistent error cannot spin the loop.
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Admission limits of one listener, overridable in tests.
+#[derive(Clone, Copy)]
+pub(crate) struct ListenerLimits {
+    pub max_connections: usize,
+    pub header_read_timeout: std::time::Duration,
+}
+
+impl Default for ListenerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            header_read_timeout: HEADER_READ_TIMEOUT,
+        }
+    }
+}
+
 /// Serves `handle` on the connections `listener` accepts, over HTTP/1 only.
 ///
 /// HTTP/2 is not compiled in, so an HTTP/2 preface is answered with a `400`
-/// by the HTTP/1 parser and the h2 code path does not exist here. Each
-/// connection runs on its own task; the accept loop never ends.
-async fn serve_http1<F, Fut>(listener: tokio::net::TcpListener, handle: F) -> Result<()>
+/// by the HTTP/1 parser and the h2 code path does not exist here. At most
+/// [`MAX_CONCURRENT_CONNECTIONS`] connections are live at a time: a slot is
+/// taken after the accept and released when the connection ends, and one over
+/// the cap is closed without being read. A failed accept pauses before it is
+/// retried. Each connection runs on its own task; the accept loop never ends.
+async fn serve_http1<F, Fut>(
+    listener: tokio::net::TcpListener,
+    limits: ListenerLimits,
+    handle: F,
+) -> Result<()>
 where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<Reply>> + Send + 'static,
 {
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 warn!(%error, "gateway accept failed");
+                tokio::time::sleep(ACCEPT_RETRY).await;
                 continue;
             }
         };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            warn!(
+                %peer,
+                "gateway is serving {} connections; closing a new one",
+                limits.max_connections
+            );
+            continue;
+        };
         let handle = handle.clone();
         tokio::spawn(async move {
+            // The slot lives as long as the connection.
+            let _slot = slot;
             let service = service_fn(move |request| {
                 let handle = handle.clone();
                 async move { Ok::<_, Infallible>(handle(request).await) }
@@ -56,7 +99,7 @@ where
             // hyper checks the deadline with this timer, and refuses to serve
             // a connection at all when the deadline has none.
             http.timer(hyper_util::rt::TokioTimer::new());
-            http.header_read_timeout(HEADER_READ_TIMEOUT);
+            http.header_read_timeout(limits.header_read_timeout);
             if let Err(error) = http.serve_connection(TokioIo::new(stream), service).await {
                 warn!(%peer, %error, "gateway connection closed with an error");
             }
@@ -97,10 +140,14 @@ impl ProxyGateway {
     }
 
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        serve_http1(bind(listen).await?, move |request| {
-            let gateway = self.clone();
-            async move { gateway.handle(request).await }
-        })
+        serve_http1(
+            bind(listen).await?,
+            ListenerLimits::default(),
+            move |request| {
+                let gateway = self.clone();
+                async move { gateway.handle(request).await }
+            },
+        )
         .await
         .context("proxy server stopped")
     }
@@ -263,10 +310,14 @@ impl AdminApi {
     }
 
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        serve_http1(bind(listen).await?, move |request| {
-            let api = self.clone();
-            async move { api.handle(request).await }
-        })
+        serve_http1(
+            bind(listen).await?,
+            ListenerLimits::default(),
+            move |request| {
+                let api = self.clone();
+                async move { api.handle(request).await }
+            },
+        )
         .await
         .context("admin server stopped")
     }

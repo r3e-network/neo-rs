@@ -166,20 +166,15 @@ jobs:
     # windows and x86_64-unknown-linux-gnu dependency closures.
     - name: cargo deny (licenses, bans, sources)
       run: cargo deny check licenses bans sources
-    # SOFT GATE, AND DELIBERATELY NOT COUNTED AS A PASS. It fails on "unmaintained"
-    # crates, not on a vulnerability: with the rustls 0.21 / webpki 0.101 stack gone
-    # (hyper 1 / rustls 0.23 migration of 2026-11), `cargo deny check advisories`
-    # reports only RUSTSEC-2026-0542 (humantime), RUSTSEC-2025-0134 (rustls-pemfile)
-    # and RUSTSEC-2024-0449 (unsafe-libyaml), none with a fixed release (checked
-    # locally against the advisory database of 2026-11-30, exit 1).
-    # Whether "unmaintained" is tolerated is a policy decision and is not made here;
-    # it would be an entry in the `ignore` list of deny.toml. One vulnerability advisory
-    # is open on an opt-in feature and is not in the graph this step resolves:
-    # RUSTSEC-2026-0286 (cryptoki 0.6.2, feature `hsm-pkcs11`).
-    # Do not treat a green run of this step as evidence without reading its output.
+    # HARD GATE since the rustls 0.23 and cryptoki 0.10 migrations closed the last
+    # vulnerability advisory (checked locally with cargo-deny 0.20.2 against the
+    # advisory database of 2026-11-30, both the windows and the
+    # x86_64-unknown-linux-gnu dependency closure, exit 0). The only tolerated
+    # notices are the documented "unmaintained" entries in the `ignore` list of
+    # deny.toml, each naming what pulls the crate; anything with a fixed release
+    # is upgraded, not ignored. A new advisory on the graph fails this job.
     - name: cargo deny (advisories)
       run: cargo deny check advisories
-      continue-on-error: true
 
   protocol-consistency-goldens:
     name: Protocol consistency goldens

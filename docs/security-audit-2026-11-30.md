@@ -25,7 +25,7 @@ and deliberately left as it is; nothing there is presented as fixed.
 | Wallet and key handling (NEP-2, NEP-6, HSM signature decoding) | 1 critical interoperability defect, 1 medium; fixed |
 | Network-facing input (P2P, RPC, admin, signer, validator, health, UPnP) | 5 findings, fixed; 1 documented |
 | Configuration and storage paths | 3 findings, fixed; 2 documented |
-| Dependencies (`cargo audit`) | every vulnerable advisory in the default graph cleared; 1 remains, opt-in and unreachable |
+| Dependencies (`cargo audit`) | every vulnerable advisory in the default graph cleared; the last one (cryptoki, opt-in) upgraded — zero vulnerabilities at the close |
 | Local gates | format, clippy, tests, parity, dependency policy, stable check: all six pass after the last change (*Verification*) |
 
 The most serious defects were not in the consensus code but around it: a
@@ -156,7 +156,8 @@ into the node through `reqwest`, the HTTP client of the oracle, probe and AI
 modules). Each listener owns an accept loop with a request-head deadline
 (15 s admin and health, 30 s signer and validator, the RPC server's configured
 header timeout), a connection cap (RPC `MaxConcurrentConnections`, 64
-elsewhere except the validator gateways), a pause after a failed accept, a
+elsewhere, taken after the accept so one over the cap is closed without being
+read), a pause after a failed accept, a
 bind error as an error and a graceful shutdown. The admin console reads the
 client address from the TCP peer of the connection
 (`neo-admin/src/api.rs::serve_http1`), which is where `require_auth` takes it
@@ -165,13 +166,15 @@ from. The RPC WebSocket upgrade is handed from the gate to the socket.
 Tests: `a_stalled_request_head_is_closed_at_the_deadline`,
 `connections_over_the_cap_are_closed_without_being_read`,
 `an_http2_connection_is_refused`, `the_routes_see_the_peer_of_the_connection_they_arrive_on`
-(`neo-admin`); the three first also in `neo-node/src/health.rs`;
+(`neo-admin`); the three first also in `neo-node/src/health.rs` and in
+`neo-validator/src/gateway/tests.rs`;
 `stalled_request_head_is_cut_off_at_the_deadline`,
 `websocket_upgrade_hands_the_connection_to_the_ws_handler`
 (`neo-rpc-server/src/routes/gate_tests.rs`);
 `declared_body_over_the_limit_is_refused_before_it_is_read`
-(`neo-validator`). The accept loops of the signer server and of the validator
-gateways have no socket-level test.
+(`neo-validator`); `an_http2_connection_is_refused`
+(`neo-signer-server/tests/e2e_mtls.rs`, the HTTP/2 preface over TLS with a
+client certificate).
 
 ### 8. Medium — CORS was on by default (fixed)
 
@@ -234,13 +237,20 @@ at 0.4.20, the patched release; it stays in the graph as a dependency of
 `reqwest` and serves nothing. `pprof` is removed (no code called it, and it
 alone pulled the old `quick-xml` into the lock file).
 
-One advisory remains: `cryptoki` 0.6.2, RUSTSEC-2026-0286 (out-of-bounds read
-when decoding `CKA_ALLOWED_MECHANISMS`). It is behind the opt-in `hsm-pkcs11`
-feature, `neo-hsm` never reads that attribute, and the fix is a `0.6` to
-`0.10` API migration. Eight "unmaintained" notices remain (bincode, chrono,
-fxhash, humantime, mach, paste, rustls-pemfile, unsafe-libyaml), none with a
-fixed release; `cargo deny check advisories` errors on three of them (humantime,
-rustls-pemfile, unsafe-libyaml), which is why that CI step stays a soft gate.
+The last vulnerable advisory is closed: `cryptoki` 0.6.2 → 0.10.1 (with
+`cryptoki-sys` 0.4), the `0.6` to `0.10` API migration RUSTSEC-2026-0286
+(out-of-bounds read when decoding `CKA_ALLOWED_MECHANISMS`) asked for, behind
+the opt-in `hsm-pkcs11` feature; the node and the HSM crate compile with it.
+`cargo audit` reports zero vulnerabilities. Eight "unmaintained" notices
+remain (bincode, chrono, fxhash, humantime, mach, paste, rustls-pemfile,
+unsafe-libyaml), none with a fixed release to upgrade to; the four that
+`cargo deny check advisories` errors on (humantime, rustls-pemfile,
+unsafe-libyaml, chrono — the last only in the windows dependency closure) and
+bincode (a warning there) are the only ignores `deny.toml` carries — stale
+ignores that no longer matched anything were removed, so a downgrade or a
+reintroduction fails the gate — and the advisories check is a hard CI gate
+since the change (verified against both the windows and the
+x86_64-unknown-linux-gnu closures, warning-free).
 
 ## Reviewed and left as it is
 
@@ -261,9 +271,6 @@ rustls-pemfile, unsafe-libyaml), which is why that CI step stays a soft gate.
   change to the read-write set tracker and was not made in this audit.
 * `LedgerContext::transactions_by_hash` is a cache that no production path
   fills; it is dead weight, not a defect.
-* The validator gateways (`neo-validator/src/gateway.rs`) have a request-head
-  deadline and a body limit but no connection cap. They sit behind the
-  validator's own network policy; a cap would be the next hardening step.
 * `profiling-full` enables `tracing-timing` and `tracing-flame`; no code wires
   either into a subscriber, so today the feature adds nothing over
   `profiling`.
@@ -278,9 +285,9 @@ Local lanes run on the working tree after the last change
 |---|---|
 | fmt | clean |
 | clippy | pass |
-| test | pass (5747 passed, 0 failed, 80 ignored; 208 s) |
-| parity | pass (212 s) |
-| deny | pass (bans, licenses, sources) |
+| test | pass (5751 passed, 0 failed, 80 ignored; 113 s) |
+| parity | pass (207 s) |
+| deny | pass (licenses, bans, sources; the hard advisories gate on the windows and the linux closures, warning-free) |
 | stable | pass (`cargo check --locked --workspace --all-targets` on the stable toolchain) |
 
 Not run in this audit: `miri`, `coverage`, `fuzz`, `formal`,

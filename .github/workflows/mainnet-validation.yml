@@ -31,6 +31,10 @@ jobs:
   replay-and-roots:
     name: MainNet replay and C# state-root differential
     runs-on: [self-hosted, neo-mainnet-data]
+    # The other job that may run past fifteen minutes: it replays a bounded
+    # mainnet span against the C# state-root reference on the self-hosted
+    # runner, so no shared-runner minutes are billed and no CI budget cap
+    # applies. Hand-dispatched only, so it never gates a pull request.
     timeout-minutes: 180
     steps:
       - name: Checkout

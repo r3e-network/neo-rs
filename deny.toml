@@ -9,16 +9,18 @@ exclude-dev = false
 [advisories]
 version = 2
 yanked = "warn"
-# Tracked dependency-debt advisories. Prefer upgrading warp/hyper/rand stacks
-# over silent silence — IDs are listed so CI stays green while upgrades land.
+# Tracked advisory-notice ignores. Anything with a fixed release is upgraded,
+# not ignored (the advisories check is a hard gate since the rustls 0.23 and
+# cryptoki 0.10 migrations); an ignore that no longer matches anything is
+# removed, so a downgrade or a reintroduction fails the gate. The five entries
+# below are "unmaintained" notices with no fixed release; each names what
+# pulls the crate.
 ignore = [
-    { id = "RUSTSEC-2026-0190", reason = "anyhow Error::downcast_mut unsound; no consensus use of downcast_mut on context-wrapped errors" },
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained; migration tracked with serialization cleanup" },
-    { id = "RUSTSEC-2026-0258", reason = "h2 empty DATA frames; pulled via hyper 0.14/warp; upgrade with HTTP stack migration" },
-    { id = "RUSTSEC-2026-0002", reason = "hashbrown/related IterMut stacked borrows; transitive; monitored" },
-    { id = "RUSTSEC-2026-0253", reason = "lru pop panic safety; limited exposure in inventory caches" },
-    { id = "RUSTSEC-2026-0097", reason = "rand custom logger; node does not install a rand-using logger callback" },
-    { id = "RUSTSEC-2023-0071", reason = "legacy advisory id placeholder if resurfaced via rustls-pemfile unmaintained chain" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no fixed release; only pulled by env_logger for CLI/test logging" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained (upstream archived, no safe upgrade); feature-gated path of the rustls 0.23 stack" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained, no fixed release; pulled by the deprecated serde_yaml for local YAML files" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release; direct dependency used for wall-clock formatting; a time-crate migration is tracked separately" },
 ]
 
 [licenses]
