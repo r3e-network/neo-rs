@@ -63,16 +63,20 @@ thiserror = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
-# Web server
-warp = { workspace = true, features = ["compression-gzip"] }
+# Web server. `websocket`: the `/ws` subscriptions route.
+warp = { workspace = true, features = ["compression-gzip", "websocket"] }
 hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+tower-service = { workspace = true }
 # Updated to 0.26.0 to resolve indexmap version conflicts (tower dependency)
 jsonrpsee = { version = "0.26.0", optional = true, default-features = false, features = ["server"] }
 
 # TLS
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { version = "0.6" }
+rustls-native-certs = "0.8"
 p12 = { version = "0.6" }
 sha1 = { version = "0.10" }
 
@@ -97,6 +101,12 @@ zeroize = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `warp::test` drives the routes in-process; `tower::service_fn` stands in
+# for the routes where the gate is tested on its own.
+warp = { workspace = true, features = ["test"] }
+tower = { version = "0.5", features = ["util"] }
+# Test identity for the PKCS#12 TLS configuration.
+rcgen = "0.12"
 
 [features]
 default = []

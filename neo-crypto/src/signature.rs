@@ -9,14 +9,9 @@ use ed25519_dalek::{
     VerifyingKey as Ed25519VerifyingKey,
 };
 use k256::elliptic_curve::PrimeField as K256PrimeField;
-use k256::elliptic_curve::group::prime::PrimeCurveAffine;
-use k256::elliptic_curve::ops::MulByGenerator;
-use k256::elliptic_curve::sec1::{
-    FromEncodedPoint as K256FromEncodedPoint, ToEncodedPoint as K256ToEncodedPoint,
-};
+use k256::elliptic_curve::{CurveAffine, sec1::FromSec1Point as K256FromSec1Point};
 use k256::{
-    AffinePoint as K256AffinePoint, EncodedPoint as K256EncodedPoint,
-    ProjectivePoint as K256ProjectivePoint, Scalar as K256Scalar,
+    AffinePoint as K256AffinePoint, ProjectivePoint as K256ProjectivePoint, Scalar as K256Scalar,
 };
 use num_bigint::{BigInt, Sign};
 use num_traits::{One, Zero};
@@ -26,7 +21,7 @@ use p256::{
         Signature, SigningKey, VerifyingKey,
         signature::hazmat::{PrehashSigner, PrehashVerifier},
     },
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
 };
 use rand::{RngCore, rngs::OsRng};
 use secp256k1::{
@@ -35,6 +30,9 @@ use secp256k1::{
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+/// SEC1 encoding of a secp256k1 point.
+type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
 
 /// ECDSA operations for secp256k1 (Bitcoin's curve).
 pub struct Secp256k1Crypto;
@@ -289,13 +287,13 @@ impl Secp256k1Crypto {
         let mut compressed = [0u8; 33];
         compressed[0] = if y_bit { 0x03 } else { 0x02 };
         compressed[1..].copy_from_slice(&to_32_bytes_be(&x));
-        let encoded = K256EncodedPoint::from_bytes(compressed)
+        let encoded = K256Sec1Point::from_bytes(compressed)
             .map_err(|_| CryptoError::invalid_signature("Invalid R point encoding"))?;
-        let r_affine =
-            Option::<K256AffinePoint>::from(K256AffinePoint::from_encoded_point(&encoded))
-                .ok_or_else(|| {
-                    CryptoError::invalid_signature("R point is not valid on the secp256k1 curve")
-                })?;
+        let r_affine = K256AffinePoint::from_sec1_point(&encoded)
+            .into_option()
+            .ok_or_else(|| {
+                CryptoError::invalid_signature("R point is not valid on the secp256k1 curve")
+            })?;
 
         // Q = eInvrInv * G + srInv * R (C# SumOfTwoMultiplies).
         let e_invr_inv_scalar = K256Scalar::from_repr(to_32_bytes_be(&e_invr_inv).into());
@@ -320,7 +318,7 @@ impl Secp256k1Crypto {
             ));
         }
 
-        Ok(q_affine.to_encoded_point(true).as_bytes().to_vec())
+        Ok(q_affine.to_sec1_point(true).as_bytes().to_vec())
     }
 }
 
@@ -336,7 +334,7 @@ pub const NEOFS_ECDSA_SHA512_SIGNATURE_LEN: usize = 65;
 impl Secp256r1Crypto {
     /// Generates a new random private key.
     pub fn generate_private_key() -> [u8; 32] {
-        let secret_key = P256SecretKey::random(&mut OsRng);
+        let secret_key = P256SecretKey::generate();
         let bytes = secret_key.to_bytes();
         let mut key = [0u8; 32];
         key.copy_from_slice(bytes.as_slice());
@@ -348,7 +346,7 @@ impl Secp256r1Crypto {
         let signing_key = SigningKey::try_from(private_key.as_slice())
             .map_err(|e| CryptoError::invalid_key(format!("Invalid private key: {e}")))?;
         let verifying_key = VerifyingKey::from(&signing_key);
-        Ok(verifying_key.to_encoded_point(true).as_bytes().to_vec())
+        Ok(verifying_key.to_sec1_point(true).as_bytes().to_vec())
     }
 
     /// Signs a message with secp256r1.
@@ -360,8 +358,9 @@ impl Secp256r1Crypto {
         let signing_key = SigningKey::try_from(private_key.as_slice())
             .map_err(|e| CryptoError::invalid_key(format!("Invalid private key: {e}")))?;
         let signature: Signature = signing_key.sign(message);
-        // normalize_s() returns the low-S variant (or None when already low-S).
-        let signature = signature.normalize_s().unwrap_or(signature);
+        // normalize_s() returns the low-S variant, or the signature itself
+        // when it is already low-S.
+        let signature = signature.normalize_s();
         let bytes: [u8; 64] = signature.to_bytes().into();
         Ok(bytes)
     }
@@ -376,8 +375,8 @@ impl Secp256r1Crypto {
         let signature: Signature = signing_key
             .sign_prehash(message_digest)
             .map_err(|e| CryptoError::invalid_signature(format!("Failed to sign: {e}")))?;
-        // normalize_s() returns the low-S variant (or None when already low-S).
-        let signature = signature.normalize_s().unwrap_or(signature);
+        // Same low-S normalization as [`Secp256r1Crypto::sign`].
+        let signature = signature.normalize_s();
         Ok(signature.to_bytes().into())
     }
 
@@ -415,7 +414,7 @@ impl Secp256r1Crypto {
         let public_key = P256PublicKey::from_sec1_bytes(public_key)
             .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
         // `ring` only reads uncompressed SEC1 points.
-        let encoded_point = ToEncodedPoint::to_encoded_point(&public_key, false);
+        let encoded_point = ToSec1Point::to_sec1_point(&public_key, false);
 
         let signature = Signature::try_from(signature.as_slice())
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
@@ -502,8 +501,11 @@ pub struct Ed25519Crypto;
 impl Ed25519Crypto {
     /// Generates a new random private key using cryptographically secure RNG.
     pub fn generate_private_key() -> [u8; 32] {
-        let signing_key = Ed25519SigningKey::generate(&mut OsRng);
-        signing_key.to_bytes()
+        // ed25519-dalek 3 takes its randomness from `rand_core` 0.10, which this
+        // workspace does not link; a seed is any 32 random bytes.
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        Ed25519SigningKey::from_bytes(&seed).to_bytes()
     }
 
     /// Derives public key from private key.

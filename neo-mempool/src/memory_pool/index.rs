@@ -45,6 +45,10 @@ impl PoolIndex {
         self.transactions.get_mut(hash)
     }
 
+    pub(super) fn keys(&self) -> impl Iterator<Item = &UInt256> {
+        self.transactions.keys()
+    }
+
     pub(super) fn values(&self) -> impl Iterator<Item = &PoolItem> {
         self.transactions.values()
     }

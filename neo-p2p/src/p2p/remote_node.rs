@@ -522,9 +522,7 @@ impl RemoteNode {
             })
             .unwrap_or(0);
 
-        let services = version.capabilities.iter().fold(0u64, |mask, capability| {
-            mask | (1u64 << capability.capability_type().to_byte() as u64)
-        });
+        let services = service_mask(&version.capabilities);
 
         RemoteNodeSnapshot {
             remote_address: self.endpoint,
@@ -536,6 +534,18 @@ impl RemoteNode {
             timestamp: unix_secs(),
         }
     }
+}
+
+/// The service bits a peer advertises. A capability type this node does not
+/// know keeps the byte it was sent with, and the mask is only 64 bits wide.
+fn service_mask(capabilities: &[super::payloads::NodeCapability]) -> u64 {
+    capabilities.iter().fold(0u64, |mask, capability| {
+        let bit = u32::from(capability.capability_type().to_byte());
+        match 1u64.checked_shl(bit) {
+            Some(flag) => mask | flag,
+            None => mask,
+        }
+    })
 }
 
 #[async_trait]
@@ -749,7 +759,7 @@ fn relay_contribution(
 mod tests {
     use super::{
         RemoteNode, lifecycle::HandshakeGateDecision, message_handlers,
-        register_message_received_handler,
+        register_message_received_handler, service_mask,
     };
     use crate::p2p::events::{MessageReceivedHandler, NetworkMessageRef};
     use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
@@ -779,6 +789,35 @@ mod tests {
         tx.set_script(script);
         tx.set_witnesses(vec![Witness::empty()]);
         tx
+    }
+
+    #[test]
+    fn service_mask_ignores_capability_types_outside_the_mask() {
+        use crate::p2p::payloads::NodeCapability;
+        use neo_primitives::NodeCapabilityType;
+
+        // A peer chooses the capability bytes freely; the first message of a
+        // connection reaches this code before any policy check.
+        let mask = service_mask(&[
+            NodeCapability::tcp_server(10333),
+            NodeCapability::Unknown {
+                ty: NodeCapabilityType::from_byte(64),
+                data: Vec::new(),
+            },
+            NodeCapability::Unknown {
+                ty: NodeCapabilityType::from_byte(0xFF),
+                data: Vec::new(),
+            },
+            NodeCapability::Unknown {
+                ty: NodeCapabilityType::Extension0,
+                data: Vec::new(),
+            },
+        ]);
+
+        assert_eq!(
+            mask,
+            1 << u32::from(NodeCapabilityType::TcpServer.to_byte())
+        );
     }
 
     #[test]

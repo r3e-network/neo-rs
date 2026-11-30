@@ -157,6 +157,11 @@ pub(super) fn persist_single_block(
 ) -> Result<UnitOutcome> {
     let meta = decoded.meta;
     preflight_link(parent, &meta)?;
+    // Runs before the persistence unit opens: an archive record that is not a
+    // signed block of this chain must leave nothing behind, not even a unit.
+    system
+        .verify_imported_block(None, &decoded.block)
+        .map_err(anyhow::Error::msg)?;
     let unit = LogsUnit::begin(system)?;
     match system.persist_block_without_runtime_cache(decoded.block) {
         Ok(_) => {
@@ -209,6 +214,16 @@ pub(super) fn persist_empty_run(
             )
         })?;
     let accepted = u64::try_from(metas.len()).unwrap_or(u64::MAX);
+
+    // Every header is checked before the persistence layer starts: the first
+    // against the store, each later one against the header before it in the run.
+    let mut verified_parent = None;
+    for decoded in &run {
+        system
+            .verify_imported_block(verified_parent, &decoded.block)
+            .map_err(anyhow::Error::msg)?;
+        verified_parent = Some(&decoded.block.header);
+    }
     let blocks = run.into_iter().map(|decoded| decoded.block).collect();
 
     let unit = LogsUnit::begin(system)?;

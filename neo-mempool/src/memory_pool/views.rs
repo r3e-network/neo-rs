@@ -48,6 +48,16 @@ impl MemoryPool {
         self.verified.contains_key(hash) || self.unverified.contains_key(hash)
     }
 
+    /// Hashes of every verified transaction, without ordering guarantees.
+    pub fn verified_hashes(&self) -> Vec<UInt256> {
+        self.verified.keys().copied().collect()
+    }
+
+    /// Hashes of every unverified transaction, without ordering guarantees.
+    pub fn unverified_hashes(&self) -> Vec<UInt256> {
+        self.unverified.keys().copied().collect()
+    }
+
     /// Returns the total number of transactions in the pool attributed to `sender`.
     pub fn sender_transaction_count(&self, sender: &UInt160) -> usize {
         self.verified

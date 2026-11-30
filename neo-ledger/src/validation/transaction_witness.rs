@@ -192,8 +192,9 @@ mod tests {
     use neo_smart_contract::helper::Helper;
     use neo_vm::OpCode;
 
-    /// Key pairs ordered by compressed public key, which is the order a multi-sig
-    /// redeem script lays its keys out in.
+    /// Key pairs ordered the way a multi-sig redeem script lays its keys out:
+    /// by X coordinate, then by the oddness tag (C# `ECPoint.CompareTo`), which
+    /// is not the byte order of the compressed encodings (the tag comes first).
     fn ordered_key_pairs(count: usize) -> Vec<([u8; 32], Vec<u8>)> {
         let mut pairs: Vec<([u8; 32], Vec<u8>)> = (0..count)
             .map(|_| {
@@ -203,7 +204,11 @@ mod tests {
                 (private_key, public_key)
             })
             .collect();
-        pairs.sort_by(|left, right| left.1.cmp(&right.1));
+        pairs.sort_by(|left, right| {
+            left.1[1..]
+                .cmp(&right.1[1..])
+                .then_with(|| left.1[0].cmp(&right.1[0]))
+        });
         pairs
     }
 

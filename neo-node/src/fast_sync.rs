@@ -402,10 +402,13 @@ async fn download_attempt(
 fn extract_acc(zip_path: &Path, cache_dir: &Path) -> Result<PathBuf> {
     let file = fs::File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)?;
+    // A name the archive cannot decode as UTF-8 is skipped: the package is
+    // expected to carry exactly one readable `.acc` entry.
     let entry_name = archive
         .file_names()
+        .filter_map(Result::ok)
         .find(|name| name.to_ascii_lowercase().ends_with(".acc"))
-        .map(str::to_string)
+        .map(|name| name.into_owned())
         .with_context(|| format!("no .acc entry in {}", zip_path.display()))?;
     let file_name = Path::new(&entry_name)
         .file_name()

@@ -255,6 +255,11 @@ fn apply_block_object(system: &Arc<NeoSystem>, index: u32, block: Block) -> Resu
             "neofs sync: block {index} does not extend the chain tip (expected prev hash {prev})"
         );
     }
+    // Objects come from public storage nodes, so the block is only as
+    // trustworthy as its validator signature.
+    system
+        .verify_imported_block(None, &block)
+        .map_err(anyhow::Error::msg)?;
     system
         .persist_block_without_runtime_cache(block)
         .map_err(|err| anyhow::anyhow!(err.to_string()))

@@ -13,30 +13,35 @@ use crate::error::{CryptoError, CryptoResult};
 use crate::hash::Crypto;
 use ed25519_dalek::{Signature as Ed25519Signature, SigningKey as Ed25519SigningKey, VerifyingKey};
 use k256::{
-    AffinePoint as K256AffinePoint, EncodedPoint as K256EncodedPoint,
+    AffinePoint as K256AffinePoint,
     ecdsa::{
         Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
     },
-    elliptic_curve::group::prime::PrimeCurveAffine,
-    elliptic_curve::sec1::{
-        FromEncodedPoint as K256FromEncodedPoint, ToEncodedPoint as K256ToEncodedPoint,
+    elliptic_curve::{
+        CurveAffine, Generate,
+        sec1::{FromSec1Point as K256FromSec1Point, ToSec1Point as K256ToSec1Point},
     },
 };
 use p256::{
-    AffinePoint as P256AffinePoint, EncodedPoint as P256EncodedPoint,
+    AffinePoint as P256AffinePoint,
     ecdsa::signature::Verifier,
     ecdsa::signature::hazmat::PrehashVerifier,
     ecdsa::{
         Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
     },
-    elliptic_curve::rand_core::OsRng,
 };
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// SEC1 encoding of a secp256r1 point.
+type P256Sec1Point = p256::elliptic_curve::sec1::Sec1Point<p256::NistP256>;
+/// SEC1 encoding of a secp256k1 point.
+type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
 
 /// Upper bound on the number of distinct validated secp256r1 public keys kept in
 /// [`VALIDATED_P256_POINTS`].
@@ -179,13 +184,13 @@ impl ECPoint {
                     return Ok(point);
                 }
                 let affine = Self::parse_p256_point(data)?;
-                let compressed = affine.to_encoded_point(true);
+                let compressed = affine.to_sec1_point(true);
                 Self::remember_validated_p256_point(compressed.as_bytes());
                 Self::new_unchecked(curve, compressed.as_bytes().to_vec())
             }
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(data)?;
-                let compressed = affine.to_encoded_point(true);
+                let compressed = affine.to_sec1_point(true);
                 Self::new_unchecked(curve, compressed.as_bytes().to_vec())
             }
             ECCurve::Ed25519 => {
@@ -359,11 +364,11 @@ impl ECPoint {
         match self.curve {
             ECCurve::Secp256r1 => {
                 let affine = Self::parse_p256_point(&self.data)?;
-                Ok(affine.to_encoded_point(false).as_bytes().to_vec())
+                Ok(affine.to_sec1_point(false).as_bytes().to_vec())
             }
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(&self.data)?;
-                Ok(affine.to_encoded_point(false).as_bytes().to_vec())
+                Ok(affine.to_sec1_point(false).as_bytes().to_vec())
             }
             ECCurve::Ed25519 => Ok(self.data.clone()),
         }
@@ -482,12 +487,12 @@ impl ECPoint {
             )));
         }
 
-        let encoded_point = P256EncodedPoint::from_bytes(data).map_err(|e| {
+        let encoded_point = P256Sec1Point::from_bytes(data).map_err(|e| {
             CryptoError::invalid_point(format!("Invalid secp256r1 point encoding: {e}"))
         })?;
 
         let affine_point: Option<P256AffinePoint> =
-            P256AffinePoint::from_encoded_point(&encoded_point).into();
+            P256AffinePoint::from_sec1_point(&encoded_point).into();
 
         let Some(point) = affine_point else {
             return Err(CryptoError::invalid_point(
@@ -516,12 +521,12 @@ impl ECPoint {
             )));
         }
 
-        let encoded_point = K256EncodedPoint::from_bytes(data).map_err(|e| {
+        let encoded_point = K256Sec1Point::from_bytes(data).map_err(|e| {
             CryptoError::invalid_point(format!("Invalid secp256k1 point encoding: {e}"))
         })?;
 
         let affine_point: Option<K256AffinePoint> =
-            K256AffinePoint::from_encoded_point(&encoded_point).into();
+            K256AffinePoint::from_sec1_point(&encoded_point).into();
 
         let Some(point) = affine_point else {
             return Err(CryptoError::invalid_point(
@@ -612,9 +617,9 @@ impl Ord for ECPoint {
                     .expect("validated secp256r1 points must remain parseable");
                 // The uncompressed SEC1 encoding is `0x04 || X || Y`, so
                 // ordering the encodings orders by X then Y coordinate.
-                left.to_encoded_point(false)
+                left.to_sec1_point(false)
                     .as_bytes()
-                    .cmp(right.to_encoded_point(false).as_bytes())
+                    .cmp(right.to_sec1_point(false).as_bytes())
             }
             ECCurve::Secp256k1 => {
                 if let Some(ordering) =
@@ -626,9 +631,9 @@ impl Ord for ECPoint {
                     .expect("validated secp256k1 points must remain parseable");
                 let right = Self::parse_k256_point(&other.data)
                     .expect("validated secp256k1 points must remain parseable");
-                left.to_encoded_point(false)
+                left.to_sec1_point(false)
                     .as_bytes()
-                    .cmp(right.to_encoded_point(false).as_bytes())
+                    .cmp(right.to_sec1_point(false).as_bytes())
             }
             // Ed25519 isn't used by Neo N3 consensus/committee keys, but keep a deterministic order.
             ECCurve::Ed25519 => self.data.cmp(&other.data),
@@ -722,27 +727,31 @@ pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> Cr
 pub fn generate_keypair(curve: ECCurve) -> CryptoResult<(Zeroizing<Vec<u8>>, ECPoint)> {
     match curve {
         ECCurve::Secp256r1 => {
-            let signing_key = P256SigningKey::random(&mut OsRng);
+            let signing_key = P256SigningKey::generate();
             let verifying_key = signing_key.verifying_key();
             let private_key = Zeroizing::new(signing_key.to_bytes().to_vec());
             let public_point = ECPoint::new_unchecked(
                 curve,
-                verifying_key.to_encoded_point(true).as_bytes().to_vec(),
+                verifying_key.to_sec1_point(true).as_bytes().to_vec(),
             )?;
             Ok((private_key, public_point))
         }
         ECCurve::Secp256k1 => {
-            let signing_key = K256SigningKey::random(&mut OsRng);
+            let signing_key = K256SigningKey::generate();
             let verifying_key = signing_key.verifying_key();
             let private_key = Zeroizing::new(signing_key.to_bytes().to_vec());
             let public_point = ECPoint::new_unchecked(
                 curve,
-                verifying_key.to_encoded_point(true).as_bytes().to_vec(),
+                verifying_key.to_sec1_point(true).as_bytes().to_vec(),
             )?;
             Ok((private_key, public_point))
         }
         ECCurve::Ed25519 => {
-            let signing_key = Ed25519SigningKey::generate(&mut OsRng);
+            // ed25519-dalek 3 takes its randomness from `rand_core` 0.10, which
+            // this workspace does not link; a seed is any 32 random bytes.
+            let mut seed = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *seed);
+            let signing_key = Ed25519SigningKey::from_bytes(&seed);
             let private_key = Zeroizing::new(signing_key.to_bytes().to_vec());
             let public_point =
                 ECPoint::new_unchecked(curve, signing_key.verifying_key().to_bytes().to_vec())?;
@@ -793,8 +802,8 @@ mod tests {
         validated_p256_points().write().clear();
         let signing_key = p256_signing_key();
         let affine = *signing_key.verifying_key().as_affine();
-        let uncompressed = affine.to_encoded_point(false);
-        let compressed = affine.to_encoded_point(true);
+        let uncompressed = affine.to_sec1_point(false);
+        let compressed = affine.to_sec1_point(true);
 
         // The first decode validates the uncompressed form and stores its
         // compressed encoding.
@@ -824,7 +833,7 @@ mod tests {
         validated_p256_points().write().clear();
         let valid = p256_signing_key()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         // The tag is kept but X is replaced by a value with no curve point.
@@ -851,7 +860,7 @@ mod tests {
             let compressed = P256SigningKey::from_bytes(&p256::FieldBytes::from(bytes))
                 .unwrap()
                 .verifying_key()
-                .to_encoded_point(true);
+                .to_sec1_point(true);
             let point = ECPoint::new(ECCurve::Secp256r1, compressed.as_bytes().to_vec()).unwrap();
             assert_eq!(point.as_bytes(), compressed.as_bytes());
             assert!(validated_p256_points().read().len() <= VALIDATED_P256_POINT_CAP);
@@ -863,7 +872,7 @@ mod tests {
         let signing_key = p256_signing_key();
         let pub_bytes = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let point = ECPoint::new(ECCurve::Secp256r1, pub_bytes.clone()).unwrap();
@@ -899,7 +908,7 @@ mod tests {
         let signing_key = p256_signing_key();
         let compressed = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let point = ECPoint::from_bytes(&compressed).unwrap();
@@ -912,7 +921,7 @@ mod tests {
         let signing_key = p256_signing_key();
         let uncompressed = signing_key
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let point = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &uncompressed).unwrap();
@@ -929,7 +938,7 @@ mod tests {
             ECCurve::Secp256r1,
             first
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         )
@@ -938,7 +947,7 @@ mod tests {
             ECCurve::Secp256r1,
             second
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
         )
@@ -961,7 +970,7 @@ mod tests {
                 P256SigningKey::from_bytes(&p256::FieldBytes::from(scalar(scalar_value))).unwrap();
             let affine = *signing_key.verifying_key().as_affine();
             for candidate in [affine, -affine] {
-                let uncompressed = candidate.to_encoded_point(false);
+                let uncompressed = candidate.to_sec1_point(false);
                 let raw = uncompressed.as_bytes().to_vec();
                 let point = ECPoint::new(ECCurve::Secp256r1, raw.clone()).unwrap();
                 points.push((point, raw));
@@ -991,7 +1000,7 @@ mod tests {
             P256SigningKey::from_bytes(&p256::FieldBytes::from(scalar(value)))
                 .unwrap()
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec()
         };
@@ -1028,7 +1037,7 @@ mod tests {
         let signing_key = p256_signing_key();
         let pub_bytes = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let message = b"neo-secp256r1";
@@ -1049,7 +1058,7 @@ mod tests {
         let signing_key = k256_signing_key();
         let pub_bytes = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let message = b"neo-secp256k1";

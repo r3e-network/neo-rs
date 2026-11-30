@@ -249,6 +249,46 @@ fn shipped_profiles_load_and_validate() {
     }
 }
 
+/// A zero P2P limit is "no limit" to the peer supervisor, and a minimum
+/// above the maximum can never be met; both are refused before the node starts.
+#[test]
+fn p2p_limits_are_validated() {
+    let settings = ProtocolSettings::default();
+    let problem = |config: &NodeConfig| {
+        crate::startup::validate_node_config(config, None, None, &settings, false)
+            .map_err(|err| format!("{err:#}"))
+    };
+    assert!(problem(&NodeConfig::default()).is_ok());
+
+    let mut config = NodeConfig::default();
+    config.p2p.max_connections = Some(0);
+    assert!(
+        problem(&config)
+            .unwrap_err()
+            .contains("p2p.max_connections must be greater than 0")
+    );
+
+    config.p2p.max_connections = Some(10);
+    config.p2p.max_connections_per_address = Some(0);
+    assert!(
+        problem(&config)
+            .unwrap_err()
+            .contains("p2p.max_connections_per_address must be greater than 0")
+    );
+
+    config.p2p.max_connections_per_address = Some(3);
+    config.p2p.min_desired_connections = Some(11);
+    assert!(
+        problem(&config)
+            .unwrap_err()
+            .contains("p2p.min_desired_connections (11) is greater than")
+    );
+
+    // No minimum at all is a deliberate choice of the offline profiles.
+    config.p2p.min_desired_connections = Some(0);
+    assert!(problem(&config).is_ok());
+}
+
 /// The profile `docs/DEPLOYMENT.md` shows under "Configuration Sections" must
 /// load and pass startup validation: the node rejects unknown keys, and a
 /// reader who copies the sample could not start the node.
@@ -373,6 +413,7 @@ fn rpc_rate_limits_reach_the_server_config() {
     let mut defaults = NodeConfig::default();
     defaults.rpc.enabled = true;
     let entry = server_entry(&defaults);
+    assert_eq!(entry["enable_cors"], false);
     for key in [
         "max_requests_per_second",
         "rate_limit_burst",

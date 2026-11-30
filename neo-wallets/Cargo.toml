@@ -64,10 +64,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 
-# NEP-2 crypto (scrypt KDF + AES-256-CBC). Pinned with explicit versions to
+# NEP-2 crypto (scrypt KDF + AES-256). Pinned with explicit versions to
 # match neo-core's declaration style; not centralized in workspace.dependencies.
 aes = "0.8"
-cbc = "0.1"
 scrypt = "0.11"
 
 # The workspace spec enables tokio's `net` and `fs` features, which do not build
@@ -85,6 +84,9 @@ chrono = { workspace = true }
 # Phase 3 S6a: local HTTP fault-injection servers in remote_client tests. Those
 # tests are `cfg(feature = "remote")`, so this edge is inert in a core-only run.
 hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

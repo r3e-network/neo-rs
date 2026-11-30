@@ -29,10 +29,10 @@ admin = ["dep:neo-admin"]
 # and prost are optional dependencies of neo-fs, so this mirrors the
 # oracle's `neofs-grpc` gate by activating `neo-fs/grpc`.
 neofs-sync = ["dep:neo-fs", "neo-fs/grpc"]
-# Enable profiling support (metrics always available, full profiling on Unix with profiling-full)
+# Profiling support: metrics are always available; `profiling-full` adds the
+# tracing layers below.
 profiling = []
-# Full profiling with CPU profiler (Unix only, requires pprof)
-profiling-full = ["profiling", "pprof", "tracing-timing", "tracing-flame"]
+profiling-full = ["profiling", "tracing-timing", "tracing-flame"]
 # Enable TEE (Trusted Execution Environment) support
 tee = ["neo-tee/integration"]
 # Enable TEE with SGX hardware
@@ -138,8 +138,12 @@ parking_lot = { workspace = true }
 # Async runtime
 tokio = { workspace = true, features = ["process", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
-hyper.workspace = true
+# Health routes: warp builds them, the crate's own accept loop (`health`)
+# serves them over HTTP/1 with a request-head deadline and a connection cap,
+# which `warp::serve` has neither of.
 warp = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 
 # Logging
 tracing.workspace = true
@@ -159,13 +163,9 @@ mimalloc = { version = "0.1", default-features = false }
 dashmap = { workspace = true }
 bincode = { workspace = true }
 
-# Profiling support
+# Tracing layers of `profiling-full`
 tracing-timing = { workspace = true, optional = true }
 tracing-flame = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-# pprof only works on Unix platforms
-pprof = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -181,6 +181,8 @@ windows-sys = { version = "0.61", features = [
 # non-test build (resolver 2 does not unify dev-dependency features into
 # normal builds).
 neo-tee = { workspace = true, features = ["tee-sgx-sim"] }
+# `warp::test` drives the health routes in-process.
+warp = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 num-bigint = { workspace = true }
 toml.workspace = true

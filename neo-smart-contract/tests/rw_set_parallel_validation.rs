@@ -16,7 +16,6 @@ use neo_smart_contract::application_engine::{
     ApplicationEngine, EngineNativeServices, NativeRegistry, NativeStateReader, TEST_MODE_GAS,
     WitnessHashResolver,
 };
-use neo_smart_contract::storage_context::StorageContext;
 use neo_smart_contract::{ContractState, CoreResult};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::{StorageItem, StorageKey};
@@ -109,14 +108,18 @@ fn rw_key(suffix: &[u8]) -> RwKey {
     RwKey::new(StorageKey::new(CONTRACT_ID, suffix.to_vec()).to_array())
 }
 
-fn storage_context() -> Vec<u8> {
-    StorageContext::read_write(CONTRACT_ID).to_bytes().to_vec()
+/// Pushes the executing contract's storage context: a context is issued by the
+/// engine, never assembled by the script.
+fn storage_context(script: &mut ScriptBuilder) {
+    script
+        .emit_syscall("System.Storage.GetContext")
+        .expect("GetContext syscall");
 }
 
 /// `System.Storage.Get(context, key)` discards the value.
 fn emit_get(script: &mut ScriptBuilder, key: &[u8]) {
     script.emit_push(key);
-    script.emit_push(&storage_context());
+    storage_context(script);
     script
         .emit_syscall("System.Storage.Get")
         .expect("System.Storage.Get syscall");
@@ -127,7 +130,7 @@ fn emit_get(script: &mut ScriptBuilder, key: &[u8]) {
 fn emit_put(script: &mut ScriptBuilder, key: &[u8], value: &[u8]) {
     script.emit_push(value);
     script.emit_push(key);
-    script.emit_push(&storage_context());
+    storage_context(script);
     script
         .emit_syscall("System.Storage.Put")
         .expect("System.Storage.Put syscall");
@@ -137,7 +140,7 @@ fn emit_put(script: &mut ScriptBuilder, key: &[u8], value: &[u8]) {
 fn emit_find(script: &mut ScriptBuilder, prefix: &[u8]) {
     script.emit_push_int(0);
     script.emit_push(prefix);
-    script.emit_push(&storage_context());
+    storage_context(script);
     script
         .emit_syscall("System.Storage.Find")
         .expect("System.Storage.Find syscall");
@@ -186,6 +189,19 @@ fn untracked_engine(
     .expect("application engine")
 }
 
+/// Loads `script` as a deployed contract, the only kind that is issued a
+/// storage context.
+fn load_as_contract(engine: &mut ApplicationEngine, script: Vec<u8>) {
+    let hash = UInt160::from_bytes(&[0x42; 20]).expect("contract hash");
+    let mut contract = ContractState::default();
+    contract.id = CONTRACT_ID;
+    contract.hash = hash;
+    engine.put_contract_cache(hash, contract);
+    engine
+        .load_script(script, CallFlags::ALL, Some(hash))
+        .expect("load script");
+}
+
 /// Runs `script` as one speculative transaction and returns its read-write set.
 fn execute_tx(
     base: &Arc<PersistenceDataCache>,
@@ -196,9 +212,7 @@ fn execute_tx(
     let mut engine = untracked_engine(base, container);
     engine.enable_rw_set_tracking_at_generation(generation);
     assert!(engine.is_rw_set_tracking_enabled());
-    engine
-        .load_script(script, CallFlags::ALL, None)
-        .expect("load script");
+    load_as_contract(&mut engine, script);
     assert_eq!(engine.execute_allow_fault(), VmState::HALT);
     engine.take_rw_set().expect("recorded read-write set")
 }
@@ -213,9 +227,7 @@ fn tracking_is_opt_in_outside_the_crate() {
     let mut engine = untracked_engine(&base, None);
     assert!(!engine.is_rw_set_tracking_enabled());
 
-    engine
-        .load_script(read_script(b"balance"), CallFlags::ALL, None)
-        .expect("load script");
+    load_as_contract(&mut engine, read_script(b"balance"));
     assert_eq!(engine.execute_allow_fault(), VmState::HALT);
     // Nothing was allocated, so there is nothing to hand to a validator.
     assert!(engine.rw_set().is_none());

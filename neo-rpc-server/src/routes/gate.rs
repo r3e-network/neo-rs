@@ -20,17 +20,21 @@ use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL};
 use crate::rpc_server_settings::RpcServerConfig;
 use bytes::{Bytes, BytesMut};
-use hyper::body::HttpBody;
+use http_body_util::{BodyExt, Full};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderValue, ORIGIN};
-use hyper::service::Service;
-use hyper::{Body, Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
+use tower_service::Service;
 use tracing::debug;
+use warp::reply::Response as HttpResponse;
+
+/// A request body the gate has received in full, as the routes get it.
+pub(crate) type BufferedBody = Full<Bytes>;
 
 /// Why a request was abandoned while its body was being received.
 ///
@@ -47,7 +51,7 @@ pub(crate) enum BodyReadError {
     /// More data arrived than `max_request_body_size` allows.
     TooLarge,
     /// The connection failed, or was closed, before the body was complete.
-    Transport(hyper::Error),
+    Transport(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for BodyReadError {
@@ -64,7 +68,7 @@ impl fmt::Display for BodyReadError {
 impl std::error::Error for BodyReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Transport(error) => Some(error),
+            Self::Transport(error) => Some(error.as_ref()),
             Self::Deadline | Self::Idle | Self::TooLarge => None,
         }
     }
@@ -103,29 +107,36 @@ impl BodyLimits {
     }
 
     /// Receives the whole body, or fails once a limit is passed.
-    async fn read(&self, body: &mut Body) -> Result<Bytes, BodyReadError> {
+    async fn read<B>(&self, body: &mut B) -> Result<Bytes, BodyReadError>
+    where
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let started = Instant::now();
         let total = self.total.map(|limit| started + limit);
         let mut idle = self.idle.map(|limit| started + limit);
         let mut received = BytesMut::new();
 
         loop {
-            let next = until(total, until(idle, body.data()))
+            let next = until(total, until(idle, body.frame()))
                 .await
                 .ok_or(BodyReadError::Deadline)?
                 .ok_or(BodyReadError::Idle)?;
-            let chunk = match next {
+            let frame = match next {
                 None => return Ok(received.freeze()),
-                Some(Err(error)) => return Err(BodyReadError::Transport(error)),
-                Some(Ok(chunk)) => chunk,
+                Some(Err(error)) => return Err(BodyReadError::Transport(error.into())),
+                Some(Ok(frame)) => frame,
             };
-            // Only data counts as progress.
+            // Trailers carry no request bytes. Only data counts as progress.
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
             if chunk.is_empty() {
                 continue;
             }
             // The declared length was within the limit, but it does not bound
             // a body sent with chunked transfer encoding as well.
-            if (received.len() + chunk.len()) as u64 > self.max_len {
+            if received.len() as u64 + chunk.len() as u64 > self.max_len {
                 return Err(BodyReadError::TooLarge);
             }
             received.extend_from_slice(&chunk);
@@ -172,14 +183,16 @@ impl HttpGate {
     /// identity, so admission, method-tier limiting and session quotas are
     /// all attributed to the same address: the TCP peer, never a
     /// client-supplied forwarding header.
-    pub(crate) async fn serve_scoped<S>(
+    pub(crate) async fn serve_scoped<S, B>(
         self: Arc<Self>,
         remote: SocketAddr,
-        request: Request<Body>,
+        request: Request<B>,
         service: S,
-    ) -> Result<Response<Body>, BodyReadError>
+    ) -> Result<HttpResponse, BodyReadError>
     where
-        S: Service<Request<Body>, Response = Response<Body>, Error = !>,
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
     {
         client_identity::scope_client_key(
             remote.ip().to_string(),
@@ -188,22 +201,25 @@ impl HttpGate {
         .await
     }
 
-    async fn serve<S>(
+    async fn serve<S, B>(
         &self,
         remote: SocketAddr,
-        request: Request<Body>,
+        request: Request<B>,
         mut service: S,
-    ) -> Result<Response<Body>, BodyReadError>
+    ) -> Result<HttpResponse, BodyReadError>
     where
-        S: Service<Request<Body>, Response = Response<Body>, Error = !>,
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
     {
+        let buffered = self.body.applies_to(&request);
         if let Some(refusal) = self.refuse(remote.ip(), &request) {
             // The body is dropped unread; hyper then closes the connection
             // rather than draining what the client still wants to send.
             return Ok(refusal);
         }
 
-        let mut request = match self.receive_body(request).await {
+        let mut request = match self.receive_body(request, buffered).await {
             Ok(request) => request,
             Err(error) => {
                 debug!(
@@ -224,19 +240,29 @@ impl HttpGate {
         }
     }
 
-    /// Replaces the body the routes would read with its buffered content,
-    /// received under the body deadlines.
-    async fn receive_body(&self, request: Request<Body>) -> Result<Request<Body>, BodyReadError> {
-        if !self.body.applies_to(&request) {
-            return Ok(request);
-        }
+    /// Hands the routes the request with its body replaced by the content the
+    /// gate received under the body deadlines, or by an empty body when the
+    /// routes would not read it (`buffered` is [`BodyLimits::applies_to`]).
+    async fn receive_body<B>(
+        &self,
+        request: Request<B>,
+        buffered: bool,
+    ) -> Result<Request<BufferedBody>, BodyReadError>
+    where
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let (head, mut body) = request.into_parts();
-        let received = self.body.read(&mut body).await?;
-        Ok(Request::from_parts(head, Body::from(received)))
+        let received = if buffered {
+            self.body.read(&mut body).await?
+        } else {
+            Bytes::new()
+        };
+        Ok(Request::from_parts(head, Full::new(received)))
     }
 
     /// Decides from the request head alone whether to refuse the request.
-    fn refuse<B>(&self, peer: IpAddr, request: &Request<B>) -> Option<Response<Body>> {
+    fn refuse<B>(&self, peer: IpAddr, request: &Request<B>) -> Option<HttpResponse> {
         // A CORS preflight carries neither credentials nor a body; its route
         // answers it without doing any work on behalf of the client.
         if request.method() == Method::OPTIONS {
@@ -272,7 +298,7 @@ impl HttpGate {
         error: RpcError,
         status: StatusCode,
         origin: Option<&HeaderValue>,
-    ) -> Response<Body> {
+    ) -> HttpResponse {
         RPC_REQ_TOTAL.inc();
         RPC_ERR_TOTAL.inc();
         let unauthorized = status == StatusCode::UNAUTHORIZED;

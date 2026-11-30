@@ -3,8 +3,12 @@ use crate::models::{
     RpcAccount, RpcContractState, RpcPlugin, RpcRawMemPool, RpcRequest, RpcValidator,
 };
 use base64::{Engine as _, engine::general_purpose};
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Response, Server as HyperServer};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
 use mockito::{Matcher, Mock, Server, ServerGuard};
 use neo_io::SerializableExtensions;
 use neo_io::{MemoryReader, Serializable};
@@ -138,27 +142,33 @@ async fn start_slow_server(
     listener
         .set_nonblocking(true)
         .expect("configure test listener");
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    let server = HyperServer::from_tcp(listener)
-        .expect("server from tcp")
-        .serve(make_service_fn(move |_| {
-            let body = body.to_string();
-            async move {
-                Ok::<_, !>(service_fn(move |_| {
-                    let body = body.clone();
-                    async move {
-                        tokio::time::sleep(delay).await;
-                        Ok::<_, !>(Response::new(Body::from(body.clone())))
-                    }
-                }))
-            }
-        }));
-
-    let graceful = server.with_graceful_shutdown(async {
-        let _ = shutdown_rx.await;
+    // HTTP/1 only; a connection accepted before the shutdown is left to end
+    // once its delayed response has been written.
+    tokio::spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => panic!("slow test server accept: {error}"),
+                },
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |_: Request<Incoming>| async move {
+                    tokio::time::sleep(delay).await;
+                    Ok::<_, !>(Response::new(Full::new(Bytes::from_static(
+                        body.as_bytes(),
+                    ))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
     });
-    tokio::spawn(graceful);
 
     (addr, shutdown_tx)
 }

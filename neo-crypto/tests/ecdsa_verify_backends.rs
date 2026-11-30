@@ -126,11 +126,11 @@ fn backends_agree_on_high_s_signature() {
 
 #[test]
 fn backends_agree_on_uncompressed_keys() {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     let (private_key, public_key) = key_pair();
     let uncompressed = p256::PublicKey::from_sec1_bytes(&public_key)
         .expect("decode")
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     let message = b"uncompressed public key";

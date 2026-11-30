@@ -11,10 +11,12 @@ use crate::import_telemetry::{
 use neo_io::Serializable;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
+use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
 use neo_protocol::payloads::Header;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::witness::Witness;
 use neo_rpc::application_logs::{ApplicationLogsService, PersistenceUnitOutcome};
+use neo_smart_contract::Contract;
 use neo_storage::persistence::providers::RocksDBStoreProvider;
 use neo_storage::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use neo_storage::persistence::store::OnNewSnapshotDelegate;
@@ -24,6 +26,8 @@ use neo_storage::persistence::{
 };
 use neo_storage::{StorageError, StorageItem, StorageKey, StorageResult};
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_vm::OpCode;
+use neo_wallets::KeyPair;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
@@ -443,9 +447,19 @@ impl Store for ObservedLogsStore {
 /// needs a real backend. ApplicationLogs is registered before genesis is
 /// persisted, exactly like the node bootstrap does, so the log stream of an
 /// import covers every height it also covers in production.
+///
+/// One generated key is the whole committee of the node, so genesis names its
+/// multisig as the consensus address and archives can carry genuinely signed
+/// headers.
 struct TestNode {
     chain_path: String,
     system: Arc<NeoSystem>,
+    /// The only committee member and validator of the node.
+    validator: KeyPair,
+    /// Multisig address of the validator, which every header must be signed for.
+    consensus: UInt160,
+    /// Network identifier every header signature is bound to.
+    network: u32,
     chain_store: Arc<dyn Store>,
     logs_store: Arc<dyn Store>,
     logs: Arc<ApplicationLogsService>,
@@ -453,19 +467,31 @@ struct TestNode {
 
 impl TestNode {
     fn open(root: &Path) -> Self {
-        Self::open_with_logs_store(root, |store| store)
+        Self::open_with_logs_store(
+            root,
+            KeyPair::generate().expect("validator keypair"),
+            |store| store,
+        )
     }
 
     /// Opens a node whose application-logs store is wrapped by `decorate`.
     ///
     /// The wrapper is how a test observes, or breaks, the logs durability gate
     /// of a checkpoint: the chain store stays a real RocksDB so its own
-    /// fallible flush still succeeds.
+    /// fallible flush still succeeds. `validator` is the node's committee, so a
+    /// reopened store keeps the validators its chain was built with.
     fn open_with_logs_store(
         root: &Path,
+        validator: KeyPair,
         decorate: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
     ) -> Self {
-        let settings = neo_protocol::ProtocolSettings::testnet();
+        let validator_key = validator
+            .get_public_key_point()
+            .expect("validator public key");
+        let mut settings = neo_protocol::ProtocolSettings::testnet();
+        settings.standby_committee = vec![validator_key.clone()];
+        settings.validators_count = 1;
+        let consensus = Contract::create_multi_sig_contract(1, &[validator_key]).script_hash();
         let chain_dir = root.join("chain");
         let logs_dir = root.join("application-logs");
         let chain_path = chain_dir.to_str().expect("ASCII chain path").to_string();
@@ -539,6 +565,9 @@ impl TestNode {
 
         Self {
             chain_path,
+            validator,
+            consensus,
+            network: settings.network,
             chain_store: system.store(),
             system,
             logs_store,
@@ -612,12 +641,50 @@ fn empty_block(index: u32, prev_hash: UInt256) -> Block {
     }
 }
 
-/// Builds `count` linked empty blocks starting at `first_index`.
-fn empty_block_chain(first_index: u32, count: u32, first_prev: UInt256) -> Vec<Block> {
+/// Signs the header of the empty block `index` on top of `prev_hash`.
+///
+/// `consensus` is the multisig address the predecessor names as its next
+/// consensus, which is the address the header witness is checked against.
+fn signed_empty_block(
+    signer: &KeyPair,
+    network: u32,
+    consensus: UInt160,
+    index: u32,
+    prev_hash: UInt256,
+) -> Block {
+    let mut block = empty_block(index, prev_hash);
+    block
+        .header
+        .set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+    block.header.set_next_consensus(consensus);
+    // A witness is checked against the network identifier followed by the
+    // header hash, which is what the `CheckMultisig` syscall signs.
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&block.header.hash().to_bytes());
+    let signature = signer.sign(&sign_data).expect("sign header");
+    let mut invocation = vec![OpCode::PUSHDATA1.byte(), signature.len() as u8];
+    invocation.extend_from_slice(&signature);
+    let signer_key = signer.get_public_key_point().expect("signer public key");
+    block.header.witness = Witness::new_with_scripts(
+        invocation,
+        Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&signer_key)),
+    );
+    block
+}
+
+/// Builds a linked run of `count` signed empty blocks on top of `first_prev`.
+fn signed_empty_chain(
+    signer: &KeyPair,
+    network: u32,
+    consensus: UInt160,
+    count: u32,
+    first_prev: UInt256,
+) -> Vec<Block> {
     let mut blocks = Vec::with_capacity(count as usize);
     let mut prev_hash = first_prev;
     for item in 0..count {
-        let mut block = empty_block(first_index + item, prev_hash);
+        let mut block = signed_empty_block(signer, network, consensus, 1 + item, prev_hash);
         prev_hash = block.hash();
         blocks.push(block);
     }
@@ -643,7 +710,13 @@ fn write_archive(path: &Path, first_index: u32, blocks: &[Block]) {
 
 /// Writes a linked run of empty blocks on top of the node tip.
 fn write_empty_archive(path: &Path, node: &TestNode, count: u32) {
-    let blocks = empty_block_chain(1, count, node.tip_hash());
+    let blocks = signed_empty_chain(
+        &node.validator,
+        node.network,
+        node.consensus,
+        count,
+        node.tip_hash(),
+    );
     write_archive(path, 1, &blocks);
 }
 
@@ -658,7 +731,11 @@ fn test_policy(empty_batch_cap: usize, flush_interval: u64) -> ImportDrainPolicy
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_empty_import_matches_single_block_import() {
     let single_root = tempfile::tempdir().expect("temporary directory");
-    let single = TestNode::open(single_root.path());
+    // Both nodes share one validator: its key is part of genesis state, so two
+    // independently generated ones would leave different stores by design.
+    let validator = KeyPair::generate().expect("validator keypair");
+    let single =
+        TestNode::open_with_logs_store(single_root.path(), validator.clone(), |store| store);
     let single_acc = single_root.path().join("chain.0.acc");
     write_empty_archive(&single_acc, &single, 7);
     let single_summary = single
@@ -669,7 +746,7 @@ async fn batched_empty_import_matches_single_block_import() {
     single.close().await;
 
     let batched_root = tempfile::tempdir().expect("temporary directory");
-    let batched = TestNode::open(batched_root.path());
+    let batched = TestNode::open_with_logs_store(batched_root.path(), validator, |store| store);
     let batched_acc = batched_root.path().join("chain.0.acc");
     write_empty_archive(&batched_acc, &batched, 7);
     let batched_summary = batched
@@ -792,7 +869,13 @@ async fn a_run_that_breaks_the_predecessor_chain_is_rejected_before_persistence(
     let root = tempfile::tempdir().expect("temporary directory");
     let node = TestNode::open(root.path());
     let acc = root.path().join("chain.0.acc");
-    let mut blocks = empty_block_chain(1, 4, node.tip_hash());
+    let mut blocks = signed_empty_chain(
+        &node.validator,
+        node.network,
+        node.consensus,
+        4,
+        node.tip_hash(),
+    );
     // Block two now names a predecessor that is not block one, so the run is
     // not a linked chain even though every height is present.
     blocks[1].header.set_prev_hash(hash_of(0xEE));
@@ -829,6 +912,80 @@ async fn a_run_that_breaks_the_predecessor_chain_is_rejected_before_persistence(
     );
 }
 
+/// An archive record that is not a block signed by this chain's validators is
+/// data from whoever produced the file: none of it may reach storage, on the
+/// single-block path or inside a write-back run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_without_a_validator_signature_is_rejected_before_persistence() {
+    // Single-block path: the header carries no signature at all.
+    let unsigned_root = tempfile::tempdir().expect("temporary directory");
+    let unsigned = TestNode::open(unsigned_root.path());
+    let unsigned_acc = unsigned_root.path().join("chain.0.acc");
+    write_archive(&unsigned_acc, 1, &[empty_block(1, unsigned.tip_hash())]);
+    let error = unsigned
+        .import(&unsigned_acc, None, test_policy(0, 10_000))
+        .expect_err("an unsigned archive block must be rejected");
+    let height = unsigned.system.current_block_index();
+    let poisoned = unsigned.system.is_persistence_poisoned();
+    unsigned.close().await;
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("imported block 1 failed header verification"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(height, 0, "the unsigned block must not be persisted");
+    assert!(
+        !poisoned,
+        "a rejected archive record must not poison the system"
+    );
+
+    // Write-back run: blocks one, two and four are genuine, block three is
+    // signed by a key that is not a validator of this chain.
+    let foreign_root = tempfile::tempdir().expect("temporary directory");
+    let foreign = TestNode::open(foreign_root.path());
+    let outsider = KeyPair::generate().expect("outsider keypair");
+    let mut blocks = signed_empty_chain(
+        &foreign.validator,
+        foreign.network,
+        foreign.consensus,
+        4,
+        foreign.tip_hash(),
+    );
+    let genuine_predecessor = blocks[1].hash();
+    blocks[2] = signed_empty_block(
+        &outsider,
+        foreign.network,
+        foreign.consensus,
+        3,
+        genuine_predecessor,
+    );
+    blocks[3] = signed_empty_block(
+        &foreign.validator,
+        foreign.network,
+        foreign.consensus,
+        4,
+        blocks[2].hash(),
+    );
+    let foreign_acc = foreign_root.path().join("chain.0.acc");
+    write_archive(&foreign_acc, 1, &blocks);
+    let error = foreign
+        .import(&foreign_acc, None, test_policy(4, 10_000))
+        .expect_err("a foreign-signed archive block must be rejected");
+    let height = foreign.system.current_block_index();
+    foreign.close().await;
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("imported block 3 failed header verification"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        height, 0,
+        "the genuine blocks before the foreign one must not be persisted either"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_after_a_batched_import_skips_every_persisted_height() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -841,11 +998,12 @@ async fn resume_after_a_batched_import_skips_every_persisted_height() {
         .expect("batched import");
     let first_storage = first.chain_dump();
     let first_logs = first.logs_dump();
+    let validator = first.validator.clone();
     first.close().await;
 
     // Reopening the same paths is what a restart does: the importer must see
     // the batched tip and skip exactly the heights it already persisted.
-    let second = TestNode::open(root.path());
+    let second = TestNode::open_with_logs_store(root.path(), validator, |store| store);
     assert_eq!(second.system.current_block_index(), 6);
     let second_summary = second
         .import(&acc, None, test_policy(3, 10_000))
@@ -1054,14 +1212,18 @@ async fn a_failed_logs_durable_flush_fails_the_checkpoint() {
     let store_slot: Arc<Mutex<Option<Arc<ObservedLogsStore>>>> = Arc::new(Mutex::new(None));
     let node = {
         let slot = Arc::clone(&store_slot);
-        TestNode::open_with_logs_store(root.path(), move |inner| {
-            let store = Arc::new(ObservedLogsStore::new(
-                inner,
-                Arc::new(Mutex::new(Vec::new())),
-            ));
-            *slot.lock().expect("store slot") = Some(Arc::clone(&store));
-            store as Arc<dyn Store>
-        })
+        TestNode::open_with_logs_store(
+            root.path(),
+            KeyPair::generate().expect("validator keypair"),
+            move |inner| {
+                let store = Arc::new(ObservedLogsStore::new(
+                    inner,
+                    Arc::new(Mutex::new(Vec::new())),
+                ));
+                *slot.lock().expect("store slot") = Some(Arc::clone(&store));
+                store as Arc<dyn Store>
+            },
+        )
     };
     let observed = store_slot
         .lock()
@@ -1120,14 +1282,18 @@ async fn checkpoint_promotes_the_logs_watermark_only_after_the_durable_flush() {
     let store_slot: Arc<Mutex<Option<Arc<ObservedLogsStore>>>> = Arc::new(Mutex::new(None));
     let node = {
         let slot = Arc::clone(&store_slot);
-        TestNode::open_with_logs_store(root.path(), move |inner| {
-            let store = Arc::new(ObservedLogsStore::new(
-                inner,
-                Arc::new(Mutex::new(Vec::new())),
-            ));
-            *slot.lock().expect("store slot") = Some(Arc::clone(&store));
-            store as Arc<dyn Store>
-        })
+        TestNode::open_with_logs_store(
+            root.path(),
+            KeyPair::generate().expect("validator keypair"),
+            move |inner| {
+                let store = Arc::new(ObservedLogsStore::new(
+                    inner,
+                    Arc::new(Mutex::new(Vec::new())),
+                ));
+                *slot.lock().expect("store slot") = Some(Arc::clone(&store));
+                store as Arc<dyn Store>
+            },
+        )
     };
     let observed = store_slot
         .lock()

@@ -433,9 +433,11 @@ impl NodeConfig {
             json!(self.rpc.bind_address.as_deref().unwrap_or("127.0.0.1")),
         );
         server.insert("port".into(), json!(self.rpc.port.unwrap_or(10332)));
+        // Same default as the RPC server crate: open CORS on an RPC endpoint
+        // that answers to every web page the operator visits.
         server.insert(
             "enable_cors".into(),
-            json!(self.rpc.cors_enabled.unwrap_or(true)),
+            json!(self.rpc.cors_enabled.unwrap_or(false)),
         );
         if !self.rpc.allow_origins.is_empty() {
             server.insert("allow_origins".into(), json!(self.rpc.allow_origins));

@@ -6,15 +6,69 @@ use crate::executor::BlockExecutor;
 use crate::state::{GateRegistry, ProxyPermit};
 use crate::upstream::{HttpNode, NodeRpc};
 use anyhow::{Context, Result};
-use hyper::body::HttpBody;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Request, Response, Server, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use neo_primitives::UInt256;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tracing::warn;
+
+/// Reply body of both listeners: a complete JSON document.
+type Reply = Full<Bytes>;
+
+/// Deadline for a request head; a connection that sends nothing is dropped.
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serves `handle` on the connections `listener` accepts, over HTTP/1 only.
+///
+/// HTTP/2 is not compiled in, so an HTTP/2 preface is answered with a `400`
+/// by the HTTP/1 parser and the h2 code path does not exist here. Each
+/// connection runs on its own task; the accept loop never ends.
+async fn serve_http1<F, Fut>(listener: tokio::net::TcpListener, handle: F) -> Result<()>
+where
+    F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<Reply>> + Send + 'static,
+{
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                warn!(%error, "gateway accept failed");
+                continue;
+            }
+        };
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |request| {
+                let handle = handle.clone();
+                async move { Ok::<_, Infallible>(handle(request).await) }
+            });
+            let mut http = hyper::server::conn::http1::Builder::new();
+            // hyper checks the deadline with this timer, and refuses to serve
+            // a connection at all when the deadline has none.
+            http.timer(hyper_util::rt::TokioTimer::new());
+            http.header_read_timeout(HEADER_READ_TIMEOUT);
+            if let Err(error) = http.serve_connection(TokioIo::new(stream), service).await {
+                warn!(%peer, %error, "gateway connection closed with an error");
+            }
+        });
+    }
+}
+
+async fn bind(listen: SocketAddr) -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("failed to bind {listen}"))
+}
 
 #[derive(Clone)]
 pub struct ProxyGateway {
@@ -43,22 +97,19 @@ impl ProxyGateway {
     }
 
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        let make = make_service_fn(move |_| {
+        serve_http1(bind(listen).await?, move |request| {
             let gateway = self.clone();
-            async move {
-                Ok::<_, !>(service_fn(move |request| {
-                    let gateway = gateway.clone();
-                    async move { Ok::<_, !>(gateway.handle(request).await) }
-                }))
-            }
-        });
-        Server::try_bind(&listen)?
-            .serve(make)
-            .await
-            .context("proxy server stopped")
+            async move { gateway.handle(request).await }
+        })
+        .await
+        .context("proxy server stopped")
     }
 
-    async fn handle(&self, request: Request<Body>) -> Response<Body> {
+    async fn handle<B>(&self, request: Request<B>) -> Response<Reply>
+    where
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         if request.method() != hyper::Method::POST {
             return error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -165,7 +216,7 @@ impl ProxyGateway {
         Response::builder()
             .status(StatusCode::OK)
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Body::from(response_bytes))
+            .body(Full::new(Bytes::from(response_bytes)))
             .unwrap_or_else(|_| unavailable(id, "failed to construct proxy response"))
     }
 
@@ -212,22 +263,19 @@ impl AdminApi {
     }
 
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
-        let make = make_service_fn(move |_| {
+        serve_http1(bind(listen).await?, move |request| {
             let api = self.clone();
-            async move {
-                Ok::<_, !>(service_fn(move |request| {
-                    let api = api.clone();
-                    async move { Ok::<_, !>(api.handle(request).await) }
-                }))
-            }
-        });
-        Server::try_bind(&listen)?
-            .serve(make)
-            .await
-            .context("admin server stopped")
+            async move { api.handle(request).await }
+        })
+        .await
+        .context("admin server stopped")
     }
 
-    async fn handle(&self, request: Request<Body>) -> Response<Body> {
+    async fn handle<B>(&self, request: Request<B>) -> Response<Reply>
+    where
+        B: http_body::Body<Data = Bytes> + Unpin,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let is_admin = path == "/resume";
@@ -340,7 +388,15 @@ struct ResumeRequest {
     confirmation: String,
 }
 
-async fn read_bounded(mut body: Body, limit: usize) -> Result<Vec<u8>> {
+/// Receives the whole body, or fails once `limit` bytes have been passed.
+///
+/// `Content-Length` is checked before the first byte is read; the running
+/// count stops a chunked body that declares no length.
+async fn read_bounded<B>(mut body: B, limit: usize) -> Result<Vec<u8>>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     if body
         .size_hint()
         .upper()
@@ -349,12 +405,15 @@ async fn read_bounded(mut body: Body, limit: usize) -> Result<Vec<u8>> {
         anyhow::bail!("request body exceeds configured limit");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > limit {
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame?.into_data() else {
+            // Trailers carry no request bytes.
+            continue;
+        };
+        if bytes.len().saturating_add(data.len()) > limit {
             anyhow::bail!("request body exceeds configured limit");
         }
-        bytes.extend_from_slice(&chunk);
+        bytes.extend_from_slice(&data);
     }
     Ok(bytes)
 }
@@ -374,11 +433,11 @@ fn bearer_matches(headers: &hyper::HeaderMap, expected: &TokenDigest) -> bool {
         .is_some_and(|token| expected.verify(token))
 }
 
-fn unavailable(id: Value, message: &str) -> Response<Body> {
+fn unavailable(id: Value, message: &str) -> Response<Reply> {
     error_response(StatusCode::SERVICE_UNAVAILABLE, id, -32050, message)
 }
 
-fn error_response(status: StatusCode, id: Value, code: i64, message: &str) -> Response<Body> {
+fn error_response(status: StatusCode, id: Value, code: i64, message: &str) -> Response<Reply> {
     json_response(
         status,
         json!({
@@ -389,13 +448,15 @@ fn error_response(status: StatusCode, id: Value, code: i64, message: &str) -> Re
     )
 }
 
-fn json_response(status: StatusCode, value: Value) -> Response<Body> {
+fn json_response(status: StatusCode, value: Value) -> Response<Reply> {
     Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(value.to_string()))
+        .body(Full::new(Bytes::from(value.to_string())))
         .unwrap_or_else(|_| {
-            Response::new(Body::from("{\"error\":\"response construction failed\"}"))
+            Response::new(Full::new(Bytes::from_static(
+                b"{\"error\":\"response construction failed\"}",
+            )))
         })
 }
 

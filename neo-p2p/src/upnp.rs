@@ -14,9 +14,27 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Most bytes read from one UPnP reply. A device description and a SOAP answer
+/// are a few KiB; whatever answers with more is not a gateway, and the reply
+/// is what the XML parser runs on.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// Reads a reply body as text, refusing one longer than [`MAX_RESPONSE_BYTES`].
+fn read_body(body: impl std::io::Read) -> Result<String, String> {
+    let mut text = String::new();
+    body.take(MAX_RESPONSE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("UPnP reply is not UTF-8 text: {error}"))?;
+    if text.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("UPnP reply exceeds the size cap".to_string());
+    }
+    Ok(text)
+}
 
 /// Provides methods for interacting with UPnP devices.
 ///
@@ -147,10 +165,25 @@ impl UPnP {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().ok()?;
+        let description = read_body(resp).ok()?;
+        let control = Self::control_url_from_description(&description)?;
+        let combined = Self::combine_urls(location_url, &control);
+        // Absolute control URLs in the device XML must pass the same host gate.
+        if !Self::is_safe_upnp_location(&combined) {
+            return None;
+        }
+        Some(combined)
+    }
 
-        let mut reader = Reader::from_reader(bytes.as_ref());
-        reader.trim_text(true);
+    /// Pulls the `controlURL` of the first WAN connection service out of a UPnP
+    /// device description.
+    ///
+    /// Returns `None` unless the document names an internet gateway device and a
+    /// `WANIPConnection` / `WANPPPConnection` service with a control URL, and when
+    /// the XML is malformed at any point before both were seen.
+    fn control_url_from_description(description: &str) -> Option<String> {
+        let mut reader = Reader::from_str(description);
+        reader.config_mut().trim_text(true);
 
         let mut buf = Vec::new();
         let mut device_type_ok = false;
@@ -163,7 +196,8 @@ impl UPnP {
             match ev {
                 Event::Eof => break,
                 Event::Text(t) => {
-                    let text = t.unescape().unwrap_or_default().to_string();
+                    // The reader hands out text with entity references resolved.
+                    let text = t.to_string();
                     if in_service_type {
                         in_service =
                             text.contains("WANIPConnection") || text.contains("WANPPPConnection");
@@ -176,7 +210,9 @@ impl UPnP {
                     }
                 }
                 Event::Start(e) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
+                    let name = e.name();
+                    let name: &str = name.as_ref();
+                    let name = name.to_lowercase();
                     if name.ends_with("devicetype") {
                         // next Text may contain device type
                     } else if name.ends_with("service") {
@@ -188,8 +224,8 @@ impl UPnP {
                     }
                 }
                 Event::End(e) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
-                    if name.ends_with("service") {
+                    let name = e.name();
+                    if name.as_ref().ends_with("service") {
                         in_service = false;
                     }
                 }
@@ -198,33 +234,25 @@ impl UPnP {
             buf.clear();
         }
 
-        if !device_type_ok {
-            return None;
-        }
-        let control = control_url?;
-        let combined = Self::combine_urls(location_url, &control);
-        // Absolute control URLs in the device XML must pass the same host gate.
-        if !Self::is_safe_upnp_location(&combined) {
-            return None;
-        }
-        Some(combined)
+        device_type_ok.then_some(control_url).flatten()
     }
 
+    /// Joins a control URL onto the description location. The location's scheme, host and
+    /// port always win: an absolute control URL could otherwise name another host.
     fn combine_urls(location: &str, control: &str) -> String {
-        // Extract scheme+host from location and join with control path
+        let path = match control.find("://") {
+            Some(pos) => control[pos + 3..]
+                .find('/')
+                .map_or("/", |slash| &control[pos + 3 + slash..]),
+            None => control,
+        };
+        let path = path.trim_start_matches('/');
         match location.find("://") {
-            Some(pos) => {
-                let rest = &location[pos + 3..];
-                match rest.find('/') {
-                    Some(slash) => format!("{}{control}", &location[..pos + 3 + slash]),
-                    None => format!("{location}/{}", control.trim_start_matches('/')),
-                }
-            }
-            None => format!(
-                "{}/{}",
-                location.trim_end_matches('/'),
-                control.trim_start_matches('/')
-            ),
+            Some(pos) => match location[pos + 3..].find('/') {
+                Some(slash) => format!("{}/{path}", &location[..pos + 3 + slash]),
+                None => format!("{location}/{path}"),
+            },
+            None => format!("{}/{path}", location.trim_end_matches('/')),
         }
     }
 
@@ -271,9 +299,11 @@ impl UPnP {
             .map_err(|e| e.to_string())?;
 
         let status = resp.status();
-        let text = resp.text().map_err(|e| e.to_string())?;
+        let text = read_body(resp)?;
         if !status.is_success() {
-            return Err(format!("UPnP SOAP error: HTTP {status}: {text}"));
+            // The device's own fault text, cut to a size a log line survives.
+            let detail: String = text.chars().take(256).collect();
+            return Err(format!("UPnP SOAP error: HTTP {status}: {detail}"));
         }
         Ok(text)
     }
@@ -346,24 +376,25 @@ impl UPnP {
         match Self::run_command(&service_url, "GetExternalIPAddress", "") {
             Ok(response) => {
                 let mut reader = Reader::from_str(&response);
-                reader.trim_text(true);
+                reader.config_mut().trim_text(true);
                 let mut buf = Vec::new();
                 let mut in_node = false;
                 while let Ok(ev) = reader.read_event_into(&mut buf) {
                     match ev {
                         Event::Eof => break,
                         Event::Start(e) => {
-                            let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                            if name.eq_ignore_ascii_case("NewExternalIPAddress") {
+                            // The reader hands out text with entity references resolved.
+                            let name = e.name();
+                            if name.as_ref().eq_ignore_ascii_case("NewExternalIPAddress") {
                                 in_node = true;
                             }
                         }
                         Event::Text(t) if in_node => {
-                            return Some(t.unescape().unwrap_or_default().to_string());
+                            return Some(t.to_string());
                         }
                         Event::End(e) => {
-                            let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                            if name.eq_ignore_ascii_case("NewExternalIPAddress") {
+                            let name = e.name();
+                            if name.as_ref().eq_ignore_ascii_case("NewExternalIPAddress") {
                                 in_node = false;
                             }
                         }
@@ -413,6 +444,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replies_over_the_size_cap_or_not_text_are_refused() {
+        let small = "<root>gateway</root>".repeat(100);
+        assert_eq!(read_body(small.as_bytes()).expect("within the cap"), small);
+
+        let oversized = " ".repeat(MAX_RESPONSE_BYTES as usize + 1);
+        assert!(read_body(oversized.as_bytes()).is_err(), "over the cap");
+
+        let exactly_cap = " ".repeat(MAX_RESPONSE_BYTES as usize);
+        assert!(read_body(exactly_cap.as_bytes()).is_ok(), "at the cap");
+
+        // The reader stops at the cap rather than draining the rest.
+        let mut endless = std::io::repeat(b' ');
+        assert!(read_body(&mut endless).is_err());
+
+        assert!(
+            read_body([0xff, 0xfe, 0xfd].as_slice()).is_err(),
+            "not UTF-8"
+        );
+    }
+
+    #[test]
     fn rejects_public_hostname_and_ipv4_link_local_upnp_locations() {
         assert!(!UPnP::is_safe_upnp_location(
             "http://8.8.8.8:1900/rootDesc.xml"
@@ -428,6 +480,83 @@ mod tests {
         assert!(!UPnP::is_safe_upnp_location(
             "http://169.254.1.1:1900/rootDesc.xml"
         ));
+    }
+
+    #[test]
+    fn control_url_comes_from_a_gateway_wan_service_only() {
+        let description = "<?xml version=\"1.0\"?>
+            <root xmlns=\"urn:schemas-upnp-org:device-1-0\">
+              <device>
+                <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+                <deviceList>
+                  <device>
+                    <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
+                    <serviceList>
+                      <service>
+                        <serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>
+                        <controlURL>/ctl/Common</controlURL>
+                      </service>
+                      <service>
+                        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+                        <controlURL>/ctl/IPConn</controlURL>
+                      </service>
+                    </serviceList>
+                  </device>
+                </deviceList>
+              </device>
+            </root>";
+        assert_eq!(
+            UPnP::control_url_from_description(description).as_deref(),
+            Some("/ctl/IPConn"),
+            "the WAN connection service's control URL, not the first service's"
+        );
+
+        // A control URL outside any service, or the device type, is not enough.
+        let no_service = "<root><controlURL>/ctl/IPConn</controlURL></root>";
+        assert_eq!(UPnP::control_url_from_description(no_service), None);
+        let no_gateway = description.replace("InternetGatewayDevice", "OtherDevice");
+        assert_eq!(UPnP::control_url_from_description(&no_gateway), None);
+        let truncated = &description[..description.len() / 2];
+        assert_eq!(UPnP::control_url_from_description(truncated), None);
+    }
+
+    #[test]
+    fn malformed_descriptions_are_refused_without_hanging() {
+        let hostile = [
+            "<service>".repeat(10_000),
+            "<&>".repeat(10_000),
+            "&bomb;".repeat(10_000),
+            "<!DOCTYPE d [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>".to_string(),
+            "a \"b=\"".repeat(10_000),
+        ];
+        for description in &hostile {
+            assert_eq!(UPnP::control_url_from_description(description), None);
+        }
+    }
+
+    #[test]
+    fn control_urls_are_joined_onto_the_location() {
+        // An absolute control URL still addresses the location's own host.
+        assert_eq!(
+            UPnP::combine_urls("http://192.168.1.1:1900/rootDesc.xml", "http://8.8.8.8/ctl"),
+            "http://192.168.1.1:1900/ctl"
+        );
+        assert_eq!(
+            UPnP::combine_urls("http://192.168.1.1:1900/rootDesc.xml", "8.8.8.8/ctl"),
+            "http://192.168.1.1:1900/8.8.8.8/ctl"
+        );
+        assert_eq!(
+            UPnP::combine_urls("http://[fe80::1]:1900/rootDesc.xml", "/ctl?x=1"),
+            "http://[fe80::1]:1900/ctl?x=1"
+        );
+        assert_eq!(
+            UPnP::combine_urls("http://192.168.1.1:1900/rootDesc.xml", "/ctl/IPConn"),
+            "http://192.168.1.1:1900/ctl/IPConn"
+        );
+        assert_eq!(
+            UPnP::combine_urls("http://192.168.1.1:1900", "/ctl/IPConn"),
+            "http://192.168.1.1:1900/ctl/IPConn"
+        );
     }
 
     #[test]

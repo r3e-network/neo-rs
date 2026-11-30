@@ -385,6 +385,10 @@ impl ApplicationEngine {
                 "Public key must be 33 bytes".to_string(),
             ));
         }
+        // C# takes an `ECPoint` parameter, which the interop layer decodes and
+        // validates; a 33-byte string that is not on the curve never gets here.
+        ECPoint::from_bytes(public_key)
+            .map_err(|error| Error::invalid_operation(format!("Invalid public key: {error}")))?;
         // C# v3.11.2: the legacy CheckSig fee is only charged before HF_Huyao,
         // which prices the call through its `[InteropPrice]` base instead.
         if !self.is_hardfork_enabled(Hardfork::HfHuyao) {
@@ -436,7 +440,10 @@ impl ApplicationEngine {
                 .ok_or_else(|| Error::invalid_operation("Multisig fee overflow"))?;
             self.add_femto_gas(femto, true)?;
         }
-        let mut public_keys: Vec<Vec<u8>> = Vec::with_capacity(public_keys_items.len());
+        // The keys are decoded, not just measured: only validated points reach
+        // the script, so an unvalidated 33-byte string can neither panic the
+        // engine nor be written into a redeem script.
+        let mut public_keys: Vec<ECPoint> = Vec::with_capacity(public_keys_items.len());
         for item in public_keys_items {
             let bytes = item
                 .as_bytes()
@@ -446,9 +453,14 @@ impl ApplicationEngine {
                     "Each multisig public key must be 33 bytes".to_string(),
                 ));
             }
-            public_keys.push(bytes);
+            let point = ECPoint::from_bytes(&bytes).map_err(|error| {
+                Error::invalid_operation(format!("Invalid multisig public key: {error}"))
+            })?;
+            public_keys.push(point);
         }
-        let script = Helper::multi_sig_redeem_script(m, &public_keys);
+        // The keys go into the script sorted (C# `Contract.CreateMultiSigRedeemScript`).
+        let script =
+            crate::contract::Contract::try_create_multi_sig_redeem_script(m, &public_keys)?;
         let hash = UInt160::from_bytes(&Crypto::hash160(&script))
             .map_err(|e| Error::invalid_operation(format!("Invalid script hash: {e}")))?;
         Ok(hash)

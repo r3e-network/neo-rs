@@ -38,6 +38,7 @@
 
 use crate::helper::Helper;
 use crate::key_pair::KeyPair;
+use crate::nep2::ScryptParameters;
 use crate::signing::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use async_trait::async_trait;
@@ -194,6 +195,8 @@ struct Secret {
     key_pair: Option<KeyPair>,
     nep2_key: Option<String>,
     is_locked: bool,
+    /// Parameters `nep2_key` was encrypted with (the wallet file's `scrypt`).
+    scrypt: ScryptParameters,
 }
 
 /// Concrete wallet account implementation providing the same ergonomics as the
@@ -233,6 +236,7 @@ impl StandardWalletAccount {
                 key_pair: Some(key_pair),
                 nep2_key,
                 is_locked: false,
+                scrypt: ScryptParameters::default(),
             })),
             unlock_state: Arc::new(UnlockState::default()),
             protocol_settings,
@@ -274,6 +278,7 @@ impl StandardWalletAccount {
                 key_pair: None,
                 nep2_key: Some(nep2_key),
                 is_locked: true,
+                scrypt: ScryptParameters::default(),
             })),
             unlock_state: Arc::new(UnlockState::default()),
             protocol_settings,
@@ -289,6 +294,20 @@ impl StandardWalletAccount {
     /// Replaces the stored NEP-2 payload.
     pub fn set_nep2_key(&mut self, nep2: Option<String>) {
         self.secrets.write().nep2_key = nep2;
+    }
+
+    /// Sets the scrypt parameters the stored NEP-2 key is encrypted with.
+    ///
+    /// Defaults to the NEP-6 parameters; a wallet sets the `scrypt` object of
+    /// its file here so unlocking, password checks and exports use it.
+    pub fn set_scrypt_parameters(&self, params: ScryptParameters) {
+        self.secrets.write().scrypt = params;
+    }
+
+    /// Returns the scrypt parameters of the stored NEP-2 key.
+    #[must_use]
+    pub fn scrypt_parameters(&self) -> ScryptParameters {
+        self.secrets.read().scrypt
     }
 
     /// Attaches the wallet-wide unlock flag that gates secret access.
@@ -395,7 +414,8 @@ impl WalletAccount for StandardWalletAccount {
         };
 
         let version = self.protocol_settings.address_version;
-        match KeyPair::from_nep2_string(&nep2, password, version) {
+        let params = self.scrypt_parameters();
+        match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
             Ok(key_pair) => {
                 let mut secret = self.secrets.write();
                 secret.key_pair = Some(key_pair);
@@ -424,7 +444,11 @@ impl WalletAccount for StandardWalletAccount {
         match nep2 {
             Some(nep2) => {
                 let version = self.protocol_settings.address_version;
-                Ok(KeyPair::from_nep2_string(&nep2, password, version).is_ok())
+                let params = self.scrypt_parameters();
+                Ok(
+                    KeyPair::from_nep2_string_with_params(&nep2, password, version, &params)
+                        .is_ok(),
+                )
             }
             None => Ok(has_key),
         }
@@ -452,7 +476,7 @@ impl WalletAccount for StandardWalletAccount {
         let secret = self.secrets.read();
         let key = secret.key_pair.as_ref().ok_or(WalletError::AccountLocked)?;
         let version = self.protocol_settings.address_version;
-        key.to_nep2(password, version)
+        key.to_nep2_with_params(password, version, &secret.scrypt)
     }
 
     fn create_witness(&self, sign_data: &[u8]) -> WalletResult<Witness> {

@@ -18,6 +18,9 @@
 //!   operator-provided token ([`state::validate_admin_config`] fails closed).
 //! - Every `/api/*` route requires `Authorization: Bearer <token>`, compared
 //!   in constant time over SHA-256 digests.
+//! - The listener speaks HTTP/1 only, closes a connection whose request head
+//!   does not arrive within 15 seconds, and serves at most 64 connections at
+//!   once (`api::serve_http1`).
 //! - The UI is one self-contained document served with a restrictive CSP;
 //!   it makes same-origin `fetch` calls only.
 //! - Secret values in the TOML profile are masked in every API response and
@@ -51,6 +54,9 @@ pub enum AdminError {
     /// The configuration violates the fail-closed policy.
     #[error("insecure admin configuration: {0}")]
     InsecureConfiguration(String),
+    /// The listener could not be bound.
+    #[error("admin console listener: {0}")]
+    Bind(#[from] std::io::Error),
 }
 
 #[cfg(test)]

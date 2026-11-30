@@ -246,6 +246,8 @@ impl Nep6Wallet {
         let mut accounts = HashMap::new();
         for account_file in &file.accounts {
             let mut account = build_account(account_file, &settings)?;
+            // The key was encrypted with the file's scrypt parameters.
+            account.inner.set_scrypt_parameters(file.scrypt);
             // Handles created from this wallet share its unlock flag, so the
             // accounts stored here (and every handle later produced from them)
             // can all be revoked by a single `lock` call.
@@ -294,7 +296,12 @@ impl Nep6Wallet {
         let account_files = accounts
             .values()
             .map(|account| {
-                account_to_file(account, self.protocol_settings.address_version, password)
+                account_to_file(
+                    account,
+                    self.protocol_settings.address_version,
+                    self.scrypt,
+                    password,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Nep6WalletFile {
@@ -376,6 +383,7 @@ impl Nep6Wallet {
             self.protocol_settings.clone(),
             nep2_key,
         );
+        inner.set_scrypt_parameters(self.scrypt);
         Ok(Nep6Account::new(inner, None))
     }
 }
@@ -423,6 +431,7 @@ impl Wallet for Nep6Wallet {
                 self.protocol_settings.clone(),
             ),
         };
+        inner.set_scrypt_parameters(self.scrypt);
         self.insert_account(Nep6Account::new(inner, None))
     }
 
@@ -498,8 +507,9 @@ impl Wallet for Nep6Wallet {
     }
 
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+        let version = self.protocol_settings.address_version;
         let key_pair =
-            KeyPair::from_nep2_string(nep2_key, password, self.protocol_settings.address_version)?;
+            KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)?;
         let account = self.account_from_key(key_pair, Some(nep2_key.to_string()))?;
         self.insert_account(account)
     }
@@ -542,9 +552,10 @@ impl Wallet for Nep6Wallet {
                 .key_for_persistence()
                 .ok_or(WalletError::AccountLocked)?;
             let new_nep2 = key
-                .to_nep2(new_password, version)
+                .to_nep2_with_params(new_password, version, &self.scrypt)
                 .map_err(|e| WalletError::SigningFailed(e.to_string()))?;
             account.inner.set_nep2_key(Some(new_nep2));
+            account.inner.set_scrypt_parameters(self.scrypt);
         }
         drop(accounts);
         // Later writes must use the new password for accounts that only hold
@@ -730,6 +741,7 @@ fn contract_from_file(file: &Nep6ContractFile) -> WalletResult<Contract> {
 fn account_to_file(
     account: &Nep6Account,
     version: u8,
+    scrypt: ScryptParameters,
     password: Option<&str>,
 ) -> WalletResult<Nep6AccountFile> {
     let inner = &account.inner;
@@ -739,7 +751,7 @@ fn account_to_file(
         label: inner.label().map(str::to_string),
         is_default: inner.is_default(),
         lock: inner.is_locked(),
-        key: persisted_nep2_key(inner, version, password)?,
+        key: persisted_nep2_key(inner, version, scrypt, password)?,
         contract: contract_file,
         extra: account.extra.clone(),
     })
@@ -759,6 +771,7 @@ fn account_to_file(
 fn persisted_nep2_key(
     inner: &StandardWalletAccount,
     version: u8,
+    scrypt: ScryptParameters,
     password: Option<&str>,
 ) -> WalletResult<Option<String>> {
     if let Some(nep2) = inner.nep2_key() {
@@ -774,7 +787,7 @@ fn persisted_nep2_key(
     let key = inner
         .key_for_persistence()
         .ok_or(WalletError::AccountLocked)?;
-    Ok(Some(key.to_nep2(password, version)?))
+    Ok(Some(key.to_nep2_with_params(password, version, &scrypt)?))
 }
 
 fn contract_to_file(contract: &Contract) -> Nep6ContractFile {
@@ -869,6 +882,74 @@ mod tests {
         reopened.lock();
         assert!(reopened.get_account(&hash).unwrap().export_wif().is_err());
         assert!(Nep6Wallet::open(&path_str, "wrong", settings()).is_err());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The `scrypt` object of the wallet file is honoured: keys are decrypted and
+    /// re-encrypted with it, not with the NEP-2 default.
+    #[test]
+    fn the_wallet_file_scrypt_parameters_are_used() {
+        let path = std::env::temp_dir().join(format!(
+            "neo-wallets-nep6-scrypt-{}.json",
+            std::process::id()
+        ));
+        let path_str = path.to_string_lossy().to_string();
+        let version = settings().address_version;
+        let custom = ScryptParameters {
+            n: 4096,
+            r: 8,
+            p: 8,
+        };
+
+        let key = KeyPair::generate().unwrap();
+        let nep2 = key.to_nep2_with_params("pw", version, &custom).unwrap();
+        assert!(KeyPair::from_nep2_string(&nep2, "pw", version).is_err());
+
+        // A NEP-6 wallet written by another client with its own scrypt settings.
+        let document = serde_json::json!({
+            "name": "scrypt",
+            "version": "1.0",
+            "scrypt": { "n": custom.n, "r": custom.r, "p": custom.p },
+            "accounts": [{
+                "address": Helper::to_address(&key.get_script_hash(), version),
+                "label": null,
+                "isDefault": false,
+                "lock": false,
+                "key": nep2,
+                "contract": null,
+                "extra": null
+            }],
+            "extra": null
+        });
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        assert!(Nep6Wallet::open(&path_str, "wrong", settings()).is_err());
+        let wallet = Nep6Wallet::open(&path_str, "pw", settings()).unwrap();
+        assert_eq!(wallet.scrypt, custom);
+        let handle = wallet.get_account(&key.get_script_hash()).unwrap();
+        assert_eq!(handle.export_wif().unwrap(), key.to_wif());
+        assert!(wallet.verify_password("pw").unwrap());
+        assert!(!wallet.verify_password("wrong").unwrap());
+
+        // Re-encryption keeps the wallet's parameters.
+        assert!(wallet.change_password("pw", "new").unwrap());
+        let reencrypted = handle.export_nep2("new").unwrap();
+        assert!(KeyPair::from_nep2_string(&reencrypted, "new", version).is_err());
+        assert!(
+            KeyPair::from_nep2_string_with_params(&reencrypted, "new", version, &custom).is_ok()
+        );
+
+        wallet.save().unwrap();
+        let reopened = Nep6Wallet::open(&path_str, "new", settings()).unwrap();
+        assert_eq!(
+            reopened
+                .get_account(&key.get_script_hash())
+                .unwrap()
+                .export_wif()
+                .unwrap(),
+            key.to_wif()
+        );
 
         let _ = fs::remove_file(&path);
     }

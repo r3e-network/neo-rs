@@ -22,9 +22,12 @@ neo-crypto = { workspace = true }
 neo-primitives = { workspace = true }
 neo-wallets = { workspace = true }
 neo-tee = { workspace = true }
+bytes = { workspace = true }
 hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = "1.0"
+rustls-pemfile = "2.2"
 tokio-rustls = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 clap = { workspace = true }

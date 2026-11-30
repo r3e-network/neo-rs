@@ -1,6 +1,17 @@
 //! HTTP surface: routes, handlers, and rejection rendering.
 
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tower_service::Service;
 
 use crate::auth::{AdminAuth, AuthDecision, AuthThrottled, ForbiddenSource, Unauthorized};
 use crate::config_api::{self, ConfigChange};
@@ -14,6 +25,35 @@ use warp::Filter;
 /// operator actions). Everything the console accepts is a small JSON
 /// document; larger uploads are refused with 413 before the body is read.
 const MAX_BODY_BYTES: u64 = 64 * 1024;
+
+/// Resource limits of the console listener.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Longest a connection may take to send a request head. A slower one is
+    /// closed before any route sees it, so an idle connection cannot hold its
+    /// task and socket for longer than this.
+    pub(crate) header_timeout: Duration,
+    /// Most connections served at once. A connection that arrives while they are
+    /// all taken is closed at once instead of parking on a task that holds a
+    /// socket.
+    pub(crate) max_connections: usize,
+    /// How long open connections get to finish the request they are serving once
+    /// shutdown is signalled.
+    pub(crate) shutdown_grace: Duration,
+}
+
+impl Limits {
+    /// What [`serve_admin`] runs with.
+    pub(crate) const DEFAULT: Self = Self {
+        header_timeout: Duration::from_secs(15),
+        max_connections: 64,
+        shutdown_grace: Duration::from_secs(10),
+    };
+}
+
+/// Pause after a failed accept, so an error that persists (file descriptors
+/// exhausted) is not spun on.
+const ACCEPT_RETRY: Duration = Duration::from_millis(250);
 
 /// Rejection raised by [`body_limit`] and the handler-side size re-checks;
 /// rendered as HTTP 413 by [`handle_rejection`].
@@ -54,7 +94,7 @@ fn action_route(
         .and(auth)
         .and(body_limit())
         .and(warp::body::bytes())
-        .and_then(move |body: warp::hyper::body::Bytes| dispatch_action(action.clone(), body))
+        .and_then(move |body: bytes::Bytes| dispatch_action(action.clone(), body))
         .boxed()
 }
 
@@ -154,13 +194,99 @@ where
         );
     }
 
-    let routes = routes(state);
-    let (_, server) =
-        warp::serve(routes).bind_with_graceful_shutdown((config.bind, config.port), async move {
-            shutdown.await;
-        });
-    server.await;
+    // Bound before the server starts, so an address in use is an error rather
+    // than a panic on a detached task.
+    let listener = tokio::net::TcpListener::bind((config.bind, config.port)).await?;
+    serve_http1(listener, routes(state), shutdown, Limits::DEFAULT).await;
     Ok(())
+}
+
+/// Serves `routes` on HTTP/1 connections until `shutdown` resolves, then on
+/// each connection still open until the request it is serving is answered.
+///
+/// HTTP/2 is not compiled in: a client that sends its preface is refused by
+/// the HTTP/1 parser. The TCP peer of every connection is inserted into the
+/// request as a `SocketAddr` extension, which is where [`require_auth`] takes
+/// the client from.
+pub(crate) async fn serve_http1<F>(
+    listener: tokio::net::TcpListener,
+    routes: impl warp::Filter<Extract = impl warp::Reply, Error = Infallible>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+    shutdown: F,
+    limits: Limits,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    // Set once accepting stops: every open connection then closes as soon as
+    // the request it is serving, if any, has been answered.
+    let (closing, closed) = watch::channel(false);
+    let mut open = JoinSet::new();
+    let mut shutdown = Box::pin(shutdown);
+
+    loop {
+        let (stream, remote) = tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(target: "neo::admin", %error, "admin console accept failed");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                target: "neo::admin",
+                "admin console is serving {} connections; closing a new one",
+                limits.max_connections
+            );
+            continue;
+        };
+        let connection_routes = warp::service(routes.clone());
+        let mut closed = closed.clone();
+        open.spawn(async move {
+            let _slot = slot;
+            let connection_routes = connection_routes;
+            let service = service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+                let mut routes = connection_routes.clone();
+                async move {
+                    // The routes take the client from this extension: the TCP
+                    // peer, never an address named by a header the client wrote.
+                    request.extensions_mut().insert(remote);
+                    routes.call(request).await
+                }
+            });
+            let mut http = http1::Builder::new();
+            // hyper checks the deadline with this timer, and refuses to
+            // serve a connection at all when the deadline has none.
+            http.timer(TokioTimer::new());
+            http.header_read_timeout(limits.header_timeout);
+            let mut connection = http.serve_connection(TokioIo::new(stream), service);
+            tokio::select! {
+                result = &mut connection => {
+                    if let Err(error) = result {
+                        tracing::debug!(target: "neo::admin", %remote, %error, "admin connection closed with an error");
+                    }
+                }
+                _ = closed.changed() => {
+                    Pin::new(&mut connection).graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+
+    drop(listener);
+    let _ = closing.send(true);
+    let _ = tokio::time::timeout(limits.shutdown_grace, async {
+        while open.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 fn ephemeral_token() -> String {
@@ -439,7 +565,7 @@ fn api_routes(
 async fn config_handler(
     state: Arc<AdminState>,
     method: warp::http::Method,
-    body: warp::hyper::body::Bytes,
+    body: bytes::Bytes,
 ) -> Result<warp::reply::Response, warp::Rejection> {
     // Second line of defense for GETs without a content-length header and
     // chunked uploads: the buffered body must fit the same cap.
@@ -476,7 +602,8 @@ fn require_auth(
     auth: Arc<AdminAuth>,
 ) -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
     warp::header::<String>("authorization")
-        .and(warp::addr::remote())
+        // The TCP peer, inserted into the request by `serve_http1`.
+        .and(warp::ext::optional::<SocketAddr>())
         .and(warp::header::optional::<String>("x-forwarded-for"))
         .and(warp::any().map(move || auth.clone()))
         .and_then(
@@ -648,7 +775,7 @@ async fn get_storage(state: Arc<AdminState>) -> Result<warp::reply::Response, wa
 /// bound); failures render as HTTP 400 with the embedder's message.
 async fn dispatch_action(
     action: Option<AdminAction>,
-    body: warp::hyper::body::Bytes,
+    body: bytes::Bytes,
 ) -> Result<warp::reply::Response, warp::Rejection> {
     // Second line of defense for requests without a content-length header
     // and chunked uploads: the buffered body must fit the same cap.

@@ -64,6 +64,9 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 mockito = "1.0"
 # Client transport tests bind hyper directly (test-only surface).
 hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
 
 [lints]
 workspace = true

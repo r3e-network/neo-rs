@@ -964,6 +964,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn mempool_inventory_lists_the_pools_verified_and_unverified_hashes() {
+        let settings = ProtocolSettings::mainnet();
+        let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
+        let context = system.context();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if system.ledger_context().block_hash_at(0).is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("genesis block should be persisted before the mempool test");
+
+        // The pool used to be bypassed: the answer came from a ledger cache
+        // that nothing fills, so a `mempool` message never got a reply.
+        assert!(context.mempool_transaction_hashes().is_empty());
+
+        let keypair = KeyPair::generate().expect("keypair");
+        let mut store_cache = StoreCache::new_from_store(system.store(), false);
+        seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+        seed_gas_total_supply(&mut store_cache, settings.initial_gas_distribution);
+        let snapshot = store_cache.data_cache();
+        let tx = build_signed_transaction(&settings, &keypair);
+        let hash = tx.hash();
+        let pool = context.memory_pool_handle();
+        assert_eq!(
+            pool.lock().try_add(tx, snapshot, &settings),
+            VerifyResult::Succeed
+        );
+
+        assert_eq!(context.mempool_transaction_hashes(), vec![hash]);
+
+        // A persisted block with a header backlog parks verified transactions
+        // in the unverified set; they stay part of the answer.
+        {
+            let mut pool = pool.lock();
+            assert_eq!(pool.unverified_count(), 0);
+            let mut block = PayloadBlock::new();
+            let mut header = Header::new();
+            header.set_index(1);
+            header.set_prev_hash(UInt256::zero());
+            header.set_merkle_root(UInt256::zero());
+            header.set_next_consensus(UInt160::zero());
+            header.set_timestamp(1);
+            header.witness = PayloadWitness::new();
+            block.header = header;
+            block.transactions = Vec::new();
+            pool.update_pool_for_block_persisted(&block, snapshot, &settings, true);
+        }
+        assert_eq!(pool.lock().unverified_count(), 1);
+        assert_eq!(context.mempool_transaction_hashes(), vec![hash]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn reverify_does_not_schedule_idle_when_header_backlog_exists() {
         use crate::blockchain::{BlockchainCommand, Reverify};
         use crate::network::p2p::payloads::header::Header;

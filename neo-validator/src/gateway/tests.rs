@@ -1,6 +1,7 @@
 use super::*;
 use crate::state::{ValidationPhase, VerifiedPoint};
 use crate::upstream::NodeKind;
+use http_body::Frame;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[test]
@@ -21,8 +22,16 @@ fn wrong_or_missing_bearer_is_rejected() {
 }
 
 #[tokio::test]
+async fn declared_body_over_the_limit_is_refused_before_it_is_read() {
+    let body = Full::new(Bytes::from(vec![b'x'; 65]));
+    assert!(read_bounded(body, 64).await.is_err());
+}
+
+#[tokio::test]
 async fn chunked_body_cannot_bypass_limit() {
-    let body = Body::from(vec![b'x'; 65]);
+    // No size hint on a chunked body: the streaming cap must stop it.
+    let chunk = || Ok::<_, Infallible>(Frame::data(Bytes::from(vec![b'x'; 40])));
+    let body = http_body_util::StreamBody::new(futures::stream::iter([chunk(), chunk(), chunk()]));
     assert!(read_bounded(body, 64).await.is_err());
 }
 
@@ -89,13 +98,13 @@ fn gateway(gates: GateRegistry, url: &str) -> ProxyGateway {
     )
 }
 
-fn request() -> Request<Body> {
+fn request() -> Request<Full<Bytes>> {
     Request::builder()
         .method(hyper::Method::POST)
         .uri("/")
-        .body(Body::from(
-            r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#,
-        ))
+        .body(Full::new(Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#,
+        )))
         .unwrap()
 }
 
@@ -106,47 +115,38 @@ async fn spawn_upstream(
 ) -> (String, tokio::task::JoinHandle<()>) {
     let height = Arc::new(AtomicU32::new(8));
     let calls = Arc::new(AtomicU32::new(0));
-    let make = make_service_fn(move |_| {
-        let gates = gates.clone();
-        let height = height.clone();
-        let calls = calls.clone();
-        async move {
-            Ok::<_, !>(service_fn(move |request: Request<Body>| {
-                let gates = gates.clone();
-                let height = height.clone();
-                let calls = calls.clone();
-                async move {
-                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let bytes = hyper::body::to_bytes(request.into_body()).await.unwrap();
-                    let request: Value = serde_json::from_slice(&bytes).unwrap();
-                    let id = request["id"].clone();
-                    if call == 2 && incident {
-                        gates.quarantine(
-                            ValidationPhase::Mismatch,
-                            8,
-                            "in_flight_test",
-                            "incident while forwarding",
-                        );
-                    }
-                    if call == 2 && advance {
-                        height.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let body = json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "result":height.load(Ordering::SeqCst),
-                    });
-                    Ok::<_, !>(Response::new(Body::from(body.to_string())))
-                }
-            }))
-        }
-    });
-    let server = Server::try_bind(&"127.0.0.1:0".parse().unwrap())
-        .unwrap()
-        .serve(make);
-    let address = server.local_addr();
+    let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let address = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        let _ = server.await;
+        let _ = serve_http1(listener, move |request: Request<Incoming>| {
+            let gates = gates.clone();
+            let height = height.clone();
+            let calls = calls.clone();
+            async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                let id = request["id"].clone();
+                if call == 2 && incident {
+                    gates.quarantine(
+                        ValidationPhase::Mismatch,
+                        8,
+                        "in_flight_test",
+                        "incident while forwarding",
+                    );
+                }
+                if call == 2 && advance {
+                    height.fetch_add(1, Ordering::SeqCst);
+                }
+                let body = json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "result":height.load(Ordering::SeqCst),
+                });
+                Response::new(Full::new(Bytes::from(body.to_string())))
+            }
+        })
+        .await;
     });
     (format!("http://{address}"), handle)
 }

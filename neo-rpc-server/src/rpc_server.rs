@@ -1,6 +1,7 @@
-use futures::Stream;
-use hyper::server::accept::from_stream;
-use hyper::service::{make_service_fn, service_fn};
+use futures::{Stream, StreamExt};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use neo_system::NeoSystem;
 use neo_wallets::Wallet;
 use neo_wallets::signing::{
@@ -13,12 +14,12 @@ use rustls::ServerConfig;
 use serde_json::Value;
 use std::sync::LazyLock;
 use tokio::{
-    sync::{Semaphore, oneshot},
-    task::JoinHandle,
+    sync::{Semaphore, oneshot, watch},
+    task::{JoinHandle, JoinSet},
     time::sleep,
 };
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use std::collections::{HashMap, HashSet};
@@ -173,7 +174,12 @@ pub static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     counter
 });
 
-/// Serves `routes` on the accepted connections until `shutdown_rx` fires.
+/// Serves `routes` over HTTP/1 on the connections `connections` yields until
+/// `shutdown_rx` fires, then on each connection still open until the request
+/// it is serving is answered. The task ends once every connection has closed.
+///
+/// HTTP/2 is not compiled in: a client that sends its preface is refused by
+/// the HTTP/1 parser, and no HTTP/2 state exists to attack.
 ///
 /// Every request goes through the admission gate bound to its connection's
 /// peer address (R-7(d)), so handlers that create iterator sessions can
@@ -191,35 +197,70 @@ where
     C: RpcConnection,
     I: Stream<Item = io::Result<C>> + Send + 'static,
 {
-    let svc = warp::service(routes);
-    let make_svc = make_service_fn(move |conn: &C| {
-        let remote_addr = conn.remote_addr();
-        let svc = svc.clone();
-        let gate = Arc::clone(&gate);
+    let routes = warp::service(routes);
+    // `0` switches the deadline for a request head off, as it always has.
+    let header_timeout =
+        (settings.request_headers_timeout > 0).then(|| settings.request_headers_timeout_duration());
 
-        async move {
-            Ok::<_, !>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                Arc::clone(&gate).serve_scoped(remote_addr, req, svc.clone())
-            }))
+    tokio::spawn(async move {
+        let mut connections = std::pin::pin!(connections);
+        let mut shutdown_rx = shutdown_rx;
+        // Set once accepting stops: every open connection then closes as soon
+        // as the request it is serving, if any, has been answered.
+        let (closing, closed) = watch::channel(false);
+        let mut open: JoinSet<()> = JoinSet::new();
+
+        loop {
+            let connection = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                connection = connections.next() => match connection {
+                    Some(Ok(connection)) => connection,
+                    Some(Err(error)) => {
+                        debug!(target: "neo::rpc", %error, "RPC connection failed before it was served");
+                        continue;
+                    }
+                    None => break,
+                },
+            };
+            let remote_addr = connection.remote_addr();
+            let gate = Arc::clone(&gate);
+            let routes = routes.clone();
+            let mut closed = closed.clone();
+            open.spawn(async move {
+                let service = service_fn(move |request: hyper::Request<Incoming>| {
+                    Arc::clone(&gate).serve_scoped(remote_addr, request, routes.clone())
+                });
+                // Slow-loris bound: the request head must arrive within the
+                // window, or the connection is dropped.
+                let mut http = hyper::server::conn::http1::Builder::new();
+                // hyper checks the deadline with this timer, and refuses to
+                // serve a connection at all when the deadline has none.
+                http.timer(hyper_util::rt::TokioTimer::new());
+                http.header_read_timeout(header_timeout);
+                // A WebSocket upgrade (`/ws`) only completes on a connection
+                // that hyper may hand over to the upgraded protocol.
+                let mut connection = http
+                    .serve_connection(TokioIo::new(connection), service)
+                    .with_upgrades();
+                tokio::select! {
+                    result = &mut connection => {
+                        if let Err(error) = result {
+                            debug!(target: "neo::rpc", %remote_addr, %error, "RPC connection closed with an error");
+                        }
+                    }
+                    _ = closed.changed() => {
+                        std::pin::Pin::new(&mut connection).graceful_shutdown();
+                        let _ = connection.await;
+                    }
+                }
+            });
         }
-    });
 
-    let mut builder = hyper::Server::builder(from_stream(connections)).http1_only(true);
-    if settings.request_headers_timeout > 0 {
-        builder = builder.http1_header_read_timeout(settings.request_headers_timeout_duration());
-    }
-
-    let server = builder.serve(make_svc);
-    let server = server.with_graceful_shutdown(async move {
-        let _ = shutdown_rx.await;
         if let Some(accept_task) = accept_task {
             accept_task.abort();
         }
-    });
-    tokio::spawn(async move {
-        if let Err(err) = server.await {
-            error!("RPC server error: {err}");
-        }
+        let _ = closing.send(true);
+        while open.join_next().await.is_some() {}
     })
 }
 

@@ -107,7 +107,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         check_storage_access(
             backend_name.as_deref(),
             storage_path.as_deref(),
-            storage_config.clone(),
+            read_only_storage,
         )?;
         info!(target: "neo", "configuration validated; exiting due to --check-all");
         return Ok(());
@@ -117,7 +117,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         check_storage_access(
             backend_name.as_deref(),
             storage_path.as_deref(),
-            storage_config.clone(),
+            read_only_storage,
         )?;
         info!(target: "neo", "storage backend validated; exiting due to --check-storage");
         return Ok(());

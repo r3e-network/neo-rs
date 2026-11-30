@@ -1,20 +1,32 @@
 //! Tests for the checks applied at the HTTP boundary, ahead of the routes.
 
-use super::gate::BodyReadError;
+use super::gate::{BodyReadError, BufferedBody};
 use super::*;
 use crate::client_identity;
 use crate::rpc_method_attribute::RpcMethodDescriptor;
 use crate::rpc_server::RpcHandler;
 use crate::test_support::test_system;
 use bytes::Bytes;
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap};
-use hyper::service::{Service, service_fn};
-use hyper::{Body, Request, Response};
+use hyper::{Request, StatusCode};
 use neo_crypto::Base64;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tower::{Service, service_fn};
+
+/// Error type of a [`TestBody`]; no test body ever fails.
+type BodyError = Infallible;
+
+type FedSender = futures::channel::mpsc::UnboundedSender<Result<Frame<Bytes>, BodyError>>;
+
+/// A request body as the gate receives it from the transport: in pieces,
+/// on a schedule, or whole.
+type TestBody = http_body_util::combinators::BoxBody<Bytes, BodyError>;
 
 const USER: &str = "testuser";
 const PASS: &str = "testpass";
@@ -41,15 +53,36 @@ fn rejected_credentials() -> [Option<String>; 2] {
 }
 
 /// A request body that records when anything reads from it.
-fn counted_body(content: &'static [u8], reads: &Arc<AtomicUsize>) -> Body {
+fn counted_body(content: &'static [u8], reads: &Arc<AtomicUsize>) -> TestBody {
     let reads = Arc::clone(reads);
-    Body::wrap_stream(futures::stream::once(async move {
+    StreamBody::new(futures::stream::once(async move {
         reads.fetch_add(1, Ordering::SeqCst);
-        Ok::<_, !>(content)
+        Ok::<_, BodyError>(Frame::data(Bytes::from_static(content)))
     }))
+    .boxed()
 }
 
-fn post(body: Body, content_length: usize, authorization: Option<&str>) -> Request<Body> {
+/// A request body that is already complete.
+fn whole_body(content: &'static [u8]) -> TestBody {
+    Full::new(Bytes::from_static(content)).boxed()
+}
+
+/// A request body fed piece by piece: what the sender passes arrives when the
+/// gate next polls for data, and the body ends once the sender is dropped.
+fn fed_body() -> (FedSender, TestBody) {
+    let (sender, receiver) = futures::channel::mpsc::unbounded();
+    (sender, StreamBody::new(receiver).boxed())
+}
+
+/// Queues one piece on a body from [`fed_body`]; `false` once nothing reads
+/// from the body any more.
+fn send(sender: &FedSender, piece: &[u8]) -> bool {
+    sender
+        .unbounded_send(Ok(Frame::data(Bytes::copy_from_slice(piece))))
+        .is_ok()
+}
+
+fn post(body: TestBody, content_length: usize, authorization: Option<&str>) -> Request<TestBody> {
     let mut builder = Request::post("/").header(CONTENT_LENGTH, content_length);
     if let Some(value) = authorization {
         builder = builder.header(AUTHORIZATION, value);
@@ -57,25 +90,25 @@ fn post(body: Body, content_length: usize, authorization: Option<&str>) -> Reque
     builder.body(body).expect("request")
 }
 
-fn get(path_and_query: &str, authorization: Option<&str>) -> Request<Body> {
+fn get(path_and_query: &str, authorization: Option<&str>) -> Request<TestBody> {
     let mut builder = Request::get(path_and_query);
     if let Some(value) = authorization {
         builder = builder.header(AUTHORIZATION, value);
     }
-    builder.body(Body::empty()).expect("request")
+    builder.body(whole_body(b"")).expect("request")
 }
 
 /// Stands in for the routes: counts calls and reads the whole body.
 fn draining_service(
     calls: &Arc<AtomicUsize>,
-) -> impl Service<Request<Body>, Response = Response<Body>, Error = !> + use<> {
+) -> impl Service<Request<BufferedBody>, Response = HttpResponse, Error = !> + use<> {
     let calls = Arc::clone(calls);
-    service_fn(move |request: Request<Body>| {
+    service_fn(move |request: Request<BufferedBody>| {
         let calls = Arc::clone(&calls);
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
-            let _ = hyper::body::to_bytes(request.into_body()).await;
-            Ok::<_, !>(Response::new(Body::empty()))
+            let _ = request.into_body().collect().await;
+            Ok::<_, !>(HttpResponse::new(Bytes::new().into()))
         }
     })
 }
@@ -87,9 +120,9 @@ struct Answer {
 }
 
 impl Answer {
-    async fn from_response(response: Response<Body>) -> Self {
+    async fn from_response(response: HttpResponse) -> Self {
         let (parts, body) = response.into_parts();
-        let body = hyper::body::to_bytes(body).await.expect("response body");
+        let body = body.collect().await.expect("response body").to_bytes();
         Self {
             status: parts.status,
             headers: parts.headers,
@@ -166,11 +199,11 @@ impl Harness {
         }
     }
 
-    async fn send(&self, request: Request<Body>) -> Answer {
+    async fn send(&self, request: Request<TestBody>) -> Answer {
         self.send_from(peer(), request).await
     }
 
-    async fn send_from(&self, remote: SocketAddr, request: Request<Body>) -> Answer {
+    async fn send_from(&self, remote: SocketAddr, request: Request<TestBody>) -> Answer {
         let response = Arc::clone(&self.gate)
             .serve_scoped(remote, request, warp::service(self.routes.clone()))
             .await
@@ -323,7 +356,7 @@ async fn malformed_get_is_parsed_only_for_authenticated_requests() {
 async fn server_without_credentials_stays_open_for_public_methods() {
     let harness = Harness::new(RpcServerConfig::default());
 
-    let answer = harness.send(post(Body::from(ECHO), ECHO.len(), None)).await;
+    let answer = harness.send(post(whole_body(ECHO), ECHO.len(), None)).await;
 
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.json().get("result"), Some(&json!("pong")));
@@ -383,13 +416,13 @@ async fn admission_draws_nothing_from_the_method_tier_budget() {
         ..Default::default()
     });
 
-    let first = harness.send(post(Body::from(ECHO), ECHO.len(), None)).await;
+    let first = harness.send(post(whole_body(ECHO), ECHO.len(), None)).await;
     assert_eq!(first.status, StatusCode::OK);
     assert_eq!(first.json().get("result"), Some(&json!("pong")));
 
     // The second call is admitted (the derived admission budget is larger)
     // and then limited by its method tier, as a JSON-RPC error with its id.
-    let second = harness.send(post(Body::from(ECHO), ECHO.len(), None)).await;
+    let second = harness.send(post(whole_body(ECHO), ECHO.len(), None)).await;
     assert_eq!(second.status, StatusCode::OK);
     assert_eq!(
         second.error_code(),
@@ -412,7 +445,7 @@ async fn preflight_is_answered_without_credentials_or_admission_budget() {
     for _ in 0..3 {
         let request = Request::options("/")
             .header("origin", "https://a.example")
-            .body(Body::empty())
+            .body(whole_body(b""))
             .expect("request");
         let answer = harness.send(request).await;
         assert_eq!(answer.status, StatusCode::NO_CONTENT);
@@ -429,7 +462,7 @@ async fn preflight_is_answered_without_credentials_or_admission_budget() {
     let request = Request::post("/")
         .header(CONTENT_LENGTH, ECHO.len())
         .header("origin", "https://a.example")
-        .body(Body::from(ECHO))
+        .body(whole_body(ECHO))
         .expect("request");
     let answer = harness.send(request).await;
     answer.assert_unauthorized();
@@ -453,7 +486,7 @@ async fn websocket_upgrade_reaches_its_route_untouched() {
         if let Some(value) = authorization {
             builder = builder.header(AUTHORIZATION, value);
         }
-        builder.body(Body::empty()).expect("request")
+        builder.body(whole_body(b"")).expect("request")
     };
     let calls = Arc::new(AtomicUsize::new(0));
 
@@ -505,21 +538,21 @@ async fn client_identity_is_the_tcp_peer_not_a_forwarding_header() {
             .header("x-forwarded-for", claimed)
             .header("x-real-ip", claimed)
             .header("forwarded", format!("for={claimed}"))
-            .body(Body::empty())
+            .body(whole_body(b""))
             .expect("request")
     };
 
     let seen = Arc::new(parking_lot::Mutex::new(None));
     let recorder = {
         let seen = Arc::clone(&seen);
-        service_fn(move |request: Request<Body>| {
+        service_fn(move |request: Request<BufferedBody>| {
             let seen = Arc::clone(&seen);
             async move {
                 *seen.lock() = Some((
                     client_identity::current_client_key(),
                     request.extensions().get::<SocketAddr>().copied(),
                 ));
-                Ok::<_, !>(Response::new(Body::empty()))
+                Ok::<_, !>(HttpResponse::new(Bytes::new().into()))
             }
         })
     };
@@ -551,6 +584,14 @@ const NAP: Duration = Duration::from_millis(1500);
 
 /// Starts a real server on an ephemeral loopback port.
 fn start_server(settings: RpcServerConfig) -> (Arc<RwLock<RpcServer>>, SocketAddr) {
+    start_server_with(settings, false)
+}
+
+/// [`start_server`], serving the WebSocket route at `/ws` when asked.
+fn start_server_with(
+    settings: RpcServerConfig,
+    websocket: bool,
+) -> (Arc<RwLock<RpcServer>>, SocketAddr) {
     let system = test_system();
     let mut server = RpcServer::new(
         system,
@@ -572,6 +613,9 @@ fn start_server(settings: RpcServerConfig) -> (Arc<RwLock<RpcServer>>, SocketAdd
             }),
         ),
     ]);
+    if websocket {
+        server.enable_websocket(8);
+    }
     let server = Arc::new(RwLock::new(server));
     server
         .write()
@@ -647,6 +691,32 @@ Content-Length: {}\r
     server.write().stop_rpc_server();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_request_head_is_cut_off_at_the_deadline() {
+    let (server, address) = start_server(RpcServerConfig {
+        request_headers_timeout: 1,
+        ..Default::default()
+    });
+
+    let started = std::time::Instant::now();
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream
+        .write_all(b"POST / HTTP/1.1\r\nHost: local")
+        .await
+        .expect("send partial request head");
+
+    // The rest of the head never comes: the connection is closed without a
+    // response once the deadline for the head has passed.
+    assert_eq!(response_of(&mut stream).await, "");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "closed after {:?}",
+        started.elapsed()
+    );
+
+    server.write().stop_rpc_server();
+}
+
 /// A gate with no credentials and the given body limits, in seconds and
 /// bytes.
 fn body_gate(total: u64, idle: u64, max_len: usize) -> Arc<HttpGate> {
@@ -662,11 +732,11 @@ fn body_gate(total: u64, idle: u64, max_len: usize) -> Arc<HttpGate> {
 /// Runs `request` through `gate` and reports how long the gate took.
 async fn timed<S>(
     gate: &Arc<HttpGate>,
-    request: Request<Body>,
+    request: Request<TestBody>,
     service: S,
-) -> (Result<Response<Body>, BodyReadError>, Duration)
+) -> (Result<HttpResponse, BodyReadError>, Duration)
 where
-    S: Service<Request<Body>, Response = Response<Body>, Error = !>,
+    S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
 {
     let started = tokio::time::Instant::now();
     let result = Arc::clone(gate)
@@ -688,14 +758,11 @@ fn assert_took(elapsed: Duration, expected: Duration) {
 async fn idle_deadline_restarts_only_when_data_arrives() {
     let gate = body_gate(0, 2, 1024);
     let calls = Arc::new(AtomicUsize::new(0));
-    let (mut sender, body) = Body::channel();
+    let (sender, body) = fed_body();
     let feed = async move {
         for piece in ["ab", "cd"] {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            sender
-                .send_data(Bytes::from(piece))
-                .await
-                .expect("body is being read");
+            assert!(send(&sender, piece.as_bytes()), "body is being read");
         }
         // Handed back still open: the body is never completed.
         sender
@@ -725,11 +792,11 @@ async fn idle_deadline_restarts_only_when_data_arrives() {
 async fn empty_chunks_do_not_count_as_progress() {
     let gate = body_gate(0, 2, 1024);
     let calls = Arc::new(AtomicUsize::new(0));
-    let (mut sender, body) = Body::channel();
+    let (sender, body) = fed_body();
     let feed = async move {
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if sender.send_data(Bytes::new()).await.is_err() {
+            if !send(&sender, b"") {
                 break;
             }
         }
@@ -752,11 +819,11 @@ async fn empty_chunks_do_not_count_as_progress() {
 async fn total_deadline_is_not_extended_by_progress() {
     let gate = body_gate(5, 2, 1024);
     let calls = Arc::new(AtomicUsize::new(0));
-    let (mut sender, body) = Body::channel();
+    let (sender, body) = fed_body();
     let feed = async move {
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if sender.send_data(Bytes::from(" ")).await.is_err() {
+            if !send(&sender, b" ") {
                 break;
             }
         }
@@ -780,21 +847,27 @@ async fn total_deadline_is_not_extended_by_progress() {
 async fn body_deadlines_end_once_the_body_is_complete() {
     const HANDLING: Duration = Duration::from_secs(3600);
     let gate = body_gate(1, 1, 1024);
-    let slow = service_fn(|request: Request<Body>| async move {
-        let body = hyper::body::to_bytes(request.into_body())
+    let slow = service_fn(|request: Request<BufferedBody>| async move {
+        let body = request
+            .into_body()
+            .collect()
             .await
-            .expect("buffered body");
+            .expect("buffered body")
+            .to_bytes();
         tokio::time::sleep(HANDLING).await;
-        Ok::<_, !>(Response::new(Body::from(body)))
+        Ok::<_, !>(HttpResponse::new(body.into()))
     });
 
-    let (result, elapsed) = timed(&gate, post(Body::from(ECHO), ECHO.len(), None), slow).await;
+    let (result, elapsed) = timed(&gate, post(whole_body(ECHO), ECHO.len(), None), slow).await;
 
     let response = result.expect("handling a received request is not timed");
     assert_took(elapsed, HANDLING);
-    let echoed = hyper::body::to_bytes(response.into_body())
+    let echoed = response
+        .into_body()
+        .collect()
         .await
-        .expect("response body");
+        .expect("response body")
+        .to_bytes();
     assert_eq!(&echoed[..], ECHO);
 }
 
@@ -803,13 +876,10 @@ async fn body_deadlines_can_be_disabled() {
     const DELAY: Duration = Duration::from_secs(24 * 3600);
     let gate = body_gate(0, 0, 1024);
     let calls = Arc::new(AtomicUsize::new(0));
-    let (mut sender, body) = Body::channel();
+    let (sender, body) = fed_body();
     let feed = async move {
         tokio::time::sleep(DELAY).await;
-        sender
-            .send_data(Bytes::from(ECHO))
-            .await
-            .expect("body is being read");
+        assert!(send(&sender, ECHO), "body is being read");
     };
 
     let ((result, elapsed), ()) = tokio::join!(
@@ -829,13 +899,10 @@ async fn body_deadlines_can_be_disabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn body_received_in_pieces_reaches_the_routes_whole() {
     let harness = Harness::new(RpcServerConfig::default());
-    let (mut sender, body) = Body::channel();
+    let (sender, body) = fed_body();
     let feed = async move {
         for piece in ECHO.chunks(7) {
-            sender
-                .send_data(Bytes::from(piece))
-                .await
-                .expect("body is being read");
+            assert!(send(&sender, piece), "body is being read");
         }
     };
 
@@ -852,7 +919,10 @@ async fn body_is_measured_as_it_arrives_not_as_declared() {
     let gate = body_gate(0, 0, 16);
     let calls = Arc::new(AtomicUsize::new(0));
     let pieces = |pieces: [&'static str; 2]| {
-        Body::wrap_stream(futures::stream::iter(pieces.map(Ok::<_, !>)))
+        StreamBody::new(futures::stream::iter(pieces.map(|piece| {
+            Ok::<_, BodyError>(Frame::data(Bytes::from_static(piece.as_bytes())))
+        })))
+        .boxed()
     };
 
     // Sixteen bytes are allowed, however they arrive.
@@ -1098,20 +1168,107 @@ async fn body_size_and_length_rules_hold_over_a_socket() {
     let received = exchange(address, &request).await;
     assert!(received.starts_with("HTTP/1.1 411 "), "got: {received}");
 
-    // A declared length followed by chunked encoding is framed by the
-    // chunks, so the declared length says nothing about the size. Within the
-    // limit it is served, as before...
+    // A declared length next to a chunked encoding is a request-smuggling
+    // shape: the HTTP parser refuses it before the gate or the routes see it,
+    // whatever the chunks would carry and whether or not it would fit.
     let both = format!("{POST_HEAD}Content-Length: 8\r\nTransfer-Encoding: chunked\r\n\r\n");
-    let mut request = both.clone().into_bytes();
-    request.extend_from_slice(&chunked(ECHO));
-    let received = exchange(address, &request).await;
-    assert!(received.starts_with("HTTP/1.1 200 "), "got: {received}");
+    for content in [ECHO, &[b' '; 200][..]] {
+        let mut request = both.clone().into_bytes();
+        request.extend_from_slice(&chunked(content));
+        let received = exchange(address, &request).await;
+        assert!(received.starts_with("HTTP/1.1 411 "), "got: {received}");
+    }
 
-    // ...and over the limit the connection is closed.
-    let mut request = both.into_bytes();
-    request.extend_from_slice(&chunked(&[b' '; 200]));
-    let received = exchange(address, &request).await;
-    assert_eq!(received, "");
+    server.write().stop_rpc_server();
+}
+
+/// Reads the response head of `stream`, up to the empty line that ends it.
+async fn response_head<R: AsyncRead + Unpin>(stream: &mut R) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).await.expect("response head");
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return String::from_utf8_lossy(&head).into_owned();
+        }
+    }
+}
+
+/// A client WebSocket text frame carrying `payload`, masked as a client's
+/// frames must be (here with a zero key, which leaves the payload as is).
+fn ws_text_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 126, "a short frame is enough here");
+    let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+    frame.extend_from_slice(&[0, 0, 0, 0]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Reads one WebSocket frame from `stream` and returns its payload. Servers
+/// send their frames unmasked.
+async fn ws_frame_payload<R: AsyncRead + Unpin>(stream: &mut R) -> Vec<u8> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await.expect("frame head");
+    assert_eq!(head[0] & 0x0f, 0x1, "a text frame is expected");
+    assert_eq!(head[1] & 0x80, 0, "a server frame is not masked");
+    let len = match head[1] & 0x7f {
+        len @ 0..=125 => len as usize,
+        126 => {
+            let mut extended = [0u8; 2];
+            stream
+                .read_exact(&mut extended)
+                .await
+                .expect("frame length");
+            u16::from_be_bytes(extended) as usize
+        }
+        _ => panic!("a short frame is expected"),
+    };
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .expect("frame payload");
+    payload
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_upgrade_hands_the_connection_to_the_ws_handler() {
+    let (server, address) = start_server_with(RpcServerConfig::default(), true);
+
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream
+        .write_all(
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .expect("send upgrade request");
+
+    // The 101 alone is not proof: it is written before the connection is
+    // handed over. A JSON-RPC reply that arrives as a WebSocket frame is.
+    let head = tokio::time::timeout(Duration::from_secs(10), response_head(&mut stream))
+        .await
+        .expect("server must answer the upgrade");
+    assert!(head.starts_with("HTTP/1.1 101 "), "got: {head}");
+    assert!(
+        head.to_ascii_lowercase().contains("sec-websocket-accept:"),
+        "got: {head}"
+    );
+
+    stream
+        .write_all(&ws_text_frame(
+            br#"{"jsonrpc":"2.0","id":1,"method":"invalid"}"#,
+        ))
+        .await
+        .expect("send frame");
+    let reply = tokio::time::timeout(Duration::from_secs(10), ws_frame_payload(&mut stream))
+        .await
+        .expect("server must answer on the upgraded connection");
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.contains("-32601"), "got: {reply}");
+    assert!(reply.contains("\"id\":1"), "got: {reply}");
 
     server.write().stop_rpc_server();
 }

@@ -6,7 +6,7 @@
 //! application engine instead of the virtual machine.
 
 use neo_vm::StackItem;
-use num_traits::ToPrimitive;
+use neo_vm::stack_item::InteropInterface;
 
 /// The storage context used to read and write data in smart contracts (matches C# StorageContext)
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,76 +48,35 @@ impl StorageContext {
         }
     }
 
-    /// Encodes the storage context as bytes (id + read-only flag) matching C# serialization.
-    pub fn to_bytes(&self) -> [u8; 5] {
-        let mut data = [0u8; 5];
-        data[..4].copy_from_slice(&self.id.to_le_bytes());
-        data[4] = u8::from(self.is_read_only);
-        data
+    /// Puts the context on the evaluation stack.
+    ///
+    /// A context is a grant of access to one contract's storage, so it travels
+    /// as an interop object, as in C#: a script can only hand on a context the
+    /// engine issued, never assemble one naming a contract of its choosing.
+    pub fn to_stack_item(&self) -> StackItem {
+        StackItem::from_interface(StorageContextObject(self.clone()))
     }
 
-    /// Builds a storage context from encoded bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != 5 {
-            return Err("StorageContext payload must be 5 bytes".to_string());
-        }
-
-        let mut id_bytes = [0u8; 4];
-        id_bytes.copy_from_slice(&bytes[..4]);
-        let id = i32::from_le_bytes(id_bytes);
-        let is_read_only = match bytes[4] {
-            0 => false,
-            1 => true,
-            _ => return Err("Invalid StorageContext read-only flag".to_string()),
-        };
-
-        Ok(Self { id, is_read_only })
+    /// Reads a context popped from the stack: only one the engine issued.
+    pub fn from_stack_item(item: &StackItem) -> Result<Self, String> {
+        item.as_interface::<StorageContextObject>()
+            .map(|context| context.0.clone())
+            .map_err(|error| {
+                format!("StorageContext stack representation must be a storage context: {error}")
+            })
     }
 }
 
-impl StorageContext {
-    /// Converts the context to a stack item representation used on the VM stack.
-    pub fn to_stack_item(&self) -> StackItem {
-        StackItem::from_byte_string(self.to_bytes().to_vec())
+/// The [`StackItem::InteropInterface`] payload of a [`StorageContext`].
+#[derive(Debug)]
+struct StorageContextObject(StorageContext);
+
+impl InteropInterface for StorageContextObject {
+    fn interface_type(&self) -> &str {
+        "StorageContext"
     }
 
-    /// Parses a stack item into a storage context.
-    pub fn from_stack_item(item: &StackItem) -> Result<Self, String> {
-        match item {
-            StackItem::ByteString(bytes) => Self::from_bytes(bytes),
-            StackItem::Buffer(buffer) => buffer.with_data(Self::from_bytes),
-            StackItem::Struct(items) => Self::from_stack_parts(&items.items()),
-            StackItem::Array(items) => Self::from_stack_parts(&items.items()),
-            _ => Err(format!(
-                "StorageContext stack representation must be a byte array or interop context, got {:?}",
-                item.stack_item_type()
-            )),
-        }
-    }
-
-    fn from_stack_parts(items: &[StackItem]) -> Result<Self, String> {
-        if items.is_empty() || items.len() > 2 {
-            return Err(
-                "StorageContext stack representation must contain id and optional read-only flag"
-                    .to_string(),
-            );
-        }
-
-        let id_bigint = items[0]
-            .as_int()
-            .map_err(|_| "StorageContext id must be integer".to_string())?;
-        let id = id_bigint
-            .to_i32()
-            .ok_or_else(|| "StorageContext id out of i32 range".to_string())?;
-
-        let is_read_only = if items.len() == 2 {
-            items[1]
-                .as_bool()
-                .map_err(|_| "StorageContext read-only flag must be boolean".to_string())?
-        } else {
-            false
-        };
-
-        Ok(Self { id, is_read_only })
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }

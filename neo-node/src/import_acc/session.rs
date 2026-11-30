@@ -159,7 +159,8 @@ pub(super) fn import_acc_file_with_options(
     )?);
 
     // Import is an offline bootstrap path: keep fast-sync mode enabled to skip
-    // expensive event fan-out while preserving full block execution/validation.
+    // expensive event fan-out. Every block is still verified and fully executed
+    // before it is persisted.
     let was_fast_sync = system.context().is_fast_sync_mode();
     if !was_fast_sync {
         system.context().enable_fast_sync_mode();

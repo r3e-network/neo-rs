@@ -777,26 +777,13 @@ impl NeoSystemContext {
         headers
     }
 
-    /// Returns transaction hashes currently present in the mempool.
+    /// Returns the hashes of every transaction in the memory pool, verified
+    /// first, as asked for by a `mempool` P2P message.
     pub fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
-        self.ledger.mempool_transaction_hashes()
-    }
-
-    /// Adds a transaction to the in-memory pool and returns its hash.
-    pub fn record_transaction(
-        &self,
-        transaction: Transaction,
-    ) -> neo_smart_contract::error::CoreResult<UInt256> {
-        self.ledger.insert_transaction(transaction).map_err(|e| {
-            neo_smart_contract::error::CoreError::invalid_operation(format!(
-                "Failed to insert transaction: {e}"
-            ))
-        })
-    }
-
-    /// Removes a transaction from the mempool if present.
-    pub fn remove_transaction(&self, hash: &UInt256) -> Option<Transaction> {
-        self.ledger.remove_transaction(hash)
+        let pool = self.memory_pool.lock();
+        let mut hashes = pool.verified_hashes();
+        hashes.extend(pool.unverified_hashes());
+        hashes
     }
 
     /// Registers a block with the in-memory ledger cache and returns its hash.

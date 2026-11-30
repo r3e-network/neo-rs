@@ -166,8 +166,8 @@ $checks = [ordered]@{
     deny = {
         if (-not (Has 'cargo-deny')) { Skip 'cargo-deny is not installed' }
         Cargo deny check licenses bans sources
-        # Soft on purpose, as in CI: four advisories are open on the rustls 0.21
-        # stack of neo-rpc. The list is in the `deny` job of ci.yml.
+        # Soft on purpose, as in CI: the step fails on "unmaintained" crates that
+        # have no fixed release. The list is in the `deny` job of ci.yml.
         if ($LASTEXITCODE -ne 0) { Write-Host 'advisories are open: see the deny job in .github/workflows/ci.yml' }
     }
     stable = {

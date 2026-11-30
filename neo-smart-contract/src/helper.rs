@@ -181,15 +181,10 @@ impl Helper {
     /// - `public_keys.len()` exceeds 1024
     /// - `m` exceeds `public_keys.len()`
     /// - any key is not a valid secp256r1 point
+    ///
+    /// Like C# `Contract.CreateMultiSigRedeemScript`, the keys are sorted before
+    /// they are embedded, so the account hash does not depend on their order.
     pub fn try_multi_sig_redeem_script(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        let max = Self::MAX_PUBLIC_KEYS_PER_MULTISIG;
-        if !(1..=max).contains(&m) || public_keys.len() > max || m > public_keys.len() {
-            return Err(CoreError::invalid_operation(format!(
-                "Invalid multi-sig parameters: m={m}, n={}",
-                public_keys.len()
-            )));
-        }
-
         let mut points = Vec::with_capacity(public_keys.len());
         for key in public_keys {
             let point = ECPoint::from_bytes(key)
@@ -197,27 +192,7 @@ impl Helper {
             points.push(point);
         }
 
-        // Build the multi-sig redeem script directly
-        Self::create_multi_sig_script_from_points(m, &points)
-    }
-
-    /// Internal method to create multi-sig script from ECPoints
-    fn create_multi_sig_script_from_points(m: usize, points: &[ECPoint]) -> CoreResult<Vec<u8>> {
-        use neo_vm::ScriptBuilder;
-
-        let mut builder = ScriptBuilder::new();
-        builder.emit_push_int(m as i64);
-
-        for point in points {
-            builder.emit_push(&point.to_bytes());
-        }
-
-        builder.emit_push_int(points.len() as i64);
-        let hash_bytes = Self::check_multisig_hash();
-        let hash = u32::from_le_bytes(hash_bytes);
-        builder.emit_syscall_hash(hash);
-
-        Ok(builder.to_array())
+        crate::contract::Contract::try_create_multi_sig_redeem_script(m, &points)
     }
 
     /// Creates a multi-sig redeem script (panics on invalid input).
@@ -571,6 +546,23 @@ mod tests {
         assert_eq!(parsed_keys.len(), 3);
         assert_eq!(parameters.m_opcode, multi_sig_parameters(2, 3).m_opcode);
         assert_eq!(parameters.n_opcode, multi_sig_parameters(2, 3).n_opcode);
+    }
+
+    #[test]
+    fn multi_sig_redeem_script_orders_the_keys() {
+        let sorted = [test_pubkey(), test_pubkey2(), test_pubkey3()];
+        let shuffled = [sorted[2].clone(), sorted[0].clone(), sorted[1].clone()];
+
+        // C# orders the keys, so every permutation is the same account.
+        for order in [
+            [sorted[1].clone(), sorted[2].clone(), sorted[0].clone()],
+            shuffled,
+        ] {
+            assert_eq!(
+                Helper::multi_sig_redeem_script(2, &order),
+                Helper::multi_sig_redeem_script(2, &sorted)
+            );
+        }
     }
 
     #[test]

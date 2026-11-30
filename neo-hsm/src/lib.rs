@@ -30,6 +30,8 @@ pub mod pin;
 #[cfg(feature = "hsm")]
 pub mod signer;
 
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+mod der;
 #[cfg(feature = "hsm")]
 mod runtime;
 #[cfg(feature = "hsm")]

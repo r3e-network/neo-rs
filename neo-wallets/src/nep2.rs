@@ -1,42 +1,40 @@
 //! NEP-2 encrypted private key support.
 //!
 //! NEP-2 describes a passphrase-protected encoding of a Neo private key using
-//! scrypt key derivation and AES-256-CBC encryption. This module is a faithful
-//! port of the NEP-2 routines that lived in `neo-core`'s
-//! `wallets::key_pair` (`encrypt_nep2` / `decrypt_nep2` /
-//! `try_get_verification_script_for_key`), split out so the crypto can be
-//! reused by both [`crate::key_pair::KeyPair`] and the NEP-6 wallet.
-//!
-//! # Preserved semantics
+//! scrypt key derivation and AES-256 encryption, shared by
+//! [`crate::key_pair::KeyPair`] and the NEP-6 wallet.
 //!
 //! * scrypt parameters `N = 16384`, `r = 8`, `p = 8`, 64-byte derived key.
 //! * NEP-2 payload layout: `0x01 0x42 <flag=0xe0> <addressHash[4]> <encrypted[32]>`
-//!   (39 bytes total), Base64 encoded when expressed as a string.
-//! * The address hash is derived from the verification script produced by
-//!   [`verification_script_for_private_key`], matching `neo-core` byte-for-byte.
+//!   (39 bytes total), written as a 58-character Base58Check string (`6P...`).
+//! * The address hash is the first 4 bytes of hash256(address), where the address
+//!   comes from the standard signature verification script (`System.Crypto.CheckSig`).
+//!   That is the account's own address, so keys interoperate with other NEP-2
+//!   wallets.
 
 use crate::wallet::{WalletError, WalletResult};
 use aes::Aes256;
-use cbc::cipher::block_padding::NoPadding;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use cbc::{Decryptor, Encryptor};
-use neo_crypto::{Base64, Crypto, ECC, ECCurve, ct_hash_slice_eq};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use neo_crypto::{Base58, Crypto, ECC, ECCurve, ct_hash_slice_eq};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Length of a P-256 private key scalar in bytes.
 pub const PRIVATE_KEY_SIZE: usize = 32;
 /// Length of a raw NEP-2 encrypted payload in bytes.
 pub const NEP2_PAYLOAD_SIZE: usize = 39;
+/// Length of a NEP-2 key string: the payload plus checksum in Base58Check.
+pub const NEP2_STRING_SIZE: usize = 58;
 /// NEP-2 magic prefix (`0x01 0x42`).
 const NEP2_PREFIX: [u8; 2] = [0x01, 0x42];
 /// NEP-2 flag byte.
 const NEP2_FLAG: u8 = 0xe0;
-/// `PUSHDATA1` opcode byte (matches `neo_vm::OpCode::PUSHDATA1`).
-const OP_PUSHDATA1: u8 = 0x0C;
-/// `SYSCALL` opcode byte (matches `neo_vm::OpCode::SYSCALL`).
-const OP_SYSCALL: u8 = 0x41;
+/// Largest scrypt scratch space accepted (1 GiB). The parameters come from wallet
+/// files; the NEP-6 default needs 16 MiB.
+const MAX_SCRYPT_SCRATCH_BYTES: u64 = 1 << 30;
+/// AES block size in bytes: NEP-2 encrypts the key as two independent blocks.
+const AES_BLOCK_SIZE: usize = 16;
 /// Length of the scrypt derived key (split into two 32-byte halves).
 const DERIVED_KEY_SIZE: usize = 64;
 
@@ -68,6 +66,14 @@ impl ScryptParameters {
             return Err(WalletError::Scrypt(
                 "scrypt N must be a non-zero power of two".to_string(),
             ));
+        }
+        // scrypt keeps `128 * N * r` bytes of scratch memory, so a wallet file can
+        // ask for an allocation the node cannot survive. Refuse it up front.
+        if 128 * u64::from(self.n) * u64::from(self.r) > MAX_SCRYPT_SCRATCH_BYTES {
+            return Err(WalletError::Scrypt(format!(
+                "scrypt N and r need more than {} bytes of memory",
+                MAX_SCRYPT_SCRATCH_BYTES
+            )));
         }
         scrypt::Params::new(
             self.n.trailing_zeros() as u8,
@@ -104,7 +110,9 @@ pub fn encrypt(
     )
 }
 
-/// Encrypts a private key into a raw NEP-2 payload using explicit scrypt parameters.
+/// Encrypts a private key into a raw 39-byte NEP-2 payload. The address hash is
+/// the one of the account the key controls, which is the form every NEP-2 wallet
+/// accepts.
 ///
 /// # Errors
 ///
@@ -116,18 +124,30 @@ pub fn encrypt_with_params(
     address_version: u8,
     params: &ScryptParameters,
 ) -> WalletResult<Vec<u8>> {
-    // Address hash = first 4 bytes of hash256(address).
-    let script_hash = UInt160::from_script(&verification_script_for_private_key(private_key)?);
-    let address = crate::helper::Helper::to_address(&script_hash, address_version);
-    let address_hash_full = Crypto::hash256(address.as_bytes());
-    let mut address_hash = [0u8; 4];
-    address_hash.copy_from_slice(&address_hash_full[0..4]);
+    let public_key = public_key_bytes(private_key)?;
+    let address_hash = address_hash(
+        &crate::helper::Helper::signature_redeem_script(&public_key),
+        address_version,
+    );
+    encrypt_with_address_hash(private_key, password, &address_hash, params)
+}
 
+/// Encrypts a private key against an explicit 4-byte address hash.
+///
+/// # Errors
+///
+/// Returns [`WalletError`] when scrypt or AES encryption fails.
+fn encrypt_with_address_hash(
+    private_key: &[u8; PRIVATE_KEY_SIZE],
+    password: &str,
+    address_hash: &[u8; 4],
+    params: &ScryptParameters,
+) -> WalletResult<Vec<u8>> {
     let scrypt_params = params.to_scrypt_params()?;
     let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_SIZE]);
     scrypt::scrypt(
         password.as_bytes(),
-        &address_hash,
+        address_hash,
         &scrypt_params,
         derived_key.as_mut(),
     )
@@ -136,25 +156,24 @@ pub fn encrypt_with_params(
     let derived_half1 = &derived_key[0..PRIVATE_KEY_SIZE];
     let derived_half2 = &derived_key[32..DERIVED_KEY_SIZE];
 
-    // XOR the private key with derived_half1.
-    let mut xor_key = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
+    // XOR the private key with derived_half1, then AES-256 encrypt each 16-byte
+    // block on its own (ECB). Chaining the blocks would not match the NEP-2
+    // payload other wallets expect.
+    let mut encrypted = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
     for i in 0..PRIVATE_KEY_SIZE {
-        xor_key[i] = private_key[i] ^ derived_half1[i];
+        encrypted[i] = private_key[i] ^ derived_half1[i];
     }
-
-    let cipher = Encryptor::<Aes256>::new_from_slices(derived_half2, &[0u8; 16])
-        .map_err(|e| WalletError::Aes(e.to_string()))?;
-    let mut buffer = Zeroizing::new(xor_key.to_vec());
-    let encrypted = cipher
-        .encrypt_padded_mut::<NoPadding>(buffer.as_mut_slice(), PRIVATE_KEY_SIZE)
-        .map_err(|e| WalletError::Aes(e.to_string()))?;
-    let encrypted = encrypted.to_vec();
+    let cipher =
+        Aes256::new_from_slice(derived_half2).map_err(|e| WalletError::Aes(e.to_string()))?;
+    for block in encrypted.as_chunks_mut::<AES_BLOCK_SIZE>().0 {
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+    }
 
     let mut result = Vec::with_capacity(NEP2_PAYLOAD_SIZE);
     result.extend_from_slice(&NEP2_PREFIX);
     result.push(NEP2_FLAG);
-    result.extend_from_slice(&address_hash);
-    result.extend_from_slice(&encrypted);
+    result.extend_from_slice(address_hash);
+    result.extend_from_slice(encrypted.as_slice());
     Ok(result)
 }
 
@@ -191,6 +210,33 @@ pub fn decrypt_with_params(
     address_version: u8,
     params: &ScryptParameters,
 ) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
+    let (private_key, expected_hash) = decrypt_payload(encrypted_key, password, params)?;
+    // A random key from a wrong password is almost always a valid scalar, so one
+    // that is not is treated the same as a hash mismatch.
+    let public_key = public_key_bytes(&private_key).map_err(|_| WalletError::InvalidPassword)?;
+    let computed_hash = address_hash(
+        &crate::helper::Helper::signature_redeem_script(&public_key),
+        address_version,
+    );
+    // Constant-time comparison to prevent a timing oracle on password verification.
+    if !ct_hash_slice_eq(computed_hash.as_slice(), expected_hash.as_slice()) {
+        return Err(WalletError::InvalidPassword);
+    }
+    Ok(private_key)
+}
+
+/// Checks the payload shape, runs scrypt and AES, and returns the candidate key
+/// together with the address hash it still has to be verified against.
+///
+/// # Errors
+///
+/// Returns [`WalletError::InvalidNep2Key`] for malformed payloads and
+/// scrypt/AES errors otherwise.
+fn decrypt_payload(
+    encrypted_key: &[u8],
+    password: &str,
+    params: &ScryptParameters,
+) -> WalletResult<([u8; PRIVATE_KEY_SIZE], [u8; 4])> {
     if encrypted_key.len() != NEP2_PAYLOAD_SIZE {
         return Err(WalletError::InvalidNep2Key(
             "invalid NEP-2 key length".to_string(),
@@ -201,15 +247,21 @@ pub fn decrypt_with_params(
             "invalid NEP-2 key prefix".to_string(),
         ));
     }
+    if encrypted_key[2] != NEP2_FLAG {
+        return Err(WalletError::InvalidNep2Key(
+            "invalid NEP-2 flag byte".to_string(),
+        ));
+    }
 
-    let address_hash = &encrypted_key[3..7];
+    let mut address_hash = [0u8; 4];
+    address_hash.copy_from_slice(&encrypted_key[3..7]);
     let encrypted_data = &encrypted_key[7..NEP2_PAYLOAD_SIZE];
 
     let scrypt_params = params.to_scrypt_params()?;
     let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_SIZE]);
     scrypt::scrypt(
         password.as_bytes(),
-        address_hash,
+        &address_hash,
         &scrypt_params,
         derived_key.as_mut(),
     )
@@ -218,35 +270,22 @@ pub fn decrypt_with_params(
     let derived_half1 = &derived_key[0..PRIVATE_KEY_SIZE];
     let derived_half2 = &derived_key[32..DERIVED_KEY_SIZE];
 
-    let cipher = Decryptor::<Aes256>::new_from_slices(derived_half2, &[0u8; 16])
-        .map_err(|e| WalletError::Aes(e.to_string()))?;
-    let mut buffer = Zeroizing::new(encrypted_data.to_vec());
-    let decrypted = cipher
-        .decrypt_padded_mut::<NoPadding>(buffer.as_mut_slice())
-        .map_err(|e| WalletError::Aes(e.to_string()))?;
+    let cipher =
+        Aes256::new_from_slice(derived_half2).map_err(|e| WalletError::Aes(e.to_string()))?;
+    let mut decrypted = Zeroizing::new(encrypted_data.to_vec());
+    for block in decrypted.as_chunks_mut::<AES_BLOCK_SIZE>().0 {
+        cipher.decrypt_block(GenericArray::from_mut_slice(block));
+    }
 
-    let mut private_key = [0u8; PRIVATE_KEY_SIZE];
+    let mut private_key = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
     for i in 0..PRIVATE_KEY_SIZE {
         private_key[i] = decrypted[i] ^ derived_half1[i];
     }
-
-    // Verify the password by recomputing the address hash.
-    let verification_script = verification_script_for_private_key(&private_key)?;
-    let script_hash = UInt160::from_script(&verification_script);
-    let address = crate::helper::Helper::to_address(&script_hash, address_version);
-    let computed_hash_full = Crypto::hash256(address.as_bytes());
-    let computed_hash = &computed_hash_full[0..4];
-
-    // Constant-time comparison to prevent a timing oracle on password verification.
-    if !ct_hash_slice_eq(computed_hash, address_hash) {
-        private_key.zeroize();
-        return Err(WalletError::InvalidPassword);
-    }
-
-    Ok(private_key)
+    Ok((*private_key, address_hash))
 }
 
-/// Encrypts a private key and returns the Base64-encoded NEP-2 string.
+/// Encrypts a private key and returns its NEP-2 key string (58-character
+/// Base58Check, starting with `6P`).
 ///
 /// # Errors
 ///
@@ -258,58 +297,68 @@ pub fn encrypt_to_string(
     params: &ScryptParameters,
 ) -> WalletResult<String> {
     let encrypted = encrypt_with_params(private_key, password, address_version, params)?;
-    Ok(Base64::encode(encrypted))
+    Ok(Base58::encode_check(&encrypted))
 }
 
-/// Decrypts a Base64-encoded NEP-2 string into a private key.
+/// Decrypts a NEP-2 key string (58-character Base58Check).
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::InvalidNep2Key`] when the input is not valid Base64,
-/// and propagates any error from [`decrypt_with_params`] otherwise.
+/// Returns [`WalletError::InvalidNep2Key`] when the input is not a NEP-2 key
+/// string and [`WalletError::InvalidPassword`] when the password does not match.
 pub fn decrypt_from_string(
     encrypted_key: &str,
     password: &str,
     address_version: u8,
     params: &ScryptParameters,
 ) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
-    let decoded = Base64::try_decode(encrypted_key)
-        .map_err(|_| WalletError::InvalidNep2Key("invalid NEP-2 encrypted key".to_string()))?;
+    let text = encrypted_key.trim();
+    if text.len() != NEP2_STRING_SIZE {
+        return Err(WalletError::InvalidNep2Key(format!(
+            "invalid NEP-2 key string length: expected {NEP2_STRING_SIZE} characters"
+        )));
+    }
+    let decoded = Base58::decode_check(text).map_err(|_| {
+        WalletError::InvalidNep2Key("invalid NEP-2 key string checksum".to_string())
+    })?;
     decrypt_with_params(&decoded, password, address_version, params)
 }
 
-/// Builds the verification script used to derive the NEP-2 address hash.
-///
-/// NOTE: This intentionally reproduces `neo-core`'s
-/// `KeyPair::try_get_verification_script_for_key`, which appends the literal
-/// ASCII bytes `System.Crypto.CheckWitness` rather than the 4-byte
-/// `System.Crypto.CheckSig` interop hash used by
-/// [`crate::helper::Helper::signature_redeem_script`]. Preserving this keeps
-/// NEP-2 payloads byte-compatible with keys produced by the existing
-/// `neo-core` wallet. See the crate handoff report (task 89 alignment) for the
-/// recommendation to reconcile this with the NEP-2 standard.
-fn verification_script_for_private_key(
-    private_key: &[u8; PRIVATE_KEY_SIZE],
-) -> WalletResult<Vec<u8>> {
+/// Derives the compressed secp256r1 public key of a private key.
+fn public_key_bytes(private_key: &[u8; PRIVATE_KEY_SIZE]) -> WalletResult<Vec<u8>> {
     let public_point = ECC::generate_public_key(private_key, ECCurve::secp256r1())
         .map_err(|e| WalletError::Crypto(format!("Failed to generate public key: {e}")))?;
-    let compressed = ECC::compress_public_key(&public_point)
-        .map_err(|e| WalletError::Crypto(format!("Failed to compress public key: {e}")))?;
+    ECC::compress_public_key(&public_point)
+        .map_err(|e| WalletError::Crypto(format!("Failed to compress public key: {e}")))
+}
 
-    let mut script = Vec::with_capacity(compressed.len() + 28);
-    script.push(OP_PUSHDATA1);
-    script.push(compressed.len() as u8);
-    script.extend_from_slice(&compressed);
-    script.push(OP_SYSCALL);
-    script.extend_from_slice(b"System.Crypto.CheckWitness");
-    Ok(script)
+/// Returns the NEP-2 address hash: the first 4 bytes of hash256(address).
+fn address_hash(verification_script: &[u8], address_version: u8) -> [u8; 4] {
+    let script_hash = UInt160::from_script(verification_script);
+    let address = crate::helper::Helper::to_address(&script_hash, address_version);
+    let digest = Crypto::hash256(address.as_bytes());
+    let mut hash = [0u8; 4];
+    hash.copy_from_slice(&digest[0..4]);
+    hash
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helper::Helper;
+    use crate::key_pair::KeyPair;
+    use neo_crypto::Base64;
 
     const ADDRESS_VERSION: u8 = 0x35;
+
+    /// The account of the neo-go example wallet (`examples/my_wallet.json`):
+    /// `(passphrase, NEP-2 key, address, verification script)`.
+    const N3_REFERENCE_ACCOUNT: (&str, &str, &str, &str) = (
+        "qwerty",
+        "6PYMKWG2sqfBJ3imGiDyzhiBMviFYgPGQhgehGALkvySJ9kvn4V4FVsceQ",
+        "NbrUYaZgyhSkNoRo9ugRyEMdUZxrhkNaWB",
+        "DCEDhEhWuuSSNuCc7nLsxQhI8nFlt+UfY3oP0/UkYmdH7G5BVuezJw==",
+    );
 
     fn sample_key() -> [u8; PRIVATE_KEY_SIZE] {
         let mut key = [0u8; PRIVATE_KEY_SIZE];
@@ -320,6 +369,66 @@ mod tests {
     }
 
     #[test]
+    fn nep2_opens_a_reference_key_written_by_another_wallet() {
+        let (passphrase, key, address, verification_script) = N3_REFERENCE_ACCOUNT;
+        let params = ScryptParameters::default_nep6();
+
+        // Decrypting proves the address hash, which is the password check. The
+        // script and address pin what the hash was derived from.
+        let key_pair =
+            KeyPair::from_nep2_string_with_params(key, passphrase, ADDRESS_VERSION, &params)
+                .unwrap();
+        assert_eq!(
+            Base64::encode(key_pair.get_verification_script()),
+            verification_script
+        );
+        assert_eq!(
+            Helper::to_address(&key_pair.get_script_hash(), ADDRESS_VERSION),
+            address
+        );
+        assert!(matches!(
+            KeyPair::from_nep2_string_with_params(key, "no", ADDRESS_VERSION, &params),
+            Err(WalletError::InvalidPassword)
+        ));
+
+        // Encrypting the key again reproduces the reference string.
+        assert_eq!(
+            key_pair
+                .to_nep2_with_params(passphrase, ADDRESS_VERSION, &params)
+                .unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn nep2_string_is_base58check_and_hashes_the_account_address() {
+        let key = sample_key();
+        let params = ScryptParameters::default_nep6();
+        let encoded = encrypt_to_string(&key, "pw", ADDRESS_VERSION, &params).unwrap();
+        assert!(encoded.starts_with("6P"), "{encoded}");
+        assert_eq!(encoded.len(), NEP2_STRING_SIZE);
+        let payload = Base58::decode_check(&encoded).unwrap();
+        assert_eq!(payload.len(), NEP2_PAYLOAD_SIZE);
+        assert_eq!(&payload[0..3], &[0x01, 0x42, NEP2_FLAG]);
+
+        // The salt is the address hash of the account the key controls.
+        let address = Helper::to_address(
+            &KeyPair::from_private_key(&key).unwrap().get_script_hash(),
+            ADDRESS_VERSION,
+        );
+        let mut expected = [0u8; 4];
+        expected.copy_from_slice(&Crypto::hash256(address.as_bytes())[0..4]);
+        assert_eq!(&payload[3..7], &expected);
+
+        let decrypted = decrypt_from_string(&encoded, "pw", ADDRESS_VERSION, &params).unwrap();
+        assert_eq!(decrypted, key);
+        assert!(matches!(
+            decrypt_from_string(&encoded, "no", ADDRESS_VERSION, &params),
+            Err(WalletError::InvalidPassword)
+        ));
+    }
+
+    #[test]
     fn nep2_round_trip_default_params() {
         let key = sample_key();
         let encrypted = encrypt(&key, "correct horse", ADDRESS_VERSION).unwrap();
@@ -327,15 +436,6 @@ mod tests {
         assert_eq!(&encrypted[0..2], &NEP2_PREFIX);
         assert_eq!(encrypted[2], NEP2_FLAG);
         let decrypted = decrypt(&encrypted, "correct horse", ADDRESS_VERSION).unwrap();
-        assert_eq!(decrypted, key);
-    }
-
-    #[test]
-    fn nep2_string_round_trip() {
-        let key = sample_key();
-        let params = ScryptParameters::default_nep6();
-        let encoded = encrypt_to_string(&key, "pw", ADDRESS_VERSION, &params).unwrap();
-        let decrypted = decrypt_from_string(&encoded, "pw", ADDRESS_VERSION, &params).unwrap();
         assert_eq!(decrypted, key);
     }
 
@@ -360,6 +460,49 @@ mod tests {
         assert!(matches!(
             decrypt(&bad, "pw", ADDRESS_VERSION),
             Err(WalletError::InvalidNep2Key(_))
+        ));
+
+        // A corrupted flag byte is refused before any key derivation.
+        let mut bad = encrypt(&sample_key(), "pw", ADDRESS_VERSION).unwrap();
+        bad[2] = 0xe1;
+        assert!(matches!(
+            decrypt(&bad, "pw", ADDRESS_VERSION),
+            Err(WalletError::InvalidNep2Key(_))
+        ));
+    }
+
+    #[test]
+    fn nep2_rejects_strings_that_are_not_nep2_keys() {
+        let params = ScryptParameters::default_nep6();
+        // Base64 text of the right payload size is not a NEP-2 key string.
+        let base64 = Base64::encode(encrypt(&sample_key(), "pw", ADDRESS_VERSION).unwrap());
+        assert!(matches!(
+            decrypt_from_string(&base64, "pw", ADDRESS_VERSION, &params),
+            Err(WalletError::InvalidNep2Key(_))
+        ));
+        // A published key with its last character changed fails the checksum.
+        let tampered = "6PYVPVe1fQznphjbUxXP9KZJqPMVnVwCx5s5pr5axRJ8uHkMtZg97eT5kX";
+        assert_eq!(tampered.len(), NEP2_STRING_SIZE);
+        assert!(matches!(
+            decrypt_from_string(tampered, "pw", ADDRESS_VERSION, &params),
+            Err(WalletError::InvalidNep2Key(_))
+        ));
+    }
+
+    #[test]
+    fn scrypt_parameters_are_bounded() {
+        assert!(ScryptParameters::default_nep6().to_scrypt_params().is_ok());
+        let odd = ScryptParameters { n: 3, r: 8, p: 8 };
+        assert!(odd.to_scrypt_params().is_err());
+        // 128 * N * r bytes of scratch memory: 2 GiB here.
+        let huge = ScryptParameters {
+            n: 1 << 24,
+            r: 8,
+            p: 8,
+        };
+        assert!(matches!(
+            huge.to_scrypt_params(),
+            Err(WalletError::Scrypt(_))
         ));
     }
 

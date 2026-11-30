@@ -114,12 +114,12 @@ impl KeyPair {
         Self::from_private_key(&private_key)
     }
 
-    /// Creates a key pair from a Base64-encoded NEP-2 encrypted key (bytes).
+    /// Creates a key pair from a NEP-2 encrypted key (UTF-8 bytes).
     ///
     /// # Errors
     ///
-    /// Returns [`WalletError::InvalidNep2Key`] when the bytes are not valid
-    /// Base64, or [`WalletError::InvalidPassword`] when decryption fails.
+    /// Returns [`WalletError::InvalidNep2Key`] when the bytes are not a NEP-2
+    /// key string, or [`WalletError::InvalidPassword`] when decryption fails.
     pub fn from_nep2(
         encrypted_key: &[u8],
         password: &str,
@@ -130,7 +130,8 @@ impl KeyPair {
         Self::from_nep2_string(text, password, address_version)
     }
 
-    /// Creates a key pair from a Base64-encoded NEP-2 encrypted key string.
+    /// Creates a key pair from a NEP-2 encrypted key string with the default
+    /// scrypt parameters.
     ///
     /// # Errors
     ///
@@ -140,12 +141,28 @@ impl KeyPair {
         password: &str,
         address_version: u8,
     ) -> WalletResult<Self> {
-        let private_key = nep2::decrypt_from_string(
+        Self::from_nep2_string_with_params(
             encrypted_key,
             password,
             address_version,
             &ScryptParameters::default_nep6(),
-        )?;
+        )
+    }
+
+    /// Creates a key pair from a NEP-2 encrypted key string encrypted with
+    /// explicit scrypt parameters (the `scrypt` object of a NEP-6 wallet).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletError::InvalidNep2Key`] or [`WalletError::InvalidPassword`].
+    pub fn from_nep2_string_with_params(
+        encrypted_key: &str,
+        password: &str,
+        address_version: u8,
+        params: &ScryptParameters,
+    ) -> WalletResult<Self> {
+        let private_key =
+            nep2::decrypt_from_string(encrypted_key, password, address_version, params)?;
         Self::from_private_key(&private_key)
     }
 
@@ -216,18 +233,29 @@ impl KeyPair {
         Self::encode_wif(&self.private_key)
     }
 
-    /// Exports the key pair to a Base64-encoded NEP-2 string.
+    /// Exports the key pair as a standard NEP-2 key string (Base58Check `6P...`)
+    /// using the default scrypt parameters.
     ///
     /// # Errors
     ///
     /// Propagates any error from [`nep2::encrypt_to_string`].
     pub fn to_nep2(&self, password: &str, address_version: u8) -> WalletResult<String> {
-        nep2::encrypt_to_string(
-            &self.private_key,
-            password,
-            address_version,
-            &ScryptParameters::default_nep6(),
-        )
+        self.to_nep2_with_params(password, address_version, &ScryptParameters::default_nep6())
+    }
+
+    /// Exports the key pair as a NEP-2 key string encrypted with explicit scrypt
+    /// parameters (the `scrypt` object of a NEP-6 wallet).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`nep2::encrypt_to_string`].
+    pub fn to_nep2_with_params(
+        &self,
+        password: &str,
+        address_version: u8,
+        params: &ScryptParameters,
+    ) -> WalletResult<String> {
+        nep2::encrypt_to_string(&self.private_key, password, address_version, params)
     }
 
     /// Decodes a WIF string to a private key.

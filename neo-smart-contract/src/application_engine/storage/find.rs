@@ -4,9 +4,11 @@ fn pop_find_options(app: &mut ApplicationEngine, method: &str) -> VmResult<FindO
     let options_bits = app
         .pop_integer()
         .map_err(|e| interop_service_error(method, e))?;
-    let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
-        interop_service_error(method, format!("Invalid FindOptions value: {options_bits}"))
-    })?;
+    let invalid_options =
+        || interop_service_error(method, format!("Invalid FindOptions value: {options_bits}"));
+    // The stack value is an Integer: anything outside u8 must fault, not wrap.
+    let options_bits = u8::try_from(options_bits).map_err(|_| invalid_options())?;
+    let options = FindOptions::from_bits(options_bits).ok_or_else(invalid_options)?;
     options
         .validate()
         .map_err(|e| interop_service_error(method, e))?;

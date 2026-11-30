@@ -126,6 +126,27 @@ async fn attest_rejects_replayed_challenges() {
 }
 
 #[tokio::test]
+async fn attest_refuses_a_challenge_at_the_edge_of_the_time_range() {
+    let (_dir, config) = service_dir("freshness");
+    let service = SignerService::new(config).expect("service");
+    // `issued_at` arrives over the wire; the freshness check used to panic on
+    // these values instead of refusing them.
+    for issued_at_unix_ms in [i64::MIN, i64::MAX] {
+        let mut edge = challenge(0x66);
+        edge.issued_at_unix_ms = issued_at_unix_ms;
+        let refused = service
+            .attest(&identity(), &edge)
+            .await
+            .expect_err("stale challenge");
+        assert!(
+            refused.to_string().contains("freshness"),
+            "unexpected error: {refused}"
+        );
+    }
+    assert_eq!(service.attestation_sessions_issued(), 0);
+}
+
+#[tokio::test]
 async fn sealed_key_is_reused_across_service_instances() {
     let (dir, config) = service_dir("restart");
     let first = SignerService::new(config.clone()).expect("first boot");

@@ -239,14 +239,14 @@ fn find_with_start_starts_at_inclusive_suffix() {
     let snapshot = PersistenceDataCache::new(false);
     seed_find_entries(&snapshot);
     let snapshot = Arc::new(snapshot);
-    let context = context_bytes(CONTRACT_ID);
+
     let mut script = ScriptBuilder::new();
     // FindWithStart(context, prefix, start, options) pops context, prefix,
     // start, options; the script pushes them in declaration order.
     script.emit_push_int(0); // FindOptions::None
     script.emit_push(b"1"); // start
     script.emit_push(b"ab"); // prefix
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.FindWithStart")
         .expect("FindWithStart syscall");
@@ -284,12 +284,12 @@ fn find_with_start_backwards_is_inclusive_and_descending() {
     let snapshot = PersistenceDataCache::new(false);
     seed_find_entries(&snapshot);
     let snapshot = Arc::new(snapshot);
-    let context = context_bytes(CONTRACT_ID);
+
     let mut script = ScriptBuilder::new();
     script.emit_push_int(i64::from(FindOptions::Backwards.bits()));
     script.emit_push(b"1");
     script.emit_push(b"ab");
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.FindWithStart")
         .expect("FindWithStart syscall");
@@ -323,13 +323,13 @@ fn find_with_start_strips_prefix_and_returns_keys_only() {
     let snapshot = PersistenceDataCache::new(false);
     seed_find_entries(&snapshot);
     let snapshot = Arc::new(snapshot);
-    let context = context_bytes(CONTRACT_ID);
+
     let mut script = ScriptBuilder::new();
     let options = (FindOptions::KeysOnly | FindOptions::RemovePrefix).bits();
     script.emit_push_int(i64::from(options));
     script.emit_push(b"1");
     script.emit_push(b"ab");
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.FindWithStart")
         .expect("FindWithStart syscall");
@@ -346,6 +346,35 @@ fn find_with_start_strips_prefix_and_returns_keys_only() {
         .as_bytes()
         .expect("key bytes");
     assert_eq!(key, b"1");
+}
+
+#[test]
+fn find_options_that_do_not_fit_one_byte_fault() {
+    // An Integer beyond u8 used to be truncated, so 256 read as
+    // FindOptions::None and 257 as KeysOnly.
+    for options in [256_i64, 257, 0x1_0000_0000, -1, -129] {
+        for (syscall, with_start) in [
+            ("System.Storage.Local.Find", false),
+            ("System.Storage.Local.FindWithStart", true),
+        ] {
+            let snapshot = Arc::new(PersistenceDataCache::new(false));
+            let mut script = ScriptBuilder::new();
+            script.emit_push_int(options);
+            if with_start {
+                script.emit_push(b"1");
+            }
+            script.emit_push(b"ab");
+            script.emit_syscall(syscall).expect("find syscall");
+            script.emit_opcode(OpCode::RET);
+            let (mut engine, _) = huyao_contract_engine(Arc::clone(&snapshot), script.to_array());
+
+            assert_eq!(
+                engine.execute_allow_fault(),
+                VmState::FAULT,
+                "{syscall} with options {options}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -382,12 +411,12 @@ fn find_with_start_faults_before_huyao() {
     let snapshot = PersistenceDataCache::new(false);
     seed_find_entries(&snapshot);
     let snapshot = Arc::new(snapshot);
-    let context = context_bytes(CONTRACT_ID);
+
     let mut script = ScriptBuilder::new();
     script.emit_push_int(0);
     script.emit_push(b"1");
     script.emit_push(b"ab");
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.FindWithStart")
         .expect("FindWithStart syscall");
@@ -400,13 +429,186 @@ fn find_with_start_faults_before_huyao() {
     assert_eq!(engine.execute_allow_fault(), VmState::FAULT);
 }
 
+// ---- storage contexts are issued, never assembled ----------------------
+
+/// Emits `System.Storage.GetContext`: a script has no way to write a context
+/// of its own into the evaluation stack.
+fn emit_get_context(script: &mut ScriptBuilder) {
+    script
+        .emit_syscall("System.Storage.GetContext")
+        .expect("GetContext syscall");
+}
+
+/// The four bytes of a contract id and a read-write flag: what a context
+/// looked like on the stack before it became an interop object.
+fn forged_context(contract_id: i32) -> Vec<u8> {
+    let mut bytes = contract_id.to_le_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+#[test]
+fn a_context_assembled_by_the_script_is_refused() {
+    // The NEO token's storage and a contract of the script's choosing.
+    for contract_id in [-1, 7] {
+        let bytes_form = {
+            let mut script = ScriptBuilder::new();
+            script.emit_push(b"stolen");
+            script.emit_push(b"key");
+            script.emit_push(&forged_context(contract_id));
+            script
+                .emit_syscall("System.Storage.Put")
+                .expect("Put syscall");
+            script.emit_opcode(OpCode::RET);
+            script.to_array()
+        };
+        // The same id inside an array: `[id]`.
+        let array_form = {
+            let mut script = ScriptBuilder::new();
+            script.emit_push(b"stolen");
+            script.emit_push(b"key");
+            script.emit_opcode(OpCode::NEWARRAY0);
+            script.emit_opcode(OpCode::DUP);
+            script.emit_push(&forged_context(contract_id));
+            script.emit_opcode(OpCode::APPEND);
+            script
+                .emit_syscall("System.Storage.Put")
+                .expect("Put syscall");
+            script.emit_opcode(OpCode::RET);
+            script.to_array()
+        };
+        for (form, script) in [("bytes", bytes_form), ("array", array_form)] {
+            let snapshot = Arc::new(PersistenceDataCache::new(false));
+            let (mut engine, _) = contract_engine(Arc::clone(&snapshot), script);
+            assert_eq!(
+                engine.execute_allow_fault(),
+                VmState::FAULT,
+                "a {form} context for contract {contract_id} must be refused"
+            );
+            assert!(
+                snapshot
+                    .get(&StorageKey::new(contract_id, b"key".to_vec()))
+                    .is_none(),
+                "nothing may be written through a {form} context"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_context_the_engine_issued_still_writes() {
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut script = ScriptBuilder::new();
+    emit_get_context(&mut script);
+    // A context may be duplicated and handed on: both copies are the grant.
+    script.emit_opcode(OpCode::DUP);
+    script.emit_push(b"first");
+    script.emit_push(b"a");
+    script.emit_opcode(OpCode::ROT);
+    script
+        .emit_syscall("System.Storage.Put")
+        .expect("Put syscall");
+    script.emit_push(b"second");
+    script.emit_push(b"b");
+    script.emit_opcode(OpCode::ROT);
+    script
+        .emit_syscall("System.Storage.Put")
+        .expect("Put syscall");
+    script.emit_opcode(OpCode::RET);
+    let (mut engine, _) = contract_engine(Arc::clone(&snapshot), script.to_array());
+
+    assert_eq!(engine.execute_allow_fault(), VmState::HALT);
+    assert_eq!(
+        snapshot
+            .get(&StorageKey::new(CONTRACT_ID, b"a".to_vec()))
+            .expect("first write")
+            .value_bytes()
+            .as_ref(),
+        b"first"
+    );
+    assert!(
+        snapshot
+            .get(&StorageKey::new(CONTRACT_ID, b"b".to_vec()))
+            .is_some()
+    );
+}
+
+// ---- multisig accounts ---------------------------------------------------
+
+/// A script calling `System.Contract.CreateMultisigAccount(m, keys)` that
+/// leaves the account on the stack.
+fn multisig_account_script(m: i64, keys: &[Vec<u8>]) -> Vec<u8> {
+    let mut script = ScriptBuilder::new();
+    for key in keys {
+        script.emit_push(key);
+    }
+    script.emit_push_int(keys.len() as i64);
+    script.emit_opcode(OpCode::PACK);
+    script.emit_push_int(m);
+    script
+        .emit_syscall("System.Contract.CreateMultisigAccount")
+        .expect("CreateMultisigAccount syscall");
+    script.emit_opcode(OpCode::RET);
+    script.to_array()
+}
+
+/// The secp256r1 points `n * G` for small `n`.
+fn point(n: u8) -> neo_crypto::ECPoint {
+    let mut private = [0u8; 32];
+    private[31] = n;
+    let public = neo_crypto::signature::Secp256r1Crypto::derive_public_key(&private)
+        .expect("secp256r1 public key");
+    neo_crypto::ECPoint::from_bytes(&public).expect("secp256r1 point")
+}
+
+#[test]
+fn multisig_accounts_sort_their_keys() {
+    let (g, two_g) = (point(1), point(2));
+    assert!(g < two_g, "the fixture hands the keys over unsorted");
+    let script = multisig_account_script(1, &[two_g.to_bytes(), g.to_bytes()]);
+    let (mut engine, _) = contract_engine(Arc::new(PersistenceDataCache::new(false)), script);
+
+    assert_eq!(engine.execute_allow_fault(), VmState::HALT);
+    // C# `Contract.CreateMultisigAccount` orders the keys before hashing.
+    let sorted = crate::contract::Contract::try_create_multi_sig_redeem_script(1, &[g, two_g])
+        .expect("sorted redeem script");
+    let expected = Crypto::hash160(&sorted);
+    let account = engine
+        .result_stack()
+        .peek(0)
+        .expect("account")
+        .as_bytes()
+        .expect("account bytes");
+    assert_eq!(account, expected.as_slice());
+}
+
+#[test]
+fn multisig_accounts_refuse_keys_that_are_not_points() {
+    // 33-byte strings of the right length that are not curve points.
+    for key in [
+        // x above the field prime
+        std::array::from_fn::<u8, 33, _>(|i| if i == 0 { 0x02 } else { 0xFF }),
+        [0x07; 33],
+        [0x00; 33],
+    ] {
+        for keys in [vec![key.to_vec()], vec![point(1).to_bytes(), key.to_vec()]] {
+            let script = multisig_account_script(1, &keys);
+            let (mut engine, _) =
+                contract_engine(Arc::new(PersistenceDataCache::new(false)), script);
+            // Before the keys were decoded here this call panicked.
+            assert_eq!(
+                engine.execute_allow_fault(),
+                VmState::FAULT,
+                "a key starting {:02x} is refused",
+                key[0]
+            );
+        }
+    }
+}
+
 // ---- read-write set instrumentation -----------------------------------
 
 const CONTRACT_ID: i32 = 42;
-
-fn context_bytes(contract_id: i32) -> Vec<u8> {
-    StorageContext::read_write(contract_id).to_bytes().to_vec()
-}
 
 /// The read-write set key of a contract storage entry.
 fn rw_key(contract_id: i32, suffix: &[u8]) -> RwKey {
@@ -414,17 +616,11 @@ fn rw_key(contract_id: i32, suffix: &[u8]) -> RwKey {
 }
 
 /// Reads `read_key` (which is absent) and writes `write_key`.
-fn read_then_write_script(
-    contract_id: i32,
-    read_key: &[u8],
-    write_key: &[u8],
-    value: &[u8],
-) -> Vec<u8> {
-    let context = context_bytes(contract_id);
+fn read_then_write_script(read_key: &[u8], write_key: &[u8], value: &[u8]) -> Vec<u8> {
     let mut script = ScriptBuilder::new();
     // System.Storage.Get(context, key) pops the context first, then the key.
     script.emit_push(read_key);
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.Get")
         .expect("Get syscall");
@@ -432,7 +628,7 @@ fn read_then_write_script(
     // System.Storage.Put(context, key, value) pops value last.
     script.emit_push(value);
     script.emit_push(write_key);
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.Put")
         .expect("Put syscall");
@@ -465,7 +661,7 @@ fn run_script(snapshot: &Arc<PersistenceDataCache>, script: Vec<u8>) -> RwSetTra
 #[test]
 fn rw_set_tracking_is_off_by_default() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let script = read_then_write_script(CONTRACT_ID, b"missing", b"stored", b"value");
+    let script = read_then_write_script(b"missing", b"stored", b"value");
     let (mut engine, _) = contract_engine(Arc::clone(&snapshot), script);
 
     assert!(!engine.is_rw_set_tracking_enabled());
@@ -483,7 +679,7 @@ fn rw_set_tracking_is_off_by_default() {
 #[test]
 fn rw_set_records_reads_absent_reads_and_writes() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let script = read_then_write_script(CONTRACT_ID, b"missing", b"stored", b"value");
+    let script = read_then_write_script(b"missing", b"stored", b"value");
     let set = run_script(&snapshot, script);
 
     assert_eq!(set.read_set().len(), 1);
@@ -507,7 +703,7 @@ fn rw_set_marks_present_reads_as_non_absent() {
         StorageItem::from_bytes(b"value".to_vec()),
     );
     let snapshot = Arc::new(snapshot);
-    let script = read_then_write_script(CONTRACT_ID, b"present", b"stored", b"value");
+    let script = read_then_write_script(b"present", b"stored", b"value");
     let set = run_script(&snapshot, script);
 
     assert!(set.read(&rw_key(CONTRACT_ID, b"present")));
@@ -519,11 +715,11 @@ fn rw_sets_of_two_transactions_detect_conflicts() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let set_a = run_script(
         &snapshot,
-        read_then_write_script(CONTRACT_ID, b"shared", b"a-only", b"1"),
+        read_then_write_script(b"shared", b"a-only", b"1"),
     );
     let set_b = run_script(
         &snapshot,
-        read_then_write_script(CONTRACT_ID, b"shared", b"b-only", b"2"),
+        read_then_write_script(b"shared", b"b-only", b"2"),
     );
 
     // Both read `shared`, but neither writes it: they may run in parallel.
@@ -535,7 +731,7 @@ fn rw_sets_of_two_transactions_detect_conflicts() {
     // A third transaction writing the shared key invalidates both reads.
     let set_c = run_script(
         &snapshot,
-        read_then_write_script(CONTRACT_ID, b"never-read", b"shared", b"3"),
+        read_then_write_script(b"never-read", b"shared", b"3"),
     );
     assert!(set_a.has_conflict(&set_c));
     assert!(set_b.has_conflict(&set_c));
@@ -554,14 +750,8 @@ fn rw_sets_of_two_transactions_detect_conflicts() {
 #[test]
 fn rw_sets_detect_write_write_conflicts() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let first = run_script(
-        &snapshot,
-        read_then_write_script(CONTRACT_ID, b"k1", b"same", b"1"),
-    );
-    let second = run_script(
-        &snapshot,
-        read_then_write_script(CONTRACT_ID, b"k2", b"same", b"2"),
-    );
+    let first = run_script(&snapshot, read_then_write_script(b"k1", b"same", b"1"));
+    let second = run_script(&snapshot, read_then_write_script(b"k2", b"same", b"2"));
 
     assert!(first.has_conflict(&second));
     assert!(second.has_conflict(&first));
@@ -580,12 +770,11 @@ fn rw_set_records_find_scans_as_prefix_reads() {
     );
     let snapshot = Arc::new(snapshot);
 
-    let context = context_bytes(CONTRACT_ID);
     let mut script = ScriptBuilder::new();
     // System.Storage.Find(context, prefix, options) pops context, prefix, options.
     script.emit_push_int(0);
     script.emit_push(b"p/");
-    script.emit_push(&context);
+    emit_get_context(&mut script);
     script
         .emit_syscall("System.Storage.Find")
         .expect("Find syscall");
@@ -642,7 +831,7 @@ fn rw_set_records_notifications_and_logs() {
 #[test]
 fn disabling_rw_set_tracking_drops_recorded_data() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let script = read_then_write_script(CONTRACT_ID, b"missing", b"stored", b"value");
+    let script = read_then_write_script(b"missing", b"stored", b"value");
     let (mut engine, _) = contract_engine(Arc::clone(&snapshot), script);
 
     engine.enable_rw_set_tracking();

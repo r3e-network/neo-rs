@@ -6,8 +6,12 @@ use crate::signing::{
     SignerService, SigningKeyBinding, SigningKeyResolver, SigningPolicy, SigningRequestStatus,
     SigningStore,
 };
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Request as HttpRequest, Response as HttpResponse, Server};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request as HttpRequest, Response as HttpResponse};
+use hyper_util::rt::TokioIo;
 use neo_crypto::Hex;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -855,6 +859,9 @@ enum HttpDispatchOutcome {
     PermanentRejection,
 }
 
+/// Complete reply of the mock HTTP signer.
+type HttpReply = Full<Bytes>;
+
 struct MockHttpSigner {
     outcome: HttpDispatchOutcome,
     key_private: [u8; 32],
@@ -883,13 +890,13 @@ impl MockHttpSigner {
     fn json_response<T: serde::Serialize>(
         status: hyper::StatusCode,
         value: &T,
-    ) -> HttpResponse<Body> {
+    ) -> HttpResponse<HttpReply> {
         HttpResponse::builder()
             .status(status)
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+            .body(Full::new(Bytes::from(
                 serde_json::to_vec(value).expect("serialize mock HTTP response"),
-            ))
+            )))
             .expect("mock HTTP response")
     }
 
@@ -915,12 +922,15 @@ impl MockHttpSigner {
 
     async fn handle(
         self: Arc<Self>,
-        request: HttpRequest<Body>,
-    ) -> std::io::Result<HttpResponse<Body>> {
+        request: HttpRequest<Incoming>,
+    ) -> std::io::Result<HttpResponse<HttpReply>> {
         let path = request.uri().path().to_string();
-        let body = hyper::body::to_bytes(request.into_body())
+        let body = request
+            .into_body()
+            .collect()
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other)?
+            .to_bytes();
         match path.as_str() {
             "/v1/signer/key-info" => {
                 let key_ref: KeyRef = serde_json::from_slice(&body)
@@ -960,11 +970,11 @@ impl MockHttpSigner {
                     }
                     HttpDispatchOutcome::RateLimited => Ok(HttpResponse::builder()
                         .status(hyper::StatusCode::TOO_MANY_REQUESTS)
-                        .body(Body::from("rate limited"))
+                        .body(Full::new(Bytes::from_static(b"rate limited")))
                         .expect("rate-limit response")),
                     HttpDispatchOutcome::InvalidJson => Ok(HttpResponse::builder()
                         .status(hyper::StatusCode::OK)
-                        .body(Body::from("{invalid-json"))
+                        .body(Full::new(Bytes::from_static(b"{invalid-json")))
                         .expect("invalid JSON response")),
                     HttpDispatchOutcome::Disconnect => Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionAborted,
@@ -1011,7 +1021,7 @@ impl MockHttpSigner {
             }
             _ => Ok(HttpResponse::builder()
                 .status(hyper::StatusCode::NOT_FOUND)
-                .body(Body::empty())
+                .body(Full::default())
                 .expect("not-found response")),
         }
     }
@@ -1030,25 +1040,29 @@ async fn spawn_mock_http_signer(
         .set_nonblocking(true)
         .expect("nonblocking mock listener");
     let address = listener.local_addr().expect("mock signer address");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("tokio mock listener");
     let state = Arc::new(MockHttpSigner::new(outcome));
-    let service_state = state.clone();
-    let service = make_service_fn(move |_| {
-        let connection_state = service_state.clone();
-        async move {
-            Ok::<_, !>(service_fn(move |request| {
-                connection_state.clone().handle(request)
-            }))
-        }
-    });
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = Server::from_tcp(listener)
-        .expect("mock HTTP server")
-        .serve(service)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        });
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    // HTTP/1 only; a connection accepted before the shutdown is left to end
+    // once the client has its answer.
+    let served = Arc::clone(&state);
     let task = tokio::spawn(async move {
-        server.await.expect("mock HTTP signer server");
+        loop {
+            let stream = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => panic!("mock signer accept: {error}"),
+                },
+            };
+            let state = Arc::clone(&served);
+            tokio::spawn(async move {
+                let service = service_fn(move |request| state.clone().handle(request));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
     });
     let transport = MtlsRemoteSignerTransport {
         client: Client::builder()

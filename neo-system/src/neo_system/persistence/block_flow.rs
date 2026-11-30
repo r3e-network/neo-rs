@@ -36,7 +36,56 @@ impl NeoSystem {
         self.persist_block_internal(block, true, execution_mode)
     }
 
+    /// Verifies a block taken from an offline source (an `.acc` archive, a NeoFS
+    /// container) before an import persists it.
+    ///
+    /// Such a block never went through the P2P block pipeline, and the file it
+    /// came from is only as trustworthy as the channel that delivered it. It
+    /// therefore gets the acceptance check of a peer-sent block
+    /// (`neo_ledger::verify_block`): body integrity, then the header against its
+    /// predecessor, including the validator signature. C# runs the same check
+    /// when it loads block archives.
+    ///
+    /// `parent` is the verified header of the predecessor when that block is not
+    /// in the store yet, which is the case for every block of a write-back run
+    /// after the first; `None` resolves the predecessor from the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failing rule if the block does not verify. Nothing is
+    /// persisted or poisoned either way.
+    pub fn verify_imported_block(
+        &self,
+        parent: Option<&neo_protocol::payloads::Header>,
+        block: &neo_protocol::payloads::Block,
+    ) -> Result<(), String> {
+        let index = block.index();
+        neo_ledger::verify_block_integrity(block).map_err(|error| {
+            format!("imported block {index} failed the body integrity check: {error}")
+        })?;
+        let store_cache = self.store_cache();
+        let settings = self.settings();
+        let verified = match parent {
+            Some(parent) => {
+                neo_ledger::verify_header_after(parent, &block.header, settings, &store_cache)
+            }
+            None => neo_ledger::verify_header(&block.header, settings, &store_cache),
+        };
+        if verified {
+            Ok(())
+        } else {
+            Err(format!(
+                "imported block {index} failed header verification: it is not signed by the validators of the chain"
+            ))
+        }
+    }
+
     /// Persists an imported block without retaining it in online runtime caches.
+    ///
+    /// The block is persisted as given: nothing is verified here, which is what
+    /// a validator needs for a block it is about to sign back. A block that came
+    /// from an untrusted source must go through [`Self::verify_imported_block`]
+    /// first.
     pub fn persist_block_without_runtime_cache(
         &self,
         block: neo_protocol::payloads::Block,

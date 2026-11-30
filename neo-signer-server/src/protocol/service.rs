@@ -190,7 +190,12 @@ impl SignerService {
         // Server-side freshness bound, mirroring the node's
         // MAX_ATTESTATION_CLOCK_SKEW_MS acceptance window.
         let now = now_unix_ms();
-        if (now - challenge.issued_at_unix_ms).abs() > self.config.max_challenge_age_ms {
+        // `issued_at` comes off the wire: saturate instead of panicking on the
+        // extremes of the range.
+        let age = now
+            .saturating_sub(challenge.issued_at_unix_ms)
+            .unsigned_abs();
+        if age > self.config.max_challenge_age_ms.unsigned_abs() {
             return Err(SignError::new(
                 SignErrorCode::VerificationFailed,
                 "attestation challenge is outside the freshness window",

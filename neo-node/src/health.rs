@@ -3,6 +3,8 @@
 //! Provides a simple, unauthenticated HTTP health check and Prometheus
 //! metrics endpoint for monitoring. Because nothing gates these routes, the
 //! listener binds loopback by default and only reports values a scraper needs.
+//! It speaks HTTP/1 only, cuts off a request head that does not arrive in time,
+//! and serves no more than a fixed number of connections at once.
 
 pub const DEFAULT_MAX_HEADER_LAG: u32 = 300;
 /// Default listener address: loopback only.
@@ -71,8 +73,43 @@ pub struct HealthState {
 
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::Duration;
+
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::task::JoinSet;
 use warp::Filter;
+
+/// Resource limits of the health listener.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Longest a connection may take to send a request head. A slower one is
+    /// closed before any route sees it, so an idle connection cannot hold its
+    /// task and socket for longer than this.
+    header_timeout: Duration,
+    /// Most connections served at once. A connection that arrives while they are
+    /// all taken is closed at once instead of parking on a task that holds a
+    /// socket.
+    max_connections: usize,
+    /// How long open connections get to finish the request they are serving once
+    /// shutdown is signalled.
+    shutdown_grace: Duration,
+}
+
+impl Limits {
+    /// What [`serve_health_with_state`] runs with.
+    const DEFAULT: Self = Self {
+        header_timeout: Duration::from_secs(15),
+        max_connections: 64,
+        shutdown_grace: Duration::from_secs(10),
+    };
+}
+
+/// Pause after a failed accept, so an error that persists (file descriptors
+/// exhausted) is not spun on.
+const ACCEPT_RETRY: Duration = Duration::from_millis(250);
 
 /// Serves the health endpoint with shared runtime state until shutdown resolves.
 pub async fn serve_health_with_state<F>(
@@ -85,14 +122,97 @@ pub async fn serve_health_with_state<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (address, server) = warp::serve(routes(health_state, max_header_lag, rpc_enabled))
-        .bind_with_graceful_shutdown(bind, async move {
-            shutdown.await;
-        });
+    // Bound before the server starts, so an address in use is an error rather
+    // than a panic on a detached task.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let address = listener.local_addr()?;
     tracing::info!(target: "neo", %address, "health endpoint started");
 
-    server.await;
+    serve_http1(
+        listener,
+        routes(health_state, max_header_lag, rpc_enabled),
+        shutdown,
+        Limits::DEFAULT,
+    )
+    .await;
     Ok(())
+}
+
+/// Serves `routes` on HTTP/1 connections until `shutdown` resolves, then on
+/// each connection still open until the request it is serving is answered.
+///
+/// HTTP/2 is not compiled in: a client that sends its preface is refused by
+/// the HTTP/1 parser.
+async fn serve_http1<F>(
+    listener: tokio::net::TcpListener,
+    routes: impl Filter<Extract = impl warp::reply::Reply, Error = warp::Rejection>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+    shutdown: F,
+    limits: Limits,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    // Set once accepting stops: every open connection then closes as soon as
+    // the request it is serving, if any, has been answered.
+    let (closing, closed) = watch::channel(false);
+    let mut open = JoinSet::new();
+    let mut shutdown = Box::pin(shutdown);
+
+    loop {
+        let (stream, _) = tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(target: "neo", %error, "health endpoint accept failed");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                target: "neo",
+                "health endpoint is serving {} connections; closing a new one",
+                limits.max_connections
+            );
+            continue;
+        };
+        // warp routes are a tower service; hyper takes its own trait.
+        let service = TowerToHyperService::new(warp::service(routes.clone()));
+        let mut closed = closed.clone();
+        open.spawn(async move {
+            let _slot = slot;
+            let mut http = http1::Builder::new();
+            // hyper checks the deadline with this timer, and refuses to
+            // serve a connection at all when the deadline has none.
+            http.timer(TokioTimer::new());
+            http.header_read_timeout(limits.header_timeout);
+            let mut connection = http.serve_connection(TokioIo::new(stream), service);
+            tokio::select! {
+                result = &mut connection => {
+                    if let Err(error) = result {
+                        tracing::debug!(target: "neo", %error, "health connection closed with an error");
+                    }
+                }
+                _ = closed.changed() => {
+                    Pin::new(&mut connection).graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+
+    drop(listener);
+    let _ = closing.send(true);
+    let _ = tokio::time::timeout(limits.shutdown_grace, async {
+        while open.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 /// Health (`/health`, `/healthz`, `/ready`, `/readyz`), metrics (`/metrics`)
@@ -172,6 +292,7 @@ fn routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -206,6 +327,178 @@ mod tests {
         let result = tokio::time::timeout(tokio::time::Duration::from_secs(2), server).await;
 
         assert!(result.is_ok(), "Server should exit on shutdown signal");
+    }
+
+    /// Limits short enough to exercise in a test.
+    const TEST_LIMITS: Limits = Limits {
+        header_timeout: tokio::time::Duration::from_secs(1),
+        max_connections: 2,
+        shutdown_grace: tokio::time::Duration::from_secs(1),
+    };
+
+    /// A health listener on an ephemeral loopback port under `limits`; the
+    /// returned sender stops it.
+    async fn start_limited(
+        limits: Limits,
+    ) -> (
+        std::net::SocketAddr,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(DEFAULT_BIND, 0))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let routes = routes(
+            Arc::new(RwLock::new(HealthState::default())),
+            DEFAULT_MAX_HEADER_LAG,
+            true,
+        );
+        let server = tokio::spawn(async move {
+            serve_http1(
+                listener,
+                routes,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                limits,
+            )
+            .await;
+        });
+        (address, shutdown_tx, server)
+    }
+
+    async fn stop(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), server)
+            .await
+            .expect("listener exits once asked")
+            .expect("listener task");
+    }
+
+    /// Sends `request` over a fresh connection and reads the reply to its end.
+    async fn exchange(address: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream.write_all(request).await.expect("send");
+        read_closed(&mut stream).await
+    }
+
+    /// Reads until the peer closes the connection. A close taken with data
+    /// still unread arrives as a reset on some platforms; it counts the same.
+    async fn read_closed(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => reply.extend_from_slice(&chunk[..read]),
+            }
+        }
+        reply
+    }
+
+    const HEALTH_REQUEST: &[u8] =
+        b"GET /healthz HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n";
+    const STALLED_HEAD: &[u8] = b"GET /healthz HTTP/1.1\r\nHost: ";
+
+    #[tokio::test]
+    async fn a_stalled_request_head_is_closed_at_the_deadline() {
+        let (address, shutdown_tx, server) = start_limited(TEST_LIMITS).await;
+
+        let started = std::time::Instant::now();
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(STALLED_HEAD)
+            .await
+            .expect("send part of a request head");
+        let reply = read_closed(&mut stream).await;
+        assert!(
+            reply.is_empty(),
+            "closed before any route saw it: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert!(
+            started.elapsed() >= TEST_LIMITS.header_timeout,
+            "held until the deadline, not closed on arrival ({:?})",
+            started.elapsed()
+        );
+
+        let _ = shutdown_tx.send(());
+        stop(server).await;
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_closed_without_being_read() {
+        let (address, shutdown_tx, server) = start_limited(Limits {
+            // The stalled connections below must outlast the test.
+            header_timeout: tokio::time::Duration::from_secs(60),
+            ..TEST_LIMITS
+        })
+        .await;
+
+        // Two connections stall inside their request head: both slots are
+        // taken for as long as they stay open.
+        let mut stalled = Vec::new();
+        for _ in 0..TEST_LIMITS.max_connections {
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            stream.write_all(STALLED_HEAD).await.expect("stall");
+            stalled.push(stream);
+        }
+        tokio::task::yield_now().await;
+
+        // A third one is closed at once instead of waiting for a slot.
+        let over = tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            exchange(address, HEALTH_REQUEST),
+        )
+        .await
+        .expect("a connection over the cap is not left waiting");
+        assert!(over.is_empty(), "closed without a reply: {over:?}");
+
+        // The cap is released when a connection goes away.
+        drop(stalled.pop());
+        let served = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                let reply = exchange(address, HEALTH_REQUEST).await;
+                if !reply.is_empty() {
+                    break reply;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a free slot is used");
+        let served = String::from_utf8_lossy(&served);
+        assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+
+        let _ = shutdown_tx.send(());
+        stop(server).await;
+    }
+
+    #[tokio::test]
+    async fn an_http2_connection_is_refused() {
+        let (address, shutdown_tx, server) = start_limited(TEST_LIMITS).await;
+
+        // The HTTP/2 connection preface, exactly as a client sends it.
+        let reply = exchange(address, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+        let reply = String::from_utf8_lossy(&reply);
+        // The preface is either answered with an HTTP/1 error or met with a
+        // close. An HTTP/2-capable listener would answer with a SETTINGS
+        // frame, which is neither.
+        assert!(
+            reply.is_empty() || reply.starts_with("HTTP/1.1 4"),
+            "no upgrade, no HTTP/2 frames: {}",
+            reply.escape_debug()
+        );
+
+        let _ = shutdown_tx.send(());
+        stop(server).await;
     }
 
     #[test]

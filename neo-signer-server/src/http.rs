@@ -26,10 +26,13 @@ use crate::config::{ClientAuthorizationPolicy, SignerServerConfig, TlsPaths};
 use crate::identity::ClientIdentity;
 use crate::protocol::{SignOutcome, SignerService};
 use anyhow::{Context, Result, bail};
-use hyper::body::{Body, HttpBody};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +52,9 @@ pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum accepted request body size (1 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Reply body: a complete JSON document.
+type Reply = Full<Bytes>;
 
 /// Handle to a running signer server.
 pub struct SignerServerHandle {
@@ -175,14 +181,21 @@ pub async fn spawn_signer_server_with(
                          every request from it will be refused with 403"
                     ),
                 }
-                let mut http = hyper::server::conn::Http::new();
-                // Slow-loris bound: the whole request head must arrive inside
-                // the read window.
-                http.http1_header_read_timeout(DEFAULT_REQUEST_READ_TIMEOUT);
+                // HTTP/1 only: the signer client speaks HTTP/1, so the
+                // HTTP/2 code path is not compiled in. Slow-loris bound: the
+                // whole request head must arrive inside the read window.
+                let mut http = hyper::server::conn::http1::Builder::new();
+                // hyper checks the deadline with this timer, and refuses to
+                // serve a connection at all when the deadline has none.
+                http.timer(hyper_util::rt::TokioTimer::new());
+                http.header_read_timeout(DEFAULT_REQUEST_READ_TIMEOUT);
                 let handler = service_fn(move |request| {
                     handle_request(service.clone(), identity.clone(), request)
                 });
-                if let Err(error) = http.serve_connection(tls_stream, handler).await {
+                if let Err(error) = http
+                    .serve_connection(TokioIo::new(tls_stream), handler)
+                    .await
+                {
                     warn!("signer connection failed from {peer}: {error}");
                 }
             });
@@ -203,22 +216,22 @@ fn peer_identity(
 ) -> Option<ClientIdentity> {
     let (_socket, connection) = tls_stream.get_ref();
     let certificate = connection.peer_certificates()?.first()?;
-    ClientIdentity::from_certificate_der(&certificate.0)
+    ClientIdentity::from_certificate_der(certificate.as_ref())
 }
 
 async fn handle_request(
     service: Arc<SignerService>,
     identity: Option<ClientIdentity>,
-    request: Request<Body>,
-) -> Result<Response<Body>, !> {
+    request: Request<Incoming>,
+) -> Result<Response<Reply>, !> {
     Ok(route(service, identity, request).await)
 }
 
 async fn route(
     service: Arc<SignerService>,
     identity: Option<ClientIdentity>,
-    request: Request<Body>,
-) -> Response<Body> {
+    request: Request<Incoming>,
+) -> Response<Reply> {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     if method != Method::POST {
@@ -347,7 +360,7 @@ impl BodyRejection {
         Self { status, message }
     }
 
-    fn into_response(self) -> Response<Body> {
+    fn into_response(self) -> Response<Reply> {
         error_response(self.status, self.message)
     }
 }
@@ -356,7 +369,7 @@ impl BodyRejection {
 ///
 /// `Content-Length` is checked before the first byte of the body is consumed;
 /// the streaming cap catches chunked bodies that declare no length.
-async fn read_body(request: Request<Body>) -> Result<Vec<u8>, BodyRejection> {
+async fn read_body(request: Request<Incoming>) -> Result<Vec<u8>, BodyRejection> {
     if let Some(length) = content_length(&request)
         && length > DEFAULT_MAX_REQUEST_BODY_BYTES as u64
     {
@@ -371,20 +384,26 @@ async fn read_body(request: Request<Body>) -> Result<Vec<u8>, BodyRejection> {
     let mut body = request.into_body();
     let read = async {
         let mut collected: Vec<u8> = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|error| {
-                BodyRejection::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to read request body: {error}"),
-                )
-            })?;
-            if collected.len() + chunk.len() > DEFAULT_MAX_REQUEST_BODY_BYTES {
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame
+                .map_err(|error| {
+                    BodyRejection::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("failed to read request body: {error}"),
+                    )
+                })?
+                .into_data()
+            else {
+                // Trailers carry no request bytes.
+                continue;
+            };
+            if collected.len() + data.len() > DEFAULT_MAX_REQUEST_BODY_BYTES {
                 return Err(BodyRejection::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     format!("request body exceeds the {DEFAULT_MAX_REQUEST_BODY_BYTES} byte limit"),
                 ));
             }
-            collected.extend_from_slice(&chunk);
+            collected.extend_from_slice(&data);
         }
         Ok(collected)
     };
@@ -399,7 +418,7 @@ async fn read_body(request: Request<Body>) -> Result<Vec<u8>, BodyRejection> {
 }
 
 /// Parsed `Content-Length`, when the client declared one.
-fn content_length(request: &Request<Body>) -> Option<u64> {
+fn content_length(request: &Request<Incoming>) -> Option<u64> {
     request
         .headers()
         .get(CONTENT_LENGTH)?
@@ -410,24 +429,24 @@ fn content_length(request: &Request<Body>) -> Option<u64> {
         .ok()
 }
 
-fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<Body> {
+fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<Reply> {
     let bytes =
         serde_json::to_vec(value).unwrap_or_else(|_| b"{\"error\":\"encoding failed\"}".to_vec());
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(bytes))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap_or_else(|_| Response::new(Full::default()))
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response<Reply> {
     let body = serde_json::json!({ "error": message.into() });
     json_response(status, &body)
 }
 
 /// `403 Forbidden` for a client identity that is not scoped to the requested
 /// key or purpose.
-fn forbidden(message: impl std::fmt::Display) -> Response<Body> {
+fn forbidden(message: impl std::fmt::Display) -> Response<Reply> {
     error_response(StatusCode::FORBIDDEN, message.to_string())
 }
 
@@ -454,11 +473,9 @@ fn build_tls_server_config(paths: &TlsPaths) -> Result<rustls::ServerConfig> {
         )
     })?;
 
-    let server_certs: Vec<_> = rustls_pemfile::certs(&mut server_cert_pem.as_slice())
-        .map_err(|_| anyhow::anyhow!("server certificate file is not valid PEM"))?
-        .into_iter()
-        .map(rustls::Certificate)
-        .collect();
+    let server_certs = rustls_pemfile::certs(&mut server_cert_pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!("server certificate file is not valid PEM"))?;
     if server_certs.is_empty() {
         bail!("server certificate file contains no certificates");
     }
@@ -466,24 +483,26 @@ fn build_tls_server_config(paths: &TlsPaths) -> Result<rustls::ServerConfig> {
     // The reference server expects a PKCS#8 private key (the format emitted
     // by rcgen and standard TLS tooling).
     let server_key = rustls_pemfile::pkcs8_private_keys(&mut server_key_pem.as_slice())
-        .map_err(|_| anyhow::anyhow!("server private key file is not valid PEM"))?
-        .into_iter()
         .next()
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("server private key file is not valid PEM"))?
+        .map(rustls::pki_types::PrivateKeyDer::from)
         .ok_or_else(|| anyhow::anyhow!("server private key file contains no private key"))?;
 
     let ca_certs = rustls_pemfile::certs(&mut ca_pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|_| anyhow::anyhow!("client CA certificate file is not valid PEM"))?;
     if ca_certs.is_empty() {
         bail!("client CA certificate file contains no certificates");
     }
     let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(&ca_certs);
+    roots.add_parsable_certificates(ca_certs);
 
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .context("client certificate verifier rejected the CA certificates")?;
     rustls::ServerConfig::builder()
-        .with_safe_defaults()
-        .with_client_cert_verifier(Arc::new(rustls::server::AllowAnyAuthenticatedClient::new(
-            roots,
-        )))
-        .with_single_cert(server_certs, rustls::PrivateKey(server_key))
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_certs, server_key)
         .context("invalid server TLS identity material")
 }

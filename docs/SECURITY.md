@@ -501,15 +501,18 @@ pub struct RecoveryMessage {
 ```rust
 pub struct P2PConfig {
     /// Maximum connections per IP address
-    pub max_connections_per_address: usize,  // Default: 10
-    /// Maximum total peer connections
-    pub max_connections: usize,              // Default: 100
+    pub max_connections_per_address: usize,  // Default: 3
+    /// Maximum total peer connections (4 × the minimum of 10)
+    pub max_connections: usize,              // Default: 40
     /// Connection timeout
-    pub handshake_timeout: Duration,         // Default: 10s
-    /// Per-peer memory quota
-    pub per_peer_memory_quota: usize,        // Default: 4MB
+    pub handshake_timeout: Duration,         // Default: 15s
 }
 ```
+
+The values are the `ChannelsConfig` defaults (`neo-p2p/src/p2p/channels_config.rs`).
+A profile that sets `max_connections` or `max_connections_per_address` to `0`,
+or a `min_desired_connections` above `max_connections`, is refused at startup.
+
 
 #### Message Validation
 
@@ -583,7 +586,7 @@ pub struct RateLimitConfig {
 | Resource | Limit | Purpose |
 |----------|-------|---------|
 | Message size | 32 MB | Prevent memory exhaustion |
-| Per-peer memory | 4 MB | Limit per-peer resource usage |
+| Per-peer outbound queue memory | 8 MiB (`RemoteNode::MAX_MEMORY_PER_PEER`), 1024 messages | Limit per-peer resource usage |
 | Max stack size | 2,048 items | VM stack overflow prevention |
 | Max item size | 65,535 bytes | Prevent large object allocation |
 | Max invocation depth | 1,024 | Call stack protection |

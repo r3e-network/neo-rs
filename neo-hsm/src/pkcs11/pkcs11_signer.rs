@@ -400,9 +400,12 @@ impl HsmSigner for Pkcs11Signer {
             let mechanism = Mechanism::Ecdsa;
 
             let digest = Crypto::sha256(data);
-            session
+            // CKM_ECDSA returns an ASN.1 DER signature; Neo uses the 64-byte r || s
+            // form.
+            let der_signature = session
                 .sign(&mechanism, key_handle, &digest)
-                .map_err(|e| HsmError::SigningFailed(e.to_string()))
+                .map_err(|e| HsmError::SigningFailed(e.to_string()))?;
+            crate::der::signature_to_raw(&der_signature)
         })
     }
 

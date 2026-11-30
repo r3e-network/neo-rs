@@ -362,8 +362,8 @@ impl HsmSigner for LedgerSigner {
             &payload,
         )?;
 
-        // Ledger returns DER-encoded signature, convert to raw r||s
-        let raw_sig = self.der_to_raw(&signature)?;
+        // Ledger returns a DER signature; Neo uses the 64-byte r || s form.
+        let raw_sig = crate::der::signature_to_raw(&signature)?;
 
         Ok(raw_sig)
     }
@@ -378,72 +378,5 @@ impl HsmSigner for LedgerSigner {
             Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
-    }
-}
-
-impl LedgerSigner {
-    /// Convert DER-encoded signature to raw r||s format.
-    ///
-    /// All indices are bounds-checked: a malformed (or hostile) device
-    /// response must produce an error, never a panic (R17).
-    fn der_to_raw(&self, der: &[u8]) -> HsmResult<Vec<u8>> {
-        const TRUNCATED: &str = "Truncated DER signature";
-
-        if der.len() < 8 {
-            return Err(HsmError::SigningFailed(TRUNCATED.to_string()));
-        }
-        if der[0] != 0x30 {
-            return Err(HsmError::SigningFailed("Invalid DER signature".to_string()));
-        }
-
-        let byte_at = |index: usize| -> HsmResult<u8> {
-            der.get(index)
-                .copied()
-                .ok_or_else(|| HsmError::SigningFailed(TRUNCATED.to_string()))
-        };
-
-        // Parse r
-        let mut pos = 2; // Skip 0x30 and length
-        if byte_at(pos)? != 0x02 {
-            return Err(HsmError::SigningFailed("Invalid r marker".to_string()));
-        }
-        pos += 1;
-        let r_len = byte_at(pos)? as usize;
-        pos += 1;
-        let r_start = if byte_at(pos)? == 0x00 { pos + 1 } else { pos };
-        let r_end = pos + r_len;
-        if r_end > der.len() || r_start > r_end {
-            return Err(HsmError::SigningFailed(TRUNCATED.to_string()));
-        }
-        let r = &der[r_start..r_end];
-        pos = r_end;
-
-        // Parse s
-        if byte_at(pos)? != 0x02 {
-            return Err(HsmError::SigningFailed("Invalid s marker".to_string()));
-        }
-        pos += 1;
-        let s_len = byte_at(pos)? as usize;
-        pos += 1;
-        let s_start = if byte_at(pos)? == 0x00 { pos + 1 } else { pos };
-        let s_end = pos + s_len;
-        if s_end > der.len() || s_start > s_end {
-            return Err(HsmError::SigningFailed(TRUNCATED.to_string()));
-        }
-        let s = &der[s_start..s_end];
-
-        if r.is_empty() || s.is_empty() {
-            return Err(HsmError::SigningFailed("Empty DER component".to_string()));
-        }
-
-        // Right-align each big-endian component into 32 bytes, truncating
-        // excess high bytes.
-        let mut raw = vec![0u8; 64];
-        let r_src = r.len().saturating_sub(32);
-        raw[32 - (r.len() - r_src)..32].copy_from_slice(&r[r_src..]);
-        let s_src = s.len().saturating_sub(32);
-        raw[64 - (s.len() - s_src)..64].copy_from_slice(&s[s_src..]);
-
-        Ok(raw)
     }
 }

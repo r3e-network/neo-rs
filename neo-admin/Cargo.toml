@@ -17,8 +17,16 @@ description = "Web-based admin console for the Neo N3 node daemon"
 default = []
 
 [dependencies]
-# HTTP surface (same stack as the node health endpoint and RPC server).
+# HTTP surface (same stack as the RPC server): warp builds the routes, hyper
+# serves them. The accept loop is the crate's own (`api::serve_http1`):
+# HTTP/1 only, with a request-head deadline and a connection cap, which
+# `warp::serve` has neither of.
 warp = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower-service = { workspace = true }
+# Request bodies arrive as `bytes::Bytes`.
+bytes = { workspace = true }
 # Only `sync` is required: the console shares the caller's tokio runtime.
 tokio = { workspace = true, features = ["sync"] }
 
@@ -40,6 +48,8 @@ hex.workspace = true
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# `warp::test` drives the routes in-process.
+warp = { workspace = true, features = ["test"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile.workspace = true
 

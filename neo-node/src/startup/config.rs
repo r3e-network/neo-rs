@@ -103,13 +103,16 @@ pub(crate) fn build_state_service_settings(
 ///
 /// This performs comprehensive checks:
 /// - Path existence and directory validation
-/// - Write permissions verification
+/// - Write permissions verification (skipped for a read-only store)
 /// - Backend-specific health checks
-/// - Disk space availability
-pub(crate) fn check_storage_access<T>(
+///
+/// A read-only store is never created and never written to: the check used to
+/// create a missing directory and drop a probe file into the store whatever the
+/// `ReadOnly` setting said.
+pub(crate) fn check_storage_access(
     backend: Option<&str>,
     path: Option<&str>,
-    _config: T,
+    read_only: bool,
 ) -> Result<()> {
     // If no path specified, nothing to check
     let Some(path_str) = path else {
@@ -131,17 +134,21 @@ pub(crate) fn check_storage_access<T>(
         }
 
         // Check write permissions with actual file operation
-        let test_file = path.join(".write_test");
-        if let Err(e) = std::fs::write(&test_file, b"test") {
-            anyhow::bail!("Storage directory is not writable: {path_str} - {e}");
-        }
+        if !read_only {
+            let test_file = path.join(".write_test");
+            if let Err(e) = std::fs::write(&test_file, b"test") {
+                anyhow::bail!("Storage directory is not writable: {path_str} - {e}");
+            }
 
-        // Clean up test file
-        if let Err(e) = std::fs::remove_file(&test_file) {
-            warn!("Failed to remove test file: {e}");
+            // Clean up test file
+            if let Err(e) = std::fs::remove_file(&test_file) {
+                warn!("Failed to remove test file: {e}");
+            }
         }
 
         info!("Storage path validated: {path_str}");
+    } else if read_only {
+        anyhow::bail!("Storage path does not exist: {path_str}");
     } else {
         // Try to create directory with parents
         std::fs::create_dir_all(path)
@@ -181,19 +188,6 @@ pub(crate) fn check_storage_access<T>(
                 warn!("Using memory backend - all data will be lost on restart");
             }
             _ => {}
-        }
-    }
-
-    // Check available disk space (basic check)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            let available = metadata.blocks() * 512; // Approximate
-            if available < 1_000_000_000 {
-                // Less than 1GB
-                warn!("Low disk space available: ~{available} bytes");
-            }
         }
     }
 
@@ -481,12 +475,33 @@ pub(crate) fn validate_node_config(
 
     // Validate bind address
     if let Some(ref bind_addr) = rpc_config.bind_address
-        && bind_addr.starts_with("0.0.0.0")
         && !rpc_hardened
     {
-        warn!(
-            "RPC server binding to all interfaces ({bind_addr}). Consider using 127.0.0.1 \
-             or enable --rpc-hardened for production."
+        // The IPv6 wildcard, with or without the brackets of a socket address.
+        let any_address = matches!(bind_addr.trim(), "0.0.0.0" | "::" | "[::]");
+        if any_address {
+            warn!(
+                "RPC server binding to all interfaces ({bind_addr}). Consider using 127.0.0.1 \
+                 or enable --rpc-hardened for production."
+            );
+        }
+    }
+
+    // Validate P2P limits. The peer supervisor reads a zero limit as "no
+    // limit", which is never what an operator means by one.
+    if config.p2p.max_connections == Some(0) {
+        anyhow::bail!("p2p.max_connections must be greater than 0");
+    }
+    if config.p2p.max_connections_per_address == Some(0) {
+        anyhow::bail!("p2p.max_connections_per_address must be greater than 0");
+    }
+    if let (Some(min), Some(max)) = (
+        config.p2p.min_desired_connections,
+        config.p2p.max_connections,
+    ) && min > max
+    {
+        anyhow::bail!(
+            "p2p.min_desired_connections ({min}) is greater than p2p.max_connections ({max})"
         );
     }
 
@@ -725,6 +740,29 @@ mod tests {
             .expect("written key must be readable")
             .to_value();
         assert_eq!(value, b"t11-value".to_vec());
+    }
+
+    #[test]
+    fn a_read_only_store_is_neither_created_nor_written() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let text = |name: &str| tmp.path().join(name).to_string_lossy().to_string();
+
+        let missing = text("missing");
+        assert!(check_storage_access(None, Some(&missing), true).is_err());
+        assert!(!Path::new(&missing).exists());
+
+        let existing = text("store");
+        std::fs::create_dir(&existing).expect("store directory");
+        check_storage_access(None, Some(&existing), true).expect("read-only check");
+        assert_eq!(std::fs::read_dir(&existing).expect("entries").count(), 0);
+
+        // A writable store is probed, and the probe is removed again.
+        check_storage_access(None, Some(&existing), false).expect("writable check");
+        assert_eq!(std::fs::read_dir(&existing).expect("entries").count(), 0);
+
+        let created = text("created");
+        check_storage_access(None, Some(&created), false).expect("created check");
+        assert!(Path::new(&created).is_dir());
     }
 
     #[test]
