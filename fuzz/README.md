@@ -159,13 +159,14 @@ These inputs are automatically discovered during fuzzing and help guide the fuzz
 
 ## CI Integration
 
-Fuzzing runs automatically in CI:
+Fuzzing does not run on every push: every CI job has to finish within fifteen
+minutes, and a long campaign belongs on a machine that is not billed by the minute.
 
-- **PRs:** Quick 30-second smoke test per target
-- **Nightly:** 5-minute full run per target
-- **Manual:** Configurable duration via workflow dispatch
-
-See `.github/workflows/fuzz.yml` for details.
+- **By hand:** the `Fuzz (libFuzzer smoke)` job of `.github/workflows/ci.yml`
+  (Actions tab, "Run workflow") builds the targets and gives each 30 seconds.
+  MSVC cannot link libFuzzer targets, so this is the only way to run them from
+  Windows.
+- **Linux and macOS:** `scripts/verify-local.sh fuzz` gives each target a minute.
 
 ## Security Considerations
 
@@ -188,7 +189,8 @@ test = false
 doc = false
 ```
 3. Implement the fuzz target using the `fuzz_target!` macro
-4. Add a job to `.github/workflows/fuzz.yml`
+4. Add it to the `fuzz-smoke` job of `.github/workflows/ci.yml` and to the `fuzz` lane
+   of `scripts/verify-local.sh` and `scripts/verify-local.ps1`
 
 ## Resources
 

@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# Runs on the developer's machine the checks that CI does not run any more.
+#
+# CI (.github/workflows/ci.yml) is the quick gate: seven jobs, each finished
+# within fifteen minutes or failed. Everything slower lives here.
+#
+#   scripts/verify-local.sh                 the quick gate, the same commands
+#   scripts/verify-local.sh miri coverage   the named lanes
+#   scripts/verify-local.sh all             every lane this machine can run
+#
+# A lane whose tool this machine lacks is reported as skipped, never as
+# passed. The exit code is 1 when a lane failed.
+#
+#   fmt       rustfmt
+#   clippy    workspace, all targets, warnings are errors
+#   test      workspace tests and doctests (nextest when it is installed)
+#   parity    protocol surface and preset checks against the C# node
+#   deny      licence, ban and source policy (advisories are reported, as in CI)
+#   stable    workspace check with the latest stable toolchain
+#   features  every optional feature set of the node and its crates
+#   runtime   tests behind a feature: state verifier, consensus, RPC server, validator
+#   full      the node with every feature: check and test
+#   backup    checkpoint tests of the storage layer and the in-process drill
+#   miri      the interpreted tests of neo-primitives and neo-json
+#   coverage  line and region coverage of the workspace (target/coverage/lcov.info)
+#   bench     the benchmark regression gate (about ten minutes)
+#   fuzz      a minute of libFuzzer per target (Linux and macOS only)
+#   formal    every Coq model, compiled and kernel-checked (needs coqc)
+#   release   the release build of the node
+
+set -uo pipefail
+
+cd "$(dirname "$0")/.." || exit 1
+
+QUICK=(fmt clippy test parity deny)
+EVERY=(fmt clippy test parity deny stable features runtime full backup miri coverage bench fuzz formal release)
+
+run() {
+  echo "+ $*"
+  env "$@"
+}
+
+# A lane ends with `skip ...` when this machine cannot run it. Every lane runs
+# in a subshell, so that the exit also ends a lane that called `skip` from
+# within a helper.
+skip() {
+  echo "skipped: $*"
+  exit 77
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || skip "$1 is not installed"
+}
+
+python() {
+  if command -v python3 >/dev/null 2>&1; then command python3 "$@"; else command python "$@"; fi
+}
+
+# `tests <arguments of one cargo test>`; the arguments end in --no-fail-fast.
+tests() {
+  if command -v cargo-nextest >/dev/null 2>&1; then
+    run cargo nextest run "$@"
+  else
+    run cargo test "$@"
+  fi
+}
+
+lane_fmt() {
+  run cargo fmt --all --check
+}
+
+lane_clippy() {
+  run CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --profile test --keep-going
+}
+
+lane_test() {
+  tests --workspace --no-fail-fast && run cargo test --workspace --doc
+}
+
+lane_parity() {
+  run python scripts/verify-protocol-consistency.py verify-goldens-online --reference http://seed1.neo.org:10332 &&
+    run python scripts/verify-protocol-presets.py &&
+    run python scripts/verify-native-parity.py &&
+    run python scripts/verify-syscall-parity.py &&
+    run python scripts/verify-opcode-parity.py &&
+    run python scripts/verify-p2p-parity.py
+}
+
+lane_deny() {
+  need cargo-deny
+  run cargo deny check licenses bans sources || return
+  # Soft on purpose, as in CI: four advisories are open on the rustls 0.21
+  # stack of neo-rpc. The list is in the `deny` job of ci.yml.
+  run cargo deny check advisories || echo "advisories are open: see the deny job in .github/workflows/ci.yml"
+}
+
+lane_stable() {
+  rustup run stable cargo --version >/dev/null 2>&1 || skip "the stable toolchain is not installed (rustup toolchain install stable)"
+  run rustup run stable cargo check --locked --workspace --all-targets
+}
+
+lane_features() {
+  local spec
+  for spec in \
+    "neo-node --all-targets --no-default-features --features tee" \
+    "neo-node --all-targets --no-default-features --features tee-sgx" \
+    "neo-node --all-targets --no-default-features --features hsm" \
+    "neo-node --all-targets --no-default-features --features hsm-ledger" \
+    "neo-node --all-targets --no-default-features --features hsm-pkcs11" \
+    "neo-node --all-targets --no-default-features --features full" \
+    "neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11" \
+    "neo-rpc-client --all-targets --no-default-features" \
+    "neo-rpc --all-targets --no-default-features --features server" \
+    "neo-rpc --all-targets --no-default-features --features jsonrpsee-server" \
+    "neo-system --all-targets --no-default-features --features state-verifier" \
+    "neo-system --all-targets --no-default-features --features full" \
+    "neo-storage --all-targets --no-default-features --features rocksdb" \
+    "neo-oracle --all-targets --no-default-features --features neofs-grpc"
+  do
+    # The words of the specification are separate arguments.
+    # shellcheck disable=SC2086
+    run cargo check --locked -p $spec || return
+  done
+}
+
+lane_runtime() {
+  tests -p neo-system --all-targets --features state-verifier --no-fail-fast &&
+    tests -p neo-tests --no-fail-fast &&
+    tests -p neo-rpc-server --all-targets --no-fail-fast &&
+    tests -p neo-validator --all-targets --no-fail-fast
+}
+
+lane_full() {
+  run cargo check --locked -p neo-node --all-targets --features full &&
+    run cargo test --locked -p neo-node --features full --no-fail-fast
+}
+
+lane_backup() {
+  run cargo test -p neo-storage --features rocksdb --lib checkpoint &&
+    run cargo test -p neo-node --features full backup
+}
+
+lane_miri() {
+  rustup run nightly cargo miri --version >/dev/null 2>&1 ||
+    skip "cargo-miri is not installed for nightly (rustup component add miri --toolchain nightly)"
+  # A property test runs 16 cases instead of 256: Miri interprets the program,
+  # and the default ran past its timeout in CI. Under its isolation Miri passes no
+  # environment variable but its own into the interpreted program, so the
+  # proptest switches are named in MIRIFLAGS as well.
+  run PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 PROPTEST_CASES=16 \
+    MIRIFLAGS="-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE -Zmiri-env-forward=PROPTEST_CASES" \
+    rustup run nightly cargo miri test -p neo-primitives -p neo-json
+}
+
+lane_coverage() {
+  need cargo-llvm-cov
+  local target="${CARGO_TARGET_DIR:-target}"
+  mkdir -p "$target/coverage" || return
+  run cargo llvm-cov --workspace --lcov --output-path "$target/coverage/lcov.info"
+}
+
+lane_bench() {
+  # Two passes over the gated subset, so a number has something to be
+  # compared with.
+  run scripts/bench-regression.sh --gate --threshold 20
+}
+
+lane_fuzz() {
+  case "$(uname -s)" in
+    Linux | Darwin) ;;
+    *) skip "libFuzzer targets link on Linux and macOS only: MSVC cannot link them. CI has a smoke run, started by hand" ;;
+  esac
+  need cargo-fuzz
+  (cd fuzz && run cargo fuzz build --release) || return
+  local target
+  for target in fuzz_transaction_parse fuzz_script_parse fuzz_message_parse fuzz_neofs_uri fuzz_range; do
+    (cd fuzz && run cargo fuzz run "$target" --release -- -max_total_time=60 -rss_limit_mb=2560) || return
+  done
+}
+
+lane_formal() {
+  need coqc
+  run python formal/ci/check_coq.py --all --output reports/formal/local
+}
+
+lane_release() {
+  run cargo build --release --locked -p neo-node
+}
+
+failed=()
+skipped=()
+passed=()
+
+run_lane() {
+  local name=$1 start=$SECONDS code
+  echo
+  echo "=== $name"
+  ("lane_$name")
+  code=$?
+  case $code in
+    0) passed+=("$name"); echo "--- $name passed ($((SECONDS - start)) s)" ;;
+    77) skipped+=("$name") ;;
+    *) failed+=("$name"); echo "--- $name FAILED (exit $code, $((SECONDS - start)) s)" ;;
+  esac
+}
+
+if [[ $# -eq 0 ]]; then
+  set -- "${QUICK[@]}"
+  echo "No lane named: the quick gate, as CI runs it. 'all' runs every lane."
+fi
+
+for lane in "$@"; do
+  if [[ "$lane" == all ]]; then
+    for lane in "${EVERY[@]}"; do
+      run_lane "$lane"
+    done
+  elif type "lane_$lane" >/dev/null 2>&1; then
+    run_lane "$lane"
+  else
+    echo "no lane named '$lane'. The lanes are listed at the top of this script." >&2
+    exit 2
+  fi
+done
+
+echo
+echo "passed: ${#passed[@]}  skipped: ${#skipped[@]}  failed: ${#failed[@]}"
+[[ ${#skipped[@]} -eq 0 ]] || echo "skipped: ${skipped[*]}"
+[[ ${#failed[@]} -eq 0 ]] || {
+  echo "failed: ${failed[*]}"
+  exit 1
+}

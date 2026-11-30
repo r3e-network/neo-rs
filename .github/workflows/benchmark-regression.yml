@@ -1,14 +1,11 @@
 name: Benchmark Regression Tests
 
+# Started by hand only (Actions tab, "Run workflow"): two passes over the
+# gated subset cost close to nine runner minutes per push, and a noisy shared
+# runner is a poor place to compare timings anyway. Before a change that may
+# move a number, run the same gate on the machine with
+#   scripts/bench-regression.sh --gate --threshold 20
 on:
-  pull_request:
-    branches:
-      - main
-      - master
-  push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 env:
@@ -19,10 +16,11 @@ jobs:
   benchmark-regression:
     name: Benchmark Regression Check
     runs-on: ubuntu-latest
-    # Two passes over the gated subset: 394 s on ubuntu-latest, 8.8 min for the
-    # whole job including the release build. 45 min leaves room for a cold
-    # cache without letting a hung run burn an hour and a half.
-    timeout-minutes: 45
+    # Two passes over the gated subset: 394 s on ubuntu-latest, close to nine
+    # minutes for the whole job on a warm cargo cache. Fifteen is the cap, so a
+    # cold cache (the release build from nothing) runs out of time: the cache
+    # is saved all the same, and a second start finishes.
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4

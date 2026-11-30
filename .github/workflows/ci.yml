@@ -1,4 +1,11 @@
 name: CI
+
+# The quick gate on every push and pull request: seven Linux jobs, about a
+# quarter of an hour of runner time between them, and none that may run past
+# `timeout-minutes: 15`. The slower checks (feature matrix, feature-gated test
+# lanes, the full-feature node, Miri, coverage, benchmarks) are run on the
+# developer's machine with scripts/verify-local, and fuzzing is started by hand.
+
 'on':
   push:
     branches:
@@ -8,6 +15,7 @@ name: CI
     branches:
     - main
     - master
+  workflow_dispatch:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -36,12 +44,6 @@ jobs:
     timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
@@ -73,9 +75,11 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    # The whole workspace is compiled twice (test profile with debuginfo, then
-    # doctests); a cold cache did not finish building within 15 minutes.
-    timeout-minutes: 60
+    # Fifteen minutes, like every job here. The build takes about five on a
+    # warm cargo cache and more than fifteen on a cold one, so a first run after
+    # the cache expired can run out of time; the cache is then saved all the
+    # same and the next run finishes.
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
     - name: Reclaim runner disk space
@@ -107,176 +111,19 @@ jobs:
       uses: Swatinem/rust-cache@v2
       with:
         shared-key: ci-test
+        cache-on-failure: true
     - name: Build tests
       run: cargo test --workspace --no-run
     - name: Run tests
       run: cargo nextest run --workspace --no-fail-fast
     - name: Run doctests
       run: cargo test --workspace --doc
-  test-runtime:
-    name: Test (runtime feature gate)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
-    - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
-      with:
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
-          libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
-        version: 1.0
-    - uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: "1.100.0"
-    - name: Setup sccache
-      uses: mozilla-actions/sccache-action@v0.0.7
-      continue-on-error: true
-    - name: Enable sccache (best-effort)
-      run: "if sccache --start-server 2>/dev/null && sccache --show-stats 2>/dev/null;\
-        \ then\n  echo \"RUSTC_WRAPPER=sccache\" >> \"$GITHUB_ENV\"\n  echo \"SCCACHE_GHA_ENABLED=true\"\
-        \ >> \"$GITHUB_ENV\"\n  echo \"::notice::sccache enabled\"\nelse\n  echo \"\
-        ::warning::sccache unavailable — falling back to direct compilation\"\nfi\n"
-    - name: Install cargo-nextest
-      uses: taiki-e/install-action@nextest
-    - name: Cache cargo registry & git
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-runtime
-    # Keep runtime and integration surfaces explicit after the neo-core
-    # decomposition. The workspace lane covers defaults; this lane proves the
-    # state-verifier feature and integration packages independently.
-    - name: Run neo-system state-verifier tests
-      run: cargo nextest run -p neo-system --all-targets --features state-verifier --no-fail-fast
-    - name: Run consensus integration tests
-      run: cargo nextest run -p neo-tests --no-fail-fast
-    - name: Run neo-rpc server tests
-      # The tests live in neo-rpc-server; the neo-rpc facade has none of its own.
-      run: cargo nextest run -p neo-rpc-server --all-targets --no-fail-fast
-    - name: Run independent state-validator tests
-      run: cargo nextest run -p neo-validator --all-targets --no-fail-fast
-  fuzz-smoke:
-    name: Fuzz (libFuzzer smoke)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-    - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
-    - name: Install system dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev llvm-dev liblz4-dev librocksdb-dev libssl-dev pkg-config
-    - uses: dtolnay/rust-toolchain@nightly
-    - name: Install cargo-fuzz
-      run: cargo install cargo-fuzz --locked
-    - name: Cache cargo registry & git
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-fuzz
-    # Coverage-guided fuzzing cannot run on windows-gnullvm hosts (no
-    # sanitizer/sancov support), so the bounded smoke lane lives here.
-    # Local Windows verification (uninstrumented) is documented in
-    # outputs/audit-v017-final-report.md §5 E2.
-    - name: Build fuzz targets (optimized + sancov)
-      working-directory: fuzz
-      run: cargo fuzz build --release
-    - name: Fuzz transaction parse (60s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_transaction_parse --release -- -max_total_time=60 -rss_limit_mb=2560
-    - name: Fuzz script parse (60s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_script_parse --release -- -max_total_time=60 -rss_limit_mb=2560
-    - name: Fuzz message parse (60s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_message_parse --release -- -max_total_time=60 -rss_limit_mb=2560
-    - name: Fuzz neofs uri parse (60s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_neofs_uri --release -- -max_total_time=60 -rss_limit_mb=2560
-    - name: Fuzz neofs range parse (60s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_range --release -- -max_total_time=60 -rss_limit_mb=2560
-    - name: Upload crash artifacts
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: fuzz-crash-artifacts
-        path: |
-          fuzz/crash-*
-          fuzz/artifacts/
-        if-no-files-found: ignore
-  windows-msvc:
-    name: Windows MSVC Build
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: "1.100.0"
-    - name: Cache cargo
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-windows-msvc
-    # Default features only, on purpose: `--features full` pulls in
-    # librocksdb-sys, whose C++ build dominates the 30-minute budget of a lane
-    # that only needs to prove the workspace compiles on MSVC. Full-feature
-    # builds are covered by `node-full` on Linux and by local Windows
-    # verification (see outputs/audit-v017-final-report.md section 5).
-    - name: Build neo-node
-      run: cargo build --release --locked -p neo-node
-  node-full:
-    name: Node Full-Feature Build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
-    - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
-      with:
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
-          libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
-        version: 1.0
-    - uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: "1.100.0"
-    - name: Cache cargo registry & git
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-node-full
-    # R21: the full-node feature set (RocksDB provider included) must stay
-    # compilable and tested; the default-feature test job never builds it.
-    - name: Check neo-node with full features
-      run: cargo check --locked -p neo-node --all-targets --features full
-    - name: Test neo-node with full features
-      run: cargo test --locked -p neo-node --features full --no-fail-fast
   stable-forward:
     name: Forward compatibility (latest stable)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
@@ -293,55 +140,6 @@ jobs:
     # so a new stable release that breaks the build shows up before the pin moves.
     - name: Check workspace with latest stable
       run: cargo +stable check --locked --workspace --all-targets
-  features:
-    name: Feature Matrix (${{ matrix.features }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Optional production capabilities and feature interactions must stay
-        # compilable; default-feature CI alone never builds them.
-        features:
-        - "neo-node --all-targets --no-default-features --features tee"
-        - "neo-node --all-targets --no-default-features --features tee-sgx"
-        - "neo-node --all-targets --no-default-features --features hsm"
-        - "neo-node --all-targets --no-default-features --features hsm-ledger"
-        - "neo-node --all-targets --no-default-features --features hsm-pkcs11"
-        - "neo-node --all-targets --no-default-features --features full"
-        - "neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11"
-        - "neo-rpc-client --all-targets --no-default-features"
-        - "neo-rpc --all-targets --no-default-features --features server"
-        - "neo-rpc --all-targets --no-default-features --features jsonrpsee-server"
-        - "neo-system --all-targets --no-default-features --features state-verifier"
-        - "neo-system --all-targets --no-default-features --features full"
-        - "neo-storage --all-targets --no-default-features --features rocksdb"
-        - "neo-oracle --all-targets --no-default-features --features neofs-grpc"
-    steps:
-    - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
-    - name: Cache APT packages
-      uses: awalsh128/cache-apt-pkgs-action@latest
-      with:
-        # libudev-dev: hidapi (hsm-ledger) builds its C sources and needs it.
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
-          libsnappy-dev libssl-dev libudev-dev libzstd-dev pkg-config zlib1g-dev
-        version: 1.0
-    - uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: "1.100.0"
-    - name: Cache cargo registry & git
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-features
-    - name: Check optional feature set
-      run: cargo check --locked -p ${{ matrix.features }}
-
   deny:
     name: Dependency policy
     runs-on: ubuntu-latest
@@ -388,7 +186,7 @@ jobs:
   protocol-consistency-goldens:
     name: Protocol consistency goldens
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
@@ -405,7 +203,7 @@ jobs:
   surface-parity:
     name: Protocol surface parity
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
@@ -431,4 +229,60 @@ jobs:
       with:
         name: surface-parity-reports
         path: reports/
+        if-no-files-found: ignore
+
+  # Started by hand only (Actions tab, "Run workflow"): it builds the workspace
+  # afresh on nightly, so it is not worth runner time on every push. It is the
+  # one lane that stays in CI although it is a smoke test, because MSVC cannot
+  # link libFuzzer targets and a Windows host cannot run it at all.
+  fuzz-smoke:
+    name: Fuzz (libFuzzer smoke)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Reclaim runner disk space
+      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+
+        sudo docker image prune -af || true
+
+        '
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev llvm-dev liblz4-dev librocksdb-dev libssl-dev pkg-config
+    - uses: dtolnay/rust-toolchain@nightly
+    - name: Install cargo-fuzz
+      run: cargo install cargo-fuzz --locked
+    - name: Cache cargo registry & git
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ci-fuzz
+    - name: Build fuzz targets (optimized + sancov)
+      working-directory: fuzz
+      run: cargo fuzz build --release
+    - name: Fuzz transaction parse (30s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_transaction_parse --release -- -max_total_time=30 -rss_limit_mb=2560
+    - name: Fuzz script parse (30s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_script_parse --release -- -max_total_time=30 -rss_limit_mb=2560
+    - name: Fuzz message parse (30s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_message_parse --release -- -max_total_time=30 -rss_limit_mb=2560
+    - name: Fuzz neofs uri parse (30s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_neofs_uri --release -- -max_total_time=30 -rss_limit_mb=2560
+    - name: Fuzz neofs range parse (30s)
+      working-directory: fuzz
+      run: cargo fuzz run fuzz_range --release -- -max_total_time=30 -rss_limit_mb=2560
+    - name: Upload crash artifacts
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-crash-artifacts
+        path: |
+          fuzz/crash-*
+          fuzz/artifacts/
         if-no-files-found: ignore

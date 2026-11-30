@@ -1,17 +1,14 @@
 name: Coq evidence
+# By hand only. The same checks run on every change under formal/ in
+# formal-verification.yml, so a pull request should not pay for them twice.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'formal/**'
-      - 'neo-vm/src/runtime/rw_set_tracker.rs'
-      - 'neo-vm/tests/rw_set_refinement_tests.rs'
-      - '.github/workflows/coq-evidence.yml'
 permissions:
   contents: read
 jobs:
   verified-subset:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Coq 8.18 toolchain
@@ -25,6 +22,7 @@ jobs:
           path: reports/formal/ci-verified
   legacy-inventory:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Coq toolchain

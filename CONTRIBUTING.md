@@ -262,7 +262,20 @@ cargo test -- --nocapture
 
 # Integration tests
 cargo test --workspace --test integration_test_name
+
+# Everything CI checks on a push, then the lanes CI does not run any more
+scripts/verify-local.ps1            # PowerShell
+scripts/verify-local.sh             # bash
+scripts/verify-local.ps1 miri coverage features
+scripts/verify-local.sh all
 ```
+
+Every CI job has to finish within fifteen minutes, so CI runs the quick checks only:
+format, clippy, the workspace tests, the check with the latest stable toolchain, the
+dependency policy and the protocol parity checks. The feature matrix, the tests behind
+a feature, Miri, coverage, the benchmark gate and fuzzing run on the machine that
+made the change with `scripts/verify-local` (the lanes are listed at the top of the
+script). Run the lanes your change touches before you push.
 
 ### Test Categories
 
@@ -278,8 +291,7 @@ cargo test --workspace --test integration_test_name
    - Located in `tests/protocol_vectors/`
    - Validate serialization, gas costs, execution results
 
-4. **Compatibility Tests**: Run in CI
-   - `.github/workflows/compatibility-v3101.yml`
+4. **Compatibility Tests**: Started by hand (`workflow_dispatch` of `.github/workflows/compatibility-v3101.yml`)
    - Compare behavior against live C# nodes
 
 ### Writing Tests
@@ -500,16 +512,22 @@ Helpful scripts in `scripts/`:
 - `backup-rocksdb.sh` - Consistent storage backup of a running node (RocksDB checkpoint via the admin console)
 - `restore-backup.sh` - Put a storage backup back in place
 - `mainnet-full-validation.sh` - Full MainNet validation
+- `verify-local.ps1`, `verify-local.sh` - The checks that CI does not run: feature matrix, feature-gated tests, Miri, coverage, benchmarks, fuzzing
 
 ### CI Workflows
 
-Located in `.github/workflows/`:
+Located in `.github/workflows/`. Every job is failed when it runs past fifteen minutes,
+so a push or a pull request runs the quick gate only; the slower lanes are run with
+`scripts/verify-local` before pushing.
 
-- `ci.yml` - Main CI pipeline (formatting, linting, tests)
-- `compatibility-v3101.yml` - Protocol compliance checks
-- `fuzz.yml` - Fuzzing tests
-- `formal-verification.yml` - Formal verification
-- `backup-drill.yml` - Storage checkpoint tests and an end-to-end backup / restore drill
+- `ci.yml` - Format, clippy, tests, stable-toolchain check, dependency policy, protocol goldens and surface parity on every push. By hand (`workflow_dispatch`): the libFuzzer smoke
+- `formal-verification.yml` - Coq and TLC, on changes under `formal/`
+- `backup-drill.yml` - Storage checkpoint tests and an end-to-end backup / restore drill, on changes to the backup code
+- `benchmark-regression.yml` - The benchmark gate, by hand
+- `coq-evidence.yml` - Coq evidence reports, by hand
+- `compatibility-v3101.yml` - Protocol compliance checks, by hand
+- `mainnet-validation.yml` - State-root differential against C# on a self-hosted runner, by hand
+- `release.yml` - The `v*` tag build that publishes the image
 
 ### Key Concepts
 

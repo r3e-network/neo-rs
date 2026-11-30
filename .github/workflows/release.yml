@@ -14,6 +14,10 @@ env:
 jobs:
   docker-release:
     runs-on: ubuntu-latest
+    # The one job that may run past fifteen minutes, and only on a tag: a cold
+    # fat-LTO build of the whole workspace does not fit the cap, and a release
+    # that is cut short publishes nothing.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write

@@ -945,7 +945,7 @@ sudo systemctl start neo-node
 trusting the backup; `--store name=path` places a single store.
 `.github/workflows/backup-drill.yml` runs the whole path (online backup, restore,
 node boot on the restored stores, offline backup) on every change to the backup
-code and once a week.
+code.
 
 #### Rolling Back
 

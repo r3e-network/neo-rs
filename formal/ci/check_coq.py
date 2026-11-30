@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Compile independent Coq models in isolation and retain complete evidence."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -33,8 +35,10 @@ def main():
                              capture_output=True, text=True).stdout
     sources = sorted((root / "formal/coqlib").glob("*.v")) if args.all else [
         root / "formal/coqlib/rw_set_minimal.v"]
-    results = []
-    for source in sources:
+
+    def check(source):
+        # Every model is compiled in a directory of its own, so the models do
+        # not depend on each other and can be checked side by side.
         text = source.read_text(encoding="utf-8")
         # Inventory aid only; compilation and kernel checks are separate gates.
         stripped = re.sub(r"\(\*.*?\*\)", "", text, flags=re.S)
@@ -56,8 +60,16 @@ def main():
                "compile_exit": compiled, "kernel_exit": checked,
                "admission_or_assumption_markers": admissions,
                "command": command}
-        results.append(row)
-        print(source.name, "compile", compiled, "kernel", checked, "assumption markers", admissions, flush=True)
+        return row, " ".join(str(part) for part in (
+            source.name, "compile", compiled, "kernel", checked, "assumption markers", admissions))
+
+    # As many at a time as there are processors: one after the other, the
+    # models took close to a quarter of an hour on the CI runner.
+    results = []
+    with ThreadPoolExecutor(max_workers=max(1, min(len(sources), os.cpu_count() or 1))) as pool:
+        for row, line in pool.map(check, sources):
+            results.append(row)
+            print(line, flush=True)
     (output / "summary.json").write_text(json.dumps({"toolchain": version,
         "mode": "legacy-inventory" if args.all else "verified-subset", "results": results}, indent=2), encoding="utf-8")
     return 0 if all(r["compile_exit"] == 0 and r["kernel_exit"] == 0 and

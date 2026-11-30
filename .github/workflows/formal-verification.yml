@@ -14,11 +14,23 @@ name: Formal Verification (fail-closed)
 # the previous placeholder job only echoed success.
 # NOTE: the checked-in model is a bounded quorum abstraction (single height,
 # single view, honest votes globally visible), not the full Neo dBFT protocol.
+#
+# Started when the formal assets change and by hand, not on every push: the
+# tools (Coq, TLC) are not part of a Rust developer's machine, so this is one
+# of the lanes that cannot move to scripts/verify-local. Every job is capped at
+# fifteen minutes.
 on:
   push:
     branches: [main]
+    paths:
+      - 'formal/**'
+      - '.github/workflows/formal-verification.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'formal/**'
+      - '.github/workflows/formal-verification.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 
@@ -48,7 +60,10 @@ jobs:
   # ------------------------------------------------------------------
   coq-full:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The 34 models took close to a quarter of an hour when they were checked
+    # one after the other; check_coq.py now checks as many at a time as the
+    # runner has processors.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -78,7 +93,7 @@ jobs:
   # ------------------------------------------------------------------
   tlc-bounded:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       TLA2TOOLS_JAR: ${{ github.workspace }}/.tools/tla2tools.jar
       TLC_WORKERS: '2'
@@ -127,6 +142,7 @@ jobs:
   # ------------------------------------------------------------------
   verification-gate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [coq-full, tlc-bounded]
     if: always()
     steps:

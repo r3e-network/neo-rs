@@ -40,9 +40,8 @@ name: Backup drill
       - 'scripts/restore-backup.sh'
       - 'deployment/mainnet/scripts/backup.sh'
       - '.github/workflows/backup-drill.yml'
-  schedule:
-    # Weekly, so a backup still restores when the surrounding code moved on.
-    - cron: '17 5 * * 1'
+  # No weekly schedule: the drill runs when the backup code changes and by hand
+  # (scripts/verify-local.ps1 backup runs the same steps on a Linux machine).
   workflow_dispatch:
 
 concurrency:
@@ -61,7 +60,8 @@ jobs:
   drill:
     name: Backup and restore drill
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # About five minutes on a warm cargo cache; fifteen is the cap.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Reclaim runner disk space

@@ -10,12 +10,17 @@ The benchmark regression system tracks performance over time and automatically d
 
 ### 1. GitHub Actions Workflow (`.github/workflows/benchmark-regression.yml`)
 
-Automated CI pipeline that:
-- Runs on pull requests and pushes to main/master
-- Compares PR benchmarks against main branch baseline
-- Posts results as PR comments
-- Fails CI if regressions exceed threshold (default: 10%)
-- Updates baseline on main branch merges
+Started by hand (Actions tab, "Run workflow"), not on every push: CI has a fifteen-minute
+limit per job, and the two passes over the gated subset take close to nine minutes on a
+shared runner. The workflow:
+- Builds the workspace and takes a baseline in the same job (a baseline from another
+  run would turn machine variance into regressions)
+- Runs the gated benchmarks a second time and compares the two
+- Fails if a benchmark got slower than the threshold (20%)
+- Uploads the report and the Criterion data as an artifact
+
+To check a change before pushing, run the same gate on the machine with
+`scripts/verify-local.sh bench` (`scripts/verify-local.ps1 bench` needs bash).
 
 ### 2. Benchmark Runner Script (`scripts/bench-regression.sh`)
 
