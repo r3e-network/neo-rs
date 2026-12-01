@@ -1418,3 +1418,40 @@ async fn store_session_enforces_per_client_quota() {
         .store_session_for_client(new_session(), Some("10.0.0.2"))
         .expect("quota is per client");
 }
+
+#[test]
+fn notification_state_is_the_json_of_one_array_stack_item() {
+    let sender = [0x11u8; 20];
+    let notification = neo_vm::NotifyEventArgs::new_with_optional_container(
+        None,
+        UInt160::zero(),
+        "Transfer".to_string(),
+        vec![
+            neo_vm::StackItem::from_byte_string(sender.to_vec()),
+            neo_vm::StackItem::from_int(5u8),
+        ],
+    );
+
+    let mut budget = super::helpers::DEFAULT_RESPONSE_BUDGET_BYTES;
+    let json = super::helpers::notification_to_json(&notification, None, &mut budget)
+        .expect("notification");
+
+    // The canonical wire form every node emits and every client model reads.
+    assert_eq!(json["state"]["type"], "Array");
+    assert_eq!(json["state"]["value"][0]["type"], "ByteString");
+    assert_eq!(json["state"]["value"][1]["value"], "5");
+    assert_eq!(json["eventname"], "Transfer");
+
+    // The node's own client model decodes it.
+    let token = neo_json::JToken::parse(&json.to_string(), 128).expect("token");
+    let parsed = neo_rpc_client::models::RpcNotifyEventArgs::from_json(
+        token.as_object().expect("object"),
+        &ProtocolSettings::default_settings(),
+    )
+    .expect("the node's client model reads the node's own notification");
+    assert_eq!(parsed.event_name, "Transfer");
+
+    // The Array wrapper is part of the response and is charged like its items.
+    let mut budget = 0;
+    assert!(super::helpers::notification_to_json(&notification, None, &mut budget).is_err());
+}

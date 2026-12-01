@@ -248,6 +248,9 @@ fn stack_item_error(message: impl Into<String>) -> RpcException {
     RpcException::new(INVALID_OPERATION_CODE, message.into())
 }
 
+/// Serializes a notification the way every node does: `state` is the JSON of
+/// one `Array` stack item (`{"type":"Array","value":[...]}`), not a bare
+/// array, so the node's own client model and other nodes' clients read it.
 pub(super) fn notification_to_json(
     notification: &NotifyEventArgs,
     mut session: Option<&mut Session>,
@@ -261,6 +264,8 @@ pub(super) fn notification_to_json(
             remaining_budget,
         )?);
     }
+    let state = json!({ "type": "Array", "value": state });
+    charge_response_budget(&state, remaining_budget)?;
     Ok(json!({
         "eventname": notification.event_name,
         "contract": notification.script_hash.to_string(),
