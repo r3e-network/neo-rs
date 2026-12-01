@@ -102,8 +102,11 @@ pub struct Execution {
     /// VM state
     pub vm_state: VmState,
 
-    /// Gas consumed
-    pub gas_consumed: i64,
+    /// Gas consumed.
+    ///
+    /// Kept as the exact wire text: a C# node reports a decimal such as
+    /// `"0.0984060"` and the Rust node reports integer units.
+    pub gas_consumed: String,
 
     /// Exception message if any
     pub exception_message: Option<String>,
@@ -153,7 +156,7 @@ impl Execution {
             JToken::String(trigger_type_to_string(self.trigger)),
         );
         insert_vm_state_field(&mut json, "vmstate", self.vm_state);
-        insert_gas_consumed_field(&mut json, self.gas_consumed);
+        insert_gas_consumed_field(&mut json, &self.gas_consumed);
         insert_optional_string(&mut json, "exception", self.exception_message.as_deref());
         json.insert(
             "stack".to_string(),
@@ -327,10 +330,36 @@ mod tests {
         let exec = &parsed.executions[0];
         assert_eq!(exec.trigger, TriggerType::ON_PERSIST);
         assert_eq!(exec.vm_state, VmState::Halt);
-        assert_eq!(exec.gas_consumed, 1);
+        assert_eq!(exec.gas_consumed, "1");
         assert_eq!(exec.stack.len(), 1);
         assert_eq!(exec.notifications.len(), 1);
         assert_eq!(exec.notifications[0].event_name, "TestEvent");
+    }
+
+    #[test]
+    fn application_log_keeps_a_decimal_gas_report() {
+        let mut execution = JObject::new();
+        execution.insert(
+            "trigger".to_string(),
+            JToken::String("Application".to_string()),
+        );
+        execution.insert("vmstate".to_string(), JToken::String("HALT".to_string()));
+        execution.insert(
+            "gasconsumed".to_string(),
+            JToken::String("0.0984060".to_string()),
+        );
+
+        let mut root = JObject::new();
+        let mut executions = JArray::new();
+        executions.add(Some(JToken::Object(execution)));
+        root.insert("executions".to_string(), JToken::Array(executions));
+
+        // An integer field used to refuse the execution, which the lossy array
+        // parser then dropped from the log.
+        let parsed =
+            RpcApplicationLog::from_json(&root, &ProtocolSettings::default_settings()).unwrap();
+        assert_eq!(parsed.executions.len(), 1);
+        assert_eq!(parsed.executions[0].gas_consumed, "0.0984060");
     }
 
     #[test]

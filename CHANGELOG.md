@@ -5,6 +5,7 @@
 ### Changed
 - `neo-rpc-client` models follow the C# wire form they were missing. `RpcInvokeResult` carries `notifications` and `diagnostics` (call tree and storage changes) and keeps `gasconsumed` as the text the node sent: a C# node reports a decimal such as `0.0984060`, which the `i64` field truncated, and `to_json` now emits the `session` id it used to drop. `system_fee()` returns the integer fee for an unsigned transaction and rejects a decimal report instead of truncating it. `RpcVersion` reads the `wsport` and `rpc` settings (the node's own `getversion` sends `rpc`). `RpcValidator` reads `active` and only writes it when set, because older nodes omit it. `RpcUnclaimedGas` keeps `unclaimed` as the decimal text for the same reason.
 - `neo-rpc-client` gains the `RpcStateHeight` (`getstateheight`) and `RpcNetworkFee` (`calculatenetworkfee`) models, `VmState`, `TriggerType` and the invocation / application-log models derive `Hash`, and `RpcUnclaimedGas` derives `Default`, `PartialEq`, `Eq` and `Hash`. The node's RPC client is the source of these wire types for the Rust SDK, which no longer keeps copies.
+- `Execution.gas_consumed` in an application log is the exact `gasconsumed` text instead of `i64`. A C# node reports a decimal such as `0.0984060`; the integer field refused the execution and the log silently lost it.
 
 ## [0.23.0] - 2026-11-30
 

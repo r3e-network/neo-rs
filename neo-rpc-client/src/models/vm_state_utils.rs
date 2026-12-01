@@ -27,14 +27,17 @@ pub(super) fn insert_vm_state_field(json: &mut JObject, field: &str, state: VmSt
     json.insert(field.to_string(), JToken::String(vm_state_to_string(state)));
 }
 
-pub(super) fn parse_gas_consumed_field(json: &JObject) -> Result<i64, String> {
-    let value = required_string(json, "gasconsumed")?;
-    value
-        .parse::<i64>()
-        .map_err(|_| format!("Invalid gas consumed value: {value}"))
+/// Reads `gasconsumed` as the exact wire text: a C# node reports a decimal
+/// such as `"0.0984060"` and the Rust node reports integer units.
+pub(super) fn parse_gas_consumed_field(json: &JObject) -> Result<String, String> {
+    match json.get("gasconsumed") {
+        Some(JToken::String(text)) => Ok(text.clone()),
+        Some(JToken::Number(number)) => Ok(number.to_string()),
+        _ => Err("Missing or invalid 'gasconsumed' field".to_string()),
+    }
 }
 
-pub(super) fn insert_gas_consumed_field(json: &mut JObject, gas_consumed: i64) {
+pub(super) fn insert_gas_consumed_field(json: &mut JObject, gas_consumed: &str) {
     json.insert(
         "gasconsumed".to_string(),
         JToken::String(gas_consumed.to_string()),
@@ -94,10 +97,10 @@ mod tests {
         let mut json = JObject::new();
         json.insert("gasconsumed".to_string(), JToken::String("-7".to_string()));
 
-        assert_eq!(parse_gas_consumed_field(&json), Ok(-7));
+        assert_eq!(parse_gas_consumed_field(&json), Ok("-7".to_string()));
 
         let mut output = JObject::new();
-        insert_gas_consumed_field(&mut output, 42);
+        insert_gas_consumed_field(&mut output, "42");
         assert_eq!(
             output
                 .get("gasconsumed")
@@ -106,10 +109,17 @@ mod tests {
             Some("42")
         );
 
-        json.insert("gasconsumed".to_string(), JToken::String("bad".to_string()));
+        // A decimal report is kept as text instead of being refused.
+        json.insert(
+            "gasconsumed".to_string(),
+            JToken::String("0.0984060".to_string()),
+        );
+        assert_eq!(parse_gas_consumed_field(&json), Ok("0.0984060".to_string()));
+
+        json.insert("gasconsumed".to_string(), JToken::Boolean(true));
         assert_eq!(
             parse_gas_consumed_field(&json).expect_err("invalid gas consumed"),
-            "Invalid gas consumed value: bad"
+            "Missing or invalid 'gasconsumed' field"
         );
 
         let missing = JObject::new();
