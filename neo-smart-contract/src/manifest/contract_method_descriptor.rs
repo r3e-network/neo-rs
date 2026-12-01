@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// Represents a method in a smart contract ABI (matches C# ContractMethodDescriptor)
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContractMethodDescriptor {
     /// The name of the method
     pub name: String,

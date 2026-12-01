@@ -16,7 +16,7 @@ use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 
 /// Represents a set of mutually trusted contracts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContractGroup {
     /// The public key of the group.
     pub pub_key: ECPoint,

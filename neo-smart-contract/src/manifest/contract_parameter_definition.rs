@@ -8,7 +8,7 @@ use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 
 /// Represents a parameter of an event or method in ABI (matches C# ContractParameterDefinition)
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContractParameterDefinition {
     /// The name of the parameter
     pub name: String,

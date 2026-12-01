@@ -8,6 +8,7 @@ use neo_vm::StackItem;
 use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 /// Represents the ABI of a smart contract (matches C# ContractAbi)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -20,6 +21,16 @@ pub struct ContractAbi {
 
     #[serde(skip)]
     method_dictionary: Option<HashMap<(String, i32), usize>>,
+}
+
+// Hashing skips `method_dictionary`: it is a memoization cache derived from
+// `methods`, and std `HashMap` itself is not `Hash`. The remaining fields
+// fully determine the ABI's identity.
+impl Hash for ContractAbi {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.methods.hash(state);
+        self.events.hash(state);
+    }
 }
 
 impl ContractAbi {

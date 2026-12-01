@@ -15,7 +15,7 @@ use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 
 /// Represents a permission that a contract requires.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContractPermission {
     /// The contract or group that this permission applies to.
     pub contract: ContractPermissionDescriptor,

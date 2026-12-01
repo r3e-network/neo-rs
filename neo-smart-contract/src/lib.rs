@@ -46,7 +46,9 @@ pub use helper::Helper;
 pub use iterators::StorageIterator;
 pub use key_builder::KeyBuilder;
 pub use manifest::{
-    ContractAbi, ContractEventDescriptor, ContractManifest, ContractMethodDescriptor,
+    ContractAbi, ContractEventDescriptor, ContractGroup, ContractManifest,
+    ContractMethodDescriptor, ContractParameterDefinition, ContractPermission,
+    ContractPermissionDescriptor, WildCardContainer,
 };
 pub use method_token::MethodToken;
 pub use storage_item::StorageItemExt;

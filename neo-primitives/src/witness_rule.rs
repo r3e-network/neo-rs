@@ -32,7 +32,7 @@ pub const ECPOINT_COMPRESSED_SIZE: usize = 33;
 pub const ECPOINT_UNCOMPRESSED_SIZE: usize = 65;
 
 /// Represents a witness condition (matches C# `WitnessCondition` exactly).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WitnessCondition {
     /// Boolean condition with a fixed value.
     Boolean {
@@ -80,7 +80,7 @@ pub enum WitnessCondition {
 
 /// The rule used to describe the scope of the witness (matches C#
 /// `WitnessRule` exactly).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WitnessRule {
     /// Indicates the action to be taken if the current context meets with the rule.
     pub action: WitnessRuleAction,

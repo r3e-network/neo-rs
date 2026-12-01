@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Describes what contract or group a permission applies to (matches C# ContractPermissionDescriptor)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContractPermissionDescriptor {
     /// Wildcard - permission applies to any contract
     Wildcard,

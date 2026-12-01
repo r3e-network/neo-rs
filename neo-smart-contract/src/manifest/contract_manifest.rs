@@ -20,6 +20,7 @@ use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{self, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 /// Maximum length of a contract manifest in bytes.
 pub const MAX_MANIFEST_LENGTH: usize = u16::MAX as usize;
@@ -73,6 +74,20 @@ pub struct ContractManifest {
     /// Additional metadata.
     #[serde(default)]
     pub extra: Option<Value>,
+}
+
+// Hashing excludes `features` and `extra`: they hold arbitrary JSON values
+// (`serde_json::Value` is not `Hash`). Every other field participates so that
+// manifests stay usable in hash-based collections (SDK parity).
+impl Hash for ContractManifest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.groups.hash(state);
+        self.supported_standards.hash(state);
+        self.abi.hash(state);
+        self.permissions.hash(state);
+        self.trusts.hash(state);
+    }
 }
 
 impl ContractManifest {

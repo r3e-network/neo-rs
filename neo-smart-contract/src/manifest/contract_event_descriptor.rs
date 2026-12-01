@@ -12,7 +12,7 @@ use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 
 /// Represents an event in a smart contract ABI (matches C# ContractEventDescriptor)
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContractEventDescriptor {
     /// The name of the event
     pub name: String,
