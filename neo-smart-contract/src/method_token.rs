@@ -23,7 +23,7 @@ const MAX_METHOD_NAME_LENGTH: usize = 32;
 
 /// Represents the methods that a contract will call statically (matches C#
 /// `MethodToken`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodToken {
     /// The hash of the contract to be called.
     pub hash: UInt160,
@@ -143,6 +143,105 @@ impl MethodToken {
             "callflags": self.call_flags.bits(),
         })
     }
+
+    /// Parses the JSON representation produced by [`Self::to_json`].
+    ///
+    /// Mirrors the C# JSON.NET mapping (`NefFile.FromJson` reads tokens
+    /// through `ToObject<MethodToken>`), which applies no method-name or
+    /// `CallFlags` validation on read: the hash is the "0x"-prefixed display
+    /// hex, `paramcount` accepts a number or a numeric string, and
+    /// `callflags` accepts the raw bit value (number or numeric string) as
+    /// well as the flag names joined by `", "` for RPC-client style output.
+    pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
+        let hash = json["hash"]
+            .as_str()
+            .and_then(|text| UInt160::parse(text).ok())
+            .ok_or_else(|| "Missing or invalid 'hash' field".to_string())?;
+        let method = json["method"]
+            .as_str()
+            .ok_or_else(|| "Missing or invalid 'method' field".to_string())?
+            .to_string();
+        let parameters_count = parse_u16_json(&json["paramcount"])?;
+        let has_return_value = json["hasreturnvalue"]
+            .as_bool()
+            .ok_or_else(|| "Missing or invalid 'hasreturnvalue' field".to_string())?;
+        let call_flags = parse_call_flags_json(&json["callflags"])?;
+
+        Ok(Self {
+            hash,
+            method,
+            parameters_count,
+            has_return_value,
+            call_flags,
+        })
+    }
+}
+
+/// Parses a JSON number or numeric string as a `u16` field.
+fn parse_u16_json(value: &serde_json::Value) -> Result<u16, String> {
+    if let Some(number) = value.as_f64() {
+        if number < 0.0 || number > f64::from(u16::MAX) || number.fract() != 0.0 {
+            return Err("Invalid 'paramcount' field".to_string());
+        }
+        return Ok(number as u16);
+    }
+    if let Some(text) = value.as_str() {
+        return text
+            .parse::<u16>()
+            .map_err(|_| "Invalid 'paramcount' field".to_string());
+    }
+    Err("Missing 'paramcount' field".to_string())
+}
+
+/// Parses `callflags` as a bit value (number or numeric string) or as the
+/// `", "`-joined flag names (JSON.NET enum round-trip).
+fn parse_call_flags_json(value: &serde_json::Value) -> Result<CallFlags, String> {
+    if let Some(number) = value.as_f64() {
+        if number < 0.0 || number > f64::from(u8::MAX) || number.fract() != 0.0 {
+            return Err("Invalid 'callflags' field".to_string());
+        }
+        return CallFlags::from_bits(number as u8)
+            .ok_or_else(|| format!("Invalid CallFlags value: {}", number as u8));
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(bits) = text.parse::<u8>() {
+            return CallFlags::from_bits(bits)
+                .ok_or_else(|| format!("Invalid CallFlags value: {bits}"));
+        }
+        return parse_call_flags_names(text);
+    }
+    Err("Missing 'callflags' field".to_string())
+}
+
+/// Parses flag names accepted by JSON.NET enum round-trips
+/// (case-insensitive, `|`/`,`/whitespace separators, underscores ignored).
+fn parse_call_flags_names(value: &str) -> Result<CallFlags, String> {
+    let mut result = CallFlags::empty();
+    let mut matched = false;
+    for part in value
+        .replace('_', "")
+        .split(|c: char| c == '|' || c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+    {
+        matched = true;
+        let flag = match part.to_ascii_uppercase().as_str() {
+            "NONE" => CallFlags::empty(),
+            "READSTATES" => CallFlags::READ_STATES,
+            "WRITESTATES" => CallFlags::WRITE_STATES,
+            "ALLOWCALL" => CallFlags::ALLOW_CALL,
+            "ALLOWNOTIFY" => CallFlags::ALLOW_NOTIFY,
+            "STATES" => CallFlags::STATES,
+            "READONLY" => CallFlags::READ_ONLY,
+            "ALL" => CallFlags::ALL,
+            _other => return Err(format!("Invalid call flags: {value}")),
+        };
+        result |= flag;
+    }
+    if matched {
+        Ok(result)
+    } else {
+        Err(format!("Invalid call flags: {value}"))
+    }
 }
 
 #[cfg(test)]
@@ -212,5 +311,76 @@ mod tests {
         let bytes = writer.into_bytes();
         let mut reader = MemoryReader::new(&bytes);
         assert!(<MethodToken as Serializable>::deserialize(&mut reader).is_err());
+    }
+
+    #[test]
+    fn json_round_trips_the_wire_form() {
+        let token = token("transfer");
+        let json = token.to_json();
+        assert_eq!(json["hash"], token.hash.to_string());
+        assert_eq!(json["callflags"], CallFlags::ALL.bits());
+
+        let parsed = MethodToken::from_json(&json).unwrap();
+        assert_eq!(parsed, token);
+    }
+
+    #[test]
+    fn from_json_accepts_string_fields_and_named_flags() {
+        // RPC-client style output: numeric strings and named flag strings.
+        let json = serde_json::json!({
+            "hash": "0x0bf916d727c75f2e51e1ab2c476304513da59701",
+            "method": "balanceOf",
+            "paramcount": "2",
+            "hasreturnvalue": true,
+            "callflags": "ReadOnly",
+        });
+        let parsed = MethodToken::from_json(&json).unwrap();
+        assert_eq!(parsed.parameters_count, 2);
+        assert_eq!(parsed.call_flags, CallFlags::READ_ONLY);
+        assert_eq!(
+            parsed.hash.to_string(),
+            "0x0bf916d727c75f2e51e1ab2c476304513da59701"
+        );
+    }
+
+    #[test]
+    fn from_json_accepts_combined_flag_names() {
+        let json = serde_json::json!({
+            "hash": UInt160::zero().to_string(),
+            "method": "transfer",
+            "paramcount": 1,
+            "hasreturnvalue": false,
+            "callflags": "ReadStates, AllowNotify",
+        });
+        let parsed = MethodToken::from_json(&json).unwrap();
+        assert_eq!(
+            parsed.call_flags,
+            CallFlags::READ_STATES | CallFlags::ALLOW_NOTIFY
+        );
+    }
+
+    #[test]
+    fn from_json_rejects_malformed_fields() {
+        let valid = token("transfer").to_json();
+
+        let mut bad_hash = valid.clone();
+        bad_hash["hash"] = "0xnothex".into();
+        assert!(MethodToken::from_json(&bad_hash).is_err());
+
+        let mut no_method = valid.clone();
+        no_method["method"] = serde_json::Value::Null;
+        assert!(MethodToken::from_json(&no_method).is_err());
+
+        let mut bad_paramcount = valid.clone();
+        bad_paramcount["paramcount"] = 70000.into();
+        assert!(MethodToken::from_json(&bad_paramcount).is_err());
+
+        let mut no_has_return = valid.clone();
+        no_has_return["hasreturnvalue"] = serde_json::Value::Null;
+        assert!(MethodToken::from_json(&no_has_return).is_err());
+
+        let mut bad_flags = valid.clone();
+        bad_flags["callflags"] = "Nonsense".into();
+        assert!(MethodToken::from_json(&bad_flags).is_err());
     }
 }
