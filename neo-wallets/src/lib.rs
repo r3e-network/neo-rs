@@ -51,7 +51,10 @@ pub use helper::{AccountScriptResolver, Base58CheckDecode, Helper, emit_transfer
 pub use key_pair::KeyPair;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};
 pub use nep2::ScryptParameters;
-pub use nep6::{Nep6Account, Nep6Wallet, Nep6WalletFactory};
+pub use nep6::{
+    Nep6Account, Nep6AccountFile, Nep6ContractFile, Nep6ContractParameterFile, Nep6Wallet,
+    Nep6WalletFactory, Nep6WalletFile,
+};
 pub use transfer_output::TransferOutput;
 pub use wallet::{Version, Wallet, WalletError, WalletFactory, WalletManager, WalletResult};
 pub use wallet_provider::WalletProvider;

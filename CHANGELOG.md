@@ -8,11 +8,17 @@
 - `Execution.gas_consumed` in an application log is the exact `gasconsumed` text instead of `i64`. A C# node reports a decimal such as `0.0984060`; the integer field refused the execution and the log silently lost it.
 - `invokescript` and `invokefunction` send a notification's `state` as the JSON of one `Array` stack item (`{"type":"Array","value":[...]}`), the form every node emits and the one the node's own RPC client model reads. The server sent a bare array, so its own `RpcNotifyEventArgs` parser and other nodes' clients dropped every notification of an invocation.
 
+- `neo-wallets` owns the NEP-6 document. `Nep6WalletFile`, `Nep6AccountFile`, `Nep6ContractFile` and `Nep6ContractParameterFile` are public, and `Nep6Wallet::from_json` (C# `FromJson`: no path, locked, no password) and `Nep6Wallet::to_json` convert between the document and a live wallet. A NEP-6 file whose account entry has no `lock` field loads (NEP-6 defines the default as `false`); it used to fail as malformed.
+- **Breaking**: a contract parameter `type` that is not a NEP-6 name is now an error when a wallet file is read. It used to be read as `Any`, which changed the contract's signature without telling anyone.
+
 ### Removed
 
 - **Breaking**: the default host hooks on `neo-vm`'s `ExecutionEngine` (`current_script_hash`, `get_script_container`, `get_script_container_hash`, `get_trigger_type`, `emit_runtime_log_event`, `add_execution_log`, `get_transaction_hash`, `get_current_block_hash`, `get_storage_item`). They returned made-up values for a run without an attached `ApplicationEngine`: a trigger type of `0x40`, a script-container hash of 32 zero bytes, and no-ops for the log hooks. Nothing in the node or the Rust SDK called them, and `ApplicationEngine` defines its own real versions.
 
 ### Fixed
+
+- `Nep6Wallet::from_file` opens a wallet with the password check of `Wallet::unlock`: a key that cannot be decrypted with the file's scrypt settings now returns that error instead of a generic `InvalidPassword`.
+- An account with `lock: true` in its NEP-6 file keeps its key locked when the wallet is unlocked with the password, and the flag is written back on save. The node used to ignore the flag and hand out the key.
 
 - The docs of `neo-rpc-server`'s `MempoolCiphertext` and `neo-hsm`'s `CredentialProvider` no longer call real code a stub. The privacy RPC handler opens the submitted envelope through the installed `EncryptedTransactionSubmitter` (the node's TEE crypto layer), and the credential trait is the PIN source a deployment injects.
 
@@ -185,6 +191,9 @@
 - **TEE**: the monotonic counter file was written in place (truncate, then write). A crash or power loss during the write left it empty or short, and the next start failed closed with "Counter file too short". It is written through an atomic durable replace now. A `TeeWallet` rewrote `created_at` in `wallet.json` on every save, so it drifted to the time of the last key change; `create` records it once and later saves keep it. `TeeEnclave::sealing_key` refused only when no key had been derived; it refuses as well when the enclave is not ready (a failed or shut-down enclave).
 - The admin console **Key Security** tab derived the TEE posture from compile-time flags: a `tee-sgx` build reported mode `hardware-sgx` and "Attestation: verified" while running a simulated or debug enclave, and a hardware-attested enclave still showed the `host-sealed` key level. Mode, attestation and level now follow the enclave that started: `hardware-sgx`, verified and `hardware` only when SGX evidence was verified at startup, otherwise `host-sealed` and "unverified" with a note.
 
+- `neo-wallets` owns the NEP-6 document. `Nep6WalletFile`, `Nep6AccountFile`, `Nep6ContractFile` and `Nep6ContractParameterFile` are public, and `Nep6Wallet::from_json` (C# `FromJson`: no path, locked, no password) and `Nep6Wallet::to_json` convert between the document and a live wallet. `WalletAccount::nep2_key` hands out the stored NEP-2 payload of an account without encrypting anything, on a locked account too. A NEP-6 file whose account entry has no `lock` field loads (NEP-6 defines the default as `false`); it used to fail as malformed.
+- **Breaking**: a contract parameter `type` that is not a NEP-6 name is now an error when a wallet file is read. It used to be read as `Any`, which changed the contract's signature without telling anyone.
+
 ### Removed
 - Stale repository material, with no behaviour change: the per-version `RELEASE_NOTES_v0.18` – `RELEASE_NOTES_v0.22` files, the duplicate `CHANGELOG_v0.18.0.md` and the one-time `RELEASE_CHECKLIST_v0.18.0.md` (the history lives in this changelog); the superseded `PRODUCTION_ROADMAP.md` and `docs/full-node-audit-2026-11-26.md` snapshot (the 2026-11-30 security-audit document is the current record); the point-in-time reports `docs/mainnet-protocol-performance-audit-2026-11-04.md`, `docs/acc-import-optimization-report.md`, `docs/CSHARP_ANTIPATTERNS_CLEANUP.md`, `docs/ACTOR_TO_TOKIO_MIGRATION.md` and `docs/MEMORYPOOL_HOTPATH_FIX.md`; the three "design proposal, not implemented" prefetch documents (`docs/ACCOUNT_PREFETCH_CACHE.md`, `docs/PREFETCH_PIPELINE.md`, `docs/PIPELINE_ARCHITECTURE_DIAGRAM.md` — nothing named there exists in the repository); and the one-shot remediation scripts `scripts/task153_repoint_neo_rpc.ps1`, `scripts/task175_repoint_native.ps1`, `scripts/task184_plain_copy.ps1`, `scripts/task184_relocate_parity_test.ps1` and `scripts/post-replay-verify.ps1` (the last pointed at a target directory that no longer exists).
 
@@ -239,6 +248,9 @@
 - Checkpoint durability: two-stage watermark (committed vs durable), fallible `try_flush_durable()`
 - RocksDB compaction strategy: removed harmful `disable_auto_compactions` during import
 - NEP-17 fast path correctness verified across 13.1M mainnet blocks (0 state root mismatches)
+
+- `neo-wallets` owns the NEP-6 document. `Nep6WalletFile`, `Nep6AccountFile`, `Nep6ContractFile` and `Nep6ContractParameterFile` are public, and `Nep6Wallet::from_json` (C# `FromJson`: no path, locked, no password) and `Nep6Wallet::to_json` convert between the document and a live wallet. `WalletAccount::nep2_key` hands out the stored NEP-2 payload of an account without encrypting anything, on a locked account too. A NEP-6 file whose account entry has no `lock` field loads (NEP-6 defines the default as `false`); it used to fail as malformed.
+- **Breaking**: a contract parameter `type` that is not a NEP-6 name is now an error when a wallet file is read. It used to be read as `Any`, which changed the contract's signature without telling anyone.
 
 ### Removed
 - neo-vm: removed the unused `memory::arena_pool` module (`ArenaMemoryPool`, `ArenaAllocation`, `ArenaAwareExecutionEngine`) and the `bumpalo` dependency. Its safe API allowed use-after-reset and leaked arena-allocated heap buffers; nothing in the workspace used it.
