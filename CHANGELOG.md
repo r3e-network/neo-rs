@@ -8,6 +8,14 @@
 - `Execution.gas_consumed` in an application log is the exact `gasconsumed` text instead of `i64`. A C# node reports a decimal such as `0.0984060`; the integer field refused the execution and the log silently lost it.
 - `invokescript` and `invokefunction` send a notification's `state` as the JSON of one `Array` stack item (`{"type":"Array","value":[...]}`), the form every node emits and the one the node's own RPC client model reads. The server sent a bare array, so its own `RpcNotifyEventArgs` parser and other nodes' clients dropped every notification of an invocation.
 
+### Removed
+
+- **Breaking**: the default host hooks on `neo-vm`'s `ExecutionEngine` (`current_script_hash`, `get_script_container`, `get_script_container_hash`, `get_trigger_type`, `emit_runtime_log_event`, `add_execution_log`, `get_transaction_hash`, `get_current_block_hash`, `get_storage_item`). They returned made-up values for a run without an attached `ApplicationEngine`: a trigger type of `0x40`, a script-container hash of 32 zero bytes, and no-ops for the log hooks. Nothing in the node or the Rust SDK called them, and `ApplicationEngine` defines its own real versions.
+
+### Fixed
+
+- The docs of `neo-rpc-server`'s `MempoolCiphertext` and `neo-hsm`'s `CredentialProvider` no longer call real code a stub. The privacy RPC handler opens the submitted envelope through the installed `EncryptedTransactionSubmitter` (the node's TEE crypto layer), and the credential trait is the PIN source a deployment injects.
+
 ## [0.23.0] - 2026-11-30
 
 ### Added

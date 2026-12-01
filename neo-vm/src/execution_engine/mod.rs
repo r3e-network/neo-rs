@@ -76,8 +76,6 @@ use neo_primitives::CallFlags;
 
 use std::convert::TryFrom;
 
-const HASH_SIZE: usize = 32;
-
 /// A wrapper around a raw host pointer that centralizes all unsafe access.
 ///
 /// # Safety
@@ -282,7 +280,6 @@ mod exception;
 mod execution;
 mod interop;
 mod stack;
-mod stubs;
 
 #[cfg(test)]
 mod stack_reuse_tests;

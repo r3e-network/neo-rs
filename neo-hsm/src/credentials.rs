@@ -8,7 +8,7 @@
 //!   `rpassword` prompt, unchanged behavior), and
 //! * library consumers (HSM-backed signer services, remote orchestrators,
 //!   tests) inject their own implementation — a pre-shared PIN source, a
-//!   hardware pinpad bridge, or a stub.
+//!   hardware pinpad bridge, or a fixed PIN for tests.
 //!
 //! PIN material is returned as [`Zeroizing<String>`] so it is cleared on drop,
 //! exactly as the console prompt already did.
