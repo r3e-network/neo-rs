@@ -9,15 +9,17 @@
 // Redistribution and use in source and binary forms with or without
 // modifications are permitted.
 
-use super::super::utility::parse_number_or_string_token;
 use neo_json::{JObject, JToken};
 use serde::{Deserialize, Serialize};
 
 /// Unclaimed GAS information matching C# `RpcUnclaimedGas`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcUnclaimedGas {
-    /// Amount of unclaimed GAS
-    pub unclaimed: i64,
+    /// Amount of unclaimed GAS.
+    ///
+    /// Kept as the exact wire text (a decimal such as `"1.00000001"`); an
+    /// integer type would silently truncate the fractional part.
+    pub unclaimed: String,
 
     /// Address
     pub address: String,
@@ -31,7 +33,7 @@ impl RpcUnclaimedGas {
         let mut json = JObject::new();
         json.insert(
             "unclaimed".to_string(),
-            JToken::String(self.unclaimed.to_string()),
+            JToken::String(self.unclaimed.clone()),
         );
         json.insert("address".to_string(), JToken::String(self.address.clone()));
         json
@@ -40,15 +42,11 @@ impl RpcUnclaimedGas {
     /// Creates from JSON
     /// Matches C# `FromJson`
     pub fn from_json(json: &JObject) -> Result<Self, String> {
-        let unclaimed_token = json
-            .get("unclaimed")
-            .ok_or("Missing or invalid 'unclaimed' field")?;
-        let unclaimed = parse_number_or_string_token(
-            unclaimed_token,
-            "unclaimed",
-            "Invalid 'unclaimed' field",
-            |value| value as i64,
-        )?;
+        let unclaimed = match json.get("unclaimed") {
+            Some(JToken::String(text)) if is_decimal(text) => text.clone(),
+            Some(JToken::Number(number)) => number.to_string(),
+            _ => return Err("Missing or invalid 'unclaimed' field".to_string()),
+        };
 
         let address = json
             .get("address")
@@ -59,6 +57,19 @@ impl RpcUnclaimedGas {
     }
 }
 
+/// Accepts an optional sign followed by digits with at most one decimal point.
+fn is_decimal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let mut parts = digits.split('.');
+    let integral = parts
+        .next()
+        .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let fractional = parts
+        .next()
+        .is_none_or(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    integral && fractional && parts.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
@@ -67,13 +78,25 @@ mod tests {
     #[test]
     fn rpc_unclaimed_gas_roundtrip() {
         let gas = RpcUnclaimedGas {
-            unclaimed: 1234,
+            unclaimed: "1234".to_string(),
             address: "NQ7cbaBqX1p5quJDQr6b1qnBZBHae3mJzA".to_string(),
         };
         let json = gas.to_json();
         let parsed = RpcUnclaimedGas::from_json(&json).expect("unclaimed");
         assert_eq!(parsed.unclaimed, gas.unclaimed);
         assert_eq!(parsed.address, gas.address);
+    }
+
+    #[test]
+    fn rpc_unclaimed_gas_keeps_the_fractional_part() {
+        let mut json = JObject::new();
+        json.insert("unclaimed".to_string(), JToken::String("1.00000001".into()));
+        json.insert(
+            "address".to_string(),
+            JToken::String("NQ7cbaBqX1p5quJDQr6b1qnBZBHae3mJzA".to_string()),
+        );
+        let parsed = RpcUnclaimedGas::from_json(&json).expect("unclaimed");
+        assert_eq!(parsed.unclaimed, "1.00000001");
     }
 
     #[test]
@@ -99,7 +122,7 @@ mod tests {
             JToken::String("NQ7cbaBqX1p5quJDQr6b1qnBZBHae3mJzA".into()),
         );
         let parsed = RpcUnclaimedGas::from_json(&json).expect("unclaimed");
-        assert_eq!(parsed.unclaimed, 5);
+        assert_eq!(parsed.unclaimed, "5");
     }
 
     #[test]

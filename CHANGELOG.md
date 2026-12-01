@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- `neo-rpc-client` models follow the C# wire form they were missing. `RpcInvokeResult` carries `notifications` and `diagnostics` (call tree and storage changes) and keeps `gasconsumed` as the text the node sent: a C# node reports a decimal such as `0.0984060`, which the `i64` field truncated, and `to_json` now emits the `session` id it used to drop. `system_fee()` returns the integer fee for an unsigned transaction and rejects a decimal report instead of truncating it. `RpcVersion` reads the `wsport` and `rpc` settings (the node's own `getversion` sends `rpc`). `RpcValidator` reads `active` and only writes it when set, because older nodes omit it. `RpcUnclaimedGas` keeps `unclaimed` as the decimal text for the same reason.
+
 ## [0.23.0] - 2026-11-30
 
 ### Added

@@ -687,9 +687,7 @@ async fn invoke_script_uses_base64_and_parses_result() {
         let expected_gas = result
             .get("gasconsumed")
             .and_then(neo_json::JToken::as_string)
-            .expect("gas consumed")
-            .parse::<i64>()
-            .expect("parse gas consumed");
+            .expect("gas consumed");
 
         let bytes = general_purpose::STANDARD
             .decode(base64_script.as_bytes())

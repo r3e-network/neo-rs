@@ -41,7 +41,7 @@ impl TransactionManagerFactory {
             .invoke_script_with_signers(script, signers)
             .await?;
 
-        self.make_transaction_with_fee(script, invoke_result.gas_consumed, signers, &[])
+        self.make_transaction_with_fee(script, invoke_result.system_fee()?, signers, &[])
             .await
     }
 
@@ -59,7 +59,7 @@ impl TransactionManagerFactory {
             .invoke_script_with_signers(script, signers)
             .await?;
 
-        self.make_transaction_with_fee(script, invoke_result.gas_consumed, signers, attributes)
+        self.make_transaction_with_fee(script, invoke_result.system_fee()?, signers, attributes)
             .await
     }
 

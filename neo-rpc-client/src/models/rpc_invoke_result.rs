@@ -10,13 +10,14 @@
 // modifications are permitted.
 
 use super::super::utility::{
-    optional_string, required_string, stack_items_from_json_field, stack_items_to_json,
+    object_array, optional_string, parse_object_array_lossy, required_string,
+    stack_items_from_json_field, stack_items_to_json,
 };
-use super::vm_state_utils::{
-    insert_gas_consumed_field, insert_vm_state_field, parse_gas_consumed_field,
-    parse_vm_state_field,
-};
+use super::rpc_application_log::RpcNotifyEventArgs;
+use super::vm_state_utils::{insert_vm_state_field, parse_vm_state_field};
 use neo_json::{JObject, JToken};
+use neo_primitives::UInt160;
+use neo_protocol::ProtocolSettings;
 use neo_vm::StackValue;
 use neo_vm::VmState;
 
@@ -29,11 +30,21 @@ pub struct RpcInvokeResult {
     /// VM execution state
     pub state: VmState,
 
-    /// Gas consumed during execution
-    pub gas_consumed: i64,
+    /// Gas consumed during execution.
+    ///
+    /// Kept as the exact wire text: C# nodes report decimals such as
+    /// `"0.0984060"` and the Rust node reports fixed-point integer strings, so
+    /// no integer type can hold both without loss.
+    pub gas_consumed: String,
 
     /// Stack items after execution
     pub stack: Vec<StackValue>,
+
+    /// Notifications raised by the execution
+    pub notifications: Vec<RpcNotifyEventArgs>,
+
+    /// Diagnostic trace (only when the server ran with diagnostics enabled)
+    pub diagnostics: Option<RpcInvocationDiagnostics>,
 
     /// Transaction if available
     pub tx: Option<String>,
@@ -46,13 +57,31 @@ pub struct RpcInvokeResult {
 }
 
 impl RpcInvokeResult {
+    /// Gas consumed as integer system-fee units for an unsigned transaction.
+    ///
+    /// The Rust node reports gas in integer units; a decimal report (the C#
+    /// form) cannot be used as a fee verbatim and is rejected instead of being
+    /// truncated.
+    pub fn system_fee(&self) -> Result<i64, crate::RpcError> {
+        self.gas_consumed.parse::<i64>().map_err(|_| {
+            crate::RpcError::invalid_response(format!(
+                "Invalid gas consumed value: {}",
+                self.gas_consumed
+            ))
+        })
+    }
+
     /// Creates from JSON
     /// Matches C# `FromJson`
     pub fn from_json(json: &JObject) -> Result<Self, String> {
         let script = required_string(json, "script")?;
 
         let state = parse_vm_state_field(json, "state")?;
-        let gas_consumed = parse_gas_consumed_field(json)?;
+        let gas_consumed = match json.get("gasconsumed") {
+            Some(JToken::String(text)) => text.clone(),
+            Some(JToken::Number(number)) => number.to_string(),
+            _ => return Err("Missing or invalid 'gasconsumed' field".to_string()),
+        };
 
         let exception = optional_string(json, "exception");
 
@@ -62,11 +91,23 @@ impl RpcInvokeResult {
 
         let stack = stack_items_from_json_field(json, "stack");
 
+        let protocol_settings = ProtocolSettings::default_settings();
+        let notifications = parse_object_array_lossy(json, "notifications", |obj| {
+            RpcNotifyEventArgs::from_json(obj, &protocol_settings)
+        });
+
+        let diagnostics = json
+            .get("diagnostics")
+            .and_then(JToken::as_object)
+            .and_then(|obj| RpcInvocationDiagnostics::from_json(obj).ok());
+
         Ok(Self {
             script,
             state,
             gas_consumed,
             stack,
+            notifications,
+            diagnostics,
             tx,
             exception,
             session,
@@ -79,7 +120,10 @@ impl RpcInvokeResult {
         let mut json = JObject::new();
         json.insert("script".to_string(), JToken::String(self.script.clone()));
         insert_vm_state_field(&mut json, "state", self.state);
-        insert_gas_consumed_field(&mut json, self.gas_consumed);
+        json.insert(
+            "gasconsumed".to_string(),
+            JToken::String(self.gas_consumed.clone()),
+        );
 
         if let Some(exception) = &self.exception
             && !exception.is_empty()
@@ -97,6 +141,26 @@ impl RpcInvokeResult {
             json.insert("tx".to_string(), JToken::String(tx.clone()));
         }
 
+        if let Some(session) = &self.session
+            && !session.is_empty()
+        {
+            json.insert("session".to_string(), JToken::String(session.clone()));
+        }
+
+        if !self.notifications.is_empty() {
+            json.insert(
+                "notifications".to_string(),
+                object_array(&self.notifications, RpcNotifyEventArgs::to_json),
+            );
+        }
+
+        if let Some(diagnostics) = &self.diagnostics {
+            json.insert(
+                "diagnostics".to_string(),
+                JToken::Object(diagnostics.to_json()),
+            );
+        }
+
         json
     }
 }
@@ -105,6 +169,137 @@ wire_serde!(
     RpcInvokeResult,
     RpcInvokeResult::to_json,
     RpcInvokeResult::from_json
+);
+
+/// Diagnostic trace of an invocation matching the C# `ApplicationEngine.Diagnostic`
+/// shape: the root contract call with its nested calls, plus every storage entry
+/// the engine touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcInvocationDiagnostics {
+    /// Root of the call tree; `None` when nothing was invoked.
+    ///
+    /// Serialized as `invokedcontracts`.
+    pub invoked_contracts: Option<RpcInvokedContract>,
+
+    /// Storage entries read or written by the execution.
+    ///
+    /// Serialized as `storagechanges`.
+    pub storage_changes: Vec<RpcStorageChange>,
+}
+
+impl RpcInvocationDiagnostics {
+    /// Creates from JSON
+    pub fn from_json(json: &JObject) -> Result<Self, String> {
+        let invoked_contracts = match json.get("invokedcontracts") {
+            Some(JToken::Object(root)) => Some(RpcInvokedContract::from_json(root)?),
+            _ => None,
+        };
+        let storage_changes = parse_object_array_lossy(json, "storagechanges", |obj| {
+            RpcStorageChange::from_json(obj)
+        });
+        Ok(Self {
+            invoked_contracts,
+            storage_changes,
+        })
+    }
+
+    /// Converts to JSON
+    pub fn to_json(&self) -> JObject {
+        let mut json = JObject::new();
+        json.insert(
+            "invokedcontracts".to_string(),
+            self.invoked_contracts
+                .as_ref()
+                .map_or(JToken::Null, |root| JToken::Object(root.to_json())),
+        );
+        json.insert(
+            "storagechanges".to_string(),
+            object_array(&self.storage_changes, RpcStorageChange::to_json),
+        );
+        json
+    }
+}
+
+wire_serde!(
+    RpcInvocationDiagnostics,
+    RpcInvocationDiagnostics::to_json,
+    RpcInvocationDiagnostics::from_json
+);
+
+/// One node of the diagnostic call tree: the contract and its nested calls (`call`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcInvokedContract {
+    /// Contract that was called
+    pub hash: UInt160,
+
+    /// Contracts this contract called, in call order
+    pub call: Vec<RpcInvokedContract>,
+}
+
+impl RpcInvokedContract {
+    /// Creates from JSON
+    pub fn from_json(json: &JObject) -> Result<Self, String> {
+        let hash_text = required_string(json, "hash")?;
+        let hash = UInt160::parse(&hash_text)
+            .map_err(|_| format!("Missing or invalid 'hash' field: {hash_text}"))?;
+        let call = parse_object_array_lossy(json, "call", Self::from_json);
+        Ok(Self { hash, call })
+    }
+
+    /// Converts to JSON
+    pub fn to_json(&self) -> JObject {
+        let mut json = JObject::new();
+        json.insert("hash".to_string(), JToken::String(self.hash.to_string()));
+        if !self.call.is_empty() {
+            json.insert("call".to_string(), object_array(&self.call, Self::to_json));
+        }
+        json
+    }
+}
+
+wire_serde!(
+    RpcInvokedContract,
+    RpcInvokedContract::to_json,
+    RpcInvokedContract::from_json
+);
+
+/// One storage entry touched by the execution; `key` and `value` are base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcStorageChange {
+    /// Track state of the entry (e.g. `"Added"`, `"Changed"`)
+    pub state: String,
+
+    /// Base64 storage key
+    pub key: String,
+
+    /// Base64 storage value
+    pub value: String,
+}
+
+impl RpcStorageChange {
+    /// Creates from JSON
+    pub fn from_json(json: &JObject) -> Result<Self, String> {
+        Ok(Self {
+            state: required_string(json, "state")?,
+            key: required_string(json, "key")?,
+            value: required_string(json, "value")?,
+        })
+    }
+
+    /// Converts to JSON
+    pub fn to_json(&self) -> JObject {
+        let mut json = JObject::new();
+        json.insert("state".to_string(), JToken::String(self.state.clone()));
+        json.insert("key".to_string(), JToken::String(self.key.clone()));
+        json.insert("value".to_string(), JToken::String(self.value.clone()));
+        json
+    }
+}
+
+wire_serde!(
+    RpcStorageChange,
+    RpcStorageChange::to_json,
+    RpcStorageChange::from_json
 );
 
 /// RPC stack item representation matching C# `RpcStack`
@@ -169,9 +364,121 @@ mod tests {
         let parsed = RpcInvokeResult::from_json(&json).unwrap();
         assert_eq!(parsed.script, "00");
         assert_eq!(parsed.state, VmState::Halt);
-        assert_eq!(parsed.gas_consumed, 1);
+        assert_eq!(parsed.gas_consumed, "1");
         assert_eq!(parsed.stack.len(), 1);
         assert_eq!(parsed.stack[0], StackValue::Boolean(true));
+    }
+
+    #[test]
+    fn invoke_result_keeps_fractional_gas_and_optional_sections() {
+        let mut json = JObject::new();
+        json.insert("script".to_string(), JToken::String("00".to_string()));
+        json.insert("state".to_string(), JToken::String("FAULT".to_string()));
+        json.insert(
+            "gasconsumed".to_string(),
+            JToken::String("0.0984060".to_string()),
+        );
+        json.insert("exception".to_string(), JToken::Null);
+        json.insert("stack".to_string(), JToken::Array(JArray::new()));
+        json.insert("session".to_string(), JToken::String("s-1".to_string()));
+
+        let mut notification = JObject::new();
+        notification.insert(
+            "contract".to_string(),
+            JToken::String(UInt160::zero().to_string()),
+        );
+        notification.insert(
+            "eventname".to_string(),
+            JToken::String("Transfer".to_string()),
+        );
+        let mut state = JObject::new();
+        state.insert("type".to_string(), JToken::String("Integer".to_string()));
+        state.insert("value".to_string(), JToken::String("3".to_string()));
+        notification.insert("state".to_string(), JToken::Object(state));
+        let mut notifications = JArray::new();
+        notifications.add(Some(JToken::Object(notification)));
+        json.insert("notifications".to_string(), JToken::Array(notifications));
+
+        let parsed = RpcInvokeResult::from_json(&json).unwrap();
+        assert_eq!(parsed.gas_consumed, "0.0984060");
+        assert_eq!(parsed.notifications.len(), 1);
+        assert_eq!(parsed.notifications[0].event_name, "Transfer");
+        assert!(parsed.diagnostics.is_none());
+        assert_eq!(parsed.session.as_deref(), Some("s-1"));
+        assert!(parsed.system_fee().is_err(), "decimal gas is not a fee");
+
+        // `to_json` is the serde path, so the session must survive it.
+        let rendered = parsed.to_json();
+        assert_eq!(
+            rendered
+                .get("session")
+                .and_then(JToken::as_string)
+                .as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(
+            rendered
+                .get("gasconsumed")
+                .and_then(JToken::as_string)
+                .as_deref(),
+            Some("0.0984060")
+        );
+        assert_eq!(
+            RpcInvokeResult::from_json(&rendered).unwrap(),
+            parsed,
+            "wire roundtrip"
+        );
+    }
+
+    #[test]
+    fn invoke_result_diagnostics_roundtrip() {
+        let mut nested = JObject::new();
+        nested.insert(
+            "hash".to_string(),
+            JToken::String(UInt160::zero().to_string()),
+        );
+        let mut root = JObject::new();
+        root.insert(
+            "hash".to_string(),
+            JToken::String(
+                UInt160::parse("0x0bf916d727c75f2e51e1ab2c476304513da59701")
+                    .unwrap()
+                    .to_string(),
+            ),
+        );
+        let mut call = JArray::new();
+        call.add(Some(JToken::Object(nested)));
+        root.insert("call".to_string(), JToken::Array(call));
+        let mut change = JObject::new();
+        change.insert("state".to_string(), JToken::String("Added".to_string()));
+        change.insert("key".to_string(), JToken::String("a2V5".to_string()));
+        change.insert("value".to_string(), JToken::String("dmFsdWU=".to_string()));
+        let mut changes = JArray::new();
+        changes.add(Some(JToken::Object(change)));
+        let mut diagnostics = JObject::new();
+        diagnostics.insert("invokedcontracts".to_string(), JToken::Object(root));
+        diagnostics.insert("storagechanges".to_string(), JToken::Array(changes));
+
+        let parsed = RpcInvocationDiagnostics::from_json(&diagnostics).unwrap();
+        assert_eq!(parsed.storage_changes.len(), 1);
+        assert_eq!(parsed.storage_changes[0].state, "Added");
+        let contracts = parsed.invoked_contracts.as_ref().expect("root contract");
+        assert_eq!(contracts.call.len(), 1);
+        assert!(contracts.call[0].call.is_empty());
+        assert_eq!(
+            RpcInvocationDiagnostics::from_json(&diagnostics).unwrap(),
+            parsed
+        );
+
+        // A null call tree is a valid (empty) diagnostics payload.
+        let mut empty = JObject::new();
+        empty.insert("invokedcontracts".to_string(), JToken::Null);
+        assert!(
+            RpcInvocationDiagnostics::from_json(&empty)
+                .unwrap()
+                .invoked_contracts
+                .is_none()
+        );
     }
 
     #[test]
@@ -250,8 +557,10 @@ mod tests {
         let result = RpcInvokeResult {
             script: "00".to_string(),
             state: VmState::Halt,
-            gas_consumed: 1,
+            gas_consumed: "1".to_string(),
             stack: vec![StackValue::Boolean(true)],
+            notifications: Vec::new(),
+            diagnostics: None,
             tx: None,
             exception: None,
             session: None,
@@ -275,8 +584,10 @@ mod tests {
         let result = RpcInvokeResult {
             script: "00".to_string(),
             state: VmState::Halt,
-            gas_consumed: 1,
+            gas_consumed: "1".to_string(),
             stack: vec![StackValue::Array(vec![StackValue::Boolean(true)])],
+            notifications: Vec::new(),
+            diagnostics: None,
             tx: None,
             exception: None,
             session: None,

@@ -96,7 +96,9 @@ pub use rpc_block::RpcBlock;
 pub use rpc_block_header::RpcBlockHeader;
 pub use rpc_contract_state::RpcContractState;
 pub use rpc_found_states::RpcFoundStates;
-pub use rpc_invoke_result::{RpcInvokeResult, RpcStack};
+pub use rpc_invoke_result::{
+    RpcInvocationDiagnostics, RpcInvokeResult, RpcInvokedContract, RpcStack, RpcStorageChange,
+};
 pub use rpc_method_token::RpcMethodToken;
 pub use rpc_nef_file::RpcNefFile;
 pub use rpc_nep11_balances::{RpcNep11Balance, RpcNep11Balances, RpcNep11TokenBalance};
@@ -116,4 +118,4 @@ pub use rpc_transfer_out::RpcTransferOut;
 pub use rpc_unclaimed_gas::RpcUnclaimedGas;
 pub use rpc_validate_address_result::RpcValidateAddressResult;
 pub use rpc_validator::RpcValidator;
-pub use rpc_version::{RpcProtocol, RpcVersion};
+pub use rpc_version::{RpcProtocol, RpcServerSettings, RpcVersion};

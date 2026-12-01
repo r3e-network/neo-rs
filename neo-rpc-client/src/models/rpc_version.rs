@@ -32,8 +32,16 @@ pub struct RpcVersion {
     #[serde(rename = "useragent")]
     pub user_agent: String,
 
+    /// WebSocket port; absent when the node does not serve WebSocket RPC
+    #[serde(rename = "wsport", skip_serializing_if = "Option::is_none")]
+    pub ws_port: Option<i32>,
+
     /// Protocol information
     pub protocol: RpcProtocol,
+
+    /// RPC server settings (`rpc`); emitted by nodes since C# 3.6
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc: Option<RpcServerSettings>,
 }
 
 impl RpcVersion {
@@ -55,6 +63,12 @@ impl RpcVersion {
             "useragent".to_string(),
             JToken::String(self.user_agent.clone()),
         );
+        if let Some(ws_port) = self.ws_port {
+            json.insert("wsport".to_string(), JToken::Number(f64::from(ws_port)));
+        }
+        if let Some(rpc) = &self.rpc {
+            json.insert("rpc".to_string(), JToken::Object(rpc.to_json()));
+        }
         json.insert(
             "protocol".to_string(),
             JToken::Object(self.protocol.to_json()),
@@ -86,11 +100,72 @@ impl RpcVersion {
             .ok_or("Missing or invalid 'protocol' field")?;
         let protocol = RpcProtocol::from_json(protocol_json)?;
 
+        let ws_port = match json.get("wsport") {
+            Some(JToken::Number(number)) => Some(*number as i32),
+            Some(JToken::String(text)) => Some(
+                text.parse::<i32>()
+                    .map_err(|_| format!("Invalid 'wsport' field: {text}"))?,
+            ),
+            _ => None,
+        };
+        let rpc = json
+            .get("rpc")
+            .and_then(|v| v.as_object())
+            .map(RpcServerSettings::from_json)
+            .transpose()?;
+
         Ok(Self {
             tcp_port,
             nonce,
             user_agent,
+            ws_port,
             protocol,
+            rpc,
+        })
+    }
+}
+
+/// RPC server settings reported by `getversion`, matching the C# `rpc` object
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcServerSettings {
+    /// Maximum number of items an iterator session may return
+    #[serde(rename = "maxiteratorresultitems")]
+    pub max_iterator_result_items: u32,
+
+    /// Whether iterator sessions are enabled on the node
+    #[serde(rename = "sessionenabled")]
+    pub session_enabled: bool,
+}
+
+impl RpcServerSettings {
+    /// Converts to JSON
+    #[must_use]
+    pub fn to_json(&self) -> JObject {
+        let mut json = JObject::new();
+        json.insert(
+            "maxiteratorresultitems".to_string(),
+            JToken::Number(f64::from(self.max_iterator_result_items)),
+        );
+        json.insert(
+            "sessionenabled".to_string(),
+            JToken::Boolean(self.session_enabled),
+        );
+        json
+    }
+
+    /// Creates from JSON
+    pub fn from_json(json: &JObject) -> Result<Self, String> {
+        let max_iterator_result_items =
+            json.get("maxiteratorresultitems")
+                .and_then(neo_json::JToken::as_number)
+                .ok_or("Missing or invalid 'maxiteratorresultitems' field")? as u32;
+        let session_enabled = json
+            .get("sessionenabled")
+            .ok_or("Missing or invalid 'sessionenabled' field")?
+            .as_boolean();
+        Ok(Self {
+            max_iterator_result_items,
+            session_enabled,
         })
     }
 }
@@ -342,7 +417,12 @@ mod tests {
             tcp_port: 10333,
             nonce: 42,
             user_agent: "/NEO:3.6/".into(),
+            ws_port: Some(10334),
             protocol: sample_protocol(),
+            rpc: Some(RpcServerSettings {
+                max_iterator_result_items: 100,
+                session_enabled: true,
+            }),
         };
 
         let json = version.to_json();
@@ -358,6 +438,12 @@ mod tests {
         );
         assert_eq!(parsed.protocol.seed_list.len(), 2);
         assert_eq!(parsed.protocol.standby_committee.len(), 2);
+        assert_eq!(parsed.ws_port, Some(10334));
+        assert_eq!(
+            parsed.rpc.as_ref().map(|rpc| rpc.max_iterator_result_items),
+            Some(100)
+        );
+        assert!(parsed.rpc.is_some_and(|rpc| rpc.session_enabled));
     }
 
     #[test]

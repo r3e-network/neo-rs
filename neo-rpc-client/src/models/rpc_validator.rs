@@ -22,6 +22,13 @@ pub struct RpcValidator {
 
     /// Number of votes for this validator
     pub votes: BigInt,
+
+    /// Whether the validator is part of the next-block validator set.
+    ///
+    /// Older nodes omit the field; absent means `false`, so it is only
+    /// rendered when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
 }
 
 impl RpcValidator {
@@ -35,6 +42,9 @@ impl RpcValidator {
             JToken::String(self.public_key.clone()),
         );
         json.insert("votes".to_string(), JToken::String(self.votes.to_string()));
+        if self.active {
+            json.insert("active".to_string(), JToken::Boolean(self.active));
+        }
         json
     }
 
@@ -54,7 +64,13 @@ impl RpcValidator {
                 BigInt::from(value as i64)
             })?;
 
-        Ok(Self { public_key, votes })
+        let active = json.get("active").is_some_and(neo_json::JToken::as_boolean);
+
+        Ok(Self {
+            public_key,
+            votes,
+            active,
+        })
     }
 }
 
@@ -69,11 +85,13 @@ mod tests {
         let validator = RpcValidator {
             public_key: "03abcdef".to_string(),
             votes: BigInt::from(123_456u64),
+            active: true,
         };
         let json = validator.to_json();
         let parsed = RpcValidator::from_json(&json).expect("validator");
         assert_eq!(parsed.public_key, validator.public_key);
         assert_eq!(parsed.votes, validator.votes);
+        assert!(parsed.active);
     }
 
     #[test]
