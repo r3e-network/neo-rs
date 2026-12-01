@@ -13,7 +13,7 @@ use neo_json::{JObject, JToken};
 use serde::{Deserialize, Serialize};
 
 /// Unclaimed GAS information matching C# `RpcUnclaimedGas`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RpcUnclaimedGas {
     /// Amount of unclaimed GAS.
     ///

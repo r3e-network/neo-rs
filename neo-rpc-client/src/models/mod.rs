@@ -75,6 +75,8 @@ pub mod rpc_raw_mem_pool;
 
 // Account and wallet types
 pub mod rpc_account;
+pub mod rpc_network_fee;
+pub mod rpc_state_height;
 pub mod rpc_transfer_out;
 pub mod rpc_unclaimed_gas;
 pub mod rpc_validate_address_result;
@@ -106,12 +108,14 @@ pub use rpc_nep11_transfers::{RpcNep11Transfer, RpcNep11Transfers};
 pub use rpc_nep17_balances::{RpcNep17Balance, RpcNep17Balances};
 pub use rpc_nep17_token_info::RpcNep17TokenInfo;
 pub use rpc_nep17_transfers::{RpcNep17Transfer, RpcNep17Transfers};
+pub use rpc_network_fee::RpcNetworkFee;
 pub use rpc_peers::{RpcPeer, RpcPeers};
 pub use rpc_plugin::RpcPlugin;
 pub use rpc_raw_mem_pool::RpcRawMemPool;
 pub use rpc_request::RpcRequest;
 pub use rpc_response::{RpcResponse, RpcResponseError};
 pub use rpc_response_wrapper::RpcResponse as RpcResponseWrapper;
+pub use rpc_state_height::RpcStateHeight;
 pub use rpc_state_root::RpcStateRoot;
 pub use rpc_transaction::RpcTransaction;
 pub use rpc_transfer_out::RpcTransferOut;
