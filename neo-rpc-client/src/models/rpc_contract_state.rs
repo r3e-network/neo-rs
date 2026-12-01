@@ -17,7 +17,7 @@ use neo_smart_contract::manifest::ContractManifest;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
 /// RPC contract state information matching C# `RpcContractState`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcContractState {
     /// The contract state
     pub contract_state: ContractState,
@@ -109,6 +109,11 @@ impl RpcContractState {
     }
 }
 
+wire_serde!(
+    RpcContractState,
+    fallible RpcContractState::to_json, RpcContractState::from_json
+);
+
 fn normalize_numeric_json(value: JsonValue) -> JsonValue {
     match value {
         JsonValue::Array(entries) => {
@@ -142,7 +147,7 @@ fn normalize_numeric_json(value: JsonValue) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::rpc_case_result;
+    use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
     use neo_crypto::Base64;
     use neo_json::{JArray, JToken};
@@ -230,5 +235,6 @@ mod tests {
         let parsed = RpcContractState::from_json(&expected).expect("parse");
         let actual = parsed.to_json().expect("to_json");
         assert_eq!(expected.to_string(), actual.to_string());
+        assert_serde_wire_roundtrip::<RpcContractState>("contract state", &expected);
     }
 }

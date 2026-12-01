@@ -3,7 +3,6 @@
 use alloc::{format, string::String, vec::Vec};
 use core::convert::TryInto;
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 use crate::semantics::numeric;
 
@@ -378,7 +377,9 @@ pub fn encode_integer(value: i64) -> Vec<u8> {
 }
 
 /// NeoVM stack value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The serde form is the JSON-RPC `{"type": ..., "value": ...}` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StackValue {
     /// 64-bit signed integer for compact ABI paths.
     Integer(i64),

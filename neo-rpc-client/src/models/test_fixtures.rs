@@ -55,6 +55,24 @@ pub(crate) fn rpc_case_params(name: &str) -> Option<JArray> {
     )
 }
 
+/// Reads the wire case through serde and checks it renders back identically.
+///
+/// The serde impls delegate to `from_json`/`to_json`, so this proves the two
+/// paths agree on the wire form.
+#[allow(dead_code)]
+pub(crate) fn assert_serde_wire_roundtrip<T>(case: &str, expected: &JObject)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let text = expected.to_string();
+    let wire: serde_json::Value = serde_json::from_str(&text).expect("wire json");
+    let parsed: T = serde_json::from_value(wire.clone())
+        .unwrap_or_else(|err| panic!("{case}: serde parse: {err}"));
+    let rendered =
+        serde_json::to_value(&parsed).unwrap_or_else(|err| panic!("{case}: serde render: {err}"));
+    assert_eq!(rendered, wire, "{case}: serde wire form");
+}
+
 fn rpc_case(name: &str) -> Option<JObject> {
     let path = rpc_test_cases_path();
     if !path.exists() {

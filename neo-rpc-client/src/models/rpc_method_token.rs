@@ -14,7 +14,9 @@ use neo_json::JObject;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
 use neo_smart_contract::MethodToken;
+
 /// RPC method token helper matching C# `RpcMethodToken`
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcMethodToken {
     /// The method token
     pub method_token: MethodToken,
@@ -93,6 +95,12 @@ impl RpcMethodToken {
         json
     }
 }
+
+wire_serde!(
+    RpcMethodToken,
+    RpcMethodToken::to_json,
+    RpcMethodToken::from_json
+);
 
 fn call_flags_to_string(flags: CallFlags) -> String {
     if flags.is_empty() {
@@ -178,6 +186,7 @@ fn parse_u16_field(json: &JObject, field: &str) -> Result<u16, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_fixtures::assert_serde_wire_roundtrip;
     use super::*;
     use neo_json::JToken;
 
@@ -254,6 +263,7 @@ mod tests {
         let parsed = RpcMethodToken::from_json(&json).expect("method token");
         assert_eq!(parsed.method_token.method, token.method_token.method);
         assert_eq!(parsed.method_token.call_flags, CallFlags::ALL);
+        assert_serde_wire_roundtrip::<RpcMethodToken>("method token", &json);
     }
 
     #[test]

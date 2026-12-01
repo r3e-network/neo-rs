@@ -114,9 +114,16 @@ impl RpcTransaction {
     }
 }
 
+wire_serde!(
+    RpcTransaction,
+    RpcTransaction::to_json,
+    RpcTransaction::from_json,
+    render ProtocolSettings::default_settings()
+);
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::rpc_case_result;
+    use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
 
     #[test]
@@ -128,5 +135,6 @@ mod tests {
         let parsed = RpcTransaction::from_json(&expected, &settings).expect("parse");
         let actual = parsed.to_json(&settings);
         assert_eq!(expected.to_string(), actual.to_string());
+        assert_serde_wire_roundtrip::<RpcTransaction>("transaction", &expected);
     }
 }

@@ -25,8 +25,9 @@ use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_vm::StackValue;
 use neo_vm::VmState;
+
 /// Application log information matching C# `RpcApplicationLog`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcApplicationLog {
     /// Transaction ID
     pub tx_id: Option<UInt256>,
@@ -85,8 +86,15 @@ impl RpcApplicationLog {
     }
 }
 
-/// Execution information matching C# Execution
-#[derive(Debug, Clone)]
+wire_serde!(
+    RpcApplicationLog,
+    RpcApplicationLog::to_json,
+    RpcApplicationLog::from_json,
+    parse ProtocolSettings::default_settings()
+);
+
+/// Execution information matching C# `Execution`
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Execution {
     /// Trigger type
     pub trigger: TriggerType,
@@ -159,8 +167,15 @@ impl Execution {
     }
 }
 
+wire_serde!(
+    Execution,
+    Execution::to_json,
+    Execution::from_json,
+    parse ProtocolSettings::default_settings()
+);
+
 /// Notification event arguments matching C# `RpcNotifyEventArgs`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcNotifyEventArgs {
     /// Contract that emitted the notification
     pub contract: UInt160,
@@ -221,6 +236,13 @@ impl RpcNotifyEventArgs {
     }
 }
 
+wire_serde!(
+    RpcNotifyEventArgs,
+    RpcNotifyEventArgs::to_json,
+    RpcNotifyEventArgs::from_json,
+    parse ProtocolSettings::default_settings()
+);
+
 fn trigger_type_to_string(trigger: TriggerType) -> String {
     if trigger == TriggerType::ON_PERSIST {
         "OnPersist".to_string()
@@ -241,9 +263,21 @@ fn trigger_type_to_string(trigger: TriggerType) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::rpc_case_result;
+    use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
     use neo_json::{JArray, JToken};
+
+    #[test]
+    fn application_log_serde_matches_rpc_test_cases() {
+        for case in [
+            "getapplicationlogasync",
+            "getapplicationlogasync_triggertype",
+        ] {
+            if let Some(expected) = rpc_case_result(case) {
+                assert_serde_wire_roundtrip::<RpcApplicationLog>(case, &expected);
+            }
+        }
+    }
 
     fn sample_stack_item() -> JObject {
         let mut item = JObject::new();

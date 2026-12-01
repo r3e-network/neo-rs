@@ -21,7 +21,7 @@ use neo_vm::StackValue;
 use neo_vm::VmState;
 
 /// RPC invoke result matching C# `RpcInvokeResult`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcInvokeResult {
     /// The script that was invoked
     pub script: String,
@@ -101,8 +101,14 @@ impl RpcInvokeResult {
     }
 }
 
+wire_serde!(
+    RpcInvokeResult,
+    RpcInvokeResult::to_json,
+    RpcInvokeResult::from_json
+);
+
 /// RPC stack item representation matching C# `RpcStack`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RpcStack {
     /// Stack item type
     pub item_type: String,
@@ -136,9 +142,11 @@ impl RpcStack {
     }
 }
 
+wire_serde!(RpcStack, RpcStack::to_json, RpcStack::from_json);
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::rpc_case_result;
+    use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
     use neo_json::{JArray, JToken};
     use neo_vm::{StackValue, VmState, stack_value_as_bytes};
@@ -290,5 +298,6 @@ mod tests {
         let parsed = RpcInvokeResult::from_json(&expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+        assert_serde_wire_roundtrip::<RpcInvokeResult>("invoke result", &expected);
     }
 }

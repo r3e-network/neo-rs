@@ -8,6 +8,7 @@ pub mod fast_codec;
 /// Execution result codec for host boundaries.
 pub mod result_codec;
 mod stack_value;
+mod stack_value_json;
 
 pub use execution::{BackendKind, ExecutionResult, VmState};
 pub use stack_value::{

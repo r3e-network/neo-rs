@@ -26,6 +26,9 @@
 //! - **Network types**: Peer and version information ([`RpcPeers`], [`RpcVersion`])
 
 mod vm_state_utils;
+// Declared first so the models below can invoke the macro.
+#[macro_use]
+mod wire_serde;
 
 #[cfg(test)]
 pub(crate) mod test_fixtures;

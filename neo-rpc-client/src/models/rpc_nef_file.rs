@@ -16,6 +16,7 @@ use neo_json::{JObject, JToken};
 use neo_smart_contract::contract_state::NefFile;
 
 /// RPC NEF file helper matching C# `RpcNefFile`
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcNefFile {
     /// The NEF file
     pub nef_file: NefFile,
@@ -103,9 +104,11 @@ impl RpcNefFile {
     }
 }
 
+wire_serde!(RpcNefFile, RpcNefFile::to_json, RpcNefFile::from_json);
+
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::rpc_case_result;
+    use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
     use neo_smart_contract::MethodToken;
 
@@ -154,5 +157,6 @@ mod tests {
         let parsed = RpcNefFile::from_json(expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+        assert_serde_wire_roundtrip::<RpcNefFile>("nef", expected);
     }
 }
