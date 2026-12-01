@@ -7,7 +7,7 @@ use super::stack_value::StackValue;
 
 /// NeoVM execution state.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VmState {
     /// Execution has not started or is in progress.
     None = 0,

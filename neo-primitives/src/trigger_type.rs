@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 bitflags! {
     /// Represents the triggers for running smart contracts (matches C# TriggerType)
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct TriggerType: u8 {
         /// Indicate that the contract is triggered by the system to execute the OnPersist method of the native contracts.
         const ON_PERSIST = 0x01;

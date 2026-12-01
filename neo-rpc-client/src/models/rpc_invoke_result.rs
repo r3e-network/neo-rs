@@ -22,7 +22,7 @@ use neo_vm::StackValue;
 use neo_vm::VmState;
 
 /// RPC invoke result matching C# `RpcInvokeResult`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcInvokeResult {
     /// The script that was invoked
     pub script: String,
@@ -174,7 +174,7 @@ wire_serde!(
 /// Diagnostic trace of an invocation matching the C# `ApplicationEngine.Diagnostic`
 /// shape: the root contract call with its nested calls, plus every storage entry
 /// the engine touched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcInvocationDiagnostics {
     /// Root of the call tree; `None` when nothing was invoked.
     ///
@@ -227,7 +227,7 @@ wire_serde!(
 );
 
 /// One node of the diagnostic call tree: the contract and its nested calls (`call`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcInvokedContract {
     /// Contract that was called
     pub hash: UInt160,
@@ -264,7 +264,7 @@ wire_serde!(
 );
 
 /// One storage entry touched by the execution; `key` and `value` are base64.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcStorageChange {
     /// Track state of the entry (e.g. `"Added"`, `"Changed"`)
     pub state: String,

@@ -27,7 +27,7 @@ use neo_vm::StackValue;
 use neo_vm::VmState;
 
 /// Application log information matching C# `RpcApplicationLog`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcApplicationLog {
     /// Transaction ID
     pub tx_id: Option<UInt256>,
@@ -94,7 +94,7 @@ wire_serde!(
 );
 
 /// Execution information matching C# `Execution`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Execution {
     /// Trigger type
     pub trigger: TriggerType,
@@ -175,7 +175,7 @@ wire_serde!(
 );
 
 /// Notification event arguments matching C# `RpcNotifyEventArgs`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcNotifyEventArgs {
     /// Contract that emitted the notification
     pub contract: UInt160,
