@@ -6,12 +6,17 @@ use neo_crypto::Base64;
 use neo_crypto::{ECCurve, ECPoint, Hex};
 use neo_primitives::{UInt160, UInt256};
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
 
 /// Represents a contract parameter value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value")]
+///
+/// The JSON wire form follows C# `ContractParameter.ToJson` exactly: the
+/// `"type"` tag is the C# enum name, byte arrays and signatures are Base64
+/// strings, integers are decimal strings of any magnitude, hashes are the
+/// `"0x"`-prefixed display hex and public keys are compressed hex. A null
+/// value (`Any`/`Void`/`InteropInterface`) omits the `"value"` key.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ContractParameterValue {
     /// Boolean value
     Boolean(bool),
@@ -42,11 +47,27 @@ pub enum ContractParameterValue {
 }
 
 /// Represents a contract parameter with a type and value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Contract parameters only ever cross a JSON boundary (the RPC surface),
+/// so serde delegates to [`Self::to_json`]/[`Self::from_json`] — the serde
+/// form IS the C# wire form.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ContractParameter {
     /// The parameter value
-    #[serde(flatten)]
     pub value: ContractParameterValue,
+}
+
+impl Serialize for ContractParameter {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContractParameter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let json = JsonValue::deserialize(deserializer)?;
+        Self::from_json(&json).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Decodes the Base64 text of a `ByteArray`/`Signature` JSON value.
@@ -489,5 +510,37 @@ mod tests {
             ContractParameterValue::String("test".to_string())
         );
         assert_eq!(param.to_json(), json);
+    }
+
+    #[test]
+    fn serde_matches_the_csharp_wire_form() {
+        // serde delegates to to_json/from_json, so the serde output must be
+        // the C# wire form: decimal-string integers, Base64 byte arrays and
+        // omitted values for the null-valued types.
+        let params = [
+            ContractParameter::boolean(true),
+            ContractParameter::integer(BigInt::from(-25)),
+            ContractParameter::byte_array(b"hello".to_vec()),
+            ContractParameter::string("neo".to_string()),
+            ContractParameter::hash160(
+                UInt160::parse("0x0bf916d727c75f2e51e1ab2c476304513da59701").unwrap(),
+            ),
+            ContractParameter::void(),
+        ];
+        for param in params {
+            let via_serde = serde_json::to_value(&param).unwrap();
+            assert_eq!(via_serde, param.to_json());
+            let round_tripped: ContractParameter = serde_json::from_value(via_serde).unwrap();
+            assert_eq!(round_tripped, param);
+        }
+
+        let integer = serde_json::to_value(ContractParameter::integer(BigInt::from(-25))).unwrap();
+        assert_eq!(integer["value"], "-25");
+        let bytes = serde_json::to_value(ContractParameter::byte_array(b"hi".to_vec())).unwrap();
+        assert_eq!(bytes["value"], Base64::encode(b"hi"));
+        assert_eq!(
+            serde_json::to_value(ContractParameter::void()).unwrap(),
+            serde_json::json!({"type": "Void"})
+        );
     }
 }
