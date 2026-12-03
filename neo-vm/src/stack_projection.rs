@@ -2,16 +2,16 @@
 //!
 //! Distributed from `neo-core::witness_rule::stack_projection`.
 //!
-//! `WitnessCondition` / `WitnessRule` are defined in `neo-io`, which must not
+//! `WitnessCondition` / `WitnessRule` are defined in `neo-codec`, which must not
 //! depend on the VM. The VM-facing projections therefore live here in `neo-vm`
-//! (which sits above `neo-io`) as trait methods rather than inherent methods on
-//! the `neo-io` types. This keeps `neo-io` free of any VM dependency and avoids
-//! an `neo-io <-> neo-vm` dependency cycle.
+//! (which sits above `neo-codec`) as trait methods rather than inherent methods on
+//! the `neo-codec` types. This keeps `neo-codec` free of any VM dependency and avoids
+//! an `neo-codec <-> neo-vm` dependency cycle.
 //!
 //! Layout matches C# `WitnessCondition.ToStackItem` / `WitnessRule.ToStackItem`.
 
 use crate::{StackItem, StackValue};
-use neo_io_crate::witness_rule::{WitnessCondition, WitnessRule};
+use neo_codec::witness_rule::{WitnessCondition, WitnessRule};
 
 /// Projects Neo witness-rule types onto VM stack values.
 pub trait ToStackValue {
@@ -113,7 +113,7 @@ impl ToStackItem for WitnessRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_io_crate::witness_rule::{WitnessConditionType, WitnessRuleAction};
+    use neo_codec::witness_rule::{WitnessConditionType, WitnessRuleAction};
     use neo_primitives::{UINT160_SIZE, UInt160};
 
     #[test]

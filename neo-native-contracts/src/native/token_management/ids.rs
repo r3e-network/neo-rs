@@ -4,7 +4,7 @@
 //!
 //! Import adaptation:
 //! - `crate::UInt160` -> `neo_primitives::UInt160`
-//! - `crate::cryptography::Crypto` -> `neo_crypto::Crypto`
+//! - `crate::cryptography::Crypto` -> `neo_cryptography::Crypto`
 //! - `crate::error::{CoreError, CoreResult}`
 //!   -> `neo_smart_contract::error::{CoreError, CoreResult}`
 //! - `crate::smart_contract::StorageKey` -> `neo_storage::StorageKey`
@@ -15,7 +15,7 @@
 use super::{ID, PREFIX_NFT_UNIQUE_ID_SEED, TokenManagement};
 use crate::native::NativeContract;
 use crate::native::helpers::encode_bigint;
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError, CoreResult};

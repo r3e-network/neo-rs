@@ -2,7 +2,7 @@ use super::controller::WalletConsensusSigner;
 use super::proposal::MempoolCandidateSource;
 use super::*;
 use neo_consensus::{ConsensusMessageType, ConsensusSigner};
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_protocol::ProtocolSettings;
 use neo_wallets::{KeyPair, Nep6Wallet};
 

@@ -127,7 +127,7 @@ impl StateServiceCommitHandlers {
         root_hash: &UInt256,
         index: u32,
     ) -> Result<(), StateServiceError> {
-        // The node-key layout belongs to `neo-crypto`'s trie module; the state
+        // The node-key layout belongs to `neo-cryptography`'s trie module; the state
         // service only namespaces whatever key the trie uses.
         let node = self
             .node_store

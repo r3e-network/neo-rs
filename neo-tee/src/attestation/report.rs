@@ -1,6 +1,6 @@
 //! Attestation report structures
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -293,7 +293,7 @@ impl AttestationReport {
     /// Create a simulated report for testing, with deterministic measurements
     /// derived from fixed seeds instead of a real enclave.
     pub fn simulated(report_data: [u8; 64]) -> Self {
-        use neo_crypto::Crypto;
+        use neo_cryptography::Crypto;
 
         // MRENCLAVE from the enclave code hash, MRSIGNER from the signer identity
         Self::simulated_with_measurements(

@@ -51,13 +51,13 @@ neo-actors = { workspace = true }
 neo-consensus = { workspace = true }
 # Task 177: bind directly to neo-smart-contract instead of neo-core::smart_contract re-exports.
 neo-smart-contract = { workspace = true }
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-vm = { workspace = true }
 # Task 156: bind directly to the canonical foundation crates instead of the
 # neo-core compatibility re-exports (pure `pub use` paths only).
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
-neo-io = { workspace = true }
+neo-codec = { workspace = true }
 neo-storage = { workspace = true }
 neo-rpc = { workspace = true, features = ["server"] }
 # System runtime (task 157): consumers bind to neo-system, not neo-core::neo_system.

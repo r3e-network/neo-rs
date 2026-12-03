@@ -1,5 +1,5 @@
-use neo_crypto::ECPoint;
-use neo_crypto::Hex;
+use neo_cryptography::ECPoint;
+use neo_cryptography::Hex;
 use neo_primitives::{Hardfork, constants};
 use neo_protocol::hardfork::HardforkManager;
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -289,6 +289,7 @@ fn network_settings_and_managers_use_shared_config_without_changing_key_bytes() 
                 (Hardfork::HfEchidna, 5_870_000),
                 (Hardfork::HfFaun, 12_960_000),
                 (Hardfork::HfGorgon, 17_960_000),
+                (Hardfork::HfHuyao, 21_560_000),
             ],
         ),
     ] {
@@ -329,9 +330,13 @@ fn network_settings_and_managers_use_shared_config_without_changing_key_bytes() 
         }
         assert_eq!(settings.hardforks.len(), heights.len());
         assert_eq!(manager.get_hardforks().len(), heights.len());
-        assert!(!settings.is_hardfork_defined(Hardfork::HfHuyao));
-        assert!(!settings.is_hardfork_enabled(Hardfork::HfHuyao, u32::MAX));
-        assert!(!manager.is_enabled(Hardfork::HfHuyao, u32::MAX));
+        // Huyao is the last config-managed hardfork: MainNet seeds still run
+        // 3.10.x without it, so it must stay undefined there.
+        if network == 860_833_102 {
+            assert!(!settings.is_hardfork_defined(Hardfork::HfHuyao));
+            assert!(!settings.is_hardfork_enabled(Hardfork::HfHuyao, u32::MAX));
+            assert!(!manager.is_enabled(Hardfork::HfHuyao, u32::MAX));
+        }
     }
 }
 

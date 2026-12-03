@@ -1,7 +1,7 @@
 //! Versioned data structures for policy-bound signing.
 
 use super::error::{SignError, SignErrorCode, SignResult};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

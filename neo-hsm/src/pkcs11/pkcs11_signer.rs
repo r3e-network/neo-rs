@@ -6,7 +6,7 @@ use crate::signer::{
     DeviceState, HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key,
 };
 use async_trait::async_trait;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use parking_lot::Mutex;
 use std::path::Path;
 
@@ -17,7 +17,7 @@ use cryptoki::{
     session::{Session, UserType},
     types::AuthPin,
 };
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 
 /// Thread-safe wrapper around cryptoki's `Pkcs11` context.
 ///

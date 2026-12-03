@@ -1,4 +1,4 @@
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::protocol_settings::ProtocolSettings;
 
@@ -68,7 +68,7 @@ fn mainnet_runtime_settings_match_shared_config_source() {
 }
 
 #[test]
-fn testnet_runtime_settings_match_neo_cli_3_10_2() {
+fn testnet_runtime_settings_match_neo_cli_3_11_3() {
     let core = ProtocolSettings::testnet();
     let official_committee = [
         "023e9b32ea89b94d066e649b124fd50e396ee91369e8e2a6ae1b11c170d022256d",
@@ -131,7 +131,7 @@ fn testnet_runtime_settings_match_neo_cli_3_10_2() {
     assert_eq!(core.hardforks.get(&Hardfork::HfEchidna), Some(&5_870_000));
     assert_eq!(core.hardforks.get(&Hardfork::HfFaun), Some(&12_960_000));
     assert_eq!(core.hardforks.get(&Hardfork::HfGorgon), Some(&17_960_000));
-    assert!(!core.hardforks.contains_key(&Hardfork::HfHuyao));
+    assert_eq!(core.hardforks.get(&Hardfork::HfHuyao), Some(&21_560_000));
 }
 
 #[test]

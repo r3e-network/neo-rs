@@ -2,8 +2,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use neo_crypto::Hex;
-use neo_io::{MemoryReader, Serializable};
+use neo_cryptography::Hex;
+use neo_codec::{MemoryReader, Serializable};
 use neo_json::JToken;
 use neo_ledger::verify_transaction_state_independent;
 use neo_primitives::{Verifiable, VerifyResult};
@@ -287,8 +287,8 @@ fn decode_binary(encoded: &str, label: &str) -> Result<Vec<u8>, ValidationResult
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
-    use neo_io::SerializableExtensions;
+    use neo_cryptography::Hex;
+    use neo_codec::SerializableExtensions;
     use neo_primitives::WitnessScope;
     use neo_protocol::payloads::Signer;
     use neo_protocol::witness::Witness;

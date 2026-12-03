@@ -4,7 +4,7 @@ use super::acceleration::*;
 use super::enums::*;
 
 use crate::test_support::{read_workspace_file, workspace_root};
-use neo_io::CacheCountersSnapshot;
+use neo_codec::CacheCountersSnapshot;
 use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;

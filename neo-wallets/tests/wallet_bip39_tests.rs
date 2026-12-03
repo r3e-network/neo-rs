@@ -1,4 +1,4 @@
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_wallets::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_entropy};
 
 #[test]

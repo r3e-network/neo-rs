@@ -7,7 +7,7 @@
 //! store for a stable, replayable baseline.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 
 /// Benchmark SHA-256 hashing with various input sizes.
 fn bench_sha256(c: &mut Criterion) {

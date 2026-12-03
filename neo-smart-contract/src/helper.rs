@@ -24,7 +24,7 @@
 
 use crate::application_engine::ApplicationEngine;
 use crate::error::{CoreError, CoreResult};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -279,7 +279,7 @@ impl Helper {
             }
             let key = &script[offset + 2..offset + 35];
             // C# decodes each point on Secp256r1; arbitrary data rejects the script.
-            ECPoint::from_bytes_with_curve(neo_crypto::ECCurve::Secp256r1, key).ok()?;
+            ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, key).ok()?;
             public_keys.push(key.to_vec());
             offset += 35;
             n += 1;
@@ -387,7 +387,7 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     // Valid secp256r1 compressed public keys for testing
     fn test_pubkey() -> Vec<u8> {

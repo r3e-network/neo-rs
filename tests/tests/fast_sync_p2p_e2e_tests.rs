@@ -6,7 +6,7 @@
 //! 3. P2P inventory message exchange, block payloads, and Merkle root determinism
 //! 4. Cross-node ledger snapshot consistency after fast-sync completion
 
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{InventoryType, UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::{ApplicationExecuted, Block as ExecBlock};

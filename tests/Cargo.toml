@@ -12,12 +12,12 @@ description = "Integration tests for neo-rs workspace layer boundaries and end-t
 [dependencies]
 # Layer 0 - Foundation
 neo-primitives = { workspace = true }
-neo-io = { workspace = true }
+neo-codec = { workspace = true }
 neo-json = { workspace = true }
 neo-storage = { workspace = true }
 
 # Layer 1 - Crypto
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 
 # Layer 2 - Protocol
 neo-protocol = { workspace = true }

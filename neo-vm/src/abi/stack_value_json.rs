@@ -19,7 +19,7 @@ use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, SeqAcce
 use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use super::{StackItemType, StackValue};
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 
 impl StackValue {
     /// Returns the C# `StackItemType` tag of this value.

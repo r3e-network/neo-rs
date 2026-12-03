@@ -8,8 +8,8 @@ use crate::StackItem;
 use crate::StackItemType;
 use crate::StackValue;
 use crate::reference_counter::ReferenceCounter;
-use neo_io_crate::var_int;
-use neo_io_crate::{IoError, MemoryReader};
+use neo_codec::var_int;
+use neo_codec::{IoError, MemoryReader};
 use num_bigint::BigInt;
 use std::collections::{HashSet, VecDeque};
 
@@ -478,7 +478,7 @@ impl BinarySerializer {
 mod tests {
     use super::*;
     use crate::ExecutionEngineLimits;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     #[test]
     fn deserialize_preserves_map_entry_order_for_roundtrip_bytes() {

@@ -1,6 +1,6 @@
 //! RPC wallet endpoints mirroring RpcServer.Wallet.cs.
 
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_native_contracts::native::{
     GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
 };

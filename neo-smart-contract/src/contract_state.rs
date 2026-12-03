@@ -6,11 +6,11 @@
 use crate::error::{CoreError, CoreResult};
 use crate::method_token::MethodToken;
 use crate::{helper::Helper, manifest::ContractManifest};
-use neo_crypto::{Base64, Crypto};
-use neo_io::serializable::helper::{
+use neo_cryptography::{Base64, Crypto};
+use neo_codec::serializable::helper::{
     get_var_size_bytes, get_var_size_serializable_slice, get_var_size_str,
 };
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_vm::{Interoperable, StackItem};
 use neo_vm::{OpCode, StackValue};

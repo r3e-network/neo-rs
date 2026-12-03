@@ -1,4 +1,4 @@
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::JObject;
 use neo_protocol::witness::Witness;
 use neo_protocol::witness::Witness as PayloadWitness;

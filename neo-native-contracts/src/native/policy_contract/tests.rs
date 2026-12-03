@@ -41,7 +41,7 @@ use crate::native::{
     AccountState, ContractManagement, GasToken, NativeContract, NativeHelpers, NeoToken,
     TreasuryContract,
 };
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::CallFlags;
 use neo_primitives::TransactionAttributeType;
 use neo_primitives::trigger_type::TriggerType;

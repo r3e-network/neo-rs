@@ -28,7 +28,7 @@ use neo_admin::{
     LogEntry, LogsReport, LogsSource, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTable,
     PeerTableStore, PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
 };
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
 use neo_primitives::time_provider::unix_secs;
 use neo_protocol::ProtocolSettings;

@@ -8,11 +8,11 @@
 //!     with sign-fill padding (total = 1 + target_len),
 //!   - neo-vm/src/script.rs get_jump_offset: next_position + offset in i32,
 //!     rejected when outside [0, len),
-//!   - neo-io/src/method_token.rs Serializable::size: 20 + varstr(method)
+//!   - neo-codec/src/method_token.rs Serializable::size: 20 + varstr(method)
 //!     + 2 + 1 + 1,
 //!   - neo-core/src/witness.rs size: varbytes(invocation) + varbytes(verification),
-//!   - neo-crypto/src/named_curve_hash.rs: 0x16..0x19 -> (curve, hash),
-//!   - neo-crypto/src/bip32.rs add_mod_order: (a + b) mod n, n = curve order.
+//!   - neo-cryptography/src/named_curve_hash.rs: 0x16..0x19 -> (curve, hash),
+//!   - neo-cryptography/src/bip32.rs add_mod_order: (a + b) mod n, n = curve order.
 //!
 //! Prusti 0.2.2 constraints honored: if/else only, literals only, no Option
 //! in pure code (sentinel u16/usize::MAX as "error"), guarded arithmetic.

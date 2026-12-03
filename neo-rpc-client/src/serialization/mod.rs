@@ -2,8 +2,8 @@
 
 pub mod stack_item_json;
 
-use neo_crypto::Base64;
-use neo_io::{BinaryWriter, IoResult, Serializable};
+use neo_cryptography::Base64;
+use neo_codec::{BinaryWriter, IoResult, Serializable};
 
 pub fn serializable_to_bytes<T>(value: &T) -> IoResult<Vec<u8>>
 where

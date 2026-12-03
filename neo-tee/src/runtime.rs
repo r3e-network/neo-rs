@@ -14,7 +14,7 @@ use crate::{
     },
     wallet::TeeWalletProvider,
 };
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use parking_lot::RwLock;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -536,7 +536,7 @@ fn parse_ordering_policy(policy: &str) -> FairOrderingPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
     use tempfile::tempdir;
 
     #[test]

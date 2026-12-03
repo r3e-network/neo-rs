@@ -21,7 +21,7 @@ use super::{
     policy_contract::PolicyContract,
 };
 use crate::native::ledger_contract::LedgerContract;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;

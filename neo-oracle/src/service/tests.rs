@@ -24,7 +24,7 @@ use crate::ports::{
 use crate::request::OracleRequest;
 
 use async_trait::async_trait;
-use neo_crypto::{Crypto, ECCurve, ECPoint, Hex, Secp256r1Crypto};
+use neo_cryptography::{Crypto, ECCurve, ECPoint, Hex, Secp256r1Crypto};
 use neo_primitives::{OracleResponseCode, UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;

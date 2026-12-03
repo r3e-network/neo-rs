@@ -4,7 +4,7 @@
 
 use super::super::token_transfer_key::TokenTransferKey;
 use super::token_id_integer;
-use neo_io::impl_serializable;
+use neo_codec::impl_serializable;
 use neo_primitives::UInt160;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};

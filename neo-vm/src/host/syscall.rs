@@ -17,7 +17,7 @@
 //!
 //! [`CallFlags`]: neo_primitives::CallFlags
 
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 
 #[derive(Clone, Copy)]
 #[cfg(test)]

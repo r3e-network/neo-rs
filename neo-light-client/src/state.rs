@@ -5,7 +5,7 @@
 //! is accepted only after [`HeaderChain::verify_state_root`] has checked its
 //! validator signature (see the crate trust model).
 
-use neo_crypto::{Crypto, mpt_trie::StateProof};
+use neo_cryptography::{Crypto, mpt_trie::StateProof};
 use neo_native_contracts::native::{PREFIX_ACCOUNT, decode_account_balance};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Witness;

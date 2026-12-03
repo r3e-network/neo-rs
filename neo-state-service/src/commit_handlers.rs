@@ -36,7 +36,7 @@ use super::context::StateCommitContext;
 use super::state_root::CURRENT_VERSION;
 use super::{PostPersistCommit, StateRoot, ValidatedRootPersisted};
 use crate::store::PREFIX_LOCAL_ROOT_INDEX;
-use neo_crypto::mpt_trie::{
+use neo_cryptography::mpt_trie::{
     GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptStoreSnapshot, Trie,
     node_key,
 };
@@ -274,7 +274,7 @@ pub struct StateServiceCommitHandlers {
     pending_state_root: Arc<Mutex<Option<StateRoot>>>,
     /// Fully resolved paths from the pending trie. This advances only together
     /// with `pending_state_root`, after the block snapshot accepts its writes.
-    pending_root_node: Arc<Mutex<Option<neo_crypto::mpt_trie::Node>>>,
+    pending_root_node: Arc<Mutex<Option<neo_cryptography::mpt_trie::Node>>>,
     /// Contract storage changes staged by the committing phase. Consumed by
     /// the committed phase together with the pending state root and cleared
     /// by rollback, so an abandoned block never leaks its changeset.
@@ -290,7 +290,7 @@ pub struct StateServiceCommitHandlers {
     current_root: Arc<Mutex<Option<UInt256>>>,
     /// Structural-sharing root retained only after the corresponding block is
     /// durable. Copy-on-write keeps this committed baseline immutable.
-    current_root_node: Arc<Mutex<Option<neo_crypto::mpt_trie::Node>>>,
+    current_root_node: Arc<Mutex<Option<neo_cryptography::mpt_trie::Node>>>,
     /// Optional observer notified whenever a validated root is persisted
     event_sink: Option<Arc<dyn Fn(ValidatedRootPersisted) + Send + Sync>>,
     /// Optional diagnostic sink shared with clones of this handler.

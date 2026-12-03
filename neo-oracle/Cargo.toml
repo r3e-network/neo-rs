@@ -16,8 +16,8 @@ workspace = true
 # Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 neo-json = { workspace = true }
 # Ported neo-go NeoFS helpers (the `parseNeoFSURL` URI dialect); see
 # `neofs::parse::parse_neofs_request_neogo` for the interop fallback.

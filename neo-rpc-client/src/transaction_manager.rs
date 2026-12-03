@@ -10,7 +10,7 @@
 // modifications are permitted.
 
 use crate::{Nep17Api, RpcClient, RpcError, TransactionManagerFactory};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_native_contracts::native::{GasToken, NativeContract};
 use neo_primitives::UInt160;
 use neo_protocol::payloads::{Signer, Transaction, TransactionAttribute};

@@ -16,7 +16,7 @@ impl ConsensusService {
         &self,
         payload: &ConsensusPayload,
     ) -> ConsensusResult<Vec<u8>> {
-        use neo_io::BinaryWriter;
+        use neo_codec::BinaryWriter;
 
         let sender = self.dbft_sender(payload.validator_index)?;
         let message_bytes = payload.to_message_bytes();
@@ -46,7 +46,7 @@ impl ConsensusService {
         payload: &ConsensusPayload,
     ) -> ConsensusResult<UInt256> {
         let unsigned = self.dbft_unsigned_extensible_bytes(payload)?;
-        let hash_bytes = neo_crypto::Crypto::sha256(&unsigned);
+        let hash_bytes = neo_cryptography::Crypto::sha256(&unsigned);
         UInt256::from_bytes(&hash_bytes).map_err(|e| {
             ConsensusError::state_error(format!("Failed to compute dBFT payload hash: {e}"))
         })

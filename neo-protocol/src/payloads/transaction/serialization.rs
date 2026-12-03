@@ -3,11 +3,11 @@ use super::{
     HEADER_SIZE, MAX_TRANSACTION_ATTRIBUTES, MAX_TRANSACTION_SIZE, Signer, Transaction,
     TransactionAttribute,
 };
-use neo_io::serializable::helper::{
+use neo_codec::serializable::helper::{
     deserialize_array_with, deserialize_exact_array, get_var_size_bytes,
     get_var_size_serializable_slice, serialize_array,
 };
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 

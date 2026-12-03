@@ -8,11 +8,11 @@
 //! - `crate::smart_contract::binary_serializer::BinarySerializer` → `neo_vm::BinarySerializer`
 //! - `crate::smart_contract::native::Role` → `crate::native::Role`
 //! - `crate::smart_contract::storage_key::StorageKey` → `neo_storage::StorageKey`
-//! - `crate::{ECCurve, ECPoint}` → `neo_crypto::{ECCurve, ECPoint}`
+//! - `crate::{ECCurve, ECPoint}` → `neo_cryptography::{ECCurve, ECPoint}`
 
 use super::RoleManagement;
 use crate::native::Role;
-use neo_crypto::{ECCurve, ECPoint};
+use neo_cryptography::{ECCurve, ECPoint};
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};
 use neo_storage::StorageKey;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection};

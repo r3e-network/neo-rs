@@ -6,11 +6,11 @@
 //!
 //! Migrated from `neo-core::smart_contract::key_builder`. Rewrites applied:
 //! - `crate::CoreError` -> `crate::error::CoreError` (this crate's own error type)
-//! - `crate::cryptography::{ECPoint, ECCurve}` -> `neo_crypto::{ECPoint, ECCurve}`
+//! - `crate::cryptography::{ECPoint, ECCurve}` -> `neo_cryptography::{ECPoint, ECCurve}`
 //! - `crate::smart_contract::StorageKey` -> `neo_storage::StorageKey`
 
 use crate::error::CoreError;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use std::ops::{Deref, DerefMut};
 
 pub use neo_storage::KeyBuilderError;
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn test_add_ecpoint() {
-        use neo_crypto::{ECCurve, Hex};
+        use neo_cryptography::{ECCurve, Hex};
 
         let point_bytes =
             Hex::try_decode("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c")

@@ -9,7 +9,7 @@
 // Redistribution and use in source and binary forms, with or without
 // modifications are permitted.
 
-use neo_io_crate::impl_serializable;
+use neo_codec::impl_serializable;
 use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 

@@ -5,7 +5,7 @@
 //! a future height, differs from the expected hash, or carries an invalid
 //! validator witness.
 
-use neo_crypto::mpt_trie::{MemorySnapshot, Trie};
+use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
 use neo_primitives::UInt256;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::store::Store;

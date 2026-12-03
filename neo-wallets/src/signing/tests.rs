@@ -15,7 +15,7 @@ use super::types::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use neo_crypto::{Crypto, CryptoResult, Secp256r1Crypto};
+use neo_cryptography::{Crypto, CryptoResult, Secp256r1Crypto};
 use neo_primitives::time_provider::TimeSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

@@ -23,7 +23,7 @@ use super::state::{
 };
 use super::{HashOrIndex, LedgerContract, PersistedTransactionState};
 use crate::native::{policy_contract::PolicyContract, trimmed_block::TrimmedBlock};
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;

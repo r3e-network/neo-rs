@@ -8,7 +8,7 @@
 //! - `crate::smart_contract::call_flags::CallFlags` -> `neo_primitives::CallFlags`
 //! - `crate::smart_contract::manifest::contract_manifest::MAX_MANIFEST_LENGTH`
 //!   -> `neo_smart_contract::manifest::contract_manifest::MAX_MANIFEST_LENGTH`
-//! - `crate::neo_io::Serializable` -> `neo_io::Serializable`
+//! - `crate::neo_codec::Serializable` -> `neo_codec::Serializable`
 //!
 
 use super::*;
@@ -99,7 +99,7 @@ impl ContractManagement {
         // Update NEF if provided
         if let Some(nef_bytes) = nef_file {
             let mut reader = MemoryReader::new(&nef_bytes);
-            let nef = <NefFile as neo_io::Serializable>::deserialize(&mut reader)
+            let nef = <NefFile as neo_codec::Serializable>::deserialize(&mut reader)
                 .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
 
             Self::validate_nef_file(&nef)?;

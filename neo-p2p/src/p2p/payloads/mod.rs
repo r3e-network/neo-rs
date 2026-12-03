@@ -3,7 +3,7 @@
 // Licensed under the MIT License
 // See LICENSE file for details
 
-//! Simple P2P payload types that depend only on neo-io and neo-primitives.
+//! Simple P2P payload types that depend only on neo-codec and neo-primitives.
 
 /// Address payload for peer discovery.
 pub mod addr_payload;

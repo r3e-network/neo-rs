@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Block;
 use neo_smart_contract::application_engine::Nep17Parser;

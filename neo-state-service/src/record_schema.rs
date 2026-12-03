@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn trie_node_key_matches_documented_layout() {
-        let mpt_key = neo_crypto::mpt_trie::node_key(&UInt256::from([0x33u8; 32]));
+        let mpt_key = neo_cryptography::mpt_trie::node_key(&UInt256::from([0x33u8; 32]));
         assert_eq!(mpt_key.len(), 33);
         let key = trie_node_key(&mpt_key).to_array();
         assert_eq!(&key[..4], &i32::MIN.to_le_bytes());

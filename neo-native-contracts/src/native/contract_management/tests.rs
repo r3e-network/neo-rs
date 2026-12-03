@@ -2,19 +2,19 @@
 //! tests.rs - Unit tests for ContractManagement
 //!
 //! Migrated from `neo-core/src/smart_contract/native/contract_management/tests.rs`.
-//! Import roots move to their owning crates: `crate::neo_io` → `neo_io`,
+//! Import roots move to their owning crates: `crate::neo_codec` → `neo_codec`,
 //! `crate::neo_vm`/`crate::smart_contract::binary_serializer` → `neo_vm`,
 //! `crate::network::p2p::payloads::*`/`crate::witness`/`crate::protocol_settings`
 //! → `neo_protocol`, `crate::persistence::*` → `neo_storage`,
 //! `crate::smart_contract::*` → `neo_smart_contract`/`neo_primitives`,
-//! `crate::wallets::KeyPair` → `neo_crypto` P-256 primitives (no neo-wallets
+//! `crate::wallets::KeyPair` → `neo_cryptography` P-256 primitives (no neo-wallets
 //! dev-dependency; breaks the native-contracts <-> wallets dev cycle),
 //! `crate::{UInt160, Verifiable, WitnessScope}` → `neo_primitives`.
 //!
 
 use super::*;
-use neo_crypto::{ECC, ECCurve, ECDsa, ECPoint};
-use neo_io::BinaryWriter;
+use neo_cryptography::{ECC, ECCurve, ECDsa, ECPoint};
+use neo_codec::BinaryWriter;
 use neo_primitives::trigger_type::TriggerType;
 use neo_primitives::{CallFlags, ContractParameterType, UInt160, Verifiable, WitnessScope};
 use neo_protocol::ProtocolSettings;
@@ -377,7 +377,7 @@ fn update_preserves_storage_and_increments_counter() {
 
     let mut updated_manifest = default_manifest();
     updated_manifest.name = contract.manifest.name.clone();
-    // P-256 fixtures built straight from neo-crypto so this test needs no
+    // P-256 fixtures built straight from neo-cryptography so this test needs no
     // neo-wallets dev-dependency (cycle breaker); mirrors what KeyPair did.
     let private_key = [1u8; 32];
     let signature = ECDsa::sign(

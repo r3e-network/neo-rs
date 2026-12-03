@@ -590,9 +590,9 @@ fn script_builder_emit_syscall_hashes_with_neo_vm_rs_directly() {
 #[test]
 fn witness_rules_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    // The witness-rule stack projection is owned by neo-vm: it sits above neo-io
+    // The witness-rule stack projection is owned by neo-vm: it sits above neo-codec
     // (which owns `WitnessCondition` / `WitnessRule`) and owns `StackValue` /
-    // `StackItem`, so the projection stays globally unique there and neo-io stays
+    // `StackItem`, so the projection stays globally unique there and neo-codec stays
     // free of a VM dependency. neo-smart-contract keeps only a re-export shim;
     // guard both sides so the projection stays StackValue-first and single-owner.
     let canonical = read_source(workspace.join("neo-vm/src/stack_projection.rs"));
@@ -663,11 +663,11 @@ fn witness_rules_project_through_neo_vm_rs_stack_value() {
         );
     }
 
-    // The protocol model itself is owned by `neo-primitives`; `neo-io` keeps only
+    // The protocol model itself is owned by `neo-primitives`; `neo-codec` keeps only
     // the binary codec. Guard the split so the model is not duplicated back into
     // the I/O crate.
     let model = read_source(workspace.join("neo-primitives/src/witness_rule.rs"));
-    let codec = read_source(workspace.join("neo-io/src/witness_rule/mod.rs"));
+    let codec = read_source(workspace.join("neo-codec/src/witness_rule/mod.rs"));
     for required in [
         "pub enum WitnessCondition",
         "pub struct WitnessRule",
@@ -688,7 +688,7 @@ fn witness_rules_project_through_neo_vm_rs_stack_value() {
     ] {
         assert!(
             !codec.contains(forbidden),
-            "neo-io must keep only the witness-rule codec, not the model ({forbidden})"
+            "neo-codec must keep only the witness-rule codec, not the model ({forbidden})"
         );
     }
     assert!(
@@ -696,7 +696,7 @@ fn witness_rules_project_through_neo_vm_rs_stack_value() {
             "pub use neo_primitives::{WitnessCondition, WitnessRule, WitnessRuleAction};"
         ) || codec
             .contains("pub use neo_primitives::witness_rule::{WitnessCondition, WitnessRule}"),
-        "neo-io should re-export the neo-primitives witness-rule model"
+        "neo-codec should re-export the neo-primitives witness-rule model"
     );
 }
 

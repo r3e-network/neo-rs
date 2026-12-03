@@ -3,8 +3,8 @@
 //! The canonical definition lives in `neo-storage`. This module provides the
 //! contract-owned cache extension for BigInteger and Interoperable payloads.
 
-use neo_io::serializable::helper::get_var_size_bytes;
-use neo_io::{IoResult, MemoryReader};
+use neo_codec::serializable::helper::get_var_size_bytes;
+use neo_codec::{IoResult, MemoryReader};
 use neo_storage::types::storage_item::CacheProvider;
 use neo_vm::{BinarySerializer, ExecutionEngineLimits, Interoperable};
 use num_bigint::BigInt;

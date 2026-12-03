@@ -10,7 +10,7 @@
 //!
 //! ## Design Principles
 //!
-//! - **Zero dependencies on other neo-* crates** (except neo-io for serialization traits)
+//! - **Zero dependencies on other neo-* crates** (except neo-codec for serialization traits)
 //! - **C# Neo compatibility**: Matches the behavior of Neo C# implementation
 //! - **Efficient**: Optimized for blockchain operations
 //!

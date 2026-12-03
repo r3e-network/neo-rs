@@ -1,6 +1,6 @@
 //! Differential tests for direct native NEP-17 dispatch versus the canonical VM.
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_native_contracts::native::NativeHelpers;
 use neo_native_contracts::{GasToken, NativeContract, NeoToken};
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, WitnessScope};

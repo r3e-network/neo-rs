@@ -57,7 +57,7 @@ pub mod mempool {
 }
 
 pub mod state {
-    use neo_crypto::Crypto;
+    use neo_cryptography::Crypto;
     use neo_primitives::{UInt160, UInt256};
     use std::collections::BTreeMap;
 

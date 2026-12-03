@@ -1,12 +1,12 @@
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;
 use neo_rpc_client::models::RpcRawMemPool;
 // `TrimmedBlock::try_from_block` and the RPC converters operate on the execution block
 // representation owned by `neo-protocol`, matching the native `LedgerContract` API.
-use neo_io::SerializableExtensions as SerializableExt;
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::SerializableExtensions as SerializableExt;
+use neo_codec::{MemoryReader, Serializable};
 use neo_native_contracts::native::LedgerContract;
 use neo_native_contracts::native::trimmed_block::TrimmedBlock;
 use neo_primitives::VerifyResult;
@@ -63,7 +63,7 @@ fn make_ledger_block(
             .iter()
             .map(neo_protocol::payloads::Transaction::hash)
             .collect();
-        neo_crypto::MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
+        neo_cryptography::MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
     };
 
     let header = LedgerBlockHeader::new(
@@ -144,7 +144,7 @@ fn serialize_test_stack_value(value: &StackValue) -> Vec<u8> {
 
 fn store_committee(
     store: &mut neo_storage::persistence::StoreCache,
-    committee: &[neo_crypto::ECPoint],
+    committee: &[neo_cryptography::ECPoint],
 ) {
     const PREFIX_COMMITTEE: u8 = 0x0e;
     let neo_token_id = neo_native_contracts::native::composition::standard_registry()
@@ -169,7 +169,7 @@ fn store_committee(
 
 fn store_candidate_state(
     store: &mut neo_storage::persistence::StoreCache,
-    candidate: &neo_crypto::ECPoint,
+    candidate: &neo_cryptography::ECPoint,
     registered: bool,
     votes: BigInt,
 ) {
@@ -183,7 +183,7 @@ fn store_candidate_state(
 
 fn store_candidate_state_raw(
     store: &mut neo_storage::persistence::StoreCache,
-    candidate: &neo_crypto::ECPoint,
+    candidate: &neo_cryptography::ECPoint,
     bytes: Vec<u8>,
 ) {
     const PREFIX_CANDIDATE: u8 = 0x21;

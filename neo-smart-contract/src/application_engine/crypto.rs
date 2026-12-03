@@ -1,6 +1,6 @@
 //! ApplicationEngine.Crypto - matches C# Neo.SmartContract.ApplicationEngine.Crypto.cs
 use super::*;
-use neo_crypto::{CryptoError, Secp256r1Crypto};
+use neo_cryptography::{CryptoError, Secp256r1Crypto};
 /// The base price of CheckMultisig is zero (matches C# InteropDescriptor).
 /// The syscall charges `CHECK_SIG_PRICE * n` where `n` is the number of public keys.
 ///

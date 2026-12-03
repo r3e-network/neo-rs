@@ -1,7 +1,7 @@
 use super::trie_stores::{BlockTrieNodeStore, STATE_ROOT_NODE_CACHE_CAPACITY};
 use super::*;
 use crate::services::StateStoreService;
-use neo_crypto::mpt_trie::{ProofCache, ProofCacheNamespace};
+use neo_cryptography::mpt_trie::{ProofCache, ProofCacheNamespace};
 use neo_protocol::execution::{ApplicationExecuted, Block, BlockHeader};
 use neo_storage::persistence::providers::memory_store::MemoryStore;
 use neo_storage::persistence::store::Store;

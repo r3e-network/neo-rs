@@ -1,5 +1,5 @@
 //! Prusti pilot batch 4 — Phase A remainder: encoding length formulas
-//! (neo-crypto/src/encoding.rs delegating to hex/base64 crates) and the
+//! (neo-cryptography/src/encoding.rs delegating to hex/base64 crates) and the
 //! Base58Check address payload validation order
 //! (neo-primitives/src/base58_check.rs + constants.rs).
 //!

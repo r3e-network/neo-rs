@@ -11,8 +11,8 @@ pub mod signer;
 pub mod transaction;
 pub mod transaction_attribute;
 
-use neo_crypto::Crypto;
-use neo_io::{BinaryWriter, IoResult};
+use neo_cryptography::Crypto;
+use neo_codec::{BinaryWriter, IoResult};
 use neo_primitives::UInt256;
 use neo_primitives::error::{PrimitiveError, PrimitiveResult};
 

@@ -1,8 +1,8 @@
 //! Recovery messages - for consensus state recovery.
 
 use crate::{ConsensusMessageType, ConsensusResult};
-use neo_io::serializable::helper::{deserialize_array, get_var_size_bytes, serialize_array};
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::serializable::helper::{deserialize_array, get_var_size_bytes, serialize_array};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +68,7 @@ pub struct ChangeViewPayloadCompact {
 }
 
 impl Serializable for ChangeViewPayloadCompact {
-    fn deserialize(reader: &mut MemoryReader) -> neo_io::IoResult<Self> {
+    fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
         let validator_index = reader.read_u8()?;
         let original_view_number = reader.read_u8()?;
         let timestamp = reader.read_u64()?;
@@ -81,7 +81,7 @@ impl Serializable for ChangeViewPayloadCompact {
         })
     }
 
-    fn serialize(&self, writer: &mut BinaryWriter) -> neo_io::IoResult<()> {
+    fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
         writer.write_u8(self.validator_index)?;
         writer.write_u8(self.original_view_number)?;
         writer.write_u64(self.timestamp)?;
@@ -104,7 +104,7 @@ pub struct PreparationPayloadCompact {
 }
 
 impl Serializable for PreparationPayloadCompact {
-    fn deserialize(reader: &mut MemoryReader) -> neo_io::IoResult<Self> {
+    fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
         let validator_index = reader.read_u8()?;
         let invocation_script = reader.read_var_bytes(MAX_INVOCATION_SCRIPT)?;
         Ok(Self {
@@ -113,7 +113,7 @@ impl Serializable for PreparationPayloadCompact {
         })
     }
 
-    fn serialize(&self, writer: &mut BinaryWriter) -> neo_io::IoResult<()> {
+    fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
         writer.write_u8(self.validator_index)?;
         writer.write_var_bytes(&self.invocation_script)?;
         Ok(())
@@ -138,7 +138,7 @@ pub struct CommitPayloadCompact {
 }
 
 impl Serializable for CommitPayloadCompact {
-    fn deserialize(reader: &mut MemoryReader) -> neo_io::IoResult<Self> {
+    fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
         let view_number = reader.read_u8()?;
         let validator_index = reader.read_u8()?;
         let signature = reader.read_bytes(64)?;
@@ -151,12 +151,12 @@ impl Serializable for CommitPayloadCompact {
         })
     }
 
-    fn serialize(&self, writer: &mut BinaryWriter) -> neo_io::IoResult<()> {
+    fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
         writer.write_u8(self.view_number)?;
         writer.write_u8(self.validator_index)?;
         // Commit.Signature is fixed 64 bytes (secp256r1 r||s).
         if self.signature.len() != 64 {
-            return Err(neo_io::IoError::invalid_data(
+            return Err(neo_codec::IoError::invalid_data(
                 "CommitPayloadCompact signature must be 64 bytes",
             ));
         }

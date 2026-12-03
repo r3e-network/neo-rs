@@ -176,14 +176,14 @@ impl HashComputationError {
     }
 }
 
-impl From<neo_io_crate::IoError> for HashComputationError {
-    fn from(error: neo_io_crate::IoError) -> Self {
+impl From<neo_codec::IoError> for HashComputationError {
+    fn from(error: neo_codec::IoError) -> Self {
         Self::new(error.to_string())
     }
 }
 
-impl From<neo_io_crate::IoError> for P2PError {
-    fn from(error: neo_io_crate::IoError) -> Self {
+impl From<neo_codec::IoError> for P2PError {
+    fn from(error: neo_codec::IoError) -> Self {
         Self::io(error.to_string())
     }
 }

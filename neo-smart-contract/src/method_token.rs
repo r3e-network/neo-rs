@@ -3,7 +3,7 @@
 //! This is a smart-contract concept: it describes a method a contract calls
 //! statically (contract hash, method name, argument count, return flag and
 //! `CallFlags`). It therefore lives with the smart-contract model instead of
-//! the generic `neo-io` codec crate, which only supplies the serialization
+//! the generic `neo-codec` codec crate, which only supplies the serialization
 //! primitives used below.
 //!
 //! Serialization has exactly one validated path: the [`Serializable`]
@@ -12,8 +12,8 @@
 //! callers go through [`Serializable`] (or `BinarySerializer`), so a token can
 //! never be written or read in a shape that validation would reject.
 
-use neo_io::serializable::helper::get_var_size_str;
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::serializable::helper::get_var_size_str;
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{CallFlags, UInt160};
 use serde::{Deserialize, Serialize};
 
@@ -247,7 +247,7 @@ fn parse_call_flags_names(value: &str) -> Result<CallFlags, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_io::BinaryWriter;
+    use neo_codec::BinaryWriter;
 
     fn token(method: &str) -> MethodToken {
         MethodToken::new(UInt160::zero(), method.to_string(), 2, true, CallFlags::ALL)

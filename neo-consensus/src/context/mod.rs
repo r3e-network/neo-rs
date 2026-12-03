@@ -2,7 +2,7 @@
 
 use crate::{ChangeViewReason, ConsensusError, ConsensusResult};
 use lru::LruCache;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

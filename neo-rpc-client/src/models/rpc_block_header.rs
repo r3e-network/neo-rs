@@ -10,7 +10,7 @@
 // modifications are permitted.
 
 use super::super::utility::RpcUtility;
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
@@ -81,7 +81,7 @@ impl RpcBlockHeader {
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
     use super::*;
-    use neo_crypto::Base64;
+    use neo_cryptography::Base64;
     use neo_json::JArray;
 
     fn sample_witness_json(invocation: &[u8], verification: &[u8]) -> JObject {

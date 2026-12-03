@@ -59,10 +59,10 @@
 //! Layer 2 (VM and protocol): neo-consensus, neo-vm
 //!            │
 //!            ▼
-//! Layer 1 (Crypto): neo-crypto
+//! Layer 1 (Crypto): neo-cryptography
 //!            │
 //!            ▼
-//! Layer 0 (Foundation): neo-primitives, neo-io
+//! Layer 0 (Foundation): neo-primitives, neo-codec
 //! ```
 //!
 //! ## Consensus Flow

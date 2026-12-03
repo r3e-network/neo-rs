@@ -120,11 +120,11 @@ impl ConsensusActor {
         );
     }
 
-    fn load_validators(&self, next_index: u32) -> Vec<neo_crypto::ECPoint> {
+    fn load_validators(&self, next_index: u32) -> Vec<neo_cryptography::ECPoint> {
         load_validators(&self.system, next_index)
     }
 
-    fn build_validator_infos(validators: &[neo_crypto::ECPoint]) -> Vec<ValidatorInfo> {
+    fn build_validator_infos(validators: &[neo_cryptography::ECPoint]) -> Vec<ValidatorInfo> {
         validators
             .iter()
             .enumerate()
@@ -136,7 +136,7 @@ impl ConsensusActor {
             .collect()
     }
 
-    fn find_signing_key(&self, validators: &[neo_crypto::ECPoint]) -> Option<u8> {
+    fn find_signing_key(&self, validators: &[neo_cryptography::ECPoint]) -> Option<u8> {
         find_signing_key(&self.wallet, validators)
     }
 

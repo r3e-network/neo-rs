@@ -2,7 +2,7 @@
 // Licensed under the MIT License. See LICENSE file for details.
 use super::{cached_sha256, codec_hash, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_io::IoResult;
+use neo_codec::IoResult;
 use neo_primitives::PrimitiveResult;
 use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};

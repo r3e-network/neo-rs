@@ -6,13 +6,13 @@ members = [
     "neo-primitives",
 
     # Cryptography (hashing, ECC, signatures)
-    "neo-crypto",
+    "neo-cryptography",
 
     # Storage traits and abstractions
     "neo-storage",
 
-    # IO (matches C# Neo.IO)
-    "neo-io",
+    # Binary codec (BinaryReader/Writer, Serializable, var-int)
+    "neo-codec",
 
     # JSON (matches C# Neo.Json)
     "neo-json",
@@ -155,9 +155,9 @@ unused_dependencies = "allow"
 # === Internal crates ===
 # Foundation layer
 neo-primitives = { path = "neo-primitives", version = "0.23.0" }
-neo-crypto = { path = "neo-crypto", version = "0.23.0" }
+neo-cryptography = { path = "neo-cryptography", version = "0.23.0" }
 neo-storage = { path = "neo-storage", version = "0.23.0" }
-neo-io = { path = "neo-io", version = "0.23.0" }
+neo-codec = { path = "neo-codec", version = "0.23.0" }
 neo-json = { path = "neo-json", version = "0.23.0" }
 
 # Core layer
@@ -171,17 +171,17 @@ neo-native-contracts = { path = "neo-native-contracts", version = "0.23.0" }
 neo-actors = { path = "neo-actors", version = "0.23.0" }
 
 # Application layer crates (task 89).
-neo-ledger = { path = "neo-ledger" }
-neo-smart-contract = { path = "neo-smart-contract" }
-neo-p2p = { path = "neo-p2p" }
-neo-mempool = { path = "neo-mempool" }
-neo-state-service = { path = "neo-state-service" }
-neo-system = { path = "neo-system" }
-neo-wallets = { path = "neo-wallets" }
-neo-oracle = { path = "neo-oracle" }
-neo-fs = { path = "neo-fs" }
-neo-consensus = { path = "neo-consensus" }
-neo-tee = { path = "neo-tee" }
+neo-ledger = { path = "neo-ledger", version = "0.23.0" }
+neo-smart-contract = { path = "neo-smart-contract", version = "0.23.0" }
+neo-p2p = { path = "neo-p2p", version = "0.23.0" }
+neo-mempool = { path = "neo-mempool", version = "0.23.0" }
+neo-state-service = { path = "neo-state-service", version = "0.23.0" }
+neo-system = { path = "neo-system", version = "0.23.0" }
+neo-wallets = { path = "neo-wallets", version = "0.23.0", default-features = false }
+neo-oracle = { path = "neo-oracle", version = "0.23.0" }
+neo-fs = { path = "neo-fs", version = "0.23.0" }
+neo-consensus = { path = "neo-consensus", version = "0.23.0" }
+neo-tee = { path = "neo-tee", version = "0.23.0" }
 neo-hsm = { path = "neo-hsm" }
 neo-ai-agent = { path = "neo-ai-agent", version = "0.23.0" }
 neo-probe = { path = "neo-probe", version = "0.23.0" }
@@ -338,7 +338,7 @@ proptest = "=1.7.0"
 # Compression and metrics (always enabled)
 # lz4_flex 0.10.0 is affected by RUSTSEC-2026-0041 (CVSS 8.2: decompression can
 # leak uninitialized memory). 0.12.1 fixes it and keeps the same
-# compress_prepend_size / decompress_size_prepended API used by neo-io & neo-core.
+# compress_prepend_size / decompress_size_prepended API used by neo-codec & neo-core.
 lz4_flex = "0.12.1"
 prometheus = "0.14"
 sysinfo = "0.29"

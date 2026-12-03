@@ -24,7 +24,7 @@ state-verifier = ["dep:neo-wallets"]
 # Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-storage = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-smart-contract = { workspace = true }
@@ -32,7 +32,7 @@ neo-smart-contract = { workspace = true }
 # binary serializer; verification tests drive OpCode scripts.
 neo-vm = { workspace = true }
 # Shared binary reader/writer vocabulary used by the StateRoot payload.
-neo_io_crate = { path = "../neo-io", package = "neo-io" }
+neo-codec = { workspace = true }
 # Optional: enabled by the state-verifier feature (verification surface).
 neo-wallets = { workspace = true, optional = true }
 

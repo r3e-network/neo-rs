@@ -1,4 +1,4 @@
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::{JObject, JToken};
 use neo_vm::StackValue;
 use num_bigint::BigInt;

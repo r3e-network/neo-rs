@@ -25,7 +25,7 @@ impl Block {
         self.header.hash()
     }
     /// Gets the header hash with potential wire errors.
-    pub fn try_hash(&self) -> neo_io::IoResult<UInt256> {
+    pub fn try_hash(&self) -> neo_codec::IoResult<UInt256> {
         self.header.try_hash()
     }
     /// Gets the block height.
@@ -52,8 +52,8 @@ impl Block {
     /// Returns the serialized size of the block.
     /// This is an approximation based on header size plus transaction sizes.
     pub fn size(&self) -> usize {
-        use neo_io::Serializable;
-        use neo_io::serializable::helper::get_var_size_usize;
+        use neo_codec::Serializable;
+        use neo_codec::serializable::helper::get_var_size_usize;
         // Header size + transaction count varint + sum of transaction sizes
         let header_size = self.header.size();
         let tx_count_size = get_var_size_usize(self.transactions.len());

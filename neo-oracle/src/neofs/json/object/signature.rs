@@ -1,7 +1,7 @@
 use super::super::super::proto::neofs_v2;
 
 pub fn neofs_json_signature(sig: &neofs_v2::refs::Signature) -> Option<String> {
-    use neo_crypto::Base64;
+    use neo_cryptography::Base64;
     use std::convert::TryFrom;
     let key = Base64::encode(&sig.key);
     let sign = Base64::encode(&sig.sign);

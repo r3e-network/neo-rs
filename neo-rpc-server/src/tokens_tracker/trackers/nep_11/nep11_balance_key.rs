@@ -3,7 +3,7 @@
 //! Storage key for NEP-11 (NFT) balances.
 
 use super::token_id_integer;
-use neo_io::impl_serializable;
+use neo_codec::impl_serializable;
 use neo_primitives::UInt160;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};

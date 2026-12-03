@@ -4,7 +4,7 @@ use crate::config::{UpstreamConfig, UpstreamCredentials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::{Hardfork, UInt256};
 use neo_protocol::ProtocolSettings;
 use serde::{Deserialize, Serialize};

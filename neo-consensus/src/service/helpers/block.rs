@@ -2,11 +2,11 @@ use crate::context::ValidatorInfo;
 use neo_primitives::{UInt160, UInt256};
 
 pub(in crate::service) fn compute_merkle_root(hashes: &[UInt256]) -> UInt256 {
-    neo_crypto::MerkleTree::compute_root(hashes).unwrap_or_else(UInt256::zero)
+    neo_cryptography::MerkleTree::compute_root(hashes).unwrap_or_else(UInt256::zero)
 }
 
 pub(in crate::service) fn compute_next_consensus_address(validators: &[ValidatorInfo]) -> UInt160 {
-    use neo_crypto::ECPoint;
+    use neo_cryptography::ECPoint;
     use neo_vm::ScriptBuilder;
 
     if validators.is_empty() {
@@ -41,7 +41,7 @@ pub(in crate::service) fn compute_header_hash(
     primary_index: u8,
     next_consensus: UInt160,
 ) -> UInt256 {
-    use neo_io::BinaryWriter;
+    use neo_codec::BinaryWriter;
 
     let mut writer = BinaryWriter::new();
     writer
@@ -70,5 +70,5 @@ pub(in crate::service) fn compute_header_hash(
         .expect("infallible: in-memory write");
 
     // Matches C# `Verifiable.CalculateHash()` (single SHA-256 over unsigned bytes).
-    UInt256::from(neo_crypto::Crypto::sha256(&writer.into_bytes()))
+    UInt256::from(neo_cryptography::Crypto::sha256(&writer.into_bytes()))
 }

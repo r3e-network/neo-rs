@@ -41,7 +41,7 @@ neo-vm = { workspace = true }
 # Internal crates (registered in workspace.dependencies)
 neo-ledger = { workspace = true }
 neo-storage = { workspace = true }
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-oracle = { workspace = true }
 
@@ -56,9 +56,8 @@ neo-smart-contract = { workspace = true }
 # actor runtime instead of the neo-core `runtime` compatibility re-export
 # (same types, TypeId-preserving).
 neo-actors = { workspace = true }
-# Shared caches (HashSetCache/RelayCache) used by the P2P actors. Bound under
-# the historical `neo_io_crate` alias used throughout the moved code.
-neo_io_crate = { path = "../neo-io", package = "neo-io" }
+# Shared caches (HashSetCache/RelayCache) used by the P2P actors.
+neo-codec = { workspace = true }
 # Execution payload types used by the moved converters and unit tests.
 neo-protocol = { workspace = true }
 

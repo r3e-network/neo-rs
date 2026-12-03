@@ -277,7 +277,7 @@ impl Drop for SecureKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     #[test]
     fn test_seal_unseal() {

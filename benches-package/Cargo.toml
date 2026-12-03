@@ -12,8 +12,8 @@ rocksdb = ["neo-storage/rocksdb"]
 [dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
 neo-smart-contract = { workspace = true }
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }

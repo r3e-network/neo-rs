@@ -299,7 +299,7 @@ impl ConsensusService {
     /// * `Err(ConsensusError)` - If data preparation fails
     fn prepare_block_data(&self) -> ConsensusResult<BlockData> {
         // Get validator public keys for multi-sig witness
-        let validator_pubkeys: Vec<neo_crypto::ECPoint> = self
+        let validator_pubkeys: Vec<neo_cryptography::ECPoint> = self
             .context
             .validators
             .iter()

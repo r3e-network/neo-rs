@@ -10,7 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::transaction::Transaction;
 
 fuzz_target!(|data: &[u8]| {

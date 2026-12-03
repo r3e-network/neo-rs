@@ -12,7 +12,7 @@
 use super::hooks::RpcClientHooks;
 use super::{DEFAULT_HTTP_TIMEOUT, RpcClient};
 use crate::RpcError;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_protocol::ProtocolSettings;
 use reqwest::{Client, Url};
 use std::sync::Arc;

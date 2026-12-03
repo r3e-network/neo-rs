@@ -4,7 +4,7 @@ use super::super::super::super::object::neofs_json_owner_id;
 use super::super::context::{
     neofs_json_container_session_context, neofs_json_object_session_context,
 };
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 
 pub(super) fn neofs_json_session_token_body(
     body: &neofs_v2::session::session_token::Body,

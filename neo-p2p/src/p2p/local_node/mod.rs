@@ -73,7 +73,7 @@ use crate::p2p::services::PeerManagerService;
 use crate::p2p::{NetworkMessage, PeerContribution, ProtocolMessage};
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, Props, Terminated};
-use neo_io_crate::{BinaryWriter, Serializable};
+use neo_codec::{BinaryWriter, Serializable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rand::{seq::IteratorRandom, thread_rng};

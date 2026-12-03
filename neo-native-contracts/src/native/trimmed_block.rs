@@ -1,4 +1,4 @@
-use neo_io::impl_serializable;
+use neo_codec::impl_serializable;
 use neo_primitives::UInt256;
 use neo_protocol::execution::{Block, BlockHeader};
 use neo_smart_contract::error::CoreResult;

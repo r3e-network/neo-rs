@@ -1,6 +1,6 @@
 use super::*;
 use crate::enclave::EnclaveConfig;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use tempfile::tempdir;
 
 fn setup_service() -> (tempfile::TempDir, AttestationService) {

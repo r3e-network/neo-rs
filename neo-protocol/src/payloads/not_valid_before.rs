@@ -1,6 +1,6 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use neo_io::impl_serializable;
+use neo_codec::impl_serializable;
 use serde::{Deserialize, Serialize};
 
 /// A not-valid-before transaction attribute.

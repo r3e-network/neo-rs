@@ -2,7 +2,7 @@
 use super::native_interop::Bls12381Interop;
 use super::*;
 use crate::iterators::IteratorInterop;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
 use num_traits::Zero;

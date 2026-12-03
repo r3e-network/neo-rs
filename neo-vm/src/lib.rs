@@ -4,6 +4,7 @@
 // See LICENSE file for details
 
 #![warn(missing_docs)]
+#![feature(never_type)]
 //! # Neo Virtual Machine (`NeoVM`)
 //!
 //! An embedded Neo Virtual Machine runtime for `neo-core`.
@@ -51,10 +52,10 @@
 //! Layer 2 (VM and protocol): neo-vm, neo-core, neo-consensus
 //!            │
 //!            ▼
-//! Layer 1 (Crypto): neo-crypto
+//! Layer 1 (Crypto): neo-cryptography
 //!            │
 //!            ▼
-//! Layer 0 (Foundation): neo-primitives, neo-io
+//! Layer 0 (Foundation): neo-primitives, neo-codec
 //! ```
 //!
 //! ## Key Components
@@ -221,7 +222,7 @@ pub mod slot;
 pub mod stack_item;
 
 /// Witness-rule stack projection (`ToStackItem` / `ToStackValue` for
-/// `neo-io`'s `WitnessCondition` / `WitnessRule`).
+/// `neo-codec`'s `WitnessCondition` / `WitnessRule`).
 pub mod stack_projection;
 
 // ============================================================================
@@ -320,7 +321,7 @@ pub use stack_projection::{
 // ============================================================================
 
 /// Production I/O implementation.
-pub use neo_io_crate as io;
+pub use neo_codec as io;
 
 // ============================================================================
 // Fast Path Execution Vocabulary

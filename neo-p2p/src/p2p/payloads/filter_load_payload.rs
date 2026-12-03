@@ -9,9 +9,9 @@
 // Redistribution and use in source and binary forms, with or without
 // modifications are permitted.
 
-use neo_crypto::bloom_filter::BloomFilter;
-use neo_io_crate::serializable::helper::get_var_size_bytes;
-use neo_io_crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::bloom_filter::BloomFilter;
+use neo_codec::serializable::helper::get_var_size_bytes;
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 
 /// Maximum filter size (36000 bytes)

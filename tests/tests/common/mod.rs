@@ -1,5 +1,5 @@
 use neo_consensus::{ConsensusError, ConsensusResult, ConsensusSignContext, ConsensusSigner};
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_primitives::UInt160;
 
 pub struct TestConsensusSigner {

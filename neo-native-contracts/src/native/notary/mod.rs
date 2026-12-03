@@ -22,7 +22,7 @@ use super::{
     NativeContract, NativeMethod, Role, gas_token::GasToken, ledger_contract::LedgerContract,
     policy_contract::PolicyContract, role_management::RoleManagement,
 };
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::{CallFlags, UInt160, WitnessScope};
 use neo_protocol::payloads::{Transaction, TransactionAttributeType};
 use neo_smart_contract::application_engine::ApplicationEngine;
@@ -654,7 +654,7 @@ impl Notary {
         &self,
         snapshot: &PersistenceDataCache,
         queries: Option<&dyn NativeChainQueries>,
-    ) -> Result<Vec<neo_crypto::ECPoint>> {
+    ) -> Result<Vec<neo_cryptography::ECPoint>> {
         let ledger = LedgerContract::new();
         let current_height = ledger
             .current_index(snapshot)
@@ -670,8 +670,8 @@ impl Notary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::signature::{ECC, ECDsa};
-    use neo_crypto::{ECCurve, ECPoint};
+    use neo_cryptography::signature::{ECC, ECDsa};
+    use neo_cryptography::{ECCurve, ECPoint};
     use neo_primitives::trigger_type::TriggerType;
     use neo_primitives::{UInt256, Verifiable};
     use neo_protocol::ProtocolSettings;

@@ -23,7 +23,7 @@
 //! Complements the hand-baked `csharp_vm_vectors.rs` parity probes (inline hex,
 //! 26 cases) by consuming the full generated JSON corpora end-to-end.
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_vm::{ExecutionEngine, Script, VmState};
 use serde_json::Value;
 

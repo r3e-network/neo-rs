@@ -7,7 +7,7 @@ use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
 use crate::rpc_server_settings::{RpcServerSettings, UnhandledExceptionPolicy};
 use bytes::Bytes;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
 use std::collections::HashSet;

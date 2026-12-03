@@ -15,7 +15,7 @@
 //! caught because the server must satisfy both.
 
 use super::Pki;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_tee::attestation::AttestationConfig;
 use neo_tee::{AttestationReport, AttestationService, EnclaveConfig, TeeEnclave};
 use neo_wallets::signing::{

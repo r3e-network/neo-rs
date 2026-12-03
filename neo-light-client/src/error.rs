@@ -46,7 +46,7 @@ pub enum ChainError {
     MissingStateValidators,
     /// A header could not be (de)serialized or hashed.
     #[error(transparent)]
-    Io(#[from] neo_io::IoError),
+    Io(#[from] neo_codec::IoError),
     /// The signing data of a header could not be derived.
     #[error(transparent)]
     Primitive(#[from] neo_primitives::PrimitiveError),
@@ -63,7 +63,7 @@ pub enum StateError {
     KeyMismatch { proven: Vec<u8> },
     /// The trie rejected the proof or the stored value is not an account.
     #[error(transparent)]
-    Trie(#[from] neo_crypto::mpt_trie::MptError),
+    Trie(#[from] neo_cryptography::mpt_trie::MptError),
     /// The proven value is not a fungible token account.
     #[error(transparent)]
     Account(#[from] neo_smart_contract::error::CoreError),

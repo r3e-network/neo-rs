@@ -15,7 +15,7 @@
 use crate::wallet::{WalletError, WalletResult};
 use aes::Aes256;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
-use neo_crypto::{Base58, Crypto, ECC, ECCurve, ct_hash_slice_eq};
+use neo_cryptography::{Base58, Crypto, ECC, ECCurve, ct_hash_slice_eq};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -347,7 +347,7 @@ mod tests {
     use super::*;
     use crate::helper::Helper;
     use crate::key_pair::KeyPair;
-    use neo_crypto::Base64;
+    use neo_cryptography::Base64;
 
     const ADDRESS_VERSION: u8 = 0x35;
 

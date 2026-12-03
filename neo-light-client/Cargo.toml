@@ -21,8 +21,8 @@ default = []
 # builds for wasm32-unknown-unknown, so the browser build (neo-web) can link
 # this crate without pulling in the socket or storage backends of the node.
 neo-primitives = { workspace = true }
-neo-io = { workspace = true }
-neo-crypto = { workspace = true }
+neo-codec = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-protocol = { workspace = true }
 neo-vm = { workspace = true }
 neo-smart-contract = { workspace = true }

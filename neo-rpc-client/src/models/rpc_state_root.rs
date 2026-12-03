@@ -95,7 +95,7 @@ impl RpcStateRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Base64;
+    use neo_cryptography::Base64;
     use neo_json::JArray;
 
     #[test]

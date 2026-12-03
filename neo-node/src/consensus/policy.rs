@@ -1,7 +1,7 @@
 use super::*;
 
 use neo_consensus::{ProposalLimits, ProposalPolicy};
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_native_contracts::native::LedgerContract;
 use neo_native_contracts::native::ledger_contract::HashOrIndex;
 use neo_protocol::payloads::{Header, TransactionAttribute, Witness};
@@ -34,7 +34,7 @@ pub(super) fn extract_signature(witness: &Witness) -> Option<Vec<u8>> {
 pub(super) fn build_proposal_policy(
     system: &neo_system::NeoSystem,
     settings: &DbftSettings,
-    validators: &[neo_crypto::ECPoint],
+    validators: &[neo_cryptography::ECPoint],
 ) -> ProposalPolicy {
     let protocol = system.settings();
     let limits = ProposalLimits::new(
@@ -49,7 +49,7 @@ pub(super) fn build_proposal_policy(
     )
 }
 
-fn estimate_header_size(validators: &[neo_crypto::ECPoint], m: usize) -> usize {
+fn estimate_header_size(validators: &[neo_cryptography::ECPoint], m: usize) -> usize {
     if validators.is_empty() || m == 0 {
         return 0;
     }

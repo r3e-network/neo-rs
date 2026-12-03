@@ -63,7 +63,7 @@
 //!   a documented gap (see the crate-level SGX status notes).
 
 use crate::error::{TeeError, TeeResult};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use std::fs;
 use std::path::{Path, PathBuf};
 

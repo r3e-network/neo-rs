@@ -1,5 +1,5 @@
 use super::*;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 impl TeeMempool {
     /// Phase A decrypt stage: resolve every `Encrypted` entry through the
     /// fail-closed [`ContentState`] state machine.

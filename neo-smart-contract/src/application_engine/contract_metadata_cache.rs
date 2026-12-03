@@ -19,7 +19,7 @@
 
 use crate::contract_state::ContractState;
 use dashmap::DashMap;
-use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
+use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use neo_primitives::UInt160;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};

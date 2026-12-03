@@ -1,5 +1,5 @@
 use super::*;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::WitnessScope;
 use neo_vm::binary_serializer::BinarySerializer;
 impl ApplicationEngine {

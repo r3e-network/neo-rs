@@ -12,7 +12,7 @@ use neo_vm::{BinarySerializer, ExecutionEngineLimits, StackValue};
 // Phase 1 S3: public test-support helper compiled unconditionally so
 // cross-crate consumers (neo-system blockchain tests) can seed the same
 // role-designation records.
-pub fn serialize_role_public_keys(public_keys: &[neo_crypto::ECPoint]) -> Vec<u8> {
+pub fn serialize_role_public_keys(public_keys: &[neo_cryptography::ECPoint]) -> Vec<u8> {
     let value = StackValue::Array(
         public_keys
             .iter()

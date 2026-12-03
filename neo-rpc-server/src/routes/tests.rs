@@ -7,7 +7,7 @@ use crate::rpc_server::RpcHandler;
 use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::KeyPair;
 use parking_lot::RwLock;

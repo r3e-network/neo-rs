@@ -8,7 +8,7 @@
 //! # Dependencies
 //!
 //! Only `neo-protocol` canonical payloads (`Block`, `Header`, `Transaction`,
-//! `Extensible`), this crate's own payload types, `neo-io`, and `neo-primitives`.
+//! `Extensible`), this crate's own payload types, `neo-codec`, and `neo-primitives`.
 
 use super::message::Message;
 use super::message_command::MessageCommand;
@@ -19,7 +19,7 @@ use super::payloads::{
     AddrPayload, FilterAddPayload, FilterLoadPayload, GetBlockByIndexPayload, GetBlocksPayload,
     InvPayload, PingPayload, VersionPayload,
 };
-use neo_io_crate::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::{Block, Extensible, Transaction};
 
 // ---------------------------------------------------------------------------
@@ -299,7 +299,7 @@ impl NetworkMessage {
     /// payload, so this is safe to use as a memory/write-budget charge.
     pub fn wire_size(&self) -> usize {
         let payload = self.payload.wire_payload_size();
-        2 + neo_io_crate::var_int::encoded_len(payload as u64) + payload
+        2 + neo_codec::var_int::encoded_len(payload as u64) + payload
     }
 
     /// Returns the message encoded as wire bytes (flags + command + payload).
@@ -321,7 +321,7 @@ impl NetworkMessage {
     /// Decodes a message from raw wire bytes (flags + command + var payload).
     pub fn from_bytes(bytes: &[u8]) -> P2PResult<Self> {
         let mut reader = MemoryReader::new(bytes);
-        let message: super::Message = neo_io_crate::Serializable::deserialize(&mut reader)
+        let message: super::Message = neo_codec::Serializable::deserialize(&mut reader)
             .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?;
 
         if reader.remaining() != 0 {

@@ -10,8 +10,8 @@
 //! Mirrors of:
 //!   - neo-core/src/validation.rs bounds (2 MiB block, 512 txs, version 0,
 //!     primary < validators, genesis timestamp 1468595301000, 900000 ms drift),
-//!   - neo-crypto/src/ecc.rs key sizes (r1/k1: 33/65, Ed25519: 32/32),
-//!   - neo-crypto/src/bloom_filter.rs seed/bit-index math.
+//!   - neo-cryptography/src/ecc.rs key sizes (r1/k1: 33/65, Ed25519: 32/32),
+//!   - neo-cryptography/src/bloom_filter.rs seed/bit-index math.
 //!
 //! Re-run:  cd .tools && ./verus.exe ../formal/prusti/pilot_verus6.rs
 

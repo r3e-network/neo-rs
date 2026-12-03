@@ -27,7 +27,7 @@ pub use controller::DbftConsensusController;
 
 const CONSENSUS_STATE_KEY: [u8; 1] = [0xf4];
 
-fn load_validators(system: &neo_system::NeoSystem, next_index: u32) -> Vec<neo_crypto::ECPoint> {
+fn load_validators(system: &neo_system::NeoSystem, next_index: u32) -> Vec<neo_cryptography::ECPoint> {
     let store_cache = system.store_cache();
     let snapshot = store_cache.data_cache();
     let settings = system.settings();
@@ -42,7 +42,7 @@ fn load_validators(system: &neo_system::NeoSystem, next_index: u32) -> Vec<neo_c
     result.unwrap_or_else(|_| settings.standby_validators())
 }
 
-fn find_signing_key(wallet: &Arc<dyn Wallet>, validators: &[neo_crypto::ECPoint]) -> Option<u8> {
+fn find_signing_key(wallet: &Arc<dyn Wallet>, validators: &[neo_cryptography::ECPoint]) -> Option<u8> {
     validators
         .iter()
         .enumerate()
@@ -92,7 +92,7 @@ struct ConsensusActor {
     current_block_index: Option<u32>,
     current_prev_hash: Option<UInt256>,
     prev_timestamp: Option<u64>,
-    validators: Vec<neo_crypto::ECPoint>,
+    validators: Vec<neo_cryptography::ECPoint>,
     validator_infos: Vec<ValidatorInfo>,
     my_index: Option<u8>,
     recovery_path: PathBuf,

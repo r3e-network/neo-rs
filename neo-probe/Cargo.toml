@@ -16,7 +16,7 @@ description = "Capability-restricted detached transaction prevalidation worker"
 [dependencies]
 async-trait = { workspace = true }
 neo-ai-agent = { workspace = true }
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-native-contracts = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }

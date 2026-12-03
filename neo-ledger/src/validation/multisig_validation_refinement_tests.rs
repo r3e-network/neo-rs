@@ -17,7 +17,7 @@
 //! - account_binding: Script hash matches account parameter exactly
 
 use super::witness_crypto::verify_witness_multi_signature;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_primitives::UInt160;
 use neo_smart_contract::helper::Helper;
 

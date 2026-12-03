@@ -1,5 +1,5 @@
-//! Prusti pilot batch 3 — neo-io varint family, phase A expansion.
-//! Mirrors neo-io/src/var_int.rs faithfully (if/else only: Prusti 0.2.2 pure
+//! Prusti pilot batch 3 — neo-codec varint family, phase A expansion.
+//! Mirrors neo-codec/src/var_int.rs faithfully (if/else only: Prusti 0.2.2 pure
 //! functions reject `match`; literals only: `Shl` unsupported).
 
 use prusti_contracts::*;
@@ -11,7 +11,7 @@ const VAR_INT_U32_MARKER: u8 = 254;
 /// Byte marker that widens the encoding to 8 payload bytes.
 const VAR_INT_U64_MARKER: u8 = 255;
 
-/// Mirror of neo-io `encoded_len`: bytes required to encode `value`.
+/// Mirror of neo-codec `encoded_len`: bytes required to encode `value`.
 #[pure]
 #[ensures(result >= 1)]
 pub fn encoded_len(value: u64) -> usize {

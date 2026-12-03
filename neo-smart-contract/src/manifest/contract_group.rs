@@ -4,14 +4,14 @@
 
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
-use neo_crypto::Base64;
-use neo_crypto::Crypto;
-use neo_crypto::{ECCurve, ECPoint, Hex};
+use neo_cryptography::Base64;
+use neo_cryptography::Crypto;
+use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_primitives::constants::ADDRESS_SIZE;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
 use std::convert::TryFrom;
-// Removed neo_cryptography dependency - using external crypto crates directly
+// Removed neo_cryptographygraphy dependency - using external crypto crates directly
 use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +68,7 @@ impl ContractGroup {
         let signature_array: [u8; 64] = <[u8; 64]>::try_from(self.signature.as_slice())
             .map_err(|_| Error::invalid_data("Invalid signature length"))?;
 
-        match neo_crypto::crypto_utils::Secp256r1Crypto::verify_prehash(
+        match neo_cryptography::crypto_utils::Secp256r1Crypto::verify_prehash(
             &Crypto::sha256(contract_hash),
             &signature_array,
             &public_key_bytes,
@@ -240,7 +240,7 @@ struct ContractGroupSerde {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     fn sample_group() -> ContractGroup {
         let encoded =

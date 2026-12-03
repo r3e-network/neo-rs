@@ -1,6 +1,6 @@
 //! File and hashing helpers shared by the audit, action and durable-action stores.
 
-use neo_crypto::{Crypto, Hex};
+use neo_cryptography::{Crypto, Hex};
 use neo_primitives::time_provider::unix_millis;
 use serde::Serialize;
 use std::path::{Path, PathBuf};

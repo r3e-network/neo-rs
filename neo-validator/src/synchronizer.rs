@@ -5,7 +5,7 @@ use crate::executor::{BlockExecutor, ExecutionOutcome};
 use crate::state::{GateRegistry, ValidationPhase, VerifiedPoint};
 use crate::upstream::{BlockEvidence, NodeKind, NodeRpc, validate_protocol_identity};
 use anyhow::{Context, Result, bail};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;

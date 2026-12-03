@@ -1,4 +1,4 @@
-//! Verus pilot 2 — varint family (neo-io/src/var_int.rs), spec/proof/exec layers.
+//! Verus pilot 2 — varint family (neo-codec/src/var_int.rs), spec/proof/exec layers.
 //!
 //! Counterpart of the Prusti `pilot_batch3.rs` specs, cross-checking the same
 //! properties with Verus/Z3 linear arithmetic:

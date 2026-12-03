@@ -16,7 +16,7 @@ description = "Storage traits and abstractions for Neo blockchain"
 [dependencies]
 # Internal crates
 neo-primitives = { workspace = true }
-neo-io = { workspace = true }
+neo-codec = { workspace = true }
 rocksdb = { workspace = true, optional = true }
 
 # Serialization

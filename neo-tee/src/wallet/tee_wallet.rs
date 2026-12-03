@@ -3,7 +3,7 @@
 use crate::enclave::TeeEnclave;
 use crate::error::{TeeError, TeeResult};
 use crate::wallet::SealedKey;
-use neo_crypto::{Crypto, Hex, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 use neo_primitives::time_provider::unix_secs;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};

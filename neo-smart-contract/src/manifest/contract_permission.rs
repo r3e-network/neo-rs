@@ -6,11 +6,11 @@ use super::{ContractManifest, ContractPermissionDescriptor, WildCardContainer};
 use crate::error::CoreError;
 use crate::error::CoreError as Error;
 use crate::error::CoreResult;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
-// Removed neo_cryptography dependency - using external crypto crates directly
+// Removed neo_cryptographygraphy dependency - using external crypto crates directly
 use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 

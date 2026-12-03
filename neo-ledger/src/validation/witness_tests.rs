@@ -1,6 +1,6 @@
 use super::resolver::VerifiableExt;
 use super::witness::verify_witnesses;
-use neo_io::{BinaryWriter, Serializable};
+use neo_codec::{BinaryWriter, Serializable};
 use neo_native_contracts::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::{
     ContractBasicMethod, ContractParameterType, SerializablePayload, UInt160, UInt256, Verifiable,

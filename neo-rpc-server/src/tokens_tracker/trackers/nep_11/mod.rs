@@ -21,7 +21,7 @@ fn token_id_integer(token: &[u8]) -> BigInt {
 #[cfg(test)]
 mod tests {
     use super::{Nep11BalanceKey, Nep11TransferKey};
-    use neo_io::{BinaryWriter, Serializable};
+    use neo_codec::{BinaryWriter, Serializable};
     use neo_primitives::UInt160;
 
     fn hash(seed: u8) -> UInt160 {

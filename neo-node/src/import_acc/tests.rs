@@ -8,7 +8,7 @@ use crate::import_batching::ImportDrainPolicy;
 use crate::import_telemetry::{
     FastPathDeltas, ImportCounters, ParallelDeltas, PersistenceProfileDeltas,
 };
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
 use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
@@ -699,7 +699,7 @@ fn write_archive(path: &Path, first_index: u32, blocks: &[Block]) {
     acc.write_all(&(blocks.len() as u32).to_le_bytes())
         .expect("ACC count");
     for block in blocks {
-        let mut writer = neo_io::BinaryWriter::new();
+        let mut writer = neo_codec::BinaryWriter::new();
         block.serialize(&mut writer).expect("serialize block");
         let payload = writer.into_bytes();
         acc.write_all(&(payload.len() as u32).to_le_bytes())

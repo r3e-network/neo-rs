@@ -16,8 +16,8 @@ description = "dBFT consensus for Neo blockchain"
 [dependencies]
 # Internal crates
 neo-primitives = { workspace = true }
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 neo-vm = { workspace = true }
 
 # Async runtime

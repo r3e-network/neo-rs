@@ -4,7 +4,7 @@ use super::rules::{
     BlockValidationError, validate_block_size, validate_block_version, validate_transaction_count,
     validate_wire_transaction_count_raw,
 };
-use neo_crypto::MerkleTree;
+use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
 use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::Block;

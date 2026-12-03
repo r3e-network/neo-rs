@@ -2,7 +2,7 @@
 //!
 //! The list-witness execution header and single-witness payload header remain
 //! distinct representations. This is their shared block-hash preimage layout.
-use neo_io::{BinaryWriter, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

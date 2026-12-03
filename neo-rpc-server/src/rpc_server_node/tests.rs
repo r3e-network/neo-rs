@@ -1,8 +1,8 @@
 use super::*;
 use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Base64;
-use neo_io::SerializableExtensions as SerializableExt;
+use neo_cryptography::Base64;
+use neo_codec::SerializableExtensions as SerializableExt;
 use neo_ledger::TransactionVerificationContext;
 use neo_ledger::verify_transaction;
 use neo_native_contracts::native::GasToken;

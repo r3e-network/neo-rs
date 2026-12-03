@@ -3,7 +3,7 @@
 //! Storage key for NEP-17 transfer records.
 
 use super::super::token_transfer_key::TokenTransferKey;
-use neo_io::{BinaryWriter, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;

@@ -1,6 +1,6 @@
 use super::super::super::NeoFsAuth;
 use super::super::super::proto::neofs_v2;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 
 const NEOFS_SDK_VERSION_MAJOR: u32 = 2;
 const NEOFS_SDK_VERSION_MINOR: u32 = 11;
@@ -90,5 +90,5 @@ fn decode_neofs_signature_bytes(value: &str) -> Result<Vec<u8>, String> {
 
 use super::super::super::auth::strip_bearer_prefix;
 use super::super::super::json::normalize_neofs_hex_header;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use prost::Message;

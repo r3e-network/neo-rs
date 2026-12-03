@@ -21,8 +21,8 @@ mod tests {
         InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
     };
     use crate::state_service::StateServiceSettings;
-    use neo_io_crate::BinaryWriter;
-    use neo_io_crate::Serializable;
+    use neo_codec::BinaryWriter;
+    use neo_codec::Serializable;
     use neo_ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
     use neo_native_contracts::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
     use neo_native_contracts::gas_token::GasToken;

@@ -18,7 +18,7 @@
 
 use neo_consensus::context::{ConsensusContext, ValidatorInfo};
 use neo_consensus::messages::commit::CommitMessage;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 
 // ============================================================================
@@ -111,22 +111,22 @@ fn test_quorum_n_equals_4_config_standard_neo() {
     let validators = vec![
         ValidatorInfo {
             index: 0,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         },
         ValidatorInfo {
             index: 1,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         },
         ValidatorInfo {
             index: 2,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         },
         ValidatorInfo {
             index: 3,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         },
     ];
@@ -153,7 +153,7 @@ fn test_quorum_n_equals_7_typical_dft_network() {
     let validators: Vec<ValidatorInfo> = (0..7)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -192,7 +192,7 @@ fn test_quorum_n_equals_10_large_consensus_group() {
     let validators: Vec<ValidatorInfo> = (0..10)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -233,7 +233,7 @@ fn test_quorum_formula_mathematical_accuracy() {
         let validators: Vec<ValidatorInfo> = (0..*n as usize)
             .map(|i| ValidatorInfo {
                 index: i as u8,
-                public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+                public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
                 script_hash: UInt160::zero(),
             })
             .collect();
@@ -256,7 +256,7 @@ fn test_first_writer_wins_duplicate_prevention() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -281,7 +281,7 @@ fn test_first_writer_wins_across_views() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -309,7 +309,7 @@ fn test_multiple_validators_no_conflicts() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -343,7 +343,7 @@ fn test_view_number_matching_for_finality() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -378,7 +378,7 @@ fn test_off_view_commits_stored_but_not_counted() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -420,7 +420,7 @@ fn test_coq_lemma_m_formula_integration() {
         let validators: Vec<ValidatorInfo> = (0..n)
             .map(|i| ValidatorInfo {
                 index: i as u8,
-                public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+                public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
                 script_hash: UInt160::zero(),
             })
             .collect();
@@ -445,7 +445,7 @@ fn test_coq_lemma_f_bound_verification() {
         let validators: Vec<ValidatorInfo> = (0..n)
             .map(|i| ValidatorInfo {
                 index: i as u8,
-                public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+                public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
                 script_hash: UInt160::zero(),
             })
             .collect();
@@ -468,7 +468,7 @@ fn test_minimum_validator_count() {
     let validators: Vec<ValidatorInfo> = (0..4)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -494,7 +494,7 @@ fn test_single_validator_configuration_edge_case() {
     // Degenerate case: single validator (not realistic but tests boundary)
     let validators = vec![ValidatorInfo {
         index: 0,
-        public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+        public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
         script_hash: UInt160::zero(),
     }];
 
@@ -545,7 +545,7 @@ fn test_full_finality_workflow() {
     let validators: Vec<ValidatorInfo> = (0..7)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();
@@ -582,7 +582,7 @@ fn test_partial_commit_scenario_without_finality() {
     let validators: Vec<ValidatorInfo> = (0..10)
         .map(|i| ValidatorInfo {
             index: i as u8,
-            public_key: ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         })
         .collect();

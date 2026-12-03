@@ -1,4 +1,4 @@
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::{JArray, JObject, JToken};
 use neo_primitives::OracleResponseCode;
 use neo_primitives::{UInt160, UInt256};

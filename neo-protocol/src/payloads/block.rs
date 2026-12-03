@@ -2,8 +2,8 @@
 // Licensed under the MIT License. See LICENSE file for details.
 use super::{Header, Transaction, codec_hash};
 use crate::witness::{Witness, WitnessData};
-use neo_crypto::MerkleTree;
-use neo_io::{IoResult, Serializable};
+use neo_cryptography::MerkleTree;
+use neo_codec::{IoResult, Serializable};
 use neo_primitives::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};

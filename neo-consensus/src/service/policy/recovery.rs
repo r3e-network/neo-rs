@@ -84,12 +84,12 @@ mod tests {
         vec![
             ValidatorInfo {
                 index: 0,
-                public_key: neo_crypto::ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+                public_key: neo_cryptography::ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
                 script_hash: UInt160::zero(),
             },
             ValidatorInfo {
                 index: 1,
-                public_key: neo_crypto::ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+                public_key: neo_cryptography::ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
                 script_hash: UInt160::zero(),
             },
         ]

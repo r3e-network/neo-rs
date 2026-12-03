@@ -1,6 +1,6 @@
 use super::super::auth::{salt_message_wallet_connect, strip_bearer_prefix};
 use super::super::json::normalize_neofs_hex_header;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 
 #[test]
 fn normalize_neofs_hex_header_strips_prefix() {

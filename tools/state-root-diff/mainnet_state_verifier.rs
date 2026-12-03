@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
 use clap::{Parser, ValueEnum};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::{BlockLike, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;

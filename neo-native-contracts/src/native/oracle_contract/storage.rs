@@ -1,7 +1,7 @@
 //! Oracle storage helpers (keys, request/id-list serialization).
 //!
 //! Migrated from `neo-core/src/smart_contract/native/oracle_contract/storage.rs`.
-//! Import adaptation: `crate::cryptography::*` → `neo_crypto::*`; `crate::error::*`
+//! Import adaptation: `crate::cryptography::*` → `neo_cryptography::*`; `crate::error::*`
 //! → `neo_smart_contract::error::*`; `crate::neo_vm::StackItem` → `neo_vm::StackItem`;
 //! `crate::persistence::*` → `neo_storage::persistence::*`;
 //! `crate::smart_contract::StorageItem` → `neo_storage::StorageItem`;
@@ -17,7 +17,7 @@ use super::{
     PREFIX_REQUEST, PREFIX_REQUEST_ID, PendingRequest,
 };
 use crate::native::oracle_request::{OracleRequest, OracleRequestStackProjection};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
 use neo_smart_contract::binary_serializer::BinarySerializer;
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};

@@ -36,7 +36,7 @@ use futures::StreamExt;
 use futures::stream;
 use neo_fs::grpc::{NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter};
 use neo_fs::{ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::block::Block;
 use neo_system::NeoSystem;
 use tracing::{info, warn};

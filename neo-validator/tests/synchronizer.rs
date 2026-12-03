@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use neo_io::SerializableExtensions;
+use neo_codec::SerializableExtensions;
 use neo_primitives::{Hardfork, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;

@@ -19,8 +19,8 @@ neo-primitives = { workspace = true }
 # The synchronous `send` resolves its request through the shared sync-to-async
 # bridge (`block_on_send`) instead of a crate-local runtime decision.
 neo-actors = { workspace = true }
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 # Phase 2 S5: the client is a transaction-building client (mempool-like
 # reviewed downward edges): it binds ledger/VM/native-contract vocabulary
 # directly instead of routing through neo-system. Ledger *storage* is no

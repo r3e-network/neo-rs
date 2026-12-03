@@ -1,5 +1,5 @@
-use neo_crypto::Base64;
-use neo_crypto::Hex;
+use neo_cryptography::Base64;
+use neo_cryptography::Hex;
 
 use super::super::decode_raw_base58;
 

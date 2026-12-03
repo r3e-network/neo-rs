@@ -10,7 +10,7 @@
 //! consumes the builder.
 
 use crate::payloads::{WitnessCondition, WitnessRule, WitnessRuleAction};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 
 macro_rules! impl_witness_condition_builder_methods {

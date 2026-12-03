@@ -4,7 +4,7 @@ use crate::rpc_helpers::internal_error;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
 use crate::tokens_tracker::{Nep11BalanceKey, Nep17BalanceKey};
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::CallFlags;
 use neo_primitives::time_provider::unix_millis;
 use neo_smart_contract::application_engine::TEST_MODE_GAS;

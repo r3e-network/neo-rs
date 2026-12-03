@@ -1,8 +1,8 @@
 //! Witness-rule stack projection.
 //!
-//! The projections are owned by `neo-vm`: it sits above `neo-io` (which owns
+//! The projections are owned by `neo-vm`: it sits above `neo-codec` (which owns
 //! `WitnessCondition` / `WitnessRule`) and owns `StackValue` / `StackItem`, so
-//! the trait impls stay globally unique there and `neo-io` stays free of a VM
+//! the trait impls stay globally unique there and `neo-codec` stays free of a VM
 //! dependency.
 //!
 //! This module only re-exports them so the historical

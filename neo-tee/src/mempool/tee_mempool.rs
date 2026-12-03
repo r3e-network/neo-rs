@@ -14,7 +14,7 @@ use crate::mempool::fair_ordering::{
     FairOrderingPolicy, OrderingKey, TransactionTiming, compute_ordering_key,
     compute_threshold_decrypted_ordering_key,
 };
-use neo_crypto::{Crypto, Secp256r1Crypto, Sha256Hasher};
+use neo_cryptography::{Crypto, Secp256r1Crypto, Sha256Hasher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};

@@ -1,5 +1,5 @@
 use super::*;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 
 /// Queries NEP-17 contract metadata (decimals and symbol).
 ///

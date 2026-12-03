@@ -13,8 +13,8 @@ use crate::signing::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use neo_crypto::Hex;
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Hex;
+use neo_cryptography::Secp256r1Crypto;
 use parking_lot::RwLock;
 use reqwest::{Certificate, Client, Identity, StatusCode, Url, redirect::Policy};
 use serde::de::DeserializeOwned;

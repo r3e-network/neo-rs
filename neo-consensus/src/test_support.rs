@@ -1,7 +1,7 @@
 //! Fixtures shared by the unit-test modules of this crate.
 
 use crate::ValidatorInfo;
-use neo_crypto::{ECCurve, ECPoint};
+use neo_cryptography::{ECCurve, ECPoint};
 use neo_primitives::UInt160;
 
 /// Builds `count` validators with placeholder keys, indexed from zero.

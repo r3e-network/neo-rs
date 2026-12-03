@@ -24,7 +24,7 @@
 
 use crate::neo_system::NeoSystem;
 use async_trait::async_trait;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_native_contracts::native_contract::NativeContract;
 use neo_native_contracts::{
     ContractManagement, LedgerContract, OracleContract, PolicyContract, Role, RoleManagement,

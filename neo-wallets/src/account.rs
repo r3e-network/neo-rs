@@ -524,7 +524,7 @@ impl WalletAccount for StandardWalletAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::ECPoint;
+    use neo_cryptography::ECPoint;
 
     fn settings() -> Arc<ProtocolSettings> {
         Arc::new(ProtocolSettings::default_settings())

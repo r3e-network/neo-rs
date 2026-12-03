@@ -2,7 +2,7 @@
 //!
 //! Migrated from `neo-core/src/smart_contract/native/oracle_contract/post_persist.rs`.
 //! Import adaptation: `crate::UInt160` → `neo_primitives::UInt160`;
-//! `crate::cryptography::*` → `neo_crypto::*`; `crate::error::*` →
+//! `crate::cryptography::*` → `neo_cryptography::*`; `crate::error::*` →
 //! `neo_smart_contract::error::*`; `crate::network::p2p::payloads::*` →
 //! `neo_protocol::payloads::*`; `crate::smart_contract::application_engine::*` →
 //! `neo_smart_contract::application_engine::*`; `crate::smart_contract::contract::*`
@@ -11,7 +11,7 @@
 
 use super::OracleContract;
 use crate::native::{GasToken, Role, RoleManagement};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_smart_contract::application_engine::ApplicationEngine;

@@ -1,14 +1,14 @@
 //! BIP-32 extended key derivation.
 //!
 //! Faithful port of `neo-core`'s `wallets::bip32::extended_key`, re-based onto
-//! the standalone `neo-crypto` dependency cone (`Bip32Crypto`, `ECC`, `ECCurve`,
+//! the standalone `neo-cryptography` dependency cone (`Bip32Crypto`, `ECC`, `ECCurve`,
 //! `ECPoint`, `CryptoError`). Derivation behaviour is unchanged.
 
 // Zeroize derive macro generates code that triggers false-positive unused_assignments
 #![allow(unused_assignments)]
 
 use super::key_path::KeyPath;
-use neo_crypto::{Bip32Crypto, CryptoError, ECC, ECCurve, ECPoint};
+use neo_cryptography::{Bip32Crypto, CryptoError, ECC, ECCurve, ECPoint};
 use zeroize::Zeroize;
 
 /// A BIP-32 extended key holding a private key, its public key, and a chain code.

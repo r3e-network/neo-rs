@@ -4,14 +4,14 @@
 //! Canonical extensible relay payload: wire codec, hash caching, and witness
 //! access. Snapshot-driven validity (current height, whitelist, witness VM
 //! verification) is a higher-layer concern and intentionally not present here;
-//! this leaf depends only on neo-io / neo-crypto / neo-primitives.
+//! this leaf depends only on neo-codec / neo-cryptography / neo-primitives.
 
 use super::{cached_sha256, codec_hash, encode_bytes, encode_hash_data, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_io::serializable::helper::{
+use neo_codec::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_str, serialize_array,
 };
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
 use neo_primitives::error::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
@@ -283,8 +283,8 @@ impl Default for Extensible {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Crypto;
-    use neo_io::SerializableExtensions;
+    use neo_cryptography::Crypto;
+    use neo_codec::SerializableExtensions;
 
     // ---- Preserved from neo-core extensible_payload.rs `mod tests` ----
     //

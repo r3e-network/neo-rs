@@ -2,8 +2,8 @@
 //! functions the page calls.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use neo_crypto::Hex;
-use neo_io::{MemoryReader, Serializable};
+use neo_cryptography::Hex;
+use neo_codec::{MemoryReader, Serializable};
 use neo_light_client::state;
 use neo_primitives::{UInt160, UInt256, Verifiable};
 use neo_protocol::get_sign_data_vec;
@@ -87,7 +87,7 @@ fn decode_unsigned(b64: &str) -> Transaction {
     decode(b64, Transaction::deserialize_unsigned)
 }
 
-fn decode(b64: &str, read: fn(&mut MemoryReader) -> neo_io::IoResult<Transaction>) -> Transaction {
+fn decode(b64: &str, read: fn(&mut MemoryReader) -> neo_codec::IoResult<Transaction>) -> Transaction {
     let wire = STANDARD.decode(b64).expect("base64 transaction");
     let mut reader = MemoryReader::new(&wire);
     let tx = read(&mut reader).expect("wire transaction");

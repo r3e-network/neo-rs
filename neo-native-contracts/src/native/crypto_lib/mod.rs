@@ -4,8 +4,8 @@
 //! Matches the C# Neo.SmartContract.Native.CryptoLib contract.
 
 use super::{NativeContract, NativeMethod};
-use neo_crypto::crypto_utils::murmur::murmur32;
-use neo_crypto::{Crypto, Ed25519Crypto, HashAlgorithm, NamedCurveHash};
+use neo_cryptography::crypto_utils::murmur::murmur32;
+use neo_cryptography::{Crypto, Ed25519Crypto, HashAlgorithm, NamedCurveHash};
 use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
 use neo_smart_contract::application_engine::ApplicationEngine;
@@ -215,9 +215,9 @@ impl CryptoLib {
         let signature = &args[1];
 
         let result = if engine.is_hardfork_enabled(Hardfork::HfHuyao) {
-            neo_crypto::Secp256k1Crypto::recover_public_key(message_hash, signature)
+            neo_cryptography::Secp256k1Crypto::recover_public_key(message_hash, signature)
         } else {
-            neo_crypto::Secp256k1Crypto::recover_public_key_v0(message_hash, signature)
+            neo_cryptography::Secp256k1Crypto::recover_public_key_v0(message_hash, signature)
         };
 
         match result {

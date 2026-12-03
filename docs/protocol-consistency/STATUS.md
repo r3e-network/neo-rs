@@ -136,7 +136,7 @@ The contiguous state-root range is verified; a policy-grade "100% to tip" claim
 
 1. **Behaviour lane** — fail-closed `compare-applogs` over the full replayed range (last stopped at 44538); commit the journal under `docs/protocol-consistency/reports/`.
 2. **Fresh provenance + tip catch-up** — the sweep is offline persisted-root equality; re-run the in-import gate / two-RPC compare and extend `H` to the live tip (L4).
-3. **Post-Huyao activation** — `hf_huyao` is `None` in the mainnet/testnet presets, so the replayed range exercises pre-Huyao semantics; activate Huyao (and later forks) on testnet and replay-verify the dynamic-pricing path on-chain.
+3. **Post-Huyao activation** — the testnet preset carries `hf_huyao = 21,560,000` (the height every T5 seed reports on Neo 3.11.3; the fork activates on T5 a few thousand blocks after 21,512,871). The mainnet preset keeps `hf_huyao = None` until the MainNet seeds (3.10.2) publish a height. The replayed range is still pre-Huyao, so the dynamic-pricing path has yet to be replay-verified on-chain once T5 crosses the height.
 4. **Exact-vector CI gate** — `.github/workflows/compatibility-v3101.yml` is disabled and has never passed (`NEO_EXECUTION_SPECS_REF` unset; upstream specs repo has no v3.10.1 tag). The new `neo-vm/tests/vm_vector_regression.rs` provides an always-on Rust-side corpus gate; the authoritative C# per-vector lane remains `scripts/vm-diff.py` + `tools/csharp-vm-runner`.
 
 ## How to raise the claimable `H`

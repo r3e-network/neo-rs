@@ -266,7 +266,7 @@ mod tests {
     use super::*;
     use crate::{HsmDeviceInfo, HsmDeviceType, HsmKeyInfo, HsmResult};
     use async_trait::async_trait;
-    use neo_crypto::{Crypto, Secp256r1Crypto};
+    use neo_cryptography::{Crypto, Secp256r1Crypto};
     use neo_primitives::WitnessScope;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;

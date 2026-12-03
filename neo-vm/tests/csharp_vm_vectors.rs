@@ -5,7 +5,7 @@
 //! Rust interpreter. This is a small, dependency-free C# parity check that
 //! does not require the C# toolchain at test time.
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_vm::{ExecutionEngine, Script, StackValue, VmState, interpret};
 
 fn format_value(value: &StackValue) -> String {

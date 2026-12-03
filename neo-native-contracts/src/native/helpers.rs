@@ -4,7 +4,7 @@
 // for dBFT consensus wiring, providing a consistent facade for the Rust port.
 
 use super::NeoToken;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;

@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use neo_crypto::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
+use neo_cryptography::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
 use neo_native_contracts::contract_management::ContractManagement;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;

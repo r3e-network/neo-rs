@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use neo_io::{BinaryWriter, Serializable};
+use neo_codec::{BinaryWriter, Serializable};
 use neo_json::{JObject, JToken};
 use neo_native_contracts::native::{GasToken, LedgerContract};
 use neo_primitives::{TriggerType, UInt160, Verifiable, WitnessScope};

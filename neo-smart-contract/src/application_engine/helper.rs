@@ -1,6 +1,6 @@
 //! ApplicationEngine.Helper - matches C# Neo.SmartContract.ApplicationEngine helper methods exactly
 use super::*;
-use neo_crypto::{ECCurve, ECPoint};
+use neo_cryptography::{ECCurve, ECPoint};
 use neo_vm::{BinarySerializer, Interoperable};
 use std::collections::HashSet;
 use std::fmt::Write;

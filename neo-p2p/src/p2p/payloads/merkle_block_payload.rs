@@ -9,12 +9,12 @@
 //! within the allowed dependency set; the byte layout matches `bitvec`'s
 //! `BitVec<u8, Lsb0>::into_vec()` exactly.
 
-use neo_crypto::MerkleTree;
-use neo_io_crate::serializable::helper::{
+use neo_cryptography::MerkleTree;
+use neo_codec::serializable::helper::{
     deserialize_array, get_var_size_bytes, get_var_size_serializable_slice, get_var_size_usize,
     serialize_array,
 };
-use neo_io_crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use serde::{Deserialize, Serialize};

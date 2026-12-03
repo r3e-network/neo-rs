@@ -11,7 +11,7 @@
 
 use super::super::utility::{object_array, parse_object_array_lossy};
 use super::RpcMethodToken;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::{JObject, JToken};
 use neo_smart_contract::contract_state::NefFile;
 

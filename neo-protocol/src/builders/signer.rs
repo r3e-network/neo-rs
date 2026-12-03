@@ -12,7 +12,7 @@
 
 use super::WitnessRuleBuilder;
 use crate::payloads::{Signer, WitnessRule, WitnessRuleAction, WitnessScope};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::UInt160;
 
 /// Builder for `Signer` instances. Provides a fluent API matching the

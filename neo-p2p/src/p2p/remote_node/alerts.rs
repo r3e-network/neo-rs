@@ -1,7 +1,7 @@
 //! Handling for deprecated alert messages and peer reject notifications.
 
 use super::RemoteNode;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use tracing::{trace, warn};
 
 impl RemoteNode {

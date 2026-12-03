@@ -12,7 +12,7 @@
 //! Normative protocol parameters and activation rules.
 //!
 //! Network defaults remain owned by `neo-config`; elliptic curve points and
-//! hardfork identities remain owned by `neo-crypto` and `neo-primitives`.
+//! hardfork identities remain owned by `neo-cryptography` and `neo-primitives`.
 //! File discovery and JSON loading are isolated in the private `loading` module.
 //! They are explicit convenience entry points, not inputs implicitly consulted
 //! by protocol rules. No host, node, or core crate is required.
@@ -20,8 +20,8 @@
 mod loading;
 
 use crate::hardfork::{Hardfork, HardforkManager, hardfork_height};
-use neo_crypto::ECPoint;
-use neo_crypto::Hex;
+use neo_cryptography::ECPoint;
+use neo_cryptography::Hex;
 use neo_primitives::constants;
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::Read;

@@ -1,6 +1,6 @@
 use super::super::super::NeoFsCommand;
 use super::super::super::parse::parse_neofs_request;
-use neo_crypto::Base58;
+use neo_cryptography::Base58;
 
 fn sample_neofs_id(byte: u8) -> String {
     Base58::encode(&[byte; 32])

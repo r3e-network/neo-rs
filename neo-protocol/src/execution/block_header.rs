@@ -2,8 +2,8 @@
 use crate::header_wire::UnsignedHeader;
 use crate::payloads::{cached_sha256, encode_bytes};
 use crate::witness::Witness;
-use neo_io::serializable::helper::{deserialize_array, get_var_size, serialize_array};
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::serializable::helper::{deserialize_array, get_var_size, serialize_array};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

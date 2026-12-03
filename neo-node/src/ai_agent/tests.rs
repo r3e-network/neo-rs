@@ -5,8 +5,8 @@ use neo_ai_agent::{
     ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,
     TrustedLocalDiagnosticsIdentity,
 };
-use neo_crypto::Hex;
-use neo_io::BinaryWriter;
+use neo_cryptography::Hex;
+use neo_codec::BinaryWriter;
 use neo_native_contracts::native::AccountState;
 use neo_native_contracts::native::NativeContract;
 use neo_native_contracts::native::fungible_token::PREFIX_ACCOUNT;

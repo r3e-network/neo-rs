@@ -46,7 +46,7 @@ pub use witness::{
 #[allow(unused_imports)]
 pub use witness_rule::rule_from_json;
 
-use neo_crypto::{ECCurve, ECPoint, Hex};
+use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_json::{JObject, JToken};
 use neo_ledger::Block;
 use neo_native_contracts::native::NativeRegistry;
@@ -250,7 +250,7 @@ impl RpcUtility {
     pub fn rule_from_json(
         json: &JObject,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<neo_io::witness_rule::WitnessRule, String> {
+    ) -> Result<neo_codec::witness_rule::WitnessRule, String> {
         witness_rule::rule_from_json(json, protocol_settings)
     }
 }
@@ -293,9 +293,9 @@ pub fn witness_from_json(json: &JObject) -> Result<Witness, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Base64;
-    use neo_crypto::Hex;
-    use neo_io::witness_rule::WitnessCondition;
+    use neo_cryptography::Base64;
+    use neo_cryptography::Hex;
+    use neo_codec::witness_rule::WitnessCondition;
     use neo_json::JArray;
     use neo_primitives::{ADDRESS_SIZE, UInt256, WitnessScope};
     use neo_protocol::payloads::Signer;
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn transaction_roundtrip_with_custom_signer() {
-        use neo_io::witness_rule::WitnessRuleAction;
+        use neo_codec::witness_rule::WitnessRuleAction;
 
         let mut tx = Transaction::new();
         tx.set_nonce(999);
@@ -634,7 +634,7 @@ mod tests {
         let key = KeyPair::generate().unwrap();
         let group_point = ECPoint::from_bytes(&key.compressed_public_key()).unwrap();
         signer.allowed_groups.push(group_point);
-        signer.rules.push(neo_io::witness_rule::WitnessRule::new(
+        signer.rules.push(neo_codec::witness_rule::WitnessRule::new(
             WitnessRuleAction::Deny,
             WitnessCondition::CalledByEntry,
         ));

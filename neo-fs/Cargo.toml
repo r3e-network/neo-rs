@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 
 # Third-party (registered in workspace.dependencies)
 thiserror = { workspace = true }

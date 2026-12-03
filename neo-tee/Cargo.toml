@@ -37,7 +37,7 @@ attestation = ["tee-sgx"]
 tee-sgx-sim = []
 
 [dependencies]
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-primitives = { workspace = true }
 # Phase 3 S6c / Phase 9 (F14): wallet adapter binds the wallet/protocol/contract
 # vocabulary directly (TypeId-preserving move, same rationale as neo-hsm).

@@ -9,7 +9,7 @@
 //! - Concurrent operation errors
 //! - State inconsistency detection
 
-use neo_crypto::{Crypto, ECCurve, ECPoint};
+use neo_cryptography::{Crypto, ECCurve, ECPoint};
 use neo_primitives::{UInt160, UInt256};
 use neo_smart_contract::error::CoreError;
 

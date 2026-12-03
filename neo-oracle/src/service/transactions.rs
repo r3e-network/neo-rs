@@ -14,8 +14,8 @@ use super::{
     SignatureVerifier, SnapshotFactory, TxRelay,
 };
 
-use neo_crypto::Base64;
-use neo_crypto::{Crypto, ECPoint, Hex};
+use neo_cryptography::Base64;
+use neo_cryptography::{Crypto, ECPoint, Hex};
 use neo_primitives::UInt160;
 use neo_primitives::consensus::required_signatures;
 use neo_protocol::get_sign_data_vec;

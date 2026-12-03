@@ -1,5 +1,5 @@
 use super::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use p12::PFX;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;

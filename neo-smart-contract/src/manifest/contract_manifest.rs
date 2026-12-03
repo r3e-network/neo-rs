@@ -10,8 +10,8 @@ use crate::error::CoreResult as Result;
 use crate::manifest::{
     ContractAbi, ContractGroup, ContractPermission, ContractPermissionDescriptor, WildCardContainer,
 };
-use neo_io::serializable::helper::{get_var_size, get_var_size_str};
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::serializable::helper::{get_var_size, get_var_size_str};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_primitives::constants::{MAX_SCRIPT_LENGTH, MAX_SCRIPT_SIZE};
 use neo_vm::Interoperable;

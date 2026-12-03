@@ -4,7 +4,7 @@
 //! during network relay operations.
 
 use crate::network::p2p::payloads::extensible_payload::ExtensiblePayload;
-use neo_io_crate::{InventoryHash, RelayCache};
+use neo_codec::{InventoryHash, RelayCache};
 use neo_primitives::UInt256;
 use neo_smart_contract::error::CoreResult;
 

@@ -1,0 +1,83 @@
+[package]
+name = "neo-cryptography"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Cryptographic utilities for Neo blockchain (hashing, ECC, signatures)"
+
+[dependencies]
+# Internal crates
+neo-primitives = { workspace = true }
+neo-codec = { workspace = true }
+
+# Hashing
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+ripemd = { workspace = true }
+blake2 = { workspace = true }
+blake2b_simd = { workspace = true }
+blst = { workspace = true }
+murmur3 = { workspace = true }
+bitvec = { workspace = true }
+hmac = "0.12"
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
+
+# Elliptic curve cryptography
+p256 = { workspace = true }
+ring = { workspace = true }
+k256 = { workspace = true }
+ed25519-dalek = { workspace = true }
+secp256k1 = { workspace = true }
+rand = { workspace = true }
+
+# Encoding
+hex = { workspace = true }
+bs58 = { workspace = true }
+base64 = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+lazy_static = { workspace = true }
+
+# Constant-time operations and secure memory handling
+subtle = { workspace = true }
+zeroize = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+lru = { workspace = true }
+
+# Parallel processing
+rayon = { workspace = true }
+smallvec = { workspace = true }
+
+# `wasm32-unknown-unknown` has no entropy source of its own; the light-client
+# build receives random bytes from the host page through `register_custom_getrandom!`.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+
+[[bench]]
+name = "crypto_ops"
+harness = false
+
+[features]
+default = []
+
+[lints]
+workspace = true

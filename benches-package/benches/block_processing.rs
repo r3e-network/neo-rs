@@ -6,7 +6,7 @@
 //! replay harness with real state.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
 

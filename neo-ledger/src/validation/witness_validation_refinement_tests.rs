@@ -16,7 +16,7 @@
 //!
 
 use super::witness_crypto::verify_witness_multi_signature;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_primitives::UInt160;
 use neo_protocol::witness::Witness;
 use neo_smart_contract::helper::Helper;
@@ -376,16 +376,16 @@ fn test_witness_serialization_preserves_properties() {
      * Validates that serialized/deserialized witnesses maintain all invariants
      * Ensures binary encoding doesn't corrupt structure
      */
-    use neo_io::Serializable;
+    use neo_codec::Serializable;
     let invocation = vec![0x01; 50];
     let verification = vec![0x02; 100];
     let original = Witness::new_with_scripts(invocation.clone(), verification.clone());
     // Serialize
-    let mut writer = neo_io::BinaryWriter::new();
+    let mut writer = neo_codec::BinaryWriter::new();
     <Witness as Serializable>::serialize(&original, &mut writer).unwrap();
     let bytes = writer.to_bytes();
     // Deserialize
-    let mut reader = neo_io::MemoryReader::new(&bytes);
+    let mut reader = neo_codec::MemoryReader::new(&bytes);
     let deserialized = <Witness as Serializable>::deserialize(&mut reader).unwrap();
     // Structural invariants preserved
     assert_eq!(

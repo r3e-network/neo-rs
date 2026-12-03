@@ -14,7 +14,7 @@ use super::{
     ngd_network_key, remove_package_files,
 };
 use md5::{Digest, Md5};
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use tempfile::TempDir;
 

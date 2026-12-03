@@ -2421,7 +2421,7 @@ version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "neo-crypto",
+ "neo-cryptography",
  "neo-primitives",
  "parking_lot",
  "reqwest",
@@ -2437,8 +2437,8 @@ name = "neo-benches"
 version = "0.23.0"
 dependencies = [
  "criterion",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-mempool",
  "neo-native-contracts",
  "neo-primitives",
@@ -2453,14 +2453,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-codec"
+version = "0.23.0"
+dependencies = [
+ "bincode",
+ "bytes",
+ "criterion",
+ "hashbrown 0.14.5",
+ "indexmap 2.8.0",
+ "lru",
+ "lz4_flex",
+ "neo-primitives",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "neo-consensus"
 version = "0.23.0"
 dependencies = [
  "async-trait",
  "bincode",
  "lru",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-primitives",
  "neo-vm",
  "proptest",
@@ -2472,7 +2493,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "neo-crypto"
+name = "neo-cryptography"
 version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
@@ -2490,7 +2511,7 @@ dependencies = [
  "lazy_static",
  "lru",
  "murmur3",
- "neo-io",
+ "neo-codec",
  "neo-primitives",
  "num-bigint",
  "num-traits",
@@ -2517,7 +2538,7 @@ dependencies = [
 name = "neo-fs"
 version = "0.23.0"
 dependencies = [
- "neo-crypto",
+ "neo-cryptography",
  "prost",
  "protoc-bin-vendored",
  "thiserror 2.0.21",
@@ -2537,7 +2558,7 @@ dependencies = [
  "cryptoki",
  "futures",
  "hidapi",
- "neo-crypto",
+ "neo-cryptography",
  "neo-primitives",
  "neo-protocol",
  "neo-smart-contract",
@@ -2550,27 +2571,6 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
-]
-
-[[package]]
-name = "neo-io"
-version = "0.23.0"
-dependencies = [
- "bincode",
- "bytes",
- "criterion",
- "hashbrown 0.14.5",
- "indexmap 2.8.0",
- "lru",
- "lz4_flex",
- "neo-primitives",
- "parking_lot",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -2593,8 +2593,8 @@ dependencies = [
  "dashmap",
  "lru",
  "neo-actors",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-native-contracts",
  "neo-primitives",
  "neo-protocol",
@@ -2617,8 +2617,8 @@ name = "neo-light-client"
 version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-native-contracts",
  "neo-primitives",
  "neo-protocol",
@@ -2656,8 +2656,8 @@ version = "0.23.0"
 dependencies = [
  "blst",
  "memchr",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-primitives",
  "neo-protocol",
  "neo-smart-contract",
@@ -2691,11 +2691,11 @@ dependencies = [
  "neo-actors",
  "neo-admin",
  "neo-ai-agent",
+ "neo-codec",
  "neo-consensus",
- "neo-crypto",
+ "neo-cryptography",
  "neo-fs",
  "neo-hsm",
- "neo-io",
  "neo-ledger",
  "neo-mempool",
  "neo-native-contracts",
@@ -2746,9 +2746,9 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "neo-crypto",
+ "neo-codec",
+ "neo-cryptography",
  "neo-fs",
- "neo-io",
  "neo-json",
  "neo-primitives",
  "neo-protocol",
@@ -2782,8 +2782,8 @@ dependencies = [
  "if-addrs",
  "indexmap 2.8.0",
  "neo-actors",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-ledger",
  "neo-primitives",
  "neo-protocol",
@@ -2830,7 +2830,7 @@ version = "0.23.0"
 dependencies = [
  "async-trait",
  "neo-ai-agent",
- "neo-crypto",
+ "neo-cryptography",
  "neo-native-contracts",
  "neo-primitives",
  "neo-protocol",
@@ -2851,8 +2851,8 @@ dependencies = [
 name = "neo-protocol"
 version = "0.23.0"
 dependencies = [
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-primitives",
  "neo-vm",
  "num-bigint",
@@ -2883,8 +2883,8 @@ dependencies = [
  "hyper-util",
  "mockito",
  "neo-actors",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-json",
  "neo-ledger",
  "neo-native-contracts",
@@ -2921,8 +2921,8 @@ dependencies = [
  "hyper-util",
  "jsonrpsee",
  "neo-actors",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-json",
  "neo-ledger",
  "neo-native-contracts",
@@ -2972,7 +2972,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "neo-crypto",
+ "neo-cryptography",
  "neo-primitives",
  "neo-tee",
  "neo-wallets",
@@ -2999,8 +2999,8 @@ version = "0.23.0"
 dependencies = [
  "dashmap",
  "indexmap 2.8.0",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-primitives",
  "neo-protocol",
  "neo-storage",
@@ -3019,8 +3019,8 @@ name = "neo-state-service"
 version = "0.23.0"
 dependencies = [
  "async-trait",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-native-contracts",
  "neo-primitives",
  "neo-protocol",
@@ -3040,7 +3040,7 @@ dependencies = [
  "fastbloom",
  "hashbrown 0.14.5",
  "lru",
- "neo-io",
+ "neo-codec",
  "neo-primitives",
  "num-bigint",
  "parking_lot",
@@ -3068,8 +3068,8 @@ dependencies = [
  "indexmap 2.8.0",
  "lru",
  "neo-actors",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-ledger",
  "neo-mempool",
  "neo-native-contracts",
@@ -3103,7 +3103,7 @@ dependencies = [
  "async-trait",
  "hkdf",
  "libloading",
- "neo-crypto",
+ "neo-cryptography",
  "neo-primitives",
  "neo-protocol",
  "neo-smart-contract",
@@ -3126,9 +3126,9 @@ name = "neo-tests"
 version = "0.23.0"
 dependencies = [
  "criterion",
+ "neo-codec",
  "neo-consensus",
- "neo-crypto",
- "neo-io",
+ "neo-cryptography",
  "neo-json",
  "neo-native-contracts",
  "neo-primitives",
@@ -3160,8 +3160,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-ledger",
  "neo-native-contracts",
  "neo-primitives",
@@ -3188,8 +3188,8 @@ name = "neo-vm"
 version = "0.23.0"
 dependencies = [
  "bitflags 2.13.2",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-primitives",
  "num-bigint",
  "num-traits",
@@ -3216,8 +3216,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-native-contracts",
  "neo-primitives",
  "neo-protocol",
@@ -3244,8 +3244,8 @@ version = "0.23.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-light-client",
  "neo-primitives",
  "neo-protocol",
@@ -4808,7 +4808,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
- "neo-io",
+ "neo-codec",
  "neo-json",
  "neo-ledger",
  "neo-native-contracts",
@@ -5566,8 +5566,8 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
- "neo-crypto",
- "neo-io",
+ "neo-codec",
+ "neo-cryptography",
  "neo-json",
  "neo-ledger",
  "neo-primitives",

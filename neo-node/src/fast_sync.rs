@@ -31,7 +31,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use md5::{Digest, Md5};
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_system::NeoSystem;
 use serde::Deserialize;

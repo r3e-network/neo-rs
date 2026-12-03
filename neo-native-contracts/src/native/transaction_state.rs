@@ -1,6 +1,6 @@
 //! TransactionState - matches C# Neo.SmartContract.Native.TransactionState exactly.
 
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::transaction::Transaction;
 use neo_smart_contract::error::CoreError;
 use neo_vm::{StackValue, VmState as VMState};

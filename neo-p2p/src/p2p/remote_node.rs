@@ -32,7 +32,7 @@ use crate::p2p::ports::RelayOutcome;
 use crate::p2p::{InventoryType, VerifyResult};
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
-use neo_io_crate::{HashSetCache, IoResult};
+use neo_codec::{HashSetCache, IoResult};
 use neo_primitives::UInt256;
 use neo_primitives::time_provider::unix_secs;
 use neo_protocol::protocol_settings::ProtocolSettings;

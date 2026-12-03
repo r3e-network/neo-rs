@@ -10,9 +10,9 @@ use crate::rpc_helpers::{
     serialize_to_base64,
 };
 use crate::rpc_server::{RpcHandler, RpcServer};
-use neo_crypto::Base64;
-use neo_crypto::Hex;
-use neo_io::Serializable;
+use neo_cryptography::Base64;
+use neo_cryptography::Hex;
+use neo_codec::Serializable;
 use neo_native_contracts::native::{
     contract_management::ContractManagement,
     ledger_contract::{HashOrIndex, LedgerContract},

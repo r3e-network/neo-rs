@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use neo_crypto::Sha256Hasher;
+use neo_cryptography::Sha256Hasher;
 use neo_primitives::OracleResponseCode;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;

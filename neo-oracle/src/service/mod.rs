@@ -36,7 +36,7 @@ use crate::https::OracleHttpsProtocol;
 use crate::neofs::OracleNeoFsProtocol;
 use crate::security::validate_url_for_ssrf;
 
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_protocol::payloads::Transaction;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};

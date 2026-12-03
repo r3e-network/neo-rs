@@ -6,7 +6,7 @@ use crate::attestation::report::{
 };
 use crate::enclave::TeeEnclave;
 use crate::error::{TeeError, TeeResult};
-use neo_crypto::Sha256Hasher;
+use neo_cryptography::Sha256Hasher;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};

@@ -4,7 +4,7 @@
 //! concern, so the renderer lives on the RPC side of the boundary while the
 //! `StackItem` model itself stays in `neo-vm`.
 
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_vm::{StackItem, StackItemType, VmError};
 use serde_json::{Map, Number as JsonNumber, Value};
 use std::collections::HashSet;

@@ -16,7 +16,7 @@ use neo_consensus::{
     ConsensusContext, ConsensusEvent, ConsensusMessageType, ConsensusPayload, ConsensusService,
     ValidatorInfo, messages::RecoveryMessage,
 };
-use neo_crypto::{ECCurve, ECPoint};
+use neo_cryptography::{ECCurve, ECPoint};
 use neo_primitives::{UInt160, UInt256};
 use std::sync::Arc;
 use tokio::sync::mpsc;

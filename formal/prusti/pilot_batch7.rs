@@ -5,9 +5,9 @@
 //!   - neo-core/src/validation.rs: block size <= 2_097_152 (2 MiB),
 //!     transaction count <= 512, version must be 0, primary index < validator
 //!     count, timestamps >= 1_468_595_301_000 and <= now + 900_000 ms drift,
-//!   - neo-crypto/src/ecc.rs: compressed/uncompressed public-key sizes
+//!   - neo-cryptography/src/ecc.rs: compressed/uncompressed public-key sizes
 //!     (secp256r1/secp256k1: 33/65, Ed25519: 32/32),
-//!   - neo-crypto/src/bloom_filter.rs: bloom_seed = hash_index *
+//!   - neo-cryptography/src/bloom_filter.rs: bloom_seed = hash_index *
 //!     0xFBA4C795 + tweak (u32 wrapping), bit_index = hash % bit_size.
 //!
 //! Prusti 0.2.2 constraints honored: if/else only, literals only (no const

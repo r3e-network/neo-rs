@@ -5,8 +5,8 @@
 use crate::attestation::Quote;
 use crate::error::{EnclaveInitError, TeeError, TeeResult};
 use libloading::{Library, Symbol};
-use neo_crypto::Hex;
-use neo_crypto::Sha256Hasher;
+use neo_cryptography::Hex;
+use neo_cryptography::Sha256Hasher;
 use neo_primitives::time_provider::unix_secs;
 use std::path::{Path, PathBuf};
 use std::{fs, os::raw::c_long};

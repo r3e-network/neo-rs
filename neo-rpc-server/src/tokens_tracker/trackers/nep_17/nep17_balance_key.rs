@@ -2,7 +2,7 @@
 //!
 //! Storage key for NEP-17 token balances.
 
-use neo_io::impl_serializable;
+use neo_codec::impl_serializable;
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
 

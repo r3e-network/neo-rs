@@ -99,7 +99,8 @@ impl ProtocolConfigData {
         }
     }
 
-    /// Returns the embedded TestNet configuration from neo-cli v3.10.2.
+    /// Returns the embedded TestNet configuration from neo-cli v3.11.3 (the
+    /// version the T5 seeds run), including the Huyao activation height.
     pub fn testnet() -> Self {
         Self {
             network: 894710606,
@@ -148,7 +149,7 @@ impl ProtocolConfigData {
                 hf_echidna: Some(5870000),
                 hf_faun: Some(12960000),
                 hf_gorgon: Some(17960000),
-                hf_huyao: None,
+                hf_huyao: Some(21560000),
             },
             initial_gas_distribution: 52000000_00000000,
         }

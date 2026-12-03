@@ -26,7 +26,7 @@ use crate::identity::ClientIdentity;
 use crate::journal::{ConsensusSlot, Journal, JournalState};
 use crate::keys::SealedSigningKey;
 use anyhow::Context;
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Secp256r1Crypto;
 use neo_tee::attestation::AttestationConfig;
 use neo_tee::{AttestationService, TeeEnclave};
 use neo_wallets::signing::{

@@ -11,7 +11,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap};
 use hyper::{Request, StatusCode};
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

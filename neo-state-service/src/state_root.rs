@@ -3,8 +3,8 @@
 //! Restored from neo-state-service after consolidation.
 //! Matches C# Neo.Plugins.StateService.Network.StateRoot.
 
-use neo_crypto::Crypto;
-use neo_io_crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::Crypto;
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_native_contracts::native::{Role, role_management::RoleManagement};
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::error::PrimitiveResult;

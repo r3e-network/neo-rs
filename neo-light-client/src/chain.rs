@@ -10,8 +10,8 @@
 //! `Role::StateValidator`, which the headers do not reveal; see
 //! [`HeaderChain::set_state_validators`].
 
-use neo_crypto::ECPoint;
-use neo_io::{MemoryReader, Serializable};
+use neo_cryptography::ECPoint;
+use neo_codec::{MemoryReader, Serializable};
 use neo_native_contracts::create_genesis_block;
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::{UInt160, UInt256, Verifiable};

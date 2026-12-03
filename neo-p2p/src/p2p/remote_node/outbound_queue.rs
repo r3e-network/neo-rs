@@ -22,7 +22,7 @@ use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
 use bitvec::{array::BitArray, order::Lsb0};
 use neo_actors::{ActorContext, ActorResult};
-use neo_io_crate::Serializable;
+use neo_codec::Serializable;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tracing::warn;

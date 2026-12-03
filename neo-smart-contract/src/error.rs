@@ -419,8 +419,8 @@ impl From<std::fmt::Error> for CoreError {
     }
 }
 
-impl From<neo_io::IoError> for CoreError {
-    fn from(error: neo_io::IoError) -> Self {
+impl From<neo_codec::IoError> for CoreError {
+    fn from(error: neo_codec::IoError) -> Self {
         CoreError::serialization(error.to_string())
     }
 }
@@ -733,13 +733,13 @@ mod tests {
     #[test]
     fn io_conversion_preserves_codec_prefix() {
         let sources = [
-            neo_io::IoError::Format,
-            neo_io::IoError::InvalidUtf8,
-            neo_io::IoError::InvalidData {
+            neo_codec::IoError::Format,
+            neo_codec::IoError::InvalidUtf8,
+            neo_codec::IoError::InvalidData {
                 context: "script".into(),
                 value: "oversized".into(),
             },
-            neo_io::IoError::Io(std::io::Error::other("write failed")),
+            neo_codec::IoError::Io(std::io::Error::other("write failed")),
         ];
         for source in sources {
             let message = source.to_string();

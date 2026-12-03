@@ -1,7 +1,7 @@
 //! Key pair implementation for Neo wallets.
 //!
 //! Faithful port of `neo-core`'s `wallets::key_pair::KeyPair`, re-based onto the
-//! standalone dependency set (`neo-crypto` for P-256 primitives, `neo-primitives`
+//! standalone dependency set (`neo-cryptography` for P-256 primitives, `neo-primitives`
 //! for `UInt160` / Base58Check) with NEP-2 delegated to [`crate::nep2`].
 //!
 //! # Security Note
@@ -12,7 +12,7 @@
 use crate::helper::Helper;
 use crate::nep2::{self, PRIVATE_KEY_SIZE, ScryptParameters};
 use crate::wallet::{WalletError, WalletResult};
-use neo_crypto::{Choice, ConstantTimeEq, ECC, ECCurve, ECDsa, ECPoint, Hex, Secp256r1Crypto};
+use neo_cryptography::{Choice, ConstantTimeEq, ECC, ECCurve, ECDsa, ECPoint, Hex, Secp256r1Crypto};
 use neo_primitives::UInt160;
 use neo_primitives::base58_check;
 use std::fmt;

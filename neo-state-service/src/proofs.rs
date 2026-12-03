@@ -10,13 +10,13 @@
 //! the C# `FullState` restriction (old roots refused with `UnsupportedState`)
 //! does not apply.
 //!
-//! The wire format lives in [`neo_crypto::mpt_trie::StateProof`] so clients can
+//! The wire format lives in [`neo_cryptography::mpt_trie::StateProof`] so clients can
 //! verify proofs without depending on this crate.
 
 use std::fmt;
 use std::sync::Arc;
 
-use neo_crypto::mpt_trie::{MptStoreSnapshot, StateProof, Trie, node_key};
+use neo_cryptography::mpt_trie::{MptStoreSnapshot, StateProof, Trie, node_key};
 use neo_native_contracts::NativeContract;
 use neo_native_contracts::contract_management::ContractManagement;
 use neo_primitives::{UInt160, UInt256};
@@ -159,7 +159,7 @@ fn resolve_storage_key(
 ) -> Result<StorageKey, StateProofError> {
     // The little-endian contract id precedes the key inside the trie, so the
     // suffix must leave room for it.
-    if key.len() >= neo_crypto::mpt_trie::MAX_PROOF_KEY_BYTES {
+    if key.len() >= neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES {
         return Err(StateProofError::InvalidKey);
     }
     let mut trie = open_trie(store_cache, root_hash)?;
@@ -180,7 +180,7 @@ fn resolve_storage_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::mpt_trie::{MAX_PROOF_KEY_BYTES, MptError, Node};
+    use neo_cryptography::mpt_trie::{MAX_PROOF_KEY_BYTES, MptError, Node};
     use neo_primitives::UInt160;
     use neo_smart_contract::{ContractState, NefFile, manifest::ContractManifest};
     use neo_storage::persistence::providers::memory_store::MemoryStore;

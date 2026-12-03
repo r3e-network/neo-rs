@@ -18,7 +18,7 @@ pub struct BlockData {
     /// Commit signatures from validators (`validator_index`, signature)
     pub signatures: Vec<(u8, Vec<u8>)>,
     /// Validator public keys for multi-sig witness construction
-    pub validator_pubkeys: Vec<neo_crypto::ECPoint>,
+    pub validator_pubkeys: Vec<neo_cryptography::ECPoint>,
     /// Required signature count (M in M-of-N multi-sig)
     pub required_signatures: usize,
     /// Durable authorization required if the block contains our local Commit.

@@ -5,12 +5,12 @@
 //!
 //! Migrated from `neo-core/src/smart_contract/native/contract_management/mod.rs`.
 //! Import roots move to their owning crates (`neo_primitives`, `neo_storage`,
-//! `neo_smart_contract`, `neo_vm`, `neo_io`); the sibling native leaves are
+//! `neo_smart_contract`, `neo_vm`, `neo_codec`); the sibling native leaves are
 //! reached through `super::` (i.e. `crate::native::`).
 
 use super::{NativeContract, NativeMethod, PolicyContract};
 use crate::native::helpers::{NativeHelpers, encode_bigint, stack_item_from_payload};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::contract_state::{ContractState, NefFile};

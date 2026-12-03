@@ -161,7 +161,7 @@ mod tests {
     fn valid_commit_permit() -> CommitPersistencePermit {
         let validators = vec![ValidatorInfo {
             index: 0,
-            public_key: neo_crypto::ECPoint::infinity(neo_crypto::ECCurve::Secp256r1),
+            public_key: neo_cryptography::ECPoint::infinity(neo_cryptography::ECCurve::Secp256r1),
             script_hash: UInt160::zero(),
         }];
         let mut context = ConsensusContext::new(42, validators, Some(0), None);
@@ -209,8 +209,8 @@ mod tests {
             primary_index: 0,
             transaction_hashes: Vec::new(),
             signatures: vec![(0, recovered_signature)],
-            validator_pubkeys: vec![neo_crypto::ECPoint::infinity(
-                neo_crypto::ECCurve::Secp256r1,
+            validator_pubkeys: vec![neo_cryptography::ECPoint::infinity(
+                neo_cryptography::ECCurve::Secp256r1,
             )],
             required_signatures: 1,
             commit_persistence: None,

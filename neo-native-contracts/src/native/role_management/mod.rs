@@ -240,8 +240,8 @@ neo_storage::impl_default_via_new!(RoleManagement);
 mod tests {
     use super::*;
     use crate::native::NativeHelpers;
-    use neo_crypto::Secp256r1Crypto;
-    use neo_crypto::{ECCurve, ECPoint};
+    use neo_cryptography::Secp256r1Crypto;
+    use neo_cryptography::{ECCurve, ECPoint};
     use neo_primitives::CallFlags;
     use neo_primitives::trigger_type::TriggerType;
     use neo_primitives::{UInt256, Verifiable, WitnessScope};

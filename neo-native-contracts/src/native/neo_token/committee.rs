@@ -397,7 +397,7 @@ impl NeoToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
     use neo_storage::persistence::PersistenceDataCache;
 
     fn sample_committee_point() -> ECPoint {

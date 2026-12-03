@@ -1,4 +1,4 @@
-use neo_crypto::MerkleTree;
+use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
 use neo_primitives::constants::{
     BLOCK_MAX_TX_WIRE_LIMIT, MAX_BLOCK_SIZE, MAX_TRANSACTIONS_PER_BLOCK,

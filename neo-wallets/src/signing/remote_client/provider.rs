@@ -1,6 +1,6 @@
 use super::session::{AttestedSession, ConfiguredKey, RemoteAttestationRuntime};
 use super::*;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 
 /// Builds the provider failure reported for an authenticated permanent rejection.
 fn permanent_rejection(rejection: &RemoteSignRejection) -> SignError {

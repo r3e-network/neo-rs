@@ -4,10 +4,10 @@
 //! Protocol witness scripts, script hash caching, and wire encoding.
 //! Verification and VM execution belong to higher-layer adapters.
 
-use neo_crypto::Base64;
-use neo_crypto::Crypto;
-use neo_crypto::Hex;
-use neo_io::{Serializable, serializable::helper::get_var_size_bytes};
+use neo_cryptography::Base64;
+use neo_cryptography::Crypto;
+use neo_cryptography::Hex;
+use neo_codec::{Serializable, serializable::helper::get_var_size_bytes};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -142,12 +142,12 @@ impl Serializable for Witness {
     fn size(&self) -> usize {
         self.size()
     }
-    fn serialize(&self, writer: &mut neo_io::BinaryWriter) -> neo_io::IoResult<()> {
+    fn serialize(&self, writer: &mut neo_codec::BinaryWriter) -> neo_codec::IoResult<()> {
         writer.write_var_bytes(&self.invocation_script)?;
         writer.write_var_bytes(&self.verification_script)?;
         Ok(())
     }
-    fn deserialize(reader: &mut neo_io::MemoryReader) -> neo_io::IoResult<Self> {
+    fn deserialize(reader: &mut neo_codec::MemoryReader) -> neo_codec::IoResult<Self> {
         let invocation_script = reader.read_var_bytes(MAX_INVOCATION_SCRIPT)?;
         let verification_script = reader.read_var_bytes(MAX_VERIFICATION_SCRIPT)?;
         Ok(Self {
@@ -202,7 +202,7 @@ mod tests {
     fn witness_size_matches_serialized_length_at_var_size_boundaries() {
         for len in [0, 1, 252, 253, 254, 1024] {
             let witness = Witness::new_with_scripts(vec![0xAA; len], vec![0xBB; len]);
-            let mut writer = neo_io::BinaryWriter::new();
+            let mut writer = neo_codec::BinaryWriter::new();
             Serializable::serialize(&witness, &mut writer).unwrap();
             assert_eq!(witness.size(), writer.as_bytes().len());
             assert_eq!(
@@ -222,10 +222,10 @@ mod tests {
     #[test]
     fn test_witness_serialization() {
         let witness = Witness::new_with_scripts(vec![1, 2, 3], vec![4, 5, 6]);
-        let mut writer = neo_io::BinaryWriter::new();
+        let mut writer = neo_codec::BinaryWriter::new();
         Serializable::serialize(&witness, &mut writer).unwrap();
         let bytes = writer.to_bytes();
-        let mut reader = neo_io::MemoryReader::new(&bytes);
+        let mut reader = neo_codec::MemoryReader::new(&bytes);
         let decoded = <Witness as Serializable>::deserialize(&mut reader).unwrap();
         assert_eq!(witness.invocation_script(), decoded.invocation_script());
         assert_eq!(witness.verification_script(), decoded.verification_script());

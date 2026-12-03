@@ -566,7 +566,7 @@ mod tests {
     }
 
     fn multisig_contract(m: usize, keys: &[KeyPair]) -> Contract {
-        let points: Vec<neo_crypto::ECPoint> = keys
+        let points: Vec<neo_cryptography::ECPoint> = keys
             .iter()
             .map(|key| key.get_public_key_point().expect("test public key"))
             .collect();

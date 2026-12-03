@@ -665,7 +665,7 @@ impl TeeEnclave {
         }
 
         // Keep deterministic fallback only for explicit simulation mode in tee-sgx builds.
-        use neo_crypto::Sha256Hasher;
+        use neo_cryptography::Sha256Hasher;
         let machine_id = self.get_machine_identifier();
         let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-sgx-simulation-key-v2");
@@ -681,7 +681,7 @@ impl TeeEnclave {
     /// Derive simulated sealing key for testing
     #[cfg(all(not(feature = "tee-sgx"), any(test, feature = "tee-sgx-sim")))]
     fn derive_simulated_sealing_key(&self) -> TeeResult<[u8; 32]> {
-        use neo_crypto::Sha256Hasher;
+        use neo_cryptography::Sha256Hasher;
 
         // In simulation mode, derive the sealing key from a machine-specific identifier.
         // On SGX hardware, this value is derived via EGETKEY.
@@ -714,7 +714,7 @@ impl TeeEnclave {
     /// key derivation.
     #[cfg(any(feature = "tee-sgx", test, feature = "tee-sgx-sim"))]
     fn get_machine_identifier(&self) -> Vec<u8> {
-        use neo_crypto::Sha256Hasher;
+        use neo_cryptography::Sha256Hasher;
 
         let mut hasher = Sha256Hasher::new();
 

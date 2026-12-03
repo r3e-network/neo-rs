@@ -5,7 +5,7 @@
 //! StateService wire format, which is what light clients verify against a
 //! header's state root. `findstates` and `getunclaimedgas` are not registered.
 
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::{UInt160, UInt256};
 use neo_state_service::{
     StateProofError, StateRoot,

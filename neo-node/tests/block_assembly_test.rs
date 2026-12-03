@@ -1,7 +1,7 @@
 //! Integration test for block assembly logic
 
-use neo_crypto::ECPoint;
-use neo_crypto::{ECCurve, ecc::generate_keypair};
+use neo_cryptography::ECPoint;
+use neo_cryptography::{ECCurve, ecc::generate_keypair};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Block;
 use neo_vm::OpCode;

@@ -11,8 +11,8 @@ use neo_consensus::{
     ProposalTransactionVerdict, RejectionCause, TransactionSummary, TransactionSummarySource,
     VerificationOutcome, precheck_prepare_request,
 };
-use neo_crypto::MerkleTree;
-use neo_io::Serializable;
+use neo_cryptography::MerkleTree;
+use neo_codec::Serializable;
 use neo_ledger::{TransactionVerificationContext, verify_transaction};
 use neo_p2p::p2p::payloads::InvPayload;
 use neo_primitives::{ContainsTransactionType, InventoryType, VerifyResult};
@@ -387,7 +387,7 @@ impl ConsensusActor {
             .fold(0i64, |acc, tx| acc.saturating_add(tx.system_fee()));
         let total_tx_size = transactions
             .values()
-            .map(neo_io::Serializable::size)
+            .map(neo_codec::Serializable::size)
             .sum::<usize>();
         if let BlockLimitVerdict::Reject { reason } =
             policy.evaluate_block(transactions.len(), total_tx_size, total_system_fee)

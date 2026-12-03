@@ -118,7 +118,7 @@ async fn collect_signatures_fills_every_pending_slot_in_signer_order() {
     let keys: Vec<KeyPair> = (1u8..=3)
         .map(|seed| KeyPair::from_private_key(&[seed; 32]).expect("key"))
         .collect();
-    let points: Vec<neo_crypto::ECPoint> = keys
+    let points: Vec<neo_cryptography::ECPoint> = keys
         .iter()
         .map(|key| key.get_public_key_point().expect("point"))
         .collect();

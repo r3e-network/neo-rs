@@ -1,4 +1,4 @@
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::JToken;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;

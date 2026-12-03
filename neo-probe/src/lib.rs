@@ -5,7 +5,7 @@ use neo_ai_agent::{
     EvidenceAuthority, PROBE_SCHEMA_VERSION, ProbeAction, ProbeContractError, ProbeJob,
     ProbeOutcome, ProbeOutcomeStatus, valid_hash,
 };
-use neo_crypto::{Crypto, Hex, Sha256Hasher};
+use neo_cryptography::{Crypto, Hex, Sha256Hasher};
 use neo_native_contracts::native::composition::default_native_services;
 use neo_primitives::{CallFlags, TriggerType, Verifiable};
 use neo_protocol::ProtocolSettings;

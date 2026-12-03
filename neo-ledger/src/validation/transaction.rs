@@ -3,7 +3,7 @@ use super::transaction_context::TransactionVerificationContext;
 use super::transaction_witness::{
     StandardWitnessVerification, verify_standard_witness, verify_transaction_witness,
 };
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_native_contracts::{LedgerContract, PolicyContract};
 use neo_primitives::VerifyResult;
 use neo_protocol::hardfork::Hardfork;

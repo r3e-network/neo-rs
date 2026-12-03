@@ -2,7 +2,7 @@
 
 use crate::enclave::{SealedData, TeeEnclave, rollback_floor, seal_data, unseal_data};
 use crate::error::{TeeError, TeeResult};
-use neo_crypto::Base58;
+use neo_cryptography::Base58;
 use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 use std::path::Path;

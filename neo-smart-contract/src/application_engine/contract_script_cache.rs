@@ -19,7 +19,7 @@
 
 use crate::error::{CoreError as Error, CoreResult as Result};
 use dashmap::DashMap;
-use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
+use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use neo_vm::Script;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};

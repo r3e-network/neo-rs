@@ -6,14 +6,14 @@
 //!
 //! The fee/transaction builders were migrated from `neo-core` on top of the
 //! decomposed crates (`neo-protocol`, `neo-smart-contract`,
-//! `neo-native-contracts`, `neo-storage`, `neo-vm`, `neo-io`) so `neo-wallets`
+//! `neo-native-contracts`, `neo-storage`, `neo-vm`, `neo-codec`) so `neo-wallets`
 //! keeps a full `Helper` surface without depending on the `neo-core` monolith.
 
 use crate::key_pair::KeyPair;
 use crate::transfer_output::TransferOutput;
 use crate::wallet::{Wallet, WalletError};
-use neo_crypto::Hex;
-use neo_io::serializable::helper::{
+use neo_cryptography::Hex;
+use neo_codec::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
 use neo_native_contracts::{

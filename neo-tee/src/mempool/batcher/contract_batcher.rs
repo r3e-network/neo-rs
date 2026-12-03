@@ -39,7 +39,7 @@
 //! ```
 
 use crate::mempool::tee_mempool::TeeMempoolEntry;
-use neo_crypto::hash::Crypto;
+use neo_cryptography::hash::Crypto;
 use neo_primitives::UInt160;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};

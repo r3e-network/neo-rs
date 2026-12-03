@@ -2,7 +2,7 @@
 //!
 //! Implements various ordering strategies to prevent front-running and other MEV attacks.
 
-use neo_crypto::Sha256Hasher;
+use neo_cryptography::Sha256Hasher;
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 

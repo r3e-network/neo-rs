@@ -12,7 +12,7 @@ use super::types::{
     SignPurpose, SignRequest, SignResponse, SigningKeyResolver,
 };
 use async_trait::async_trait;
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Secp256r1Crypto;
 use neo_primitives::time_provider::{TimeProvider, TimeSource};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};

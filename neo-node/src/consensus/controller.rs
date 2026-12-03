@@ -4,7 +4,7 @@ use super::actor::ConsensusActorMessage;
 
 use neo_actors::ActorRef;
 use neo_consensus::ConsensusSigner;
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_p2p::p2p::{
     MessageCommand, MessageHandlerSubscription,
     events::{MessageReceivedHandler, NetworkMessageRef},

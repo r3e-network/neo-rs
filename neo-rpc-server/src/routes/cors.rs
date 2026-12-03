@@ -1,6 +1,6 @@
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Base64;
-use neo_crypto::ct_hash_slice_eq;
+use neo_cryptography::Base64;
+use neo_cryptography::ct_hash_slice_eq;
 use warp::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue, VARY,

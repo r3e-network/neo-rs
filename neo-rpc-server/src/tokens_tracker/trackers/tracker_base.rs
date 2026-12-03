@@ -6,7 +6,7 @@
 use super::token_balance::TokenBalance;
 use super::token_transfer::TokenTransfer;
 use super::token_transfer_key::TokenTransferKey;
-use neo_io::{Serializable, SerializableExtensions as SerializableExt};
+use neo_codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_ledger::ApplicationExecuted;
 use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;

@@ -94,7 +94,7 @@ impl DefaultSignerService {
         })?;
         let verified = match &request.payload {
             SignPayload::Canonical { bytes, .. } => {
-                let digest = neo_crypto::Crypto::sha256(bytes);
+                let digest = neo_cryptography::Crypto::sha256(bytes);
                 Secp256r1Crypto::verify_prehash(&digest, &raw_signature, &key_info.public_key)
             }
             SignPayload::Digest { digest, .. } => {

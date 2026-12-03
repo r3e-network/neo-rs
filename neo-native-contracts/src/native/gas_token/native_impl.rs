@@ -16,7 +16,7 @@
 use super::GasToken;
 use crate::native::fungible_token::PREFIX_ACCOUNT as ACCOUNT_PREFIX;
 use crate::native::{LedgerContract, NativeContract, NativeHelpers, NeoToken, PolicyContract};
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError, CoreResult};

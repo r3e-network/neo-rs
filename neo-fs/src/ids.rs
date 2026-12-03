@@ -6,7 +6,7 @@
 //! (base58 decode, then an exact 32-byte length check).
 
 use crate::error::NeoFsError;
-use neo_crypto::Base58;
+use neo_cryptography::Base58;
 
 /// Implements the shared Debug/Display shape of the base58-encoded NeoFS ID
 /// types: `Debug` prints `Name(base58)`, `Display` prints the bare base58

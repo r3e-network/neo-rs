@@ -1,5 +1,5 @@
-use neo_crypto::{ECCurve, ECPoint};
-use neo_io::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
+use neo_cryptography::{ECCurve, ECPoint};
+use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
 use neo_json::{JArray, JObject};
 use neo_primitives::witness_rule::parse_group_bytes as parse_group_hex;
 use neo_protocol::ProtocolSettings;

@@ -22,7 +22,7 @@ use crate::helper::Helper;
 use crate::key_pair::KeyPair;
 use crate::nep2::ScryptParameters;
 use crate::wallet::{Version, Wallet, WalletError, WalletFactory, WalletResult};
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::{ContractParameterType, UInt160};
 use neo_protocol::ProtocolSettings;
 use serde::{Deserialize, Serialize};

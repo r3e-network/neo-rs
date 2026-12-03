@@ -5,7 +5,7 @@
 
 //! Integration tests for the Neo Core module.
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::BigDecimal;
 use neo_primitives::ContainsTransactionType;
 use neo_primitives::{UINT160_SIZE, UINT256_SIZE, UInt160, UInt256};

@@ -1,13 +1,13 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
 
-use neo_crypto::{ECCurve, ECPoint, Hex};
-use neo_io::serializable::helper::{
+use neo_cryptography::{ECCurve, ECPoint, Hex};
+use neo_codec::serializable::helper::{
     deserialize_array, deserialize_array_with, get_var_size_for_slice,
     get_var_size_serializable_slice, serialize_array, serialize_array_with,
 };
-use neo_io::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
+use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
 use neo_primitives::{UINT160_SIZE, UInt160, WitnessScope};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -130,7 +130,7 @@ impl Signer {
             let rules: Vec<_> = self
                 .rules
                 .iter()
-                .map(neo_io::WitnessRule::to_json)
+                .map(neo_codec::WitnessRule::to_json)
                 .collect();
             json.insert("rules".to_string(), serde_json::Value::Array(rules));
         }

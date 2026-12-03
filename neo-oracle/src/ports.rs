@@ -7,7 +7,7 @@
 use crate::error::OracleServiceError;
 use crate::request::OracleRequest;
 use async_trait::async_trait;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::{CallFlags, OracleResponseCode, UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;

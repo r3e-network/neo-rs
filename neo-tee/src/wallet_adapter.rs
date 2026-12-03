@@ -376,7 +376,7 @@ fn map_tee_error(err: TeeError) -> WalletError {
 #[cfg(all(test, not(feature = "tee-sgx")))]
 mod tests {
     use super::*;
-    use neo_crypto::{Crypto, Secp256r1Crypto};
+    use neo_cryptography::{Crypto, Secp256r1Crypto};
     use neo_primitives::WitnessScope;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;

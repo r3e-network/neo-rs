@@ -553,12 +553,12 @@ fn multisig_account_script(m: i64, keys: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// The secp256r1 points `n * G` for small `n`.
-fn point(n: u8) -> neo_crypto::ECPoint {
+fn point(n: u8) -> neo_cryptography::ECPoint {
     let mut private = [0u8; 32];
     private[31] = n;
-    let public = neo_crypto::signature::Secp256r1Crypto::derive_public_key(&private)
+    let public = neo_cryptography::signature::Secp256r1Crypto::derive_public_key(&private)
         .expect("secp256r1 public key");
-    neo_crypto::ECPoint::from_bytes(&public).expect("secp256r1 point")
+    neo_cryptography::ECPoint::from_bytes(&public).expect("secp256r1 point")
 }
 
 #[test]

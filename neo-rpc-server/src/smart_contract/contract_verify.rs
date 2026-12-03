@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::CallFlags;
 use neo_primitives::ContractParameterType;
 use neo_primitives::TriggerType;

@@ -3,7 +3,7 @@
 use crate::device::HsmDeviceInfo;
 use crate::error::{HsmError, HsmResult};
 use async_trait::async_trait;
-use neo_crypto::{Base58, Crypto};
+use neo_cryptography::{Base58, Crypto};
 use neo_smart_contract::helper::Helper as ContractHelper;
 pub(crate) use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -204,8 +204,8 @@ fn compress_uncompressed_key(uncompressed_xy: &[u8]) -> HsmResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
-    use neo_crypto::Secp256r1Crypto;
+    use neo_cryptography::Hex;
+    use neo_cryptography::Secp256r1Crypto;
 
     const SAMPLE_PRIVATE_KEY: [u8; 32] = [1u8; 32];
     const SAMPLE_SCRIPT_HASH: &str = "6380ce3d7de7855bc5c1076d3b515eda380d2e90";

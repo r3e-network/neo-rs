@@ -66,7 +66,7 @@ impl ContractManagement {
 
         // Parse and validate NEF file
         let mut reader = MemoryReader::new(&nef_file);
-        let nef = <NefFile as neo_io::Serializable>::deserialize(&mut reader)
+        let nef = <NefFile as neo_codec::Serializable>::deserialize(&mut reader)
             .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
 
         Self::validate_nef_file(&nef)?;

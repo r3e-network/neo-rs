@@ -2,8 +2,8 @@
 //!
 //! Utility functions for serialization size calculation and database queries.
 
-use neo_io::serializable::helper::get_var_size_bytes;
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::serializable::helper::get_var_size_bytes;
+use neo_codec::{MemoryReader, Serializable};
 use neo_storage::persistence::{SeekDirection, Store};
 use num_bigint::BigInt;
 

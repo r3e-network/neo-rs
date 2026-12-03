@@ -1,7 +1,7 @@
 use crate::messages::{ConsensusPayload, PrepareRequestMessage};
 use crate::{ConsensusEvent, ConsensusService};
 use crate::{ConsensusMessageType, ConsensusResult, ValidatorInfo};
-use neo_crypto::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
+use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
 use neo_primitives::{UInt160, UInt256};
 use tokio::sync::mpsc;
 

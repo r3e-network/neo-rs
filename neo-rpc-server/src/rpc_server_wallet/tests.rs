@@ -2,7 +2,7 @@ use super::prepared::{PreparedTransaction, authorization_json};
 use super::signing::signature_contract_pubkey;
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::{Base64, ECPoint, Secp256r1Crypto};
+use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
 use neo_native_contracts::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;

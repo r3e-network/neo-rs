@@ -30,7 +30,7 @@ impl OracleNeoFsProtocol {
             );
         };
         let payload = build_neofs_object_payload(header, &object.payload);
-        use neo_crypto::Base64;
+        use neo_cryptography::Base64;
         let payload_b64 = Base64::encode(payload.encode_to_vec());
         (OracleResponseCode::Success, payload_b64)
     }

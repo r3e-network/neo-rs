@@ -149,7 +149,7 @@ pub fn block_size_with_transactions(
     transaction_bytes: usize,
 ) -> usize {
     block_overhead_size
-        + neo_io::serializable::helper::get_var_size_usize(transaction_count)
+        + neo_codec::serializable::helper::get_var_size_usize(transaction_count)
         + transaction_bytes
 }
 

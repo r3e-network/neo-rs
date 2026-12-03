@@ -5,7 +5,7 @@
 //! MPT path have a stable, replayable baseline.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use neo_crypto::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
+use neo_cryptography::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

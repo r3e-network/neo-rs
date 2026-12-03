@@ -1,7 +1,7 @@
 //! Strict configuration and security-boundary validation.
 
 use anyhow::{Context, Result, bail};
-use neo_crypto::{Crypto, Hex, ct_hash_eq};
+use neo_cryptography::{Crypto, Hex, ct_hash_eq};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};

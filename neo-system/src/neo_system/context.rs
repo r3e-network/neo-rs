@@ -31,7 +31,7 @@ use crate::network::p2p::{
 use crate::services::StateStoreService as StateStore;
 use crate::services::SystemContext;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
-use neo_io_crate::HashSetCache;
+use neo_codec::HashSetCache;
 use neo_ledger::{HeaderCache, LedgerContext};
 use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::LogEventArgs;

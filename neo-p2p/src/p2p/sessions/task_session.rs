@@ -7,7 +7,7 @@
 //! `TaskManager` can rely on identical semantics.
 
 use crate::p2p::payloads::{NodeCapability, VersionPayload};
-use neo_io_crate::Serializable;
+use neo_codec::Serializable;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Block;
 use std::collections::{HashMap, HashSet, VecDeque};

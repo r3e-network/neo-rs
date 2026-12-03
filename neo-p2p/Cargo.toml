@@ -21,15 +21,14 @@ upnp = ["dep:quick-xml", "dep:reqwest", "dep:url"]
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true }
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-actors = { workspace = true }
 neo-protocol = { workspace = true }
 
 # Internal crates (registered in workspace.dependencies)
 neo-ledger = { workspace = true }
-# Shared caches (HashSetCache/RelayCache) used by the P2P actors. Bound under
-# the historical `neo_io_crate` alias used throughout the moved code.
-neo_io_crate = { path = "../neo-io", package = "neo-io" }
+# Shared caches (HashSetCache/RelayCache) used by the P2P actors.
+neo-codec = { workspace = true }
 
 # Third-party
 async-trait = { workspace = true }

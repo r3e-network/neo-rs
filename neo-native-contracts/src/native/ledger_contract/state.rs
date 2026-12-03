@@ -5,13 +5,13 @@
 //! Import adaptation:
 //! - `crate::UInt256` → `neo_primitives::UInt256`
 //! - `crate::error::{CoreError, CoreResult}` → `neo_smart_contract::error::{CoreError, CoreResult}`
-//! - `crate::neo_io::{BinaryWriter, MemoryReader, Serializable}` → `neo_io::{BinaryWriter, MemoryReader, Serializable}`
+//! - `crate::neo_codec::{BinaryWriter, MemoryReader, Serializable}` → `neo_codec::{BinaryWriter, MemoryReader, Serializable}`
 //! - `crate::network::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction}` → `neo_protocol::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction}`
 //! - `crate::smart_contract::application_engine::execution_state::*` → `neo_smart_contract::application_engine::execution_state::*`
 //! - `crate::smart_contract::native::{hash_index_state::HashIndexState, trimmed_block::TrimmedBlock}` → `crate::native::{hash_index_state::HashIndexState, trimmed_block::TrimmedBlock}`
 
 use crate::native::{hash_index_state::HashIndexState, trimmed_block::TrimmedBlock};
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 pub use neo_smart_contract::application_engine::execution_state::{

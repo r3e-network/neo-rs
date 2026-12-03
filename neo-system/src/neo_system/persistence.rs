@@ -19,7 +19,7 @@ use super::context::{
 };
 use super::core::NeoSystem;
 use neo_actors::EventStreamHandle;
-use neo_crypto::mpt_trie::MptProfileSnapshot;
+use neo_cryptography::mpt_trie::MptProfileSnapshot;
 use neo_ledger::persistence::{
     ApplicationEnginePort, CommitParticipant, EngineFactory, EvidenceSink, ExecutionReceipt,
     FaultCategory, FaultObservation, LedgerError, NativeCacheHandle, NativeEnginePort,

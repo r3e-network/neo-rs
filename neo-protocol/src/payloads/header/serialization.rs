@@ -2,8 +2,8 @@
 use super::super::{encode_bytes, encode_hash_data};
 use super::{Header, Witness};
 use crate::header_wire::UnsignedHeader;
-use neo_io::serializable::helper::serialize_array;
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::serializable::helper::serialize_array;
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 
 impl Header {
     /// Returns unsigned bytes, or the historical empty fallback on failure.
@@ -33,7 +33,7 @@ impl Header {
 impl Serializable for Header {
     fn size(&self) -> usize {
         UnsignedHeader::WIRE_SIZE
-            + neo_io::serializable::helper::get_var_size(1)
+            + neo_codec::serializable::helper::get_var_size(1)
             + self.witness.size()
     }
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {

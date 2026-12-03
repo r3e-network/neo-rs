@@ -12,7 +12,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Secp256r1Crypto;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Witness;
 use neo_vm::script::parse_single_signature_invocation;
@@ -219,7 +219,7 @@ impl WitnessExt for Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::{Crypto, ECPoint};
+    use neo_cryptography::{Crypto, ECPoint};
 
     #[test]
     fn test_witness_verify_multi_signature() {

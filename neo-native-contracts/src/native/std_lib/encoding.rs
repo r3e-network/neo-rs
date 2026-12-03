@@ -1,5 +1,5 @@
 use super::StdLib;
-use neo_crypto::{Base58, Base64, Hex};
+use neo_cryptography::{Base58, Base64, Hex};
 use neo_smart_contract::error::CoreError as Error;
 use neo_smart_contract::error::CoreResult as Result;
 

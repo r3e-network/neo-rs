@@ -183,7 +183,7 @@ impl CandidateState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
     use neo_vm::StackValue;
 
     fn sample_vote_target() -> ECPoint {

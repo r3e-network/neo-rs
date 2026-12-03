@@ -80,7 +80,7 @@ use crate::mempool::MemoryPool;
 use crate::network::p2p::{LocalNode, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts};
 use crate::services::StateStoreService as StateStore;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService, SystemContext};
-use neo_io_crate::HashSetCache;
+use neo_codec::HashSetCache;
 use neo_ledger::{HeaderCache, LedgerContext};
 use neo_native_contracts::PolicyContract;
 use neo_native_contracts::ledger_contract::LedgerContract;

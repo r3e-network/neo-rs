@@ -85,8 +85,8 @@ impl Interoperable for SignerInterop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::ECPoint;
-    use neo_io::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
+    use neo_cryptography::ECPoint;
+    use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
     use neo_primitives::{UINT160_SIZE, UInt160};
 
     fn allowed_group() -> ECPoint {

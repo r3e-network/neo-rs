@@ -5,7 +5,7 @@
 //! boolean combinators). They are protocol concepts, not I/O concepts, and
 //! are consumed by several layers at once:
 //!
-//! * `neo-io` implements the Neo binary codec for them (local `Serializable`
+//! * `neo-codec` implements the Neo binary codec for them (local `Serializable`
 //!   trait), because that crate owns the generic serialization machinery.
 //! * `neo-vm` implements the stack projection (`ToStackItem`) because it owns
 //!   `StackValue`/`StackItem`.
@@ -446,8 +446,8 @@ json_serde_impls!(WitnessCondition, WitnessRule);
 
 /// Encoded size of `value` as a Neo variable-length integer.
 ///
-/// Mirrors `neo_io::serializable::helper::get_var_size_usize`, which cannot be
-/// used here: `neo-io` builds on this crate, not the other way around.
+/// Mirrors `neo_codec::serializable::helper::get_var_size_usize`, which cannot be
+/// used here: `neo-codec` builds on this crate, not the other way around.
 const fn var_size_usize(value: usize) -> usize {
     if value < 0xFD {
         1

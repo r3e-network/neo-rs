@@ -4,7 +4,7 @@ use super::header::{
 };
 use super::header_cache::HeaderCache;
 use super::rules::MIN_TIMESTAMP_MS;
-use neo_io::{BinaryWriter, Serializable};
+use neo_codec::{BinaryWriter, Serializable};
 use neo_native_contracts::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::UInt256;
 use neo_protocol::execution::BlockHeader;
@@ -306,7 +306,7 @@ fn verify_uses_persisted_state_when_cache_empty() {
 #[ignore]
 fn bench_header_witness_verification() {
     use super::resolver::LedgerWitnessHashResolver;
-    use neo_crypto::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
+    use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
     use neo_native_contracts::composition::standard_native_services;
     use neo_primitives::UInt160;
     use neo_smart_contract::helper::Helper;

@@ -12,7 +12,7 @@
 use super::contract_script::{build_dynamic_call_script, emit_contract_call, emit_json_argument};
 use super::models::{RpcContractState, RpcNep17TokenInfo, RpcNep17Transfers};
 use crate::{ContractClient, RpcClient, RpcError, RpcUtility, TransactionManagerFactory};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_primitives::CallFlags;
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::{Signer, Transaction};

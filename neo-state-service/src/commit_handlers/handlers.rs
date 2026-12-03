@@ -62,7 +62,7 @@ impl StateServiceCommitHandlers {
             .lock()
             .unwrap()
             .as_ref()
-            .map_or((0, 0), neo_crypto::Node::resolved_retention_stats);
+            .map_or((0, 0), neo_cryptography::Node::resolved_retention_stats);
         StateRootNodeCacheStats {
             enabled: cache.is_some() && self.node_cache_enabled.load(Ordering::Relaxed),
             capacity: cache.as_ref().map_or(0, |cache| cache.capacity()),
@@ -233,7 +233,7 @@ impl StateServiceCommitHandlers {
         changes: &[(Vec<u8>, Option<Vec<u8>>)],
         profile: Option<Arc<MptProfile>>,
         parallel_hash: bool,
-    ) -> Result<(UInt256, neo_crypto::mpt_trie::Node), StateServiceError> {
+    ) -> Result<(UInt256, neo_cryptography::mpt_trie::Node), StateServiceError> {
         let previous_root = *self.current_root.lock().unwrap();
 
         if changes.is_empty() && previous_root.is_none() {
@@ -251,8 +251,8 @@ impl StateServiceCommitHandlers {
         // on the modified path, so an aborted block cannot mutate this baseline.
         let root_node = self.current_root_node.lock().unwrap().clone();
         let root_node = root_node.unwrap_or_else(|| {
-            previous_root.map_or_else(neo_crypto::mpt_trie::Node::new, |root| {
-                neo_crypto::mpt_trie::Node::new_hash(root)
+            previous_root.map_or_else(neo_cryptography::mpt_trie::Node::new, |root| {
+                neo_cryptography::mpt_trie::Node::new_hash(root)
             })
         });
         let mut trie = Trie::new_with_root_node(

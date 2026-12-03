@@ -11,7 +11,7 @@
 
 use crate::error::{NeoFsError, NeoFsResult};
 use crate::ids::impl_base58_fmt;
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use zeroize::Zeroizing;
 
 /// Signature scheme identifier on the wire (`refs.SignatureScheme`):

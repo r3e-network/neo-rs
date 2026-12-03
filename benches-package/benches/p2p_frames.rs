@@ -4,7 +4,7 @@
 //! compression) and `NetworkMessage::from_bytes` for a 500-transaction block.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_primitives::WitnessScope;
 use neo_protocol::payloads::Signer;
@@ -24,7 +24,7 @@ fn block_message(transaction_count: usize) -> NetworkMessage {
         })
         .collect();
     let hashes: Vec<_> = transactions.iter_mut().map(|tx| tx.hash()).collect();
-    if let Some(root) = neo_crypto::MerkleTree::compute_root(&hashes) {
+    if let Some(root) = neo_cryptography::MerkleTree::compute_root(&hashes) {
         block.header.set_merkle_root(root);
     }
     block.transactions = transactions;

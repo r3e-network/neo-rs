@@ -25,8 +25,8 @@ experimental = []
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }

@@ -3,7 +3,7 @@ use fastbloom::AtomicBloomFilter;
 
 /// A concurrent negative-lookup bloom filter for read-cache membership testing.
 ///
-/// This is deliberately separate from `neo_crypto::BloomFilter`, which implements
+/// This is deliberately separate from `neo_cryptography::BloomFilter`, which implements
 /// Neo P2P protocol filter semantics.
 pub struct NegativeLookupBloom {
     filter: AtomicBloomFilter,

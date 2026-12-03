@@ -13,7 +13,7 @@ use super::super::utility::{
     NepTransferFieldRefs, insert_nep_transfer_fields, parse_nep_transfer_fields,
     parse_transfer_lists, transfer_lists_to_json,
 };
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_json::{JObject, JToken};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;

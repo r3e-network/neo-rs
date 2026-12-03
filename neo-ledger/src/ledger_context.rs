@@ -1,7 +1,7 @@
 //! Shared in-memory ledger cache mirroring the behaviour of the C# `NeoSystem`.
 //!
 //! Distributed from `neo-core::ledger::ledger_context`. Uses `neo-protocol`
-//! payload types and `neo-io` result types instead of the former neo-core
+//! payload types and `neo-codec` result types instead of the former neo-core
 //! internal types.
 //!
 //! # Bounded retention
@@ -43,7 +43,7 @@ use crate::block_cache_budget::{
     BlockCacheBudget, BlockCacheReservation, payload_block_cache_cost,
 };
 use lru::LruCache;
-use neo_io::IoResult;
+use neo_codec::IoResult;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::payloads::extensible::Extensible;

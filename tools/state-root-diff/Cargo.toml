@@ -9,7 +9,7 @@ rust-version.workspace = true
 neo-storage = { path = "../../neo-storage" }
 neo-ledger = { path = "../../neo-ledger" }
 neo-native-contracts = { path = "../../neo-native-contracts" }
-neo-io.workspace = true
+neo-codec.workspace = true
 neo-system = { path = "../../neo-system" }
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
 neo-state-service = { path = "../../neo-state-service" }

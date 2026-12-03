@@ -7,7 +7,7 @@ use crate::rpc_helpers::{
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
-use neo_io::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_ledger::BlockchainCommand;
 use neo_p2p::p2p::local_node::LocalNode;
 use neo_protocol::hardfork::Hardfork;

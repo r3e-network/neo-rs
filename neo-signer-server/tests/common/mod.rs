@@ -182,8 +182,8 @@ pub fn client_policy(harness: &Harness) -> client::ClientPolicy {
         max_challenge_age_ms: 10_000,
         max_clock_skew_ms: client::MAX_ATTESTATION_CLOCK_SKEW_MS,
         max_session_age_ms: 600_000,
-        measurement: neo_crypto::Crypto::sha256(b"neo-tee-enclave-v1").to_vec(),
-        signer_measurement: Some(neo_crypto::Crypto::sha256(b"neo-tee-signer-v1").to_vec()),
+        measurement: neo_cryptography::Crypto::sha256(b"neo-tee-enclave-v1").to_vec(),
+        signer_measurement: Some(neo_cryptography::Crypto::sha256(b"neo-tee-signer-v1").to_vec()),
         product_id: 1,
         minimum_security_version: 1,
     }

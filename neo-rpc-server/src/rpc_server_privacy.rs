@@ -25,7 +25,7 @@ use crate::rpc_helpers::{
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::transaction::Transaction;
 use serde_json::{Value, json};

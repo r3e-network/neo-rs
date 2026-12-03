@@ -15,8 +15,8 @@ description = "Neo Virtual Machine (NeoVM) runtime for neo-rs"
 
 [dependencies]
 neo-primitives = { workspace = true }
-neo_io_crate = { path = "../neo-io", package = "neo-io" }
-neo-crypto = { workspace = true }
+neo-codec = { workspace = true }
+neo-cryptography = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 parking_lot = { workspace = true }

@@ -13,8 +13,8 @@
 use super::rules::{
     BlockValidationError, validate_block_version, validate_primary_index, validate_timestamp_bounds,
 };
-use neo_crypto::MerkleTree;
-use neo_io::Serializable;
+use neo_cryptography::MerkleTree;
+use neo_codec::Serializable;
 use neo_primitives::{MAX_TRANSACTIONS_PER_BLOCK, constants::MAX_BLOCK_SIZE};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::execution::{Block, BlockHeader};

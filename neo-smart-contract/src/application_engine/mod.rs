@@ -75,7 +75,7 @@ pub mod op_code_prices_v1;
 pub mod runtime;
 pub mod storage;
 use crate::error::{CoreError as Error, Result};
-use neo_crypto::{Crypto, murmur128};
+use neo_cryptography::{Crypto, murmur128};
 use neo_primitives::constants::HASH_SIZE;
 use neo_protocol::Hardfork;
 use neo_protocol::block::Block;

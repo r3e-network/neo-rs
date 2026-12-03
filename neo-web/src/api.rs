@@ -4,10 +4,10 @@
 //! `{"ok": ...}` or `{"error": {"code", "message"}}`. Integers that can exceed
 //! the JSON safe range (amounts, balances) travel as decimal strings.
 
-use neo_crypto::Base64;
-use neo_crypto::ECPoint;
-use neo_crypto::Hex;
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_cryptography::Base64;
+use neo_cryptography::ECPoint;
+use neo_cryptography::Hex;
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_light_client::{ChainError, Fees, HeaderChain, StateError, TransactionError};
 use neo_light_client::{decode_header, state, transaction};
 use neo_primitives::{UInt160, UInt256, Verifiable};
@@ -517,8 +517,8 @@ impl From<WalletError> for ApiError {
     }
 }
 
-impl From<neo_io::IoError> for ApiError {
-    fn from(error: neo_io::IoError) -> Self {
+impl From<neo_codec::IoError> for ApiError {
+    fn from(error: neo_codec::IoError) -> Self {
         Self::new("io", error.to_string())
     }
 }
@@ -529,8 +529,8 @@ impl From<neo_primitives::PrimitiveError> for ApiError {
     }
 }
 
-impl From<neo_crypto::CryptoError> for ApiError {
-    fn from(error: neo_crypto::CryptoError) -> Self {
+impl From<neo_cryptography::CryptoError> for ApiError {
+    fn from(error: neo_cryptography::CryptoError) -> Self {
         Self::new("invalid_request", error.to_string())
     }
 }

@@ -536,7 +536,7 @@ async fn reader_paths_share_the_message_payload_limit_and_primitive_error() {
         .expect("loopback permission is required for migration parity");
     let cfg = FrameConfig::default();
     let mut header = vec![0x00, 0x2C];
-    neo_io_crate::var_int::write_var_int(
+    neo_codec::var_int::write_var_int(
         crate::p2p::message::PAYLOAD_MAX_SIZE as u64 + 1,
         &mut header,
     );

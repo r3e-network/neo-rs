@@ -27,7 +27,7 @@ hsm-pkcs11 = ["hsm", "dep:cryptoki"]
 # Internal crates (registered in workspace.dependencies). The HSM wallet
 # adapter binds the wallet/protocol/contract vocabulary directly
 # (TypeId-preserving move from neo-node, Phase 3 S6b).
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
 neo-smart-contract = { workspace = true }

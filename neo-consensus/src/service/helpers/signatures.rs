@@ -2,7 +2,7 @@ use super::super::ConsensusService;
 use super::time::current_timestamp;
 use crate::messages::CommitMessage;
 use crate::{ConsensusError, ConsensusMessageType, ConsensusResult, ConsensusSignContext};
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
 use neo_vm::ScriptBuilder;
 use tracing::{debug, info, warn};
@@ -53,7 +53,7 @@ impl ConsensusService {
 
         #[cfg(test)]
         {
-            use neo_crypto::Secp256r1Crypto;
+            use neo_cryptography::Secp256r1Crypto;
             use zeroize::Zeroizing;
 
             if self.private_key.len() != 32 {
@@ -173,7 +173,7 @@ impl ConsensusService {
         signature: &[u8],
         validator_index: u8,
     ) -> bool {
-        use neo_crypto::Secp256r1Crypto;
+        use neo_cryptography::Secp256r1Crypto;
 
         // Get the validator's public key
         let Some(validator) = self.context.validators.get(validator_index as usize) else {

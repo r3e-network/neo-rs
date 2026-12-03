@@ -1,7 +1,7 @@
 //! Storage configuration helpers and shared enums.
 
 pub use crate::error::{StorageError, StorageResult};
-pub use neo_io::compression::CompressionAlgorithm;
+pub use neo_codec::compression::CompressionAlgorithm;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -216,9 +216,9 @@ mod tests {
     #[test]
     fn storage_config_uses_canonical_compression_serde() {
         for (algorithm, name) in [
-            (neo_io::compression::CompressionAlgorithm::None, "None"),
-            (neo_io::compression::CompressionAlgorithm::Lz4, "Lz4"),
-            (neo_io::compression::CompressionAlgorithm::Zstd, "Zstd"),
+            (neo_codec::compression::CompressionAlgorithm::None, "None"),
+            (neo_codec::compression::CompressionAlgorithm::Lz4, "Lz4"),
+            (neo_codec::compression::CompressionAlgorithm::Zstd, "Zstd"),
         ] {
             let config = StorageConfig {
                 compression_algorithm: algorithm,
@@ -227,7 +227,7 @@ mod tests {
             let serialized = serde_json::to_value(&config).unwrap();
             assert_eq!(serialized["compression_algorithm"], name);
             let restored: StorageConfig = serde_json::from_value(serialized).unwrap();
-            let canonical: neo_io::compression::CompressionAlgorithm =
+            let canonical: neo_codec::compression::CompressionAlgorithm =
                 restored.compression_algorithm;
             assert_eq!(canonical, algorithm);
         }

@@ -1,7 +1,7 @@
 // Transaction construction, caches, accessors, and hashing.
 use super::{Signer, Transaction, TransactionAttribute, Witness};
 use crate::payloads::{cached_sha256, encode_bytes, encode_hash_data};
-use neo_io::{IoResult, MemoryReader, Serializable};
+use neo_codec::{IoResult, MemoryReader, Serializable};
 use neo_primitives::{TransactionAttributeType, UInt160, UInt256, random};
 use parking_lot::Mutex;
 
@@ -264,13 +264,13 @@ mod tests {
     fn warm_transaction() -> Transaction {
         let tx = transaction_with_script(vec![0x21, 0x00]);
         let _ = tx.try_hash().unwrap();
-        let _ = neo_io::Serializable::size(&tx);
+        let _ = neo_codec::Serializable::size(&tx);
         tx
     }
 
     fn warm_transaction_clone() -> Transaction {
         let tx = warm_transaction().clone();
-        let _ = neo_io::Serializable::size(&tx);
+        let _ = neo_codec::Serializable::size(&tx);
         tx
     }
 
@@ -292,8 +292,8 @@ mod tests {
         assert!(cloned._size.lock().is_none());
         assert_eq!(cloned.try_hash().unwrap(), tx.try_hash().unwrap());
         assert_eq!(
-            neo_io::Serializable::size(&cloned),
-            neo_io::Serializable::size(&tx)
+            neo_codec::Serializable::size(&cloned),
+            neo_codec::Serializable::size(&tx)
         );
         assert!(cloned._size.lock().is_some());
     }

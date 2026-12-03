@@ -17,7 +17,7 @@ use super::adapters::{
     CoreSnapshotFactory, CoreTxRelay,
 };
 use crate::neo_system::NeoSystem;
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 pub use neo_oracle::OracleServiceError;
 use neo_oracle::service::OracleService as EngineService;
 use neo_wallets::Wallet;

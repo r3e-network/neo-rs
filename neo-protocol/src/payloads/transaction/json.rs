@@ -1,8 +1,8 @@
 // Transaction JSON serialization.
 use super::Transaction;
 use crate::protocol_settings::ProtocolSettings;
-use neo_crypto::Base64;
-use neo_io::Serializable;
+use neo_cryptography::Base64;
+use neo_codec::Serializable;
 
 impl Transaction {
     /// Converts to RPC-compatible JSON using explicit address settings.

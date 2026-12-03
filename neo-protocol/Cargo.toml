@@ -14,8 +14,8 @@ readme.workspace = true
 description = "Neo protocol settings, hardfork activation, and signing data"
 
 [dependencies]
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 neo-primitives = { workspace = true }
 neo-vm = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

@@ -1,7 +1,7 @@
 //! The workspace's single hex codec.
 //!
-//! `Hex` in `neo-crypto` is the facade every higher layer calls; these functions
-//! are its implementation and the form available to the crates `neo-crypto`
+//! `Hex` in `neo-cryptography` is the facade every higher layer calls; these functions
+//! are its implementation and the form available to the crates `neo-cryptography`
 //! itself builds on, so no other crate binds the `hex` crate directly.
 
 /// Lowercase hex string for `data`.

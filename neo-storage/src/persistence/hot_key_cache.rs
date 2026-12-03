@@ -24,7 +24,7 @@
 
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
-use neo_io::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
+use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use parking_lot::Mutex;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

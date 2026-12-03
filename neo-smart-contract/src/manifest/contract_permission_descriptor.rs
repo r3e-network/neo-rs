@@ -1,8 +1,8 @@
 //! ContractPermissionDescriptor - matches C# Neo.SmartContract.Manifest.ContractPermissionDescriptor exactly
 
 use super::contract_group::ContractGroup;
-use neo_crypto::ECPoint;
-use neo_crypto::Hex;
+use neo_cryptography::ECPoint;
+use neo_cryptography::Hex;
 use neo_primitives::UInt160;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
@@ -191,7 +191,7 @@ impl<'de> Deserialize<'de> for ContractPermissionDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::{ECC, ECCurve};
+    use neo_cryptography::{ECC, ECCurve};
     use neo_vm::StackValue;
 
     fn group_key() -> ECPoint {

@@ -1,7 +1,7 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use neo_io::serializable::helper::get_var_size_bytes;
-use neo_io::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
+use neo_codec::serializable::helper::get_var_size_bytes;
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
 use neo_primitives::OracleResponseCode;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -129,7 +129,7 @@ impl Serializable for OracleResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     /// Golden bytes of the oracle fixed script.
     ///

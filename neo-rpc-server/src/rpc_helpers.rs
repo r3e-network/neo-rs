@@ -3,7 +3,7 @@
 //! This module consolidates common helper functions used across RPC server modules
 //! to eliminate code duplication.
 
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use neo_primitives::{CallFlags, UInt160, UInt256};
 use neo_vm::ScriptBuilder;
 use serde_json::Value;
@@ -14,7 +14,7 @@ use neo_actors::block_on_send;
 
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 
 /// Creates an RpcException for invalid parameters.
 #[inline]

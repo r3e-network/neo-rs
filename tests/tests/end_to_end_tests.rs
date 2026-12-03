@@ -5,7 +5,7 @@
 //! - Crypto integration
 //! - Concurrent state access
 
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
 use neo_tests::state::{StateChanges, StateTrieManager, StorageItem, StorageKey, WorldState};
 use std::sync::Arc;

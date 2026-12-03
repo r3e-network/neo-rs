@@ -11,7 +11,7 @@
 
 use super::models::RpcTransaction;
 use crate::{Nep17Api, RpcClient, RpcError, RpcUtility};
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 use neo_native_contracts::native::{GasToken, NativeContract, NeoToken};
 use neo_primitives::BigDecimal;
 use neo_primitives::UInt160;

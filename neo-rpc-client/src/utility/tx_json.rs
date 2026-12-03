@@ -1,7 +1,7 @@
-use neo_crypto::Base64;
-use neo_crypto::Hex;
-use neo_io::serializable::Serializable;
-use neo_io::serializable::helper::get_var_size;
+use neo_cryptography::Base64;
+use neo_cryptography::Hex;
+use neo_codec::serializable::Serializable;
+use neo_codec::serializable::helper::get_var_size;
 use neo_json::{JObject, JToken};
 use neo_ledger::Block;
 use neo_primitives::UInt256;
@@ -31,7 +31,7 @@ pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) ->
         + block
             .transactions
             .iter()
-            .map(neo_io::Serializable::size)
+            .map(neo_codec::Serializable::size)
             .sum::<usize>();
     json.insert("size".to_string(), JToken::Number(block_size as f64));
     insert_header_fields(&mut json, header, protocol_settings);
@@ -436,7 +436,7 @@ fn attribute_to_json(attr: &neo_protocol::payloads::TransactionAttribute) -> JOb
     json
 }
 
-fn rule_to_json(rule: &neo_io::witness_rule::WitnessRule) -> JObject {
+fn rule_to_json(rule: &neo_codec::witness_rule::WitnessRule) -> JObject {
     let mut json = JObject::new();
     json.insert(
         "action".to_string(),
@@ -449,8 +449,8 @@ fn rule_to_json(rule: &neo_io::witness_rule::WitnessRule) -> JObject {
     json
 }
 
-fn condition_to_json(condition: &neo_io::witness_rule::WitnessCondition) -> JObject {
-    use neo_io::witness_rule::WitnessCondition as WC;
+fn condition_to_json(condition: &neo_codec::witness_rule::WitnessCondition) -> JObject {
+    use neo_codec::witness_rule::WitnessCondition as WC;
 
     let mut json = JObject::new();
     json.insert(

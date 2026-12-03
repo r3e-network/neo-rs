@@ -23,10 +23,10 @@ crate-type = ["cdylib", "rlib"]
 # trust model in neo-light-client, which this crate exposes unchanged.
 neo-light-client = { workspace = true }
 neo-primitives = { workspace = true }
-neo-io = { workspace = true }
+neo-codec = { workspace = true }
 neo-protocol = { workspace = true }
 # Public keys of the state validators (`chain_open`).
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 # Core wallet only, as in neo-light-client.
 neo-wallets = { workspace = true, default-features = false }
 

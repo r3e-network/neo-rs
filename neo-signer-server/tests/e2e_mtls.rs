@@ -24,7 +24,7 @@ mod common;
 
 use common::client::MtlsSignerClient;
 use common::{client_policy, start_signer, start_signer_with};
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Secp256r1Crypto;
 use neo_signer_server::FaultPolicy;
 use neo_wallets::signing::{
     REMOTE_SIGNER_PROTOCOL_VERSION, RemoteOperationStatus, RemoteSignDispatchResult, SignErrorCode,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_native_contracts::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
 use neo_primitives::{ContractParameterType, FindOptions, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;

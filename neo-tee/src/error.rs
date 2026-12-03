@@ -1,6 +1,6 @@
 //! TEE Error types
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use thiserror::Error;
 
 /// Result type for TEE operations
@@ -178,8 +178,8 @@ impl From<serde_json::Error> for TeeError {
     }
 }
 
-impl From<neo_crypto::FromHexError> for TeeError {
-    fn from(_e: neo_crypto::FromHexError) -> Self {
+impl From<neo_cryptography::FromHexError> for TeeError {
+    fn from(_e: neo_cryptography::FromHexError) -> Self {
         TeeError::InvalidKeyFormat
     }
 }

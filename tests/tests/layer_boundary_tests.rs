@@ -2,7 +2,7 @@
 //! L0: foundations; L1: protocol/execution; L2: services; L3: assembly.
 //! Numeric layer order never grants an edge. Every production edge is reviewed.
 
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -35,7 +35,7 @@ impl MemberKind {
 fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<MemberKind, String> {
     use Layer::*;
     let production = match name {
-        "neo-primitives" | "neo-json" | "neo-io" | "neo-crypto" | "neo-config"
+        "neo-primitives" | "neo-json" | "neo-codec" | "neo-cryptography" | "neo-config"
         | "neo-storage" | "neo-fs" => Some(Foundation),
         "neo-vm"
         | "neo-protocol"
@@ -92,23 +92,23 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
 // Reviewed production edges, including explicit same-layer edges. Planned names
 // above reserve ownership only; no new crates/manifests are created by this test.
 const ALLOWED_EDGES: &[(&str, &str)] = &[
-    ("neo-io", "neo-primitives"),
+    ("neo-codec", "neo-primitives"),
     ("neo-storage", "neo-primitives"),
-    ("neo-storage", "neo-io"),
-    ("neo-crypto", "neo-io"),
-    ("neo-crypto", "neo-primitives"),
+    ("neo-storage", "neo-codec"),
+    ("neo-cryptography", "neo-codec"),
+    ("neo-cryptography", "neo-primitives"),
     // Ported neo-go NeoFS helpers (rust-anything differential port):
     // URI addressing, RFC 6979 p256 signing and address hashing bind the
     // crypto crate; no other internal dependencies.
-    ("neo-fs", "neo-crypto"),
-    ("neo-vm", "neo-crypto"),
-    ("neo-vm", "neo-io"),
+    ("neo-fs", "neo-cryptography"),
+    ("neo-vm", "neo-cryptography"),
+    ("neo-vm", "neo-codec"),
     ("neo-vm", "neo-primitives"),
     ("neo-protocol", "neo-config"),
-    ("neo-protocol", "neo-crypto"),
+    ("neo-protocol", "neo-cryptography"),
     ("neo-protocol", "neo-primitives"),
-    ("neo-p2p", "neo-crypto"),
-    ("neo-p2p", "neo-io"),
+    ("neo-p2p", "neo-cryptography"),
+    ("neo-p2p", "neo-codec"),
     ("neo-p2p", "neo-primitives"),
     ("neo-p2p", "neo-protocol"),
     // Phase 1 S1: neo-p2p extracted from neo-system::network. Reviewed
@@ -123,8 +123,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-p2p", "neo-ledger"),
     // Test-only edge (kind dev): remote_node/bloom_filter unit tests use OpCode.
     ("neo-p2p", "neo-vm"),
-    ("neo-consensus", "neo-crypto"),
-    ("neo-consensus", "neo-io"),
+    ("neo-consensus", "neo-cryptography"),
+    ("neo-consensus", "neo-codec"),
     ("neo-consensus", "neo-primitives"),
     ("neo-consensus", "neo-vm"),
     // Phase 2 S5: neo-rpc is a facade shim over the two extracted RPC crates;
@@ -141,8 +141,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // client no longer builds a PersistenceDataCache for ledger extension calls, it reads
     // chain state through the `neo-wallets` chain-query port.
     ("neo-rpc-client", "neo-primitives"),
-    ("neo-rpc-client", "neo-crypto"),
-    ("neo-rpc-client", "neo-io"),
+    ("neo-rpc-client", "neo-cryptography"),
+    ("neo-rpc-client", "neo-codec"),
     ("neo-rpc-client", "neo-json"),
     ("neo-rpc-client", "neo-ledger"),
     ("neo-rpc-client", "neo-protocol"),
@@ -159,8 +159,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // models/serialization/error vocabulary and keeps the heavy system face.
     ("neo-rpc-server", "neo-rpc-client"),
     ("neo-rpc-server", "neo-primitives"),
-    ("neo-rpc-server", "neo-crypto"),
-    ("neo-rpc-server", "neo-io"),
+    ("neo-rpc-server", "neo-cryptography"),
+    ("neo-rpc-server", "neo-codec"),
     ("neo-rpc-server", "neo-json"),
     ("neo-rpc-server", "neo-ledger"),
     ("neo-rpc-server", "neo-protocol"),
@@ -178,7 +178,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-p2p"),
     // Phase 1 S3: RPC server state endpoints bind the extracted state service.
     ("neo-rpc-server", "neo-state-service"),
-    ("neo-tee", "neo-crypto"),
+    ("neo-tee", "neo-cryptography"),
     ("neo-tee", "neo-primitives"),
     // Phase 3 S6c: tee_integration runtime + tee_wallet adapter sank into
     // neo-tee behind the `integration` feature. Reviewed downward edges: the
@@ -189,7 +189,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-tee", "neo-smart-contract"),
     // Test-only edge (kind dev): wallet witness tests use OpCode.
     ("neo-tee", "neo-vm"),
-    ("neo-hsm", "neo-crypto"),
+    ("neo-hsm", "neo-cryptography"),
     // Phase 3 S6b: neo-hsm extracted from neo-node's hsm tree + hsm_wallet +
     // hsm_integration runtime. Reviewed downward edges: the HSM wallet adapter
     // binds the wallet/protocol/contract vocabulary directly (TypeId-preserving
@@ -203,9 +203,9 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // Diagnostics stores share the durable JSONL journal engine (downward edge)
     // and the crypto facade for record digests.
     ("neo-ai-agent", "neo-primitives"),
-    ("neo-ai-agent", "neo-crypto"),
+    ("neo-ai-agent", "neo-cryptography"),
     ("neo-probe", "neo-ai-agent"),
-    ("neo-probe", "neo-crypto"),
+    ("neo-probe", "neo-cryptography"),
     ("neo-probe", "neo-storage"),
     ("neo-probe", "neo-vm"),
     // Probe inspects execution artifacts; reviewed downward edges.
@@ -218,7 +218,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // daemon; the console itself has no internal dependencies.
     ("neo-node", "neo-admin"),
     ("neo-node", "neo-consensus"),
-    ("neo-node", "neo-crypto"),
+    ("neo-node", "neo-cryptography"),
     // Optional `neofs-sync` feature: archive block bootstrap consumed by the
     // pre-P2P startup hook; the NeoFS client has no other internal deps.
     ("neo-node", "neo-fs"),
@@ -233,7 +233,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // (Assembly -> ProtocolExecution downward edge, same pattern as neo-vm).
     ("neo-node", "neo-actors"),
     // Assembly composes lower layers directly; reviewed downward edges.
-    ("neo-node", "neo-io"),
+    ("neo-node", "neo-codec"),
     ("neo-node", "neo-primitives"),
     ("neo-node", "neo-protocol"),
     ("neo-node", "neo-wallets"),
@@ -249,8 +249,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-node", "neo-json"),
     // Validator is an assembly binary: it composes the canonical execution and
     // storage owners directly and must not introduce a parallel state model.
-    ("neo-validator", "neo-crypto"),
-    ("neo-validator", "neo-io"),
+    ("neo-validator", "neo-cryptography"),
+    ("neo-validator", "neo-codec"),
     ("neo-validator", "neo-ledger"),
     ("neo-validator", "neo-native-contracts"),
     ("neo-validator", "neo-primitives"),
@@ -261,7 +261,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-validator", "neo-state-service"),
     ("neo-validator", "neo-system"),
     ("neo-validator", "neo-vm"),
-    ("neo-signer-server", "neo-crypto"),
+    ("neo-signer-server", "neo-cryptography"),
     ("neo-signer-server", "neo-primitives"),
     ("neo-signer-server", "neo-tee"),
     ("neo-signer-server", "neo-wallets"),
@@ -269,26 +269,26 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-native-contracts", "neo-smart-contract"),
     // Decomposed protocol/execution crates (Phase 2), verified one by one
     // against locked `cargo metadata` declarations; downward edges only.
-    ("neo-protocol", "neo-io"),
+    ("neo-protocol", "neo-codec"),
     ("neo-protocol", "neo-vm"),
     ("neo-ledger", "neo-actors"),
-    ("neo-ledger", "neo-crypto"),
-    ("neo-ledger", "neo-io"),
+    ("neo-ledger", "neo-cryptography"),
+    ("neo-ledger", "neo-codec"),
     ("neo-ledger", "neo-native-contracts"),
     ("neo-ledger", "neo-primitives"),
     ("neo-ledger", "neo-protocol"),
     ("neo-ledger", "neo-smart-contract"),
     ("neo-ledger", "neo-storage"),
     ("neo-ledger", "neo-vm"),
-    ("neo-smart-contract", "neo-crypto"),
-    ("neo-smart-contract", "neo-io"),
+    ("neo-smart-contract", "neo-cryptography"),
+    ("neo-smart-contract", "neo-codec"),
     ("neo-smart-contract", "neo-primitives"),
     ("neo-smart-contract", "neo-protocol"),
     ("neo-smart-contract", "neo-storage"),
     ("neo-smart-contract", "neo-vm"),
     ("neo-native-contracts", "neo-config"),
-    ("neo-native-contracts", "neo-crypto"),
-    ("neo-native-contracts", "neo-io"),
+    ("neo-native-contracts", "neo-cryptography"),
+    ("neo-native-contracts", "neo-codec"),
     ("neo-native-contracts", "neo-primitives"),
     ("neo-native-contracts", "neo-protocol"),
     ("neo-native-contracts", "neo-storage"),
@@ -304,8 +304,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-mempool", "neo-storage"),
     // Test-only edge (kind dev): mempool tests use wallet fixtures.
     ("neo-mempool", "neo-wallets"),
-    ("neo-oracle", "neo-crypto"),
-    ("neo-oracle", "neo-io"),
+    ("neo-oracle", "neo-cryptography"),
+    ("neo-oracle", "neo-codec"),
     ("neo-oracle", "neo-json"),
     // Interop fallback: `parse_neofs_request_neogo` consumes the ported
     // neo-go NeoFS URI dialect for URLs produced by neo-go nodes.
@@ -316,13 +316,13 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-oracle", "neo-smart-contract"),
     ("neo-oracle", "neo-vm"),
     ("neo-oracle", "neo-wallets"),
-    ("neo-state-service", "neo-crypto"),
+    ("neo-state-service", "neo-cryptography"),
     ("neo-state-service", "neo-ledger"),
     ("neo-state-service", "neo-primitives"),
     ("neo-state-service", "neo-protocol"),
     ("neo-state-service", "neo-storage"),
     // State service executes contracts against cached state; downward edges.
-    ("neo-state-service", "neo-io"),
+    ("neo-state-service", "neo-codec"),
     ("neo-state-service", "neo-native-contracts"),
     ("neo-state-service", "neo-smart-contract"),
     ("neo-state-service", "neo-vm"),
@@ -330,16 +330,16 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // (TrustedSignerClient/Wallet) as an optional production dependency; store
     // and verification tests additionally use wallet fixtures (dev).
     ("neo-state-service", "neo-wallets"),
-    ("neo-wallets", "neo-crypto"),
+    ("neo-wallets", "neo-cryptography"),
     ("neo-wallets", "neo-primitives"),
     ("neo-wallets", "neo-protocol"),
     // Wallet helpers construct and sign transactions/contracts; downward edges.
-    ("neo-wallets", "neo-io"),
+    ("neo-wallets", "neo-codec"),
     ("neo-wallets", "neo-native-contracts"),
     ("neo-wallets", "neo-smart-contract"),
     ("neo-wallets", "neo-storage"),
     ("neo-wallets", "neo-vm"),
-    ("neo-system", "neo-crypto"),
+    ("neo-system", "neo-cryptography"),
     ("neo-system", "neo-ledger"),
     ("neo-system", "neo-native-contracts"),
     ("neo-system", "neo-storage"),
@@ -348,7 +348,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-system", "neo-protocol"),
     // Task W3-C2: the P2P actors moved in and bind to the shared caches
     // (HashSetCache/RelayCache) exposed by the neutral codec crate.
-    ("neo-system", "neo-io"),
+    ("neo-system", "neo-codec"),
     // Task W3-C2: `oracle_service` moved in and composes the neo-oracle engine
     // through production adapters (snapshot/wallet/signer/tx-builder/relay).
     ("neo-system", "neo-oracle"),
@@ -377,8 +377,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // Browser light client: header chain, state proofs and transaction signing
     // over the execution vocabulary and the core wallet (same-layer edge, same
     // pattern as neo-rpc-client -> neo-wallets).
-    ("neo-light-client", "neo-crypto"),
-    ("neo-light-client", "neo-io"),
+    ("neo-light-client", "neo-cryptography"),
+    ("neo-light-client", "neo-codec"),
     ("neo-light-client", "neo-native-contracts"),
     ("neo-light-client", "neo-primitives"),
     ("neo-light-client", "neo-protocol"),
@@ -386,8 +386,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-light-client", "neo-vm"),
     ("neo-light-client", "neo-wallets"),
     // WebAssembly shell over the light client (same-layer edge).
-    ("neo-web", "neo-crypto"),
-    ("neo-web", "neo-io"),
+    ("neo-web", "neo-cryptography"),
+    ("neo-web", "neo-codec"),
     ("neo-web", "neo-light-client"),
     ("neo-web", "neo-primitives"),
     ("neo-web", "neo-protocol"),
@@ -710,7 +710,7 @@ fn test_storage_only_depends_on_primitives_and_neutral_io() {
         .collect();
     assert_eq!(
         dependencies,
-        BTreeSet::from(["neo-primitives", "neo-io"]),
+        BTreeSet::from(["neo-primitives", "neo-codec"]),
         "neo-storage must keep exactly the reviewed primitive and neutral codec edges"
     );
 }
@@ -719,13 +719,13 @@ fn test_storage_only_depends_on_primitives_and_neutral_io() {
 fn test_storage_to_io_is_an_exact_one_way_neutral_edge() {
     let graph = fixture_pair(
         "neo-storage",
-        "neo-io",
-        fixture_dependency("neo-io", "neo-io"),
+        "neo-codec",
+        fixture_dependency("neo-codec", "neo-codec"),
     );
     graph.validate_edges(ALLOWED_EDGES).unwrap();
     for (from, to) in [
-        ("neo-io", "neo-storage"),
-        ("neo-storage", "neo-crypto"),
+        ("neo-codec", "neo-storage"),
+        ("neo-storage", "neo-cryptography"),
         ("neo-storage", "neo-vm"),
     ] {
         let graph = fixture_pair(from, to, fixture_dependency(to, to));
@@ -780,7 +780,7 @@ fn test_rocksdb_features_are_opt_in_at_the_storage_owner() {
         "[\"neo-storage/rocksdb\"]"
     );
     assert_eq!(
-        manifest_assignment("neo-storage/Cargo.toml", "[dependencies]", "neo-io"),
+        manifest_assignment("neo-storage/Cargo.toml", "[dependencies]", "neo-codec"),
         "{ workspace = true }"
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -857,21 +857,21 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
 }
 
 #[test]
-fn test_neo_io_only_depends_on_primitives() {
-    for dep in workspace_graph().dependencies("neo-io") {
+fn test_neo_codec_only_depends_on_primitives() {
+    for dep in workspace_graph().dependencies("neo-codec") {
         assert_eq!(
             dep, "neo-primitives",
-            "neo-io has an unauthorized dependency"
+            "neo-codec has an unauthorized dependency"
         );
     }
 }
 
 #[test]
 fn test_crypto_only_depends_on_layer_0() {
-    for dep in workspace_graph().dependencies("neo-crypto") {
+    for dep in workspace_graph().dependencies("neo-cryptography") {
         assert!(
-            ["neo-primitives", "neo-io"].contains(&dep),
-            "neo-crypto has an unauthorized dependency: {dep}"
+            ["neo-primitives", "neo-codec"].contains(&dep),
+            "neo-cryptography has an unauthorized dependency: {dep}"
         );
     }
 }
@@ -928,17 +928,17 @@ fn fixture_pair(from: &str, to: &str, dependency: Value) -> WorkspaceGraph {
 
 #[test]
 fn test_metadata_alias_uses_package_identity_not_dependency_key() {
-    let mut dep = fixture_dependency("neo-io", "nested/renamed-io-directory");
-    dep["rename"] = serde_json::json!("neo_io_crate");
+    let mut dep = fixture_dependency("neo-codec", "nested/renamed-io-directory");
+    dep["rename"] = serde_json::json!("neo_codec");
     let mut vm = fixture_package("neo-vm", "execution/runtime");
     vm["dependencies"] = serde_json::json!([dep]);
     let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![
         vm,
-        fixture_package("neo-io", "nested/renamed-io-directory"),
+        fixture_package("neo-codec", "nested/renamed-io-directory"),
     ]))
     .unwrap();
-    assert_eq!(graph.dependencies("neo-vm"), ["neo-io"]);
-    assert_eq!(graph.edges[0].alias, "neo_io_crate");
+    assert_eq!(graph.dependencies("neo-vm"), ["neo-codec"]);
+    assert_eq!(graph.edges[0].alias, "neo_codec");
     graph.validate_edges(ALLOWED_EDGES).unwrap();
     let mut illegal = fixture_dependency("neo-node", "neo-node");
     illegal["rename"] = serde_json::json!("innocent_alias");
@@ -1114,12 +1114,12 @@ fn test_metadata_tool_identity_cannot_be_reused_as_a_production_exemption() {
 
 #[test]
 fn test_metadata_dependency_path_and_package_name_must_agree() {
-    let dep = fixture_dependency("neo-io", "neo-primitives");
+    let dep = fixture_dependency("neo-codec", "neo-primitives");
     let mut vm = fixture_package("neo-vm", "neo-vm");
     vm["dependencies"] = serde_json::json!([dep]);
     let metadata = fixture_metadata(vec![
         vm,
-        fixture_package("neo-io", "neo-io"),
+        fixture_package("neo-codec", "neo-codec"),
         fixture_package("neo-primitives", "neo-primitives"),
     ]);
     assert!(
@@ -1127,14 +1127,14 @@ fn test_metadata_dependency_path_and_package_name_must_agree() {
             .unwrap_err()
             .contains("identity/path mismatch")
     );
-    let mut missing_path = fixture_dependency("neo-io", "neo-io");
+    let mut missing_path = fixture_dependency("neo-codec", "neo-codec");
     missing_path["path"] = Value::Null;
     let mut vm = fixture_package("neo-vm", "neo-vm");
     vm["dependencies"] = serde_json::json!([missing_path]);
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![
             vm,
-            fixture_package("neo-io", "neo-io")
+            fixture_package("neo-codec", "neo-codec")
         ]))
         .is_err()
     );
@@ -1158,7 +1158,7 @@ fn test_metadata_registry_dependencies_may_omit_path_but_local_paths_cannot() {
 
 #[test]
 fn test_metadata_invalid_or_incomplete_declarations_fail_closed() {
-    let base = fixture_dependency("neo-io", "neo-io");
+    let base = fixture_dependency("neo-codec", "neo-codec");
     for field in ["name", "rename", "kind", "optional", "target", "source"] {
         let mut dep = base.clone();
         dep.as_object_mut().unwrap().remove(field);
@@ -1167,7 +1167,7 @@ fn test_metadata_invalid_or_incomplete_declarations_fail_closed() {
         assert!(
             WorkspaceGraph::from_metadata(&fixture_metadata(vec![
                 package,
-                fixture_package("neo-io", "neo-io")
+                fixture_package("neo-codec", "neo-codec")
             ]))
             .is_err(),
             "Missing field accepted: {field}"
@@ -1198,18 +1198,18 @@ fn test_metadata_member_ids_are_authoritative_and_missing_ids_fail() {
 
 #[test]
 fn test_metadata_duplicate_id_name_or_manifest_fails_closed() {
-    let package = fixture_package("neo-io", "io");
+    let package = fixture_package("neo-codec", "io");
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![package.clone(), package])).is_err()
     );
     let mut second = fixture_package("neo-json", "io");
-    let first = fixture_package("neo-io", "io");
+    let first = fixture_package("neo-codec", "io");
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![first.clone(), second.clone()]))
             .is_err()
     );
     second["manifest_path"] = serde_json::json!(fixture_root().join("json/Cargo.toml"));
-    second["name"] = serde_json::json!("neo-io");
+    second["name"] = serde_json::json!("neo-codec");
     assert!(WorkspaceGraph::from_metadata(&fixture_metadata(vec![first, second])).is_err());
 }
 
@@ -1227,19 +1227,19 @@ fn test_illegal_same_layer_edge_is_not_granted_by_layer_order() {
             .contains("Forbidden dependency")
     );
     let allowed = fixture_pair(
-        "neo-crypto",
-        "neo-io",
-        fixture_dependency("neo-io", "neo-io"),
+        "neo-cryptography",
+        "neo-codec",
+        fixture_dependency("neo-codec", "neo-codec"),
     );
     allowed.validate_edges(ALLOWED_EDGES).unwrap();
 }
 
 #[test]
 fn test_same_layer_cycle_fails_even_when_individual_edges_are_permitted() {
-    let mut io = fixture_package("neo-io", "neo-io");
-    let mut crypto = fixture_package("neo-crypto", "neo-crypto");
-    io["dependencies"] = serde_json::json!([fixture_dependency("neo-crypto", "neo-crypto")]);
-    let mut hidden = fixture_dependency("neo-io", "neo-io");
+    let mut io = fixture_package("neo-codec", "neo-codec");
+    let mut crypto = fixture_package("neo-cryptography", "neo-cryptography");
+    io["dependencies"] = serde_json::json!([fixture_dependency("neo-cryptography", "neo-cryptography")]);
+    let mut hidden = fixture_dependency("neo-codec", "neo-codec");
     hidden["rename"] = serde_json::json!("hidden_io");
     hidden["kind"] = serde_json::json!("build");
     hidden["optional"] = serde_json::json!(true);
@@ -1247,10 +1247,10 @@ fn test_same_layer_cycle_fails_even_when_individual_edges_are_permitted() {
     crypto["dependencies"] = serde_json::json!([hidden]);
     let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![io, crypto])).unwrap();
     let error = graph
-        .validate_edges(&[("neo-io", "neo-crypto"), ("neo-crypto", "neo-io")])
+        .validate_edges(&[("neo-codec", "neo-cryptography"), ("neo-cryptography", "neo-codec")])
         .unwrap_err();
     assert!(error.contains("Circular dependency"));
-    assert!(error.contains("neo-io") && error.contains("neo-crypto"));
+    assert!(error.contains("neo-codec") && error.contains("neo-cryptography"));
 }
 
 #[test]
@@ -1350,7 +1350,7 @@ fn test_primitives_types_usable() {
 
 #[test]
 fn test_io_serialization_with_primitives() {
-    use neo_io::{BinaryWriter, MemoryReader, Serializable};
+    use neo_codec::{BinaryWriter, MemoryReader, Serializable};
     use neo_primitives::{UInt160, UInt256};
 
     // Test UInt160 serialization roundtrip
@@ -1380,7 +1380,7 @@ fn test_io_serialization_with_primitives() {
 
 #[test]
 fn test_crypto_hash_functions() {
-    use neo_crypto::Crypto;
+    use neo_cryptography::Crypto;
     use neo_primitives::UInt256;
 
     // Verify crypto operations produce correct-sized outputs

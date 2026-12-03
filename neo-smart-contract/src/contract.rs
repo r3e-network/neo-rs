@@ -1,7 +1,7 @@
 //! Contract - matches C# Neo.SmartContract.Contract exactly
 
 use crate::error::CoreError;
-use neo_crypto::{Crypto, ECPoint};
+use neo_cryptography::{Crypto, ECPoint};
 use neo_primitives::ContractParameterType;
 use neo_primitives::UInt160;
 use neo_vm::ScriptBuilder;

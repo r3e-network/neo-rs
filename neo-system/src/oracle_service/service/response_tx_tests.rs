@@ -2,8 +2,8 @@
 //! [`CoreResponseTxBuilder`] adapter (pins the C# fee math).
 
 use crate::oracle_service::adapters::{CoreResponseTxBuilder, CoreSnapshot};
-use neo_crypto::{ECCurve, ECPoint, Secp256r1Crypto};
-use neo_io_crate::{BinaryWriter, Serializable};
+use neo_cryptography::{ECCurve, ECPoint, Secp256r1Crypto};
+use neo_codec::{BinaryWriter, Serializable};
 use neo_native_contracts::LedgerContract;
 use neo_oracle::OracleRequest;
 use neo_oracle::ports::ResponseTxBuilder;

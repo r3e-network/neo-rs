@@ -149,7 +149,7 @@ fn normalize_numeric_json(value: JsonValue) -> JsonValue {
 mod tests {
     use super::super::test_fixtures::{assert_serde_wire_roundtrip, rpc_case_result};
     use super::*;
-    use neo_crypto::Base64;
+    use neo_cryptography::Base64;
     use neo_json::{JArray, JToken};
     use neo_smart_contract::contract_state::NefFile;
     use neo_smart_contract::manifest::ContractManifest;

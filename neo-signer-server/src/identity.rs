@@ -13,7 +13,7 @@
 //! `tbsCertificate.subject` (`Name ::= SEQUENCE OF RelativeDistinguishedName`)
 //! by structure.
 
-use neo_crypto::Crypto;
+use neo_cryptography::Crypto;
 use std::fmt;
 
 /// OID 2.5.4.3 (id-at-commonName) encoded as a DER OBJECT IDENTIFIER body.
@@ -208,7 +208,7 @@ fn decode_directory_string(tag: u8, value: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::Hex;
+    use neo_cryptography::Hex;
 
     fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];

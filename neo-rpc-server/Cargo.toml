@@ -19,8 +19,8 @@ description = "RPC server, application logs, and token tracker for Neo blockchai
 # the extracted client crate; the server keeps the heavy system/ledger face.
 neo-rpc-client = { workspace = true }
 neo-primitives = { workspace = true }
-neo-crypto = { workspace = true }
-neo-io = { workspace = true }
+neo-cryptography = { workspace = true }
+neo-codec = { workspace = true }
 # `application_logs` and `tokens_tracker` bind directly to these leaf crates
 # (task 134, D3=a; task 140).
 neo-storage = { workspace = true }

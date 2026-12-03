@@ -4,7 +4,7 @@ use crate::config::{SignerProviderKind, SignerServiceSection};
 use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use neo_crypto::Hex;
+use neo_cryptography::Hex;
 use neo_primitives::UInt160;
 #[cfg(test)]
 use neo_primitives::time_provider::unix_millis;
@@ -601,7 +601,7 @@ pub(crate) fn initialize_signer_service(
 mod tests {
     use super::*;
     use crate::config::{SignerKeySection, SignerProviderSection};
-    use neo_crypto::Secp256r1Crypto;
+    use neo_cryptography::Secp256r1Crypto;
     use neo_protocol::ProtocolSettings;
     use neo_wallets::signing::{IdempotencyInfo, ProtocolContext, SignRequest};
     use neo_wallets::{KeyPair, Nep6Wallet};

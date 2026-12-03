@@ -97,7 +97,7 @@ impl NativeContract for Notary {
         // borrow does not extend into the `&mut engine` calls below.
         let chain_queries = engine.chain_queries();
         let mut total_fees: i64 = 0;
-        let mut notaries: Option<Vec<neo_crypto::ECPoint>> = None;
+        let mut notaries: Option<Vec<neo_cryptography::ECPoint>> = None;
 
         for tx in &block.transactions {
             if let Some(TransactionAttribute::NotaryAssisted(attr)) =

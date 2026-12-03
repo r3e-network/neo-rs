@@ -2,8 +2,8 @@
 //!
 //! Implements the full ContractParameter type from C# Neo for contract invocation via RPC.
 
-use neo_crypto::Base64;
-use neo_crypto::{ECCurve, ECPoint, Hex};
+use neo_cryptography::Base64;
+use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_primitives::{UInt160, UInt256};
 use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

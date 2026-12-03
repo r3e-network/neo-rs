@@ -10,7 +10,7 @@ use super::{
     OracleService, OracleSigner, OracleSnapshot, OracleWallet, ResponseTxBuilder,
     SignatureVerifier, SnapshotFactory, TxRelay,
 };
-use neo_crypto::ECPoint;
+use neo_cryptography::ECPoint;
 
 impl<S, W, Sig, TB, R, V> OracleService<S, W, Sig, TB, R, V>
 where

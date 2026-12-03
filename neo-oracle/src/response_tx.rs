@@ -15,8 +15,8 @@
 use crate::error::OracleServiceError;
 use crate::ports::{OracleSnapshot, ResponseTxHost};
 use crate::request::OracleRequest;
-use neo_crypto::ECPoint;
-use neo_io::serializable::helper::{
+use neo_cryptography::ECPoint;
+use neo_codec::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
 use neo_primitives::consensus::required_signatures;

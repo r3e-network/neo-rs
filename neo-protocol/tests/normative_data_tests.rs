@@ -1,7 +1,7 @@
 //! Normative scenarios retained from core header, block, wire-parity, and
 //! transaction serialization tests, plus low-layer migration regressions.
-use neo_crypto::{Crypto, Hex, MerkleTree};
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_cryptography::{Crypto, Hex, MerkleTree};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{OracleResponseCode, SerializablePayload, UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::{BlockHeader, conversions};
 use neo_protocol::payloads::{
@@ -16,7 +16,7 @@ fn encode<T: Serializable>(value: &T) -> Vec<u8> {
     Serializable::serialize(value, &mut writer).unwrap();
     writer.into_bytes()
 }
-fn decode<T: Serializable>(bytes: &[u8]) -> neo_io::IoResult<T> {
+fn decode<T: Serializable>(bytes: &[u8]) -> neo_codec::IoResult<T> {
     T::deserialize(&mut MemoryReader::new(bytes))
 }
 fn sample_witness() -> Witness {
@@ -323,7 +323,7 @@ fn transaction_hash_and_size_caches_keep_mutation_contract() {
 }
 #[test]
 fn signer_hash_order_and_rule_order_remain_normative() {
-    use neo_io::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
+    use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
     use std::hash::{Hash, Hasher};
     let account = UInt160::from([9; 20]);
     let mut signer = Signer::new(

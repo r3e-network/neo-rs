@@ -3,7 +3,7 @@ use super::super::super::json::build_neofs_header_payload;
 #[cfg(feature = "neofs-grpc")]
 use base64::Engine as _;
 #[cfg(feature = "neofs-grpc")]
-use neo_crypto::Base58;
+use neo_cryptography::Base58;
 #[cfg(feature = "neofs-grpc")]
 use reqwest::header::{HeaderMap, HeaderValue};
 

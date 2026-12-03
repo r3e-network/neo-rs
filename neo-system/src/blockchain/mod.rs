@@ -33,7 +33,7 @@ use crate::state_service::{STATE_SERVICE_CATEGORY, StateRoot};
 use async_trait::async_trait;
 use lru::LruCache;
 use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
-use neo_io_crate::{MemoryReader, Serializable};
+use neo_codec::{MemoryReader, Serializable};
 use neo_ledger::{
     BlockAdmissionPort, BlockCachePolicy, LedgerContext, MAX_BLOCK_CACHE_SIZE,
     MAX_UNVERIFIED_CACHE_BYTES, PersistenceAdmission,
@@ -81,7 +81,7 @@ struct InventoryCacheKey {
 
 impl InventoryCacheKey {
     fn new(inventory_type: InventoryType, payload: &[u8]) -> Self {
-        let payload_hash = UInt256::from(neo_crypto::Crypto::sha256(payload));
+        let payload_hash = UInt256::from(neo_cryptography::Crypto::sha256(payload));
         Self {
             inventory_type,
             payload_hash,

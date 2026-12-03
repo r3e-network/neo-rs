@@ -17,7 +17,7 @@
 use std::str::FromStr;
 
 use crate::rpc_helpers::expect_base64_param_with_decode_message;
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
 use neo_protocol::witness::Witness;

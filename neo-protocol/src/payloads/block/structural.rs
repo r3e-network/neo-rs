@@ -1,7 +1,7 @@
 // State-independent structural checks retained from the payload block.
 use super::{Block, UInt256};
-use neo_crypto::MerkleTree;
-use neo_io::IoResult;
+use neo_cryptography::MerkleTree;
+use neo_codec::IoResult;
 
 impl Block {
     /// Checks the transaction merkle root without snapshots or VM execution.

@@ -6,16 +6,16 @@
 //! - Reusable buffer support for high-throughput scenarios
 
 use crate::{MessageCommand, MessageFlags};
-use neo_io_crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::NetworkError;
 use serde::{Deserialize, Serialize};
 
 pub use crate::message::PAYLOAD_MAX_SIZE;
 
 /// Minimum size in bytes for data to be considered for compression.
-const COMPRESSION_MIN_SIZE: usize = neo_io_crate::COMPRESSION_MIN_SIZE;
+const COMPRESSION_MIN_SIZE: usize = neo_codec::COMPRESSION_MIN_SIZE;
 /// Threshold in bytes below which compression is skipped.
-const COMPRESSION_THRESHOLD: usize = neo_io_crate::COMPRESSION_THRESHOLD;
+const COMPRESSION_THRESHOLD: usize = neo_codec::COMPRESSION_THRESHOLD;
 
 /// Default buffer capacity for small messages (avoids reallocation for common cases).
 const DEFAULT_MESSAGE_CAPACITY: usize = 256;
@@ -94,7 +94,7 @@ impl Message {
         if enable_compression
             && command.allows_compression()
             && message.payload_compressed.len() > COMPRESSION_MIN_SIZE
-            && let Ok(compressed) = neo_io_crate::compress_lz4(&message.payload_compressed)
+            && let Ok(compressed) = neo_codec::compress_lz4(&message.payload_compressed)
             && compressed.len() + COMPRESSION_THRESHOLD < message.payload_compressed.len()
         {
             message.payload_compressed = compressed;
@@ -135,7 +135,7 @@ impl Message {
         };
 
         if message.is_compressed() {
-            match neo_io_crate::compress_lz4(&message.payload_raw) {
+            match neo_codec::compress_lz4(&message.payload_raw) {
                 Ok(compressed) => message.payload_compressed = compressed,
                 Err(err) => {
                     tracing::warn!(
@@ -182,7 +182,7 @@ impl Message {
 
     /// Total wire size of a message carrying a `payload_len`-byte payload.
     fn wire_len(payload_len: usize) -> usize {
-        1 + 1 + neo_io_crate::var_int::encoded_len(payload_len as u64) + payload_len
+        1 + 1 + neo_codec::var_int::encoded_len(payload_len as u64) + payload_len
     }
 
     /// Serialises the message to bytes, optionally forcing decompression.
@@ -221,7 +221,7 @@ impl Message {
 
         buffer.push(flags.to_byte());
         buffer.push(self.command.to_byte());
-        neo_io_crate::var_int::write_var_bytes(payload, buffer);
+        neo_codec::var_int::write_var_bytes(payload, buffer);
 
         Ok(buffer.len() - start_len)
     }
@@ -243,7 +243,7 @@ impl Message {
         };
 
         if self.is_compressed() {
-            let decompressed = neo_io_crate::decompress_lz4(&self.payload_compressed, max_length)
+            let decompressed = neo_codec::decompress_lz4(&self.payload_compressed, max_length)
                 .map_err(|err| {
                 NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
             })?;
@@ -274,7 +274,7 @@ impl Message {
 }
 
 impl Serializable for Message {
-    fn deserialize(reader: &mut MemoryReader) -> neo_io_crate::IoResult<Self> {
+    fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
         let flags = MessageFlags::from_byte(reader.read_u8()?);
         let command = MessageCommand::from_byte(reader.read_u8()?).map_err(|_| {
             IoError::invalid_data_with_context("Message::deserialize", "invalid command value")
@@ -296,7 +296,7 @@ impl Serializable for Message {
         Ok(message)
     }
 
-    fn serialize(&self, writer: &mut BinaryWriter) -> neo_io_crate::IoResult<()> {
+    fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
         writer.write_u8(self.flags.to_byte())?;
         writer.write_u8(self.command.to_byte())?;
         writer.write_var_bytes(self.payload_compressed())?;
@@ -311,7 +311,7 @@ impl Serializable for Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_io_crate::{BinaryWriter, MemoryReader, Serializable};
+    use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 
     #[derive(Default)]
     struct DummyPayload {
@@ -319,11 +319,11 @@ mod tests {
     }
 
     impl Serializable for DummyPayload {
-        fn serialize(&self, writer: &mut BinaryWriter) -> neo_io_crate::IoResult<()> {
+        fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
             writer.write_bytes(&self.bytes)
         }
 
-        fn deserialize(reader: &mut MemoryReader) -> neo_io_crate::IoResult<Self> {
+        fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
             // Consume the remaining buffer as the payload for test round-trips.
             let remaining = reader.read_to_end()?.to_vec();
             Ok(Self { bytes: remaining })
@@ -489,7 +489,7 @@ mod tests {
         let oversized = vec![0u8; neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE + 1];
         for compressed in [false, true] {
             let encoded = if compressed {
-                neo_io_crate::compress_lz4(&oversized).expect("compress")
+                neo_codec::compress_lz4(&oversized).expect("compress")
             } else {
                 oversized.clone()
             };
@@ -500,7 +500,7 @@ mod tests {
                 MessageFlags::NONE.to_byte()
             });
             bytes.push(MessageCommand::Transaction.to_byte());
-            neo_io_crate::var_int::write_var_bytes(&encoded, &mut bytes);
+            neo_codec::var_int::write_var_bytes(&encoded, &mut bytes);
             bytes.extend_from_slice(&encoded);
 
             let mut reader = MemoryReader::new(&bytes);
@@ -533,12 +533,12 @@ mod tests {
 
     #[test]
     fn uses_shared_var_int_size_calculation() {
-        assert_eq!(neo_io_crate::var_int::encoded_len(0), 1);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0xFC), 1);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0xFD), 3);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0xFFFF), 3);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0x10000), 5);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0xFFFF_FFFF), 5);
-        assert_eq!(neo_io_crate::var_int::encoded_len(0x1_0000_0000), 9);
+        assert_eq!(neo_codec::var_int::encoded_len(0), 1);
+        assert_eq!(neo_codec::var_int::encoded_len(0xFC), 1);
+        assert_eq!(neo_codec::var_int::encoded_len(0xFD), 3);
+        assert_eq!(neo_codec::var_int::encoded_len(0xFFFF), 3);
+        assert_eq!(neo_codec::var_int::encoded_len(0x10000), 5);
+        assert_eq!(neo_codec::var_int::encoded_len(0xFFFF_FFFF), 5);
+        assert_eq!(neo_codec::var_int::encoded_len(0x1_0000_0000), 9);
     }
 }

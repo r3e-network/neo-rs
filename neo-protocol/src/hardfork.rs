@@ -157,6 +157,7 @@ mod tests {
         assert!(!manager.is_enabled(Hardfork::HfFaun, 12959999));
         assert!(manager.is_enabled(Hardfork::HfGorgon, 17960000));
         assert!(!manager.is_enabled(Hardfork::HfGorgon, 17959999));
-        assert!(!manager.is_enabled(Hardfork::HfHuyao, u32::MAX));
+        assert!(manager.is_enabled(Hardfork::HfHuyao, 21560000));
+        assert!(!manager.is_enabled(Hardfork::HfHuyao, 21559999));
     }
 }

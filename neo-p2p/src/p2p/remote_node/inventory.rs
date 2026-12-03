@@ -9,7 +9,7 @@ use crate::p2p::payloads::merkle_block_payload::MerkleBlockPayload;
 use crate::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use crate::p2p::payloads::{block::Block, extensible_payload::ExtensiblePayload};
 use crate::p2p::task_manager::BLOCK_INDEX_LOOKAHEAD;
-use neo_io_crate::Serializable;
+use neo_codec::Serializable;
 use neo_ledger::BlockchainCommand;
 use neo_primitives::ContainsTransactionType;
 use neo_primitives::UInt160;
@@ -126,7 +126,7 @@ impl RemoteNode {
     /// inventory task waiting on the payload is released.
     fn admit_received_hash(
         &mut self,
-        hash: neo_io_crate::IoResult<UInt256>,
+        hash: neo_codec::IoResult<UInt256>,
         what: &str,
         ctx: &neo_actors::ActorContext,
     ) -> Option<UInt256> {

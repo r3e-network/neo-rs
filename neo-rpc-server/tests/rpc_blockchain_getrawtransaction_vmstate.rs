@@ -1,5 +1,5 @@
-use neo_crypto::Base64;
-use neo_io::{BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt};
+use neo_cryptography::Base64;
+use neo_codec::{BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt};
 use neo_native_contracts::native::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::{Block as LedgerBlock, BlockHeader as LedgerBlockHeader};
@@ -48,7 +48,7 @@ fn make_ledger_block(
     let merkle_root = if hashes.is_empty() {
         UInt256::zero()
     } else {
-        neo_crypto::MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
+        neo_cryptography::MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
     };
 
     let header = LedgerBlockHeader::new(

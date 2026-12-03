@@ -12,7 +12,7 @@
 use super::models::{RpcFoundStates, RpcStateRoot};
 use super::utility::base64_string_token;
 use crate::{RpcClient, RpcError};
-use neo_crypto::Base64;
+use neo_cryptography::Base64;
 use neo_json::JToken;
 use neo_primitives::{UInt160, UInt256};
 use std::sync::Arc;

@@ -13,8 +13,8 @@ use super::node_capability::{
     NodeCapability, deserialize_node_capabilities, node_capabilities_size,
     serialize_node_capabilities,
 };
-use neo_io_crate::serializable::helper::get_var_size_str;
-use neo_io_crate::{BinaryWriter, IoResult, MemoryReader, Serializable};
+use neo_codec::serializable::helper::get_var_size_str;
+use neo_codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use neo_primitives::time_provider::unix_secs;
 use serde::{Deserialize, Serialize};
 

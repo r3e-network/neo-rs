@@ -27,7 +27,7 @@
 //! pressure is decided by the caches; see
 //! [`blockchain::cache_policy`](crate::blockchain::cache_policy).
 
-use neo_io::Serializable;
+use neo_codec::Serializable;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

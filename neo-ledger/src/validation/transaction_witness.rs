@@ -1,6 +1,6 @@
 use super::resolver::LedgerWitnessHashResolver;
 use super::witness::load_contract_verification;
-use neo_crypto::Secp256r1Crypto;
+use neo_cryptography::Secp256r1Crypto;
 use neo_native_contracts::composition::standard_native_services;
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, VerifyResult};
 use neo_protocol::payloads::Transaction;
@@ -187,7 +187,7 @@ pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_crypto::{Crypto, Secp256r1Crypto};
+    use neo_cryptography::{Crypto, Secp256r1Crypto};
     use neo_protocol::witness::Witness;
     use neo_smart_contract::helper::Helper;
     use neo_vm::OpCode;

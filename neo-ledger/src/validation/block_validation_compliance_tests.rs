@@ -9,7 +9,7 @@ mod tests {
         validate_block_size_raw, validate_merkle_root, validate_transaction_count_raw,
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use neo_io::{BinaryWriter, MemoryReader, Serializable};
+    use neo_codec::{BinaryWriter, MemoryReader, Serializable};
     use neo_primitives::UInt256;
     use neo_protocol::payloads::Block;
     use serde::Deserialize;

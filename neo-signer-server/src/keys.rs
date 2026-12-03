@@ -10,7 +10,7 @@
 //! back sealed-data directory cannot silently revive an old key.
 
 use anyhow::{Context, Result, bail};
-use neo_crypto::{Crypto, Secp256r1Crypto};
+use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_tee::{EnclaveConfig, SealedKey, TeeEnclave};
 use std::path::Path;
 use std::sync::Arc;

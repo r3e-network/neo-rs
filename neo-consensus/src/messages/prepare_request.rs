@@ -1,7 +1,7 @@
 //! `PrepareRequest` message - sent by the primary to propose a block.
 
 use crate::{ConsensusMessageType, ConsensusResult};
-use neo_io::{BinaryWriter, MemoryReader, Serializable};
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
 use serde::{Deserialize, Serialize};
 
@@ -116,7 +116,7 @@ impl PrepareRequestMessage {
         view_number: u8,
         validator_index: u8,
     ) -> ConsensusResult<Self> {
-        use neo_io::serializable::helper::deserialize_array;
+        use neo_codec::serializable::helper::deserialize_array;
 
         let version = reader
             .read_u32()

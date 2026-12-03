@@ -18,7 +18,7 @@ name = "neo-signer-server"
 path = "src/main.rs"
 
 [dependencies]
-neo-crypto = { workspace = true }
+neo-cryptography = { workspace = true }
 neo-primitives = { workspace = true }
 neo-wallets = { workspace = true }
 neo-tee = { workspace = true }
