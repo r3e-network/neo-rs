@@ -27,6 +27,7 @@ pub fn codec_error_to_storage(error: CodecError) -> StorageError {
         CodecError::Deserialization { message } => StorageError::serialization(message),
         CodecError::Compression { message } => StorageError::serialization(message),
         CodecError::Io { message } => StorageError::io(message),
+        _ => StorageError::serialization(format!("codec error: {error}")),
     }
 }
 

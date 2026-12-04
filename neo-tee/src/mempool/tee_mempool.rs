@@ -280,8 +280,13 @@ fn derive_secp256r1_key_from_sealing_key(sealing_key: &[u8; 32]) -> TeeResult<[u
         }
     }
 
-    // Fallback: a final hash with a different domain separator.
-    Ok(Crypto::sha256(b"neo-tee-ordering-proof-key-v1-fallback"))
+    // All 256 candidate keys produced invalid secp256r1 public keys — the sealing
+    // key is pathological. Return an error rather than falling back to a
+    // deterministic, publicly-known key that would allow anyone to forge
+    // ordering proofs.
+    Err(TeeError::KeyDerivationFailed(
+        "sealing key produced no valid secp256r1 key pair after 256 attempts".to_string(),
+    ))
 }
 
 mod decrypt;

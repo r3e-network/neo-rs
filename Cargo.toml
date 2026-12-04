@@ -300,7 +300,7 @@ http-body = "1"
 http-body-util = "0.1"
 # The `Service` trait the listeners call the warp routes through.
 tower-service = "0.3"
-reqwest = { version = "0.12", features = ["json", "blocking", "stream", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "stream", "gzip"] }
 # SSDP device-description parsing (neo-p2p `upnp`): replies come from the LAN.
 quick-xml = "0.42"
 # warp builds the routes of the admin console, the health endpoint and the RPC

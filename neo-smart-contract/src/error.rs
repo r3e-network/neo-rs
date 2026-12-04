@@ -439,6 +439,7 @@ impl From<PrimitiveError> for CoreError {
                 available,
             },
             PrimitiveError::TypeConversion { from, to } => CoreError::type_conversion(from, to),
+            _ => CoreError::invalid_data(format!("primitive error: {error}")),
         }
     }
 }

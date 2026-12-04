@@ -383,19 +383,19 @@ impl RpcServer {
 
         let tls_enabled = tls_config.is_some();
 
-        // Security warning for production deployments without TLS
+        // Security: reject non-localhost bind with auth but without TLS — credentials
+        // would be transmitted in plaintext. A TLS-terminating reverse proxy is the
+        // supported alternative; the operator must set `tls_cert_path` or bind to loopback.
         let has_auth = !self.settings.rpc_user.trim().is_empty();
         let is_localhost = self.settings.bind_address.is_loopback();
         if has_auth && !is_localhost && !tls_enabled {
-            warn!(
-                "SECURITY WARNING: RPC server is binding to non-localhost address ({}) with \
-                authentication enabled but WITHOUT TLS encryption. Credentials will be \
-                transmitted in plaintext. For production use, either:\n\
-                  1. Place the RPC server behind a TLS-terminating reverse proxy (nginx, caddy)\n\
-                  2. Bind only to localhost (127.0.0.1) and use SSH tunneling\n\
-                  3. Use a VPN for network-level encryption",
-                self.settings.bind_address
-            );
+            return Err(RpcError::Configuration(
+                "RPC server is binding to a non-localhost address with authentication enabled \
+                but WITHOUT TLS encryption. Credentials would be transmitted in plaintext. \
+                Either set `tls_cert_path` in the config, bind to 127.0.0.1, or place the \
+                server behind a TLS-terminating reverse proxy."
+                    .to_string(),
+            ));
         }
         let disabled_methods: Arc<HashSet<String>> = Arc::new(
             self.settings

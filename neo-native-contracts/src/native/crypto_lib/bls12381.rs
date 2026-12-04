@@ -290,10 +290,13 @@ impl CryptoLib {
     }
 
     fn deserialize_g1(&self, data: &[u8]) -> Result<blst_p1_affine> {
+        if data.len() < 48 {
+            return Err(Error::native_contract("G1 point must be at least 48 bytes"));
+        }
         let mut point = blst_p1_affine::default();
         // SAFETY: `point` is a valid mutable reference, `data.as_ptr()` points to valid memory
-        // for at least 48 bytes (caller must ensure this). blst returns an error code for
-        // invalid input rather than causing UB.
+        // for at least 48 bytes (checked above). blst returns an error code for invalid input
+        // rather than causing UB.
         unsafe {
             if Self::is_compressed_infinity(data) {
                 // blst represents the affine point at infinity as `x == y == 0`,
@@ -314,10 +317,13 @@ impl CryptoLib {
     }
 
     fn deserialize_g2(&self, data: &[u8]) -> Result<blst_p2_affine> {
+        if data.len() < 96 {
+            return Err(Error::native_contract("G2 point must be at least 96 bytes"));
+        }
         let mut point = blst_p2_affine::default();
         // SAFETY: `point` is a valid mutable reference, `data.as_ptr()` points to valid memory
-        // for at least 96 bytes (caller must ensure this). blst returns an error code for
-        // invalid input rather than causing UB.
+        // for at least 96 bytes (checked above). blst returns an error code for invalid input
+        // rather than causing UB.
         unsafe {
             if Self::is_compressed_infinity(data) {
                 return Ok(point);
