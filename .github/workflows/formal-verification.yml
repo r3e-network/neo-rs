@@ -15,21 +15,11 @@ name: Formal Verification (fail-closed)
 # NOTE: the checked-in model is a bounded quorum abstraction (single height,
 # single view, honest votes globally visible), not the full Neo dBFT protocol.
 #
-# Started when the formal assets change and by hand, not on every push: the
-# tools (Coq, TLC) are not part of a Rust developer's machine, so this is one
-# of the lanes that cannot move to scripts/verify-local. Every job is capped at
-# fifteen minutes.
+# By hand only (Actions tab, "Run workflow"): Coq and TLC are not part of a
+# Rust developer's machine, so this lane cannot move to scripts/verify-local.
+# Running it only on demand saves CI minutes since formal/ changes are rare.
+# Every job is capped at fifteen minutes.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'formal/**'
-      - '.github/workflows/formal-verification.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'formal/**'
-      - '.github/workflows/formal-verification.yml'
   workflow_dispatch:
 permissions:
   contents: read

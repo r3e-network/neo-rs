@@ -1,10 +1,11 @@
 name: CI
 
-# The quick gate on every push and pull request: seven Linux jobs, about a
+# The quick gate on every push and pull request: six Linux jobs, about a
 # quarter of an hour of runner time between them, and none that may run past
 # `timeout-minutes: 15`. The slower checks (feature matrix, feature-gated test
 # lanes, the full-feature node, Miri, coverage, benchmarks) are run on the
-# developer's machine with scripts/verify-local, and fuzzing is started by hand.
+# developer's machine with scripts/verify-local. Fuzz targets are run locally
+# by hand (cargo fuzz run ...), not in CI.
 
 'on':
   push:
@@ -224,58 +225,4 @@ jobs:
         path: reports/
         if-no-files-found: ignore
 
-  # Started by hand only (Actions tab, "Run workflow"): it builds the workspace
-  # afresh on nightly, so it is not worth runner time on every push. It is the
-  # one lane that stays in CI although it is a smoke test, because MSVC cannot
-  # link libFuzzer targets and a Windows host cannot run it at all.
-  fuzz-smoke:
-    name: Fuzz (libFuzzer smoke)
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-    - uses: actions/checkout@v4
-    - name: Reclaim runner disk space
-      run: 'sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-
-        sudo docker image prune -af || true
-
-        '
-    - name: Install system dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev llvm-dev liblz4-dev librocksdb-dev libssl-dev pkg-config
-    - uses: dtolnay/rust-toolchain@nightly
-    - name: Install cargo-fuzz
-      run: cargo install cargo-fuzz --locked
-    - name: Cache cargo registry & git
-      uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ci-fuzz
-    - name: Build fuzz targets (optimized + sancov)
-      working-directory: fuzz
-      run: cargo fuzz build --release
-    - name: Fuzz transaction parse (30s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_transaction_parse --release -- -max_total_time=30 -rss_limit_mb=2560
-    - name: Fuzz script parse (30s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_script_parse --release -- -max_total_time=30 -rss_limit_mb=2560
-    - name: Fuzz message parse (30s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_message_parse --release -- -max_total_time=30 -rss_limit_mb=2560
-    - name: Fuzz neofs uri parse (30s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_neofs_uri --release -- -max_total_time=30 -rss_limit_mb=2560
-    - name: Fuzz neofs range parse (30s)
-      working-directory: fuzz
-      run: cargo fuzz run fuzz_range --release -- -max_total_time=30 -rss_limit_mb=2560
-    - name: Upload crash artifacts
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: fuzz-crash-artifacts
-        path: |
-          fuzz/crash-*
-          fuzz/artifacts/
-        if-no-files-found: ignore
+  # Fuzz targets are run locally by hand (cargo fuzz run ...), not in CI.

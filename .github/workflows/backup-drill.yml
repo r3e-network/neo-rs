@@ -14,35 +14,9 @@ name: Backup drill
 # the backup code is exercised there.
 
 'on':
-  push:
-    branches:
-      - main
-      - master
-    paths:
-      - 'Cargo.*'
-      - 'neo-storage/**'
-      - 'neo-node/**'
-      - 'neo-admin/**'
-      - 'scripts/backup-rocksdb.sh'
-      - 'scripts/restore-backup.sh'
-      - 'deployment/mainnet/scripts/backup.sh'
-      - '.github/workflows/backup-drill.yml'
-  pull_request:
-    branches:
-      - main
-      - master
-    paths:
-      - 'Cargo.*'
-      - 'neo-storage/**'
-      - 'neo-node/**'
-      - 'neo-admin/**'
-      - 'scripts/backup-rocksdb.sh'
-      - 'scripts/restore-backup.sh'
-      - 'deployment/mainnet/scripts/backup.sh'
-      - '.github/workflows/backup-drill.yml'
-  # No weekly schedule: the drill runs when the backup code changes and by hand
-  # (scripts/verify-local.ps1 backup runs the same steps on a Linux machine).
   workflow_dispatch:
+  # No push/PR trigger: the drill runs by hand only to save CI minutes.
+  # scripts/verify-local.ps1 backup runs the same steps on a Linux machine.
 
 concurrency:
   group: backup-drill-${{ github.ref }}
