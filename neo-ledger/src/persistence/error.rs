@@ -23,6 +23,7 @@ pub type LedgerResult<T> = Result<T, LedgerError>;
 
 /// Errors raised by the canonical block-persistence pipeline.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum LedgerError {
     /// A transaction engine settled on a VM state other than `HALT` or `FAULT`
     /// (step 10c). This aborts persistence before any commit side effect.

@@ -1,5 +1,6 @@
 use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeAdmissionError {
     GlobalRateLimited,
     TransactionCooldown,
@@ -122,6 +123,7 @@ impl ProbeControllerConfig {
     }
 }
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeStartupError {
     #[error("invalid restricted probe configuration: {0}")]
     InvalidConfig(&'static str),

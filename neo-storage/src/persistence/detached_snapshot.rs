@@ -37,6 +37,7 @@ pub struct DetachedSnapshotLimits {
 
 /// Errors returned while constructing detached state.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DetachedSnapshotError {
     #[error("detached snapshot limits must be non-zero")]
     InvalidLimits,

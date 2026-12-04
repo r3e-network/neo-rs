@@ -30,6 +30,7 @@ use thiserror::Error;
 
 /// Errors that can occur during consensus operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ConsensusError {
     /// Invalid view number.
     #[error("Invalid view: expected {expected}, got {actual}")]

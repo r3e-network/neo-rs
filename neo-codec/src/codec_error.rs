@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// A codec failure with its original operation-specific message.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CodecError {
     /// Encoding or encoded-size estimation failed.
     #[error("{message}")]

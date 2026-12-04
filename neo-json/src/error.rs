@@ -5,6 +5,7 @@ use thiserror::Error;
 
 /// Errors returned by the Neo JSON module.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum JsonError {
     /// An index was out of the valid range for a JSON array.
     #[error("index out of range: {0}")]

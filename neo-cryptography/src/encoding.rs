@@ -44,6 +44,7 @@ fn map_base58_check_decode_error(error: Base58CheckDecodeError) -> CryptoError {
         Base58CheckDecodeError::InvalidBase58 { message } => {
             CryptoError::encoding_error(format!("Base58 decode error: {message}"))
         }
+        _ => CryptoError::encoding_error("Invalid Base58Check payload"),
     }
 }
 

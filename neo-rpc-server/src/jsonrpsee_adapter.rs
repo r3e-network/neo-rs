@@ -99,6 +99,7 @@ const AGGREGATE_CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// Failure raised while building the optional jsonrpsee adapter.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum JsonRpseeAdapterError {
     /// jsonrpsee rejected a method registration.
     RegisterMethod(RegisterMethodError),

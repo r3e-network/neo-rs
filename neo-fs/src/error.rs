@@ -11,6 +11,7 @@ pub type NeoFsResult<T> = Result<T, NeoFsError>;
 
 /// Errors returned by NeoFS client operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NeoFsError {
     /// The URI scheme is not `neofs` (neo-go `ErrInvalidScheme`).
     #[error("invalid URI scheme")]

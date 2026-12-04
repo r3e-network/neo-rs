@@ -20,6 +20,7 @@ use thiserror::Error;
 
 /// Errors that can occur during storage operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum StorageValueError {
     /// Deserialization failed.
     #[error("deserialization failed: {message}")]

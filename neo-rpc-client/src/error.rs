@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur during RPC operations.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum RpcError {
     /// Request failed.
     #[error("Request failed: {message}")]

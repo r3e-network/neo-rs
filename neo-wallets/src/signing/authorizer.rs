@@ -38,6 +38,7 @@ pub const SIGNATURE_LENGTH: usize = 64;
 
 /// Failures raised while authorizing a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransactionAuthorizationError {
     /// The transaction fails a structural or fee-shape check.
     InvalidTransaction(String),

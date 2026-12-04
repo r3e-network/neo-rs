@@ -8,6 +8,7 @@ pub const ADDRESS_PAYLOAD_SIZE: usize = 1 + ADDRESS_SIZE;
 
 /// Error returned when Base58Check decoding fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum Base58CheckDecodeError {
     /// The payload is shorter than the embedded checksum.
     #[error("missing Base58Check checksum")]
@@ -25,6 +26,7 @@ pub enum Base58CheckDecodeError {
 
 /// Error returned when decoding a Neo address payload fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum AddressDecodeError {
     /// Base58Check decoding failed.
     #[error(transparent)]

@@ -42,6 +42,7 @@ use thiserror::Error;
 
 /// VM execution errors
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VmError {
     /// Parse error with context
     #[error("Parse error: {message}")]
@@ -677,6 +678,7 @@ impl From<neo_codec::IoError> for VmError {
                 Self::parse(format!("{context}: {value}"))
             }
             neo_codec::IoError::Io(inner) => Self::io(inner.to_string()),
+            _ => Self::io("io error".to_string()),
         }
     }
 }

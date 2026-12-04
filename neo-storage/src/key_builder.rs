@@ -8,6 +8,7 @@ use num_bigint::BigInt;
 
 /// Error type for `KeyBuilder` operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum KeyBuilderError {
     /// The `max_length` parameter was zero.
     #[error("max_length must be greater than zero")]

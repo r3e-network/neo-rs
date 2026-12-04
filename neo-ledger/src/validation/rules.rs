@@ -13,6 +13,7 @@ pub const MIN_TIMESTAMP_MS: u64 = 1468595301000;
 const MAX_WITNESS_SCRIPT_SIZE: usize = 1024;
 
 #[derive(Debug, Clone, Error, PartialEq)]
+#[non_exhaustive]
 pub enum BlockValidationError {
     #[error("Block size {size} exceeds maximum {max_size}")]
     BlockTooLarge { size: usize, max_size: usize },

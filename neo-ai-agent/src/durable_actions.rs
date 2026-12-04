@@ -460,6 +460,7 @@ impl DurableActionLog {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DurableActionError {
     #[error("unsupported durable action schema version: {0}")]
     UnsupportedVersion(u16),

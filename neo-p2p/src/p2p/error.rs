@@ -7,6 +7,7 @@ use crate::p2p::peer_policy::PeerFault;
 
 /// Errors that can occur during P2P operations.
 #[derive(Error, Debug, Clone)]
+#[non_exhaustive]
 pub enum P2PError {
     /// Connection failed.
     #[error("Connection failed: {message}")]

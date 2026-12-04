@@ -125,6 +125,14 @@ msrv = "1.100"
 # Inherited by every member via `[lints] workspace = true`. CI runs clippy with
 # CARGO_BUILD_WARNINGS=deny, so every `warn` here is a hard gate in CI.
 # Policy: docs/TOOLCHAIN.md#lint-policy.
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.rustdoc]
+missing_crate_level_docs = "warn"
+
 [workspace.lints.clippy]
 # Style lints that do not fit this codebase (moved from the CI command line).
 # `manual_let_else` is no longer warn-by-default in clippy 1.99, so it must be

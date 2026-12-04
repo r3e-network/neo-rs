@@ -10,6 +10,7 @@ pub type FastPathResult<T> = Result<T, FastPathError>;
 /// The strict parser and the bytecode cursor both report through this type;
 /// any decoding failure makes the caller fall back to the canonical VM.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum FastPathError {
     /// Failed to parse script parameters.
     ParseError(String),

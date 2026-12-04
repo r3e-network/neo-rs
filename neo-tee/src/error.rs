@@ -8,6 +8,7 @@ pub type TeeResult<T> = std::result::Result<T, TeeError>;
 
 /// Enclave initialization error details
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum EnclaveInitError {
     /// Enclave is already initialized
     #[error("enclave already initialized")]

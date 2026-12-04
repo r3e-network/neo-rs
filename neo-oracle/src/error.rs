@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors raised while processing oracle requests and responses.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OracleServiceError {
     /// The service is disabled by configuration.
     #[error("oracle service disabled")]

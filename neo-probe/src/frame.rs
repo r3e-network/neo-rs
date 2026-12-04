@@ -66,6 +66,7 @@ impl ProbeRequestFrame {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum WorkerError {
     #[error("probe frame length must be non-zero")]
     ZeroLengthFrame,

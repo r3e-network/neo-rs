@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 /// Error returned when native-contract hydration fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NativeHydrationError {
     /// A contract that must be hydrated is not registered.
     ContractMissing {

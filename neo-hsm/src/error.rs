@@ -7,6 +7,7 @@ pub type HsmResult<T> = std::result::Result<T, HsmError>;
 
 /// HSM error types
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum HsmError {
     /// HSM has not been initialized
     #[error("HSM not initialized")]

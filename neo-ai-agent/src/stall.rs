@@ -165,6 +165,7 @@ impl StallDetector {
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StallPolicyError {
     #[error("stall thresholds must be non-zero and strictly increasing")]
     InvalidThresholds,

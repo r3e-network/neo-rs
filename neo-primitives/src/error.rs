@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur when working with primitive types.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum PrimitiveError {
     /// Invalid format error with detailed description.
     #[error("Invalid format: {message}")]

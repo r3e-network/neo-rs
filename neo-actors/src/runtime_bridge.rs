@@ -13,6 +13,7 @@ use tokio::task::block_in_place;
 
 /// Why a bridged future could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum BlockOnError {
     /// No runtime could be started for the future.
     #[error("cannot start a runtime for the future: {0}")]

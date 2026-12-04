@@ -66,6 +66,7 @@ use std::sync::Arc;
 /// by hand. Every command port reports delivery problems through this type so
 /// callers can apply their fail-closed rollback instead of assuming success.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PortError {
     /// A command/message could not be delivered to its collaborator
     /// (e.g. a closed or full mailbox). Carries a human-readable context

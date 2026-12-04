@@ -470,6 +470,7 @@ impl BinarySerializer {
             IoError::InvalidUtf8 => "invalid utf-8 data".to_string(),
             IoError::InvalidData { context, value } => format!("{context}: {value}"),
             IoError::Io(inner) => inner.to_string(),
+            _ => "io error".to_string(),
         }
     }
 }

@@ -5,6 +5,7 @@ pub type ActorRuntimeResult<T> = Result<T, ActorRuntimeError>;
 
 /// Errors returned by the actor runtime implementation.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ActorRuntimeError {
     /// An actor's handler or lifecycle callback failed.
     #[error("actor failure: {0}")]

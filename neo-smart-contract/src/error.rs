@@ -33,6 +33,7 @@ use thiserror::Error;
 
 /// Core module errors
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoreError {
     /// Invalid format or data error
     #[error("Invalid: {message}")]

@@ -436,6 +436,7 @@ fn validate_input(input: &AuditInput) -> Result<(), AuditError> {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuditError {
     #[error("audit input is invalid")]
     InvalidInput,

@@ -10,6 +10,7 @@ use crate::var_int::read_var_int_prefix;
 
 /// Errors that can occur while reading Neo binary data.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum IoError {
     /// The stream does not contain enough data or contains malformed data.
     #[error("format error")]

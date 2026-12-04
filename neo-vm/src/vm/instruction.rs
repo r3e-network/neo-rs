@@ -7,6 +7,7 @@ use super::OpCode;
 
 /// Error returned while parsing an instruction or decoding its operand.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InstructionError {
     /// Instruction byte parsing failed.
     #[error("Parse error: {message}")]
@@ -25,6 +26,7 @@ pub enum InstructionError {
 
 /// Category of an instruction error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InstructionErrorKind {
     /// Instruction byte parsing failed.
     Parse,

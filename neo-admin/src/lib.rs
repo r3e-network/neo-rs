@@ -50,6 +50,7 @@ pub use state::{
 
 /// Console-level errors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AdminError {
     /// The configuration violates the fail-closed policy.
     #[error("insecure admin configuration: {0}")]

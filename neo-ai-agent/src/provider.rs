@@ -199,6 +199,7 @@ pub trait ModelProvider: Send + Sync {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProviderError {
     #[error("provider configuration is invalid: {0}")]
     InvalidConfig(String),

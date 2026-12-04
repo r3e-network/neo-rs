@@ -272,6 +272,7 @@ fn provider_error_code(error: &ProviderError) -> &'static str {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AgentError {
     #[error(transparent)]
     Evidence(#[from] EvidenceError),

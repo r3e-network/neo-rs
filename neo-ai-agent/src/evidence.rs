@@ -436,6 +436,7 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvidenceError {
     #[error("evidence bundle must not be empty")]
     EmptyBundle,

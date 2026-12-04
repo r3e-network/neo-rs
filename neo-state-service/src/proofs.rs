@@ -31,6 +31,7 @@ const CONTRACT_STATE_PREFIX: u8 = 8;
 
 /// Failure of a state proof lookup or verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateProofError {
     /// No trie is stored under the requested root hash.
     UnknownStateRoot,

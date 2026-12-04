@@ -10,6 +10,7 @@ pub const SIGN_ERROR_SCHEMA_VERSION: u16 = 1;
 /// Stable machine-readable signing error categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SignErrorCode {
     /// Authentication information is missing or invalid.
     Unauthenticated,

@@ -203,6 +203,7 @@ fn unique_references(references: &[String]) -> Result<BTreeSet<String>, Diagnosi
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DiagnosisError {
     #[error("model output must be a bare JSON object")]
     NonJsonEnvelope,

@@ -25,6 +25,7 @@ use super::NeoSystem;
 ///     .build()?;
 /// ```
 #[derive(Default)]
+#[must_use]
 pub struct NeoSystemBuilder {
     settings: Option<ProtocolSettings>,
     storage_provider: Option<Arc<dyn StoreProvider>>,

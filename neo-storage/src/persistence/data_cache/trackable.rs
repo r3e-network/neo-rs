@@ -56,6 +56,7 @@ impl Default for DataCacheConfig {
 
 /// Errors returned by PersistenceDataCache operations.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DataCacheError {
     #[error("cache is read-only")]
     ReadOnly,

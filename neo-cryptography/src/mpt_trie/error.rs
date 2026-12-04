@@ -7,6 +7,7 @@ pub type MptResult<T> = Result<T, MptError>;
 
 /// Errors that can occur during Merkle Patricia Trie operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MptError {
     /// An I/O error occurred during serialization or deserialization.
     #[error("IO error: {0}")]

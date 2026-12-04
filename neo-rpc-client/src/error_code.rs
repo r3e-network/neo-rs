@@ -13,6 +13,7 @@ macro_rules! rpc_error_codes {
         /// Standard JSON-RPC 2.0 error codes and Neo-specific error codes.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[repr(i32)]
+        #[non_exhaustive]
         pub enum RpcErrorCode {
             $(
                 $(#[$meta])*

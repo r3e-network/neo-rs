@@ -138,6 +138,7 @@ impl ImportResult {
 
 /// Reason an import request stopped before consuming all of its blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImportError {
     /// No system context was attached, so nothing could be persisted.
     SystemUnavailable,

@@ -355,6 +355,7 @@ pub struct ContractVerifyMethod {
 
 /// Why a contract's parameterless `verify` method could not be resolved.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum VerifyMethodError {
     /// The persisted contract record could not be read.
     Lookup(Error),

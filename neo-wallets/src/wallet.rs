@@ -19,6 +19,7 @@ pub type WalletResult<T> = std::result::Result<T, WalletError>;
 
 /// Wallet-specific errors.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum WalletError {
     /// The supplied password is incorrect.
     #[error("Invalid password")]

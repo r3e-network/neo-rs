@@ -205,6 +205,7 @@ impl RestrictedProbe for FailClosedProbe {
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeError {
     #[error("restricted probe worker is unavailable")]
     Unavailable,
@@ -213,6 +214,7 @@ pub enum ProbeError {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeContractError {
     #[error("invalid {0}")]
     InvalidId(&'static str),

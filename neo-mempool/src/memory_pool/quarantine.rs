@@ -86,6 +86,7 @@ pub(super) struct QuarantineHistory {
 
 /// Quarantine metadata validation or capacity failure.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QuarantineError {
     /// Automatic quarantine is an explicit opt-in capability.
     #[error("automatic transaction quarantine is disabled")]

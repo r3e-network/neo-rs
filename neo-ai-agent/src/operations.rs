@@ -103,6 +103,7 @@ impl EvidenceReceiver {
 
 /// Evidence side-channel construction failure.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvidenceExportError {
     /// A bounded queue cannot have zero capacity.
     #[error("evidence queue capacity must be non-zero")]

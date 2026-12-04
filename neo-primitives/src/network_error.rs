@@ -5,6 +5,7 @@ use thiserror::Error;
 
 /// Network-related errors.
 #[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum NetworkError {
     /// Protocol violation by a peer.
     #[error("Protocol violation from {peer}: {violation}")]

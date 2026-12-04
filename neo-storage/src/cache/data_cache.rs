@@ -12,6 +12,7 @@ use thiserror::Error;
 
 /// Errors returned by `DataCache` operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DataCacheError {
     /// Cache is read-only and cannot be modified.
     #[error("cache is read-only")]

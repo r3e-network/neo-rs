@@ -68,6 +68,7 @@ impl fmt::Display for PointerField {
 /// `Display` strings are also the operator-facing diagnostics: they carry the
 /// failing height and both hashes where a link is broken.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LedgerHydrationError {
     /// A persisted pointer read (`current_index`, `current_hash`, ...) failed.
     PointerRead {

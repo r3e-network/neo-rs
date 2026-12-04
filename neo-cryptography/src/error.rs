@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur during cryptographic operations.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CryptoError {
     /// Invalid argument provided to a cryptographic utility.
     #[error("Invalid argument: {message}")]

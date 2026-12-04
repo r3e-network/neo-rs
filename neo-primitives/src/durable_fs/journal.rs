@@ -44,6 +44,7 @@ pub enum TailRepair {
 }
 
 /// Failure of [`JsonlJournal::open`].
+#[non_exhaustive]
 pub enum OpenError<E> {
     /// A file operation failed.
     Io(io::Error),
@@ -120,6 +121,7 @@ where
 
 /// Failure of [`JsonlJournal::append`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AppendError {
     /// A file operation failed.
     #[error("journal I/O failed: {0}")]

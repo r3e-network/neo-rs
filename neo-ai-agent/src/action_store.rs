@@ -337,6 +337,7 @@ fn validate_timestamp(now_unix_ms: u64) -> Result<(), ActionStoreError> {
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionStoreError {
     #[error("unsupported action store schema version: {0}")]
     UnsupportedVersion(u16),

@@ -5,6 +5,7 @@ use thiserror::Error;
 
 /// Errors that can occur during block/transaction relay.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum RelayError {
     /// Block validation failed.
     #[error("block validation failed: {message}")]

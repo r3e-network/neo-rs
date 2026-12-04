@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// A header failed chain verification.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ChainError {
     /// The header does not directly follow the tip.
     #[error("header index {actual} does not follow tip index {tip}")]
@@ -57,6 +58,7 @@ pub enum ChainError {
 
 /// A state proof was rejected.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StateError {
     /// The proof proves a different storage key than the one requested.
     #[error("proof proves key {proven:x?}, not the requested key")]
@@ -71,6 +73,7 @@ pub enum StateError {
 
 /// A transaction could not be built or signed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TransactionError {
     /// The transfer script could not be emitted.
     #[error(transparent)]

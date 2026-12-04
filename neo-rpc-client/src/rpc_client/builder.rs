@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 /// # Security Note
 /// Credentials are stored using [`Zeroizing`] to ensure they are securely
 /// cleared from memory when the builder is dropped or after `build()` completes.
+#[must_use]
 pub struct RpcClientBuilder {
     base_address: Url,
     rpc_user: Option<Zeroizing<String>>,
