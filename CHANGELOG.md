@@ -2,27 +2,27 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-04
+
 ### Changed
-- `neo-rpc-client` models follow the C# wire form they were missing. `RpcInvokeResult` carries `notifications` and `diagnostics` (call tree and storage changes) and keeps `gasconsumed` as the text the node sent: a C# node reports a decimal such as `0.0984060`, which the `i64` field truncated, and `to_json` now emits the `session` id it used to drop. `system_fee()` returns the integer fee for an unsigned transaction and rejects a decimal report instead of truncating it. `RpcVersion` reads the `wsport` and `rpc` settings (the node's own `getversion` sends `rpc`). `RpcValidator` reads `active` and only writes it when set, because older nodes omit it. `RpcUnclaimedGas` keeps `unclaimed` as the decimal text for the same reason.
-- `neo-rpc-client` gains the `RpcStateHeight` (`getstateheight`) and `RpcNetworkFee` (`calculatenetworkfee`) models, `VmState`, `TriggerType` and the invocation / application-log models derive `Hash`, and `RpcUnclaimedGas` derives `Default`, `PartialEq`, `Eq` and `Hash`. The node's RPC client is the source of these wire types for the Rust SDK, which no longer keeps copies.
-- `Execution.gas_consumed` in an application log is the exact `gasconsumed` text instead of `i64`. A C# node reports a decimal such as `0.0984060`; the integer field refused the execution and the log silently lost it.
-- `invokescript` and `invokefunction` send a notification's `state` as the JSON of one `Array` stack item (`{"type":"Array","value":[...]}`), the form every node emits and the one the node's own RPC client model reads. The server sent a bare array, so its own `RpcNotifyEventArgs` parser and other nodes' clients dropped every notification of an invocation.
 
-- `neo-wallets` owns the NEP-6 document. `Nep6WalletFile`, `Nep6AccountFile`, `Nep6ContractFile` and `Nep6ContractParameterFile` are public, and `Nep6Wallet::from_json` (C# `FromJson`: no path, locked, no password) and `Nep6Wallet::to_json` convert between the document and a live wallet. A NEP-6 file whose account entry has no `lock` field loads (NEP-6 defines the default as `false`); it used to fail as malformed.
-- **Breaking**: a contract parameter `type` that is not a NEP-6 name is now an error when a wallet file is read. It used to be read as `Any`, which changed the contract's signature without telling anyone.
+- **Breaking**: `TransactionBuilder` in `neo-protocol` now uses the consuming builder pattern (AWS SDK / Go SDK convention). All setters take `mut self -> Self` (or `mut self -> Result<Self, E>`) with `#[must_use]`.
+- **Breaking**: all public error enums across the workspace are now `#[non_exhaustive]` (67 enums). Downstream `match` expressions require a wildcard arm.
+- `[workspace.lints.rust]` added: `missing_docs`, `unreachable_pub`, `missing_debug_implementations` as warn-level CI gates. `[workspace.lints.rustdoc]` added: `missing_crate_level_docs`.
+- `#[must_use]` added to `RpcClientBuilder` and `NeoSystemBuilder`.
+- `reqwest` workspace dependency now uses `default-features = false` — removes `native-tls`/`openssl` from the dependency tree; crates that need TLS explicitly enable `rustls-tls`.
+- `deny.toml`: `wildcards = "deny"` (was `"allow"`) — prevents wildcard version dependencies.
+- CI simplified: removed `fuzz-smoke` job (fuzz targets run locally); `formal-verification` and `backup-drill` workflows now `workflow_dispatch` only.
 
-### Removed
+### Security
 
-- **Breaking**: the default host hooks on `neo-vm`'s `ExecutionEngine` (`current_script_hash`, `get_script_container`, `get_script_container_hash`, `get_trigger_type`, `emit_runtime_log_event`, `add_execution_log`, `get_transaction_hash`, `get_current_block_hash`, `get_storage_item`). They returned made-up values for a run without an attached `ApplicationEngine`: a trigger type of `0x40`, a script-container hash of 32 zero bytes, and no-ops for the log hooks. Nothing in the node or the Rust SDK called them, and `ApplicationEngine` defines its own real versions.
+- **HIGH**: RPC server now returns a hard error (was a warning) when authentication is enabled on a non-localhost bind without TLS — prevents plaintext credential transmission (`neo-rpc-server/src/rpc_server.rs`).
+- **MEDIUM**: blst FFI `deserialize_g1`/`deserialize_g2` now have explicit length guards (`>= 48` / `>= 96` bytes) before calling `blst_p1_uncompress`/`blst_p2_uncompress` — prevents OOB read if upstream validation is ever bypassed (`neo-native-contracts/src/native/crypto_lib/bls12381.rs`).
+- **LOW**: TEE ordering-proof key derivation now returns an error instead of falling back to a deterministic, publicly-known hardcoded key when the sealing key is pathological (`neo-tee/src/mempool/tee_mempool.rs`).
 
 ### Fixed
 
-- `Nep6Wallet::from_file` opens a wallet with the password check of `Wallet::unlock`: a key that cannot be decrypted with the file's scrypt settings now returns that error instead of a generic `InvalidPassword`.
-- An account with `lock: true` in its NEP-6 file keeps its key locked when the wallet is unlocked with the password, and the flag is written back on save. The node used to ignore the flag and hand out the key.
-
-- The docs of `neo-rpc-server`'s `MempoolCiphertext` and `neo-hsm`'s `CredentialProvider` no longer call real code a stub. The privacy RPC handler opens the submitted envelope through the installed `EncryptedTransactionSubmitter` (the node's TEE crypto layer), and the credential trait is the PIN source a deployment injects.
-
-## [0.23.0] - 2026-11-30
+- Non-exhaustive `match` expressions in `neo-storage` and `neo-smart-contract` updated with wildcard arms (required by `#[non_exhaustive]` on `CodecError`/`PrimitiveError`).
 
 ### Added
 - Web admin console for the node daemon ([docs/admin-console.md](docs/admin-console.md)): dashboard with live charts, node roles, peer table, log viewer, configuration editing with a diff to review before applying, and the signer / TEE posture.
