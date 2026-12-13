@@ -112,3 +112,23 @@ async fn contract_management_integrity_validates_the_native_snapshot() {
     validate_contract_management_integrity(&system).expect("native snapshot integrity");
     system.shutdown().await.expect("shutdown");
 }
+
+#[test]
+fn explicit_rpc_config_missing_network_fails_closed() {
+    let json = serde_json::json!({
+        "PluginConfiguration": {
+            "Servers": [
+                {
+                    "Network": 111111,
+                    "BindAddress": "127.0.0.1",
+                    "Port": 10332
+                }
+            ]
+        }
+    });
+    RpcServerSettings::load(Some(&json)).expect("load valid rpc config");
+
+    let err = resolve_server_config_for_startup(999_999, Some("custom-rpc.json"))
+        .expect_err("explicit rpc config without matching network must fail closed");
+    assert!(err.to_string().contains("999999"));
+}

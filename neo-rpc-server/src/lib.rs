@@ -6,15 +6,13 @@
 //! `application_logs` and `tokens_tracker` subsystems. The historical
 //! `neo_rpc::server::*` paths remain available through the `neo-rpc` facade.
 
-// TODO: #![warn(missing_docs)] once the public surface (~113 undocumented
-// items) has been documented.
-
 pub mod application_logs;
 mod client_identity;
 mod diagnostic;
 #[cfg(feature = "jsonrpsee-server")]
 mod jsonrpsee_adapter;
 pub mod middleware;
+/// JSON-RPC parameter model types (`Address`, block identifiers, contract identifiers, signers/witnesses).
 pub mod model;
 mod parameter_converter;
 mod routes;

@@ -37,7 +37,10 @@ where
     if let Ok(handle) = Handle::try_current()
         && handle.runtime_flavor() == RuntimeFlavor::MultiThread
     {
-        return Ok(block_in_place(|| handle.block_on(fut)));
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_in_place(|| handle.block_on(fut))
+        }))
+        .map_err(|_| BlockOnError::Panicked);
     }
     std::thread::scope(|scope| {
         scope

@@ -5,7 +5,7 @@ use lru::LruCache;
 use neo_cryptography::ECPoint;
 use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -94,6 +94,18 @@ pub struct ValidatorInfo {
     pub script_hash: UInt160,
 }
 
+/// Snapshot of a `ChangeView` entry that triggered or agreed with a view transition
+/// (`C# ConsensusContext.LastChangeViewPayloads`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastChangeViewEntry {
+    /// Original view number of the signed `ChangeView` message.
+    pub original_view: u8,
+    /// Timestamp carried by the signed `ChangeView` message.
+    pub timestamp: u64,
+    /// Invocation script (witness) from the signed `ChangeView` payload.
+    pub invocation_script: Vec<u8>,
+}
+
 /// Persisted consensus state for crash recovery
 /// Contains only the essential state needed to resume consensus after a restart
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +151,9 @@ struct PersistedConsensusState {
     /// Commit invocation script per validator (payload witness).
     #[serde(default)]
     commit_invocations: HashMap<u8, Vec<u8>>,
+    /// Snapshot of `ChangeView` entries captured on view transition (`C# LastChangeViewPayloads`).
+    #[serde(default)]
+    last_change_views: BTreeMap<u8, LastChangeViewEntry>,
 }
 
 /// Durable authorization for publishing a locally generated Commit signature.
@@ -234,6 +249,10 @@ pub struct ConsensusContext {
     /// whose timestamp is not strictly greater than their parent's.
     /// `0` means "unknown" and disables that check.
     pub prev_timestamp: u64,
+    /// Optional explicit `NextConsensus` script hash for the current block
+    /// (e.g. when a block's `onPersist` rotates the committee/validators).
+    /// When `None`, falls back to `compute_next_consensus_address(&self.validators)`.
+    pub next_consensus: Option<UInt160>,
     /// Upper bound on the number of transactions a `PrepareRequest` may propose.
     pub max_transactions_per_block: usize,
     /// Proposed block hash (from `PrepareRequest`)
@@ -272,6 +291,8 @@ pub struct ConsensusContext {
     pub prepare_response_hashes: HashMap<u8, UInt256>,
     /// Commit signatures (`validator_index` -> signature)
     pub commits: HashMap<u8, Vec<u8>>,
+    /// Witness-verified commits buffered before `proposed_block_hash` is known.
+    pub(crate) pending_commit_validators: std::collections::HashSet<u8>,
     /// Commit view numbers (`validator_index` -> `view_number`)
     pub commit_view_numbers: HashMap<u8, u8>,
     /// `ChangeView` requests (`validator_index` -> (`new_view`, reason))
@@ -280,6 +301,8 @@ pub struct ConsensusContext {
     pub prepare_request_invocation: Option<Vec<u8>>,
     /// `ChangeView` invocation script per validator (payload witness).
     pub change_view_invocations: HashMap<u8, Vec<u8>>,
+    /// Snapshot of `ChangeView` entries captured at view transition (`C# LastChangeViewPayloads`).
+    pub last_change_views: BTreeMap<u8, LastChangeViewEntry>,
     /// Commit invocation script per validator (payload witness).
     pub commit_invocations: HashMap<u8, Vec<u8>>,
 
@@ -339,6 +362,7 @@ impl ConsensusContext {
             version: 0,
             prev_hash: UInt256::zero(),
             prev_timestamp: 0,
+            next_consensus: None,
             max_transactions_per_block: DEFAULT_MAX_TRANSACTIONS_PER_BLOCK,
             proposed_block_hash: None,
             preparation_hash: None,
@@ -352,10 +376,12 @@ impl ConsensusContext {
             prepare_responses: HashMap::new(),
             prepare_response_hashes: HashMap::new(),
             commits: HashMap::new(),
+            pending_commit_validators: std::collections::HashSet::new(),
             commit_view_numbers: HashMap::new(),
             change_views: HashMap::new(),
             prepare_request_invocation: None,
             change_view_invocations: HashMap::new(),
+            last_change_views: BTreeMap::new(),
             commit_invocations: HashMap::new(),
             last_change_view_timestamps: HashMap::new(),
             last_seen_messages: HashMap::new(),

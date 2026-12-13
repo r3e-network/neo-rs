@@ -7,9 +7,10 @@
 //!   when comparing hash values in security-sensitive contexts.
 
 use crate::error::{CryptoError, CryptoResult};
-use blake2::{Blake2b, Blake2b512, Blake2s256, digest::consts::U32};
+use blake2::{Blake2s256, Digest};
 use ripemd::Ripemd160;
-use sha2::{Digest, Sha256, Sha512};
+#[cfg(target_arch = "wasm32")]
+use sha2::{Sha256, Sha512};
 use sha3::{Keccak256, Sha3_256, Sha3_512};
 use subtle::ConstantTimeEq;
 
@@ -33,6 +34,7 @@ pub enum HashAlgorithm {
 /// Cryptographic hash functions for Neo blockchain.
 ///
 /// This struct provides static methods for all hash functions used in Neo.
+#[derive(Debug, Clone, Copy)]
 pub struct Crypto;
 
 /// Incremental SHA-256 hasher for streaming inputs.
@@ -40,7 +42,16 @@ pub struct Crypto;
 /// This wrapper keeps direct `sha2` usage inside `neo-cryptography` while allowing higher-level crates to
 /// hash async or chunked data without buffering it first.
 pub struct Sha256Hasher {
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: ring::digest::Context,
+    #[cfg(target_arch = "wasm32")]
     inner: Sha256,
+}
+
+impl std::fmt::Debug for Sha256Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sha256Hasher").finish_non_exhaustive()
+    }
 }
 
 impl Sha256Hasher {
@@ -48,19 +59,39 @@ impl Sha256Hasher {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            inner: ring::digest::Context::new(&ring::digest::SHA256),
+            #[cfg(target_arch = "wasm32")]
             inner: Sha256::new(),
         }
     }
 
     /// Adds bytes to the current hash state.
     pub fn update(&mut self, data: impl AsRef<[u8]>) {
-        Digest::update(&mut self.inner, data.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.update(data.as_ref());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Digest::update(&mut self.inner, data.as_ref());
+        }
     }
 
     /// Finalizes the hash and returns the 32-byte digest.
     #[must_use]
     pub fn finalize(self) -> [u8; 32] {
-        self.inner.finalize().into()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let digest = self.inner.finish();
+            let mut out = [0u8; 32];
+            out.copy_from_slice(digest.as_ref());
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inner.finalize().into()
+        }
     }
 }
 
@@ -98,9 +129,19 @@ impl Crypto {
     /// ```
     #[must_use]
     pub fn sha256(data: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        Digest::update(&mut hasher, data);
-        hasher.finalize().into()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let digest = ring::digest::digest(&ring::digest::SHA256, data);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(digest.as_ref());
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut hasher = Sha256::new();
+            Digest::update(&mut hasher, data);
+            hasher.finalize().into()
+        }
     }
 
     /// Computes SHA-512 hash of the input data.
@@ -112,9 +153,19 @@ impl Crypto {
     /// 64-byte SHA-512 hash
     #[must_use]
     pub fn sha512(data: &[u8]) -> [u8; 64] {
-        let mut hasher = Sha512::new();
-        Digest::update(&mut hasher, data);
-        hasher.finalize().into()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let digest = ring::digest::digest(&ring::digest::SHA512, data);
+            let mut out = [0u8; 64];
+            out.copy_from_slice(digest.as_ref());
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut hasher = Sha512::new();
+            Digest::update(&mut hasher, data);
+            hasher.finalize().into()
+        }
     }
 
     /// Computes Keccak-256 hash of the input data.
@@ -185,9 +236,7 @@ impl Crypto {
         }
 
         if salt.is_empty() {
-            let mut hasher = Blake2b512::new();
-            Digest::update(&mut hasher, data);
-            return Ok(hasher.finalize().into());
+            return Ok(*blake2b_simd::blake2b(data).as_array());
         }
 
         let result = blake2b_with_salt(data, salt, 64)?;
@@ -206,11 +255,9 @@ impl Crypto {
         }
 
         if salt.is_empty() {
-            let mut hasher = Blake2b::<U32>::new();
-            Digest::update(&mut hasher, data);
-            let result = hasher.finalize();
+            let hash = blake2b_simd::Params::new().hash_length(32).hash(data);
             let mut out = [0u8; 32];
-            out.copy_from_slice(&result);
+            out.copy_from_slice(hash.as_bytes());
             return Ok(out);
         }
 
@@ -559,5 +606,28 @@ mod tests {
         assert_eq!(Crypto::hash(HashAlgorithm::Keccak256, data).len(), 32);
         assert_eq!(Crypto::hash(HashAlgorithm::Blake2b, data).len(), 64);
         assert_eq!(Crypto::hash(HashAlgorithm::Blake2s, data).len(), 32);
+    }
+
+    #[test]
+    fn test_sha256_and_sha512_nist_vectors() {
+        // NIST FIPS 180-4 empty-input and multi-block vectors
+        assert_eq!(
+            hex::encode(Crypto::sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex::encode(Crypto::sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex::encode(Crypto::sha512(b"")),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        assert_eq!(
+            hex::encode(Crypto::sha512(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
     }
 }

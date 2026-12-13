@@ -1,7 +1,7 @@
 //! Smart contract RPC endpoints (`RpcServer.SmartContract.cs` parity subset).
 
 mod contract_verify;
-mod helpers;
+pub(crate) mod helpers;
 mod invocation;
 mod iterators;
 mod unclaimed_gas;
@@ -11,6 +11,8 @@ mod tests;
 
 use crate::rpc_server::RpcHandler;
 
+/// RPC handler provider for smart-contract invocation and iterator traversal methods.
+#[derive(Debug)]
 pub struct RpcServerSmartContract;
 
 impl RpcServerSmartContract {

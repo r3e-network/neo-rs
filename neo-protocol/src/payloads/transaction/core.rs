@@ -20,6 +20,7 @@ impl Transaction {
             witnesses: Vec::new(),
             _hash: Mutex::new(None),
             _size: Mutex::new(None),
+            _wire_size: Mutex::new(None),
         }
     }
     #[inline]
@@ -29,6 +30,7 @@ impl Transaction {
     #[inline]
     pub(super) fn invalidate_size(&self) {
         *self._size.lock() = None;
+        *self._wire_size.lock() = None;
     }
     #[inline]
     fn invalidate_cache(&self) {
@@ -341,5 +343,60 @@ mod tests {
         assert_eq!(*tx._hash.lock(), Some(hash));
         assert!(tx._size.lock().is_none());
         assert_eq!(tx.try_hash().unwrap(), hash);
+    }
+
+    #[test]
+    fn deserialize_caches_consumed_wire_size_for_uncompressed_group_key() {
+        use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+        use neo_cryptography::{ECCurve, ECPoint};
+
+        // NIST P-256 base point in uncompressed SEC1 form (65 bytes) vs compressed (33 bytes).
+        let raw_uncompressed: [u8; 65] = [
+            0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
+            0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e,
+            0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e,
+            0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ];
+        let uncompressed = ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &raw_uncompressed)
+            .expect("valid P-256 point")
+            .encode_point(false)
+            .expect("uncompressed point");
+        assert_eq!(uncompressed.len(), 65);
+
+        let mut base = Transaction::new();
+        base.set_signers(vec![Signer::new(
+            UInt160::zero(),
+            WitnessScope::CALLED_BY_ENTRY,
+        )]);
+        base.set_script(vec![0x40]);
+        base.set_witnesses(vec![Witness::empty()]);
+
+        let mut raw = BinaryWriter::new();
+        raw.write_u8(base.version()).unwrap();
+        raw.write_u32(base.nonce()).unwrap();
+        raw.write_i64(base.system_fee()).unwrap();
+        raw.write_i64(base.network_fee()).unwrap();
+        raw.write_u32(base.valid_until_block()).unwrap();
+        // 1 signer with CUSTOM_GROUPS (0x02) containing 1 uncompressed 65-byte ECPoint
+        raw.write_var_int(1).unwrap();
+        raw.write_serializable(&UInt160::zero()).unwrap();
+        raw.write_u8(WitnessScope::CUSTOM_GROUPS.bits()).unwrap();
+        raw.write_var_int(1).unwrap();
+        raw.write_bytes(&uncompressed).unwrap();
+        // 0 attributes, 1-byte script, 1 empty witness
+        raw.write_var_int(0).unwrap();
+        raw.write_var_bytes(base.script()).unwrap();
+        raw.write_var_int(1).unwrap();
+        raw.write_serializable(&Witness::empty()).unwrap();
+        let bytes = raw.into_bytes();
+
+        let mut reader = MemoryReader::new(&bytes);
+        let tx = Transaction::deserialize(&mut reader).expect("deserialize");
+        assert_eq!(tx.size(), bytes.len());
+        let mut cloned = tx.clone();
+        assert_eq!(cloned.size(), bytes.len());
+        cloned.set_witnesses(vec![Witness::empty()]);
+        assert_eq!(cloned.size() + 32, bytes.len());
     }
 }

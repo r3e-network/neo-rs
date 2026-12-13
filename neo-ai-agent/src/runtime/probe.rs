@@ -105,10 +105,18 @@ impl AiAgentRuntime {
     /// Offers a prepared probe job to the controller's bounded submission
     /// queue; every bounded rejection is recorded instead of panicking.
     fn submit_probe_candidate_job(&self, job: ProbeJob) {
+        const MAX_PROBE_SUBMISSION_LOG: usize = 256;
+
         self.inner
             .probe_submission_attempts
             .fetch_add(1, Ordering::Relaxed);
-        self.inner.probe_submission_log.lock().push(job.clone());
+        {
+            let mut log = self.inner.probe_submission_log.lock();
+            if log.len() >= MAX_PROBE_SUBMISSION_LOG {
+                log.pop_front();
+            }
+            log.push_back(job.clone());
+        }
         let Some(control) = &self.inner.probe_controller else {
             // No controller exists behind the fail-closed gates: the prepared
             // job is recorded as a skip and dropped.

@@ -359,3 +359,43 @@ async fn download_package_reuses_verified_files_without_network() {
         .expect("verified file reused");
     assert_eq!(std::fs::read(&dest).expect("read reused file"), body);
 }
+
+#[test]
+fn ngd_package_is_usable_rejects_non_hex_or_path_traversal_md5() {
+    let valid = super::NgdPackage {
+        path: "https://sync.ngd.network/mainnet/full.zip".to_string(),
+        md5: "0123456789abcdefABCDEF0123456789".to_string(),
+        start: 0,
+        end: 100,
+    };
+    assert!(valid.is_usable());
+
+    for bad_md5 in [
+        "",
+        "../outside",
+        "../../etc/passwd",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdegg",
+        "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+    ] {
+        let pkg = super::NgdPackage {
+            md5: bad_md5.to_string(),
+            ..valid.clone()
+        };
+        assert!(!pkg.is_usable(), "accepted invalid md5 {bad_md5:?}");
+    }
+}
+
+#[test]
+fn copy_bounded_accepts_exact_limit_and_rejects_oversized_stream() {
+    let mut exact = std::io::Cursor::new(vec![1u8; 8]);
+    let mut out = Vec::new();
+    assert_eq!(super::copy_bounded(&mut exact, &mut out, 8).unwrap(), 8);
+    assert_eq!(out.len(), 8);
+
+    let mut oversized = std::io::Cursor::new(vec![2u8; 9]);
+    let mut out2 = Vec::new();
+    let err =
+        super::copy_bounded(&mut oversized, &mut out2, 8).expect_err("stream over limit must fail");
+    assert!(err.to_string().contains("exceeds 8 byte extraction limit"));
+}

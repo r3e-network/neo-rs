@@ -548,3 +548,44 @@ fn test_tee_sealed_floor_rollback_rejected() {
     assert!(mempool.get_ordered_hashes(10).is_empty());
     assert_eq!(mempool.rejected_hashes().len(), 2);
 }
+
+#[test]
+fn fcfs_with_gas_cap_computes_exact_median_and_batched_random_skips_sort() {
+    let temp = tempdir().unwrap();
+    let enclave = Arc::new(TeeEnclave::new(EnclaveConfig {
+        sealed_data_path: temp.path().to_path_buf(),
+        simulation: true,
+        ..Default::default()
+    }));
+    enclave.initialize().unwrap();
+
+    // 1. FcfsWithGasCap computes exact upper median (`fees[len / 2]`) via O(N) selection.
+    let cap_config = TeeMempoolConfig {
+        ordering_policy: FairOrderingPolicy::FcfsWithGasCap {
+            max_gas_multiplier: 10,
+        },
+        ..Default::default()
+    };
+    let cap_pool = TeeMempool::new(Arc::clone(&enclave), cap_config).unwrap();
+    let sender = [0x22u8; 20];
+    for (idx, fee) in [100i64, 500, 200, 900, 300].into_iter().enumerate() {
+        let mut hash = [0u8; 32];
+        hash[0] = (idx + 1) as u8;
+        cap_pool
+            .add_transaction(hash, vec![idx as u8; 4], fee, 10, sender)
+            .unwrap();
+    }
+    assert_eq!(cap_pool.len(), 5);
+    assert_eq!(cap_pool.get_ordered_hashes(5).len(), 5);
+
+    // 2. Default BatchedRandom ignores reference_fee and admits all entries cleanly.
+    let default_pool = TeeMempool::new(enclave, TeeMempoolConfig::default()).unwrap();
+    for idx in 1..=5u8 {
+        let mut hash = [0u8; 32];
+        hash[0] = idx;
+        default_pool
+            .add_transaction(hash, vec![idx; 4], i64::from(idx) * 100, 10, sender)
+            .unwrap();
+    }
+    assert_eq!(default_pool.len(), 5);
+}

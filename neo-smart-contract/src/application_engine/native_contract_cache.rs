@@ -3,12 +3,12 @@ use crate::contract_state::ContractState;
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
 use neo_primitives::UInt160;
-use neo_protocol::ProtocolSettings;
+use neo_protocol::{Hardfork, ProtocolSettings};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Cache of native contract method metadata, mirroring the C# NativeContractsCache behaviour.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct NativeContractsCache {
     entries: HashMap<i32, NativeContractsCacheEntry>,
     /// Committed-state Faun fee decisions shared by persistence engines.
@@ -19,6 +19,19 @@ pub struct NativeContractsCache {
     contract_states: HashMap<UInt160, Arc<ContractState>>,
     /// Immutable ContractManagement.getContract results, including absence.
     contract_query_results: HashMap<UInt160, Option<Vec<u8>>>,
+    /// Cached PolicyContract execution/storage pricing settings.
+    policy_fees: Option<CachedPolicyFees>,
+    /// Committed PolicyContract blocked-account checks shared across persistence engines.
+    blocked_accounts: HashMap<UInt160, bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedPolicyFees {
+    pub store_generation: u64,
+    pub faun_enabled: bool,
+    pub on_persist_transition: bool,
+    pub exec_fee_factor: u32,
+    pub storage_price: u32,
 }
 
 impl NativeContractsCache {
@@ -58,8 +71,44 @@ impl NativeContractsCache {
             .insert(method.to_owned(), fee);
     }
 
+    pub(super) fn blocked_account(&self, account: &UInt160) -> Option<bool> {
+        self.blocked_accounts.get(account).copied()
+    }
+
+    pub(super) fn cache_blocked_account(&mut self, account: UInt160, blocked: bool) {
+        self.blocked_accounts.insert(account, blocked);
+    }
+
+    pub(super) fn invalidate_blocked_accounts(&mut self) {
+        self.blocked_accounts.clear();
+    }
+
     pub(super) fn invalidate_fee_whitelist(&mut self) {
         self.fee_whitelist.clear();
+        self.policy_fees = None;
+        self.blocked_accounts.clear();
+    }
+
+    pub(super) fn invalidate_policy_fees(&mut self) {
+        self.policy_fees = None;
+    }
+
+    pub(super) fn policy_fees(
+        &self,
+        store_generation: u64,
+        faun_enabled: bool,
+        on_persist_transition: bool,
+    ) -> Option<(u32, u32)> {
+        self.policy_fees.and_then(|entry| {
+            (entry.store_generation == store_generation
+                && entry.faun_enabled == faun_enabled
+                && entry.on_persist_transition == on_persist_transition)
+                .then_some((entry.exec_fee_factor, entry.storage_price))
+        })
+    }
+
+    pub(super) fn cache_policy_fees(&mut self, entry: CachedPolicyFees) {
+        self.policy_fees = Some(entry);
     }
 
     pub(super) fn contract_state(&self, hash: &UInt160) -> Option<Arc<ContractState>> {
@@ -78,7 +127,8 @@ impl NativeContractsCache {
         self.contract_query_results.insert(hash, result);
     }
 
-    pub(super) fn invalidate_contract_states(&mut self) {
+    /// Clears cached contract metadata query results and Faun whitelist decisions.
+    pub fn invalidate_contract_states(&mut self) {
         self.contract_states.clear();
         self.contract_query_results.clear();
         self.invalidate_fee_whitelist();
@@ -86,6 +136,7 @@ impl NativeContractsCache {
 }
 
 /// Cached metadata for a single native contract.
+#[derive(Debug)]
 pub struct NativeContractsCacheEntry {
     methods_by_name: HashMap<String, Vec<Arc<NativeMethod>>>,
 }
@@ -103,11 +154,11 @@ impl NativeContractsCacheEntry {
         Self { methods_by_name }
     }
 
-    fn find_method(
+    fn find_method_with(
         &self,
         name: &str,
         parameter_count: usize,
-        settings: &ProtocolSettings,
+        hf_checker: impl Fn(Hardfork, u32) -> bool,
         block_height: u32,
     ) -> Result<Option<&Arc<NativeMethod>>> {
         let Some(candidates) = self.methods_by_name.get(name) else {
@@ -115,7 +166,8 @@ impl NativeContractsCacheEntry {
         };
 
         let mut active = candidates.iter().filter(|method| {
-            method.parameters.len() == parameter_count && method.is_active(settings, block_height)
+            method.parameters.len() == parameter_count
+                && method.is_active_with(&hf_checker, block_height)
         });
 
         let Some(selected) = active.next() else {
@@ -131,6 +183,21 @@ impl NativeContractsCacheEntry {
         Ok(Some(selected))
     }
 
+    fn find_method(
+        &self,
+        name: &str,
+        parameter_count: usize,
+        settings: &ProtocolSettings,
+        block_height: u32,
+    ) -> Result<Option<&Arc<NativeMethod>>> {
+        self.find_method_with(
+            name,
+            parameter_count,
+            |hf, h| settings.is_hardfork_enabled(hf, h),
+            block_height,
+        )
+    }
+
     /// Gets the method metadata entry matching `name`, `parameter_count`, and activation state.
     pub fn get_method(
         &self,
@@ -144,6 +211,19 @@ impl NativeContractsCacheEntry {
             .map(AsRef::as_ref))
     }
 
+    /// Gets shared immutable metadata using an explicit hardfork checker (including Policy state).
+    pub fn get_method_shared_with(
+        &self,
+        name: &str,
+        parameter_count: usize,
+        hf_checker: impl Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> Result<Option<Arc<NativeMethod>>> {
+        Ok(self
+            .find_method_with(name, parameter_count, hf_checker, block_height)?
+            .cloned())
+    }
+
     /// Gets shared immutable metadata so callers can release the cache lock
     /// without deep-cloning method names and parameter vectors on every call.
     pub fn get_method_shared(
@@ -153,9 +233,12 @@ impl NativeContractsCacheEntry {
         settings: &ProtocolSettings,
         block_height: u32,
     ) -> Result<Option<Arc<NativeMethod>>> {
-        Ok(self
-            .find_method(name, parameter_count, settings, block_height)?
-            .cloned())
+        self.get_method_shared_with(
+            name,
+            parameter_count,
+            |hf, h| settings.is_hardfork_enabled(hf, h),
+            block_height,
+        )
     }
 }
 

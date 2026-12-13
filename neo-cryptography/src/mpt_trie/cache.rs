@@ -1,156 +1,23 @@
+mod global_cache;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+pub use global_cache::{
+    GLOBAL_NODE_CACHE, GlobalNodeCache, NODE_KEY_PREFIX, get_cache_count, get_cache_stats, node_key,
+};
+pub use snapshot::{MemorySnapshot, MptStoreSnapshot};
+
 use super::error::{MptError, MptResult};
 use super::node::Node;
+use super::node_type::NodeType;
 use super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
-use lru::LruCache;
-use neo_codec::caching::cache_stats::{CacheCounters, hit_rate_percent};
+use global_cache::UInt256HashBuilder;
 use neo_codec::{MemoryReader, Serializable};
-use neo_primitives::UINT256_SIZE;
 use neo_primitives::UInt256;
-use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::sync::LazyLock;
-
-use std::num::NonZero;
-
-/// Default capacity for the global node cache (number of nodes, not bytes)
-const DEFAULT_NODE_CACHE_CAPACITY: usize = 1_000_000; // Increased from 500K
-
-/// Prefix byte every MPT node storage key starts with.
-pub const NODE_KEY_PREFIX: u8 = 0xf0;
-
-/// Builds the canonical storage key of the MPT node with hash `hash`.
-///
-/// The layout — [`NODE_KEY_PREFIX`] followed by the 32-byte node hash — is the
-/// single authoritative node-key format of this module. [`super::Trie`],
-/// [`MptCache`] and any external [`MptStoreSnapshot`] (for example the state
-/// service recovering a root node) must address nodes through this function
-/// rather than re-deriving the byte layout.
-pub fn node_key(hash: &UInt256) -> Vec<u8> {
-    key_with_prefix(NODE_KEY_PREFIX, hash)
-}
-
-/// Single construction site of the `prefix || hash` node-key layout.
-fn key_with_prefix(prefix: u8, hash: &UInt256) -> Vec<u8> {
-    let mut buffer = Vec::with_capacity(1 + UINT256_SIZE);
-    buffer.push(prefix);
-    buffer.extend_from_slice(hash.as_ref());
-    buffer
-}
-
-/// High-performance global LRU cache for MPT nodes with statistics tracking.
-///
-/// This cache persists across block boundaries and stores fully-deserialized `Arc<Node>`
-/// objects, eliminating ~250K+ deserializations per block. Critical fix confirmed by
-/// Sarah's research that identified the old Vec<u8> caching as a major bottleneck.
-///
-/// Features:
-/// - Thread-safe using `parking_lot::RwLock` for better concurrency
-/// - Atomic hit/miss counters for real-time monitoring
-/// - Double capacity (1M entries) compared to previous implementation
-/// - Zero-deserialization on cache hits (returns Arc<Node> directly)
-pub struct GlobalNodeCache {
-    inner: RwLock<LruCache<UInt256, Arc<Node>>>,
-    capacity: NonZero<usize>,
-    counters: CacheCounters,
-}
-
-impl GlobalNodeCache {
-    /// Creates a new empty global node cache with default capacity.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_capacity(NonZero::new(DEFAULT_NODE_CACHE_CAPACITY).unwrap())
-    }
-
-    /// Creates an empty cache with the specified nonzero node capacity.
-    #[must_use]
-    pub fn with_capacity(capacity: NonZero<usize>) -> Self {
-        Self {
-            inner: RwLock::new(LruCache::new(capacity)),
-            capacity,
-            counters: CacheCounters::new(),
-        }
-    }
-
-    /// Gets a cached node by hash, updating hit/miss statistics.
-    ///
-    /// Returns `None` if the node is not in the cache (counts as miss).
-    ///
-    /// A hit clones the `Arc` under a shared lock. One hit in sixteen also
-    /// moves that node to the front of the LRU list. The cached node is not
-    /// modified.
-    #[must_use]
-    pub fn get(&self, key: &UInt256) -> Option<Arc<Node>> {
-        let hit = self.inner.read().peek(key).map(Arc::clone);
-        let Some(node) = hit else {
-            self.counters.record_miss();
-            return None;
-        };
-        let hits = self.counters.record_hit();
-        // Every sixteenth hit refreshes the entry's LRU position.
-        if hits.trailing_zeros() >= 4 {
-            let _ = self.inner.write().get(key);
-        }
-        Some(node)
-    }
-
-    /// Inserts a node into the cache, evicting LRU entries if at capacity.
-    pub fn put(&self, key: UInt256, value: Arc<Node>) {
-        self.inner.write().push(key, value);
-    }
-
-    /// Removes a node from the cache.
-    pub fn remove(&self, key: &UInt256) {
-        self.inner.write().pop(key);
-    }
-
-    /// Returns cache statistics as `(hits, misses, hit_rate_percent)`.
-    ///
-    /// The hit rate is expressed as a percentage (0.0 to 100.0).
-    #[must_use]
-    pub fn stats(&self) -> (u64, u64, f32) {
-        let snapshot = self.counters.snapshot();
-        (
-            snapshot.hits,
-            snapshot.misses,
-            hit_rate_percent(snapshot.hits, snapshot.misses) as f32,
-        )
-    }
-
-    /// Clears all entries from the cache.
-    #[allow(dead_code)] // WIP: cache integration not yet wired
-    pub fn clear(&self) {
-        self.inner.write().clear();
-    }
-
-    /// Returns the current number of cached nodes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.read().len()
-    }
-
-    /// Returns the configured maximum number of nodes.
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.capacity.get()
-    }
-
-    /// Returns `true` when the cache holds no nodes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl Default for GlobalNodeCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Global cross-block LRU cache singleton instance.
-pub static GLOBAL_NODE_CACHE: LazyLock<GlobalNodeCache> = LazyLock::new(GlobalNodeCache::new);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackState {
@@ -158,73 +25,6 @@ enum TrackState {
     Added,
     Changed,
     Deleted,
-}
-
-/// Abstraction over the persistence snapshot used by the trie cache.
-pub trait MptStoreSnapshot: Send + Sync {
-    /// Retrieves the serialized node associated with the specified key.
-    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>>;
-
-    /// Persists the serialized node for the supplied key.
-    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()>;
-
-    /// Persists a node, optionally using the cache's prior resolution to prove
-    /// that the key was absent from the persistent store.
-    ///
-    /// Implementations that cannot use this information retain the original
-    /// behavior. Implementations that use the hint must still reject conflicts
-    /// already visible in their pending snapshot.
-    fn put_with_hint(
-        &self,
-        key: Vec<u8>,
-        value: Vec<u8>,
-        _known_absent_in_store: bool,
-    ) -> MptResult<()> {
-        self.put(key, value)
-    }
-
-    /// Persists a content-addressed node for a full-state trie. Historical
-    /// nodes are never reference-count pruned in this mode, so stores may
-    /// upsert the node without first reading its unused reference count.
-    /// The node body and its content hash remain unchanged.
-    fn put_full_state(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
-        self.put_with_hint(key, value, true)
-    }
-
-    /// Removes the value associated with the supplied key.
-    fn delete(&self, key: Vec<u8>) -> MptResult<()>;
-}
-
-/// A mutex-guarded in-memory node store implementing [`MptStoreSnapshot`].
-///
-/// Used wherever an isolated ephemeral node store is needed: proof
-/// verification in this crate and in the state service, plus tests.
-#[derive(Default)]
-pub struct MemorySnapshot {
-    data: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-}
-
-impl MemorySnapshot {
-    /// Creates an empty snapshot store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl MptStoreSnapshot for MemorySnapshot {
-    fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
-        Ok(self.data.lock().get(key).cloned())
-    }
-
-    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
-        self.data.lock().insert(key, value);
-        Ok(())
-    }
-
-    fn delete(&self, key: Vec<u8>) -> MptResult<()> {
-        self.data.lock().remove(&key);
-        Ok(())
-    }
 }
 
 struct MptTrackable {
@@ -255,11 +55,26 @@ where
 {
     store: Arc<S>,
     prefix: u8,
-    entries: HashMap<UInt256, MptTrackable>,
+    entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
+    fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
     use_global_cache: bool,
     node_cache: Option<Arc<GlobalNodeCache>>,
     full_state: bool,
     profile: Option<Arc<MptProfile>>,
+}
+
+impl<S> std::fmt::Debug for MptCache<S>
+where
+    S: MptStoreSnapshot,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MptCache")
+            .field("prefix", &self.prefix)
+            .field("entries", &self.entries.len())
+            .field("use_global_cache", &self.use_global_cache)
+            .field("full_state", &self.full_state)
+            .finish_non_exhaustive()
+    }
 }
 
 fn fast_full_state_commit_enabled() -> bool {
@@ -287,7 +102,8 @@ where
         Self {
             store,
             prefix,
-            entries: HashMap::new(),
+            entries: HashMap::with_hasher(UInt256HashBuilder),
+            fast_commit_nodes: HashMap::with_hasher(UInt256HashBuilder),
             use_global_cache,
             node_cache: None,
             full_state: false,
@@ -324,8 +140,28 @@ where
         self.full_state = full_state;
     }
 
-    fn use_fast_full_state_commit(&self) -> bool {
+    pub(crate) fn use_fast_full_state_commit(&self) -> bool {
         self.full_state && fast_full_state_commit_enabled()
+    }
+
+    pub(crate) fn has_entry(&self, hash: &UInt256) -> bool {
+        self.entries.contains_key(hash)
+    }
+
+    pub(crate) fn stage_fast_full_state_node_encoded(
+        &mut self,
+        hash: UInt256,
+        node: &mut Node,
+    ) -> MptResult<bool> {
+        match self.fast_commit_nodes.entry(hash) {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(vacant) => {
+                let _timer =
+                    MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeEncode);
+                vacant.insert(node.stored_bytes_with_reference_mut(1)?);
+                Ok(true)
+            }
+        }
     }
 
     pub(crate) fn set_profile(&mut self, profile: Option<Arc<MptProfile>>) {
@@ -344,8 +180,130 @@ where
 
     /// Resolves the node while keeping its pre-cached hash intact for internal trie operations.
     pub(crate) fn resolve_node(&mut self, hash: &UInt256) -> MptResult<Option<Node>> {
+        if !self.fast_commit_nodes.is_empty()
+            && let Some(bytes) = self.fast_commit_nodes.get(hash)
+        {
+            let mut reader = MemoryReader::new(bytes);
+            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+            if node.node_type == NodeType::HashNode {
+                return Err(MptError::invalid("stored MPT node cannot be a hash node"));
+            }
+            node.set_cached_hash(*hash);
+            return Ok(Some(node));
+        }
         let entry = self.resolve_internal(hash)?;
         Ok(entry.node.as_ref().map(|node| node.as_ref().clone()))
+    }
+
+    /// Batch-resolves cold node hashes from `GlobalNodeCache` and `store.try_multi_get_nodes`,
+    /// populating `self.entries` and `GlobalNodeCache` so subsequent traversals hit memory.
+    pub(crate) fn prefetch_nodes(
+        &mut self,
+        hashes: &[UInt256],
+        profile: Option<&MptProfile>,
+    ) -> MptResult<usize> {
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+
+        let Self {
+            store,
+            prefix,
+            entries,
+            use_global_cache,
+            node_cache,
+            ..
+        } = self;
+        let active_cache = Self::active_cache(node_cache.as_ref(), *use_global_cache);
+
+        let mut seen =
+            std::collections::HashSet::with_capacity_and_hasher(hashes.len(), UInt256HashBuilder);
+        let mut cold_hashes = Vec::new();
+        let mut resolved = 0usize;
+
+        for &hash in hashes {
+            if !seen.insert(hash) || entries.contains_key(&hash) {
+                continue;
+            }
+            if let Some(cache) = active_cache {
+                let cached = {
+                    let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
+                    cache.get(&hash)
+                };
+                if let Some(cached_arc) = cached {
+                    entries.insert(hash, MptTrackable::new(Some(cached_arc)));
+                    resolved += 1;
+                    continue;
+                }
+            }
+            cold_hashes.push(hash);
+        }
+
+        if cold_hashes.is_empty() {
+            return Ok(resolved);
+        }
+
+        let raw_nodes = {
+            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
+            store.try_multi_get_nodes(*prefix, &cold_hashes)?
+        };
+
+        let decoded: Vec<(UInt256, Option<Node>)> = {
+            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
+            if cold_hashes.len() >= 16 {
+                use rayon::prelude::*;
+                cold_hashes
+                    .par_iter()
+                    .zip(raw_nodes.into_par_iter())
+                    .map(|(hash, bytes_opt)| match bytes_opt {
+                        Some(bytes) => {
+                            let mut reader = MemoryReader::new(&bytes);
+                            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                            if node.node_type == NodeType::HashNode {
+                                return Err(MptError::invalid(
+                                    "stored MPT node cannot be a hash node",
+                                ));
+                            }
+                            node.set_cached_hash(*hash);
+                            Ok((*hash, Some(node)))
+                        }
+                        None => Ok((*hash, None)),
+                    })
+                    .collect::<MptResult<Vec<_>>>()?
+            } else {
+                cold_hashes
+                    .into_iter()
+                    .zip(raw_nodes)
+                    .map(|(hash, bytes_opt)| match bytes_opt {
+                        Some(bytes) => {
+                            let mut reader = MemoryReader::new(&bytes);
+                            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                            if node.node_type == NodeType::HashNode {
+                                return Err(MptError::invalid(
+                                    "stored MPT node cannot be a hash node",
+                                ));
+                            }
+                            node.set_cached_hash(hash);
+                            Ok((hash, Some(node)))
+                        }
+                        None => Ok((hash, None)),
+                    })
+                    .collect::<MptResult<Vec<_>>>()?
+            }
+        };
+
+        for (hash, node_opt) in decoded {
+            if let Some(node) = node_opt {
+                let node_arc = Arc::new(node);
+                if let Some(cache) = active_cache {
+                    cache.put(hash, Arc::clone(&node_arc));
+                }
+                entries.insert(hash, MptTrackable::new(Some(node_arc)));
+                resolved += 1;
+            }
+        }
+
+        Ok(resolved)
     }
 
     /// Adds or updates the supplied node inside the cache.
@@ -451,9 +409,65 @@ where
         Ok(())
     }
 
+    fn delete_committed_node(
+        store: &S,
+        prefix: u8,
+        hash: &UInt256,
+        active_cache: Option<&GlobalNodeCache>,
+        profile: Option<&MptProfile>,
+    ) -> MptResult<()> {
+        {
+            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeWrite);
+            store.delete_node(prefix, hash)?;
+        }
+        if let Some(cache) = active_cache {
+            cache.remove(hash);
+        }
+        Ok(())
+    }
+
     /// Flushes the pending changes to the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
         let active_cache = Self::active_cache(self.node_cache.as_ref(), self.use_global_cache);
+        if self.use_fast_full_state_commit() {
+            let mut batch: Vec<(UInt256, Vec<u8>)> = self.fast_commit_nodes.drain().collect();
+            batch.reserve(self.entries.len());
+            for (hash, entry) in &self.entries {
+                match entry.state {
+                    TrackState::None => {}
+                    TrackState::Added | TrackState::Changed => {
+                        let node = entry
+                            .node
+                            .as_ref()
+                            .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
+                        let data = {
+                            let _timer = MptProfileTimer::new(
+                                self.profile.as_deref(),
+                                MptProfileStage::NodeEncode,
+                            );
+                            node.stored_bytes()?
+                        };
+                        batch.push((*hash, data));
+                    }
+                    TrackState::Deleted => {
+                        Self::delete_committed_node(
+                            &self.store,
+                            self.prefix,
+                            hash,
+                            active_cache,
+                            self.profile.as_deref(),
+                        )?;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _timer =
+                    MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeWrite);
+                self.store.put_full_state_nodes(self.prefix, batch)?;
+            }
+            self.entries.clear();
+            return Ok(());
+        }
 
         for (hash, entry) in &self.entries {
             match entry.state {
@@ -475,23 +489,14 @@ where
                             self.profile.as_deref(),
                             MptProfileStage::NodeWrite,
                         );
-                        if self.use_fast_full_state_commit() {
-                            self.store.put_full_state(self.key(hash), data)?;
-                        } else {
-                            self.store.put_with_hint(
-                                self.key(hash),
-                                data,
-                                entry.initial_ref == 0,
-                            )?;
-                        }
+                        self.store.put_with_hint_node(
+                            self.prefix,
+                            hash,
+                            data,
+                            entry.initial_ref == 0,
+                        )?;
                     }
-                    // Full-state nodes are content addressed and remain available from
-                    // the persisted store or the structurally shared warm root. Populate
-                    // the compact LRU on demand instead of churning it for every commit.
-                    // Reference-counted tries still refresh their cached reference here.
-                    if !self.use_fast_full_state_commit()
-                        && let Some(cache) = active_cache
-                    {
+                    if let Some(cache) = active_cache {
                         let _timer = MptProfileTimer::new(
                             self.profile.as_deref(),
                             MptProfileStage::NodeCache,
@@ -500,16 +505,13 @@ where
                     }
                 }
                 TrackState::Deleted => {
-                    {
-                        let _timer = MptProfileTimer::new(
-                            self.profile.as_deref(),
-                            MptProfileStage::NodeWrite,
-                        );
-                        self.store.delete(self.key(hash))?;
-                    }
-                    if let Some(cache) = active_cache {
-                        cache.remove(hash);
-                    }
+                    Self::delete_committed_node(
+                        &self.store,
+                        self.prefix,
+                        hash,
+                        active_cache,
+                        self.profile.as_deref(),
+                    )?;
                 }
             }
         }
@@ -518,19 +520,23 @@ where
     }
 
     fn resolve_internal(&mut self, hash: &UInt256) -> MptResult<&mut MptTrackable> {
-        let store = Arc::clone(&self.store);
-        let prefix = self.prefix;
-        let use_global_cache = self.use_global_cache;
-        let node_cache = self.node_cache.clone();
-        let profile = self.profile.clone();
+        let Self {
+            store,
+            prefix,
+            entries,
+            use_global_cache,
+            node_cache,
+            profile,
+            ..
+        } = self;
 
-        match self.entries.entry(*hash) {
+        match entries.entry(*hash) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let active_cache = Self::active_cache(node_cache.as_ref(), use_global_cache);
+                let active_cache = Self::active_cache(node_cache.as_ref(), *use_global_cache);
                 let node = Self::load_from_store_snapshot(
-                    &store,
-                    prefix,
+                    store,
+                    *prefix,
                     hash,
                     active_cache,
                     profile.as_deref(),
@@ -560,10 +566,9 @@ where
             return Ok(Some(cached_arc));
         }
 
-        let key = Self::key_for(prefix, hash);
         let bytes = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
-            store.try_get(&key)?
+            store.try_get_node(prefix, hash)?
         };
         let Some(bytes) = bytes else {
             return Ok(None);
@@ -572,7 +577,11 @@ where
         let node = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
             let mut reader = MemoryReader::new(&bytes);
-            Node::deserialize(&mut reader).map_err(MptError::from)?
+            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+            if node.node_type == NodeType::HashNode {
+                return Err(MptError::invalid("stored MPT node cannot be a hash node"));
+            }
+            node
         };
         node.set_cached_hash(*hash);
         let node_arc = Arc::new(node);
@@ -580,239 +589,5 @@ where
             cache.put(*hash, Arc::clone(&node_arc));
         }
         Ok(Some(node_arc))
-    }
-
-    fn key(&self, hash: &UInt256) -> Vec<u8> {
-        Self::key_for(self.prefix, hash)
-    }
-
-    fn key_for(prefix: u8, hash: &UInt256) -> Vec<u8> {
-        key_with_prefix(prefix, hash)
-    }
-}
-
-// Utility functions for cache monitoring
-/// Returns current cache statistics as (hits, misses, hit_rate_percentage)
-pub fn get_cache_stats() -> (u64, u64, f32) {
-    GLOBAL_NODE_CACHE.stats()
-}
-
-/// Returns current cache entry count  
-pub fn get_cache_count() -> usize {
-    GLOBAL_NODE_CACHE.inner.read().len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Instant;
-
-    impl GlobalNodeCache {
-        /// Helper for tests to create an empty cache without lazy initialization overhead.
-        pub fn test_new() -> Self {
-            Self::new()
-        }
-    }
-
-    mod unit_tests {
-        use super::*;
-
-        #[test]
-        fn test_cache_initialization() {
-            let cache = GlobalNodeCache::test_new();
-            let (hits, misses, rate) = cache.stats();
-            assert_eq!(hits, 0);
-            assert_eq!(misses, 0);
-            assert_eq!(rate, 0.0);
-        }
-
-        #[test]
-        fn test_put_and_get() {
-            let cache = GlobalNodeCache::test_new();
-            let node = Arc::new(Node::new());
-            let hash = UInt256::from([1u8; 32]);
-
-            cache.put(hash, node.clone());
-            let cached = cache.get(&hash);
-
-            assert!(cached.is_some());
-            assert!(Arc::ptr_eq(&cached.unwrap(), &node));
-        }
-
-        #[test]
-        fn test_cache_miss() {
-            let cache = GlobalNodeCache::test_new();
-            let hash = UInt256::from([2u8; 32]);
-
-            let result = cache.get(&hash);
-            assert!(result.is_none());
-
-            let (hits, misses, _) = cache.stats();
-            assert_eq!(hits, 0);
-            assert_eq!(misses, 1);
-        }
-
-        #[test]
-        fn test_cache_hit_records_stats() {
-            let cache = GlobalNodeCache::test_new();
-            let node = Arc::new(Node::new());
-            let hash = UInt256::from([3u8; 32]);
-
-            cache.put(hash, node);
-            _ = cache.get(&hash); // Hit
-            _ = cache.get(&hash); // Another hit
-            _ = cache.get(&UInt256::zero()); // Miss
-
-            let (hits, misses, _) = cache.stats();
-            assert_eq!(hits, 2);
-            assert_eq!(misses, 1);
-        }
-
-        #[test]
-        fn test_cache_capacity_and_eviction() {
-            let cache = GlobalNodeCache::with_capacity(NonZero::new(2).unwrap());
-            let first = UInt256::from([1u8; 32]);
-            let second = UInt256::from([2u8; 32]);
-            let third = UInt256::from([3u8; 32]);
-
-            cache.put(first, Arc::new(Node::new()));
-            cache.put(second, Arc::new(Node::new()));
-            cache.put(third, Arc::new(Node::new()));
-
-            assert_eq!(cache.len(), 2);
-            assert!(cache.get(&first).is_none());
-            assert!(cache.get(&second).is_some());
-            assert!(cache.get(&third).is_some());
-        }
-
-        #[test]
-        fn test_clear() {
-            let cache = GlobalNodeCache::test_new();
-            let hash = UInt256::from([4u8; 32]);
-            let node = Arc::new(Node::new());
-
-            cache.put(hash, node);
-            assert!(!cache.inner.read().is_empty());
-
-            cache.clear();
-            assert!(cache.inner.read().is_empty());
-        }
-
-        #[test]
-        fn test_arc_sharing() {
-            let cache = GlobalNodeCache::test_new();
-            let node = Arc::new(Node::new());
-            let hash = UInt256::from([5u8; 32]);
-
-            // Put doesn't clone - it takes ownership of the Arc
-            cache.put(hash, node.clone());
-
-            let cached1 = cache.get(&hash);
-            let cached2 = cache.get(&hash);
-
-            // Both should point to same Arc
-            assert!(Arc::ptr_eq(&cached1.unwrap(), &cached2.unwrap()));
-            // original + stored in cache = 2 (get() returns cloned Arc but it's temporary)
-            assert_eq!(Arc::strong_count(&node), 2);
-        }
-    }
-
-    mod integration_tests {
-        use super::*;
-
-        /// Test that the global cache persists across mock block boundaries.
-        #[test]
-        fn test_cross_block_persistence() {
-            let cache = GlobalNodeCache::test_new();
-
-            // Block 1: Insert nodes into cache
-            let node1 = Arc::new(Node::new_branch());
-            let hash1 = node1.try_hash().unwrap();
-            cache.put(hash1, node1.clone());
-
-            // Simulate end of block 1 (cache should persist)
-            drop(node1);
-
-            // Block 2: Retrieve from cache (simulates next block reusing same node)
-            let retrieved = cache.get(&hash1);
-            assert!(retrieved.is_some());
-        }
-
-        /// Performance benchmark: Cache hit eliminates deserialization.
-        #[test]
-        fn test_zero_deserialization_on_hit() {
-            let cache = GlobalNodeCache::test_new();
-
-            // Pre-populate cache with a complex node
-            let mut branch = Node::new_branch();
-            for i in 0..17 {
-                // Using inline constant instead of BRANCH_CHILD_COUNT
-                let child = Node::new_leaf(vec![i as u8; 100]);
-                branch.set_child(i, child);
-            }
-            let hash = branch.try_hash().unwrap();
-            cache.put(hash, Arc::new(branch));
-
-            // Cache hit should be near-instant (no deserialize)
-            let start = Instant::now();
-            for _ in 0..10_000 {
-                let _ = cache.get(&hash);
-            }
-            let elapsed = start.elapsed();
-
-            // Should complete in < 1ms total (arc clone ~100ns each)
-            assert!(
-                elapsed.as_micros() < 1_000_000,
-                "Cache hit too slow: {elapsed:?}"
-            );
-        }
-
-        /// Test realistic scenario: Multiple concurrent readers.
-        #[test]
-        fn test_concurrent_access_safety() {
-            let cache = Arc::new(GlobalNodeCache::test_new());
-
-            // Populate cache
-            for i in 0..1000 {
-                let hash = UInt256::from([i as u8; 32]);
-                let node = Arc::new(Node::new());
-                cache.put(hash, node);
-            }
-
-            // Spawn multiple threads reading concurrently
-            let handles: Vec<_> = (0..10)
-                .map(|_| {
-                    thread::spawn({
-                        let global_cache = Arc::clone(&cache);
-                        move || {
-                            let mut hits = 0u64;
-                            for i in 0..1000 {
-                                let hash = UInt256::from([i as u8; 32]);
-                                if global_cache.get(&hash).is_some() {
-                                    hits += 1;
-                                }
-                            }
-                            hits
-                        }
-                    })
-                })
-                .collect();
-
-            let total_hits: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-
-            // All reads should succeed (at least 10,000, may be slightly more from other tests)
-            assert!(
-                total_hits >= 10_000,
-                "Expected at least 10000 hits, got {total_hits}"
-            );
-
-            let (hits, _, _) = cache.stats();
-            assert!(
-                hits >= 10_000,
-                "Expected at least 10000 stats hits, got {hits}"
-            );
-        }
     }
 }

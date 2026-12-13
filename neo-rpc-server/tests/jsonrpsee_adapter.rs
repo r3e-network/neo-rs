@@ -1,3 +1,5 @@
+//! Integration tests for the optional `jsonrpsee` JSON-RPC adapter.
+
 #![cfg(feature = "jsonrpsee-server")]
 
 use jsonrpsee::RpcModule;

@@ -25,7 +25,50 @@
 //!   ordering barriers because they are observable outside the write set.
 
 use super::*;
+use neo_storage::persistence::StorageAccessObserver;
 use neo_vm::RwKey;
+
+struct RwSetCacheObserver {
+    tracker: Arc<Mutex<Option<RwSetTracker>>>,
+}
+
+impl StorageAccessObserver for RwSetCacheObserver {
+    fn on_read(&self, key: &StorageKey, present: bool) {
+        let mut guard = self.tracker.lock();
+        let Some(tracker) = guard.as_mut() else {
+            return;
+        };
+        let rw_key = storage_rw_key(key.id(), key.suffix());
+        if present {
+            tracker.record_read(rw_key);
+        } else {
+            tracker.record_absent_read(rw_key);
+        }
+    }
+
+    fn on_find(&self, prefix: Option<&StorageKey>, returned_keys: &[StorageKey]) {
+        let mut guard = self.tracker.lock();
+        let Some(tracker) = guard.as_mut() else {
+            return;
+        };
+        if let Some(prefix_key) = prefix {
+            tracker.record_read_prefix(storage_rw_key(prefix_key.id(), prefix_key.suffix()));
+        } else {
+            tracker.record_read_prefix(RwKey::new(Vec::new()));
+        }
+        for key in returned_keys {
+            tracker.record_read(storage_rw_key(key.id(), key.suffix()));
+        }
+    }
+
+    fn on_write(&self, key: &StorageKey) {
+        let mut guard = self.tracker.lock();
+        let Some(tracker) = guard.as_mut() else {
+            return;
+        };
+        tracker.record_write(storage_rw_key(key.id(), key.suffix()));
+    }
+}
 
 /// Domain tag that keeps notification keys out of the log key space.
 const EVENT_TAG_NOTIFY: u8 = 0x01;
@@ -64,20 +107,66 @@ impl ApplicationEngine {
     /// site is a single relaxed atomic load, so callers that never schedule
     /// speculatively pay neither allocations nor bookkeeping.
     pub fn enable_rw_set_tracking(&mut self) {
-        *self.rw_set_tracker.get_mut() = Some(RwSetTracker::new());
+        *self.rw_set_tracker.lock() = Some(RwSetTracker::new());
         self.rw_set_tracking.store(true, Ordering::Relaxed);
+        self.snapshot_cache
+            .set_access_observer(Some(Arc::new(RwSetCacheObserver {
+                tracker: Arc::clone(&self.rw_set_tracker),
+            })));
     }
 
     /// Enables recording positioned at `generation`, the version of the state
     /// the transaction is about to observe.
     pub fn enable_rw_set_tracking_at_generation(&mut self, generation: u64) {
-        *self.rw_set_tracker.get_mut() = Some(RwSetTracker::with_generation(generation));
+        *self.rw_set_tracker.lock() = Some(RwSetTracker::with_generation(generation));
         self.rw_set_tracking.store(true, Ordering::Relaxed);
+        self.snapshot_cache
+            .set_access_observer(Some(Arc::new(RwSetCacheObserver {
+                tracker: Arc::clone(&self.rw_set_tracker),
+            })));
+    }
+
+    /// Enables conflict-only read-write set recording positioned at `generation`,
+    /// skipping per-key version maps when the scheduler only runs conflict checks.
+    pub fn enable_rw_set_tracking_conflict_only(&mut self, generation: u64) {
+        *self.rw_set_tracker.lock() = Some(RwSetTracker::new_conflict_only(generation));
+        self.rw_set_tracking.store(true, Ordering::Relaxed);
+        self.snapshot_cache
+            .set_access_observer(Some(Arc::new(RwSetCacheObserver {
+                tracker: Arc::clone(&self.rw_set_tracker),
+            })));
+    }
+
+    /// Records constructor-time `PolicyContract` (`-7`) reads (`ExecFeeFactor`,
+    /// `StoragePrice`, and hardfork table) so speculative runs conflict with
+    /// earlier transactions that update policy or activate a hardfork.
+    pub fn record_policy_init_reads(&self) {
+        if !self.rw_set_tracking.load(Ordering::Relaxed) {
+            return;
+        }
+        const POLICY_CONTRACT_ID: i32 = -7;
+        const PREFIX_EXEC_FEE_FACTOR: u8 = 18;
+        const PREFIX_STORAGE_PRICE: u8 = 19;
+        const PREFIX_HARDFORK: u8 = 25;
+        let exec_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_EXEC_FEE_FACTOR]);
+        let price_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_STORAGE_PRICE]);
+        self.record_rw_storage_read(
+            POLICY_CONTRACT_ID,
+            &[PREFIX_EXEC_FEE_FACTOR],
+            self.snapshot_cache.get_unobserved(&exec_key).is_some(),
+        );
+        self.record_rw_storage_read(
+            POLICY_CONTRACT_ID,
+            &[PREFIX_STORAGE_PRICE],
+            self.snapshot_cache.get_unobserved(&price_key).is_some(),
+        );
+        self.record_rw_prefix_read(POLICY_CONTRACT_ID, &[PREFIX_HARDFORK]);
     }
 
     /// Disables recording and drops everything recorded so far.
     pub fn disable_rw_set_tracking(&mut self) {
-        *self.rw_set_tracker.get_mut() = None;
+        self.snapshot_cache.set_access_observer(None);
+        *self.rw_set_tracker.lock() = None;
         self.rw_set_tracking.store(false, Ordering::Relaxed);
     }
 
@@ -100,15 +189,22 @@ impl ApplicationEngine {
     /// Returns a copy of the recorded set stamped with the gas consumed.
     pub fn rw_set(&self) -> Option<RwSetTracker> {
         let mut set = self.rw_set_tracker.lock().clone()?;
-        set.set_gas_used(self.gas_consumed);
+        set.set_gas_used(
+            self.gas_consumed
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        );
         Some(set)
     }
 
     /// Removes the recorded set, disabling further recording.
     pub fn take_rw_set(&mut self) -> Option<RwSetTracker> {
+        self.snapshot_cache.set_access_observer(None);
         self.rw_set_tracking.store(false, Ordering::Relaxed);
-        let mut set = self.rw_set_tracker.get_mut().take()?;
-        set.set_gas_used(self.gas_consumed);
+        let mut set = self.rw_set_tracker.lock().take()?;
+        set.set_gas_used(
+            self.gas_consumed
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        );
         Some(set)
     }
 

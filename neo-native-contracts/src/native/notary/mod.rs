@@ -10,7 +10,7 @@
 //!
 //! Every height fallback in this leaf keeps the `LedgerContract::new()
 //! .current_index(snapshot)` snapshot read as the authoritative source and only
-//! reaches for the engine-supplied [`NativeChainQueries`] carrier when that read
+//! reaches for the engine-supplied [`crate::native::helpers::NativeChainQueries`] carrier when that read
 //! fails. Engine-bearing methods thread the carrier through
 //! `engine.chain_queries().map(|q| q.as_ref())`; snapshot-only entry points
 //! (`get_notary_nodes`) take an explicit `Option<&dyn NativeChainQueries>`
@@ -23,7 +23,8 @@ use super::{
     policy_contract::PolicyContract, role_management::RoleManagement,
 };
 use neo_cryptography::Crypto;
-use neo_primitives::{CallFlags, UInt160, WitnessScope};
+use neo_primitives::{UInt160, WitnessScope};
+use neo_protocol::Hardfork;
 use neo_protocol::payloads::{Transaction, TransactionAttributeType};
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::application_engine::native_services::NativeChainQueries;
@@ -43,6 +44,8 @@ use std::sync::Arc;
 mod deposit;
 mod metadata;
 mod native_impl;
+#[cfg(test)]
+mod tests;
 pub use deposit::Deposit;
 use deposit::{deserialize_deposit, serialize_deposit};
 
@@ -60,6 +63,7 @@ const MIN_DEPOSIT_LEAD: u32 = 2;
 /// The Notary native contract.
 ///
 /// Activates with HF_Echidna hardfork.
+#[derive(Debug)]
 pub struct Notary {
     /// Contract ID (fixed at -10 per Neo protocol).
     id: i32,
@@ -93,61 +97,56 @@ impl Notary {
     }
 
     fn parse_deposit_metadata(
+        raw_item: Option<&StackItem>,
         data: Option<&Vec<u8>>,
         default_owner: &UInt160,
+        allow_long_address: bool,
     ) -> Result<(UInt160, u32)> {
-        let bytes = data.ok_or_else(|| {
-            Error::native_contract("`data` parameter should be an array of 2 elements")
-        })?;
+        let item = if let Some(item) = raw_item {
+            item.clone()
+        } else {
+            let bytes = data.ok_or_else(|| {
+                Error::native_contract("`data` parameter should be an array of 2 elements")
+            })?;
 
-        let mut item =
             BinarySerializer::deserialize(bytes, &ExecutionEngineLimits::default(), None).map_err(
                 |_| Error::native_contract("`data` parameter should be an array of 2 elements"),
-            )?;
-
-        if matches!(item, StackItem::ByteString(_) | StackItem::Buffer(_)) {
-            let nested_bytes = item.as_bytes().map_err(|_| {
-                Error::native_contract(
-                    "Invalid deposit metadata: cannot convert to bytes".to_string(),
-                )
-            })?;
-            item = BinarySerializer::deserialize(
-                &nested_bytes,
-                &ExecutionEngineLimits::default(),
-                None,
-            )
-            .map_err(|_| {
-                Error::native_contract(
-                    "`data` parameter should be an array of 2 elements".to_string(),
-                )
-            })?;
-        }
-
-        let StackItem::Array(array) = item else {
-            return Err(Error::native_contract(
-                "`data` parameter should be an array of 2 elements".to_string(),
-            ));
+            )?
         };
 
-        if array.len() != 2 {
+        let items = match item {
+            StackItem::Array(array) => array.items(),
+            StackItem::Struct(struct_item) => struct_item.items(),
+            _ => {
+                return Err(Error::native_contract(
+                    "`data` parameter should be an array of 2 elements".to_string(),
+                ));
+            }
+        };
+
+        if items.len() != 2 {
             return Err(Error::native_contract(
                 "`data` parameter should be an array of 2 elements".to_string(),
             ));
         }
 
-        let items = array.items();
         let owner = if items[0].is_null() {
             *default_owner
         } else {
             let bytes = items[0].as_bytes().map_err(|_| {
                 Error::native_contract("Invalid deposit owner: cannot convert to bytes".to_string())
             })?;
-            if bytes.len() != UInt160::LENGTH {
+            let valid_len = if allow_long_address {
+                bytes.len() >= UInt160::LENGTH
+            } else {
+                bytes.len() == UInt160::LENGTH
+            };
+            if !valid_len {
                 return Err(Error::native_contract(
                     "Deposit owner must be 20 bytes".to_string(),
                 ));
             }
-            UInt160::from_bytes(&bytes)
+            UInt160::from_bytes(&bytes[..UInt160::LENGTH])
                 .map_err(|_| Error::native_contract("Invalid deposit recipient"))?
         };
 
@@ -252,15 +251,11 @@ impl Notary {
         existed: bool,
         deposit: &Deposit,
     ) {
-        if deposit.amount.is_zero() {
-            snapshot.delete(&key);
+        let data = StorageItem::from_bytes(serialize_deposit(deposit));
+        if existed {
+            snapshot.update(key, data);
         } else {
-            let data = StorageItem::from_bytes(serialize_deposit(deposit));
-            if existed {
-                snapshot.update(key, data);
-            } else {
-                snapshot.add(key, data);
-            }
+            snapshot.add(key, data);
         }
     }
 
@@ -299,7 +294,13 @@ impl Notary {
         let current_height = ledger
             .current_index(snapshot.as_ref())
             .unwrap_or_else(|_| NativeHelpers::current_index(engine.chain_queries().as_deref()));
-        let (deposit_owner, mut till) = Self::parse_deposit_metadata(args.get(2), &from)?;
+        let allow_long_address = !engine.is_hardfork_enabled(Hardfork::HfHuyao);
+        let (deposit_owner, mut till) = Self::parse_deposit_metadata(
+            engine.native_any_arg(2),
+            args.get(2),
+            &from,
+            allow_long_address,
+        )?;
 
         let tx_sender = engine
             .script_container()
@@ -308,6 +309,8 @@ impl Notary {
             .ok_or_else(|| Error::native_contract("onNEP17Payment requires transaction context"))?;
         let allowed_change_till = tx_sender == deposit_owner;
 
+        // C# Notary.OnNEP17Payment validates `till < currentHeight + 2` BEFORE loading deposit
+        // or applying the `!allowedChangeTill` default override.
         if till < current_height.saturating_add(MIN_DEPOSIT_LEAD) {
             return Err(Error::native_contract(format!(
                 "`till` shouldn't be less than the chain's height {} + 1",
@@ -385,23 +388,22 @@ impl Notary {
         }
 
         let snapshot = engine.snapshot_cache();
-        let key = Self::deposit_key(&account);
-
-        let Some(item) = snapshot.as_ref().try_get(&key) else {
-            return Ok(vec![0]);
-        };
-        let current_deposit = deserialize_deposit(&item.value_bytes())?;
-
-        // Can only extend, not reduce lock period
-        if till <= current_deposit.till {
-            return Ok(vec![0]);
-        }
-
         let ledger = LedgerContract::new();
         let current_height = ledger
             .current_index(snapshot.as_ref())
             .unwrap_or_else(|_| NativeHelpers::current_index(engine.chain_queries().as_deref()));
         if till < current_height.saturating_add(MIN_DEPOSIT_LEAD) {
+            return Ok(vec![0]);
+        }
+
+        let key = Self::deposit_key(&account);
+        let Some(item) = snapshot.as_ref().try_get(&key) else {
+            return Ok(vec![0]);
+        };
+        let current_deposit = deserialize_deposit(&item.value_bytes())?;
+
+        // Can only extend or keep existing lock height; cannot reduce (`till < deposit.till`).
+        if till < current_deposit.till {
             return Ok(vec![0]);
         }
 
@@ -421,7 +423,14 @@ impl Notary {
 
         let from = UInt160::from_bytes(&args[0])
             .map_err(|_| Error::native_contract("Invalid from address"))?;
-        let to = if args[1].is_empty() {
+        let null_mask = engine
+            .get_state::<neo_smart_contract::application_engine_contract::NativeArgNullMask>()
+            .map(|mask| mask.0);
+        let to_is_null = null_mask.map_or_else(
+            || args[1].is_empty() || args[1] == [0x00],
+            |mask| (mask & (1 << 1)) != 0,
+        );
+        let to = if to_is_null {
             from
         } else {
             UInt160::from_bytes(&args[1])
@@ -453,47 +462,49 @@ impl Notary {
         // Delete deposit
         snapshot.delete(&key);
 
-        // Perform GAS transfer from Notary contract hash to destination
+        // Invoke GAS.transfer via CallFromNativeContractAsync parity (C# Notary.cs:246),
+        // billing full GAS.transfer native/VM fees and routing through caller context.
         let contract_hash = self.hash();
-        let mut transfer_args = Vec::with_capacity(3);
-        transfer_args.push(contract_hash.to_bytes().clone());
-        transfer_args.push(to.to_bytes().clone());
-        let mut amount_bytes = deposit.amount.to_signed_bytes_le();
-        if amount_bytes.is_empty() {
-            amount_bytes.push(0);
-        }
-        transfer_args.push(amount_bytes);
-        // NEP-17 transfer requires a data argument; pass null.
-        transfer_args.push(Vec::new());
-
-        // Temporarily mark the current native caller so GAS transfer authorizes Notary
-        let state_arc = engine.current_execution_state().map_err(|err| {
-            Error::native_contract(format!(
-                "Failed to access execution state for withdraw: {err}"
-            ))
-        })?;
-        let (prev_native_caller, prev_flags) = {
-            let mut state = state_arc.lock();
-            let previous_caller = state.native_calling_script_hash;
-            let previous_flags = state.call_flags;
-            state.native_calling_script_hash = Some(contract_hash);
-            state.call_flags = CallFlags::ALL;
-            (previous_caller, previous_flags)
+        let gas_hash = GasToken::new().hash();
+        let transferred = if engine.invocation_stack().is_empty() {
+            GasToken::new().transfer_internal(
+                engine,
+                &contract_hash,
+                &to,
+                &deposit.amount,
+                StackItem::null(),
+                true,
+            )?
+        } else {
+            let transfer_args = vec![
+                StackItem::from_byte_string(contract_hash.to_bytes()),
+                StackItem::from_byte_string(to.to_bytes()),
+                StackItem::from_int(deposit.amount.clone()),
+                StackItem::null(),
+            ];
+            let original_depth = engine.invocation_stack().len();
+            engine.call_from_native_contract_dynamic(
+                &contract_hash,
+                &gas_hash,
+                "transfer",
+                true,
+                transfer_args,
+            )?;
+            if engine.execute_until_invocation_stack_depth(original_depth) == neo_vm::VmState::FAULT
+            {
+                let message = engine
+                    .fault_exception()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "VM execution faulted during GAS.transfer".to_string());
+                return Err(Error::invalid_operation(message));
+            }
+            engine
+                .pop()
+                .map_err(Error::invalid_operation)?
+                .as_bool()
+                .map_err(|e| Error::invalid_operation(e.to_string()))?
         };
-        engine.refresh_context_tracking()?;
-
-        let call_result =
-            engine.call_native_contract(GasToken::new().hash(), "transfer", &transfer_args);
-
-        {
-            let mut state = state_arc.lock();
-            state.native_calling_script_hash = prev_native_caller;
-            state.call_flags = prev_flags;
-        }
-        engine.refresh_context_tracking()?;
-
-        let transfer_result = call_result?;
-        if transfer_result.first().copied() != Some(1) {
+        if !transferred {
             return Err(Error::native_contract(format!(
                 "Transfer to {to} has failed"
             )));
@@ -664,131 +675,5 @@ impl Notary {
             Role::P2PNotary,
             current_height + 1,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use neo_cryptography::signature::{ECC, ECDsa};
-    use neo_cryptography::{ECCurve, ECPoint};
-    use neo_primitives::trigger_type::TriggerType;
-    use neo_primitives::{UInt256, Verifiable};
-    use neo_protocol::ProtocolSettings;
-    use neo_protocol::payloads::{
-        Conflicts, NotaryAssisted, Signer, TransactionAttribute, Witness,
-    };
-    use neo_vm::StackValue;
-
-    #[test]
-    fn notary_creation() {
-        let notary = Notary::new();
-        assert_eq!(notary.id(), Notary::ID);
-        assert_eq!(notary.name(), "Notary");
-    }
-
-    /// Writes a P2PNotary designation valid from index 1 into the snapshot.
-    fn designate_notary(snapshot: &PersistenceDataCache, point: &ECPoint) {
-        let role_management = RoleManagement::new();
-        let value = StackValue::Array(vec![StackValue::ByteString(point.as_bytes().to_vec())]);
-        let serialized =
-            BinarySerializer::serialize_stack_value(&value, &ExecutionEngineLimits::default())
-                .expect("serialize public keys");
-        let mut suffix = vec![Role::P2PNotary as u8];
-        suffix.extend_from_slice(&1u32.to_be_bytes());
-        snapshot.add(
-            StorageKey::new(role_management.id(), suffix),
-            StorageItem::from_bytes(serialized),
-        );
-    }
-
-    /// Builds a NotaryRequest fallback transaction: payer first (the sender),
-    /// notary contract second with `NONE` scope.
-    fn notary_request_tx(notary_hash: UInt160, with_conflicts: bool) -> Transaction {
-        let mut attributes = vec![TransactionAttribute::NotaryAssisted(NotaryAssisted::new(1))];
-        if with_conflicts {
-            attributes.push(TransactionAttribute::Conflicts(Conflicts::new(
-                UInt256::zero(),
-            )));
-        }
-
-        let mut tx = Transaction::new();
-        tx.set_attributes(attributes);
-        tx.set_signers(vec![
-            Signer::new(UInt160::zero(), WitnessScope::GLOBAL),
-            Signer::new(notary_hash, WitnessScope::NONE),
-        ]);
-        tx.set_witnesses(vec![Witness::empty(), Witness::empty()]);
-        tx.set_script(vec![0x61]); // RET
-        tx
-    }
-
-    fn notary_verify_engine(
-        tx: Transaction,
-        snapshot: Arc<PersistenceDataCache>,
-    ) -> ApplicationEngine {
-        let container: Arc<dyn Verifiable> = Arc::new(tx);
-        ApplicationEngine::new(
-            TriggerType::Application,
-            Some(container),
-            snapshot,
-            None,
-            ProtocolSettings::default(),
-            400_000_000,
-            None,
-            crate::native::composition::default_native_services(),
-        )
-        .expect("engine")
-    }
-
-    #[test]
-    fn verify_accepts_valid_notary_signature_without_conflicts() {
-        let notary = Notary::new();
-        let private_key: [u8; 32] = [0x2a; 32];
-        let point = ECC::generate_public_key(&private_key, ECCurve::Secp256r1).expect("public key");
-
-        let tx = notary_request_tx(notary.hash(), false);
-        let sign_data = neo_protocol::get_sign_data_vec(&tx, ProtocolSettings::default().network)
-            .expect("sign data");
-        let signature =
-            ECDsa::sign(&sign_data, &private_key, ECCurve::Secp256r1).expect("signature");
-        assert!(Crypto::verify_signature_bytes(
-            &sign_data,
-            &signature,
-            point.as_bytes()
-        ));
-
-        let snapshot = Arc::new(PersistenceDataCache::new(false));
-        designate_notary(&snapshot, &point);
-        let mut engine = notary_verify_engine(tx, snapshot);
-
-        let result = notary
-            .verify(&mut engine, &[signature.to_vec()])
-            .expect("verify");
-        assert_eq!(result, vec![1]);
-    }
-
-    #[test]
-    fn verify_rejects_conflicts_attribute_on_payer_signed_transactions() {
-        // C# v3.11.2: Main transaction of NotaryRequest is not allowed to have
-        // Conflicts attribute — even with a valid designated-notary signature.
-        let notary = Notary::new();
-        let private_key: [u8; 32] = [0x2a; 32];
-        let point = ECC::generate_public_key(&private_key, ECCurve::Secp256r1).expect("public key");
-
-        let tx = notary_request_tx(notary.hash(), true);
-        let sign_data = neo_protocol::get_sign_data_vec(&tx, ProtocolSettings::default().network)
-            .expect("sign data");
-        let signature =
-            ECDsa::sign(&sign_data, &private_key, ECCurve::Secp256r1).expect("signature");
-
-        let snapshot = Arc::new(PersistenceDataCache::new(false));
-        designate_notary(&snapshot, &point);
-        let mut engine = notary_verify_engine(tx, snapshot);
-
-        let result = notary
-            .verify(&mut engine, &[signature.to_vec()])
-            .expect("verify");
-        assert_eq!(result, vec![0]);
     }
 }

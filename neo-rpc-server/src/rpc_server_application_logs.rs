@@ -1,6 +1,7 @@
 //! `ApplicationLogs` RPC endpoints (`ApplicationLogs` plugin).
 
 use crate::application_logs::ApplicationLogsService;
+use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{expect_hex_hash_param, internal_error, invalid_params};
 use crate::rpc_server::{RpcHandler, RpcServer};
@@ -8,9 +9,12 @@ use neo_primitives::TriggerType;
 use serde_json::Value;
 use std::str::FromStr;
 
+/// RPC handler provider for `ApplicationLogs` queries (`getapplicationlog`).
+#[derive(Debug)]
 pub struct RpcServerApplicationLogs;
 
 impl RpcServerApplicationLogs {
+    /// Registers the `ApplicationLogs` RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "getapplicationlog" => Self::get_application_log,
@@ -22,7 +26,12 @@ impl RpcServerApplicationLogs {
         let trigger_filter = match params.get(1) {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v.trim().is_empty() => None,
-            Some(Value::String(v)) => Some(v.trim().to_string()),
+            Some(Value::String(v)) => {
+                let trimmed = v.trim();
+                TriggerType::from_str(trimmed)
+                    .map_err(|_| invalid_params("Invalid trigger type"))?;
+                Some(trimmed.to_string())
+            }
             _ => {
                 return Err(invalid_params(
                     "getapplicationlog expects string parameter 2",
@@ -34,7 +43,11 @@ impl RpcServerApplicationLogs {
             .system()
             .get_service::<ApplicationLogsService>()
             .map_err(|e| internal_error(e.to_string()))?
-            .ok_or_else(|| internal_error("ApplicationLogs service not available"))?;
+            .ok_or_else(|| {
+                RpcException::from(
+                    RpcError::method_not_found().with_data("ApplicationLogs service not available"),
+                )
+            })?;
 
         let mut raw = service
             .get_block_log(&hash)
@@ -42,7 +55,6 @@ impl RpcServerApplicationLogs {
             .ok_or_else(|| invalid_params("Unknown transaction/blockhash"))?;
 
         if let Some(filter) = trigger_filter
-            && TriggerType::from_str(&filter).is_ok()
             && let Value::Object(obj) = &mut raw
             && let Some(Value::Array(executions)) = obj.get_mut("executions")
         {
@@ -53,5 +65,37 @@ impl RpcServerApplicationLogs {
             });
         }
         Ok(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{find_handler, test_system};
+    use neo_primitives::UInt256;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_application_log_rejects_invalid_trigger_type() {
+        let server = RpcServer::new(test_system(), Default::default());
+        let handlers = RpcServerApplicationLogs::register_handlers();
+        let handler = find_handler(&handlers, "getapplicationlog");
+
+        let params = [
+            Value::String(UInt256::zero().to_string()),
+            Value::String("NotATrigger".to_string()),
+        ];
+        let err = (handler.callback())(&server, &params).expect_err("invalid triggerType");
+        assert_eq!(err.code(), -32602);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_application_log_without_service_returns_method_not_found() {
+        let server = RpcServer::new(test_system(), Default::default());
+        let handlers = RpcServerApplicationLogs::register_handlers();
+        let handler = find_handler(&handlers, "getapplicationlog");
+
+        let params = [Value::String(UInt256::zero().to_string())];
+        let err = (handler.callback())(&server, &params).expect_err("service unavailable");
+        assert_eq!(err.code(), -32601);
     }
 }

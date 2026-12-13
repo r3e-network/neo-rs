@@ -3,7 +3,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-async fn read_one_framed_frame(chunks: &[&[u8]]) -> Result<Vec<u8>, NetworkError> {
+async fn read_one_framed_frame(chunks: &[&[u8]]) -> Result<Bytes, NetworkError> {
     let (reader, mut writer) = tokio::io::duplex(64);
     let chunks = chunks
         .iter()
@@ -212,7 +212,7 @@ fn default_codec_uses_message_payload_limit() {
 
     let mut at_limit = BytesMut::from(frame_header(PAYLOAD_MAX_SIZE as u64).as_slice());
     let original = at_limit.clone();
-    let result: NetworkResult<Option<Vec<u8>>> = codec.decode(&mut at_limit);
+    let result: NetworkResult<Option<Bytes>> = codec.decode(&mut at_limit);
     assert!(
         result
             .expect("maximum payload header is accepted")
@@ -269,12 +269,12 @@ fn preserves_every_partial_header_var_int_and_payload_prefix() {
             input.extend_from_slice(&[0x00, 0x01, 0x00]);
             assert_eq!(
                 codec.decode(&mut input).expect("complete decode"),
-                Some(vec![0x01, 0x2C, 0x03, 0xAA, 0xBB, 0xCC])
+                Some(Bytes::from_static(&[0x01, 0x2C, 0x03, 0xAA, 0xBB, 0xCC]))
             );
             assert_eq!(&input[..], &[0x00, 0x01, 0x00]);
             assert_eq!(
                 codec.decode(&mut input).expect("next decode"),
-                Some(vec![0x00, 0x01, 0x00])
+                Some(Bytes::from_static(&[0x00, 0x01, 0x00]))
             );
             assert!(input.is_empty());
         }
@@ -322,4 +322,31 @@ async fn framed_read_rejects_truncated_header_var_int_and_payload_at_eof() {
         let result = framed.next().await.expect("truncated frame yields error");
         assert!(matches!(result, Err(NetworkError::ConnectionError(_))));
     }
+}
+
+#[test]
+fn rejects_oversized_ping_before_buffering_payload() {
+    use super::super::MessageCommand;
+
+    let mut codec = NeoMessageCodec::default();
+    let mut raw = vec![0x00, MessageCommand::Ping.to_byte()];
+    neo_codec::var_int::write_var_int(65, &mut raw);
+    let mut input = BytesMut::from(raw.as_slice());
+
+    let result = codec.decode(&mut input);
+    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
+}
+
+#[test]
+fn rejects_oversized_transaction_before_buffering_payload() {
+    use super::super::MessageCommand;
+    use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+
+    let mut codec = NeoMessageCodec::default();
+    let mut raw = vec![0x00, MessageCommand::Transaction.to_byte()];
+    neo_codec::var_int::write_var_int((MAX_TRANSACTION_SIZE + 1) as u64, &mut raw);
+    let mut input = BytesMut::from(raw.as_slice());
+
+    let result = codec.decode(&mut input);
+    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
 }

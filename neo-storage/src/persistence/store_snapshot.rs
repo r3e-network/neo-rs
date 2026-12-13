@@ -1,6 +1,6 @@
 use super::{
-    commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric, store::Store,
-    write_store::WriteStore,
+    commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric,
+    seek_direction::SeekDirection, store::Store, write_store::WriteStore,
 };
 use crate::error::StorageError;
 use std::sync::Arc;
@@ -12,8 +12,57 @@ pub type SnapshotCommitResult = Result<(), StorageError>;
 pub trait StoreSnapshot:
     ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync
 {
+    /// Reads the value associated with raw serialized key bytes without
+    /// requiring callers to allocate an owned `Vec<u8>`.
+    fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.try_get(&key.to_vec())
+    }
+
+    /// Reads a batch of raw serialized keys in caller order, returning `None` for
+    /// missing keys.
+    fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        keys.iter().map(|key| self.try_get_bytes(key)).collect()
+    }
+
     /// Get the underlying store
     fn store(&self) -> Arc<dyn Store>;
+
+    /// Scans at most `limit` raw entries inside `key_prefix`, starting strictly
+    /// after (forward) or before (backward) `start`.
+    fn seek_limited_bytes(
+        &self,
+        key_prefix: Option<&[u8]>,
+        start: Option<&[u8]>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let prefix_owned = key_prefix.map(<[u8]>::to_vec);
+        let mut entries = Vec::with_capacity(limit.min(64));
+        for (key, value) in self.find(prefix_owned.as_ref(), direction) {
+            if let Some(prefix) = key_prefix
+                && !key.starts_with(prefix)
+            {
+                break;
+            }
+            if let Some(cursor) = start {
+                let inside = match direction {
+                    SeekDirection::Forward => key.as_slice() > cursor,
+                    SeekDirection::Backward => key.as_slice() < cursor,
+                };
+                if !inside {
+                    continue;
+                }
+            }
+            entries.push((key, value));
+            if entries.len() == limit {
+                break;
+            }
+        }
+        entries
+    }
 
     /// Commits all changes in the snapshot to the database.
     ///

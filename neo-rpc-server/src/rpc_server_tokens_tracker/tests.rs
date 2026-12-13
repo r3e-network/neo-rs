@@ -4,9 +4,9 @@ use crate::tokens_tracker::{
     Nep11Tracker, Nep11TransferKey, Nep17Tracker, Nep17TransferKey, TokenBalance, TokenTransfer,
     TokensTrackerService, TokensTrackerSettings, find_prefix, find_range,
 };
+use neo_codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
-use neo_codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_native_contracts::NativeContract;
 use neo_native_contracts::native::GasToken;
 use neo_native_contracts::native::contract_management::ContractManagement;
@@ -488,6 +488,44 @@ async fn get_nep11_properties_returns_expected_fields() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn get_nep11_properties_returns_empty_object_on_contract_fault() {
+    let system = test_system();
+    let store = create_tracker_store();
+    attach_tokens_tracker(&system, store, vec!["NEP-11".to_string()], true);
+
+    let mut script = ScriptBuilder::new();
+    script.emit_opcode(OpCode::DROP);
+    script.emit_opcode(OpCode::ABORT);
+    let nef = NefFile::new("nep11-fault-props".to_string(), script.to_array());
+    let mut manifest = ContractManifest::new("Nep11FaultProps".to_string());
+    manifest.supported_standards.push("NEP-11".to_string());
+    let parameter =
+        ContractParameterDefinition::new("tokenId".to_string(), ContractParameterType::ByteArray)
+            .expect("parameter");
+    let method = ContractMethodDescriptor::new(
+        "properties".to_string(),
+        vec![parameter],
+        ContractParameterType::Map,
+        0,
+        true,
+    )
+    .expect("method");
+    manifest.abi = ContractAbi::new(vec![method], Vec::new());
+    let hash = ContractState::calculate_hash(&UInt160::zero(), nef.checksum, &manifest.name);
+    let contract = ContractState::new(10, hash, nef, manifest);
+    persist_contract(&system, &contract);
+
+    let server = RpcServer::new(system, RpcServerConfig::default());
+    let handlers = RpcServerTokensTracker::register_handlers();
+    let handler = find_handler(&handlers, "getnep11properties");
+
+    let address = WalletHelper::to_address(&hash, server.system().settings().address_version);
+    let params = [Value::String(address), Value::String("0102".to_string())];
+    let result = (handler.callback())(&server, &params).expect("fault returns empty object");
+    assert_eq!(result, json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn get_nep17_transfers_orders_by_timestamp_descending() {
     let system = test_system();
     let store = create_tracker_store();
@@ -615,4 +653,120 @@ async fn get_nep17_balances_requires_enabled_tracker() {
     let err = (handler.callback())(&server, &params).expect_err("method not found");
     let rpc_error: RpcError = err.into();
     assert_eq!(rpc_error.code(), RpcError::method_not_found().code());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_nep17_transfers_treats_zero_timestamps_as_default_window() {
+    let system = test_system();
+    let store = create_tracker_store();
+    attach_tokens_tracker(&system, store.clone(), vec!["NEP-17".to_string()], true);
+
+    let gas_token = GasToken::new();
+    let asset = gas_token.hash();
+    let contract = gas_token
+        .contract_state(system.settings(), 0)
+        .expect("gas contract");
+    persist_contract(&system, &contract);
+
+    let user = UInt160::from_bytes(&[9u8; 20]).expect("user hash");
+    let other = UInt160::from_bytes(&[10u8; 20]).expect("other hash");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+    let recent_ts = now_ms - 1_000;
+
+    let (_, sent_prefix, _) = Nep17Tracker::rpc_prefixes();
+    write_tracker_entry(
+        &store,
+        sent_prefix,
+        &Nep17TransferKey::new(user, recent_ts, asset, 0),
+        &TokenTransfer {
+            user_script_hash: other,
+            block_index: 1,
+            tx_hash: UInt256::from_bytes(&[11u8; 32]).expect("tx"),
+            amount: BigInt::from(42),
+        },
+    );
+
+    let server = RpcServer::new(system, RpcServerConfig::default());
+    let handlers = RpcServerTokensTracker::register_handlers();
+    let handler = find_handler(&handlers, "getnep17transfers");
+    let address = WalletHelper::to_address(&user, server.system().settings().address_version);
+
+    // Both startTime=0 and endTime=0 must default to the 7-day window ending now.
+    let params = [Value::String(address), json!(0), json!(0)];
+    let result = (handler.callback())(&server, &params).expect("transfers with 0 timestamps");
+    let sent = result
+        .get("sent")
+        .and_then(Value::as_array)
+        .expect("sent array");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].get("amount").and_then(Value::as_str), Some("42"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_asset_metadata_does_not_forge_calling_script_hash_as_asset() {
+    use neo_smart_contract::manifest::{
+        ContractPermission, ContractPermissionDescriptor, WildCardContainer,
+    };
+
+    let system = test_system();
+
+    // Deploy a contract whose `decimals()` returns `CallingScriptHash == GetExecutingScriptHash` (99 or 8),
+    // and `symbol()` returns "REAL". If RPC passes `Some(asset)` to `load_script`,
+    // CallingScriptHash == ExecutingScriptHash (forged)! When RPC passes `None`, they differ.
+    let mut sb = ScriptBuilder::new();
+    // offset 0: decimals() -> push (Calling == Executing ? 99 : 8); RET
+    sb.emit_syscall("System.Runtime.GetCallingScriptHash")
+        .unwrap();
+    sb.emit_syscall("System.Runtime.GetExecutingScriptHash")
+        .unwrap();
+    sb.emit_opcode(OpCode::EQUAL);
+    sb.emit_jump(OpCode::JMPIF, 4).unwrap();
+    sb.emit_push_int(8);
+    sb.emit_opcode(OpCode::RET);
+    sb.emit_push_int(99);
+    sb.emit_opcode(OpCode::RET);
+    let symbol_offset = sb.len() as i32;
+    sb.emit_push_string("REAL");
+    sb.emit_opcode(OpCode::RET);
+
+    let nef = NefFile::new("caller-check".to_string(), sb.to_array());
+    let mut manifest = ContractManifest::new("CallerCheckToken".to_string());
+    manifest.permissions = vec![ContractPermission::new(
+        ContractPermissionDescriptor::Wildcard,
+        WildCardContainer::Wildcard,
+    )];
+    manifest.abi = ContractAbi::new(
+        vec![
+            ContractMethodDescriptor::new(
+                "decimals".to_string(),
+                Vec::new(),
+                ContractParameterType::Integer,
+                0,
+                true,
+            )
+            .unwrap(),
+            ContractMethodDescriptor::new(
+                "symbol".to_string(),
+                Vec::new(),
+                ContractParameterType::String,
+                symbol_offset,
+                true,
+            )
+            .unwrap(),
+        ],
+        Vec::new(),
+    );
+    let asset = ContractState::calculate_hash(&UInt160::zero(), nef.checksum, &manifest.name);
+    let contract = ContractState::new(11, asset, nef, manifest);
+    persist_contract(&system, &contract);
+
+    let read_cache = system.store_cache();
+    let (symbol, decimals) =
+        super::helpers::query_asset_metadata(read_cache.data_cache(), system.settings(), &asset)
+            .expect("metadata queried");
+    assert_eq!(symbol, "REAL");
+    assert_eq!(decimals, 8, "CallingScriptHash must not be forged as asset");
 }

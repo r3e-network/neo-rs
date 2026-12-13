@@ -13,7 +13,7 @@ use tracing::{debug, info};
 /// - Storage/RocksDBStore/ - newer versions use RocksDB
 /// - config.json - main configuration
 /// - protocol.mainnet.json / protocol.testnet.json - protocol settings
-pub async fn migrate(config: &MigrationConfig) -> Result<MigrationResult> {
+pub(crate) async fn migrate(config: &MigrationConfig) -> Result<MigrationResult> {
     info!("Migrating from neo-cli at {}", config.source_dir.display());
 
     // Step 1: Parse protocol configuration

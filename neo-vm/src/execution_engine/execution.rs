@@ -6,7 +6,75 @@ use super::{ExecutionEngine, RunStats, VMState, VmError, VmResult};
 use crate::Instruction;
 use tracing::instrument;
 
+type CachedInstructionTable = std::sync::Arc<Vec<Option<std::sync::Arc<Instruction>>>>;
+
 impl ExecutionEngine {
+    #[inline]
+    fn execute_cached_step(
+        &mut self,
+        active_table: &mut Option<CachedInstructionTable>,
+    ) -> VmResult<()> {
+        let Some(context) = self.invocation_stack.last() else {
+            self.set_state(VMState::HALT);
+            return Ok(());
+        };
+        let context_index = self.invocation_stack.len() - 1;
+        let ip = context.instruction_pointer();
+        let script = context.script();
+
+        if ip >= script.len() {
+            self.is_jumping = false;
+            return self.execute_instruction(&Instruction::ret(), None, None);
+        }
+
+        if let Some(table) = script.eager_instruction_table() {
+            if active_table
+                .as_ref()
+                .is_none_or(|cached| !std::sync::Arc::ptr_eq(cached, table))
+            {
+                *active_table = Some(std::sync::Arc::clone(table));
+            }
+
+            let max_instructions = self.limits.max_instructions;
+            if self.instructions_executed >= max_instructions {
+                return Err(VmError::instruction_limit_exceeded(
+                    self.instructions_executed,
+                    max_instructions,
+                ));
+            }
+            if let Some(instruction) = active_table
+                .as_deref()
+                .and_then(|tbl| tbl.get(ip))
+                .and_then(Option::as_deref)
+            {
+                self.instructions_executed += 1;
+                self.is_jumping = false;
+                return self.execute_instruction(
+                    instruction,
+                    Some(instruction),
+                    Some(context_index),
+                );
+            }
+
+            if !script.is_strict() {
+                let instruction = Instruction::parse(script.as_bytes(), ip)?;
+                self.instructions_executed += 1;
+                self.is_jumping = false;
+                return self.execute_instruction(
+                    &instruction,
+                    Some(&instruction),
+                    Some(context_index),
+                );
+            }
+
+            return Err(VmError::invalid_operation_msg(format!(
+                "Position {ip} is not an instruction boundary"
+            )));
+        }
+
+        self.execute_next()
+    }
+
     /// Starts execution of the VM.
     #[instrument(name = "vm_execute", skip(self), fields(initial_state = ?self.state))]
     pub fn execute(&mut self) -> VMState {
@@ -14,9 +82,18 @@ impl ExecutionEngine {
             self.set_state(VMState::NONE);
         }
 
+        // Cache the current context's eager instruction table in a local binding
+        // so steady-state execution borrows `&Instruction` with zero per-step
+        // `Arc::clone`/`Arc::drop`, refreshing only on context switches.
+        let mut active_table: Option<CachedInstructionTable> = None;
+
         // Execute until HALT or FAULT
         while self.state != VMState::HALT && self.state != VMState::FAULT {
-            if let Err(err) = self.execute_next() {
+            if self.invocation_stack.is_empty() {
+                self.set_state(VMState::HALT);
+                break;
+            }
+            if let Err(err) = self.execute_cached_step(&mut active_table) {
                 self.on_fault(err);
             }
         }
@@ -27,6 +104,24 @@ impl ExecutionEngine {
             gas_consumed = self.gas_consumed,
             "VM execution completed"
         );
+
+        self.state
+    }
+
+    /// Executes instructions using the cached instruction table until `HALT`, `FAULT`,
+    /// or `invocation_stack().len() <= target_depth`.
+    pub fn execute_until_invocation_stack_depth(&mut self, target_depth: usize) -> VMState {
+        let mut active_table: Option<CachedInstructionTable> = None;
+
+        while self.state != VMState::HALT
+            && self.state != VMState::FAULT
+            && self.invocation_stack.len() > target_depth
+        {
+            if let Err(err) = self.execute_cached_step(&mut active_table) {
+                self.on_fault(err);
+                return VMState::FAULT;
+            }
+        }
 
         self.state
     }
@@ -203,7 +298,9 @@ impl ExecutionEngine {
         self.reference_counter
             .post_execute_instruction(self.limits.max_stack_size)?;
 
-        if let Some(host) = self.interop_host {
+        if self.host_needs_post_execute
+            && let Some(host) = self.interop_host
+        {
             host.post_execute_instruction(self, instruction, run_stats)?;
         }
 

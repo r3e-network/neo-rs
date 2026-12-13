@@ -86,8 +86,8 @@ pub fn get_proof(
     script_hash: &UInt160,
     key: &[u8],
 ) -> Result<Vec<u8>, StateProofError> {
-    let storage_key = resolve_storage_key(store_cache, root_hash, script_hash, key)?;
     let mut trie = open_trie(store_cache, root_hash)?;
+    let storage_key = resolve_storage_key_in_trie(&mut trie, script_hash, key)?;
     let nodes = trie
         .try_get_proof(&storage_key.to_array())
         .map_err(StateProofError::storage)?
@@ -95,6 +95,117 @@ pub fn get_proof(
     let nodes: Vec<Vec<u8>> = nodes.into_iter().collect();
     let proof = StateProof::new(storage_key.to_array(), nodes).map_err(StateProofError::storage)?;
     Ok(proof.encode())
+}
+
+/// Maximum number of key/value pairs returned by a single [`find_states`] query.
+pub const MAX_FIND_STATES_RESULTS: usize = 100;
+
+/// Paginated prefix-scan result returned by [`find_states`] (mirrors C# `FoundStates`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundStates {
+    /// Matching storage `(key, value)` pairs with the 4-byte contract id prefix stripped.
+    pub results: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Encoded [`StateProof`] for the first result when `results` is non-empty.
+    pub first_proof: Option<Vec<u8>>,
+    /// Encoded [`StateProof`] for the last result when `results.len() > 1`.
+    pub last_proof: Option<Vec<u8>>,
+    /// Whether additional entries existed beyond the requested page limit.
+    pub truncated: bool,
+}
+
+/// Scans contract storage entries at `root_hash` matching `prefix`, optionally
+/// resuming strictly after `from`, returning up to `count` entries (capped at
+/// [`MAX_FIND_STATES_RESULTS`]) alongside first/last MPT state proofs.
+///
+/// # Errors
+///
+/// Returns [`StateProofError::InvalidKey`] when `prefix` or `from` exceeds the
+/// trie key limit or when non-empty `from` does not start with `prefix`,
+/// [`StateProofError::UnknownStateRoot`] when `root_hash` is absent, and
+/// [`StateProofError::UnknownContract`] when `script_hash` was not deployed at
+/// that root.
+pub fn find_states(
+    store_cache: &StoreCache,
+    root_hash: UInt256,
+    script_hash: &UInt160,
+    prefix: &[u8],
+    from: &[u8],
+    count: usize,
+) -> Result<FoundStates, StateProofError> {
+    if prefix.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES
+        || from.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES
+        || (!from.is_empty() && !from.starts_with(prefix))
+    {
+        return Err(StateProofError::InvalidKey);
+    }
+
+    let mut trie = open_trie(store_cache, root_hash)?;
+    let prefix_key = resolve_storage_key_in_trie(&mut trie, script_hash, prefix)?.to_array();
+    let contract_id_bytes: [u8; 4] = prefix_key[..4]
+        .try_into()
+        .map_err(|_| StateProofError::InvalidKey)?;
+    let contract_id = i32::from_le_bytes(contract_id_bytes);
+    let from_key = if from.is_empty() {
+        None
+    } else {
+        Some(StorageKey::new(contract_id, from.to_vec()).to_array())
+    };
+
+    let limit = count.min(MAX_FIND_STATES_RESULTS);
+    let mut entries = trie
+        .find_limited(
+            &prefix_key,
+            from_key.as_deref(),
+            Some(limit.saturating_add(1)),
+        )
+        .map_err(StateProofError::storage)?;
+    let truncated = entries.len() > limit;
+    entries.truncate(limit);
+
+    let first_proof = if let Some(first) = entries.first() {
+        let nodes = trie
+            .try_get_proof(&first.key)
+            .map_err(StateProofError::storage)?
+            .ok_or(StateProofError::UnknownStorageItem)?;
+        let proof = StateProof::new(first.key.clone(), nodes.into_iter().collect())
+            .map_err(StateProofError::storage)?;
+        Some(proof.encode())
+    } else {
+        None
+    };
+
+    let last_proof = if entries.len() > 1
+        && let Some(last) = entries.last()
+    {
+        let nodes = trie
+            .try_get_proof(&last.key)
+            .map_err(StateProofError::storage)?
+            .ok_or(StateProofError::UnknownStorageItem)?;
+        let proof = StateProof::new(last.key.clone(), nodes.into_iter().collect())
+            .map_err(StateProofError::storage)?;
+        Some(proof.encode())
+    } else {
+        None
+    };
+
+    let results = entries
+        .into_iter()
+        .map(|entry| {
+            let suffix = if entry.key.len() >= 4 {
+                entry.key[4..].to_vec()
+            } else {
+                entry.key
+            };
+            (suffix, entry.value)
+        })
+        .collect();
+
+    Ok(FoundStates {
+        results,
+        first_proof,
+        last_proof,
+        truncated,
+    })
 }
 
 /// Reads one storage value straight from the trie at `root_hash` (the payload
@@ -109,8 +220,8 @@ pub fn get_state(
     script_hash: &UInt160,
     key: &[u8],
 ) -> Result<Vec<u8>, StateProofError> {
-    let storage_key = resolve_storage_key(store_cache, root_hash, script_hash, key)?;
     let mut trie = open_trie(store_cache, root_hash)?;
+    let storage_key = resolve_storage_key_in_trie(&mut trie, script_hash, key)?;
     trie.get(&storage_key.to_array())
         .map_err(StateProofError::storage)?
         .ok_or(StateProofError::UnknownStorageItem)
@@ -150,20 +261,18 @@ fn open_trie(
     Ok(Trie::new(Arc::new(reader), Some(root_hash), true))
 }
 
-/// Resolves the contract id of `script_hash` at `root_hash` and builds the
-/// trie key of the requested storage item.
-fn resolve_storage_key(
-    store_cache: &StoreCache,
-    root_hash: UInt256,
+/// Resolves the contract id of `script_hash` inside an already-opened `trie`
+/// and builds the trie key of the requested storage item.
+fn resolve_storage_key_in_trie(
+    trie: &mut Trie<TrieNodeReader<'_>>,
     script_hash: &UInt160,
     key: &[u8],
 ) -> Result<StorageKey, StateProofError> {
-    // The little-endian contract id precedes the key inside the trie, so the
-    // suffix must leave room for it.
-    if key.len() >= neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES {
+    // The 4-byte little-endian contract id precedes the key inside the trie,
+    // so `contract_id (4) + key.len()` must fit within `MAX_PROOF_KEY_BYTES`.
+    if key.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES {
         return Err(StateProofError::InvalidKey);
     }
-    let mut trie = open_trie(store_cache, root_hash)?;
     let contract_key = StorageKey::create_with_uint160(
         ContractManagement::new().id(),
         CONTRACT_STATE_PREFIX,
@@ -400,6 +509,46 @@ mod tests {
         assert_eq!(
             StateProofError::storage(MptError::key("k")).to_string(),
             "state trie read failed: key error: k"
+        );
+    }
+
+    #[test]
+    fn find_states_paginates_and_produces_verifiable_first_and_last_proofs() {
+        let mut seed = entries();
+        for suffix in [b"\x20a".as_slice(), b"\x20b", b"\x20c", b"\x21z"] {
+            seed.push((
+                StorageKey::new(TOKEN_ID, suffix.to_vec()).to_array(),
+                vec![suffix[1]],
+            ));
+        }
+        let (cache, root) = committed_cache(seed);
+
+        let page1 = find_states(&cache, root, &token_hash(), &[0x20], &[], 2).expect("page1");
+        assert!(page1.truncated);
+        assert_eq!(page1.results.len(), 2);
+        assert_eq!(page1.results[0], (b"\x20a".to_vec(), vec![b'a']));
+        assert_eq!(page1.results[1], (b"\x20b".to_vec(), vec![b'b']));
+        let first_proof = page1.first_proof.expect("first_proof");
+        let last_proof = page1.last_proof.expect("last_proof");
+        assert_eq!(
+            verify_proof(root, &first_proof).expect("verify first"),
+            vec![b'a']
+        );
+        assert_eq!(
+            verify_proof(root, &last_proof).expect("verify last"),
+            vec![b'b']
+        );
+
+        let page2 = find_states(&cache, root, &token_hash(), &[0x20], &page1.results[1].0, 2)
+            .expect("page2");
+        assert!(!page2.truncated);
+        assert_eq!(page2.results, vec![(b"\x20c".to_vec(), vec![b'c'])]);
+        assert!(page2.first_proof.is_some());
+        assert!(page2.last_proof.is_none());
+
+        assert_eq!(
+            find_states(&cache, root, &token_hash(), &[0x20], &[0x21], 10),
+            Err(StateProofError::InvalidKey)
         );
     }
 }

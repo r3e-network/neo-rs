@@ -57,6 +57,18 @@ pub struct TransactionLoopContext<'a> {
     pub profiler: Option<&'a dyn PersistenceProfiler>,
 }
 
+impl std::fmt::Debug for TransactionLoopContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionLoopContext")
+            .field("block", &self.block)
+            .field("transaction_hashes", &self.transaction_hashes)
+            .field("detailed", &self.detailed)
+            .field("fault_capacity", &self.fault_capacity)
+            .field("has_profiler", &self.profiler.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything step 10 hands back to the pipeline.
 #[derive(Default)]
 pub struct TransactionLoopOutcome {
@@ -68,6 +80,16 @@ pub struct TransactionLoopOutcome {
     pub faults: Vec<FaultObservation>,
     /// Observations the loop had to drop because the staging buffer was full.
     pub dropped_faults: u64,
+}
+
+impl std::fmt::Debug for TransactionLoopOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionLoopOutcome")
+            .field("receipts", &self.receipts)
+            .field("faults", &self.faults)
+            .field("dropped_faults", &self.dropped_faults)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Alternative step 10 implementations, e.g. a speculative parallel scheduler.
@@ -111,7 +133,7 @@ pub fn execute_serially(
     }
 
     let mut fault_buffer = FaultObservationBuffer::for_available_capacity(context.fault_capacity);
-    let tx_overlay = Arc::new(context.base_snapshot.clone_cache());
+    let tx_overlay = Arc::new(context.base_snapshot.clone_cache_from_arc());
     for (tx, tx_hash) in block.transactions.iter().zip(context.transaction_hashes) {
         let container: Arc<dyn Verifiable> = Arc::new(tx.clone());
         let mut app = engines.open_application(
@@ -129,6 +151,9 @@ pub fn execute_serially(
             app.execute_allow_fault()
         };
         app.verify_execution()?;
+        if app.is_huyao_enabled() && matches!(vm_state, VmState::HALT | VmState::FAULT) {
+            persist_huyao_transaction_vm_state(context.base_snapshot, tx_hash, vm_state)?;
+        }
 
         if context.detailed {
             outcome.receipts.push(app.execution_receipt());
@@ -183,4 +208,20 @@ pub fn execute_serially(
     outcome.faults = fault_buffer.observations;
     outcome.dropped_faults = fault_buffer.dropped;
     Ok(outcome)
+}
+
+/// Under `HF_Huyao`, C# `Blockchain.Persist` immediately writes the executed
+/// transaction's `VMState` into `LedgerContract`'s transaction record on the outer
+/// block snapshot (`base_snapshot`), even when the transaction faulted, so later
+/// transactions in the same block observe it.
+pub fn persist_huyao_transaction_vm_state(
+    snapshot: &PersistenceDataCache,
+    tx_hash: &UInt256,
+    vm_state: VmState,
+) -> LedgerResult<()> {
+    neo_native_contracts::LedgerContract::new()
+        .update_transaction_vm_state(snapshot, tx_hash, vm_state)
+        .map_err(|err| LedgerError::Engine {
+            message: err.to_string(),
+        })
 }

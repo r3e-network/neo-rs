@@ -35,7 +35,7 @@ pub struct RpcClientBuilder {
 }
 
 impl RpcClientBuilder {
-    #[must_use]
+    /// Creates a new builder targeting `base_address`.
     pub fn new(base_address: Url) -> Self {
         Self {
             base_address,
@@ -65,26 +65,24 @@ impl RpcClientBuilder {
     }
 
     /// Overrides the protocol settings used for serialisation.
-    #[must_use]
     pub fn protocol_settings(mut self, settings: ProtocolSettings) -> Self {
         self.protocol_settings = Some(settings);
         self
     }
 
     /// Configures the HTTP client timeout.
-    #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
     /// Registers hooks for logging/metrics.
-    #[must_use]
     pub fn hooks(mut self, hooks: RpcClientHooks) -> Self {
         self.hooks = hooks;
         self
     }
 
+    /// Builds and configures an [`RpcClient`] from this builder.
     pub fn build(self) -> Result<RpcClient, RpcError> {
         let mut client_builder = Client::builder().no_proxy().timeout(self.timeout);
 
@@ -112,5 +110,20 @@ impl RpcClientBuilder {
             request_timeout: self.timeout,
             hooks: self.hooks,
         })
+    }
+}
+
+impl std::fmt::Debug for RpcClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcClientBuilder")
+            .field("base_address", &self.base_address)
+            .field(
+                "has_auth",
+                &(self.rpc_user.is_some() && self.rpc_pass.is_some()),
+            )
+            .field("protocol_settings", &self.protocol_settings)
+            .field("timeout", &self.timeout)
+            .field("hooks", &self.hooks)
+            .finish_non_exhaustive()
     }
 }

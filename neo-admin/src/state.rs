@@ -148,6 +148,30 @@ pub struct AdminActions {
     pub set_peer_ban: Option<AdminAction>,
 }
 
+impl std::fmt::Debug for AdminActions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminActions")
+            .field("create_wallet", &self.create_wallet.is_some())
+            .field("open_wallet", &self.open_wallet.is_some())
+            .field("attach_node_wallet", &self.attach_node_wallet.is_some())
+            .field(
+                "rotate_rpc_credentials",
+                &self.rotate_rpc_credentials.is_some(),
+            )
+            .field(
+                "configure_signer_service",
+                &self.configure_signer_service.is_some(),
+            )
+            .field("configure_role", &self.configure_role.is_some())
+            .field("configure_telemetry", &self.configure_telemetry.is_some())
+            .field("diagnose_ai_agent", &self.diagnose_ai_agent.is_some())
+            .field("start_backup", &self.start_backup.is_some())
+            .field("measure_storage", &self.measure_storage.is_some())
+            .field("set_peer_ban", &self.set_peer_ban.is_some())
+            .finish()
+    }
+}
+
 /// Where the console reads the profile file it edits.
 #[derive(Clone)]
 pub struct ConfigSource {
@@ -155,6 +179,15 @@ pub struct ConfigSource {
     pub path: PathBuf,
     /// Optional full-document validation applied before any write.
     pub validator: Option<ConfigValidator>,
+}
+
+impl std::fmt::Debug for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigSource")
+            .field("path", &self.path)
+            .field("has_validator", &self.validator.is_some())
+            .finish()
+    }
 }
 
 /// Everything the console needs from the embedder.
@@ -191,6 +224,24 @@ pub struct AdminSources {
     pub actions: AdminActions,
 }
 
+impl std::fmt::Debug for AdminSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSources")
+            .field("snapshot", &self.snapshot)
+            .field("config", &self.config)
+            .field("has_peers", &self.peers.is_some())
+            .field("has_logs", &self.logs.is_some())
+            .field("has_metrics", &self.metrics.is_some())
+            .field("has_roles", &self.roles.is_some())
+            .field("has_monitoring", &self.monitoring.is_some())
+            .field("has_ai_agent", &self.ai_agent.is_some())
+            .field("has_backup", &self.backup.is_some())
+            .field("has_storage", &self.storage.is_some())
+            .field("actions", &self.actions)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Shared, lock-protected snapshot the embedder updates once per second.
 #[derive(Debug, Clone)]
 pub struct NodeSnapshotStore(pub(crate) Arc<RwLock<NodeSnapshot>>);
@@ -210,10 +261,13 @@ impl NodeSnapshotStore {
         let mut snapshot = self.0.write().await;
         snapshot.block_height = dynamic.block_height;
         snapshot.header_height = dynamic.header_height;
+        snapshot.header_lag = dynamic.header_height.saturating_sub(dynamic.block_height);
         snapshot.peer_count = dynamic.peer_count;
         snapshot.mempool_verified = dynamic.mempool_verified;
         snapshot.mempool_unverified = dynamic.mempool_unverified;
-        snapshot.mempool_total = dynamic.mempool_verified + dynamic.mempool_unverified;
+        snapshot.mempool_total = dynamic
+            .mempool_verified
+            .saturating_add(dynamic.mempool_unverified);
         snapshot.is_syncing = dynamic.is_syncing;
         snapshot.fast_sync = dynamic.fast_sync;
         snapshot.peer_lag = dynamic.peer_lag;

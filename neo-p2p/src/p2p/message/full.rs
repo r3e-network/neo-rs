@@ -10,7 +10,7 @@ use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::NetworkError;
 use serde::{Deserialize, Serialize};
 
-pub use crate::message::PAYLOAD_MAX_SIZE;
+pub(super) use crate::message::PAYLOAD_MAX_SIZE;
 
 /// Minimum size in bytes for data to be considered for compression.
 const COMPRESSION_MIN_SIZE: usize = neo_codec::COMPRESSION_MIN_SIZE;
@@ -102,6 +102,40 @@ impl Message {
         }
 
         Ok(message)
+    }
+
+    /// Encodes `payload_bytes` directly into a wire frame without cloning `payload_bytes`
+    /// into both `payload_raw` and `payload_compressed`.
+    pub(crate) fn encode_wire_bytes(
+        command: MessageCommand,
+        payload_bytes: &[u8],
+        enable_compression: bool,
+    ) -> Result<Vec<u8>> {
+        if payload_bytes.len() > PAYLOAD_MAX_SIZE {
+            return Err(NetworkError::InvalidMessage(format!(
+                "Payload exceeds maximum size ({} > {PAYLOAD_MAX_SIZE})",
+                payload_bytes.len()
+            )));
+        }
+
+        let mut flags = MessageFlags::NONE;
+        let mut compressed_buf: Option<Vec<u8>> = None;
+        if enable_compression
+            && command.allows_compression()
+            && payload_bytes.len() > COMPRESSION_MIN_SIZE
+            && let Ok(compressed) = neo_codec::compress_lz4(payload_bytes)
+            && compressed.len() + COMPRESSION_THRESHOLD < payload_bytes.len()
+        {
+            flags = MessageFlags::COMPRESSED;
+            compressed_buf = Some(compressed);
+        }
+
+        let wire_payload = compressed_buf.as_deref().unwrap_or(payload_bytes);
+        let mut out = Vec::with_capacity(Self::wire_len(wire_payload.len()));
+        out.push(flags.to_byte());
+        out.push(command.to_byte());
+        neo_codec::var_int::write_var_bytes(wire_payload, &mut out);
+        Ok(out)
     }
 
     /// Reconstructs a message using on-wire payload bytes.
@@ -233,20 +267,17 @@ impl Message {
             return Ok(());
         }
 
-        // C# v3.11.3 checks the limit before a `Transaction` payload is
-        // inflated or deserialized: an oversized transaction is dropped here
-        // instead of being allocated first.
-        let max_length = if self.command == MessageCommand::Transaction {
-            neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE
-        } else {
-            PAYLOAD_MAX_SIZE
-        };
+        // C# checks the limit before inflating or deserializing: bound both
+        // Transaction and small control/handshake commands so compressed frames
+        // cannot trigger oversized allocations.
+        let max_length =
+            super::super::framed_codec::command_max_uncompressed_payload_size(self.command, true);
 
         if self.is_compressed() {
             let decompressed = neo_codec::decompress_lz4(&self.payload_compressed, max_length)
                 .map_err(|err| {
-                NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
-            })?;
+                    NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
+                })?;
             self.payload_raw = decompressed;
         } else {
             if self.payload_compressed.len() > max_length {
@@ -280,7 +311,26 @@ impl Serializable for Message {
             IoError::invalid_data_with_context("Message::deserialize", "invalid command value")
         })?;
 
-        let payload_compressed = reader.read_var_bytes(PAYLOAD_MAX_SIZE)?;
+        // Bound wire-buffer allocation for `Transaction` messages before reading
+        // all bytes so an attacker cannot force a `PAYLOAD_MAX_SIZE` allocation.
+        let payload_len = usize::try_from(reader.read_var_int(PAYLOAD_MAX_SIZE as u64)?)
+            .map_err(|_| IoError::Format)?;
+        let max_tx = neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+        let max_wire_length = if command == MessageCommand::Transaction {
+            if flags.is_compressed() {
+                max_tx + (max_tx / 255) + 64
+            } else {
+                max_tx
+            }
+        } else {
+            PAYLOAD_MAX_SIZE
+        };
+        if payload_len > max_wire_length {
+            return Err(IoError::invalid_data(format!(
+                "The {command:?} payload size exceeds the maximum of {max_tx} bytes."
+            )));
+        }
+        let payload_compressed = reader.read_bytes(payload_len)?;
 
         let mut message = Self {
             flags,
@@ -391,7 +441,7 @@ mod tests {
 
         let message = Message::from_payload_with_flags(
             MessageFlags::COMPRESSED,
-            MessageCommand::Ping,
+            MessageCommand::Block,
             data.clone(),
         );
 
@@ -402,7 +452,7 @@ mod tests {
         let bytes = message.to_bytes(true).unwrap();
         let mut reader = MemoryReader::new(&bytes);
         let decoded = <Message as Serializable>::deserialize(&mut reader).unwrap();
-        assert_eq!(decoded.command, MessageCommand::Ping);
+        assert_eq!(decoded.command, MessageCommand::Block);
         assert_eq!(decoded.payload(), data.as_slice());
     }
 
@@ -463,7 +513,7 @@ mod tests {
     fn serialize_into_reuses_buffer() {
         let data = vec![0xAB; 100];
         let payload = DummyPayload { bytes: data };
-        let message = Message::create(MessageCommand::Ping, Some(&payload), false).unwrap();
+        let message = Message::create(MessageCommand::Block, Some(&payload), false).unwrap();
 
         let mut buffer = Vec::with_capacity(1024);
         let len1 = message.serialize_into(&mut buffer, false).unwrap();
@@ -479,8 +529,8 @@ mod tests {
         let mut reader2 = MemoryReader::new(&buffer[len1..]);
         let msg2 = <Message as Serializable>::deserialize(&mut reader2).unwrap();
 
-        assert_eq!(msg1.command, MessageCommand::Ping);
-        assert_eq!(msg2.command, MessageCommand::Ping);
+        assert_eq!(msg1.command, MessageCommand::Block);
+        assert_eq!(msg2.command, MessageCommand::Block);
     }
 
     /// C# v3.11.3 `OversizedTransactionPayload_IsRejectedBeforeDeserialization`.

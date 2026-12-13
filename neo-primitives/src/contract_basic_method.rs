@@ -3,6 +3,7 @@
 /// This class provides a guideline for basic methods used in the Neo blockchain, offering
 /// a generalized interaction mechanism for smart contract deployment, verification, updates, and destruction.
 /// (matches C# ContractBasicMethod)
+#[derive(Debug, Clone, Copy)]
 pub struct ContractBasicMethod;
 
 impl ContractBasicMethod {

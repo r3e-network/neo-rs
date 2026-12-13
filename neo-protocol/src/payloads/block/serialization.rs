@@ -1,7 +1,7 @@
 use super::{Block, Header, Transaction};
-use neo_cryptography::MerkleTree;
 use neo_codec::serializable::helper::{get_var_size_serializable_slice, serialize_array};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::MerkleTree;
 use std::collections::HashSet;
 
 /// Wire transaction-count cap, distinct from runtime consensus limits.

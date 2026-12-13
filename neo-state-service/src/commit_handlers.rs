@@ -17,7 +17,7 @@
 //! # Persistence layout
 //!
 //! Both trie nodes and per-block root records are stored through the shared
-//! [`StoreCache`] under the dedicated storage id [`STATE_ROOT_STORAGE_ID`]
+//! [`StoreCache`] under the dedicated storage id `STATE_ROOT_STORAGE_ID`
 //! (`i32::MIN`), which cannot collide with native contracts (small negative
 //! ids) or deployed contracts (positive ids):
 //! - root records: key `[PREFIX_STATE_ROOT] + index (u32, big-endian)`,
@@ -43,9 +43,10 @@ use neo_cryptography::mpt_trie::{
 use neo_primitives::UInt256;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache};
 use neo_storage::types::{StorageItem, StorageKey};
+use parking_lot::Mutex;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
@@ -62,8 +63,11 @@ pub(crate) use trie_stores::{TrieNodeReader, TrieNodeStore};
 /// Wall-clock substages of state-root commitment, emitted only when a sink is attached.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StateRootCommitProfile {
+    /// Elapsed time extracting contract storage changes from the block snapshot.
     pub change_extraction: Duration,
+    /// Total elapsed time updating and hashing the Merkle Patricia Trie.
     pub mpt: Duration,
+    /// Fine-grained breakdown of MPT operations.
     pub mpt_detail: MptProfileSnapshot,
 }
 
@@ -73,6 +77,7 @@ pub type StateRootProfileSink = Arc<dyn Fn(StateRootCommitProfile) + Send + Sync
 /// Error type for state service operations.
 #[derive(Debug, Clone)]
 pub struct StateServiceError {
+    /// Human-readable error message.
     pub message: String,
 }
 
@@ -85,6 +90,7 @@ impl std::fmt::Display for StateServiceError {
 impl std::error::Error for StateServiceError {}
 
 impl StateServiceError {
+    /// Creates a new [`StateServiceError`] with the provided message.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -295,4 +301,13 @@ pub struct StateServiceCommitHandlers {
     event_sink: Option<Arc<dyn Fn(ValidatedRootPersisted) + Send + Sync>>,
     /// Optional diagnostic sink shared with clones of this handler.
     profile_sink: Arc<Mutex<Option<StateRootProfileSink>>>,
+}
+
+impl std::fmt::Debug for StateServiceCommitHandlers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateServiceCommitHandlers")
+            .field("state_root_enabled", &self.state_root_enabled)
+            .field("current_root", &self.current_root_hash())
+            .finish_non_exhaustive()
+    }
 }

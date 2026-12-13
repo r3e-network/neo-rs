@@ -14,7 +14,7 @@ impl StoreTransactionPort for SystemStoreTransaction {
 
     fn commit(mut self: Box<Self>) -> Result<(), String> {
         if let Some(batch) = self.empty_block_batch {
-            return batch.commit_logical_block();
+            return batch.commit_logical_block(&self.base_snapshot);
         }
         self.transaction
             .take()

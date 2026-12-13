@@ -103,7 +103,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 # MSRV equals the rust-toolchain.toml pin; see docs/TOOLCHAIN.md.
 rust-version = "1.100"
@@ -162,41 +162,42 @@ unused_dependencies = "allow"
 [workspace.dependencies]
 # === Internal crates ===
 # Foundation layer
-neo-primitives = { path = "neo-primitives", version = "0.24.0" }
-neo-cryptography = { path = "neo-cryptography", version = "0.24.0" }
-neo-storage = { path = "neo-storage", version = "0.24.0" }
-neo-codec = { path = "neo-codec", version = "0.24.0" }
-neo-json = { path = "neo-json", version = "0.24.0" }
+neo-primitives = { path = "neo-primitives", version = "0.25.0" }
+neo-cryptography = { path = "neo-cryptography", version = "0.25.0" }
+neo-storage = { path = "neo-storage", version = "0.25.0" }
+neo-codec = { path = "neo-codec", version = "0.25.0" }
+neo-json = { path = "neo-json", version = "0.25.0" }
 
 # Core layer
-neo-vm = { path = "neo-vm", version = "0.24.0" }
-neo-protocol = { path = "neo-protocol", version = "0.24.0" }
-neo-rpc = { path = "neo-rpc", version = "0.24.0" }
-neo-native-contracts = { path = "neo-native-contracts", version = "0.24.0" }
+neo-vm = { path = "neo-vm", version = "0.25.0" }
+neo-protocol = { path = "neo-protocol", version = "0.25.0" }
+neo-rpc = { path = "neo-rpc", version = "0.25.0" }
+neo-native-contracts = { path = "neo-native-contracts", version = "0.25.0" }
 
 # Generic actor runtime extracted from neo-core (task 189). It has no neo-*
 # dependency, so it carries the workspace version like the core layer above.
-neo-actors = { path = "neo-actors", version = "0.24.0" }
+neo-actors = { path = "neo-actors", version = "0.25.0" }
 
 # Application layer crates (task 89).
-neo-ledger = { path = "neo-ledger", version = "0.24.0" }
-neo-smart-contract = { path = "neo-smart-contract", version = "0.24.0" }
-neo-p2p = { path = "neo-p2p", version = "0.24.0" }
-neo-mempool = { path = "neo-mempool", version = "0.24.0" }
-neo-state-service = { path = "neo-state-service", version = "0.24.0" }
-neo-system = { path = "neo-system", version = "0.24.0" }
-neo-wallets = { path = "neo-wallets", version = "0.24.0", default-features = false }
-neo-oracle = { path = "neo-oracle", version = "0.24.0" }
-neo-fs = { path = "neo-fs", version = "0.24.0" }
-neo-consensus = { path = "neo-consensus", version = "0.24.0" }
-neo-tee = { path = "neo-tee", version = "0.24.0" }
-neo-hsm = { path = "neo-hsm" }
-neo-ai-agent = { path = "neo-ai-agent", version = "0.24.0" }
-neo-probe = { path = "neo-probe", version = "0.24.0" }
-neo-admin = { path = "neo-admin", version = "0.24.0" }
-neo-light-client = { path = "neo-light-client" }
-neo-rpc-client = { path = "neo-rpc-client" }
-neo-rpc-server = { path = "neo-rpc-server" }
+neo-ledger = { path = "neo-ledger", version = "0.25.0" }
+neo-smart-contract = { path = "neo-smart-contract", version = "0.25.0" }
+neo-p2p = { path = "neo-p2p", version = "0.25.0" }
+neo-mempool = { path = "neo-mempool", version = "0.25.0" }
+neo-state-service = { path = "neo-state-service", version = "0.25.0" }
+neo-system = { path = "neo-system", version = "0.25.0" }
+neo-wallets = { path = "neo-wallets", version = "0.25.0", default-features = false }
+neo-oracle = { path = "neo-oracle", version = "0.25.0" }
+neo-fs = { path = "neo-fs", version = "0.25.0" }
+neo-consensus = { path = "neo-consensus", version = "0.25.0" }
+neo-tee = { path = "neo-tee", version = "0.25.0" }
+neo-hsm = { path = "neo-hsm", version = "0.25.0" }
+neo-ai-agent = { path = "neo-ai-agent", version = "0.25.0" }
+neo-probe = { path = "neo-probe", version = "0.25.0" }
+neo-admin = { path = "neo-admin", version = "0.25.0" }
+neo-light-client = { path = "neo-light-client", version = "0.25.0" }
+neo-rpc-client = { path = "neo-rpc-client", version = "0.25.0" }
+neo-rpc-server = { path = "neo-rpc-server", version = "0.25.0" }
+neo-validator = { path = "neo-validator", version = "0.25.0" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node
@@ -218,7 +219,7 @@ futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
 bincode = "1.3"
 toml = "0.8"
 # Comment-preserving profile edits (admin console + node wallet/signer actions).
@@ -244,6 +245,7 @@ secp256k1 = { version = "0.28", features = ["recovery", "global-context"] }
 # Key generation hands the crate its 32 seed bytes itself (rand 0.8 below),
 # so its optional `rand_core` feature is not needed.
 ed25519-dalek = "3"
+curve25519-dalek = { version = "5.1", default-features = false, features = ["precomputed-tables", "zeroize"] }
 k256 = { version = "0.14", features = ["ecdsa", "sha256"] }
 p256 = { version = "0.14", features = ["ecdsa", "sha256"] }
 # secp256r1 signature verification backend (already linked through rustls)

@@ -27,6 +27,11 @@ pub trait OracleSnapshot: Send + Sync + std::any::Any {
     /// Returns the current ledger height (block index + 1).
     fn ledger_height(&self) -> u32;
 
+    /// Returns the current persisted block index (`Ledger.CurrentIndex`).
+    fn current_index(&self) -> u32 {
+        self.ledger_height().saturating_sub(1)
+    }
+
     /// Returns the designated oracle nodes at the given height.
     ///
     /// Mirrors `RoleManagement::get_designated_by_role_at(.., Role::Oracle, ..)`;

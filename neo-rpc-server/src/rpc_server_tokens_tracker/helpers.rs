@@ -8,8 +8,8 @@ use crate::tokens_tracker::{
     Nep17TransferKey, TokenBalance, TokenTransfer, TokenTransferKey, TokensTrackerService,
     TokensTrackerSettings, find_prefix, find_range,
 };
-use neo_cryptography::Hex;
 use neo_codec::Serializable;
+use neo_cryptography::Hex;
 use neo_native_contracts::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
@@ -397,7 +397,7 @@ pub(super) fn query_asset_metadata(
         settings,
         TEST_MODE_GAS,
         &script.to_array(),
-        Some(*asset),
+        None,
     )
     .ok()?;
     if engine.state() != VMState::HALT {

@@ -1,7 +1,7 @@
 //! Canonical state-root record schema, projected for out-of-process readers.
 //!
 //! The state service persists its records in the *chain* database through the
-//! shared [`neo_storage::Store`] key space:
+//! shared [`neo_storage::persistence::Store`] key space:
 //!
 //! ```text
 //! database key = [namespace id: i32, little-endian, 4 bytes]

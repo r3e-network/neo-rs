@@ -38,6 +38,7 @@ impl TransferParams {
 }
 
 /// Strict NEP-17 transfer script parser.
+#[derive(Debug)]
 pub struct Nep17Parser;
 
 impl Nep17Parser {

@@ -99,6 +99,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
     let mut call_stack = CallStack::new();
     let mut consumed_mutations: Vec<StackValue> = Vec::with_capacity(16);
     let mut pending_error: Option<PendingException> = None;
+    let mut unwinding = false;
     let mut previous_opcode_was_callt = false;
     // Instructions that may still run before the items have to be recounted.
     let mut item_budget = 0usize;
@@ -116,7 +117,6 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
     macro_rules! enter_call {
         ($return_ip:expr) => {{
             let saved_init = slots_initialized;
-            reset_consumed_mutations(&mut consumed_mutations);
             #[cfg(target_arch = "riscv32")]
             {
                 call_stack.push_frame_refs($return_ip, &locals, &args, saved_init)?;
@@ -143,7 +143,6 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
     macro_rules! restore_frame {
         ($frame:expr) => {{
             let (return_ip, mut saved_locals, mut saved_args, saved_init) = $frame;
-            let current_mutations = core::mem::take(&mut consumed_mutations);
             propagate_active_aliases_into_saved_frame(
                 &mut saved_locals,
                 &mut saved_args,
@@ -151,11 +150,13 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 &locals,
                 &args,
                 &static_fields,
-                &current_mutations,
+                &consumed_mutations,
             )?;
             locals = saved_locals;
             args = saved_args;
-            reset_consumed_mutations(&mut consumed_mutations);
+            if call_stack.len() == 0 && !running_initializer {
+                reset_consumed_mutations(&mut consumed_mutations);
+            }
             slots_initialized = saved_init;
             return_ip
         }};
@@ -176,11 +177,53 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         }};
     }
 
-    'main_loop: loop {
-        if pending_error.is_some() {
+    macro_rules! execute_ret {
+        () => {{
+            if let Some(frame) = call_stack.pop_and_restore()? {
+                ip = restore_frame!(frame);
+                while try_frames
+                    .last_mut()
+                    .is_some_and(|frame| frame.call_depth > call_stack.len())
+                {
+                    try_frames.pop();
+                }
+                true
+            } else if running_initializer {
+                restore_initializer_method_stack(
+                    &mut method_initial_stack,
+                    retained_initializer_method_stack_len,
+                )?;
+                complete_initializer_retaining_state(
+                    host,
+                    ip,
+                    &mut method_initial_stack,
+                    &mut static_fields,
+                )?;
+                stack = core::mem::take(&mut method_initial_stack);
+                ip = initial_ip;
+                locals = Vec::with_capacity(16);
+                args = Vec::with_capacity(16);
+                slots_initialized = false;
+                try_frames = TryStack::new();
+                call_stack = CallStack::new();
+                pending_error = None;
+                unwinding = false;
+                previous_opcode_was_callt = false;
+                running_initializer = false;
+                reset_consumed_mutations(&mut consumed_mutations);
+                true
+            } else {
+                false
+            }
+        }};
+    }
+
+    loop {
+        if unwinding {
+            unwinding = false;
             item_budget = 0;
-            // Find the topmost un-caught frame
-            if let Some(frame_index) = try_frames.find_uncaught_index() {
+            // Find the topmost frame capable of handling an uncaught exception.
+            if let Some(frame_index) = try_frames.find_handler_index() {
                 let frame_call_depth = try_frames
                     .get_mut(frame_index)
                     .map_or(call_stack.len(), |frame| frame.call_depth);
@@ -189,35 +232,51 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                         restore_frame!(frame);
                     }
                 }
-                while try_frames.len > frame_index + 1 {
+                while try_frames.len() > frame_index + 1 {
                     try_frames.pop();
                 }
                 let frame = try_frames
                     .get_mut(frame_index)
                     .ok_or_else(|| "missing try frame during exception unwind".to_string())?;
-                frame.caught = true;
-                // Save frame fields into locals BEFORE any allocating operations.
-                // Under PolkaVM's bump allocator, host-call round-trips can reset the
-                // allocator offset, causing subsequent allocations to overwrite the
-                // TryFrame backing buffer.  Copying into stack locals avoids the stale read.
-                let saved_catch_ip = frame.catch_ip;
-                let saved_finally_ip = frame.finally_ip;
-                // NeoVM: error goes to catch first, then finally
-                let pending = pending_error.take().ok_or_else(|| {
-                    "missing pending exception during exception unwind".to_string()
-                })?;
-                if saved_catch_ip != 0 {
-                    stack.push(pending.into_catch_item());
-                    ip = saved_catch_ip;
-                } else if saved_finally_ip != 0 {
-                    frame.in_finally = true;
-                    ip = saved_finally_ip;
-                    // Keep pending_error for re-throw after ENDFINALLY
-                    pending_error = Some(pending);
-                } else {
-                    continue;
+                match frame.state {
+                    TryState::Try => {
+                        if let Some(raw_catch_ip) = frame.catch_ip {
+                            let catch_ip =
+                                control::resolve_branch_target(raw_catch_ip, script.len(), "TRY")?;
+                            frame.state = TryState::Catch;
+                            let pending = pending_error.take().ok_or_else(|| {
+                                "missing pending exception during exception unwind".to_string()
+                            })?;
+                            stack.push(pending.into_catch_item());
+                            ip = catch_ip;
+                            continue;
+                        }
+                        if let Some(raw_finally_ip) = frame.finally_ip {
+                            let finally_ip = control::resolve_branch_target(
+                                raw_finally_ip,
+                                script.len(),
+                                "TRY",
+                            )?;
+                            frame.state = TryState::Finally;
+                            ip = finally_ip;
+                            continue;
+                        }
+                        return Err("try frame has neither catch nor finally handler".to_string());
+                    }
+                    TryState::Catch => {
+                        let raw_finally_ip = frame.finally_ip.ok_or_else(|| {
+                            "selected catch frame without finally handler".to_string()
+                        })?;
+                        let finally_ip =
+                            control::resolve_branch_target(raw_finally_ip, script.len(), "TRY")?;
+                        frame.state = TryState::Finally;
+                        ip = finally_ip;
+                        continue;
+                    }
+                    TryState::Finally => {
+                        return Err("cannot unwind directly into active finally frame".to_string());
+                    }
                 }
-                continue;
             } else {
                 return Err(pending_error
                     .take()
@@ -263,6 +322,9 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         }
 
         if ip >= script.len() {
+            if execute_ret!() {
+                continue;
+            }
             break;
         }
 
@@ -298,11 +360,12 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             // FLOW CONTROL OPCODES (0x21-0x40)
             JMP | JMP_L => jump_if!(opcode, "JMP", JMP_L, true),
             JMPIF | JMPIF_L => jump_if!(opcode, "JMPIF", JMPIF_L, pop_boolean(&mut stack)?),
-            JMPEQ | JMPEQ_L => {
-                let right = pop_item(&mut stack)?;
-                let left = pop_item(&mut stack)?;
-                jump_if!(opcode, "JMPEQ", JMPEQ_L, vm_equal(&left, &right)?)
-            }
+            JMPEQ | JMPEQ_L => jump_if!(
+                opcode,
+                "JMPEQ",
+                JMPEQ_L,
+                pop_jump_comparison(&mut stack, comparison_rules::num_equal_values)?
+            ),
             ABORT => {
                 // ABORT is uncatchable — always FAULT. Return via the Ok(Fault) channel
                 // so we can attribute the faulting IP; the host converts this back to an
@@ -349,7 +412,13 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut consumed_mutations,
                     &mut ids,
                 ) {
-                    control::route_host_error(e, &try_frames, &mut pending_error)?;
+                    control::route_host_error(
+                        e,
+                        host.host_errors_are_fatal(),
+                        &try_frames,
+                        &mut pending_error,
+                        &mut unwinding,
+                    )?;
                     continue;
                 }
                 ip += 5;
@@ -371,7 +440,13 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut consumed_mutations,
                     &mut ids,
                 ) {
-                    control::route_host_error(e, &try_frames, &mut pending_error)?;
+                    control::route_host_error(
+                        e,
+                        host.host_errors_are_fatal(),
+                        &try_frames,
+                        &mut pending_error,
+                        &mut unwinding,
+                    )?;
                     continue;
                 }
                 previous_opcode_was_callt = true;
@@ -381,7 +456,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             NOP => {}
             DEPTH | DROP | DUP | SWAP | NIP | OVER | PICK | ROT | ROLL | REVERSE3 | REVERSE4
             | REVERSEN | TUCK | XDROP | CLEAR => {
-                apply_dispatch!(stack_ops::execute(opcode, &mut stack)?);
+                apply_dispatch!(stack_ops::execute(opcode, &mut stack, semantics)?);
             }
             // Slots: static fields, locals and arguments.
             INITSSLOT
@@ -426,7 +501,12 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             INVERT | AND | OR | XOR | NUMEQUAL | NUMNOTEQUAL | EQUAL | NOTEQUAL | LT | LE | GT
             | GE | SIGN | ABS | NEGATE | ADD | INC | SUB | POW | SQRT | MODMUL | MODPOW | SHL
             | SHR | NOT | MUL | DIV | MOD | DEC | BOOLAND | BOOLOR | NZ | MIN | MAX | WITHIN => {
-                apply_dispatch!(numeric_ops::execute(opcode, &mut stack, semantics)?);
+                apply_dispatch!(numeric_ops::execute(
+                    opcode,
+                    &mut stack,
+                    semantics,
+                    &|left, right| host.interop_equals(left, right),
+                )?);
             }
             PACKMAP | PACKSTRUCT | PACK | UNPACK | NEWARRAY0 | NEWARRAY | NEWARRAY_T
             | NEWSTRUCT0 | NEWSTRUCT | NEWMAP | SIZE | HASKEY | KEYS | VALUES | APPEND
@@ -444,6 +524,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut consumed_mutations,
                     &mut try_frames,
                     &mut pending_error,
+                    &mut unwinding,
                     semantics,
                 )?);
             }
@@ -463,13 +544,18 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     return Ok(result_ops::fault_result(&stack, &locals, ip, err_msg));
                 }
                 pending_error = Some(PendingException::thrown_value(msg));
+                unwinding = true;
                 continue;
             }
             CALL | CALL_L => {
                 let (offset, advance) = read_offset(script, ip, opcode == CALL_L, "CALL")?;
+                let target = ip as isize + offset;
+                if target < 0 || target as usize > script.len() {
+                    return Err("CALL target out of bounds".to_string());
+                }
                 let return_ip = ip + advance;
                 enter_call!(return_ip);
-                ip = compute_jump_target_offset(ip, offset, script.len(), "CALL")?;
+                ip = target as usize;
                 continue;
             }
             CALLA => {
@@ -477,26 +563,24 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 let StackValue::Pointer(offset) = item else {
                     return Err("CALLA expects a pointer".to_string());
                 };
-                let return_ip = ip + 1;
-                enter_call!(return_ip);
                 if offset > script.len() {
                     return Err("CALLA target out of bounds".to_string());
                 }
+                let return_ip = ip + 1;
+                enter_call!(return_ip);
                 ip = offset;
                 continue;
             }
             ABORTMSG => {
-                let msg = pop_bytes(&mut stack)?;
-                let msg_str = String::from_utf8_lossy(&msg);
+                let msg_str = pop_abort_or_assert_message(&mut stack)?;
                 let err_msg = format!("ABORTMSG is executed. Reason: {msg_str}");
                 // ABORTMSG is uncatchable — always FAULT
                 return Ok(result_ops::fault_result(&stack, &locals, ip, err_msg));
             }
             ASSERTMSG => {
-                let msg = pop_bytes(&mut stack)?;
+                let msg_str = pop_abort_or_assert_message(&mut stack)?;
                 let condition = pop_boolean(&mut stack)?;
                 if !condition {
-                    let msg_str = String::from_utf8_lossy(&msg);
                     let err_msg =
                         format!("ASSERTMSG is executed with false result. Reason: {msg_str}");
                     // ASSERTMSG is uncatchable — always FAULT
@@ -506,105 +590,68 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             JMPIFNOT | JMPIFNOT_L => {
                 jump_if!(opcode, "JMPIFNOT", JMPIFNOT_L, !pop_boolean(&mut stack)?)
             }
-            JMPNE | JMPNE_L => {
-                let right = pop_item(&mut stack)?;
-                let left = pop_item(&mut stack)?;
-                jump_if!(opcode, "JMPNE", JMPNE_L, !vm_equal(&left, &right)?)
-            }
+            JMPNE | JMPNE_L => jump_if!(
+                opcode,
+                "JMPNE",
+                JMPNE_L,
+                pop_jump_comparison(&mut stack, comparison_rules::num_not_equal_values)?
+            ),
             JMPGT | JMPGT_L => jump_if!(
                 opcode,
                 "JMPGT",
                 JMPGT_L,
-                pop_jump_comparison(&mut stack, comparison_rules::greater_than_values)?
+                pop_jump_comparison(&mut stack, comparison_rules::strict_greater_than_values)?
             ),
             JMPGE | JMPGE_L => jump_if!(
                 opcode,
                 "JMPGE",
                 JMPGE_L,
-                pop_jump_comparison(&mut stack, comparison_rules::greater_or_equal_values)?
+                pop_jump_comparison(&mut stack, comparison_rules::strict_greater_or_equal_values)?
             ),
             JMPLT | JMPLT_L => jump_if!(
                 opcode,
                 "JMPLT",
                 JMPLT_L,
-                pop_jump_comparison(&mut stack, comparison_rules::less_than_values)?
+                pop_jump_comparison(&mut stack, comparison_rules::strict_less_than_values)?
             ),
             JMPLE | JMPLE_L => jump_if!(
                 opcode,
                 "JMPLE",
                 JMPLE_L,
-                pop_jump_comparison(&mut stack, comparison_rules::less_or_equal_values)?
+                pop_jump_comparison(&mut stack, comparison_rules::strict_less_or_equal_values)?
             ),
             RET => {
-                if let Some(frame) = call_stack.pop_and_restore()? {
-                    ip = restore_frame!(frame);
-                    while try_frames
-                        .last_mut()
-                        .is_some_and(|frame| frame.call_depth > call_stack.len())
-                    {
-                        try_frames.pop();
-                    }
+                if execute_ret!() {
                     continue;
                 }
-                if running_initializer {
-                    restore_initializer_method_stack(
-                        &mut method_initial_stack,
-                        retained_initializer_method_stack_len,
-                    )?;
-                    complete_initializer_retaining_state(
-                        host,
-                        ip,
-                        &mut method_initial_stack,
-                        &mut static_fields,
-                    )?;
-                    stack = core::mem::take(&mut method_initial_stack);
-                    ip = initial_ip;
-                    locals = Vec::with_capacity(16);
-                    args = Vec::with_capacity(16);
-                    slots_initialized = false;
-                    try_frames = TryStack::new();
-                    call_stack = CallStack::new();
-                    pending_error = None;
-                    previous_opcode_was_callt = false;
-                    running_initializer = false;
-                    reset_consumed_mutations(&mut consumed_mutations);
-                    continue;
-                }
-                break 'main_loop;
+                break;
             }
             TRY => {
-                ip = control::enter_try_short(
-                    script,
-                    ip,
-                    call_stack.len(),
-                    &mut try_frames,
-                    &mut pending_error,
-                )?;
+                ip = control::enter_try_short(script, ip, call_stack.len(), &mut try_frames)?;
                 continue;
             }
             ENDTRY => {
-                ip = control::end_try_short(script, ip, &mut try_frames, &mut pending_error);
+                ip = control::end_try_short(script, ip, call_stack.len(), &mut try_frames)?;
                 continue;
             }
             TRY_L => {
-                ip = control::enter_try_long(
-                    script,
-                    ip,
-                    call_stack.len(),
-                    &mut try_frames,
-                    &mut pending_error,
-                )?;
+                ip = control::enter_try_long(script, ip, call_stack.len(), &mut try_frames)?;
                 continue;
             }
             ENDTRY_L => {
-                ip = control::end_try_long(script, ip, &mut try_frames, &mut pending_error);
+                ip = control::end_try_long(script, ip, call_stack.len(), &mut try_frames)?;
                 continue;
             }
             ENDFINALLY => {
-                if let Some(next_ip) = control::end_finally(ip, &mut try_frames, &pending_error)? {
-                    ip = next_ip;
-                    continue;
-                }
+                ip = control::end_finally(
+                    script.len(),
+                    ip,
+                    call_stack.len(),
+                    &mut try_frames,
+                    &pending_error,
+                    &mut unwinding,
+                )?;
+                continue;
             }
             other => {
                 return Err(format!("unsupported opcode 0x{other:02x}"));

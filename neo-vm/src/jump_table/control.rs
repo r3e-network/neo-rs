@@ -10,7 +10,7 @@ use crate::StackItem;
 use crate::VmState as VMState;
 use crate::error::{VmError, VmResult};
 use crate::execution_engine::ExecutionEngine;
-use crate::jump_table::{JumpTable, register_jump_handlers};
+use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 
 /// Register all control handlers
 pub fn register_handlers(jump_table: &mut JumpTable) {
@@ -141,12 +141,34 @@ pub fn jmpifnot_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> Vm
 fn comparison_jump(
     engine: &mut ExecutionEngine,
     instruction: &Instruction,
-    cmp: fn(BigInt, BigInt) -> bool,
+    cmp_i64: fn(i64, i64) -> bool,
+    cmp_big: fn(&BigInt, &BigInt) -> bool,
     offset: fn(&Instruction) -> i32,
 ) -> VmResult<()> {
-    let x2 = engine.pop()?.into_int()?;
-    let x1 = engine.pop()?.into_int()?;
-    if cmp(x1, x2) {
+    let cond = {
+        let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
+        let x2_item = stack.pop()?;
+        if let Some(x2) = x2_item.try_to_i64() {
+            let x1_item = stack.pop()?;
+            if let Some(x1) = x1_item.try_to_i64() {
+                cmp_i64(x1, x2)
+            } else {
+                let x1 = x1_item.into_int()?;
+                cmp_big(&x1, &BigInt::from(x2))
+            }
+        } else {
+            let x2 = x2_item.into_int()?;
+            let x1_item = stack.pop()?;
+            if let Some(x1) = x1_item.try_to_i64() {
+                cmp_big(&BigInt::from(x1), &x2)
+            } else {
+                let x1 = x1_item.into_int()?;
+                cmp_big(&x1, &x2)
+            }
+        }
+    };
+    if cond {
         engine.execute_jump_offset(offset(instruction))?;
     }
     Ok(())
@@ -154,62 +176,122 @@ fn comparison_jump(
 
 /// JMPEQ - Jump if equal
 pub fn jmpeq(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a == b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a == b,
+        |a, b| a == b,
+        short_offset,
+    )
 }
 
 /// `JMPEQ_L` - Jump if equal (32-bit)
 pub fn jmpeq_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a == b, long_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a == b,
+        |a, b| a == b,
+        long_offset,
+    )
 }
 
 /// JMPNE - Jump if not equal
 pub fn jmpne(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a != b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a != b,
+        |a, b| a != b,
+        short_offset,
+    )
 }
 
 /// `JMPNE_L` - Jump if not equal (32-bit)
 pub fn jmpne_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a != b, long_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a != b,
+        |a, b| a != b,
+        long_offset,
+    )
 }
 
 /// JMPGT - Jump if greater than
 pub fn jmpgt(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a > b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a > b,
+        |a, b| a > b,
+        short_offset,
+    )
 }
 
 /// `JMPGT_L` - Jump if greater than (32-bit)
 pub fn jmpgt_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a > b, long_offset)
+    comparison_jump(engine, instruction, |a, b| a > b, |a, b| a > b, long_offset)
 }
 
 /// JMPGE - Jump if greater or equal
 pub fn jmpge(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a >= b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a >= b,
+        |a, b| a >= b,
+        short_offset,
+    )
 }
 
 /// `JMPGE_L` - Jump if greater or equal (32-bit)
 pub fn jmpge_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a >= b, long_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a >= b,
+        |a, b| a >= b,
+        long_offset,
+    )
 }
 
 /// JMPLT - Jump if less than
 pub fn jmplt(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a < b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a < b,
+        |a, b| a < b,
+        short_offset,
+    )
 }
 
 /// `JMPLT_L` - Jump if less than (32-bit)
 pub fn jmplt_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a < b, long_offset)
+    comparison_jump(engine, instruction, |a, b| a < b, |a, b| a < b, long_offset)
 }
 
 /// JMPLE - Jump if less or equal
 pub fn jmple(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a <= b, short_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a <= b,
+        |a, b| a <= b,
+        short_offset,
+    )
 }
 
 /// `JMPLE_L` - Jump if less or equal (32-bit)
 pub fn jmple_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    comparison_jump(engine, instruction, |a, b| a <= b, long_offset)
+    comparison_jump(
+        engine,
+        instruction,
+        |a, b| a <= b,
+        |a, b| a <= b,
+        long_offset,
+    )
 }
 
 /// Calls the function at `ip + offset` (C# `Call`/`Call_L`).
@@ -249,6 +331,27 @@ pub fn calla(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResu
     if !std::sync::Arc::ptr_eq(&pointer_script, &current_script)
         && pointer_script.as_bytes() != current_script.as_bytes()
     {
+        return Err(VmError::invalid_operation_msg(
+            "Pointers can't be shared between scripts".to_string(),
+        ));
+    }
+    engine.execute_call(pointer.position())
+}
+
+/// Pre-`HF_Huyao` `CALLA` — requires exact `Arc::ptr_eq` script reference
+/// identity (`ReferenceEquals`), rejecting separate script instances even with
+/// identical bytecode.
+pub fn calla_before_huyao(
+    engine: &mut ExecutionEngine,
+    _instruction: &Instruction,
+) -> VmResult<()> {
+    let pointer = engine.pop()?.get_pointer()?;
+    let current_context = engine
+        .current_context()
+        .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+    let pointer_script = pointer.script_arc();
+    let current_script = current_context.script_arc();
+    if !std::sync::Arc::ptr_eq(&pointer_script, &current_script) {
         return Err(VmError::invalid_operation_msg(
             "Pointers can't be shared between scripts".to_string(),
         ));
@@ -309,11 +412,19 @@ pub fn assertmsg(engine: &mut ExecutionEngine, _instruction: &Instruction) -> Vm
 
 /// Reads the message of `ABORTMSG` / `ASSERTMSG` as C# `StackItem.GetString()`
 /// does, and returns its byte length for the run statistics (zero for `Null`).
-/// A byte string or buffer is decoded as strict UTF-8; any other type is an
-/// invalid cast that faults the engine.
+/// Any `PrimitiveType` (`Boolean`, `Integer`, `ByteString`) or `Buffer` is decoded
+/// from its byte span via strict UTF-8; other types fault with `InvalidType`.
 fn message_text(item: &StackItem) -> VmResult<(usize, String)> {
     let bytes: Cow<'_, [u8]> = match item {
         StackItem::Null => return Ok((0, String::new())),
+        StackItem::Boolean(value) => Cow::Borrowed(if *value { &[1u8][..] } else { &[0u8][..] }),
+        StackItem::Integer(value) => {
+            if value.is_zero() {
+                Cow::Borrowed(&[][..])
+            } else {
+                Cow::Owned(value.to_signed_bytes_le())
+            }
+        }
         StackItem::ByteString(value) => Cow::Borrowed(value.as_slice()),
         StackItem::Buffer(buffer) => Cow::Owned(buffer.data()),
         _ => {
@@ -535,6 +646,8 @@ mod v3_11_3_tests {
         for (message, expected) in [
             (StackItem::Null, 0),
             (StackItem::from_byte_string(b"reason".to_vec()), 6),
+            (StackItem::from_i64(65), 1),
+            (StackItem::true_value(), 1),
         ] {
             engine.push(StackItem::true_value()).expect("condition");
             engine.push(message).expect("message");
@@ -563,5 +676,37 @@ mod v3_11_3_tests {
             "{error}"
         );
         assert_eq!(engine.invocation_stack().len(), 1);
+    }
+
+    #[test]
+    fn calla_before_huyao_rejects_separate_script_with_identical_bytes() {
+        let bytes = vec![OpCode::NOP.byte(), OpCode::RET.byte()];
+        let mut engine = engine_with_pointer(&bytes);
+        let duplicate = Script::new_relaxed(bytes);
+        engine
+            .push(StackItem::Pointer(Pointer::new(Arc::new(duplicate), 1)))
+            .expect("push duplicate script pointer");
+
+        let error = calla_before_huyao(&mut engine, &Instruction::new(OpCode::CALLA, &[]))
+            .expect_err("separate script instance must be rejected before HF_Huyao");
+        assert!(
+            error
+                .to_string()
+                .contains("Pointers can't be shared between scripts"),
+            "{error}"
+        );
+
+        // Default (post-HF_Huyao) CALLA accepts it.
+        engine
+            .push(StackItem::Pointer(Pointer::new(
+                Arc::new(Script::new_relaxed(vec![
+                    OpCode::NOP.byte(),
+                    OpCode::RET.byte(),
+                ])),
+                1,
+            )))
+            .expect("push duplicate script pointer");
+        calla(&mut engine, &Instruction::new(OpCode::CALLA, &[]))
+            .expect("post-HF_Huyao accepts matching bytecode");
     }
 }

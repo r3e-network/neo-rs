@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 /// Get Policy info by RPC API
 /// Matches C# `PolicyAPI`
+#[derive(Debug)]
 pub struct PolicyApi {
     /// Base contract client functionality
     contract_client: ContractClient,
@@ -44,6 +45,7 @@ impl PolicyApi {
             .contract_client
             .test_invoke(&self.script_hash, method, vec![])
             .await?;
+        crate::nep17_api::ensure_halt_result(&result, method)?;
         let stack_item = result.stack.first().ok_or("No result returned")?;
         Ok(RpcUtility::stack_value_to_bigint(stack_item)?)
     }
@@ -81,14 +83,18 @@ impl PolicyApi {
     /// Get Policy Blocked Accounts
     /// Matches C# `IsBlockedAsync`
     pub async fn is_blocked(&self, account: &UInt160) -> Result<bool, RpcError> {
+        let script = crate::contract_script::build_hash160_call_script(
+            &self.script_hash,
+            "isBlocked",
+            account,
+            neo_primitives::CallFlags::ALL,
+        )?;
         let result = self
             .contract_client
-            .test_invoke(
-                &self.script_hash,
-                "isBlocked",
-                vec![serde_json::json!(account.to_string())],
-            )
+            .rpc_client()
+            .invoke_script(&script)
             .await?;
+        crate::nep17_api::ensure_halt_result(&result, "isBlocked")?;
 
         let stack_item = result.stack.first().ok_or("No result returned")?;
 
@@ -199,8 +205,13 @@ mod tests {
 
         let mut server = Server::new_async().await;
         let account = UInt160::zero();
-        let args = vec![serde_json::json!(account.to_string())];
-        let script = policy_script("isBlocked", &args);
+        let script = crate::contract_script::build_hash160_call_script(
+            &PolicyContract::new().hash(),
+            "isBlocked",
+            &account,
+            CallFlags::ALL,
+        )
+        .expect("policy script");
         let script_b64 = general_purpose::STANDARD.encode(script);
         let response = invoke_response_item(boolean_stack_item(true));
         mock_invokescript(&mut server, &script_b64, &response);
@@ -211,5 +222,37 @@ mod tests {
 
         let result = api.is_blocked(&account).await.expect("is blocked");
         assert!(result);
+    }
+
+    #[tokio::test]
+    async fn policy_api_rejects_faulted_invoke_results() {
+        if !localhost_binding_permitted() {
+            return;
+        }
+
+        let mut server = Server::new_async().await;
+        let script = policy_script("getFeePerByte", &[]);
+        let script_b64 = general_purpose::STANDARD.encode(script);
+        let fault_body = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "script": "",
+                "state": "FAULT",
+                "gasconsumed": "100",
+                "exception": "boom",
+                "stack": [{"type": "Integer", "value": "0"}]
+            }
+        }"#;
+        mock_invokescript(&mut server, &script_b64, fault_body);
+
+        let url = Url::parse(&server.url()).expect("server url");
+        let client = RpcClient::builder(url).build().expect("client");
+        let api = PolicyApi::new(Arc::new(client));
+        let err = api
+            .get_fee_per_byte()
+            .await
+            .expect_err("FAULT result must fail");
+        assert!(matches!(err, RpcError::InvalidResponse { .. }));
     }
 }

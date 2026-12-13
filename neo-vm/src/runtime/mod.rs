@@ -1,7 +1,7 @@
 //! Shared NeoVM execution context used by host-specific runtimes.
 
 mod pending_exception;
-pub mod rw_set_tracker;
+pub(crate) mod rw_set_tracker;
 mod try_frame;
 
 use alloc::{format, string::String, string::ToString, vec, vec::Vec};
@@ -70,6 +70,7 @@ pub trait RuntimeStack {
 }
 
 /// Common NeoVM execution state shared by native, RISC-V, and proving runtimes.
+#[derive(Debug)]
 pub struct VmContext {
     /// Evaluation stack.
     pub stack: Vec<StackValue>,

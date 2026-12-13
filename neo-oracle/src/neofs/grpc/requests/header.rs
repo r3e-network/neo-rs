@@ -1,4 +1,4 @@
-use super::super::super::json::build_neofs_object_payload;
+use super::super::super::json::build_neofs_grpc_header_json;
 use super::super::super::proto::neofs_v2;
 use super::super::super::{NeoFsAuth, OracleNeoFsProtocol};
 use super::super::verify::{validate_neofs_response, verify_neofs_signature_bytes};
@@ -29,10 +29,12 @@ impl OracleNeoFsProtocol {
                 "object has no header".to_string(),
             );
         };
-        let payload = build_neofs_object_payload(header, &object.payload);
-        use neo_cryptography::Base64;
-        let payload_b64 = Base64::encode(payload.encode_to_vec());
-        (OracleResponseCode::Success, payload_b64)
+        let payload = build_neofs_grpc_header_json(
+            object.object_id.as_ref(),
+            object.signature.as_ref(),
+            header,
+        );
+        (OracleResponseCode::Success, payload)
     }
 
     pub(in super::super::super) async fn fetch_header_object_grpc(
@@ -77,9 +79,7 @@ impl OracleNeoFsProtocol {
                     .object_id
                     .as_ref()
                     .ok_or_else(|| "missing object id".to_string())?;
-                if !verify_neofs_signature_bytes(&signature, &object_id.encode_to_vec()) {
-                    return Err("invalid object signature".to_string());
-                }
+                verify_neofs_object_header(address, object_id, &signature, &header)?;
                 Ok(neofs_v2::object::Object {
                     object_id: Some(object_id.clone()),
                     signature: Some(signature),
@@ -96,4 +96,39 @@ impl OracleNeoFsProtocol {
             None => Err("missing header response".to_string()),
         }
     }
+}
+
+/// Verifies NeoFS content-addressed header integrity and object signature:
+/// 1. `header.container_id` matches the requested `address.container_id`.
+/// 2. `SHA-256(header.encode_to_vec()) == object_id.value` (32 bytes).
+/// 3. `signature` validly signs `object_id.encode_to_vec()`.
+pub(super) fn verify_neofs_object_header(
+    address: &neofs_v2::refs::Address,
+    object_id: &neofs_v2::refs::ObjectId,
+    signature: &neofs_v2::refs::Signature,
+    header: &neofs_v2::object::Header,
+) -> Result<(), String> {
+    let expected_cid = address
+        .container_id
+        .as_ref()
+        .filter(|cid| !cid.value.is_empty())
+        .ok_or_else(|| "missing container id".to_string())?;
+    let header_cid = header
+        .container_id
+        .as_ref()
+        .ok_or_else(|| "missing header container id".to_string())?;
+    if header_cid.value != expected_cid.value {
+        return Err("header container id mismatch".to_string());
+    }
+    if object_id.value.len() != 32 {
+        return Err("invalid object id length".to_string());
+    }
+    let expected_hash = neo_cryptography::Crypto::sha256(&header.encode_to_vec());
+    if expected_hash.as_slice() != object_id.value.as_slice() {
+        return Err("header object id hash mismatch".to_string());
+    }
+    if !verify_neofs_signature_bytes(signature, &object_id.encode_to_vec()) {
+        return Err("invalid object signature".to_string());
+    }
+    Ok(())
 }

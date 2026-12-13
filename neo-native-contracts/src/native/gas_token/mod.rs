@@ -67,6 +67,7 @@ macro_rules! watched_supply_change {
 }
 
 /// GAS native token with NEP-17 compliant behaviour.
+#[derive(Debug)]
 pub struct GasToken {
     methods: &'static [NativeMethod],
 }
@@ -119,7 +120,7 @@ impl GasToken {
         let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
 
         let (from, to, amount, data_item) =
-            Self::ft_parse_transfer_args(args, "transfer expects from, to, amount, data")?;
+            Self::ft_parse_transfer_args(engine, args, "transfer expects from, to, amount, data")?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash, NOT
         // CurrentScriptHash.  CallingScriptHash is the contract that invoked
@@ -161,18 +162,55 @@ impl GasToken {
             return Ok(vec![0]);
         }
 
+        let transferred =
+            self.transfer_internal_authorized(engine, &from, &to, &amount, data_item, true)?;
+        Ok(vec![u8::from(transferred)])
+    }
+
+    /// Internal GAS transfer used by native contracts (e.g. `Notary::withdraw`)
+    /// without going through `engine.call_native_contract` or re-billing external
+    /// `GasToken.transfer` CPU and storage fees.
+    pub(crate) fn transfer_internal(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: &BigInt,
+        data_item: StackItem,
+        call_on_payment: bool,
+    ) -> CoreResult<bool> {
+        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
+        PermissionValidator::validate_non_negative(amount, "Transfer amount")?;
+        self.transfer_internal_authorized(engine, from, to, amount, data_item, call_on_payment)
+    }
+
+    fn transfer_internal_authorized(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: &BigInt,
+        data_item: StackItem,
+        call_on_payment: bool,
+    ) -> CoreResult<bool> {
+        let watched_from = Self::is_watched_account(from);
+        let watched_to = Self::is_watched_account(to);
+        let caller = engine.calling_script_hash();
+
         if amount.is_zero() {
-            self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
-            self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
-            return Ok(vec![1]);
+            self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
+            if call_on_payment {
+                self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
+            }
+            return Ok(true);
         }
 
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
-        let from_balance = self.balance_of_snapshot(snapshot_ref, &from);
+        let from_balance = self.balance_of_snapshot(snapshot_ref, from);
 
         // Validate balance is sufficient
-        if from_balance < amount {
+        if from_balance < *amount {
             if watched_from || watched_to {
                 watched_event!(
                     engine,
@@ -184,32 +222,36 @@ impl GasToken {
                     "watched GAS transfer rejected by insufficient balance"
                 );
             }
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         // Use safe arithmetic for balance updates
-        let new_from_balance = SafeArithmetic::safe_sub(&from_balance, &amount)?;
-        let to_balance = self.balance_of_snapshot(snapshot_ref, &to);
-        let new_to_balance = SafeArithmetic::safe_add(&to_balance, &amount)?;
+        let new_from_balance = SafeArithmetic::safe_sub(&from_balance, amount)?;
+        let to_balance = self.balance_of_snapshot(snapshot_ref, to);
+        let new_to_balance = SafeArithmetic::safe_add(&to_balance, amount)?;
 
         if from == to {
-            self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
-            self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
-            return Ok(vec![1]);
+            self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
+            if call_on_payment {
+                self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
+            }
+            return Ok(true);
         }
 
         let context = engine.get_native_storage_context(&self.hash())?;
-        self.write_account_balance(&context, engine, &from, &new_from_balance)?;
-        self.write_account_balance(&context, engine, &to, &new_to_balance)?;
-        self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
+        self.write_account_balance(&context, engine, from, &new_from_balance)?;
+        self.write_account_balance(&context, engine, to, &new_to_balance)?;
+        self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
 
         // Validate state consistency after transfer
-        let final_from_balance = self.balance_of_snapshot(snapshot_ref, &from);
-        let final_to_balance = self.balance_of_snapshot(snapshot_ref, &to);
+        let final_from_balance = self.balance_of_snapshot(snapshot_ref, from);
+        let final_to_balance = self.balance_of_snapshot(snapshot_ref, to);
         StateValidator::validate_account_state(&final_from_balance, 0, u32::MAX)?;
         StateValidator::validate_account_state(&final_to_balance, 0, u32::MAX)?;
 
-        self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
+        if call_on_payment {
+            self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
+        }
 
         if watched_from || watched_to {
             watched_event!(
@@ -226,7 +268,7 @@ impl GasToken {
             );
         }
 
-        Ok(vec![1])
+        Ok(true)
     }
 
     fn total_supply_key() -> StorageKey {
@@ -375,12 +417,10 @@ impl GasToken {
         }
 
         let key = Self::total_supply_suffix();
-        if updated.is_zero() {
-            engine.delete_storage_item(context, &key)?;
-        } else {
-            let bytes = encode_bigint(&updated);
-            engine.put_storage_item(context, &key, &bytes)?;
-        }
+        // Match C# FungibleToken.Burn: keep PREFIX_TOTAL_SUPPLY present with `[]`
+        // (`BigInteger.Zero.ToByteArrayStandard()`) rather than deleting the key.
+        let bytes = encode_bigint(&updated);
+        engine.put_storage_item(context, &key, &bytes)?;
         Ok(updated)
     }
 
@@ -416,9 +456,10 @@ impl GasToken {
 
         // Validate state consistency
         StateValidator::validate_account_state(&new_balance, 0, u32::MAX)?;
+        drop(_guard);
 
         if call_on_payment {
-            self.ft_queue_nep17_payment(engine, account, None, amount, StackItem::null())?;
+            self.ft_invoke_nep17_payment_inline(engine, account, None, amount, StackItem::null())?;
         }
         Ok(())
     }

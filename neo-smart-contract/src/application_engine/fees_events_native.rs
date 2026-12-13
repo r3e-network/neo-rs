@@ -18,13 +18,25 @@ fn native_on_persist_perf_stats() -> &'static NativeOnPersistPerfStats {
 fn native_on_persist_perf_enabled() -> bool {
     crate::env_flags::persist_profile_enabled()
 }
-fn native_fee_cache_enabled() -> bool {
+pub(super) fn native_fee_cache_enabled() -> bool {
     !neo_primitives::process_switch!("NEO_RS_DISABLE_NATIVE_FEE_CACHE")
 }
 fn duration_to_u64_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
+/// Validated and fee-charged handle for invoking a native contract method.
+pub(super) struct PreparedNativeCall {
+    pub(super) native: Arc<dyn NativeContract>,
+    pub(super) contract_hash: UInt160,
+    pub(super) method: String,
+    pub(super) nullable: bool,
+    changes_policy_fees: bool,
+    changes_fee_whitelist: bool,
+    changes_blocked_accounts: bool,
+}
+
 impl ApplicationEngine {
+    /// Adds a runtime fee (in datoshi) to the engine's consumed fee counters.
     pub fn add_runtime_fee(&mut self, fee: u64) -> Result<()> {
         self.add_fee_datoshi(
             i64::try_from(fee)
@@ -33,32 +45,29 @@ impl ApplicationEngine {
     }
     /// Adds datoshis to `FeeConsumed` / `GasConsumed`.
     pub(crate) fn add_fee_datoshi(&mut self, datoshi: i64) -> Result<()> {
-        let pico_gas = datoshi
-            .checked_mul(FEE_FACTOR)
-            .ok_or_else(|| Error::invalid_operation("Fee multiplication overflow"))?;
-        self.add_fee_pico(pico_gas)
+        let femto_gas =
+            i128::from(datoshi) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        self.add_femto_gas_i128(femto_gas, true)
     }
     /// Adds datoshis that are payable even when the caller is whitelisted.
     ///
     /// Mirrors the whitelist-fee path in C# `LoadContract`:
     /// `AddFemtoGas(fixedFee * OpcodePriceMultiplier, true, respectWhitelist: false)`.
     pub(crate) fn add_fee_datoshi_exempt(&mut self, datoshi: i64) -> Result<()> {
-        let femto_gas = datoshi
-            .checked_mul(FEE_FACTOR)
-            .and_then(|pico_gas| pico_gas.checked_mul(OPCODE_PRICE_MULTIPLIER))
-            .ok_or_else(|| Error::invalid_operation("Fee multiplication overflow"))?;
-        self.add_femto_gas(femto_gas, false)
+        let femto_gas =
+            i128::from(datoshi) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        self.add_femto_gas_i128(femto_gas, false)
     }
     /// Adds picoGAS to `FeeConsumed` / `GasConsumed`.
     ///
     /// C# `ApplicationEngine.AddFee(gas)` is `AddFemtoGas(gas * OpcodePriceMultiplier)`;
     /// the counters are tracked in femtoGAS so the dynamic (post-`HF_Huyao`)
     /// prices keep their sub-picoGAS resolution.
-    fn add_fee_pico(&mut self, pico_gas: i64) -> Result<()> {
+    fn add_fee_pico_i128(&mut self, pico_gas: i128) -> Result<()> {
         let femto_gas = pico_gas
-            .checked_mul(OPCODE_PRICE_MULTIPLIER)
+            .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))
             .ok_or_else(|| Error::invalid_operation("Fee multiplication overflow"))?;
-        self.add_femto_gas(femto_gas, true)
+        self.add_femto_gas_i128(femto_gas, true)
     }
     /// Adds femtoGAS to `FeeConsumed` / `GasConsumed`.
     ///
@@ -66,7 +75,17 @@ impl ApplicationEngine {
     /// rejected, a whitelisted execution pays nothing (unless the caller opts
     /// out, as the whitelist fixed fee does), and exceeding the fee amount is an
     /// out-of-gas error.
+    #[inline]
     pub(crate) fn add_femto_gas(&mut self, femto_gas: i64, respect_whitelist: bool) -> Result<()> {
+        self.add_femto_gas_i128(i128::from(femto_gas), respect_whitelist)
+    }
+
+    #[inline]
+    pub(crate) fn add_femto_gas_i128(
+        &mut self,
+        femto_gas: i128,
+        respect_whitelist: bool,
+    ) -> Result<()> {
         if femto_gas < 0 {
             return Err(Error::invalid_operation(
                 "Negative gas fee is not allowed".to_string(),
@@ -81,82 +100,110 @@ impl ApplicationEngine {
             .ok_or_else(|| Error::invalid_operation("Fee addition overflow"))?;
         self.fee_consumed = total;
         self.gas_consumed = total;
-        if self.fee_amount.saturating_sub(total) < 1_000_000 * FEE_FACTOR * OPCODE_PRICE_MULTIPLIER
-            && Self::should_trace_block(self.current_block_index())
+        if Self::block_tracing_enabled()
+            && self.fee_amount.saturating_sub(total)
+                < 1_000_000 * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER)
         {
-            let (ip, opcode) = self
-                .vm_engine
-                .engine()
-                .current_context()
-                .map(|context| {
-                    (
-                        context.instruction_pointer(),
-                        context
-                            .current_instruction()
-                            .ok()
-                            .map(|instruction| instruction.opcode()),
-                    )
-                })
-                .unzip();
-            eprintln!(
-                "TRACE fee block={} ip={ip:?} opcode={opcode:?} added_femto={femto_gas} total_femto={total} remaining_femto={}",
-                self.current_block_index(),
-                self.fee_amount.saturating_sub(total),
-            );
+            self.trace_low_gas_if_enabled(femto_gas, total);
         }
         if self.fee_consumed > self.fee_amount {
-            let scale = (FEE_FACTOR * OPCODE_PRICE_MULTIPLIER) as u64;
-            let required = (self.fee_consumed.max(0) as u64).div_ceil(scale);
-            let available = (self.fee_amount.max(0) as u64) / scale;
+            let scale = (FEE_FACTOR * OPCODE_PRICE_MULTIPLIER) as u128;
+            let required = (self.fee_consumed.max(0) as u128)
+                .div_ceil(scale)
+                .min(u128::from(u64::MAX)) as u64;
+            let available =
+                ((self.fee_amount.max(0) as u128) / scale).min(u128::from(u64::MAX)) as u64;
             return Err(Error::insufficient_gas(required, available));
         }
         Ok(())
     }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_low_gas_if_enabled(&self, femto_gas: i128, total: i128) {
+        if !Self::should_trace_block(self.current_block_index()) {
+            return;
+        }
+        let (ip, opcode) = self
+            .vm_engine
+            .engine()
+            .current_context()
+            .map(|context| {
+                (
+                    context.instruction_pointer(),
+                    context
+                        .current_instruction()
+                        .ok()
+                        .map(|instruction| instruction.opcode()),
+                )
+            })
+            .unzip();
+        eprintln!(
+            "TRACE fee block={} ip={ip:?} opcode={opcode:?} added_femto={femto_gas} total_femto={total} remaining_femto={}",
+            self.current_block_index(),
+            self.fee_amount.saturating_sub(total),
+        );
+    }
+
     /// Reads the current context's whitelist flag into `self.whitelisted`.
     ///
     /// Mirrors C# `_whitelisted = CurrentContext?.GetState<ExecutionContextState>()?.WhiteListed ?? false`,
     /// which runs before every instruction. The per-context cache keeps that
     /// capture free of state-map lookups on the instruction hot path.
+    #[inline]
     pub(super) fn capture_whitelisted(&mut self) {
-        self.whitelisted = self.refresh_fee_whitelist();
+        self.whitelisted = Self::refresh_fee_whitelist_fields(
+            &mut self.fee_whitelist_context,
+            &mut self.fee_whitelist_flag,
+            self.vm_engine.engine(),
+        );
     }
+
+    #[inline]
+    pub(super) fn capture_whitelisted_for_engine(&mut self, engine: &ExecutionEngine) {
+        self.whitelisted = Self::refresh_fee_whitelist_fields(
+            &mut self.fee_whitelist_context,
+            &mut self.fee_whitelist_flag,
+            engine,
+        );
+    }
+
     /// Drops the cached whitelist flag. The next capture reads it again.
+    #[inline]
     pub(super) fn invalidate_fee_whitelist(&mut self) {
         self.fee_whitelist_context = 0;
     }
 
     /// Reads the current context's whitelist flag and remembers it.
-    fn refresh_fee_whitelist(&mut self) -> bool {
-        let current = self.vm_engine.engine().current_context().map(|context| {
-            let id = context.context_id();
-            if self.fee_whitelist_context == id {
-                return (id, self.fee_whitelist_flag, false);
-            }
-            let flag = context
-                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new)
-                .lock()
-                .whitelisted;
-            (id, flag, true)
-        });
-        match current {
-            None => {
-                self.fee_whitelist_context = 0;
-                false
-            }
-            Some((id, flag, refresh)) => {
-                if refresh {
-                    self.fee_whitelist_context = id;
-                    self.fee_whitelist_flag = flag;
-                }
-                flag
-            }
+    #[inline]
+    fn refresh_fee_whitelist_fields(
+        fee_whitelist_context: &mut u64,
+        fee_whitelist_flag: &mut bool,
+        engine: &ExecutionEngine,
+    ) -> bool {
+        let Some(context) = engine.current_context() else {
+            *fee_whitelist_context = 0;
+            return false;
+        };
+        let id = context.context_id();
+        if *fee_whitelist_context == id {
+            return *fee_whitelist_flag;
         }
+        let flag = context
+            .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new)
+            .lock()
+            .whitelisted;
+        *fee_whitelist_context = id;
+        *fee_whitelist_flag = flag;
+        flag
     }
+
     /// Adds a fee expressed in execution units.
     ///
     /// C# formula: `AddFee(ExecFeeFactor * feeUnits)` where `ExecFeeFactor` is
     /// already in picoGAS (300,000 = 30 * 10,000).  So the result is
     /// `feeUnits * 300,000 picoGAS = feeUnits * 30 datoshi`.
+    #[inline]
     pub(crate) fn add_cpu_fee(&mut self, fee_units: i64) -> Result<()> {
         if fee_units < 0 {
             return Err(Error::invalid_operation(
@@ -166,10 +213,8 @@ impl ApplicationEngine {
         if fee_units == 0 {
             return Ok(());
         }
-        let pico_gas = fee_units
-            .checked_mul(i64::from(self.exec_fee_factor))
-            .ok_or_else(|| Error::invalid_operation("CPU fee overflow"))?;
-        self.add_fee_pico(pico_gas)
+        let pico_gas = i128::from(fee_units) * i128::from(self.exec_fee_factor);
+        self.add_fee_pico_i128(pico_gas)
     }
     /// Charges an execution fee expressed directly in datoshi.
     pub fn charge_execution_fee(&mut self, fee: u64) -> Result<()> {
@@ -192,10 +237,12 @@ impl ApplicationEngine {
     }
     /// Emits a log event.
     pub fn log(&mut self, message: String) -> Result<()> {
-        if let (Some(container), Some(contract_hash)) =
-            (self.script_container.as_ref(), self.current_script_hash)
-        {
-            let log_event = LogEventArgs::new(Arc::clone(container), contract_hash, message);
+        if let Some(contract_hash) = self.current_script_hash {
+            let log_event = LogEventArgs::new_with_optional_container(
+                self.script_container.clone(),
+                contract_hash,
+                message,
+            );
             self.emit_log_event(log_event);
         }
         Ok(())
@@ -238,9 +285,8 @@ impl ApplicationEngine {
     }
     /// Checks if enough gas is available for an operation.
     pub fn check_gas(&self, required_gas: i64) -> Result<()> {
-        let required_femto = required_gas
-            .checked_mul(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER)
-            .ok_or_else(|| Error::invalid_operation("Gas multiplication overflow"))?;
+        let required_femto =
+            i128::from(required_gas) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
         let total_gas = self
             .gas_consumed
             .checked_add(required_femto)
@@ -256,7 +302,43 @@ impl ApplicationEngine {
         self.native_contract_cache.lock().invalidate_fee_whitelist();
     }
 
-    fn whitelisted_native_fee(
+    /// Invalidates cached PolicyContract blocked-account decisions for this engine
+    /// and the shared block cache.
+    pub fn invalidate_blocked_account_cache(&mut self) {
+        self.native_fee_cache_dirty = true;
+        self.native_blocked_accounts.clear();
+        self.native_contract_cache
+            .lock()
+            .invalidate_blocked_accounts();
+    }
+
+    pub(super) fn is_account_blocked_cached(&mut self, account: &UInt160) -> Result<bool> {
+        if !native_fee_cache_enabled() {
+            return self
+                .native_state_reader
+                .is_blocked(self.snapshot_cache.as_ref(), account);
+        }
+        if self.native_fee_cache_dirty {
+            if let Some(&blocked) = self.native_blocked_accounts.get(account) {
+                return Ok(blocked);
+            }
+        } else if let Some(blocked) = self.native_contract_cache.lock().blocked_account(account) {
+            return Ok(blocked);
+        }
+        let blocked = self
+            .native_state_reader
+            .is_blocked(self.snapshot_cache.as_ref(), account)?;
+        if self.native_fee_cache_dirty {
+            self.native_blocked_accounts.insert(*account, blocked);
+        } else {
+            self.native_contract_cache
+                .lock()
+                .cache_blocked_account(*account, blocked);
+        }
+        Ok(blocked)
+    }
+
+    pub(super) fn whitelisted_native_fee(
         &mut self,
         contract_hash: UInt160,
         method: &str,
@@ -356,32 +438,55 @@ impl ApplicationEngine {
         method: &str,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
+        let prepared = self.prepare_native_contract_call(contract_hash, method, args.len())?;
+        self.invoke_prepared_native_contract(prepared, args)
+    }
+
+    /// Validates native contract existence, activation height, `CallFlags`, and
+    /// charges upfront `CpuFee`/`StorageFee` (respecting `HF_Faun` whitelist).
+    ///
+    /// Matches C# `NativeContract.Invoke` ordering: authorization and fee charging
+    /// execute BEFORE `ApplicationEngine.Convert` marshals stack arguments.
+    pub(super) fn prepare_native_contract_call(
+        &mut self,
+        contract_hash: UInt160,
+        method: &str,
+        arg_count: usize,
+    ) -> Result<PreparedNativeCall> {
         self.refresh_context_tracking()?;
         let native = self
             .native_registry
             .get(&contract_hash)
             .ok_or_else(|| Error::not_found(contract_hash.to_string()))?;
-        let block_height = self.current_block_index();
-        if !native.is_active(&self.protocol_settings, block_height) {
+        let block_height = self.persisting_index();
+        if !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
             return Err(Error::invalid_operation(format!(
                 "Native contract {} is not active at height {block_height}",
                 native.name()
             )));
         }
+        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
+        let check_shared_fee_cache =
+            faun_enabled && native_fee_cache_enabled() && !self.native_fee_cache_dirty;
         let cache_arc = self.native_contract_cache();
-        let method_meta = {
+        let (method_meta, cached_whitelist) = {
             let mut cache = cache_arc.lock();
-            cache.get_or_build(native.as_ref()).get_method_shared(
+            let meta = cache.get_or_build(native.as_ref()).get_method_shared_with(
                 method,
-                args.len(),
-                &self.protocol_settings,
+                arg_count,
+                |hf, h| self.is_hardfork_enabled_at(hf, h),
                 block_height,
-            )?
-        }
-        .ok_or_else(|| {
+            )?;
+            let whitelisted = if check_shared_fee_cache && meta.is_some() {
+                cache.whitelisted_fee(contract_hash, method, arg_count as u32)
+            } else {
+                None
+            };
+            (meta, whitelisted)
+        };
+        let method_meta = method_meta.ok_or_else(|| {
             Error::invalid_operation(format!(
-                "Method '{method}({})' not found in native contract {} at height {block_height}",
-                args.len(),
+                "Method '{method}({arg_count})' not found in native contract {} at height {block_height}",
                 native.name()
             ))
         })?;
@@ -398,15 +503,17 @@ impl ApplicationEngine {
                 self.call_flags
             )));
         }
-        let is_whitelisted = self
-            .protocol_settings
-            .is_hardfork_enabled(Hardfork::HfFaun, block_height)
-            && self
-                .whitelisted_native_fee(contract_hash, method, args.len())?
-                .is_some();
+        let is_whitelisted = if !faun_enabled {
+            false
+        } else if let Some(fee) = cached_whitelist {
+            fee.is_some()
+        } else {
+            self.whitelisted_native_fee(contract_hash, method, arg_count)?
+                .is_some()
+        };
         if Self::should_trace_block(block_height)
             && self.fee_amount.saturating_sub(self.fee_consumed)
-                < 1_000_000 * FEE_FACTOR * OPCODE_PRICE_MULTIPLIER
+                < 1_000_000 * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER)
         {
             eprintln!(
                 "TRACE native block={block_height} contract={} hash={contract_hash} method={method} cpu_fee={} storage_fee={} consumed_femto={} remaining_femto={} whitelisted={is_whitelisted}",
@@ -430,12 +537,48 @@ impl ApplicationEngine {
                 self.add_fee_datoshi(storage_fee)?;
             }
         }
-        let changes_fee_whitelist =
-            contract_hash == self.policy_hash && method == "setWhitelistFeeContract";
+        let changes_policy_fees = contract_hash == self.policy_hash
+            && matches!(method, "setExecFeeFactor" | "setStoragePrice");
+        let changes_fee_whitelist = contract_hash == self.policy_hash
+            && matches!(
+                method,
+                "setWhitelistFeeContract" | "removeWhitelistFeeContract"
+            );
+        let changes_blocked_accounts = contract_hash == self.policy_hash
+            && matches!(method, "blockAccount" | "unblockAccount");
+        Ok(PreparedNativeCall {
+            native,
+            contract_hash,
+            method: method.to_string(),
+            nullable: method_meta.nullable,
+            changes_policy_fees,
+            changes_fee_whitelist,
+            changes_blocked_accounts,
+        })
+    }
+
+    pub(super) fn invoke_prepared_native_contract(
+        &mut self,
+        prepared: PreparedNativeCall,
+        args: &[Vec<u8>],
+    ) -> Result<Vec<u8>> {
+        let PreparedNativeCall {
+            native,
+            contract_hash,
+            method,
+            nullable: _,
+            changes_policy_fees,
+            changes_fee_whitelist,
+            changes_blocked_accounts,
+        } = prepared;
         if changes_fee_whitelist {
             self.invalidate_native_fee_cache();
+        } else if changes_blocked_accounts {
+            self.invalidate_blocked_account_cache();
+        } else if changes_policy_fees {
+            self.native_contract_cache.lock().invalidate_policy_fees();
         }
-        let result = match native.invoke(self, method, args) {
+        let result = match native.invoke(self, &method, args) {
             // C# v3.11.2: `UnknownHardforkException` propagates with its own
             // message (`Blockchain.Persist` rethrows it), so the error is not
             // wrapped in the dispatch text and the flag is engine-typed —
@@ -456,6 +599,10 @@ impl ApplicationEngine {
         };
         if changes_fee_whitelist {
             self.invalidate_native_fee_cache();
+        } else if changes_blocked_accounts {
+            self.invalidate_blocked_account_cache();
+        } else if changes_policy_fees {
+            self.native_contract_cache.lock().invalidate_policy_fees();
         }
         result
     }
@@ -467,7 +614,9 @@ impl ApplicationEngine {
             .map_or_else(|| self.current_block_index(), |block| block.header.index());
         self.native_registry
             .contracts()
-            .filter(|contract| contract.is_active(&self.protocol_settings, block_height))
+            .filter(|contract| {
+                contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+            })
             .collect()
     }
     /// Runs `onPersist` for every active native contract
@@ -539,9 +688,8 @@ impl ApplicationEngine {
                 "Negative gas consumption".to_string(),
             ));
         }
-        let femto_gas = gas
-            .checked_mul(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER)
-            .ok_or_else(|| Error::invalid_operation("Gas multiplication overflow"))?;
+        let femto_gas =
+            i128::from(gas) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
         let Some(total) = self.fee_consumed.checked_add(femto_gas) else {
             return Err(Error::invalid_operation(
                 "Gas addition overflow".to_string(),
@@ -588,3 +736,6 @@ impl ApplicationEngine {
         None
     }
 }
+
+#[cfg(test)]
+mod tests;

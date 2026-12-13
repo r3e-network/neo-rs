@@ -23,15 +23,20 @@ struct DetachedValue {
 /// One bounded entry used to construct a detached snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedSnapshotEntry {
+    /// Serialized storage key bytes.
     pub key: Vec<u8>,
+    /// Serialized storage value bytes.
     pub value: Vec<u8>,
+    /// Whether the storage item is marked constant.
     pub constant: bool,
 }
 
 /// Snapshot export limits enforced before any detached state is allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetachedSnapshotLimits {
+    /// Maximum number of entries allowed in the snapshot.
     pub max_entries: usize,
+    /// Maximum total encoded byte size allowed across all entries.
     pub max_bytes: usize,
 }
 
@@ -39,12 +44,16 @@ pub struct DetachedSnapshotLimits {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DetachedSnapshotError {
+    /// Snapshot limits specified a zero entry or byte bound.
     #[error("detached snapshot limits must be non-zero")]
     InvalidLimits,
+    /// An entry contained a storage key shorter than the minimum contract prefix.
     #[error("detached snapshot contains an invalid storage key")]
     InvalidKey,
+    /// Two entries in the input shared the same storage key.
     #[error("detached snapshot contains a duplicate storage key")]
     DuplicateKey,
+    /// Snapshot entries exceeded the configured count or byte limit.
     #[error("detached snapshot exceeds its entry or byte limit")]
     LimitExceeded,
 }
@@ -94,16 +103,19 @@ impl DetachedSnapshot {
         })
     }
 
+    /// Returns the number of entries in the snapshot.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Returns `true` if the snapshot contains no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Returns the total encoded byte count tracked across all snapshot entries.
     #[must_use]
     pub const fn encoded_bytes(&self) -> usize {
         self.encoded_bytes
@@ -121,17 +133,26 @@ impl DetachedSnapshot {
         let get_entries = Arc::clone(&self.entries);
         let find_entries = Arc::clone(&self.entries);
         let store_get: Arc<StoreGetFn> = Arc::new(move |key: &StorageKey| {
-            get_entries
-                .get(key.as_bytes().as_ref())
-                .map(detached_storage_item)
+            key.with_serialized_bytes(|raw| get_entries.get(raw).map(detached_storage_item))
         });
         let store_find: Arc<StoreFindFn> = Arc::new(move |prefix, direction| {
-            let prefix = prefix.map(|key| key.as_bytes().into_owned());
-            let mut values = find_entries
-                .iter()
-                .filter(|(key, _)| prefix.as_ref().is_none_or(|prefix| key.starts_with(prefix)))
-                .map(|(key, value)| (StorageKey::from_bytes(key), detached_storage_item(value)))
-                .collect::<Vec<_>>();
+            let mut values = if let Some(prefix_bytes) =
+                prefix.map(|key| key.as_bytes().into_owned())
+            {
+                find_entries
+                    .range::<[u8], _>((
+                        std::ops::Bound::Included(prefix_bytes.as_slice()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(key, _)| key.starts_with(&prefix_bytes))
+                    .map(|(key, value)| (StorageKey::from_bytes(key), detached_storage_item(value)))
+                    .collect::<Vec<_>>()
+            } else {
+                find_entries
+                    .iter()
+                    .map(|(key, value)| (StorageKey::from_bytes(key), detached_storage_item(value)))
+                    .collect::<Vec<_>>()
+            };
             if direction == SeekDirection::Backward {
                 values.reverse();
             }
@@ -163,6 +184,7 @@ fn detached_storage_item(value: &DetachedValue) -> StorageItem {
 }
 
 /// Writable in-memory overlay that cannot reach or commit a live store.
+#[derive(Debug)]
 pub struct DisposableOverlay {
     cache: Arc<PersistenceDataCache>,
 }
@@ -193,6 +215,7 @@ impl DisposableOverlay {
         self.cache.find(prefix, direction).collect()
     }
 
+    /// Returns the number of pending modifications staged in this overlay.
     #[must_use]
     pub fn modified_count(&self) -> usize {
         self.cache.pending_change_count()

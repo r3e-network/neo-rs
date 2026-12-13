@@ -13,7 +13,9 @@ pub(crate) use abi::{
     discard_abi_values, ensure_abi_nesting, into_abi_value, to_abi_stack, to_abi_value,
 };
 pub(crate) use counted::counted_items;
-pub(crate) use propagate::{compound_id, propagate_aliases_from_sources, propagate_update};
+pub(crate) use propagate::{
+    compound_id, contains_compound_id, propagate_aliases_from_sources, propagate_update,
+};
 
 /// Deepest compound nesting the lightweight interpreter lets a value reach.
 ///
@@ -23,7 +25,7 @@ pub(crate) use propagate::{compound_id, propagate_aliases_from_sources, propagat
 /// per level. Every one of those walks now runs on an explicit stack, so the
 /// only bound left is the canonical engine's own: a value that nests `n` levels
 /// deep needs at least `n` items, and `MaxStackSize` caps those at
-/// [`MAX_STACK_SIZE`].
+/// `MAX_STACK_SIZE`.
 ///
 /// Keeping the two equal is what removes the old consensus divergence where a
 /// script that nested 65 to 2048 levels faulted here and halted in the
@@ -328,12 +330,13 @@ fn copy_value(value: &StackValue, ids: Option<&mut CompoundIds>) -> StackValue {
     }
 
     impl<'a> TreeWalk<&'a StackValue, StackValue, (Compound, u64)> for Copier<'a> {
-        type Error = !;
+        type Error = std::convert::Infallible;
 
         fn enter(
             &mut self,
             value: &'a StackValue,
-        ) -> Result<Step<&'a StackValue, StackValue, (Compound, u64)>, !> {
+        ) -> Result<Step<&'a StackValue, StackValue, (Compound, u64)>, std::convert::Infallible>
+        {
             Ok(match value {
                 StackValue::Integer(value) => Step::Leaf(StackValue::Integer(*value)),
                 StackValue::BigInteger(bytes) => Step::Leaf(StackValue::BigInteger(bytes.clone())),
@@ -436,9 +439,12 @@ impl CompoundIds {
 /// it. Every other item, including an Array or a Map held by the copied
 /// struct, is shared with the value that was stored.
 impl<'a> TreeWalk<&'a StackValue, StackValue, u64> for CompoundIds {
-    type Error = !;
+    type Error = std::convert::Infallible;
 
-    fn enter(&mut self, value: &'a StackValue) -> Result<Step<&'a StackValue, StackValue, u64>, !> {
+    fn enter(
+        &mut self,
+        value: &'a StackValue,
+    ) -> Result<Step<&'a StackValue, StackValue, u64>, std::convert::Infallible> {
         Ok(match value {
             StackValue::Struct(_, items) => Step::Compound(self.alloc(), items.iter().collect()),
             shared => Step::Leaf(shared.clone()),
@@ -453,12 +459,12 @@ impl<'a> TreeWalk<&'a StackValue, StackValue, u64> for CompoundIds {
 /// The walk behind `import_abi`: every compound and buffer of the imported
 /// value gets a fresh identity.
 impl TreeWalk<AbiStackValue, StackValue, Compound> for CompoundIds {
-    type Error = !;
+    type Error = std::convert::Infallible;
 
     fn enter(
         &mut self,
         value: AbiStackValue,
-    ) -> Result<Step<AbiStackValue, StackValue, Compound>, !> {
+    ) -> Result<Step<AbiStackValue, StackValue, Compound>, std::convert::Infallible> {
         Ok(match value {
             AbiStackValue::Integer(value) => Step::Leaf(StackValue::Integer(value)),
             AbiStackValue::BigInteger(bytes) => Step::Leaf(StackValue::BigInteger(bytes)),

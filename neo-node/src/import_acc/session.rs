@@ -34,7 +34,24 @@ pub(super) fn import_acc_file_until(
     storage_path: Option<&str>,
     stop_height: Option<u32>,
 ) -> Result<ImportSummary> {
-    import_acc_file_with_options(system, path, storage_path, stop_height, None)
+    import_acc_file_inner(system, path, storage_path, stop_height, None, 0)
+}
+
+pub(super) fn import_acc_file_until_with_default_empty_batch(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    storage_path: Option<&str>,
+    stop_height: Option<u32>,
+    default_empty_batch_size: usize,
+) -> Result<ImportSummary> {
+    import_acc_file_inner(
+        system,
+        path,
+        storage_path,
+        stop_height,
+        None,
+        default_empty_batch_size,
+    )
 }
 
 /// Imports `.acc` records with an explicit drain policy.
@@ -42,12 +59,24 @@ pub(super) fn import_acc_file_until(
 /// [`import_acc_file_until`] derives the policy from the process environment;
 /// the explicit parameter keeps the batching boundaries testable without
 /// mutating process-wide variables.
+#[cfg(test)]
 pub(super) fn import_acc_file_with_options(
     system: &Arc<NeoSystem>,
     path: &Path,
     storage_path: Option<&str>,
     stop_height: Option<u32>,
     policy_override: Option<ImportDrainPolicy>,
+) -> Result<ImportSummary> {
+    import_acc_file_inner(system, path, storage_path, stop_height, policy_override, 0)
+}
+
+fn import_acc_file_inner(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    storage_path: Option<&str>,
+    stop_height: Option<u32>,
+    policy_override: Option<ImportDrainPolicy>,
+    default_empty_batch_size: usize,
 ) -> Result<ImportSummary> {
     if !path.exists() {
         bail!("import file does not exist: {}", path.display());
@@ -123,8 +152,9 @@ pub(super) fn import_acc_file_with_options(
     // zero, which keeps the historical one-block-per-call path. A configured
     // size above what the persistence layer accepts is clamped rather than
     // ignored, so the effective value is always reported.
-    let (configured_empty_batch_size, empty_batch_cap_clamped) =
-        clamp_empty_batch_size(import_empty_batch_size_from_env());
+    let (configured_empty_batch_size, empty_batch_cap_clamped) = clamp_empty_batch_size(
+        import_empty_batch_size_from_env_or(default_empty_batch_size),
+    );
     if empty_batch_cap_clamped {
         warn!(
             target: "neo",

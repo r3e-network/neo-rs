@@ -8,10 +8,19 @@ impl ApplicationEngine {
     /// contracts alike, so it is also where read-write set instrumentation
     /// records the observed key.
     pub fn get_storage_item(&self, context: &StorageContext, key: &[u8]) -> Option<Vec<u8>> {
-        let storage_key = StorageKey::new(context.id, key.to_vec());
-        let item = self.snapshot_cache.get(&storage_key);
-        self.record_rw_storage_read(context.id, key, item.is_some());
-        item.map(|item| item.value_bytes().into_owned())
+        self.get_storage_item_owned(context, key.to_vec())
+    }
+    /// Owned-key variant of [`get_storage_item`](Self::get_storage_item) that moves `key`
+    /// directly into the lookup [`StorageKey`] without copying.
+    pub fn get_storage_item_owned(
+        &self,
+        context: &StorageContext,
+        key: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let storage_key = StorageKey::new(context.id, key);
+        let item = self.snapshot_cache.get_tracked(&storage_key);
+        self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
+        item.map(StorageItem::into_bytes)
     }
     pub(super) fn validate_find_options(&self, options: FindOptions) -> Result<(), String> {
         if options.bits() & !FindOptions::All.bits() != 0 {
@@ -44,13 +53,23 @@ impl ApplicationEngine {
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        let storage_key = StorageKey::new(context.id, key.to_vec());
-        let existing = self.snapshot_cache.get(&storage_key);
+        self.put_storage_item_owned(context, key.to_vec(), value.to_vec())
+    }
+    /// Owned-buffer variant of [`put_storage_item`](Self::put_storage_item) that moves
+    /// `key` and `value` directly into storage without re-cloning.
+    pub fn put_storage_item_owned(
+        &mut self,
+        context: &StorageContext,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<()> {
+        let key_len = key.len();
+        let storage_key = StorageKey::new(context.id, key);
+        let existing_len = self.snapshot_cache.get_value_len_unobserved(&storage_key);
         let value_len = value.len();
-        let new_data_size = if let Some(existing_item) = &existing {
+        let new_data_size = if let Some(old_len) = existing_len {
             // Use raw value byte length to match C# item.Value.Length.
             // StorageItem.size() includes a var-length prefix which is wrong here.
-            let old_len = existing_item.value_bytes().len();
             if value_len == 0 {
                 0
             } else if value_len <= old_len && value_len > 0 {
@@ -63,7 +82,7 @@ impl ApplicationEngine {
             }
         } else {
             // New storage item: C# ApplicationEngine.Storage.cs:183 — `newDataSize = key.Length + value.Length`
-            key.len() + value_len
+            key_len + value_len
         };
         // Native contracts (negative contract IDs) are charged through native
         // method metadata / explicit runtime fees, not via Storage.Put dynamic
@@ -71,22 +90,38 @@ impl ApplicationEngine {
         if new_data_size > 0 && context.id >= 0 {
             let fee_units = new_data_size as u64;
             let storage_price = self.get_storage_price() as u64;
-            self.add_runtime_fee(fee_units.saturating_mul(storage_price))?;
+            if let Err(err) = self.add_runtime_fee(fee_units.saturating_mul(storage_price)) {
+                // Dynamic storage fee sizing observed whether `storage_key` already
+                // existed, so record the read even when the charge itself fails with OOG.
+                self.record_rw_storage_read(context.id, storage_key.key(), existing_len.is_some());
+                return Err(err);
+            }
         }
-        let item = StorageItem::from_bytes(value.to_vec());
-        if existing.is_some() {
+        let rw_key_len = storage_key.key().len();
+        debug_assert_eq!(rw_key_len, key_len);
+        self.record_rw_storage_write(context.id, storage_key.key());
+        let item = StorageItem::from_bytes(value);
+        if existing_len.is_some() {
             self.snapshot_cache.update(storage_key, item);
         } else {
             self.snapshot_cache.add(storage_key, item);
         }
-        self.record_rw_storage_write(context.id, key);
         Ok(())
     }
     /// Deletes the storage entry for the given key from the context's storage.
     pub fn delete_storage_item(&mut self, context: &StorageContext, key: &[u8]) -> Result<()> {
-        let storage_key = StorageKey::new(context.id, key.to_vec());
+        self.delete_storage_item_owned(context, key.to_vec())
+    }
+    /// Owned-key variant of [`delete_storage_item`](Self::delete_storage_item) that moves
+    /// `key` directly into [`StorageKey`] without copying.
+    pub fn delete_storage_item_owned(
+        &mut self,
+        context: &StorageContext,
+        key: Vec<u8>,
+    ) -> Result<()> {
+        let storage_key = StorageKey::new(context.id, key);
+        self.record_rw_storage_write(context.id, storage_key.key());
         self.snapshot_cache.delete(&storage_key);
-        self.record_rw_storage_write(context.id, key);
         Ok(())
     }
     /// Pushes a verifiable script container onto the VM stack as an interop
@@ -110,31 +145,34 @@ impl ApplicationEngine {
     pub fn pop_iterator_id(&mut self) -> Result<u32, String> {
         let item = self.pop()?;
         // Native iterators are `StackItem::InteropInterface(IteratorInterop { id })`.
-        if let Ok(interop) = item.as_interface::<IteratorInterop>() {
-            return Ok(interop.id());
-        }
-        // Fall back to a raw integer id (used by host-side/test paths).
-        let identifier = item
-            .into_int()
-            .map_err(|e| e.to_string())?
-            .to_u32()
-            .ok_or_else(|| "Iterator identifier out of range".to_string())?;
-        Ok(identifier)
+        item.as_interface::<IteratorInterop>()
+            .map(|interop| interop.id())
+            .map_err(|_| "Expected Iterator InteropInterface".to_string())
     }
     /// Advances the iterator with the given id, returning whether a value is available.
     pub fn iterator_next_internal(&mut self, iterator_id: u32) -> Result<bool, String> {
         let block_index = self.current_block_index();
+        let track_rw = self
+            .rw_set_tracking
+            .load(std::sync::atomic::Ordering::Relaxed);
         let iterator = self
             .storage_iterators
             .get_mut(&iterator_id)
             .ok_or_else(|| format!("Iterator {iterator_id} not found"))?;
-        let has_next = iterator.next();
+        let materialized = iterator.materialize_if_needed(track_rw)?;
+        let has_next = iterator.try_next()?;
         if Self::should_trace_block(block_index) {
             let (position, len, key) = iterator.trace_position();
             eprintln!(
                 "TRACE iterator block={block_index} id={iterator_id} next={has_next} position={position:?} len={len} key={}",
                 key.map(Hex::encode).unwrap_or_default(),
             );
+        }
+        if let Some((context_id, prefix, keys)) = materialized {
+            self.record_rw_prefix_read(context_id, &prefix);
+            for key in &keys {
+                self.record_rw_storage_read_key(key);
+            }
         }
         Ok(has_next)
     }
@@ -151,7 +189,8 @@ impl ApplicationEngine {
             .storage_iterators
             .get(&iterator_id)
             .ok_or_else(|| format!("Iterator {iterator_id} not found"))?;
-        let (value, bytes_deserialized) = iterator.value_with_bytes();
+        let limits = *self.vm_engine.engine().limits();
+        let (value, bytes_deserialized) = iterator.try_value_with_bytes(&limits)?;
         if Self::should_trace_block(self.current_block_index()) {
             let (position, _, key) = iterator.trace_position();
             eprintln!(
@@ -163,6 +202,7 @@ impl ApplicationEngine {
         }
         Ok((value, bytes_deserialized))
     }
+    /// Parses `script_bytes` and loads a new execution context configured by `configure`.
     pub fn load_script_with_state<F>(
         &mut self,
         script_bytes: Vec<u8>,
@@ -188,33 +228,52 @@ impl ApplicationEngine {
     where
         F: FnOnce(&mut ExecutionContextState),
     {
+        self.load_shared_script_with_state(Arc::new(script), rvcount, initial_position, configure)
+    }
+
+    pub(super) fn load_shared_script_with_state<F>(
+        &mut self,
+        script: Arc<Script>,
+        rvcount: i32,
+        initial_position: usize,
+        configure: F,
+    ) -> Result<ExecutionContext>
+    where
+        F: FnOnce(&mut ExecutionContextState),
+    {
         // Ensure the VM has a valid host pointer in case the engine has moved since creation.
         self.attach_host();
         {
             let engine = self.vm_engine.engine_mut();
-            let context = engine.create_context(script, rvcount, initial_position);
+            let context =
+                engine.create_context_with_shared_script(script, rvcount, initial_position);
             let state_arc = context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            let call_flags = {
+            let (call_flags, script_hash) = {
                 let mut state = state_arc.lock();
                 // Match Neo C#: each loaded context receives an isolated clone of
                 // the current snapshot cache and commits into its parent on unload.
-                state.snapshot_cache = Some(Arc::new(self.snapshot_cache.clone_cache()));
+                state.snapshot_cache = Some(Arc::new(self.snapshot_cache.clone_cache_from_arc()));
                 configure(&mut state);
-                if state.script_hash.is_none() {
+                let hash = if let Some(existing) = state.script_hash {
+                    existing
+                } else {
                     // Contract calls already know their deployed contract hash. Avoid
                     // hashing the full script again only to overwrite that value.
                     let script_hash = UInt160::from_bytes(&context.script_hash()).map_err(|e| {
                         Error::invalid_operation(format!("Invalid script hash: {e}"))
                     })?;
                     state.script_hash = Some(script_hash);
-                }
-                state.call_flags
+                    script_hash
+                };
+                (state.call_flags, hash)
             };
             engine
                 .load_context(context)
                 .map_err(|e| Error::invalid_operation(e.to_string()))?;
             engine.set_call_flags(call_flags);
+            // Match C# ApplicationEngine.LoadContext: `invocationCounter.TryAdd(state.ScriptHash, 1)`.
+            self.invocation_counter.entry(script_hash).or_insert(1);
         }
         let new_context = self
             .vm_engine

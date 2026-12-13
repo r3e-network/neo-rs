@@ -65,7 +65,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.10.2")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
 CSHARP_DIR = "src/Neo/SmartContract"
 
 CSHARP_FILES = [
@@ -77,7 +77,7 @@ CSHARP_FILES = [
     "ApplicationEngine.Iterator.cs",
 ]
 
-RUST_REGISTER_DIR = REPO_ROOT / "neo-core" / "src" / "smart_contract" / "application_engine"
+RUST_REGISTER_DIR = REPO_ROOT / "neo-smart-contract" / "src" / "application_engine"
 
 # ---------------------------------------------------------------------------
 # C# Hardfork enum -> canonical string. Order is the C# activation order.
@@ -202,9 +202,10 @@ def i64_expr(expr: str) -> str | None:
 # Rust extraction
 # ---------------------------------------------------------------------------
 
-# register_host_service( "System.X", <price>, CallFlags::..., handler, )
+# register_host_service("System.X", <price>, CallFlags::..., handler)
+# register_host_service_huyao("System.X", <price>, <huyao_price>, CallFlags::..., handler)
 RUST_REGISTER_RE = re.compile(
-    r'register_host_service\(\s*"([^"]+)"\s*,\s*([^,]+?)\s*,\s*(.+?)\s*,\s*\w+\s*,?\s*\)',
+    r'register_host_service(?:_huyao)?\(\s*"([^"]+)"\s*,\s*([^,]+?)\s*,(?:\s*[^,]+?\s*,)?\s*(CallFlags::[^,]+?)\s*,\s*\w+\s*,?\s*\)',
     re.S,
 )
 
@@ -246,7 +247,7 @@ def extract_rust_semantics() -> dict[str, dict]:
     global RUST_CONSTS
     RUST_CONSTS = {}
 
-    files = sorted(RUST_REGISTER_DIR.glob("*.rs"))
+    files = sorted(RUST_REGISTER_DIR.rglob("*.rs"))
     texts: dict[Path, str] = {p: p.read_text(encoding="utf-8") for p in files}
 
     # i64 consts anywhere in the registration directory (e.g. CHECK_SIG_PRICE).

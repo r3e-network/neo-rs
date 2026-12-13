@@ -61,23 +61,37 @@ impl ContractPermissionDescriptor {
         }
     }
 
+    /// Creates from JSON string following C# `ContractPermissionDescriptor.FromJson(JString)`.
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        if s == "*" {
+            return Ok(ContractPermissionDescriptor::Wildcard);
+        }
+        if s.len() == 42 {
+            if !s.starts_with("0x") && !s.starts_with("0X") {
+                return Err(format!("Invalid ContractPermissionDescriptor({s})"));
+            }
+            let hash = UInt160::parse(s)
+                .map_err(|_| format!("Invalid ContractPermissionDescriptor({s})"))?;
+            return Ok(ContractPermissionDescriptor::Hash(hash));
+        }
+        if s.len() == 66 {
+            let bytes = Hex::try_decode(s)
+                .map_err(|_| format!("Invalid ContractPermissionDescriptor({s})"))?;
+            if bytes.len() != 33 {
+                return Err(format!("Invalid ContractPermissionDescriptor({s})"));
+            }
+            let key =
+                ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, &bytes)
+                    .map_err(|e| e.to_string())?;
+            return Ok(ContractPermissionDescriptor::Group(key));
+        }
+        Err(format!("Invalid ContractPermissionDescriptor({s})"))
+    }
+
     /// Creates from JSON
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
-        if let Some(s) = json.as_str() {
-            if s == "*" {
-                return Ok(ContractPermissionDescriptor::Wildcard);
-            }
-            // Try to parse as hash
-            if let Ok(hash) = UInt160::parse(s) {
-                return Ok(ContractPermissionDescriptor::Hash(hash));
-            }
-            // Try to parse as public key
-            if let Ok(bytes) = Hex::try_decode(s) {
-                let key = ECPoint::from_bytes(&bytes).map_err(|e| e.to_string())?;
-                return Ok(ContractPermissionDescriptor::Group(key));
-            }
-        }
-        Err("Invalid permission descriptor".to_string())
+        let s = json.as_str().ok_or("Invalid permission descriptor")?;
+        Self::parse_str(s)
     }
 
     /// Converts to JSON
@@ -147,7 +161,8 @@ impl ContractPermissionDescriptor {
                 UInt160::from_bytes(bytes).map_err(|e| format!("Invalid UInt160 bytes: {e}"))?,
             )),
             33 => Ok(Self::create_group(
-                ECPoint::from_bytes(bytes).map_err(|e| format!("Invalid ECPoint bytes: {e}"))?,
+                ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, bytes)
+                    .map_err(|e| format!("Invalid ECPoint bytes: {e}"))?,
             )),
             len => Err(format!("Invalid descriptor byte length: {len}")),
         }
@@ -251,5 +266,34 @@ mod tests {
                 .unwrap(),
             ContractPermissionDescriptor::Wildcard
         );
+    }
+
+    #[test]
+    fn permission_descriptor_rejects_non_secp256r1_keys() {
+        // Find a 33-byte key valid on Secp256k1 that is NOT valid on Secp256r1.
+        let mut k1_only = None;
+        for byte in 1u8..=255 {
+            let mut candidate = [0u8; 33];
+            candidate[0] = 0x02;
+            candidate[32] = byte;
+            if neo_cryptography::ECPoint::decode_compressed_with_curve(
+                neo_cryptography::ECCurve::Secp256k1,
+                &candidate,
+            )
+            .is_ok()
+                && neo_cryptography::ECPoint::decode_compressed_with_curve(
+                    neo_cryptography::ECCurve::Secp256r1,
+                    &candidate,
+                )
+                .is_err()
+            {
+                k1_only = Some(candidate);
+                break;
+            }
+        }
+        let k1_only = k1_only.expect("must find a k1-only point");
+        assert!(ContractPermissionDescriptor::from_bytes(&k1_only).is_err());
+        let json = serde_json::Value::String(Hex::encode(k1_only));
+        assert!(ContractPermissionDescriptor::from_json(&json).is_err());
     }
 }

@@ -17,7 +17,7 @@ use neo_primitives::UInt160;
 
 /// Builder for `Signer` instances. Provides a fluent API matching the
 /// expectations of the converted C# tests.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct SignerBuilder {
     account: UInt160,

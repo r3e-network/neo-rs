@@ -67,7 +67,26 @@ impl Transaction {
             witnesses: Vec::new(),
             _hash: Mutex::new(None),
             _size: Mutex::new(None),
+            _wire_size: Mutex::new(None),
         })
+    }
+
+    /// Deserializes a transaction encoded solely with [`Self::serialize_unsigned`]
+    /// (without trailing witness arrays), rejecting trailing bytes or oversized payloads.
+    pub fn from_unsigned_bytes(bytes: &[u8]) -> IoResult<Self> {
+        if bytes.len() > MAX_TRANSACTION_SIZE {
+            return Err(IoError::invalid_data(format!(
+                "Transaction size exceeds the maximum of {MAX_TRANSACTION_SIZE} bytes."
+            )));
+        }
+        let mut reader = MemoryReader::new(bytes);
+        let tx = Self::deserialize_unsigned(&mut reader)?;
+        if reader.position() != bytes.len() {
+            return Err(IoError::invalid_data(
+                "trailing bytes after unsigned transaction",
+            ));
+        }
+        Ok(tx)
     }
     fn deserialize_signers(reader: &mut MemoryReader, max_count: usize) -> IoResult<Vec<Signer>> {
         let mut hashset = HashSet::new();
@@ -103,6 +122,10 @@ impl Serializable for Transaction {
         if let Some(size) = *size_guard {
             return size;
         }
+        if let Some(wire_size) = *self._wire_size.lock() {
+            *size_guard = Some(wire_size);
+            return wire_size;
+        }
         let size = HEADER_SIZE
             + get_var_size_serializable_slice(&self.signers)
             + get_var_size_serializable_slice(&self.attributes)
@@ -116,12 +139,17 @@ impl Serializable for Transaction {
         serialize_array(&self.witnesses, writer)
     }
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
+        let start_position = reader.position();
         let mut tx = Self::deserialize_unsigned(reader)?;
         tx.witnesses = deserialize_exact_array(reader, tx.signers.len(), "Witness count mismatch")?;
-        tx.invalidate_size();
+        // C# `Transaction.Deserialize`: cache the exact consumed wire byte count rather
+        // than recomputing from struct fields.
+        let wire_size = reader.position().saturating_sub(start_position);
+        *tx._size.lock() = Some(wire_size);
+        *tx._wire_size.lock() = Some(wire_size);
         // v3.11.2 `Transaction.Deserialize`: reject transactions that exceed
         // the maximum size once the witnesses have been read.
-        if tx.size() > MAX_TRANSACTION_SIZE {
+        if wire_size > MAX_TRANSACTION_SIZE {
             return Err(IoError::invalid_data(format!(
                 "Transaction size exceeds the maximum of {MAX_TRANSACTION_SIZE} bytes."
             )));

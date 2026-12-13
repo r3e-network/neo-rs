@@ -12,7 +12,6 @@
 //!
 
 use super::*;
-use neo_primitives::CallFlags;
 use neo_protocol::Hardfork;
 use neo_smart_contract::manifest::contract_manifest::MAX_MANIFEST_LENGTH;
 use neo_vm::validate_script;
@@ -26,63 +25,19 @@ impl ContractManagement {
         manifest_bytes: Option<Vec<u8>>,
         data: Vec<u8>,
     ) -> Result<()> {
+        // C# v3.11.3: metadata requires States | AllowNotify; post-Aspidochelone requires CallFlags.All.
+        if engine.is_hardfork_enabled(Hardfork::HfAspidochelone)
+            && let Ok(flags) = engine.get_current_call_flags()
+            && !flags.contains(neo_primitives::CallFlags::ALL)
+        {
+            return Err(Error::invalid_operation(format!(
+                "Cannot call Update with the flag {flags:?}."
+            )));
+        }
+
         if nef_file.is_none() && manifest_bytes.is_none() {
             return Err(Error::invalid_argument(
                 "NEF file and manifest cannot both be empty".to_string(),
-            ));
-        }
-
-        if let Some(nef_bytes) = nef_file.as_ref()
-            && nef_bytes.is_empty()
-        {
-            return Err(Error::invalid_argument(
-                "NEF file length cannot be zero".to_string(),
-            ));
-        }
-        if let Some(manifest_payload) = manifest_bytes.as_ref() {
-            if manifest_payload.is_empty() {
-                return Err(Error::invalid_argument(
-                    "Manifest length cannot be zero".to_string(),
-                ));
-            }
-            if manifest_payload.len() > MAX_MANIFEST_LENGTH {
-                return Err(Error::invalid_argument(
-                    "Manifest exceeds maximum allowed length".to_string(),
-                ));
-            }
-        }
-
-        if engine.is_hardfork_enabled(Hardfork::HfAspidochelone)
-            && let Ok(state) = engine.current_execution_state()
-        {
-            let state = state.lock();
-            if !state.call_flags.contains(CallFlags::ALL) {
-                return Err(Error::invalid_operation(format!(
-                    "Cannot call Update with the flag {:?}.",
-                    state.call_flags
-                )));
-            }
-        }
-
-        // Get calling contract hash
-        let contract_hash = engine
-            .get_calling_script_hash()
-            .ok_or_else(|| Error::invalid_operation("No calling context"))?;
-
-        // Get existing contract
-        let mut contract = {
-            let storage = self.storage.read();
-
-            storage
-                .contracts
-                .get(&contract_hash)
-                .cloned()
-                .ok_or_else(|| Error::invalid_operation("Contract not found"))?
-        };
-
-        if contract.update_counter == u16::MAX {
-            return Err(Error::invalid_operation(
-                "The contract reached the maximum number of updates.".to_string(),
             ));
         }
 
@@ -96,11 +51,35 @@ impl ContractManagement {
             }
         }
 
+        // Get calling contract hash
+        let contract_hash = engine
+            .get_calling_script_hash()
+            .ok_or_else(|| Error::invalid_operation("No calling context"))?;
+
+        // Get existing contract from the execution snapshot
+        let mut contract =
+            Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &contract_hash)?
+                .ok_or_else(|| Error::invalid_operation("Contract not found"))?;
+
+        if contract.update_counter == u16::MAX {
+            return Err(Error::invalid_operation(
+                "The contract reached the maximum number of updates.".to_string(),
+            ));
+        }
+
         // Update NEF if provided
         if let Some(nef_bytes) = nef_file {
+            if nef_bytes.is_empty() {
+                return Err(Error::invalid_argument(
+                    "NEF file length cannot be zero".to_string(),
+                ));
+            }
             let mut reader = MemoryReader::new(&nef_bytes);
             let nef = <NefFile as neo_codec::Serializable>::deserialize(&mut reader)
                 .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
+            if reader.remaining() != 0 {
+                return Err(Error::serialization("Invalid NEF file: trailing bytes"));
+            }
 
             Self::validate_nef_file(&nef)?;
             contract.nef = nef;
@@ -111,10 +90,17 @@ impl ContractManagement {
 
         // Update manifest if provided
         if let Some(manifest_payload) = manifest_bytes {
-            let manifest_json = String::from_utf8(manifest_payload)
-                .map_err(|e| Error::serialization(format!("Invalid manifest encoding: {e}")))?;
-            let manifest: ContractManifest = serde_json::from_str(&manifest_json)
-                .map_err(|e| Error::serialization(format!("Invalid manifest: {e}")))?;
+            if manifest_payload.is_empty() {
+                return Err(Error::invalid_argument(
+                    "Manifest length cannot be zero".to_string(),
+                ));
+            }
+            if manifest_payload.len() > MAX_MANIFEST_LENGTH {
+                return Err(Error::invalid_argument(
+                    "Manifest exceeds maximum allowed length".to_string(),
+                ));
+            }
+            let manifest = ContractManifest::parse_bytes(&manifest_payload)?;
 
             if manifest.name != contract.manifest.name {
                 return Err(Error::invalid_operation(
@@ -140,12 +126,6 @@ impl ContractManagement {
         // Update storage
         let contract_bytes = Self::serialize_contract_state(&contract)?;
 
-        {
-            let mut storage = self.storage.write();
-
-            storage.contracts.insert(contract_hash, contract.clone());
-        }
-
         let context = engine.get_native_storage_context(&self.hash)?;
         engine.put_storage_item(
             &context,
@@ -157,13 +137,15 @@ impl ContractManagement {
         // invocation picks up the new NEF/manifest (matches C# behavior).
         engine.put_contract_cache(contract_hash, contract.clone());
 
-        // Call contract's _update method if it exists
+        // Call contract's _deploy(data, update) method if it matches exact arity (2 parameters).
         if contract
             .manifest
             .abi
-            .methods
-            .iter()
-            .any(|m| m.name == "_deploy")
+            .get_method_ref(
+                neo_primitives::ContractBasicMethod::DEPLOY,
+                neo_primitives::ContractBasicMethod::DEPLOY_P_COUNT as usize,
+            )
+            .is_some()
         {
             self.invoke_deploy_hook(engine, &contract_hash, &data, true)?;
         }

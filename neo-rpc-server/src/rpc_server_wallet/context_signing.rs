@@ -1,0 +1,316 @@
+use super::*;
+
+use super::prepared::TRANSACTION_TYPE_NAME;
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+use neo_cryptography::{Base64, Crypto, ECCurve, ECPoint, Hex, MerkleTree, Secp256r1Crypto};
+use neo_ledger::{block_script_hashes_for_verifying, header_script_hashes_for_verifying};
+use neo_native_contracts::native::ContractManagement;
+use neo_primitives::{ContractParameterType, UInt256, Verifiable};
+use neo_protocol::get_sign_data_vec;
+use neo_protocol::payloads::block::BLOCK_MAX_TX_WIRE_LIMIT;
+use neo_protocol::payloads::{Block, Extensible, Header, Transaction};
+use neo_smart_contract::{Contract, ContractParameter, ContractParameterValue};
+use rand::{RngCore, rngs::OsRng};
+use std::collections::HashMap;
+
+mod context_model;
+use context_model::ParsedContractContext;
+const HEADER_UNSIGNED_WIRE_SIZE: usize = 109;
+const EXTENSIBLE_TYPE_NAME: &str = "Neo.Network.P2P.Payloads.ExtensiblePayload";
+const BLOCK_TYPE_NAME: &str = "Neo.Network.P2P.Payloads.Block";
+const HEADER_TYPE_NAME: &str = "Neo.Network.P2P.Payloads.Header";
+const MAX_EXTENSIBLE_CATEGORY_LEN: usize = 32;
+const MAX_EXTENSIBLE_DATA_LEN: usize = 0x0100_0000;
+
+pub(super) fn parameter_type_name(ty: ContractParameterType) -> &'static str {
+    match ty {
+        ContractParameterType::Any => "Any",
+        ContractParameterType::Boolean => "Boolean",
+        ContractParameterType::Integer => "Integer",
+        ContractParameterType::ByteArray => "ByteArray",
+        ContractParameterType::String => "String",
+        ContractParameterType::Hash160 => "Hash160",
+        ContractParameterType::Hash256 => "Hash256",
+        ContractParameterType::PublicKey => "PublicKey",
+        ContractParameterType::Signature => "Signature",
+        ContractParameterType::Array => "Array",
+        ContractParameterType::Map => "Map",
+        ContractParameterType::InteropInterface => "InteropInterface",
+        ContractParameterType::Void => "Void",
+    }
+}
+
+fn is_valid_parameter_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "Boolean"
+            | "Integer"
+            | "ByteArray"
+            | "String"
+            | "Hash160"
+            | "Hash256"
+            | "PublicKey"
+            | "Signature"
+            | "Array"
+            | "Map"
+            | "Void"
+            | "Any"
+            | "InteropInterface"
+    )
+}
+
+fn build_message_payload(salt_hex_lower: &str, message: &str) -> Result<Vec<u8>, RpcException> {
+    let mut param_bytes = Vec::with_capacity(salt_hex_lower.len() + message.len());
+    param_bytes.extend_from_slice(salt_hex_lower.as_bytes());
+    param_bytes.extend_from_slice(message.as_bytes());
+
+    let mut writer = BinaryWriter::new();
+    writer
+        .write_bytes(&[0x01, 0x00, 0x01, 0xF0])
+        .map_err(|err| internal_error(err.to_string()))?;
+    writer
+        .write_var_bytes(&param_bytes)
+        .map_err(|err| internal_error(err.to_string()))?;
+    writer
+        .write_u16(0)
+        .map_err(|err| internal_error(err.to_string()))?;
+    Ok(writer.into_bytes())
+}
+
+fn message_sign_data(payload: &[u8], network: u32, avoid_signature_replay: bool) -> Vec<u8> {
+    if !avoid_signature_replay {
+        return payload.to_vec();
+    }
+    let hash = Crypto::hash256(payload);
+    let mut sign_data = Vec::with_capacity(4 + hash.len());
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&hash);
+    sign_data
+}
+
+fn parse_message_arg(params: &[Value]) -> Result<&str, RpcException> {
+    match params.first() {
+        None | Some(Value::Null) => Err(invalid_params("Null message")),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(invalid_params("Invalid message format")),
+    }
+}
+
+fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcException> {
+    match params.get(index) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid_params(
+            "Invalid 'avoidSignatureReplay' boolean parameter",
+        )),
+    }
+}
+
+impl RpcServerWallet {
+    /// Signs a pending `ContractParametersContext` JSON object with unlocked keys in the wallet
+    /// (mirrors C# `RpcServer.Wallet.cs` `[RpcMethod] Sign`).
+    pub(super) fn sign(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        let wallet = Self::require_wallet(server)?;
+        let Some(Value::Object(context_obj)) = params.first() else {
+            return Err(invalid_params(
+                "You must input JSON object pending signature data.",
+            ));
+        };
+
+        let store = server.system().store_cache();
+        let snapshot = store.data_cache();
+        let mut context = ParsedContractContext::from_json(context_obj, snapshot)
+            .map_err(|err| invalid_params(format!("Invalid signature context: {err}")))?;
+
+        let expected_network = server.system().settings().network;
+        if context.network != expected_network {
+            return Err(invalid_params(format!(
+                "Network mismatch. Expected {expected_network}, got {}.",
+                context.network
+            )));
+        }
+
+        let sign_data = context
+            .verifiable
+            .sign_data(context.network)
+            .map_err(|err| internal_error(format!("Failed to compute signing payload: {err}")))?;
+
+        let mut any_signed = false;
+        let script_hashes = context.script_hashes.clone();
+        for script_hash in script_hashes {
+            if let Some(account) = wallet.get_account(&script_hash) {
+                if account.is_locked() {
+                    continue;
+                }
+                if let Some(contract) = account.contract().cloned()
+                    && let Some((mut m, points)) =
+                        ContractHelper::parse_multi_sig_contract(&contract.script)
+                {
+                    for point_bytes in points {
+                        let redeem = ContractHelper::signature_redeem_script(&point_bytes);
+                        let key_account_hash = UInt160::from_script(&redeem);
+                        let Some(key_account) = wallet.get_account(&key_account_hash) else {
+                            continue;
+                        };
+                        if !key_account.has_key() || key_account.is_locked() {
+                            continue;
+                        }
+                        let Some(key_pair) = key_account.get_key() else {
+                            continue;
+                        };
+                        let signature = key_pair
+                            .sign(&sign_data)
+                            .map_err(|err| internal_error(err.to_string()))?;
+                        let added = context.add_signature(&contract, &point_bytes, signature)?;
+                        if added {
+                            m = m.saturating_sub(1);
+                            any_signed = true;
+                        }
+                        if context.is_completed() || m == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                } else if account.has_key()
+                    && let Some(contract) = account.contract().cloned()
+                    && let Some(key_pair) = account.get_key()
+                {
+                    let signature = key_pair
+                        .sign(&sign_data)
+                        .map_err(|err| internal_error(err.to_string()))?;
+                    let added = context.add_signature(
+                        &contract,
+                        &key_pair.compressed_public_key(),
+                        signature,
+                    )?;
+                    any_signed |= added;
+                    continue;
+                }
+            }
+
+            any_signed |= context.add_with_script_hash(snapshot, script_hash);
+        }
+
+        if !any_signed {
+            return Err(RpcException::from(
+                RpcError::bad_request().with_data("Non-existent private key in wallet."),
+            ));
+        }
+
+        Ok(context.to_json())
+    }
+
+    /// Signs a salted message payload with all unlocked non-multisig accounts in the open wallet
+    /// (mirrors C# `RpcServer.Wallet.cs` `SignMsg`).
+    pub(super) fn sign_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        let wallet = Self::require_wallet(server)?;
+        let message = parse_message_arg(params)?;
+        let avoid_signature_replay = parse_avoid_replay_arg(params, 1)?;
+
+        let mut salt_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut salt_bytes);
+        let salt_hex = Hex::encode(salt_bytes);
+
+        let payload = build_message_payload(&salt_hex, message)?;
+        let network = server.system().settings().network;
+        let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
+
+        let mut signatures = Vec::new();
+        for account in wallet.get_accounts() {
+            if !account.has_key() || account.is_locked() {
+                continue;
+            }
+            let Some(contract) = account.contract() else {
+                continue;
+            };
+            if ContractHelper::is_multi_sig_contract(&contract.script) {
+                continue;
+            }
+            let Some(key_pair) = account.get_key() else {
+                continue;
+            };
+            let signature = key_pair
+                .sign(&sign_data)
+                .map_err(|err| internal_error(err.to_string()))?;
+            signatures.push(json!({
+                "address": account.address(),
+                "publickey": Hex::encode(key_pair.compressed_public_key()),
+                "signature": Hex::encode(signature),
+                "salt": salt_hex,
+            }));
+        }
+
+        let mode = if avoid_signature_replay {
+            "Sign(SHA256(network || Hash256(payload)))"
+        } else {
+            "Sign(payload)"
+        };
+
+        Ok(json!({
+            "curve": "secp256r1",
+            "algorithm": "payload = 010001f0 + VarBytes(Salt + Message) + 0000",
+            "mode": mode,
+            "payload": Hex::encode(&payload),
+            "signatures": signatures,
+        }))
+    }
+
+    /// Verifies a message signature created by `signmsg` (mirrors C# `RpcServer.Wallet.cs` `VerifyMsg`).
+    pub(super) fn verify_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        let message = parse_message_arg(params)?;
+        let signature_hex = params
+            .get(1)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("Invalid signature format (must be hex string)"))?;
+        let public_key_hex = params
+            .get(2)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("Invalid public key format"))?;
+        let salt = params
+            .get(3)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("Salt cannot be empty"))?;
+        if salt.is_empty() {
+            return Err(invalid_params("Salt cannot be empty"));
+        }
+        let avoid_signature_replay = parse_avoid_replay_arg(params, 4)?;
+
+        let pubkey_raw = Hex::try_decode(public_key_hex)
+            .map_err(|_| invalid_params("Invalid public key format"))?;
+        let pub_key = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &pubkey_raw)
+            .map_err(|_| invalid_params("Invalid public key format"))?;
+        let pub_compressed = pub_key
+            .encode_point(true)
+            .map_err(|_| invalid_params("Invalid public key format"))?;
+
+        let signature_bytes = Hex::try_decode(signature_hex)
+            .map_err(|_| invalid_params("Invalid signature format (must be hex string)"))?;
+
+        let salt_hex = salt.to_ascii_lowercase();
+        let payload = build_message_payload(&salt_hex, message)?;
+        let network = server.system().settings().network;
+        let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
+
+        let is_valid = signature_bytes
+            .as_slice()
+            .try_into()
+            .ok()
+            .and_then(|sig_arr: &[u8; 64]| {
+                Secp256r1Crypto::verify(&sign_data, sig_arr, &pub_compressed).ok()
+            })
+            .unwrap_or(false);
+
+        let redeem_script = ContractHelper::signature_redeem_script(&pub_compressed);
+        let script_hash = UInt160::from_script(&redeem_script);
+        let address =
+            WalletHelper::to_address(&script_hash, server.system().settings().address_version);
+
+        Ok(json!({
+            "address": address,
+            "publickey": Hex::encode(&pub_compressed),
+            "signature": signature_hex,
+            "salt": salt_hex,
+            "status": if is_valid { "Valid" } else { "Invalid" },
+        }))
+    }
+}

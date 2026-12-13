@@ -3,7 +3,7 @@
 mod accessors;
 mod core;
 mod handlers;
-mod helpers;
+pub(crate) mod helpers;
 mod lifecycle;
 
 /// Pure consensus policy decisions (proposal selection, validation,

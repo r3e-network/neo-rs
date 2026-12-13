@@ -17,10 +17,9 @@ use neo_json::JObject;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 /// NEP17 transfers for an address matching C# `RpcNep17Transfers`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep17Transfers {
     /// User script hash
     pub user_script_hash: UInt160,
@@ -61,7 +60,7 @@ impl RpcNep17Transfers {
 }
 
 /// Individual NEP17 transfer entry matching C# `RpcNep17Transfer`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep17Transfer {
     /// Timestamp in milliseconds
     pub timestamp_ms: u64,
@@ -123,6 +122,20 @@ impl RpcNep17Transfer {
         })
     }
 }
+
+wire_serde!(
+    RpcNep17Transfers,
+    RpcNep17Transfers::to_json,
+    RpcNep17Transfers::from_json,
+    render ProtocolSettings::default_settings()
+);
+
+wire_serde!(
+    RpcNep17Transfer,
+    RpcNep17Transfer::to_json,
+    RpcNep17Transfer::from_json,
+    render ProtocolSettings::default_settings()
+);
 
 #[cfg(test)]
 mod tests {
@@ -201,5 +214,30 @@ mod tests {
         let parsed = RpcNep17Transfers::from_json(&expected, &settings).expect("parse");
         let actual = parsed.to_json(&settings);
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn nep17_transfers_serde_matches_wire_codec() {
+        let settings = ProtocolSettings::default_settings();
+        let entry = RpcNep17Transfer {
+            timestamp_ms: 1234,
+            asset_hash: UInt160::from([0x01; 20]),
+            user_script_hash: None,
+            amount: BigInt::from(777),
+            block_index: 9,
+            transfer_notify_index: 1,
+            tx_hash: UInt256::from([0x02; 32]),
+        };
+        let transfers = RpcNep17Transfers {
+            user_script_hash: UInt160::from([0x03; 20]),
+            sent: vec![entry],
+            received: Vec::new(),
+        };
+        let wire = neo_json::JToken::Object(transfers.to_json(&settings));
+        let via_serde = serde_json::to_value(&transfers).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        assert_eq!(via_serde["sent"][0]["amount"], "777");
+        let decoded: RpcNep17Transfers = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(decoded.sent[0].amount, BigInt::from(777));
     }
 }

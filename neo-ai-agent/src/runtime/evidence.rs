@@ -7,26 +7,39 @@ use super::*;
 /// the mempool and its ledger/storage/VM dependency graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuarantineConfig {
+    /// Whether deterministic automatic transaction quarantine is enabled.
     pub automatic_enabled: bool,
+    /// Maximum independent quarantine records retained in the mempool.
     pub max_entries: usize,
+    /// Maximum quarantine episode lifetime in milliseconds.
     pub max_ttl_ms: u64,
+    /// Maximum mempool entries scanned while assembling a local block proposal.
     pub selection_scan_budget: usize,
 }
 
 /// Evidence-side mirror of the mempool's quarantine record, keyed by a hex hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantineMetadata {
+    /// Canonical hex-encoded hash of the quarantined transaction.
     pub transaction_hash: String,
+    /// Identifiers of the deterministic rule evidence records authorizing quarantine.
     pub evidence_refs: Vec<String>,
+    /// Human-readable reason or context attached to the quarantine entry.
     pub context: String,
+    /// Unix timestamp in milliseconds when this quarantine episode started.
     pub created_at_unix_ms: u64,
+    /// Unix timestamp in milliseconds when this quarantine episode expires.
     pub expires_at_unix_ms: u64,
+    /// Version of the deterministic rule that authorized quarantine.
     pub rule_version: String,
+    /// Monotonic episode counter for repeated quarantines of the same transaction.
     pub episode: u8,
+    /// Cumulative milliseconds the transaction has spent quarantined across episodes.
     pub cumulative_active_ms: u64,
 }
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct EvidenceRegistry {
     capacity: usize,
     order: VecDeque<String>,
@@ -59,6 +72,7 @@ impl EvidenceRegistry {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct ExecutionRepetition {
     pub(super) signature: String,
     pub(super) evidence_ids: Vec<String>,
@@ -69,6 +83,7 @@ pub(super) struct ExecutionRepetition {
 /// transaction under the current rule version. The bounded local mempool
 /// quarantine escalates only after repeated deterministic failures or
 /// cross-height reproduction (plan §43), never from a single failure.
+#[derive(Debug)]
 pub(super) struct ValidationFailure {
     pub(super) rule_version: String,
     pub(super) deterministic_failures: u32,

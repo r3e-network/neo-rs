@@ -22,6 +22,16 @@ pub struct HsmWallet {
     accounts: AccountIndex<HsmBackend>,
 }
 
+impl std::fmt::Debug for HsmWallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HsmWallet")
+            .field("name", &self.name)
+            .field("device_info", self.signer.device_info())
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
 impl HsmWallet {
     /// Builds a wallet from an initialized runtime and its validated active key.
     pub async fn from_runtime(
@@ -231,21 +241,21 @@ fn unlock_signer(signer: &Arc<dyn HsmSigner>, password: &str) -> WalletResult<()
         return Ok(());
     }
     let signer = Arc::clone(signer);
-    let password = password.to_string();
+    let password = zeroize::Zeroizing::new(password.to_string());
     run_hardware_operation(async move { signer.unlock(&password).await })
         .map_err(runtime_error)?
         .map_err(map_hsm_error)
 }
 
-/// Checks `password` against `signer` without leaving the signer unlocked.
+/// Checks `password` against `signer` without dropping an active unlocked session.
 ///
 /// A rejected PIN is reported as `Ok(false)`; any other failure is an error.
 fn signer_accepts_password(signer: &Arc<dyn HsmSigner>, password: &str) -> WalletResult<bool> {
-    if !signer.is_locked() {
-        return Ok(true);
-    }
-    let accepted = unlock_signer(signer, password);
-    signer.lock();
+    let signer = Arc::clone(signer);
+    let password = zeroize::Zeroizing::new(password.to_string());
+    let accepted = run_hardware_operation(async move { signer.verify_pin(&password).await })
+        .map_err(runtime_error)?
+        .map_err(map_hsm_error);
     match accepted {
         Ok(()) => Ok(true),
         Err(WalletError::InvalidPassword) => Ok(false),
@@ -488,5 +498,26 @@ mod tests {
             calls_before_failure + 1,
             "device failure path must reach the hardware boundary exactly once"
         );
+    }
+
+    #[test]
+    fn verify_password_checks_pin_even_when_unlocked_without_locking_session() {
+        let signer = Arc::new(MockHardwareSigner::new());
+        let settings = Arc::new(ProtocolSettings::default());
+        let wallet = unlocked_wallet(&signer, &settings);
+
+        assert!(!signer.is_locked());
+        assert!(
+            !wallet
+                .verify_password("wrong")
+                .expect("wrong pin returns false")
+        );
+        assert!(!signer.is_locked());
+        assert!(
+            wallet
+                .verify_password(PIN)
+                .expect("correct pin returns true")
+        );
+        assert!(!signer.is_locked());
     }
 }

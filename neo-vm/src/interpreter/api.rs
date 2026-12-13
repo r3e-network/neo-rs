@@ -17,6 +17,10 @@ pub struct InterpreterSemantics {
     pub zero_shift_converts_to_integer: bool,
     /// Whether HASKEY omits the post-Gorgon MaxItemSize index bound.
     pub pre_gorgon_collection_semantics: bool,
+    /// Whether ROLL preserves pre-HF_Huyao Roll_Before575 single-zero semantics.
+    pub pre_huyao_roll_semantics: bool,
+    /// Whether SETITEM on Buffer rejects negative bytes (`-128..=-1`), matching pre-HF_Huyao SetItem_Before606.
+    pub pre_huyao_set_item_buffer_unsigned: bool,
 }
 
 impl InterpreterSemantics {
@@ -24,6 +28,8 @@ impl InterpreterSemantics {
     pub const DEFAULT: Self = Self {
         zero_shift_converts_to_integer: true,
         pre_gorgon_collection_semantics: false,
+        pre_huyao_roll_semantics: false,
+        pre_huyao_set_item_buffer_unsigned: false,
     };
 }
 
@@ -44,6 +50,17 @@ pub trait SyscallProvider {
     /// Select hardfork-dependent opcode semantics for this execution.
     fn semantics(&self) -> InterpreterSemantics {
         InterpreterSemantics::DEFAULT
+    }
+
+    /// Whether errors returned by `syscall` / `callt` are uncatchable VM faults
+    /// (`true` for `ApplicationEngine`, matching C# `ExecuteNext`).
+    fn host_errors_are_fatal(&self) -> bool {
+        false
+    }
+
+    /// Value equality override for opaque host interop handles.
+    fn interop_equals(&self, left: u64, right: u64) -> bool {
+        left == right
     }
 
     /// Observe an instruction before execution.
@@ -206,7 +223,7 @@ pub fn interpret_with_stack_and_syscalls_at_with_initializer_and_result_limit<
 #[cfg(test)]
 mod try_catch_tests {
     use super::*;
-    use crate::{StackValue, VmState};
+    use crate::StackValue;
     use alloc::vec;
 
     mod error_syscall;
@@ -222,10 +239,34 @@ mod try_catch_tests {
             0x3d, 0x02, // ENDTRY offset=2
             0x12, // PUSH2
         ];
-        let mut provider = ErrorSyscall;
+        let mut provider = ErrorSyscall { fatal: false };
         let result =
             interpret_with_stack_and_syscalls_at(&script, Vec::new(), 0, &mut provider).unwrap();
-        assert_eq!(result.state, VmState::Halt);
+        assert_eq!(result.state, crate::VmState::Halt);
         assert_eq!(result.stack.len(), 3);
+
+        let mut fatal_provider = ErrorSyscall { fatal: true };
+        assert!(
+            interpret_with_stack_and_syscalls_at(&script, Vec::new(), 0, &mut fatal_provider)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_throw_inside_catch_runs_finally_before_unwinding() {
+        let script: Vec<u8> = vec![
+            0x3b, 0x07, 0x0c, // 0: TRY catch=7, finally=12
+            0x0c, 0x01, 0x61, // 3: PUSHDATA1 "a"
+            0x3a, // 6: THROW
+            0x45, // 7: DROP
+            0x0c, 0x01, 0x62, // 8: PUSHDATA1 "b"
+            0x3a, // 11: THROW
+            0x11, // 12: PUSH1 (finally side effect)
+            0x3f, // 13: ENDFINALLY -> rethrows "b"
+        ];
+        let mut provider = ErrorSyscall { fatal: false };
+        let err = interpret_with_stack_and_syscalls_at(&script, Vec::new(), 0, &mut provider)
+            .expect_err("rethrow from finally must fault");
+        assert!(err.contains("98"), "unexpected error: {err}");
     }
 }

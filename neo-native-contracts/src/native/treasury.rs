@@ -22,6 +22,7 @@ use neo_smart_contract::error::{CoreError as Error, CoreResult};
 use neo_smart_contract::impl_native_contract;
 
 /// The Treasury native contract.
+#[derive(Debug)]
 pub struct TreasuryContract {
     id: i32,
     hash: UInt160,
@@ -49,8 +50,10 @@ impl TreasuryContract {
     fn native_methods() -> Vec<NativeMethod> {
         neo_native_methods![
             safe "verify", fee = 1 << 5, flags = [READ_STATES], params = [], returns = Boolean;
-            safe "onNEP17Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, Any], returns = Void, names = ["from", "amount", "data"];
-            safe "onNEP11Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, ByteArray, Any], returns = Void, names = ["from", "amount", "tokenId", "data"];
+            safe "onNEP17Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, Any], returns = Void, deprecated = HfHuyao, names = ["from", "amount", "data"];
+            safe "onNEP17Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, Any], returns = Void, active = HfHuyao, names = ["from", "amount", "data"];
+            safe "onNEP11Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, ByteArray, Any], returns = Void, deprecated = HfHuyao, names = ["from", "amount", "tokenId", "data"];
+            safe "onNEP11Payment", fee = 1 << 5, flags = [], params = [Hash160, Integer, ByteArray, Any], returns = Void, active = HfHuyao, names = ["from", "amount", "tokenId", "data"];
         ]
     }
 
@@ -92,9 +95,9 @@ impl NativeContract for TreasuryContract {
         vec![Hardfork::HfFaun]
     }
 
-    fn supported_standards(
+    fn supported_standards_with(
         &self,
-        _settings: &neo_protocol::ProtocolSettings,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         _block_height: u32,
     ) -> Vec<String> {
         vec![
@@ -102,5 +105,49 @@ impl NativeContract for TreasuryContract {
             "NEP-27".to_string(),
             "NEP-30".to_string(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_protocol::ProtocolSettings;
+
+    #[test]
+    fn treasury_used_hardforks_and_versioned_methods_include_huyao() {
+        let treasury = TreasuryContract::new();
+        let used = treasury.used_hardforks();
+        assert!(used.contains(&Hardfork::HfFaun));
+        assert!(used.contains(&Hardfork::HfHuyao));
+
+        let mut settings = ProtocolSettings::default();
+        settings.hardforks.insert(Hardfork::HfFaun, 10);
+        settings.hardforks.insert(Hardfork::HfHuyao, 20);
+
+        let pre_huyao: Vec<_> = treasury
+            .methods()
+            .iter()
+            .filter(|m| m.is_active(&settings, 15))
+            .collect();
+        assert_eq!(pre_huyao.len(), 3);
+        assert!(
+            pre_huyao
+                .iter()
+                .filter(|m| m.name != "verify")
+                .all(|m| m.deprecated_in == Some(Hardfork::HfHuyao) && m.active_in.is_none())
+        );
+
+        let post_huyao: Vec<_> = treasury
+            .methods()
+            .iter()
+            .filter(|m| m.is_active(&settings, 20))
+            .collect();
+        assert_eq!(post_huyao.len(), 3);
+        assert!(
+            post_huyao
+                .iter()
+                .filter(|m| m.name != "verify")
+                .all(|m| m.active_in == Some(Hardfork::HfHuyao) && m.deprecated_in.is_none())
+        );
     }
 }

@@ -126,6 +126,12 @@ pub struct RemoteSessionPorts {
     pub dispatch: Arc<dyn InboundDispatchPort>,
 }
 
+impl std::fmt::Debug for RemoteSessionPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSessionPorts").finish_non_exhaustive()
+    }
+}
+
 /// Port bundle handed to the task manager (the scheduling side).
 ///
 /// Covers chain/mempool reads for sync-window planning, outbound peer requests,
@@ -140,6 +146,12 @@ pub struct TaskManagerPorts {
     pub peer_command: Arc<dyn PeerCommandPort>,
     /// Persistence/relay event subscription.
     pub persistence_events: Arc<dyn PersistenceEventPort>,
+}
+
+impl std::fmt::Debug for TaskManagerPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskManagerPorts").finish_non_exhaustive()
+    }
 }
 
 // ---------------------------------------------------------------------------

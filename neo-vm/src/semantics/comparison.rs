@@ -66,6 +66,43 @@ where
     ))
 }
 
+fn compare_ordered_values_strict<F>(
+    left: &StackValue,
+    right: &StackValue,
+    compare: F,
+) -> Result<bool, String>
+where
+    F: Fn(&BigInt, &BigInt) -> bool,
+{
+    Ok(compare(
+        &integer_value_for_ordering(left)?,
+        &integer_value_for_ordering(right)?,
+    ))
+}
+
+/// Strict numeric less-than for jump comparisons (faults on `Null`).
+pub fn strict_less_than_values(left: &StackValue, right: &StackValue) -> Result<bool, String> {
+    compare_ordered_values_strict(left, right, |left, right| left < right)
+}
+
+/// Strict numeric less-than-or-equal for jump comparisons (faults on `Null`).
+pub fn strict_less_or_equal_values(left: &StackValue, right: &StackValue) -> Result<bool, String> {
+    compare_ordered_values_strict(left, right, |left, right| left <= right)
+}
+
+/// Strict numeric greater-than for jump comparisons (faults on `Null`).
+pub fn strict_greater_than_values(left: &StackValue, right: &StackValue) -> Result<bool, String> {
+    compare_ordered_values_strict(left, right, |left, right| left > right)
+}
+
+/// Strict numeric greater-than-or-equal for jump comparisons (faults on `Null`).
+pub fn strict_greater_or_equal_values(
+    left: &StackValue,
+    right: &StackValue,
+) -> Result<bool, String> {
+    compare_ordered_values_strict(left, right, |left, right| left >= right)
+}
+
 fn integer_value_for_ordering(value: &StackValue) -> Result<BigInt, String> {
     integer_value(value, "expected integer on stack")
 }
@@ -122,16 +159,37 @@ pub fn boolean_value(value: &StackValue) -> bool {
     value.to_bool()
 }
 
+/// Zero-allocation NeoVM truthiness for a `ByteString` or integer byte slice.
+#[inline]
+#[must_use]
+pub fn boolean_bytes_value(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&byte| byte != 0)
+}
+
+/// Zero-allocation NeoVM truthiness for a `BigInt`.
+#[inline]
+#[must_use]
+pub fn boolean_bigint_value(value: &BigInt) -> bool {
+    !value.is_zero()
+}
+
+/// Zero-allocation NeoVM truthiness for a small signed integer.
+#[inline]
+#[must_use]
+pub fn boolean_i128_value(value: i128) -> bool {
+    value != 0
+}
+
 /// Boolean conversion through NeoVM's strict integer path for `NOT`.
 pub fn strict_boolean_value(value: &StackValue) -> Result<bool, String> {
     match value {
         StackValue::Boolean(value) => Ok(*value),
-        StackValue::Integer(value) => Ok(*value != 0),
+        StackValue::Integer(value) => Ok(boolean_i128_value(i128::from(*value))),
         StackValue::BigInteger(bytes) | StackValue::ByteString(bytes) => {
             if bytes.len() > numeric::MAX_INTEGER_SIZE {
                 return Err("integer size exceeds maximum".to_string());
             }
-            Ok(bytes.iter().any(|byte| *byte != 0))
+            Ok(boolean_bytes_value(bytes))
         }
         StackValue::Null => Ok(false),
         StackValue::Buffer(_)

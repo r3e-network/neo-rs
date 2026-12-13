@@ -50,6 +50,7 @@ pub enum ReentrancyGuardType {
 }
 
 /// Security context for native contract operations
+#[derive(Debug)]
 pub struct SecurityContext;
 
 impl SecurityContext {
@@ -94,6 +95,7 @@ impl SecurityContext {
 }
 
 /// RAII guard for reentrancy protection
+#[derive(Debug)]
 pub struct Guard {
     guard_type: ReentrancyGuardType,
 }
@@ -105,6 +107,7 @@ impl Drop for Guard {
 }
 
 /// Safe arithmetic operations for native contracts
+#[derive(Debug)]
 pub struct SafeArithmetic;
 
 impl SafeArithmetic {
@@ -117,9 +120,6 @@ impl SafeArithmetic {
 
     /// Safely subtract two BigInt values, checking the result doesn't go negative
     pub fn safe_sub(a: &BigInt, b: &BigInt) -> CoreResult<BigInt> {
-        if !strict_security_enforced() {
-            return Ok(a - b);
-        }
         let result = a - b;
         if result.is_negative() {
             return Err(CoreError::native_contract(
@@ -200,6 +200,7 @@ impl SafeArithmetic {
 }
 
 /// Permission validation utilities
+#[derive(Debug)]
 pub struct PermissionValidator;
 
 impl PermissionValidator {
@@ -266,6 +267,7 @@ impl PermissionValidator {
 }
 
 /// State consistency validation
+#[derive(Debug)]
 pub struct StateValidator;
 
 impl StateValidator {

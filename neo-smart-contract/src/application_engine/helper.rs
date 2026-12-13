@@ -2,7 +2,6 @@
 use super::*;
 use neo_cryptography::{ECCurve, ECPoint};
 use neo_vm::{BinarySerializer, Interoperable};
-use std::collections::HashSet;
 use std::fmt::Write;
 impl ApplicationEngine {
     /// Provides detailed stack information when the engine faults.
@@ -115,15 +114,17 @@ impl ApplicationEngine {
             .to_i64()
             .ok_or_else(|| "Integer too large".to_string())
     }
-    /// Helper to pop bytes from the stack
+    /// Helper to pop non-null bytes from the stack (matches C# non-nullable `byte[]` / `string` parameters).
     pub fn pop_bytes(&mut self) -> Result<Vec<u8>, String> {
         let item = self.pop()?;
+        if item.is_null() {
+            return Err("The argument can't be null.".to_string());
+        }
         item.as_bytes().map_err(|e| e.to_string())
     }
-    /// Helper to pop a string from the stack
+    /// Helper to pop a non-null UTF-8 string from the stack.
     pub fn pop_string(&mut self) -> Result<String, String> {
-        let item = self.pop()?;
-        let bytes = item.as_bytes().map_err(|e| e.to_string())?;
+        let bytes = self.pop_bytes()?;
         String::from_utf8(bytes).map_err(|_| "Invalid UTF-8".to_string())
     }
     /// Helper to pop an array from the stack
@@ -158,21 +159,6 @@ impl ApplicationEngine {
     pub fn get_current_block_time(&self) -> Result<u64, String> {
         self.current_block_timestamp()
     }
-    /// Reserves a notification slot, enforcing hardfork limits.
-    pub fn reserve_notification_slot(&mut self) -> Result<(), String> {
-        let state_arc = self.current_execution_state().map_err(|e| e.to_string())?;
-        let mut state = state_arc.lock();
-        if self.is_hardfork_enabled(Hardfork::HfEchidna)
-            && self.trigger_type() == TriggerType::Application
-            && state.notification_count >= MAX_NOTIFICATION_COUNT
-        {
-            return Err(format!(
-                "Maximum number of notifications `{MAX_NOTIFICATION_COUNT}` is reached."
-            ));
-        }
-        state.notification_count = state.notification_count.saturating_add(1);
-        Ok(())
-    }
     /// Helper to emit log event
     pub fn emit_log_event(&mut self, event: LogEventArgs) {
         self.push_log(event);
@@ -181,20 +167,15 @@ impl ApplicationEngine {
     pub fn emit_notify_event(&mut self, event: NotifyEventArgs) {
         self.push_notification(event);
     }
-    /// Ensures the notification payload size stays within protocol limits.
+    /// Ensures the notification payload size and structure stay within protocol limits.
     pub fn ensure_notification_size(&self, state: &[StackItem]) -> Result<(), String> {
-        detect_circular_reference(state)?;
         let limits = self.execution_limits();
-        let serialized =
-            BinarySerializer::serialize(&StackItem::from_array(state.to_vec()), limits)
-                .map_err(|e| e.clone())?;
-        if serialized.len() > MAX_NOTIFICATION_SIZE {
-            return Err(format!(
-                "Notification size {} exceeds maximum allowed size of {MAX_NOTIFICATION_SIZE} bytes",
-                serialized.len()
-            ));
-        }
-        Ok(())
+        BinarySerializer::serialize_with_limits(
+            &StackItem::from_array(state.to_vec()),
+            MAX_NOTIFICATION_SIZE,
+            limits.max_stack_size as usize,
+        )
+        .map(|_| ())
     }
     /// Sends a notification once all validation passes.
     /// The container can be None for system invocations (OnPersist/PostPersist).
@@ -215,6 +196,14 @@ impl ApplicationEngine {
         event_name: String,
         state: Vec<StackItem>,
     ) -> Result<i64, String> {
+        if self.is_hardfork_enabled(Hardfork::HfEchidna)
+            && self.trigger_type() == TriggerType::Application
+            && self.notifications().len() >= MAX_NOTIFICATION_COUNT
+        {
+            return Err(format!(
+                "Maximum number of notifications `{MAX_NOTIFICATION_COUNT}` is reached."
+            ));
+        }
         // Get optional container (can be None for OnPersist/PostPersist triggers)
         let container = self.script_container().cloned();
         let (copied, count) = clone_notification_state_counted(&state)?;
@@ -225,6 +214,10 @@ impl ApplicationEngine {
             copied,
         );
         self.emit_notify_event(notification);
+        if let Ok(state_arc) = self.current_execution_state() {
+            let mut exec_state = state_arc.lock();
+            exec_state.notification_count = exec_state.notification_count.saturating_add(1);
+        }
         Ok(count)
     }
     /// Helper to get notifications
@@ -247,79 +240,6 @@ enum CompoundKey {
     Array(usize),
     Struct(usize),
     Map(usize),
-}
-fn detect_circular_reference(state: &[StackItem]) -> Result<(), String> {
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    for item in state {
-        detect_stack_item_cycle(item, &mut visiting, &mut visited)?;
-    }
-    Ok(())
-}
-fn detect_stack_item_cycle(
-    item: &StackItem,
-    visiting: &mut HashSet<CompoundKey>,
-    visited: &mut HashSet<CompoundKey>,
-) -> Result<(), String> {
-    match item {
-        StackItem::Array(items) => {
-            let key = CompoundKey::Array(items.id());
-            detect_compound_cycle(
-                key,
-                visiting,
-                visited,
-                items.items(),
-                "Circular reference detected while serializing compound",
-            )
-        }
-        StackItem::Struct(items) => {
-            let key = CompoundKey::Struct(items.id());
-            detect_compound_cycle(
-                key,
-                visiting,
-                visited,
-                items.items(),
-                "Circular reference detected while serializing compound",
-            )
-        }
-        StackItem::Map(entries) => {
-            let key = CompoundKey::Map(entries.id());
-            if visited.contains(&key) {
-                return Ok(());
-            }
-            if !visiting.insert(key) {
-                return Err("Circular reference detected while serializing map".to_string());
-            }
-            for (entry_key, entry_value) in entries.iter() {
-                detect_stack_item_cycle(&entry_key, visiting, visited)?;
-                detect_stack_item_cycle(&entry_value, visiting, visited)?;
-            }
-            visiting.remove(&key);
-            visited.insert(key);
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-fn detect_compound_cycle(
-    key: CompoundKey,
-    visiting: &mut HashSet<CompoundKey>,
-    visited: &mut HashSet<CompoundKey>,
-    items: Vec<StackItem>,
-    cycle_message: &str,
-) -> Result<(), String> {
-    if visited.contains(&key) {
-        return Ok(());
-    }
-    if !visiting.insert(key) {
-        return Err(cycle_message.to_string());
-    }
-    for item in items {
-        detect_stack_item_cycle(&item, visiting, visited)?;
-    }
-    visiting.remove(&key);
-    visited.insert(key);
-    Ok(())
 }
 /// Legacy 3-argument mirror of C# `SendNotification(hash, name, state)`; only
 /// the tests exercise the copy without needing the visit count.
@@ -365,6 +285,9 @@ fn clone_stack_item_as_immutable(
                 cloned_items.push(clone_stack_item_as_immutable(&element, seen, count)?);
             }
             let cloned_item = StackItem::from_array(cloned_items);
+            if let StackItem::Array(arr) = &cloned_item {
+                arr.set_read_only(true);
+            }
             seen.insert(key, cloned_item.clone());
             Ok(cloned_item)
         }
@@ -378,6 +301,9 @@ fn clone_stack_item_as_immutable(
                 cloned_items.push(clone_stack_item_as_immutable(&element, seen, count)?);
             }
             let cloned_item = StackItem::from_struct(cloned_items);
+            if let StackItem::Struct(s) = &cloned_item {
+                s.set_read_only(true);
+            }
             seen.insert(key, cloned_item.clone());
             Ok(cloned_item)
         }
@@ -388,11 +314,15 @@ fn clone_stack_item_as_immutable(
             }
             let mut cloned_entries = Vec::with_capacity(entries.len());
             for (entry_key, entry_value) in entries.iter() {
-                let cloned_key = clone_stack_item_as_immutable(&entry_key, seen, count)?;
+                // C# `Map.DeepCopy` copies primitive keys directly without incrementing `count`.
+                let cloned_key = entry_key.clone();
                 let cloned_value = clone_stack_item_as_immutable(&entry_value, seen, count)?;
                 cloned_entries.push((cloned_key, cloned_value));
             }
             let cloned_item = StackItem::from_map(cloned_entries);
+            if let StackItem::Map(map) = &cloned_item {
+                map.set_read_only(true);
+            }
             seen.insert(key, cloned_item.clone());
             Ok(cloned_item)
         }
@@ -436,5 +366,24 @@ mod tests {
             items.items(),
             vec![StackItem::from_byte_string(vec![0x01, 0x07])]
         );
+        assert!(
+            items.is_read_only(),
+            "cloned notification array must be read-only"
+        );
+    }
+
+    #[test]
+    fn clone_notification_state_marks_compounds_readonly_and_excludes_map_keys_from_count() {
+        let map = StackItem::from_map(vec![
+            (StackItem::from_byte_string(b"k1"), StackItem::from_int(1)),
+            (StackItem::from_byte_string(b"k2"), StackItem::from_int(2)),
+        ]);
+        let (cloned, count) = clone_notification_state_counted(&[map]).expect("clone map");
+        // Root state (1) + Map (1) + 2 values (2) = 4 (keys excluded, matching C# Map.DeepCopy).
+        assert_eq!(count, 4);
+        let StackItem::Map(cloned_map) = &cloned[0] else {
+            panic!("expected map");
+        };
+        assert!(cloned_map.is_read_only());
     }
 }

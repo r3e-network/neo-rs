@@ -4,7 +4,7 @@
 //! (like blockchain events) to the WebSocket subscription system.
 
 use super::events::WsEvent;
-use neo_primitives::UInt256;
+use neo_primitives::{UInt160, UInt256};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::debug;
@@ -13,6 +13,7 @@ use tracing::debug;
 ///
 /// This bridge subscribes to an external event source and converts
 /// events to `WsEvent` for WebSocket clients.
+#[derive(Debug)]
 pub struct WsEventBridge {
     /// Sender for WebSocket events
     ws_sender: broadcast::Sender<WsEvent>,
@@ -68,7 +69,7 @@ impl WsEventBridge {
     /// Publish a contract notification event
     pub fn notify_contract_event(
         &self,
-        contract: &UInt256,
+        contract: &UInt160,
         event_name: &str,
         state: serde_json::Value,
     ) {

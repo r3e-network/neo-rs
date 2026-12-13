@@ -1,5 +1,6 @@
 use super::*;
 impl AttestationService {
+    /// Validates an attestation report signature and quote policy options.
     pub fn verify_report(&self, report: &AttestationReport) -> TeeResult<bool> {
         // Check if simulated reports are allowed
         if report.report_type == ReportType::Simulated && !self.config.allow_simulated {

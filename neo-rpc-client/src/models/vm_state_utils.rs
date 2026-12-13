@@ -2,14 +2,13 @@ use super::super::utility::required_string;
 use neo_json::{JObject, JToken};
 use neo_vm::VmState;
 
-pub fn vm_state_to_string(state: VmState) -> String {
+pub(super) fn vm_state_to_string(state: VmState) -> String {
     state
         .final_name()
-        .expect("RPC VM state must be final")
-        .to_string()
+        .map_or_else(|| format!("{state:?}").to_ascii_uppercase(), str::to_string)
 }
 
-pub fn vm_state_from_str(value: &str) -> Option<VmState> {
+pub(super) fn vm_state_from_str(value: &str) -> Option<VmState> {
     let normalized = value.trim().to_ascii_uppercase();
     match normalized.as_str() {
         "HALT" => Some(VmState::Halt),

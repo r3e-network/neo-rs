@@ -131,6 +131,14 @@ pub struct SignerProviderRegistry {
     providers: BTreeMap<String, Arc<dyn SignerProvider>>,
 }
 
+impl std::fmt::Debug for SignerProviderRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignerProviderRegistry")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 impl SignerProviderRegistry {
     /// Creates an empty registry.
     #[must_use]

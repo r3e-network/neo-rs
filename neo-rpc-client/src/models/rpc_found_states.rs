@@ -11,10 +11,9 @@
 
 use super::super::utility::{base64_string_token, object_array, optional_base64_field_lossy};
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Found states result matching C# `RpcFoundStates`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcFoundStates {
     /// Whether results were truncated
     pub truncated: bool,
@@ -92,6 +91,12 @@ impl RpcFoundStates {
         json
     }
 }
+
+wire_serde!(
+    RpcFoundStates,
+    RpcFoundStates::to_json,
+    RpcFoundStates::from_json
+);
 
 #[cfg(test)]
 mod tests {

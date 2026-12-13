@@ -9,6 +9,23 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbStore {
         }
     }
 
+    fn try_multi_get(&self, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if keys.len() == 1 {
+            return vec![self.try_get(&keys[0])];
+        }
+        self.db
+            .multi_get(keys)
+            .into_iter()
+            .map(|res| match res {
+                Ok(value) => value,
+                Err(err) => fail_fast_read("multi_get", &err),
+            })
+            .collect()
+    }
+
     fn find(
         &self,
         key_prefix: Option<&Vec<u8>>,
@@ -22,6 +39,26 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbStore {
             &self.read_ahead_config,
             "iterator",
         )
+    }
+
+    fn find_backward_from(
+        &self,
+        key_prefix: Option<&Vec<u8>>,
+        upper_bound_prefix: &Vec<u8>,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        let Some(iterator) = provider::reverse_bounded_prefix_iterator(
+            self.db.as_ref(),
+            None,
+            key_prefix.map(Vec::as_slice),
+            upper_bound_prefix.as_slice(),
+            &self.read_ahead_config,
+        ) else {
+            return Box::new(std::iter::empty());
+        };
+        Box::new(iterator.map(|res| match res {
+            Ok((key, value)) => (key.to_vec(), value.to_vec()),
+            Err(err) => fail_fast_read("iterator", &err),
+        }))
     }
 }
 
@@ -39,18 +76,65 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbStore {
             }
         }
 
-        let raw = key.to_array();
-        let result = match self.db.get(&raw) {
-            Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes)),
+        let result = key.with_serialized_bytes(|raw| match self.db.get_pinned(raw) {
+            Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes.as_ref().to_vec())),
             Ok(None) => None,
             Err(err) => fail_fast_read("get", &err),
-        };
+        });
 
         if let Some(item) = &result {
             self.fill_read_cache(key, item, generation);
         }
 
         result
+    }
+
+    fn try_multi_get(&self, keys: &[StorageKey]) -> Vec<Option<StorageItem>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if keys.len() == 1 {
+            return vec![self.try_get(&keys[0])];
+        }
+
+        let generation = self.read_cache_generation();
+        let mut results = vec![None; keys.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_raw_keys = Vec::new();
+
+        if let Some(ref cache) = self.read_cache {
+            let _gate = self.cache_gate.read();
+            for (idx, key) in keys.iter().enumerate() {
+                if let Some(item) = cache.get(key) {
+                    results[idx] = Some(item);
+                } else {
+                    miss_indices.push(idx);
+                    miss_raw_keys.push(key.to_array());
+                }
+            }
+        } else {
+            miss_indices.extend(0..keys.len());
+            miss_raw_keys.extend(keys.iter().map(StorageKey::to_array));
+        }
+
+        if miss_raw_keys.is_empty() {
+            return results;
+        }
+
+        let fetched = self.db.multi_get(&miss_raw_keys);
+        for (idx, res) in miss_indices.into_iter().zip(fetched) {
+            let value = match res {
+                Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes)),
+                Ok(None) => None,
+                Err(err) => fail_fast_read("multi_get", &err),
+            };
+            if let Some(item) = &value {
+                self.fill_read_cache(&keys[idx], item, generation);
+            }
+            results[idx] = value;
+        }
+
+        results
     }
 
     fn find(
@@ -110,15 +194,7 @@ impl ReadOnlyStore for RocksDbStore {
         }
 
         let prefix_bytes = key_prefix.map(StorageKey::to_array);
-        // The cursor only narrows the scan while it lies inside the namespace.
-        let cursor = start
-            .filter(|cursor| {
-                prefix_bytes
-                    .as_ref()
-                    .is_none_or(|prefix| cursor.as_bytes().starts_with(prefix))
-            })
-            .cloned();
-        let cursor_bytes = cursor.as_ref().map(StorageKey::to_array);
+        let cursor_bytes = start.map(StorageKey::to_array);
 
         let mut entries = Vec::with_capacity(limit.min(64));
         let push = |key_vec: Vec<u8>, value: Vec<u8>, entries: &mut Vec<_>| {
@@ -128,10 +204,10 @@ impl ReadOnlyStore for RocksDbStore {
                 return false;
             }
             let storage_key = StorageKey::from_bytes(&key_vec);
-            if let Some(cursor) = cursor.as_ref() {
+            if let Some(cursor) = cursor_bytes.as_deref() {
                 let outside = match direction {
-                    SeekDirection::Forward => storage_key <= *cursor,
-                    SeekDirection::Backward => storage_key >= *cursor,
+                    SeekDirection::Forward => key_vec.as_slice() <= cursor,
+                    SeekDirection::Backward => key_vec.as_slice() >= cursor,
                 };
                 if outside {
                     return true;
@@ -143,10 +219,19 @@ impl ReadOnlyStore for RocksDbStore {
 
         match direction {
             SeekDirection::Forward => {
-                let seek = cursor_bytes
-                    .as_deref()
-                    .or(prefix_bytes.as_deref())
-                    .unwrap_or(&[]);
+                if let (Some(prefix), Some(cursor)) =
+                    (prefix_bytes.as_deref(), cursor_bytes.as_deref())
+                    && provider::prefix_successor(prefix)
+                        .is_some_and(|upper| cursor >= upper.as_slice())
+                {
+                    return Vec::new();
+                }
+                let seek = match (prefix_bytes.as_deref(), cursor_bytes.as_deref()) {
+                    (Some(prefix), Some(cursor)) if cursor > prefix => cursor,
+                    (Some(prefix), _) => prefix,
+                    (None, Some(cursor)) => cursor,
+                    (None, None) => &[],
+                };
                 for res in self.iterator_from(seek, SeekDirection::Forward) {
                     let (key, value) = match res {
                         Ok(entry) => entry,
@@ -161,11 +246,26 @@ impl ReadOnlyStore for RocksDbStore {
                 }
             }
             SeekDirection::Backward => {
+                if let (Some(prefix), Some(cursor)) =
+                    (prefix_bytes.as_deref(), cursor_bytes.as_deref())
+                    && cursor <= prefix
+                {
+                    return Vec::new();
+                }
+                let from = match (prefix_bytes.as_deref(), cursor_bytes.as_deref()) {
+                    (Some(prefix), Some(cursor))
+                        if provider::prefix_successor(prefix)
+                            .is_some_and(|upper| cursor >= upper.as_slice()) =>
+                    {
+                        None
+                    }
+                    (_, cursor) => cursor,
+                };
                 let iter = provider::reverse_prefix_iterator_from(
                     self.db.as_ref(),
                     None,
                     prefix_bytes.as_deref().unwrap_or(&[]),
-                    cursor_bytes.as_deref(),
+                    from,
                     &self.read_ahead_config,
                 );
                 for res in iter {

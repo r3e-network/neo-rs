@@ -254,8 +254,8 @@ fn test_version_zero_accepted() {
 
 #[test]
 fn test_nonzero_version_rejected() {
-    // Validates: version ≠ 0 rejection in validate() method
-
+    // C# defers Block.Version mismatch rejection to OnPrepareRequestReceived ->
+    // BlockRejectedByPolicy rather than failing PrepareRequest wire parsing.
     let msg = PrepareRequestMessage::new(
         100,
         0,
@@ -267,8 +267,11 @@ fn test_nonzero_version_rejected() {
         vec![],
     );
 
-    assert!(msg.validate(0).is_err());
-    assert!(msg.validate(0).unwrap_err().to_string().contains("version"));
+    assert!(msg.validate(0).is_ok());
+    let encoded = msg.serialize();
+    let decoded = PrepareRequestMessage::deserialize_body(&encoded, 100, 0, 0)
+        .expect("wire body must deserialize non-zero version for policy handling");
+    assert_eq!(decoded.version, 1);
 }
 
 // ============================================================================

@@ -10,7 +10,7 @@ use neo_tee::attestation::AttestationService;
 use neo_tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use std::sync::Arc;
 
-pub use neo_tee::runtime::{
+pub(crate) use neo_tee::runtime::{
     PrivacyEncryption, TeeRuntime, active_runtime, clear_active_runtime, register_active_runtime,
 };
 
@@ -20,14 +20,14 @@ pub use neo_tee::runtime::{
 /// Holds the configured client-facing intake KEM plus the enclave attestation
 /// service so submissions are answered with an attestation report containing
 /// the enclave measurements.
-pub struct PrivacySubmitter {
+pub(crate) struct PrivacySubmitter {
     kem: Arc<KeyEncapsulation>,
     attestation: AttestationService,
 }
 
 /// Builds the host-side submitter for the encrypted RPC submission endpoint.
 /// Returns `None` when privacy mode is off (no intake KEM is installed).
-pub fn privacy_submitter(runtime: &TeeRuntime) -> Option<Arc<PrivacySubmitter>> {
+pub(crate) fn privacy_submitter(runtime: &TeeRuntime) -> Option<Arc<PrivacySubmitter>> {
     let kem = runtime.intake_kem().cloned()?;
     let attestation = AttestationService::new(runtime.enclave.clone()).ok()?;
     Some(Arc::new(PrivacySubmitter { kem, attestation }))
@@ -140,7 +140,7 @@ mod tests {
             1000,
             PrivacyEncryption::CommitteeKey {
                 epoch_id: 9,
-                secret: [0x21u8; 32],
+                secret: [0x21u8; 32].into(),
             },
         )
         .expect("TEE runtime with committee privacy");

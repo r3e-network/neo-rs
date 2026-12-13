@@ -98,6 +98,7 @@ impl DurableSigningStore {
                         "signing journal contains a corrupt event: {source}"
                     )),
                     OpenError::Replay(error) => error,
+                    _ => storage_error("failed to open signing journal: unknown open error"),
                 }
             })?;
 
@@ -116,6 +117,7 @@ impl DurableSigningStore {
             AppendError::Io(error) => {
                 storage_error(format!("failed to durably append signing state: {error}"))
             }
+            _ => storage_error("failed to append signing state: unknown append error"),
         })?;
         Ok(())
     }
@@ -235,8 +237,13 @@ fn replay_event(state: &mut SigningState, event: JournalEvent) -> SignResult<()>
             state.apply_completion(&request_id, response);
         }
         JournalEvent::Fail { request_id, error } => {
-            if state.record(&request_id).is_none() {
+            let Some(record) = state.record(&request_id) else {
                 return Err(storage_error("signing journal fails an unknown request"));
+            };
+            if record.state != SigningRequestState::Pending {
+                return Err(storage_error(
+                    "signing journal fails a request that is already in a terminal state",
+                ));
             }
             state.apply_failure(&request_id, error);
         }
@@ -491,5 +498,51 @@ mod tests {
         let _first = DurableSigningStore::open(&path).expect("first");
         let error = DurableSigningStore::open(&path).expect_err("second must fail");
         assert_eq!(error.code, SignErrorCode::StorageFailure);
+    }
+
+    #[tokio::test]
+    async fn fail_and_replayed_fail_cannot_overwrite_terminal_completed_request() {
+        let directory = tempdir().expect("temp dir");
+        let path = directory.path().join("signing.jsonl");
+        {
+            let store = DurableSigningStore::open(&path).expect("open");
+            store.begin(begin_request("done")).await.expect("begin");
+            store
+                .complete("done", response("done"))
+                .await
+                .expect("complete");
+
+            let err = store
+                .fail(
+                    "done",
+                    SignError::new(SignErrorCode::ProviderFailure, "late failure"),
+                )
+                .await
+                .expect_err("late fail must not overwrite Succeeded state");
+            assert_eq!(err.code, SignErrorCode::CorruptState);
+            let status = store
+                .status("done", "wallet", [7; 32])
+                .await
+                .expect("status");
+            assert!(
+                matches!(status, SigningRequestStatus::Succeeded(_)),
+                "expected Succeeded status, got {status:?}"
+            );
+        }
+
+        // Also test journal replay rejecting a forged trailing Fail after Complete.
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).expect("append");
+            let late_fail = JournalEvent::Fail {
+                request_id: "done".to_string(),
+                error: SignError::new(SignErrorCode::ProviderFailure, "replayed fail"),
+            };
+            let line = serde_json::to_string(&late_fail).expect("serialize");
+            writeln!(file, "{line}").expect("write fail event");
+            file.sync_all().expect("sync");
+        }
+        let err = DurableSigningStore::open(&path)
+            .expect_err("journal replay must reject Fail after Complete");
+        assert_eq!(err.code, SignErrorCode::StorageFailure);
     }
 }

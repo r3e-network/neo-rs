@@ -15,15 +15,11 @@ impl ContractManagement {
             .get_calling_script_hash()
             .ok_or_else(|| Error::invalid_operation("No calling context"))?;
 
-        // Get contract to destroy
-        let contract = {
-            let storage = self.storage.read();
-
-            storage
-                .contracts
-                .get(&contract_hash)
-                .cloned()
-                .ok_or_else(|| Error::invalid_operation("Contract not found"))?
+        // Get contract to destroy from the execution snapshot; C# returns early as a no-op if absent.
+        let Some(contract) =
+            Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &contract_hash)?
+        else {
+            return Ok(());
         };
 
         // C# v3.10.1 destroy has two versions: pre-Gorgon (V0) blocks the
@@ -37,24 +33,15 @@ impl ContractManagement {
             PolicyContract::new().clean_whitelist(engine, &contract)?;
         }
 
-        // Update in-memory cache
-        {
-            let mut storage = self.storage.write();
-
-            storage.contracts.remove(&contract_hash);
-            storage.contract_ids.remove(&contract.id);
-            storage.contract_count = storage.contract_count.saturating_sub(1);
-        }
-
         // NOTE: contract_count is NOT persisted — C# derives it at runtime.
         let context = engine.get_native_storage_context(&self.hash)?;
         engine.delete_storage_item(&context, &Self::contract_storage_key(&contract_hash))?;
         engine.delete_storage_item(&context, &Self::contract_id_storage_key(contract.id))?;
         engine.delete_storage_item(&context, &Self::contract_id_storage_key_legacy(contract.id))?;
 
-        // Clear storage while the contract id is still available locally, then
-        // invalidate the metadata before any subsequent hook can observe it.
-        engine.clear_contract_storage(&contract_hash)?;
+        // Clear storage using `contract.id` directly because the contract metadata
+        // keys were deleted above, then remove the per-engine contract cache.
+        engine.clear_contract_storage_by_id(contract.id)?;
         engine.remove_contract_cache(&contract_hash);
 
         // Block the contract hash (pre-Gorgon ordering) so it cannot be

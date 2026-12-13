@@ -50,9 +50,13 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 /// Empty-block write-back batching used for package imports unless the
 /// operator set `NEO_IMPORT_EMPTY_BATCH_SIZE` themselves.
-const FAST_SYNC_EMPTY_BATCH_SIZE: &str = "512";
+const FAST_SYNC_EMPTY_BATCH_SIZE: usize = 512;
 /// Read chunk for streaming MD5 over large package files.
 const MD5_CHUNK: usize = 4 * 1024 * 1024;
+/// Maximum size of the NGD fast-sync catalog JSON document (4 MiB).
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum extracted `.acc` payload size (64 GiB).
+const MAX_ACC_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// The NGD sync catalog document.
 ///
@@ -86,9 +90,12 @@ struct NgdPackage {
 
 impl NgdPackage {
     /// A package is usable only when the catalog filled every field the
-    /// bootstrap depends on.
+    /// bootstrap depends on and `md5` is a 32-character hexadecimal digest.
     fn is_usable(&self) -> bool {
-        !self.path.is_empty() && !self.md5.is_empty() && self.end > self.start
+        !self.path.is_empty()
+            && self.md5.len() == 32
+            && self.md5.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.end > self.start
     }
 }
 
@@ -190,8 +197,13 @@ pub(crate) async fn run_ngd_fast_sync(
         acc = %acc_path.display(),
         "fast sync: importing the NGD data package"
     );
-    let summary = crate::import_acc::import_acc_file(system, &acc_path, storage_path)
-        .context("fast sync: failed to import the NGD data package")?;
+    let summary = crate::import_acc::import_acc_file_with_default_empty_batch(
+        system,
+        &acc_path,
+        storage_path,
+        FAST_SYNC_EMPTY_BATCH_SIZE,
+    )
+    .context("fast sync: failed to import the NGD data package")?;
     info!(
         target: "neo::fast_sync",
         imported = summary.imported,
@@ -211,38 +223,6 @@ pub(crate) async fn run_ngd_fast_sync(
     Ok(())
 }
 
-/// Applies the import-scoped acceleration defaults for a package bootstrap.
-///
-/// The high-throughput RocksDB batch profile and empty-block write-back
-/// batching were A/B-validated on full mainnet replays; both stay import-
-/// scoped, and explicit operator settings are never overridden.
-pub(crate) fn apply_fast_sync_import_defaults() {
-    // SAFETY: called from the startup task before the storage backend is
-    // constructed and before the import session reads these variables. The
-    // Tokio worker threads are idle at this point, so no concurrent getenv
-    // can race with these writes.
-    unsafe {
-        if !neo_primitives::env::is_set("NEO_ROCKSDB_BATCH_PROFILE") {
-            std::env::set_var("NEO_ROCKSDB_BATCH_PROFILE", "high_throughput");
-            info!(
-                target: "neo::fast_sync",
-                profile = "high_throughput",
-                "fast sync: auto-selected RocksDB high-throughput batch profile \
-                 (set NEO_ROCKSDB_BATCH_PROFILE to override)"
-            );
-        }
-        if !neo_primitives::env::is_set("NEO_IMPORT_EMPTY_BATCH_SIZE") {
-            std::env::set_var("NEO_IMPORT_EMPTY_BATCH_SIZE", FAST_SYNC_EMPTY_BATCH_SIZE);
-            info!(
-                target: "neo::fast_sync",
-                batch_size = FAST_SYNC_EMPTY_BATCH_SIZE,
-                "fast sync: enabled empty-block write-back batching \
-                 (set NEO_IMPORT_EMPTY_BATCH_SIZE to override)"
-            );
-        }
-    }
-}
-
 impl NgdCatalog {
     fn network(&self, key: &str) -> Option<&NgdNetworkPackages> {
         match key {
@@ -258,13 +238,20 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
         .connect_timeout(Duration::from_secs(30))
         .timeout(CATALOG_TIMEOUT)
         .build()?;
-    let catalog: NgdCatalog = client
-        .get(source_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let mut response = client.get(source_url).send().await?.error_for_status()?;
+    if let Some(len) = response.content_length()
+        && len > MAX_CATALOG_BYTES as u64
+    {
+        bail!("fast sync catalog content-length {len} exceeds {MAX_CATALOG_BYTES} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+            bail!("fast sync catalog exceeds {MAX_CATALOG_BYTES} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let catalog: NgdCatalog = serde_json::from_slice(&bytes)?;
     Ok(catalog)
 }
 
@@ -356,15 +343,18 @@ async fn download_attempt(
         .content_length()
         .map(|len| if resuming { resume_from + len } else { len });
     let mut downloaded = if resuming { resume_from } else { 0 };
+    let mut interval_bytes: u64 = 0;
     let mut last_log = std::time::Instant::now();
-    let started = std::time::Instant::now();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
+        let len = chunk.len() as u64;
+        downloaded += len;
+        interval_bytes += len;
         if last_log.elapsed() >= PROGRESS_INTERVAL {
-            let rate = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
+            let elapsed_secs = last_log.elapsed().as_secs_f64().max(0.001);
+            let rate = (interval_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
             info!(
                 target: "neo::fast_sync",
                 downloaded_mb = (downloaded / 1024 / 1024),
@@ -372,6 +362,7 @@ async fn download_attempt(
                 rate_mb_per_s = format_args!("{rate:.1}"),
                 "fast sync: downloading package"
             );
+            interval_bytes = 0;
             last_log = std::time::Instant::now();
         }
     }
@@ -416,9 +407,34 @@ fn extract_acc(zip_path: &Path, cache_dir: &Path) -> Result<PathBuf> {
         .unwrap_or_else(|| "package.acc".to_string());
     let out_path = cache_dir.join(file_name);
     let mut entry = archive.by_name(&entry_name)?;
+    if entry.size() > MAX_ACC_EXTRACT_BYTES {
+        bail!(
+            "fast sync archive entry '{}' size {} exceeds {} byte limit",
+            entry_name,
+            entry.size(),
+            MAX_ACC_EXTRACT_BYTES
+        );
+    }
     let mut out = fs::File::create(&out_path)?;
-    std::io::copy(&mut entry, &mut out)?;
+    if let Err(err) = copy_bounded(&mut entry, &mut out, MAX_ACC_EXTRACT_BYTES) {
+        drop(out);
+        let _ = fs::remove_file(&out_path);
+        return Err(err);
+    }
     Ok(out_path)
+}
+
+fn copy_bounded<R: Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: u64,
+) -> Result<u64> {
+    let mut limited = reader.by_ref().take(limit.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)?;
+    if copied > limit {
+        bail!("fast sync archive entry exceeds {limit} byte extraction limit");
+    }
+    Ok(copied)
 }
 
 /// Removes the archive, the extracted payload, and the import's offset index.

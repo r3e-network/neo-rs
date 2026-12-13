@@ -8,13 +8,13 @@ use warp::http::header::{
 use warp::reply::Response as HttpResponse;
 
 #[derive(Clone)]
-pub struct BasicAuth {
+pub(crate) struct BasicAuth {
     pub(super) user: Vec<u8>,
     pub(super) pass: Vec<u8>,
 }
 
 impl BasicAuth {
-    pub fn from_settings(settings: &RpcServerConfig) -> Option<Self> {
+    pub(crate) fn from_settings(settings: &RpcServerConfig) -> Option<Self> {
         if settings.rpc_user.trim().is_empty() {
             return None;
         }
@@ -142,12 +142,12 @@ pub(super) fn apply_cors(
         );
         response.headers_mut().insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type"),
+            HeaderValue::from_static("content-type, authorization"),
         );
     }
 }
 
-pub fn verify_basic_auth(header: Option<&str>, auth: &BasicAuth) -> bool {
+pub(super) fn verify_basic_auth(header: Option<&str>, auth: &BasicAuth) -> bool {
     let header = match header {
         Some(value) => value.trim(),
         None => return false,

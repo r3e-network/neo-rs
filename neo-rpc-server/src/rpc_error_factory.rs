@@ -7,12 +7,12 @@ use neo_primitives::UInt160;
 
 use super::rpc_error::RpcError;
 
-pub fn invalid_contract_verification_hash(contract_hash: &UInt160) -> RpcError {
+pub(crate) fn invalid_contract_verification_hash(contract_hash: &UInt160) -> RpcError {
     RpcError::invalid_contract_verification().with_data(format!(
         "The smart contract {contract_hash} haven't got verify method."
     ))
 }
 
-pub fn invalid_contract_verification(data: impl Into<String>) -> RpcError {
+pub(crate) fn invalid_contract_verification(data: impl Into<String>) -> RpcError {
     RpcError::invalid_contract_verification().with_data(data)
 }

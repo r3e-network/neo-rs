@@ -61,6 +61,12 @@ impl ApplicationEngine {
         if self.state() != VMState::BREAK || self.vm_engine.engine().invocation_stack().len() != 1 {
             return Some(DirectTransferDeclineReason::EngineState);
         }
+        if !self
+            .get_current_call_flags()
+            .is_ok_and(|flags| flags.contains(CallFlags::READ_STATES | CallFlags::ALLOW_CALL))
+        {
+            return Some(DirectTransferDeclineReason::EngineState);
+        }
         let (Ok(contract_hash), Ok(sender), Ok(recipient)) = (
             UInt160::from_bytes(&params.contract_hash),
             UInt160::from_bytes(&params.from),
@@ -70,12 +76,12 @@ impl ApplicationEngine {
             // identities mean the engine state is unusable, so stay canonical.
             return Some(DirectTransferDeclineReason::EngineState);
         };
-        let block_height = self.current_block_index();
+        let block_height = self.persisting_index();
         let Some(native) = self.native_registry.get(&contract_hash) else {
             return Some(DirectTransferDeclineReason::NativeUnavailable);
         };
         if !matches!(native.name(), "NeoToken" | "GasToken")
-            || !native.is_active(&self.protocol_settings, block_height)
+            || !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
         {
             return Some(DirectTransferDeclineReason::NativeUnavailable);
         }
@@ -87,6 +93,8 @@ impl ApplicationEngine {
         //
         // A failed state read proves nothing: only a confirmed plain-account
         // participant keeps acceleration eligible.
+        let check_blocked =
+            native.name() == "NeoToken" && self.is_hardfork_enabled(Hardfork::HfHuyao);
         for participant in [&sender, &recipient] {
             if !matches!(
                 self.direct_transfer_contract_participant(participant),
@@ -94,19 +102,15 @@ impl ApplicationEngine {
             ) {
                 return Some(DirectTransferDeclineReason::ParticipantKind);
             }
+            if check_blocked && !matches!(self.is_account_blocked_cached(participant), Ok(false)) {
+                return Some(DirectTransferDeclineReason::ParticipantKind);
+            }
         }
         // Faun fixed-fee whitelisting changes both wrapper and native fees.
         // The first direct-dispatch version deliberately declines these calls.
-        if self
-            .protocol_settings
-            .is_hardfork_enabled(Hardfork::HfFaun, block_height)
+        if self.is_hardfork_enabled(Hardfork::HfFaun)
             && !matches!(
-                self.native_state_reader.whitelisted_fee(
-                    self.snapshot_cache.as_ref(),
-                    &contract_hash,
-                    "transfer",
-                    4,
-                ),
+                self.whitelisted_native_fee(contract_hash, "transfer", 4),
                 Ok(None)
             )
         {

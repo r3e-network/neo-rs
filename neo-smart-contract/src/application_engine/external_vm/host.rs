@@ -45,14 +45,19 @@ impl ExternalVmHost<'_> {
         self.export_canonical_stack(stack)
     }
 
-    fn execute_nested_to_depth(&mut self, target_depth: usize) -> std::result::Result<(), String> {
+    pub(super) fn execute_nested_to_depth(
+        &mut self,
+        target_depth: usize,
+    ) -> std::result::Result<(), String> {
         if self.engine.vm_engine.engine().invocation_stack().len() <= target_depth {
             return Ok(());
         }
-        match self
+        self.engine.vm_engine.engine_mut().instructions_executed = self.instructions_executed;
+        let state = self
             .engine
-            .execute_until_invocation_stack_depth(target_depth)
-        {
+            .execute_until_invocation_stack_depth(target_depth);
+        self.instructions_executed = self.engine.vm_engine.engine().instructions_executed;
+        match state {
             VMState::FAULT => Err(self
                 .engine
                 .fault_exception()

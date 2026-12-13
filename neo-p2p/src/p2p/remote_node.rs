@@ -2,6 +2,7 @@
 //! Submodules: handshake.rs, timers.rs, inventory.rs, outbound_queue.rs,
 //! routing.rs, message_handlers.rs, pending_known_hashes.rs.
 
+mod actor;
 mod alerts;
 mod bloom_filter;
 mod handshake;
@@ -12,11 +13,15 @@ mod outbound_queue;
 mod peer_messages;
 mod pending_known_hashes;
 mod routing;
+#[cfg(test)]
+mod tests;
 mod timers;
+
+pub use actor::RemoteNodeCommand;
 
 use super::{
     channels_config::ChannelsConfig,
-    connection::{ConnectionState, PeerConnection},
+    connection::{ConnectionState, PeerConnection, PeerReader, PeerWriter},
     local_node::{LocalNode, RemoteNodeSnapshot},
     payloads::VersionPayload,
     peer::PeerCommand,
@@ -30,8 +35,7 @@ use crate::p2p::payloads::inv_payload::InvPayload;
 use crate::p2p::peer_policy::{PeerContribution, PeerFault};
 use crate::p2p::ports::RelayOutcome;
 use crate::p2p::{InventoryType, VerifyResult};
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
+use neo_actors::{ActorContext, ActorResult, Props, ScheduleHandle};
 use neo_codec::{HashSetCache, IoResult};
 use neo_primitives::UInt256;
 use neo_primitives::time_provider::unix_secs;
@@ -42,7 +46,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, trace, warn};
 
@@ -61,7 +65,8 @@ const READER_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Remote node actor responsible for protocol negotiation and message relay.
 pub struct RemoteNode {
     system: Arc<dyn P2PContext>,
-    connection: Arc<Mutex<PeerConnection>>,
+    reader: Option<PeerReader>,
+    writer: PeerWriter,
     endpoint: SocketAddr,
     _local_endpoint: SocketAddr,
     local_version: VersionPayload,
@@ -73,6 +78,7 @@ pub struct RemoteNode {
     remote_version: Option<VersionPayload>,
     handshake_complete: bool,
     handshake_done: Arc<AtomicBool>,
+    handshake_notify: Arc<Notify>,
     reader_spawned: bool,
     reader_tasks: TaskTracker,
     reader_cancellation: CancellationToken,
@@ -102,8 +108,23 @@ pub struct RemoteNode {
     connected_at: Instant,
     /// Messages read from the peer and handed to this actor.
     messages_received: u64,
+    /// When the most recent complete frame was received from the peer.
+    last_received: Instant,
     /// Command of the most recent message read from the peer.
     last_received_command: Option<MessageCommand>,
+}
+
+impl std::fmt::Debug for RemoteNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteNode")
+            .field("endpoint", &self.endpoint)
+            .field("inbound", &self.inbound)
+            .field("is_trusted", &self.is_trusted)
+            .field("handshake_complete", &self.handshake_complete)
+            .field("last_block_index", &self.last_block_index)
+            .field("messages_received", &self.messages_received)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteNode {
@@ -119,6 +140,19 @@ impl RemoteNode {
             super::RelayInventory::Transaction(tx) => tx.try_hash(),
             super::RelayInventory::Extensible(ext) => ext.try_hash(),
         }
+    }
+
+    async fn relay_inv_hash(
+        &mut self,
+        inventory_type: InventoryType,
+        hash: UInt256,
+    ) -> ActorResult {
+        if self.should_skip_inventory(&hash) {
+            return Ok(());
+        }
+        let inv = InvPayload::create(inventory_type, &[hash]);
+        self.enqueue_message(NetworkMessage::new(ProtocolMessage::Inv(inv)))
+            .await
     }
 
     fn dispatch_message_received(&self, message: &NetworkMessage) -> bool {
@@ -152,7 +186,7 @@ impl RemoteNode {
     pub fn new(
         system: Arc<dyn P2PContext>,
         local_node: Arc<LocalNode>,
-        connection: Arc<Mutex<PeerConnection>>,
+        connection: PeerConnection,
         endpoint: SocketAddr,
         local_endpoint: SocketAddr,
         local_version: VersionPayload,
@@ -162,10 +196,12 @@ impl RemoteNode {
         inbound: bool,
     ) -> Self {
         let cache_capacity = config.max_known_hashes.max(1);
+        let (reader, writer) = connection.into_split();
         Self {
             system,
             local_node,
-            connection,
+            reader: Some(reader),
+            writer,
             endpoint,
             _local_endpoint: local_endpoint,
             local_version,
@@ -176,6 +212,7 @@ impl RemoteNode {
             remote_version: None,
             handshake_complete: false,
             handshake_done: Arc::new(AtomicBool::new(false)),
+            handshake_notify: Arc::new(Notify::new()),
             reader_spawned: false,
             reader_tasks: TaskTracker::new(),
             reader_cancellation: CancellationToken::new(),
@@ -198,6 +235,7 @@ impl RemoteNode {
             is_full_node: false,
             connected_at: Instant::now(),
             messages_received: 0,
+            last_received: Instant::now(),
             last_received_command: None,
         }
     }
@@ -206,7 +244,7 @@ impl RemoteNode {
     pub fn props(
         system: Arc<dyn P2PContext>,
         local_node: Arc<LocalNode>,
-        connection: Arc<Mutex<PeerConnection>>,
+        connection: Arc<std::sync::Mutex<Option<PeerConnection>>>,
         endpoint: SocketAddr,
         local_endpoint: SocketAddr,
         local_version: VersionPayload,
@@ -216,10 +254,15 @@ impl RemoteNode {
         inbound: bool,
     ) -> Props {
         Props::new(move || {
+            let conn = connection
+                .lock()
+                .expect("remote node connection mutex poisoned")
+                .take()
+                .expect("RemoteNode::props factory invoked more than once");
             Self::new(
                 Arc::clone(&system),
                 Arc::clone(&local_node),
-                Arc::clone(&connection),
+                conn,
                 endpoint,
                 local_endpoint,
                 local_version.clone(),
@@ -234,6 +277,7 @@ impl RemoteNode {
     async fn on_inbound(&mut self, message: NetworkMessage, ctx: &mut ActorContext) -> ActorResult {
         let command = message.command();
         self.messages_received += 1;
+        self.last_received = Instant::now();
         self.last_received_command = Some(command);
         debug!(target: "neo", endpoint = %self.endpoint, ?command, "processing inbound message");
         if !self.dispatch_message_received(&message) {
@@ -285,8 +329,6 @@ impl RemoteNode {
         }
 
         {
-            let mut connection = self.connection.lock().await;
-
             // Check compression based on capabilities (C# parity)
             let local_allows = !self.local_version.capabilities.iter().any(|c| {
                 matches!(
@@ -301,9 +343,9 @@ impl RemoteNode {
                 )
             });
 
-            connection.compression_allowed =
+            self.writer.compression_allowed =
                 self.config.enable_compression && local_allows && remote_allows;
-            connection.set_node_info();
+            self.writer.set_node_info();
         }
 
         let snapshot = self.build_snapshot(&payload);
@@ -396,16 +438,18 @@ impl RemoteNode {
 
     async fn on_verack(&mut self, ctx: &mut ActorContext) -> ActorResult {
         self.cancel_handshake_timeout();
-        {
-            let mut connection = self.connection.lock().await;
-            connection.set_state(ConnectionState::Ready);
-        }
+        self.writer.set_state(ConnectionState::Ready);
         self.handshake_complete = true;
-        self.handshake_done.store(true, Ordering::Relaxed);
+        self.handshake_done.store(true, Ordering::Release);
+        self.handshake_notify.notify_waiters();
         self.verack_received = true;
         self.ack_ready = true;
         self.local_node
             .update_peer_height(&self.endpoint, self.last_block_index);
+        self.local_node
+            .reputation_tracker()
+            .record_contribution(self.endpoint.ip(), PeerContribution::HandshakeSuccess)
+            .await;
 
         info!(
             target: "neo",
@@ -484,6 +528,21 @@ impl RemoteNode {
             return Ok(());
         }
 
+        if should_forget_rejected_relay_hash(outcome.inventory_type, outcome.result) {
+            self.known_hashes.remove(&outcome.hash);
+            if let Err(err) = self.system.task_manager().forget_hash(outcome.hash) {
+                warn!(
+                    target: "neo",
+                    endpoint = %self.endpoint,
+                    inventory_type = ?outcome.inventory_type,
+                    hash = %outcome.hash,
+                    result = %outcome.result,
+                    error = %err,
+                    "failed to release hash from task manager after rejected relay outcome"
+                );
+            }
+        }
+
         let Some(fault) = relay_fault(outcome.inventory_type, outcome.result) else {
             return Ok(());
         };
@@ -511,7 +570,7 @@ impl RemoteNode {
                 super::payloads::NodeCapability::TcpServer { port } => Some(*port),
                 _ => None,
             })
-            .unwrap_or(self.endpoint.port());
+            .unwrap_or(0);
 
         let last_block_index = version
             .capabilities
@@ -548,177 +607,14 @@ fn service_mask(capabilities: &[super::payloads::NodeCapability]) -> u64 {
     })
 }
 
-#[async_trait]
-impl Actor for RemoteNode {
-    async fn handle(
-        &mut self,
-        message: Box<dyn std::any::Any + Send>,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Some(outcome) = message.downcast_ref::<RelayOutcome>() {
-            return self.on_relay_outcome(outcome, ctx).await;
-        }
-
-        let outcome = match message.downcast::<RemoteNodeCommand>() {
-            Ok(command) => match *command {
-                RemoteNodeCommand::StartProtocol => self.start_protocol(ctx).await,
-                RemoteNodeCommand::Send(message) => self.enqueue_message(message).await,
-                RemoteNodeCommand::Inbound(message) => self.on_inbound(message, ctx).await,
-                RemoteNodeCommand::ConnectionError { error } => self.fail(ctx, error).await,
-                RemoteNodeCommand::HandshakeTimeout => {
-                    if self.handshake_complete {
-                        return Ok(());
-                    }
-                    // A silent peer is more often slow or behind a bad link
-                    // than hostile; the session ends without a penalty.
-                    let error = NetworkError::timeout("handshake");
-                    self.fail(ctx, error).await
-                }
-                RemoteNodeCommand::TimerTick => self.on_timer(ctx).await,
-                RemoteNodeCommand::FlushBatch { generation } => {
-                    if generation == self.batch_generation {
-                        // The armed deadline elapsed: release the timer slot so
-                        // the next sparse batch can arm its own.
-                        self.batch_timer = None;
-                        self.flush_queue().await
-                    } else {
-                        // A newer batch already owns the timer slot.
-                        Ok(())
-                    }
-                }
-                RemoteNodeCommand::Disconnect { reason, fault } => {
-                    debug!(target: "neo", endpoint = %self.endpoint, reason, "disconnecting remote node");
-                    if let Some(fault) = fault {
-                        self.record_fault(fault).await;
-                    }
-                    ctx.stop_self()?;
-                    Ok(())
-                }
-                RemoteNodeCommand::RelayInventory(mut inventory) => {
-                    // Relay by sending an INV announcement containing the hash.
-                    // The peer will respond with GETDATA if it needs the full payload.
-                    let inventory_type = inventory.inventory_type();
-                    let hash = match Self::try_relay_inventory_hash(&mut inventory) {
-                        Ok(hash) => hash,
-                        Err(error) => {
-                            warn!(
-                                target: "neo",
-                                endpoint = %self.endpoint,
-                                inventory_type = ?inventory_type,
-                                error = %error,
-                                "inventory hash computation failed, dropping relay"
-                            );
-                            return Ok(());
-                        }
-                    };
-                    if self.should_skip_inventory(&hash) {
-                        return Ok(());
-                    }
-                    let inv = InvPayload::create(inventory_type, &[hash]);
-                    self.enqueue_message(NetworkMessage::new(ProtocolMessage::Inv(inv)))
-                        .await
-                }
-                RemoteNodeCommand::SendInventory { inventory } => {
-                    // Send the full inventory payload directly (no INV/GETDATA dance).
-                    let message = match inventory {
-                        super::RelayInventory::Block(block) => {
-                            NetworkMessage::new(ProtocolMessage::Block(block))
-                        }
-                        super::RelayInventory::Transaction(tx) => {
-                            NetworkMessage::new(ProtocolMessage::Transaction(tx))
-                        }
-                        super::RelayInventory::Extensible(payload) => {
-                            NetworkMessage::new(ProtocolMessage::Extensible(payload))
-                        }
-                    };
-                    self.enqueue_message(message).await
-                }
-            },
-            Err(other) => {
-                // Drop unknown message types quietly to avoid log spam and mismatched routing.
-                trace!(
-                    target: "neo",
-                    message_type_id = ?other.as_ref().type_id(),
-                    "unknown message routed to remote node actor"
-                );
-                Ok(())
-            }
-        };
-
-        // Keep the batch deadline in sync with the queue after every command:
-        // arms the one-shot timer for a new sparse batch and cancels it once the
-        // batch is written or the acknowledgement gate closes.
-        self.sync_batch_timer(ctx);
-        outcome
-    }
-
-    async fn post_stop(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        // Drain the pending batch while the stream is still open so coalesced
-        // inventory/relay traffic is not silently discarded at teardown.
-        self.drain_pending_batch().await;
-        self.stop_reader().await;
-        {
-            let mut connection = self.connection.lock().await;
-            if let Err(err) = connection.close().await {
-                warn!(target: "neo", error = %err, "error shutting down TCP stream during stop");
-            }
-        }
-        self.known_hashes.clear();
-        self.sent_hashes.clear();
-        self.pending_known_hashes.clear();
-        self.bloom_filter.clear();
-        self.cancel_timer();
-        self.cancel_handshake_timeout();
-        if let Some(parent) = ctx.parent() {
-            let self_ref = ctx.self_ref();
-            if let Err(err) = parent.tell(PeerCommand::ConnectionTerminated { actor: self_ref }) {
-                trace!(target: "neo", error = %err, "failed to notify parent about remote node termination");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Remote node control messages.
-#[derive(Debug, Clone)]
-pub enum RemoteNodeCommand {
-    /// Begins the version/verack handshake.
-    StartProtocol,
-    /// Serializes and sends a protocol message to the peer.
-    Send(NetworkMessage),
-    /// Delivers a message received from the peer.
-    Inbound(NetworkMessage),
-    /// The underlying connection hit a network error.
-    ConnectionError {
-        /// The error that ended the connection.
-        error: NetworkError,
-    },
-    /// Tears the connection down with the given reason.
-    ///
-    /// `fault` scores the peer when the disconnect is a consequence of
-    /// something it did; `None` for local, protocol-neutral reasons.
-    Disconnect {
-        /// Human-readable disconnect reason.
-        reason: String,
-        /// The fault that caused the disconnect, if any.
-        fault: Option<PeerFault>,
-    },
-    /// The handshake deadline elapsed without completion.
-    HandshakeTimeout,
-    /// Periodic timer tick driving timeouts and queue drains.
-    TimerTick,
-    /// The bounded batch delay window elapsed.
-    FlushBatch {
-        /// Identifies the timer slot that fired.
-        generation: u64,
-    },
-    /// Relays an inventory to the peer per relay policy.
-    RelayInventory(super::RelayInventory),
-    /// Sends an inventory to the peer unconditionally.
-    SendInventory {
-        /// The inventory to send.
-        inventory: super::RelayInventory,
-    },
+fn should_forget_rejected_relay_hash(inventory_type: InventoryType, result: VerifyResult) -> bool {
+    matches!(
+        inventory_type,
+        InventoryType::Transaction | InventoryType::Extensible
+    ) && !matches!(
+        result,
+        VerifyResult::Succeed | VerifyResult::AlreadyExists | VerifyResult::AlreadyInPool
+    )
 }
 
 /// Maps a verification verdict to the fault its sender committed, if any.
@@ -753,330 +649,4 @@ fn relay_contribution(
 ) -> Option<PeerContribution> {
     (inventory_type == InventoryType::Block && result == VerifyResult::Succeed)
         .then_some(PeerContribution::ValidBlock)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        RemoteNode, lifecycle::HandshakeGateDecision, message_handlers,
-        register_message_received_handler, service_mask,
-    };
-    use crate::p2p::events::{MessageReceivedHandler, NetworkMessageRef};
-    use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
-    use crate::p2p::{InventoryType, MessageCommand, MessageFlags, VerifyResult};
-    use crate::p2p::{
-        local_node::RelayInventory,
-        messages::{NetworkMessage, ProtocolMessage},
-        payloads::{block::Block, ping_payload::PingPayload, transaction::Transaction},
-        timeouts,
-    };
-    use neo_primitives::{UInt160, WitnessScope};
-    use neo_protocol::payloads::{Signer, Witness};
-    use neo_vm::OpCode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    fn transaction_with_script(script: Vec<u8>) -> Transaction {
-        let mut tx = Transaction::new();
-        tx.set_version(0);
-        tx.set_nonce(0x0102_0304);
-        tx.set_system_fee(1);
-        tx.set_network_fee(1);
-        tx.set_valid_until_block(42);
-        tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
-        tx.set_attributes(Vec::new());
-        tx.set_script(script);
-        tx.set_witnesses(vec![Witness::empty()]);
-        tx
-    }
-
-    #[test]
-    fn service_mask_ignores_capability_types_outside_the_mask() {
-        use crate::p2p::payloads::NodeCapability;
-        use neo_primitives::NodeCapabilityType;
-
-        // A peer chooses the capability bytes freely; the first message of a
-        // connection reaches this code before any policy check.
-        let mask = service_mask(&[
-            NodeCapability::tcp_server(10333),
-            NodeCapability::Unknown {
-                ty: NodeCapabilityType::from_byte(64),
-                data: Vec::new(),
-            },
-            NodeCapability::Unknown {
-                ty: NodeCapabilityType::from_byte(0xFF),
-                data: Vec::new(),
-            },
-            NodeCapability::Unknown {
-                ty: NodeCapabilityType::Extension0,
-                data: Vec::new(),
-            },
-        ]);
-
-        assert_eq!(
-            mask,
-            1 << u32::from(NodeCapabilityType::TcpServer.to_byte())
-        );
-    }
-
-    #[test]
-    fn timeout_stats_increment() {
-        timeouts::reset();
-        timeouts::inc_handshake_timeout();
-        timeouts::inc_read_timeout();
-        timeouts::inc_write_timeout();
-        let stats = timeouts::stats();
-        assert_eq!(stats.handshake, 1);
-        assert_eq!(stats.read, 1);
-        assert_eq!(stats.write, 1);
-    }
-
-    #[test]
-    fn timeout_stats_logged() {
-        timeouts::reset();
-        timeouts::log_stats();
-    }
-
-    #[test]
-    fn relay_inventory_hash_rejects_unserializable_transaction() {
-        let tx = transaction_with_script(vec![OpCode::NOP.byte(); u16::MAX as usize + 1]);
-        let mut inventory = RelayInventory::Transaction(tx);
-
-        assert!(RemoteNode::try_relay_inventory_hash(&mut inventory).is_err());
-    }
-
-    #[test]
-    fn relay_inventory_hash_matches_valid_transaction_try_hash() {
-        let tx = transaction_with_script(vec![OpCode::PUSH1.byte()]);
-        let expected = tx.try_hash().expect("hash");
-        let mut inventory = RelayInventory::Transaction(tx);
-
-        assert_eq!(
-            RemoteNode::try_relay_inventory_hash(&mut inventory).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn relay_inventory_hash_matches_valid_block_try_hash() {
-        let mut block = Block::new();
-        let expected = block.try_hash().expect("hash");
-        let mut inventory = RelayInventory::Block(block);
-
-        assert_eq!(
-            RemoteNode::try_relay_inventory_hash(&mut inventory).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn relay_inventory_hash_rejects_unserializable_extensible_payload() {
-        let mut payload = ExtensiblePayload::new();
-        payload.category = "x".repeat(33);
-        let mut inventory = RelayInventory::Extensible(payload);
-
-        assert!(RemoteNode::try_relay_inventory_hash(&mut inventory).is_err());
-    }
-
-    #[test]
-    fn relay_inventory_hash_matches_valid_extensible_try_hash() {
-        let mut payload = ExtensiblePayload::new();
-        payload.category = "oracle".to_string();
-        payload.valid_block_start = 1;
-        payload.valid_block_end = 2;
-        let expected = payload.try_hash().expect("hash");
-        let mut inventory = RelayInventory::Extensible(payload);
-
-        assert_eq!(
-            RemoteNode::try_relay_inventory_hash(&mut inventory).unwrap(),
-            expected
-        );
-    }
-
-    #[derive(Default)]
-    struct TestHandler {
-        invocations: AtomicUsize,
-    }
-
-    impl MessageReceivedHandler for TestHandler {
-        fn remote_node_message_received_handler(
-            &self,
-            _system: &dyn std::any::Any,
-            _message: &NetworkMessageRef,
-        ) -> bool {
-            self.invocations.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-    }
-
-    #[test]
-    fn register_handler_tracks_subscription() {
-        message_handlers::reset();
-
-        let handler = Arc::new(TestHandler::default());
-        let subscription = register_message_received_handler(handler.clone());
-        let count = message_handlers::with_handlers(<[_]>::len);
-        assert_eq!(count, 1);
-
-        drop(subscription);
-        let count = message_handlers::with_handlers(<[_]>::len);
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn handler_iteration_allows_unregister_during_callback() {
-        message_handlers::reset();
-
-        let handler = Arc::new(TestHandler::default());
-        let mut subscription = Some(register_message_received_handler(handler));
-
-        let seen = message_handlers::with_handlers(|handlers| {
-            let seen = handlers.len();
-            subscription.take().expect("subscription").unregister();
-            seen
-        });
-
-        assert_eq!(seen, 1);
-        let count = message_handlers::with_handlers(<[_]>::len);
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn build_wire_message_reconstructs_flagged_compressed_message_for_handlers() {
-        let mut message =
-            NetworkMessage::new(ProtocolMessage::Ping(PingPayload::create_with_nonce(7, 77)));
-        message.flags = MessageFlags::COMPRESSED;
-
-        let wire = RemoteNode::build_wire_message(&message).expect("wire message");
-
-        assert_eq!(wire.command, MessageCommand::Ping);
-        assert!(wire.is_compressed());
-        assert_ne!(wire.payload_compressed(), wire.payload());
-
-        match wire.to_protocol_message().expect("ping payload") {
-            ProtocolMessage::Ping(payload) => {
-                assert_eq!(payload.last_block_index, 7);
-                assert_eq!(payload.nonce, 77);
-            }
-            other => panic!("expected ping payload, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn handshake_gate_requires_version_first() {
-        let version = RemoteNode::handshake_gate_decision(false, false, MessageCommand::Version);
-        assert!(matches!(version, HandshakeGateDecision::AcceptVersion));
-
-        let verack = RemoteNode::handshake_gate_decision(false, false, MessageCommand::Verack);
-        assert!(matches!(verack, HandshakeGateDecision::Reject(_)));
-
-        let ping = RemoteNode::handshake_gate_decision(false, false, MessageCommand::Ping);
-        assert!(matches!(ping, HandshakeGateDecision::Reject(_)));
-    }
-
-    #[test]
-    fn handshake_gate_requires_verack_after_version() {
-        let verack = RemoteNode::handshake_gate_decision(true, false, MessageCommand::Verack);
-        assert!(matches!(verack, HandshakeGateDecision::AcceptVerack));
-
-        let ping = RemoteNode::handshake_gate_decision(true, false, MessageCommand::Ping);
-        assert!(matches!(ping, HandshakeGateDecision::Reject(_)));
-    }
-
-    #[test]
-    fn handshake_gate_rejects_duplicate_handshake_messages_after_completion() {
-        let version = RemoteNode::handshake_gate_decision(true, true, MessageCommand::Version);
-        assert!(matches!(version, HandshakeGateDecision::Reject(_)));
-
-        let verack = RemoteNode::handshake_gate_decision(true, true, MessageCommand::Verack);
-        assert!(matches!(verack, HandshakeGateDecision::Reject(_)));
-
-        let ping = RemoteNode::handshake_gate_decision(true, true, MessageCommand::Ping);
-        assert!(matches!(ping, HandshakeGateDecision::AcceptProtocol));
-    }
-
-    #[test]
-    fn relay_fault_scores_blocks_rejected_on_their_content() {
-        use super::{PeerFault, relay_fault};
-
-        for result in [
-            VerifyResult::Invalid,
-            VerifyResult::InvalidScript,
-            VerifyResult::InvalidAttribute,
-            VerifyResult::InvalidSignature,
-            VerifyResult::OverSize,
-            VerifyResult::PolicyFail,
-        ] {
-            assert_eq!(
-                relay_fault(InventoryType::Block, result),
-                Some(PeerFault::InvalidBlock),
-                "{result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn relay_contribution_credits_only_a_block_that_passed() {
-        use super::{PeerContribution, relay_contribution};
-
-        assert_eq!(
-            relay_contribution(InventoryType::Block, VerifyResult::Succeed),
-            Some(PeerContribution::ValidBlock)
-        );
-        for result in [
-            VerifyResult::AlreadyExists,
-            VerifyResult::AlreadyInPool,
-            VerifyResult::UnableToVerify,
-            VerifyResult::Invalid,
-            VerifyResult::LocalFailure,
-        ] {
-            assert_eq!(
-                relay_contribution(InventoryType::Block, result),
-                None,
-                "{result:?}"
-            );
-        }
-        assert_eq!(
-            relay_contribution(InventoryType::Transaction, VerifyResult::Succeed),
-            None
-        );
-        assert_eq!(
-            relay_contribution(InventoryType::Extensible, VerifyResult::Succeed),
-            None
-        );
-    }
-
-    #[test]
-    fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
-        use super::relay_fault;
-
-        for result in [
-            VerifyResult::Succeed,
-            VerifyResult::AlreadyExists,
-            VerifyResult::AlreadyInPool,
-            VerifyResult::OutOfMemory,
-            VerifyResult::UnableToVerify,
-            VerifyResult::Expired,
-            VerifyResult::NotYetValid,
-            VerifyResult::HasConflicts,
-            VerifyResult::Unknown,
-            VerifyResult::LocalFailure,
-        ] {
-            assert_eq!(
-                relay_fault(InventoryType::Block, result),
-                None,
-                "{result:?}"
-            );
-        }
-
-        assert_eq!(
-            relay_fault(InventoryType::Transaction, VerifyResult::Invalid),
-            None
-        );
-        assert_eq!(
-            relay_fault(InventoryType::Extensible, VerifyResult::Invalid),
-            None
-        );
-    }
 }

@@ -34,10 +34,15 @@ pub mod helper;
 pub mod key_pair;
 pub mod multisig;
 pub mod nep2;
+/// NEP-6 wallet container format and JSON types.
 pub mod nep6;
+/// Unified external signer client, policy, and routing services.
 pub mod signing;
+/// Token transfer destination output descriptor.
 pub mod transfer_output;
+/// Wallet trait and standard wallet implementation.
 pub mod wallet;
+/// Thread-safe wallet provider abstraction for node services.
 pub mod wallet_provider;
 
 // BIP-39 mnemonic helpers re-exported at the crate root (used by integration tests).

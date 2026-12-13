@@ -3,6 +3,7 @@
 //
 
 use super::{ExecutionContext, ExecutionEngine, Script, VMState, VmError, VmResult};
+use std::sync::Arc;
 
 impl ExecutionEngine {
     /// Loads a context into the invocation stack.
@@ -96,8 +97,19 @@ impl ExecutionEngine {
         rvcount: i32,
         initial_position: usize,
     ) -> ExecutionContext {
+        self.create_context_with_shared_script(Arc::new(script), rvcount, initial_position)
+    }
+
+    /// Creates a new context sharing an existing `Arc<Script>` reference.
+    #[must_use]
+    pub fn create_context_with_shared_script(
+        &self,
+        script: Arc<Script>,
+        rvcount: i32,
+        initial_position: usize,
+    ) -> ExecutionContext {
         let stack_buffer = self.stack_allocator.acquire();
-        let mut context = ExecutionContext::new_with_stack_buffer(
+        let mut context = ExecutionContext::new_with_shared_script_and_stack_buffer(
             script,
             rvcount,
             &self.reference_counter,

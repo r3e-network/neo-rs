@@ -1,3 +1,5 @@
+//! Integration tests for [`MemoryStore`](neo_storage::persistence::providers::MemoryStore).
+
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::{SeekDirection, StoreCache, StoreProvider};
 use neo_storage::{StorageItem, StorageKey};

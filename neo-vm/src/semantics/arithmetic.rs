@@ -40,8 +40,21 @@ pub(crate) fn numeric_bigint(value: StackValue) -> Result<BigInt, String> {
     }
 }
 
+/// Fast helper extracting an inline `i64` from `Integer` or `Boolean` stack values.
+#[inline]
+fn small_i64(value: &StackValue) -> Option<i64> {
+    match value {
+        StackValue::Integer(v) => Some(*v),
+        StackValue::Boolean(b) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
 /// Bitwise inversion.
 pub fn invert_value(value: StackValue) -> Result<StackValue, String> {
+    if let Some(v) = small_i64(&value) {
+        return Ok(StackValue::Integer(!v));
+    }
     let value = numeric_bigint(value).map_err(|error| {
         if error == "expected integer-compatible value" {
             "INVERT expects an integer or boolean".to_string()
@@ -54,6 +67,11 @@ pub fn invert_value(value: StackValue) -> Result<StackValue, String> {
 
 /// Add two integer-compatible values.
 pub fn add_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right)
+        && let Some(res) = l.checked_add(*r)
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric_bigint(left)? + numeric_bigint(right)?,
         "integer overflow for ADD",
@@ -62,6 +80,11 @@ pub fn add_values(left: StackValue, right: StackValue) -> Result<StackValue, Str
 
 /// Subtract two integer-compatible values.
 pub fn sub_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right)
+        && let Some(res) = l.checked_sub(*r)
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric_bigint(left)? - numeric_bigint(right)?,
         "integer overflow for SUB",
@@ -70,6 +93,11 @@ pub fn sub_values(left: StackValue, right: StackValue) -> Result<StackValue, Str
 
 /// Multiply two integer-compatible values.
 pub fn mul_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right)
+        && let Some(res) = l.checked_mul(*r)
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric_bigint(left)? * numeric_bigint(right)?,
         "integer overflow for MUL",
@@ -78,6 +106,14 @@ pub fn mul_values(left: StackValue, right: StackValue) -> Result<StackValue, Str
 
 /// Divide two integer-compatible values.
 pub fn div_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right) {
+        if *r == 0 {
+            return Err("division by zero for DIV".into());
+        }
+        if let Some(res) = l.checked_div(*r) {
+            return Ok(StackValue::Integer(res));
+        }
+    }
     let right = numeric_bigint(right)?;
     if right.is_zero() {
         return Err("division by zero for DIV".into());
@@ -87,6 +123,14 @@ pub fn div_values(left: StackValue, right: StackValue) -> Result<StackValue, Str
 
 /// Compute integer remainder for two integer-compatible values.
 pub fn modulo_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right) {
+        if *r == 0 {
+            return Err("division by zero for MOD".into());
+        }
+        if let Some(res) = l.checked_rem(*r) {
+            return Ok(StackValue::Integer(res));
+        }
+    }
     let right = numeric_bigint(right)?;
     if right.is_zero() {
         return Err("division by zero for MOD".into());
@@ -96,11 +140,21 @@ pub fn modulo_values(left: StackValue, right: StackValue) -> Result<StackValue, 
 
 /// Negate an integer-compatible value.
 pub fn negate_value(value: StackValue) -> Result<StackValue, String> {
+    if let StackValue::Integer(v) = &value
+        && let Some(res) = v.checked_neg()
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(-numeric_bigint(value)?, "integer overflow for NEGATE")
 }
 
 /// Return absolute value for an integer-compatible value.
 pub fn abs_value(value: StackValue) -> Result<StackValue, String> {
+    if let StackValue::Integer(v) = &value
+        && let Some(res) = v.checked_abs()
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric::bigint_abs(numeric_bigint(value)?),
         "integer overflow for ABS",
@@ -109,6 +163,9 @@ pub fn abs_value(value: StackValue) -> Result<StackValue, String> {
 
 /// Return sign as -1, 0, or 1.
 pub fn sign_value(value: StackValue) -> Result<StackValue, String> {
+    if let StackValue::Integer(v) = &value {
+        return Ok(StackValue::Integer(v.signum()));
+    }
     Ok(StackValue::Integer(numeric::bigint_sign(&numeric_bigint(
         value,
     )?)))
@@ -116,6 +173,11 @@ pub fn sign_value(value: StackValue) -> Result<StackValue, String> {
 
 /// Increment an integer-compatible value.
 pub fn inc_value(value: StackValue) -> Result<StackValue, String> {
+    if let StackValue::Integer(v) = &value
+        && let Some(res) = v.checked_add(1)
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric_bigint(value)? + BigInt::from(1),
         "integer overflow for INC",
@@ -124,6 +186,11 @@ pub fn inc_value(value: StackValue) -> Result<StackValue, String> {
 
 /// Decrement an integer-compatible value.
 pub fn dec_value(value: StackValue) -> Result<StackValue, String> {
+    if let StackValue::Integer(v) = &value
+        && let Some(res) = v.checked_sub(1)
+    {
+        return Ok(StackValue::Integer(res));
+    }
     numeric_stack_value(
         numeric_bigint(value)? - BigInt::from(1),
         "integer overflow for DEC",
@@ -201,6 +268,17 @@ pub fn shl_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
     if !(0..=256).contains(&shift) {
         return Err("shift count out of range for SHL".into());
     }
+    if let Some(v) = small_i64(&value) {
+        if shift == 0 {
+            return Ok(StackValue::Integer(v));
+        }
+        if shift < 64 {
+            let shifted = v.wrapping_shl(shift as u32);
+            if (shifted >> shift) == v {
+                return Ok(StackValue::Integer(shifted));
+            }
+        }
+    }
     numeric_stack_value(
         numeric_bigint(value)? << (shift as usize),
         "integer overflow for SHL",
@@ -213,6 +291,14 @@ pub fn shl_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
 pub fn shr_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
     if !(0..=256).contains(&shift) {
         return Err("shift count out of range for SHR".into());
+    }
+    if let Some(v) = small_i64(&value) {
+        let shifted = if shift >= 64 {
+            if v >= 0 { 0 } else { -1 }
+        } else {
+            v >> shift
+        };
+        return Ok(StackValue::Integer(shifted));
     }
     numeric_stack_value(
         numeric_bigint(value)? >> (shift as usize),
@@ -227,6 +313,14 @@ pub fn shl_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue,
     }
     if shift == 0 {
         return Ok(value);
+    }
+    if let Some(v) = small_i64(&value)
+        && shift < 64
+    {
+        let shifted = v.wrapping_shl(shift as u32);
+        if (shifted >> shift) == v {
+            return Ok(StackValue::Integer(shifted));
+        }
     }
     numeric_stack_value(
         numeric_bigint(value)? << (shift as usize),
@@ -243,6 +337,14 @@ pub fn shr_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue,
     if shift == 0 {
         return Ok(value);
     }
+    if let Some(v) = small_i64(&value) {
+        let shifted = if shift >= 64 {
+            if v >= 0 { 0 } else { -1 }
+        } else {
+            v >> shift
+        };
+        return Ok(StackValue::Integer(shifted));
+    }
     numeric_stack_value(
         numeric_bigint(value)? >> (shift as usize),
         "integer overflow for SHR",
@@ -251,16 +353,25 @@ pub fn shr_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue,
 
 /// Bitwise AND.
 pub fn bitwise_and_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (Some(l), Some(r)) = (small_i64(&left), small_i64(&right)) {
+        return Ok(StackValue::Integer(l & r));
+    }
     bitwise_values(&left, &right, |left, right| left & right)
 }
 
 /// Bitwise OR.
 pub fn bitwise_or_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (Some(l), Some(r)) = (small_i64(&left), small_i64(&right)) {
+        return Ok(StackValue::Integer(l | r));
+    }
     bitwise_values(&left, &right, |left, right| left | right)
 }
 
 /// Bitwise XOR.
 pub fn bitwise_xor_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (Some(l), Some(r)) = (small_i64(&left), small_i64(&right)) {
+        return Ok(StackValue::Integer(l ^ r));
+    }
     bitwise_values(&left, &right, |left, right| left ^ right)
 }
 
@@ -306,6 +417,9 @@ fn bigint_or_integer(bytes: Vec<u8>) -> Result<StackValue, String> {
 
 /// Return the larger integer-compatible value.
 pub fn max_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right) {
+        return Ok(StackValue::Integer((*l).max(*r)));
+    }
     let left = numeric_bigint(left)?;
     let right = numeric_bigint(right)?;
     numeric_stack_value(
@@ -316,6 +430,9 @@ pub fn max_values(left: StackValue, right: StackValue) -> Result<StackValue, Str
 
 /// Return the smaller integer-compatible value.
 pub fn min_values(left: StackValue, right: StackValue) -> Result<StackValue, String> {
+    if let (StackValue::Integer(l), StackValue::Integer(r)) = (&left, &right) {
+        return Ok(StackValue::Integer((*l).min(*r)));
+    }
     let left = numeric_bigint(left)?;
     let right = numeric_bigint(right)?;
     numeric_stack_value(
@@ -330,6 +447,11 @@ pub fn within_values(
     lower: StackValue,
     upper: StackValue,
 ) -> Result<bool, String> {
+    if let (StackValue::Integer(v), StackValue::Integer(lo), StackValue::Integer(hi)) =
+        (&value, &lower, &upper)
+    {
+        return Ok(*v >= *lo && *v < *hi);
+    }
     let value = numeric_bigint(value)?;
     let lower = numeric_bigint(lower)?;
     let upper = numeric_bigint(upper)?;

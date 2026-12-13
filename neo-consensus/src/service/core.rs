@@ -49,6 +49,20 @@ pub struct ConsensusService {
     pub(super) finalization_pending: bool,
 }
 
+impl std::fmt::Debug for ConsensusService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsensusService")
+            .field("block_index", &self.context.block_index)
+            .field("view_number", &self.context.view_number)
+            .field("network", &self.network)
+            .field("running", &self.running)
+            .field("is_recovering", &self.is_recovering)
+            .field("has_signer", &self.signer.is_some())
+            .field("finalization_pending", &self.finalization_pending)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ConsensusService {
     /// Creates a new consensus service
     #[must_use]

@@ -8,50 +8,118 @@ use neo_protocol::payloads::{Header, Transaction};
 use thiserror::Error;
 
 pub use neo_primitives::BlockLike;
+/// Maximum allowed future timestamp drift relative to current UTC time (15 minutes in milliseconds).
 pub const MAX_TIMESTAMP_DRIFT_MS: u64 = 15 * 60 * 1000;
+/// Minimum valid block timestamp in milliseconds since the Unix epoch.
 pub const MIN_TIMESTAMP_MS: u64 = 1468595301000;
 const MAX_WITNESS_SCRIPT_SIZE: usize = 1024;
 
+/// Errors produced by structural and consensus block validation rules.
 #[derive(Debug, Clone, Error, PartialEq)]
 #[non_exhaustive]
 pub enum BlockValidationError {
+    /// Block byte size exceeds the protocol maximum.
     #[error("Block size {size} exceeds maximum {max_size}")]
-    BlockTooLarge { size: usize, max_size: usize },
+    BlockTooLarge {
+        /// Serialized block size in bytes.
+        size: usize,
+        /// Maximum permitted block size in bytes.
+        max_size: usize,
+    },
+    /// Block contains more transactions than allowed.
     #[error("Transaction count {count} exceeds maximum {max_count}")]
-    TooManyTransactions { count: usize, max_count: usize },
+    TooManyTransactions {
+        /// Number of transactions in the block.
+        count: usize,
+        /// Maximum permitted number of transactions.
+        max_count: usize,
+    },
+    /// Block timestamp exceeds the allowed future drift relative to local UTC time.
     #[error("Timestamp {timestamp} is too far in future (current: {current})")]
-    TimestampTooFarInFuture { timestamp: u64, current: u64 },
+    TimestampTooFarInFuture {
+        /// Block timestamp in milliseconds.
+        timestamp: u64,
+        /// Current UTC timestamp in milliseconds.
+        current: u64,
+    },
+    /// Block timestamp predates the minimum Neo N3 epoch timestamp.
     #[error("Timestamp {timestamp} is before minimum {min}")]
-    TimestampTooOld { timestamp: u64, min: u64 },
+    TimestampTooOld {
+        /// Block timestamp in milliseconds.
+        timestamp: u64,
+        /// Minimum permitted timestamp in milliseconds.
+        min: u64,
+    },
+    /// Block timestamp is not strictly greater than its predecessor's timestamp.
     #[error("Timestamp {timestamp} must be greater than previous {prev_timestamp}")]
-    TimestampNotIncreasing { timestamp: u64, prev_timestamp: u64 },
+    TimestampNotIncreasing {
+        /// Candidate block timestamp in milliseconds.
+        timestamp: u64,
+        /// Previous block timestamp in milliseconds.
+        prev_timestamp: u64,
+    },
+    /// Header Merkle root does not match the root computed from the block's transactions.
     #[error("Merkle root mismatch: expected {expected}, computed {computed}")]
     InvalidMerkleRoot {
+        /// Merkle root declared in the block header.
         expected: UInt256,
+        /// Merkle root computed from the block's transactions.
         computed: UInt256,
     },
+    /// Block contains two or more transactions with the same hash.
     #[error("Block contains duplicate transactions")]
     DuplicateTransactions,
+    /// A transaction within the block failed verification.
     #[error("Transaction {hash} at index {index} failed verification")]
-    TransactionVerificationFailed { index: usize, hash: UInt256 },
+    TransactionVerificationFailed {
+        /// Zero-based index of the transaction in the block.
+        index: usize,
+        /// Hash of the failing transaction.
+        hash: UInt256,
+    },
+    /// Header witness script failed structural or size validation.
     #[error("Invalid witness script: {reason}")]
-    InvalidWitnessScript { reason: String },
+    InvalidWitnessScript {
+        /// Reason the witness script was rejected.
+        reason: String,
+    },
+    /// Block contains no transactions where at least one is required.
     #[error("Block has empty transaction list")]
     EmptyTransactionList,
+    /// Block header version is unsupported.
     #[error("Block version {version} is not supported")]
-    UnsupportedVersion { version: u32 },
+    UnsupportedVersion {
+        /// Unsupported block version number.
+        version: u32,
+    },
+    /// Block primary index is out of range for the configured validator count.
     #[error("Primary index {index} exceeds maximum validator count {max}")]
-    InvalidPrimaryIndex { index: u8, max: i32 },
+    InvalidPrimaryIndex {
+        /// Primary speaker index declared in the header.
+        index: u8,
+        /// Configured validator count.
+        max: i32,
+    },
+    /// Block header validation failed.
     #[error("Header validation failed: {reason}")]
-    HeaderValidationFailed { reason: String },
+    HeaderValidationFailed {
+        /// Reason header validation failed.
+        reason: String,
+    },
+    /// Block header does not carry exactly one witness.
     #[error("Block header carries {count} witnesses, expected exactly 1")]
-    InvalidHeaderWitnessCount { count: usize },
+    InvalidHeaderWitnessCount {
+        /// Witness count present on the header.
+        count: usize,
+    },
 }
 
+/// Validates that `block`'s byte size does not exceed [`MAX_BLOCK_SIZE`].
 pub fn validate_block_size<B: BlockLike>(block: &B) -> Result<(), BlockValidationError> {
     validate_block_size_raw(block.size())
 }
 
+/// Validates that a serialized `block_size` does not exceed [`MAX_BLOCK_SIZE`].
 pub fn validate_block_size_raw(block_size: usize) -> Result<(), BlockValidationError> {
     if block_size > MAX_BLOCK_SIZE {
         return Err(BlockValidationError::BlockTooLarge {
@@ -62,10 +130,12 @@ pub fn validate_block_size_raw(block_size: usize) -> Result<(), BlockValidationE
     Ok(())
 }
 
+/// Validates that `block`'s transaction count does not exceed [`MAX_TRANSACTIONS_PER_BLOCK`].
 pub fn validate_transaction_count<B: BlockLike>(block: &B) -> Result<(), BlockValidationError> {
     validate_transaction_count_raw(block.transaction_count())
 }
 
+/// Validates that `tx_count` does not exceed [`MAX_TRANSACTIONS_PER_BLOCK`].
 pub fn validate_transaction_count_raw(tx_count: usize) -> Result<(), BlockValidationError> {
     if tx_count > MAX_TRANSACTIONS_PER_BLOCK {
         return Err(BlockValidationError::TooManyTransactions {
@@ -89,6 +159,7 @@ pub fn validate_wire_transaction_count_raw(tx_count: usize) -> Result<(), BlockV
     Ok(())
 }
 
+/// Validates that `timestamp` falls within [`MIN_TIMESTAMP_MS`] and [`MAX_TIMESTAMP_DRIFT_MS`].
 pub fn validate_timestamp_bounds(timestamp: u64) -> Result<(), BlockValidationError> {
     if timestamp < MIN_TIMESTAMP_MS {
         return Err(BlockValidationError::TimestampTooOld {
@@ -97,7 +168,7 @@ pub fn validate_timestamp_bounds(timestamp: u64) -> Result<(), BlockValidationEr
         });
     }
     let current_time = TimeProvider::current().utc_now_timestamp_millis() as u64;
-    if timestamp > current_time + MAX_TIMESTAMP_DRIFT_MS {
+    if timestamp > current_time.saturating_add(MAX_TIMESTAMP_DRIFT_MS) {
         return Err(BlockValidationError::TimestampTooFarInFuture {
             timestamp,
             current: current_time,
@@ -106,6 +177,7 @@ pub fn validate_timestamp_bounds(timestamp: u64) -> Result<(), BlockValidationEr
     Ok(())
 }
 
+/// Validates that `timestamp` is strictly greater than `prev_timestamp`.
 pub fn validate_timestamp_progression(
     timestamp: u64,
     prev_timestamp: u64,
@@ -119,6 +191,7 @@ pub fn validate_timestamp_progression(
     Ok(())
 }
 
+/// Validates that `merkle_root` matches the Merkle root of `transactions`.
 pub fn validate_merkle_root(
     merkle_root: &UInt256,
     transactions: &[Transaction],
@@ -153,6 +226,7 @@ pub fn validate_merkle_root(
     }
 }
 
+/// Validates that `transactions` contains no duplicate transaction hashes.
 pub fn validate_no_duplicate_transactions(
     transactions: &[Transaction],
 ) -> Result<(), BlockValidationError> {
@@ -165,6 +239,7 @@ pub fn validate_no_duplicate_transactions(
     Ok(())
 }
 
+/// Validates size and basic opcode constraints on a header's witness scripts.
 pub fn validate_witness_scripts(header: &Header) -> Result<(), BlockValidationError> {
     let witness = &header.witness;
     if witness.invocation_script().len() > MAX_WITNESS_SCRIPT_SIZE {
@@ -191,6 +266,7 @@ pub fn validate_witness_scripts(header: &Header) -> Result<(), BlockValidationEr
     Ok(())
 }
 
+/// Validates that the block `version` is supported (must be `0`).
 pub fn validate_block_version(version: u32) -> Result<(), BlockValidationError> {
     if version != 0 {
         return Err(BlockValidationError::UnsupportedVersion { version });
@@ -198,6 +274,7 @@ pub fn validate_block_version(version: u32) -> Result<(), BlockValidationError> 
     Ok(())
 }
 
+/// Validates that `primary_index` is strictly less than `validators_count`.
 pub fn validate_primary_index(
     primary_index: u8,
     validators_count: i32,

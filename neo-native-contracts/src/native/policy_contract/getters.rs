@@ -125,8 +125,7 @@ impl PolicyContract {
     ) -> Result<Vec<u8>> {
         let context = engine.get_native_storage_context(&self.hash)?;
 
-        let options =
-            FindOptions::RemovePrefix | FindOptions::ValuesOnly | FindOptions::DeserializeValues;
+        let options = FindOptions::ValuesOnly | FindOptions::DeserializeValues;
 
         let iterator = engine
             .find_storage_entries(&context, &[Self::PREFIX_WHITELISTED_FEE_CONTRACTS], options)

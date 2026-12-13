@@ -37,7 +37,7 @@ const CONTRACT_SCRIPT_CACHE_DISABLE_ENV: &str = "NEO_RS_DISABLE_CONTRACT_SCRIPT_
 
 /// Observation-only counters for the parsed script cache.
 #[derive(Debug, Default)]
-pub struct ContractScriptCacheStats {
+pub(super) struct ContractScriptCacheStats {
     counters: CacheCounters,
     coalesced_waits: AtomicU64,
     parses: AtomicU64,

@@ -1,12 +1,15 @@
 use neo_primitives::{UInt160, Verifiable};
-use neo_protocol::payloads::{Block, Header, Transaction};
+use neo_protocol::payloads::{Block, Extensible, Header, Transaction};
 use neo_protocol::witness::WitnessData;
 use neo_smart_contract::application_engine::WitnessHashResolver;
 use neo_storage::persistence::PersistenceDataCache;
 
+/// Extension trait for verifiable containers that expose verifying script hashes.
 pub trait VerifiableExt: WitnessData {
+    /// Returns the script hashes that must be verified for this container.
     fn script_hashes_for_verifying(&self, snapshot: &PersistenceDataCache) -> Vec<UInt160>;
 
+    /// Downcasts this container to a [`Transaction`] if it is one.
     fn as_transaction(&self) -> Option<&Transaction> {
         self.as_any().downcast_ref()
     }
@@ -25,6 +28,7 @@ pub fn header_script_hashes_for_verifying(
     neo_native_contracts::header_verifying_script_hashes(header, snapshot)
 }
 
+/// Returns the script hashes that must be verified for `block`.
 pub fn block_script_hashes_for_verifying(
     block: &Block,
     snapshot: &PersistenceDataCache,
@@ -32,6 +36,7 @@ pub fn block_script_hashes_for_verifying(
     header_script_hashes_for_verifying(&block.header, snapshot)
 }
 
+/// Returns the script hashes that must be verified for `transaction`.
 pub fn transaction_script_hashes_for_verifying(transaction: &Transaction) -> Vec<UInt160> {
     transaction.signer_accounts()
 }
@@ -54,10 +59,18 @@ impl VerifiableExt for Block {
     }
 }
 
+impl VerifiableExt for Extensible {
+    fn script_hashes_for_verifying(&self, _snapshot: &PersistenceDataCache) -> Vec<UInt160> {
+        vec![self.sender]
+    }
+}
+
+/// Resolves verifying script hashes for verifiable ledger containers during witness checks.
+#[derive(Debug)]
 pub struct LedgerWitnessHashResolver;
 
 impl LedgerWitnessHashResolver {
-    // None distinguishes an unowned container from a known container with no verifying hashes.
+    /// Resolves verifying hashes for known ledger containers, returning `None` if unowned.
     pub fn resolve_known(
         verifiable: &dyn Verifiable,
         snapshot: &PersistenceDataCache,
@@ -66,11 +79,15 @@ impl LedgerWitnessHashResolver {
             Some(transaction_script_hashes_for_verifying(transaction))
         } else if let Some(header) = verifiable.as_any().downcast_ref::<Header>() {
             Some(header_script_hashes_for_verifying(header, snapshot))
+        } else if let Some(block) = verifiable.as_any().downcast_ref::<Block>() {
+            Some(block_script_hashes_for_verifying(block, snapshot))
+        } else if let Some(extensible) = verifiable.as_any().downcast_ref::<Extensible>() {
+            Some(vec![extensible.sender])
         } else {
             verifiable
                 .as_any()
-                .downcast_ref::<Block>()
-                .map(|block| block_script_hashes_for_verifying(block, snapshot))
+                .downcast_ref::<super::witness::VerifiableHashContainer>()
+                .map(|container| container.script_hashes.clone())
         }
     }
 }

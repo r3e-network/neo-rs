@@ -1,3 +1,5 @@
+//! Integration tests for [`StoreCache`](neo_storage::persistence::StoreCache).
+
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::{
     ReadOnlyStoreGeneric, SeekDirection, StoreCache, StoreProvider, TrackState,

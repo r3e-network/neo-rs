@@ -149,6 +149,17 @@ pub struct EventManager {
     handlers: RwLock<HashMap<String, Vec<Arc<dyn EventHandler>>>>,
 }
 
+impl std::fmt::Debug for EventManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventManager")
+            .field(
+                "event_count",
+                &self.handlers.try_read().map(|handlers| handlers.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl EventManager {
     /// Creates a new, empty manager.
     pub fn new() -> Self {

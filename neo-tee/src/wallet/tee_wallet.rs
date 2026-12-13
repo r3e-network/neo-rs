@@ -30,6 +30,17 @@ pub struct TeeWallet {
     created_at: u64,
 }
 
+impl std::fmt::Debug for TeeWallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeWallet")
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("keys", &self.keys.read().len())
+            .field("locked", &*self.locked.read())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Wallet metadata stored on disk
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WalletMetadata {
@@ -154,13 +165,13 @@ impl TeeWallet {
         }
 
         // Generate a new secp256r1 keypair (Neo N3 primary curve).
-        let private_key = Secp256r1Crypto::generate_private_key();
+        let private_key = zeroize::Zeroizing::new(Secp256r1Crypto::generate_private_key());
         let public_key = self.derive_public_key(&private_key)?;
         let script_hash = self.compute_script_hash(&public_key)?;
 
         let sealed_key = SealedKey::seal(
             &self.enclave,
-            &private_key,
+            &*private_key,
             &public_key,
             &script_hash,
             label,

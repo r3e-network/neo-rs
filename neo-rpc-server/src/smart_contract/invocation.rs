@@ -30,10 +30,11 @@ use crate::session::Session;
 use neo_vm::StackItem;
 
 use super::helpers::{
-    DEFAULT_RESPONSE_BUDGET_BYTES, build_dynamic_call_script, diagnostic_invocation_to_json,
-    diagnostic_storage_changes, expect_string_param, final_rpc_vm_state_string, internal_error,
-    invalid_params, notification_to_json, parse_contract_parameters, parse_signers_and_witnesses,
-    stack_item_to_json,
+    DEFAULT_RESPONSE_BUDGET_BYTES, IteratorRenderMode, build_dynamic_call_script,
+    charge_response_budget, diagnostic_invocation_opt_to_json, diagnostic_storage_changes_to_json,
+    expect_string_param, final_rpc_vm_state_string, internal_error, invalid_params,
+    notification_to_json_with_mode, parse_contract_parameters, parse_signers_and_witnesses,
+    snapshot_diagnostic_storage_changes, stack_item_to_json_with_mode,
 };
 
 /// Runs a dynamically built contract call for simulation only.
@@ -139,9 +140,10 @@ fn execute_script(
         let notifications_snapshot = engine.notifications().to_vec();
         let stack_snapshot: Vec<StackItem> = engine.result_stack().iter().cloned().collect();
         let diagnostics_snapshot = session.diagnostic().map(|diag| {
-            let invocation = diagnostic_invocation_to_json(&diag);
-            let storage = diagnostic_storage_changes(&engine);
-            (invocation, storage)
+            let invocation = diag.invocation_root();
+            let traces = diag.trace_root_json(Some(server.settings().max_stack_size));
+            let storage = snapshot_diagnostic_storage_changes(&engine);
+            (invocation, traces, storage)
         });
         (
             engine_state,
@@ -167,25 +169,46 @@ fn execute_script(
     // single invoke cannot materialise an unbounded JSON tree.
     let mut budget = DEFAULT_RESPONSE_BUDGET_BYTES;
 
+    let max_iterator_items = server.settings().max_iterator_result_items;
+    let session_enabled = server.session_enabled();
+    let mut iterator_mode = Some(if session_enabled {
+        IteratorRenderMode::Session(&mut session)
+    } else {
+        IteratorRenderMode::Inline {
+            session: &mut session,
+            max_items: max_iterator_items,
+        }
+    });
+
     let notifications = {
-        let mut session_ref = Some(&mut session);
         let mut entries = Vec::new();
         for notification in &notifications_snapshot {
-            entries.push(notification_to_json(
-                notification,
-                session_ref.as_deref_mut(),
-                &mut budget,
-            )?);
+            match notification_to_json_with_mode(notification, &mut iterator_mode, &mut budget) {
+                Ok(value) => entries.push(value),
+                Err(err) => {
+                    let budget_exhausted = budget == 0;
+                    entries.push(Value::String(format!("error: {err}")));
+                    if budget_exhausted {
+                        break;
+                    }
+                }
+            }
         }
         entries
     };
     result.insert("notifications".to_string(), Value::Array(notifications));
 
+    let max_stack_size = Some(server.settings().max_stack_size);
     let stack_items = {
-        let mut session_ref = Some(&mut session);
         let mut entries = Vec::new();
         for item in &stack_snapshot {
-            match stack_item_to_json(item, session_ref.as_deref_mut(), &mut budget) {
+            match stack_item_to_json_with_mode(
+                item,
+                &mut iterator_mode,
+                max_stack_size,
+                &mut budget,
+                0,
+            ) {
                 Ok(value) => entries.push(value),
                 Err(err) => {
                     let budget_exhausted = budget == 0;
@@ -202,14 +225,14 @@ fn execute_script(
     };
     result.insert("stack".to_string(), Value::Array(stack_items));
 
-    if let Some((invocation, storage)) = diagnostics_snapshot {
-        result.insert(
-            "diagnostics".to_string(),
-            json!({
-                "invokedcontracts": invocation,
-                "storagechanges": storage,
-            }),
-        );
+    if let Some((invocation_tree, traces_json, storage_entries)) = diagnostics_snapshot {
+        let diag_json = json!({
+            "invokedcontracts": diagnostic_invocation_opt_to_json(invocation_tree),
+            "traces": traces_json,
+            "storagechanges": diagnostic_storage_changes_to_json(storage_entries),
+        });
+        charge_response_budget(&diag_json, &mut budget)?;
+        result.insert("diagnostics".to_string(), diag_json);
     }
 
     // No `tx` / `pendingsignature` key is ever produced here. The previous

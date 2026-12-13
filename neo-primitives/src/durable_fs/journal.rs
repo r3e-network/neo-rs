@@ -329,7 +329,8 @@ mod tests {
     fn open_replays_in_file_order_and_appends_a_complete_line() {
         let (dir, path) = journal("plain.jsonl", b"{\"id\":2}\n{\"id\":1}\n");
         let mut journal =
-            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), !>(())).expect("open");
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
         assert_eq!(journal.repaired(), TailRepair::None);
         journal.append(&Record { id: 3 }).expect("append");
         drop(journal);
@@ -370,7 +371,7 @@ mod tests {
                 .expect("racing writer")
                 .write_all(b"2}\n{\"id\":3}\n")
                 .expect("racing append");
-            Ok::<(), !>(())
+            Ok::<(), std::convert::Infallible>(())
         })
         .expect_err("the tail must not be cut");
         assert!(
@@ -387,7 +388,8 @@ mod tests {
     fn a_complete_record_without_its_line_break_is_kept_and_terminated() {
         let (dir, path) = journal("unterminated.jsonl", b"{\"id\":1}\n{\"id\":2}");
         let mut journal =
-            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), !>(())).expect("open");
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
         assert_eq!(journal.repaired(), TailRepair::Terminated);
         // The next append must not share a line with the terminated record.
         journal.append(&Record { id: 3 }).expect("append");
@@ -414,8 +416,9 @@ mod tests {
     #[test]
     fn an_unreadable_record_before_the_tail_fails_the_open() {
         let (dir, path) = journal("corrupt.jsonl", b"{\"id\":1}\n{\"broken\n{\"id\":3}\n");
-        let error = JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), !>(()))
-            .expect_err("a corrupt journal must not open");
+        let error =
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect_err("a corrupt journal must not open");
         assert!(matches!(error, OpenError::Corrupt { offset: 9, .. }));
         assert!(error.to_string().contains("corrupted at byte 9"));
         assert_eq!(
@@ -430,7 +433,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("fresh").join("new.jsonl");
         let mut journal =
-            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), !>(())).expect("open");
+            JsonlJournal::open::<Record, _>(&path, |_| Ok::<(), std::convert::Infallible>(()))
+                .expect("open");
         journal.append(&Record { id: 1 }).expect("append");
         drop(journal);
         assert_eq!(records(&path), [1]);

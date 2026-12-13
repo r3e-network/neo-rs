@@ -1,3 +1,5 @@
+//! Integration tests for [`ReadCache`](neo_storage::persistence::read_cache::ReadCache).
+
 use neo_storage::persistence::read_cache::{ReadCache, ReadCacheConfig};
 use neo_storage::{StorageItem, StorageKey};
 
@@ -416,4 +418,67 @@ fn read_cache_byte_budget_holds_under_mixed_traffic() {
             stats.current_bytes
         );
     }
+}
+
+#[test]
+fn read_cache_ttl_expiry_and_bloom_negative_lookups() {
+    let ttl_cache = ReadCache::new(ReadCacheConfig {
+        ttl: Some(std::time::Duration::from_millis(15)),
+        ..ReadCacheConfig::default()
+    });
+    let key = StorageKey::new(25, vec![0x01]);
+    let missing = StorageKey::new(25, vec![0x99]);
+    let val = StorageItem::from_bytes(vec![0xAA]);
+
+    // Missing key should be rejected cleanly by bloom filter.
+    assert!(ttl_cache.get(&missing).is_none());
+    assert!(ttl_cache.stats().bloom_filter_negatives >= 1);
+
+    // Put + immediate hit + batch put without cloning K.
+    ttl_cache.put(key.clone(), val.clone(), 1);
+    assert_eq!(ttl_cache.get(&key).unwrap().to_value(), val.to_value());
+
+    let batch_key = StorageKey::new(25, vec![0x02]);
+    ttl_cache.put_batch(vec![(batch_key.clone(), val.clone(), 1)]);
+    assert_eq!(
+        ttl_cache.get(&batch_key).unwrap().to_value(),
+        val.to_value()
+    );
+
+    // After TTL elapses, entry expires and is evicted.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(ttl_cache.get(&key).is_none());
+
+    // When ttl is None, entries are never evicted by elapsed time.
+    let no_ttl = ReadCache::new(ReadCacheConfig {
+        ttl: None,
+        ..ReadCacheConfig::default()
+    });
+    no_ttl.put(key.clone(), val.clone(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(no_ttl.get(&key).unwrap().to_value(), val.to_value());
+}
+
+#[test]
+fn remove_batch_drops_present_keys_and_handles_empty_cache() {
+    let cache = ReadCache::new(ReadCacheConfig::default());
+    let k1 = StorageKey::new(30, vec![0x01]);
+    let k2 = StorageKey::new(30, vec![0x02]);
+    let k3 = StorageKey::new(30, vec![0x03]);
+
+    // Safe no-op when cache is empty.
+    cache.remove_batch([&k1, &k2]);
+    assert!(cache.remove(&k1).is_none());
+
+    let item = StorageItem::from_bytes(vec![0xAA; 8]);
+    cache.put(k1.clone(), item.clone(), 8);
+    cache.put(k2.clone(), item.clone(), 8);
+    cache.put(k3.clone(), item, 8);
+    assert_eq!(cache.len(), 3);
+
+    cache.remove_batch([&k1, &k3]);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.get(&k1).is_none());
+    assert!(cache.get(&k2).is_some());
+    assert!(cache.get(&k3).is_none());
 }

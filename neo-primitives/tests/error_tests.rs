@@ -1,3 +1,5 @@
+//! Integration tests for primitive error construction and formatting.
+
 use neo_primitives::error::{PrimitiveError, PrimitiveResult};
 
 #[test]

@@ -1,3 +1,5 @@
+//! Integration tests for [`StoreFactory`](neo_storage::persistence::StoreFactory).
+
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::{StoreFactory, StoreProvider};
 use std::sync::Arc;

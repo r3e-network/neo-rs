@@ -5,7 +5,7 @@
 //! environment (e.g. `ApplicationEngine`).
 //!
 //! The VM owns this *machinery* only. Neo host-service metadata — canonical
-//! names, GAS base prices and required [`CallFlags`] — is owned by the layer
+//! names, GAS base prices and required [`neo_primitives::CallFlags`] — is owned by the layer
 //! that implements the service (`ApplicationEngine` in `neo-smart-contract`)
 //! and reaches the VM exclusively through [`InteropService::register`].
 //! There is no VM-side built-in syscall table, so the implementation that
@@ -17,8 +17,45 @@ use crate::execution_context::ExecutionContext;
 use crate::execution_engine::ExecutionEngine;
 use neo_primitives::CallFlags;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::str;
 use std::sync::Arc;
+
+/// Fast identity-like Fibonacci hasher for 32-bit Neo syscall IDs.
+#[derive(Clone, Copy, Debug, Default)]
+struct SyscallHashBuilder;
+
+#[derive(Default)]
+struct SyscallHasher {
+    hash: u64,
+}
+
+impl Hasher for SyscallHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash = self.hash.wrapping_mul(31).wrapping_add(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.hash = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl BuildHasher for SyscallHashBuilder {
+    type Hasher = SyscallHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SyscallHasher::default()
+    }
+}
 
 /// Function pointer used for interop handlers that execute within the VM itself.
 pub type InteropCallback = fn(&mut ExecutionEngine) -> VmResult<()>;
@@ -56,8 +93,19 @@ pub struct VmInteropDescriptor {
     pub required_call_flags: CallFlags,
 }
 
+impl std::fmt::Debug for VmInteropDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmInteropDescriptor")
+            .field("name", &self.name)
+            .field("has_handler", &self.handler.is_some())
+            .field("price", &self.price)
+            .field("required_call_flags", &self.required_call_flags)
+            .finish()
+    }
+}
+
 /// Internal representation of a registered descriptor including its computed hash.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct RegisteredDescriptor {
     descriptor: VmInteropDescriptor,
     hash: u32,
@@ -137,6 +185,16 @@ pub trait InteropHost {
         Ok(())
     }
 
+    /// Returns whether [`Self::post_execute_instruction`] needs to be invoked after each opcode.
+    ///
+    /// Hosts whose `post_execute_instruction` is a no-op under their current configuration
+    /// (e.g. pre-`HF_Huyao` execution with no diagnostic attached) may return `false` to skip
+    /// the per-instruction virtual call.
+    #[inline]
+    fn needs_post_execute(&self) -> bool {
+        true
+    }
+
     /// Called when CALLT opcode is executed. The host should resolve the method token
     /// and perform the cross-contract call.
     ///
@@ -158,9 +216,9 @@ pub trait InteropHost {
 ///
 /// Cloning shares the immutable registry. Registration uses copy-on-write so a
 /// host-specific descriptor can never mutate another engine's service.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct InteropService {
-    descriptors: Arc<HashMap<u32, RegisteredDescriptor>>,
+    descriptors: Arc<HashMap<u32, RegisteredDescriptor, SyscallHashBuilder>>,
 }
 
 impl InteropService {
@@ -174,7 +232,7 @@ impl InteropService {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptors: Arc::new(HashMap::new()),
+            descriptors: Arc::new(HashMap::with_hasher(SyscallHashBuilder)),
         }
     }
 
@@ -245,8 +303,8 @@ impl InteropService {
     /// Returns the canonical name registered for `hash`, if one exists.
     ///
     /// Diagnostics only: the dispatch hot path copies the `Copy` fields from
-    /// [`DynamicDispatch`] and never formats a name.
-    pub(crate) fn syscall_name(&self, hash: u32) -> Option<&str> {
+    /// `DynamicDispatch` and never formats a name.
+    pub fn syscall_name(&self, hash: u32) -> Option<&str> {
         self.descriptors
             .get(&hash)
             .map(|entry| entry.descriptor.name.as_str())

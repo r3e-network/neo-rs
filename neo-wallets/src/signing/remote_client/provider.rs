@@ -24,7 +24,19 @@ pub struct RemoteSignerProvider {
     pub(super) sessions: RwLock<BTreeMap<KeyRef, AttestedSession>>,
 }
 
+impl std::fmt::Debug for RemoteSignerProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSignerProvider")
+            .field("service_identity", &self.service_identity)
+            .field("policy_version", &self.policy_version)
+            .field("keys", &self.keys.len())
+            .field("has_attestation", &self.attestation.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl RemoteSignerProvider {
+    /// Constructs a [`RemoteSignerProvider`] from a validated remote signer configuration.
     pub fn new(
         provider: &SignerProviderSection,
         policy_version: &str,

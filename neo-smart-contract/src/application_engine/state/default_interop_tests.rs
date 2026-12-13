@@ -168,14 +168,19 @@ fn registered_huyao_prices_match_csharp() {
         ("System.Contract.CreateStandardAccount", 41_833),
         ("System.Contract.CreateMultisigAccount", 62_153),
         ("System.Runtime.Platform", 8_867),
+        ("System.Runtime.GetTrigger", 8_700),
         ("System.Runtime.GetNetwork", 9_833),
         ("System.Runtime.GetAddressVersion", 8_867),
         ("System.Runtime.GetTime", 9_033),
         ("System.Runtime.GetScriptContainer", 36_533),
         ("System.Runtime.LoadScript", 700_000),
+        ("System.Runtime.GetExecutingScriptHash", 9_900),
+        ("System.Runtime.GetCallingScriptHash", 9_567),
+        ("System.Runtime.GetEntryScriptHash", 9_900),
         ("System.Runtime.CheckWitness", 1_035_000),
         ("System.Runtime.GetInvocationCounter", 10_267),
         ("System.Runtime.GetRandom", 15_833),
+        ("System.Runtime.GasLeft", 8_900),
         ("System.Runtime.Log", 31_767),
         ("System.Runtime.Notify", 2_245_000),
         ("System.Runtime.GetNotifications", 205_000),
@@ -184,6 +189,9 @@ fn registered_huyao_prices_match_csharp() {
         ("System.Crypto.CheckSig", 2_326_967),
         ("System.Storage.GetContext", 12_200),
         ("System.Storage.GetReadOnlyContext", 11_933),
+        ("System.Storage.AsReadOnly", 11_233),
+        ("System.Storage.Get", 6_799_366),
+        ("System.Storage.Local.Get", 6_799_366),
         ("System.Storage.Find", 6_799_366),
         ("System.Storage.Local.Find", 6_799_366),
         ("System.Storage.FindWithStart", 6_799_366),
@@ -205,8 +213,16 @@ fn registered_huyao_prices_match_csharp() {
             "huyao price for {name}"
         );
     }
-    // Services without a C# `InteropPrice` attribute keep their base price.
-    for name in ["System.Storage.Get", "System.Runtime.GasLeft"] {
+    // Services without a C# `[InteropPrice(Hardfork.HF_Huyao, ...)]` keep their base price.
+    for name in [
+        "System.Storage.Put",
+        "System.Storage.Delete",
+        "System.Storage.Local.Put",
+        "System.Storage.Local.Delete",
+        "System.Crypto.CheckMultisig",
+        "System.Contract.NativeOnPersist",
+        "System.Contract.NativePostPersist",
+    ] {
         let hash = neo_vm::interop_hash(name);
         let handler = registry
             .handlers

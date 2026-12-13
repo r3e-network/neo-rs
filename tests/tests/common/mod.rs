@@ -2,12 +2,12 @@ use neo_consensus::{ConsensusError, ConsensusResult, ConsensusSignContext, Conse
 use neo_cryptography::{Crypto, Secp256r1Crypto};
 use neo_primitives::UInt160;
 
-pub struct TestConsensusSigner {
+pub(crate) struct TestConsensusSigner {
     private_key: [u8; 32],
 }
 
 impl TestConsensusSigner {
-    pub const fn new(private_key: [u8; 32]) -> Self {
+    pub(crate) const fn new(private_key: [u8; 32]) -> Self {
         Self { private_key }
     }
 }

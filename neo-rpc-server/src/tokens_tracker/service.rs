@@ -12,6 +12,14 @@ pub struct TokensTrackerService {
     store: Arc<dyn Store>,
 }
 
+impl std::fmt::Debug for TokensTrackerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokensTrackerService")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TokensTrackerService {
     /// Creates a service handle from tracker settings and the backing store.
     pub fn new(settings: TokensTrackerSettings, store: Arc<dyn Store>) -> Self {

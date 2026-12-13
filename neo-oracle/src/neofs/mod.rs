@@ -57,6 +57,7 @@ fn decode_raw_base58(value: &str, expected_len: Option<usize>) -> Option<Vec<u8>
 }
 
 /// Client for the NeoFS oracle protocol (REST, plus gRPC under `neofs-grpc`).
+#[derive(Debug)]
 pub struct OracleNeoFsProtocol {
     client: reqwest::Client,
 }
@@ -118,7 +119,38 @@ impl OracleNeoFsProtocol {
         let fut = self.execute_request(&endpoint, request, &auth);
         match tokio::time::timeout(settings.neofs_timeout, fut).await {
             Ok(result) => result,
-            Err(_) => (OracleResponseCode::Timeout, String::new()),
+            Err(_) => (OracleResponseCode::Error, String::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod neofs_timeout_tests {
+    use super::OracleNeoFsProtocol;
+    use crate::settings::OracleServiceSettings;
+    use neo_primitives::OracleResponseCode;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn neofs_timeout_maps_to_error_matching_csharp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+
+        let mut settings = OracleServiceSettings::default();
+        settings.neofs_endpoint = format!("http://{addr}");
+        settings.neofs_timeout = Duration::from_millis(50);
+
+        let url = "neofs://2B157953A1C4E7877D53A1E921672A8B7A6F5888D79D3B0335A8C77F3A1D0E43/2B157953A1C4E7877D53A1E921672A8B7A6F5888D79D3B0335A8C77F3A1D0E43";
+        let (code, body) = OracleNeoFsProtocol::new()
+            .process(&settings, url, None)
+            .await;
+        assert_eq!(code, OracleResponseCode::Error);
+        assert!(body.is_empty());
     }
 }

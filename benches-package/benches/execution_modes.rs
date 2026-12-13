@@ -1,6 +1,6 @@
 //! Canonical, direct-native, and dual-execution persistence benchmarks.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_native_contracts::native::NativeHelpers;
 use neo_native_contracts::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, UInt160, UInt256, WitnessScope};
@@ -90,7 +90,7 @@ fn bench_transfer_modes(c: &mut Criterion) {
         c.bench_function(&benchmark_name, |b| {
             b.iter(|| {
                 height = height.saturating_add(1);
-                let mut block = transfer_block(height, previous_hash, contract, sender, recipient);
+                let block = transfer_block(height, previous_hash, contract, sender, recipient);
                 previous_hash = block.hash();
                 let executions = system
                     .persist_block_with_receipts_and_execution_mode(
@@ -166,5 +166,9 @@ fn bench_ten_transfer_modes(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_transfer_modes, bench_ten_transfer_modes);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_transfer_modes(&mut criterion);
+    bench_ten_transfer_modes(&mut criterion);
+    criterion.final_summary();
+}

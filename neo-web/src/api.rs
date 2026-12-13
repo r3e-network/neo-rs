@@ -4,10 +4,10 @@
 //! `{"ok": ...}` or `{"error": {"code", "message"}}`. Integers that can exceed
 //! the JSON safe range (amounts, balances) travel as decimal strings.
 
+use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_cryptography::Base64;
 use neo_cryptography::ECPoint;
 use neo_cryptography::Hex;
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_light_client::{ChainError, Fees, HeaderChain, StateError, TransactionError};
 use neo_light_client::{decode_header, state, transaction};
 use neo_primitives::{UInt160, UInt256, Verifiable};
@@ -22,7 +22,7 @@ use std::sync::{Mutex, PoisonError};
 static CHAINS: Mutex<Vec<Option<HeaderChain>>> = Mutex::new(Vec::new());
 
 /// Runs one request and returns the JSON response.
-pub fn handle(request: &[u8]) -> Vec<u8> {
+pub(crate) fn handle(request: &[u8]) -> Vec<u8> {
     let response = std::str::from_utf8(request)
         .map_err(|_| ApiError::new("invalid_request", "request must be UTF-8 JSON"))
         .and_then(|text| {
@@ -173,15 +173,14 @@ fn state_root_verify(request: &Value) -> Result<Value, ApiError> {
 
 /// Reads a NEP-17 balance out of a proof.
 ///
-/// `contract` is the contract prefix of the storage key: the id of a native
-/// contract (`-5` is NEO) or the script hash of a deployed contract. The state
-/// root (`stateRoot`) is verified against the chain before the proof is checked
-/// under it.
+/// `contract` is the 4-byte `i32` contract id that prefixes storage keys in
+/// the state trie (`-5` is NEO). The state root (`stateRoot`) is verified
+/// against the chain before the proof is checked under it.
 fn balance(request: &Value) -> Result<Value, ApiError> {
     let settings = settings(request)?;
     let root = state_root(request)?;
     let proof = base64_field(field(request, "proof")?, "proof")?;
-    let contract = contract(request, &settings)?;
+    let contract = contract(request)?;
     let account = uint160(field(request, "account")?, &settings)?;
     let value = with_chain(request, |chain| {
         chain.verify_state_root(&root)?;
@@ -357,9 +356,9 @@ fn settings(request: &Value) -> Result<ProtocolSettings, ApiError> {
     }
 }
 
-/// The contract prefix of a storage key: a native contract id, or the script
-/// hash of a deployed contract (`0x…` or an address).
-fn contract(request: &Value, settings: &ProtocolSettings) -> Result<Vec<u8>, ApiError> {
+/// The contract prefix of a storage key: the 4-byte `i32` contract id
+/// assigned when the contract was deployed (`-5` is NEO).
+fn contract(request: &Value) -> Result<Vec<u8>, ApiError> {
     let contract = request
         .get("contract")
         .ok_or_else(|| ApiError::new("invalid_request", "contract is required"))?;
@@ -368,10 +367,16 @@ fn contract(request: &Value, settings: &ProtocolSettings) -> Result<Vec<u8>, Api
             .map(|id| id.to_le_bytes().to_vec())
             .map_err(|_| ApiError::new("invalid_request", "contract id is out of range"));
     }
-    let text = contract.as_str().ok_or_else(|| {
-        ApiError::new("invalid_request", "contract must be an id or a script hash")
-    })?;
-    Ok(uint160(text, settings)?.to_bytes())
+    if contract.is_string() {
+        return Err(ApiError::new(
+            "invalid_request",
+            "contract must be a 4-byte i32 contract id; Neo N3 storage proof keys are prefixed by numeric contract id rather than 20-byte script hash",
+        ));
+    }
+    Err(ApiError::new(
+        "invalid_request",
+        "contract must be a 4-byte i32 contract id",
+    ))
 }
 
 /// The public keys of an array of hex strings (`0x…` or bare).

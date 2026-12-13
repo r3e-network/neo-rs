@@ -20,6 +20,14 @@ pub struct MutexMempoolService {
     inner: Arc<Mutex<MemoryPool>>,
 }
 
+impl std::fmt::Debug for MutexMempoolService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutexMempoolService")
+            .field("count", &self.inner.lock().count())
+            .finish()
+    }
+}
+
 impl MutexMempoolService {
     /// Creates a new locked mempool service wrapping a Mutex-protected memory pool.
     ///

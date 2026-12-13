@@ -293,7 +293,6 @@ pub fn hydrate_ledger(
     }
 
     let mut previous_hash = UInt256::zero();
-    let mut blocks = Vec::with_capacity(current_height as usize + 1);
     for index in 0..=current_height {
         let indexed_hash = ledger_contract
             .get_block_hash_by_index(store_cache, index)
@@ -333,9 +332,6 @@ pub fn hydrate_ledger(
         }
 
         previous_hash = block_hash;
-        blocks.push(neo_protocol::execution::conversions::convert_ledger_block(
-            block,
-        ));
     }
 
     if current_hash != previous_hash {
@@ -345,13 +341,24 @@ pub fn hydrate_ledger(
         });
     }
 
-    // The whole chain is validated, so nothing below can reject a block for a
-    // chain-integrity reason; a cache refusal here is a runtime fault.
-    for block in blocks {
-        let index = block.index();
-        let header = block.header.clone();
+    // The whole chain is validated in O(1) memory before touching any runtime
+    // cache. Populate only the bounded trailing window ending at `current_height`
+    // so `header_cache.last()` is always the chain tip without buffering the
+    // entire historical chain in RAM.
+    let window = u32::try_from(crate::validation::MAX_HEADERS).unwrap_or(u32::MAX);
+    let start_index = current_height.saturating_add(1).saturating_sub(window);
+    for index in start_index..=current_height {
+        let block = ledger_contract
+            .get_block(store_cache, HashOrIndex::Index(index))
+            .map_err(|error| LedgerHydrationError::BlockRead {
+                index,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock { index })?;
+        let converted = neo_protocol::execution::conversions::convert_ledger_block(block);
+        let header = converted.header.clone();
         ledger
-            .insert_block(block)
+            .insert_block(converted)
             .map_err(|error| LedgerHydrationError::CacheInsert {
                 index,
                 message: error.to_string(),

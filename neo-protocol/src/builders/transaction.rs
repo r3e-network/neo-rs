@@ -8,7 +8,7 @@ use crate::payloads::{Signer, Transaction, Witness};
 use neo_vm::OpCode;
 
 /// Convenience builder for constructing transactions in tests.
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[must_use]
 pub struct TransactionBuilder {
     inner: Transaction,

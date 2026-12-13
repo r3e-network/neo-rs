@@ -11,7 +11,6 @@ use crate::native::metadata_macros::event_descriptor;
 use crate::native::method_macros::neo_native_methods;
 use crate::native::{FungibleToken, NativeMethod};
 use neo_protocol::Hardfork;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 impl NeoToken {
@@ -42,10 +41,10 @@ impl NeoToken {
     }
 
     pub(super) fn supported_standards_metadata(
-        settings: &ProtocolSettings,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         block_height: u32,
     ) -> Vec<String> {
-        if settings.is_hardfork_enabled(Hardfork::HfEchidna, block_height) {
+        if hf_checker(Hardfork::HfEchidna, block_height) {
             vec!["NEP-17".to_string(), "NEP-27".to_string()]
         } else {
             vec!["NEP-17".to_string()]
@@ -53,7 +52,7 @@ impl NeoToken {
     }
 
     pub(super) fn event_descriptors(
-        settings: &ProtocolSettings,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         block_height: u32,
     ) -> Vec<ContractEventDescriptor> {
         let mut events = vec![
@@ -71,7 +70,7 @@ impl NeoToken {
             ),
         ];
 
-        if settings.is_hardfork_enabled(Hardfork::HfCockatrice, block_height) {
+        if hf_checker(Hardfork::HfCockatrice, block_height) {
             events.push(event_descriptor!(
                 "CommitteeChanged",
                 ["old" => Array, "new" => Array]

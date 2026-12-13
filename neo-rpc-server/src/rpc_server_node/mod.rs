@@ -9,7 +9,7 @@ use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_codec::{MemoryReader, Serializable};
 use neo_ledger::BlockchainCommand;
-use neo_p2p::p2p::local_node::LocalNode;
+use neo_p2p::p2p::{PAYLOAD_MAX_SIZE, local_node::LocalNode};
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::payloads::{
     block::Block,
@@ -18,17 +18,22 @@ use neo_protocol::payloads::{
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+mod relay;
 #[cfg(test)]
 mod tests;
 
+/// RPC handler provider for node peer, version, and transaction/block submission methods.
+#[derive(Debug)]
 pub struct RpcServerNode;
 
 impl RpcServerNode {
+    /// Registers the node JSON-RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "getconnectioncount" => Self::get_connection_count,
             "getpeers" => Self::get_peers,
             "getversion" => Self::get_version,
+            "relay" => relay::relay,
             "sendrawtransaction" => Self::send_raw_transaction,
             "submitblock" => Self::submit_block,
         ]
@@ -69,9 +74,20 @@ impl RpcServerNode {
                 })
                 .collect();
 
+            let bad: Vec<Value> = node
+                .banned_entries()
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "address": entry.ip.to_string(),
+                        "port": 0,
+                    })
+                })
+                .collect();
+
             json!({
                 "unconnected": unconnected,
-                "bad": Vec::<Value>::new(),
+                "bad": bad,
                 "connected": connected,
             })
         })
@@ -144,6 +160,16 @@ impl RpcServerNode {
                 })
                 .collect();
             protocol_info.insert("hardforks".to_string(), Value::Array(hardforks));
+            let standby_committee = protocol
+                .standby_committee
+                .iter()
+                .map(|member| Value::String(member.to_string()))
+                .collect();
+            protocol_info.insert(
+                "standbycommittee".to_string(),
+                Value::Array(standby_committee),
+            );
+            protocol_info.insert("seedlist".to_string(), json!(protocol.seed_list));
 
             let mut json = Map::new();
             json.insert("tcpport".to_string(), json!(node.port()));
@@ -202,9 +228,17 @@ impl RpcServerNode {
             "submitblock",
             "Invalid block payload",
         )?;
+        if raw.len() > PAYLOAD_MAX_SIZE {
+            return Err(RpcError::invalid_size()
+                .with_data("Block payload size exceeds the maximum allowed.")
+                .into());
+        }
         let mut reader = MemoryReader::new(&raw);
         let block = <Block as Serializable>::deserialize(&mut reader)
             .map_err(|err| invalid_params(format!("Invalid block: {err}")))?;
+        if reader.remaining() != 0 {
+            return Err(invalid_params("Invalid block: trailing bytes"));
+        }
         let execution_block = neo_protocol::execution::Block::from(&block);
         let relay_result = rpc_relay::with_relay_responder(server, |sender| {
             server

@@ -1,3 +1,5 @@
+//! Cross-implementation Base64 whitespace and decoding compatibility tests.
+
 use neo_cryptography::Base64;
 
 #[test]

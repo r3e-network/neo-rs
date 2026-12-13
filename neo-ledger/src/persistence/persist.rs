@@ -67,7 +67,10 @@ pub fn persist_block_with_loop_strategy(
 ) -> LedgerResult<PersistReceipt> {
     // Step 1 — resolve options and detailed-execution gating.
     let fast_sync = options.fast_sync;
-    let detailed = !fast_sync || participants.iter().any(|p| p.run_during_fast_sync());
+    let detailed = !fast_sync
+        || participants
+            .iter()
+            .any(|p| p.run_during_fast_sync() && p.needs_execution_receipts());
 
     // Step 2 — canonical block identity + bounded fault-evidence buffer.
     let block_hash = block.hash();
@@ -89,7 +92,7 @@ pub fn persist_block_with_loop_strategy(
     use rayon::prelude::*;
     let transaction_hashes = {
         let _stage = StageTimer::new(profiler, PersistenceStage::TransactionHash);
-        let hashes = if persisting_block.transactions.len() >= 2 {
+        let hashes = if persisting_block.transactions.len() >= 16 {
             persisting_block
                 .transactions
                 .par_iter()

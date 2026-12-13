@@ -569,3 +569,48 @@ async fn genesis_persist_never_replaces_the_block_zero_of_another_network() {
         "no genesis block may be written over a foreign chain"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_from_index_checks_current_index_then_header_cache_and_trimmed_store() {
+    use neo_protocol::execution::conversions::convert_payload_block;
+    use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Witness};
+
+    let settings = ProtocolSettings::testnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let genesis_hash = system.genesis_block().hash();
+
+    let make_header = |index: u32, prev_hash: UInt256| -> (PayloadBlock, PayloadHeader, UInt256) {
+        let mut header = PayloadHeader::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(u64::from(index) * 1_000);
+        header.witness = Witness::new();
+        let mut block = PayloadBlock::new();
+        block.header = header.clone();
+        let hash = block.hash();
+        (block, header, hash)
+    };
+
+    let (block1, _h1, hash1) = make_header(1, genesis_hash);
+    let (_block2, h2, hash2) = make_header(2, hash1);
+    let (_block3, h3, _hash3) = make_header(3, hash2);
+
+    system
+        .persist_block(convert_payload_block(&block1))
+        .expect("persist block 1");
+    assert_eq!(system.current_block_index(), 1);
+
+    let context = system.context();
+    assert!(context.header_cache().add(h2));
+    assert!(context.header_cache().add(h3));
+
+    assert!(
+        context.headers_from_index(2, 5).is_empty(),
+        "requests starting above current_index must return empty"
+    );
+
+    let headers = context.headers_from_index(0, 5);
+    let indices: Vec<u32> = headers.iter().map(PayloadHeader::index).collect();
+    assert_eq!(indices, vec![0, 1, 2, 3]);
+}

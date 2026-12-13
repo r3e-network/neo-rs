@@ -270,3 +270,19 @@ fn line_writer_splits_and_flushes_partial_lines() {
     drop(full_rx);
     assert_eq!(status.report().dropped_lines, 4);
 }
+
+#[test]
+fn status_report_is_non_destructive() {
+    let status = super::BetterStackStatus::new(true);
+    status.note_error("HTTP 503 Service Unavailable".to_string());
+
+    let first = status.report();
+    let second = status.report();
+    assert_eq!(first.send_errors, 1);
+    assert_eq!(second.send_errors, 1);
+    assert_eq!(
+        first.last_error.as_deref(),
+        Some("HTTP 503 Service Unavailable")
+    );
+    assert_eq!(first.last_error, second.last_error);
+}

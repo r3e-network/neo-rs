@@ -19,25 +19,14 @@ impl ReadOnlyStore for PersistenceDataCache {
 
         let prefix_bytes = key_prefix.map(|key| key.as_bytes().into_owned());
         let inside_cursor = |key: &StorageKey| match direction {
-            SeekDirection::Forward => start.is_none_or(|cursor| *key > *cursor),
-            SeekDirection::Backward => start.is_none_or(|cursor| *key < *cursor),
+            SeekDirection::Forward => start
+                .is_none_or(|cursor| key.compare_serialized(cursor) == std::cmp::Ordering::Greater),
+            SeekDirection::Backward => start
+                .is_none_or(|cursor| key.compare_serialized(cursor) == std::cmp::Ordering::Less),
         };
 
-        let backing = match &self.store_seek {
-            Some(seek) => seek(key_prefix, start, direction, limit),
-            None => match &self.store_find {
-                Some(find) => find(key_prefix, direction)
-                    .into_iter()
-                    .filter(|(key, _)| {
-                        key_matches_prefix(key, prefix_bytes.as_deref()) && inside_cursor(key)
-                    })
-                    .take(limit)
-                    .collect(),
-                None => Vec::new(),
-            },
-        };
-
-        let mut merged: BTreeMap<StorageKey, StorageItem> = backing.into_iter().collect();
+        let mut deleted_keys = std::collections::HashSet::new();
+        let mut overlay_live = Vec::new();
         {
             let state = self.state.read();
             for (key, trackable) in &state.dictionary {
@@ -45,31 +34,103 @@ impl ReadOnlyStore for PersistenceDataCache {
                     continue;
                 }
                 match overlay_item(trackable) {
-                    Some(Some(item)) => {
-                        merged.insert(key.clone(), item);
-                    }
+                    Some(Some(item)) => overlay_live.push((key.clone(), item)),
                     Some(None) => {
-                        merged.remove(key);
+                        deleted_keys.insert(key.clone());
                     }
                     None => {}
                 }
             }
         }
 
-        // Keep unprefixed scans in C# byte order, consistent with `find`.
-        if prefix_bytes.is_none() {
-            let mut entries: Vec<_> = merged.into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
-            return match direction {
-                SeekDirection::Forward => entries.into_iter().take(limit).collect(),
-                SeekDirection::Backward => entries.into_iter().rev().take(limit).collect(),
-            };
+        let mut merged: BTreeMap<StorageKey, StorageItem> = BTreeMap::new();
+        match &self.store_seek {
+            Some(seek) => {
+                if deleted_keys.is_empty() {
+                    for (key, item) in seek(key_prefix, start, direction, limit) {
+                        merged.insert(key, item);
+                    }
+                } else {
+                    let mut cursor = start.cloned();
+                    loop {
+                        let batch = seek(key_prefix, cursor.as_ref(), direction, limit);
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let batch_len = batch.len();
+                        let next_cursor = match direction {
+                            SeekDirection::Forward => batch
+                                .iter()
+                                .map(|(key, _)| key)
+                                .max_by(|a, b| a.compare_serialized(b))
+                                .cloned(),
+                            SeekDirection::Backward => batch
+                                .iter()
+                                .map(|(key, _)| key)
+                                .min_by(|a, b| a.compare_serialized(b))
+                                .cloned(),
+                        };
+                        for (key, item) in batch {
+                            if !deleted_keys.contains(&key) {
+                                merged.insert(key, item);
+                            }
+                        }
+                        if merged.len() >= limit || batch_len < limit || next_cursor == cursor {
+                            break;
+                        }
+                        cursor = next_cursor;
+                    }
+                }
+            }
+            None => {
+                if let Some(find) = &self.store_find {
+                    for (key, item) in find(key_prefix, direction)
+                        .into_iter()
+                        .filter(|(key, _)| {
+                            key_matches_prefix(key, prefix_bytes.as_deref())
+                                && inside_cursor(key)
+                                && !deleted_keys.contains(key)
+                        })
+                        .take(limit)
+                    {
+                        merged.insert(key, item);
+                    }
+                } else if let Some(ref parent) = self.commit_parent {
+                    for (key, item) in parent
+                        .find_unobserved(key_prefix, direction)
+                        .filter(|(key, _)| {
+                            key_matches_prefix(key, prefix_bytes.as_deref())
+                                && inside_cursor(key)
+                                && !deleted_keys.contains(key)
+                        })
+                        .take(limit)
+                    {
+                        merged.insert(key, item);
+                    }
+                }
+            }
         }
 
-        match direction {
-            SeekDirection::Forward => merged.into_iter().take(limit).collect(),
-            SeekDirection::Backward => merged.into_iter().rev().take(limit).collect(),
+        for (key, item) in overlay_live {
+            merged.insert(key, item);
         }
+
+        // Keep unprefixed scans in C# byte order, consistent with `find`.
+        let result: Vec<_> = if prefix_bytes.is_none() {
+            let mut entries: Vec<_> = merged.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
+            match direction {
+                SeekDirection::Forward => entries.into_iter().take(limit).collect(),
+                SeekDirection::Backward => entries.into_iter().rev().take(limit).collect(),
+            }
+        } else {
+            match direction {
+                SeekDirection::Forward => merged.into_iter().take(limit).collect(),
+                SeekDirection::Backward => merged.into_iter().rev().take(limit).collect(),
+            }
+        };
+        self.notify_observed_find(key_prefix, &result);
+        result
     }
 }
 

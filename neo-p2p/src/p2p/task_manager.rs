@@ -240,6 +240,16 @@ pub struct TaskManager {
     answer_timeout: Duration,
 }
 
+impl std::fmt::Debug for TaskManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskManager")
+            .field("sessions", &self.sessions.len())
+            .field("last_seen_persisted_index", &self.last_seen_persisted_index)
+            .field("timer_interval", &self.timer_interval)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Download counters for one timer interval.
 #[derive(Default)]
 struct TickStats {
@@ -286,6 +296,7 @@ impl TaskManager {
 // neo_core::impl_default_via_new! - macro removed(TaskManager);
 
 /// Actor-runtime wrapper around [`TaskManager`].
+#[derive(Debug)]
 pub struct TaskManagerActor {
     state: TaskManager,
     timer: Option<ScheduleHandle>,
@@ -386,6 +397,14 @@ impl TaskManagerActor {
                 } => {
                     self.state
                         .complete_inventory(&peer, hash, *block, block_index);
+                }
+                TaskManagerCommand::InventoryDuplicate {
+                    peer,
+                    hash,
+                    block_index,
+                } => {
+                    self.state
+                        .complete_inventory_duplicate(&peer, hash, block_index);
                 }
                 TaskManagerCommand::Headers { peer } => {
                     self.state.on_headers(&peer);
@@ -507,6 +526,16 @@ pub enum TaskManagerCommand {
         block: Box<Option<Block>>,
         /// The block index, when known.
         block_index: Option<u32>,
+    },
+    /// Releases a single peer's duplicate block task without cancelling other
+    /// sessions' tasks for that height.
+    InventoryDuplicate {
+        /// The peer that delivered the duplicate block.
+        peer: ActorRef,
+        /// The block's hash.
+        hash: UInt256,
+        /// The block's height.
+        block_index: u32,
     },
     /// Triggers a headers sync toward a peer.
     Headers {

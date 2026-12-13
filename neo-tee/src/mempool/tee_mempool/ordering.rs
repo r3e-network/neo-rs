@@ -36,10 +36,10 @@ impl TeeMempool {
     /// the decrypt stage: only `Resolved` entries are included
     /// (`Encrypted` and `Rejected` entries are never candidates).
     pub fn get_ordered_hashes(&self, limit: usize) -> Vec<[u8; 32]> {
-        let ordered = self.ordered.read();
-
         if self.content_encryption.is_some() {
+            // Lock `transactions` before `ordered` to match writers and avoid ABBA deadlocks.
             let transactions = self.transactions.read();
+            let ordered = self.ordered.read();
             ordered
                 .iter()
                 .filter(|(_, hash)| {
@@ -51,6 +51,7 @@ impl TeeMempool {
                 .map(|(_, hash)| *hash)
                 .collect()
         } else {
+            let ordered = self.ordered.read();
             ordered.iter().take(limit).map(|(_, hash)| *hash).collect()
         }
     }

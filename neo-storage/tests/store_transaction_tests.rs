@@ -1,3 +1,5 @@
+//! Integration tests for [`StoreTransaction`](neo_storage::persistence::StoreTransaction).
+
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::{
     ReadOnlyStoreGeneric, StoreCache, StoreProvider, StoreTransaction, TrackState, Trackable,

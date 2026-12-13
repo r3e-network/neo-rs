@@ -27,12 +27,12 @@ pub(crate) trait InteropRegistration {
 
 pub(super) struct DefaultInterops {
     pub(super) service: InteropService,
-    pub(super) handlers: Arc<HashMap<u32, HostInteropHandler>>,
+    pub(super) handlers: Arc<InteropHandlerMap>,
 }
 
 struct DefaultInteropBuilder {
     service: InteropService,
-    handlers: HashMap<u32, HostInteropHandler>,
+    handlers: InteropHandlerMap,
     faun_enabled: bool,
     huyao_enabled: bool,
 }
@@ -150,7 +150,7 @@ pub(super) fn default_interops(
 fn build_default_interops(faun_enabled: bool, huyao_enabled: bool) -> Result<Arc<DefaultInterops>> {
     let mut builder = DefaultInteropBuilder {
         service: InteropService::new(),
-        handlers: HashMap::new(),
+        handlers: InteropHandlerMap::default(),
         faun_enabled,
         huyao_enabled,
     };

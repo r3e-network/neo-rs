@@ -56,6 +56,7 @@ pub use state_verification::{
 /// Event emitted when a validated state root is persisted.
 #[derive(Debug, Clone)]
 pub struct ValidatedRootPersisted {
+    /// Block index of the persisted validated state root.
     pub index: u32,
 }
 

@@ -1,15 +1,22 @@
 use super::*;
+/// Deterministic rule evidence metadata authorizing a probe job or operational action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizerMetadata {
+    /// Identifier of the deterministic rule evidence record.
     pub evidence_id: String,
+    /// SHA-256 content hash of the authorizing evidence record.
     pub evidence_hash: String,
+    /// Evidence authority, which must be [`EvidenceAuthority::DeterministicRule`].
     pub authority: EvidenceAuthority,
+    /// Version of the deterministic rule that issued the authorization.
     pub rule_version: String,
+    /// Unix timestamp in milliseconds when the authorization was issued.
     pub authorized_at_unix_ms: u64,
 }
 
 impl AuthorizerMetadata {
+    /// Validates that the authorizer carries `DeterministicRule` authority and well-formed fields.
     pub fn validate(&self) -> Result<(), ProbeContractError> {
         if self.authority != EvidenceAuthority::DeterministicRule {
             return Err(ProbeContractError::UntrustedAuthorizer);
@@ -29,12 +36,17 @@ impl AuthorizerMetadata {
 
 /// Compatibility name retained for existing callers.
 pub type ProbeAuthorizerMetadata = AuthorizerMetadata;
+/// Completion status reported by the isolated probe worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeOutcomeStatus {
+    /// Probe replay finished within budget and produced observations.
     Succeeded,
+    /// Probe worker rejected the submitted job contract.
     Rejected,
+    /// Probe replay exceeded its allotted duration budget.
     TimedOut,
+    /// Probe worker encountered an internal failure.
     Failed,
 }
 
@@ -42,19 +54,30 @@ pub enum ProbeOutcomeStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeOutcome {
+    /// Probe outcome schema version.
     pub schema_version: u16,
+    /// Operation identifier copied from the submitted [`ProbeJob`].
     pub operation_id: OperationId,
+    /// Run identifier copied from the submitted [`ProbeJob`].
     pub run_id: RunId,
+    /// Probe action executed by the worker.
     pub action: ProbeAction,
+    /// Canonical SHA-256 hash of the [`ProbeJob`] that produced this outcome.
     pub job_hash: String,
+    /// Authority reported by the worker; must be [`EvidenceAuthority::Observation`].
     pub reported_authority: EvidenceAuthority,
+    /// Worker-reported execution status.
     pub status: ProbeOutcomeStatus,
+    /// Unix timestamp in milliseconds when execution began.
     pub started_at_unix_ms: u64,
+    /// Unix timestamp in milliseconds when execution finished.
     pub completed_at_unix_ms: u64,
+    /// Bounded map of structured key-value observations from the replay.
     pub observations: BTreeMap<String, Value>,
 }
 
 impl ProbeOutcome {
+    /// Computes the canonical SHA-256 digest of this probe outcome.
     pub fn content_hash(&self) -> Result<String, ProbeContractError> {
         hash_serializable(self)
     }
@@ -69,6 +92,7 @@ pub struct TrustedLocalDiagnosticsIdentity {
 }
 
 impl TrustedLocalDiagnosticsIdentity {
+    /// Derives a trusted local identity anchored to the current process and validated `job`.
     pub fn from_job(job: &ProbeJob) -> Result<Self, ProbeContractError> {
         job.validate()?;
         Ok(Self {
@@ -92,24 +116,31 @@ pub struct ProbeResult {
 }
 
 impl ProbeResult {
+    /// Returns a reference to the underlying parent-validated [`EvidenceRecord`].
     #[must_use]
     pub fn record(&self) -> &EvidenceRecord {
         &self.record
     }
 
+    /// Consumes this validated probe result and returns its [`EvidenceRecord`].
     #[must_use]
     pub fn into_record(self) -> EvidenceRecord {
         self.record
     }
 }
 
+/// Compatibility alias for [`ProbeResult`].
 pub type ValidatedProbeResult = ProbeResult;
 
+/// Classification emitted by [`ProbeDeterministicRule`] from a validated probe result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeRuleFindingKind {
+    /// Probe snapshot observed an active consensus stall.
     ConsensusStallObserved,
+    /// Probe snapshot observed mempool pressure.
     MempoolPressureObserved,
+    /// Deterministic preflight replay flagged a transaction as an isolation candidate.
     TransactionIsolationCandidate,
 }
 
@@ -121,26 +152,31 @@ pub struct ProbeRuleFinding {
 }
 
 impl ProbeRuleFinding {
+    /// Returns the deterministic rule [`EvidenceRecord`] generated from the probe result.
     #[must_use]
     pub fn record(&self) -> &EvidenceRecord {
         &self.record
     }
 
+    /// Returns the classified [`ProbeRuleFindingKind`].
     #[must_use]
     pub const fn finding(&self) -> ProbeRuleFindingKind {
         self.finding
     }
 
+    /// Consumes this finding and returns its `(EvidenceRecord, ProbeRuleFindingKind)` pair.
     #[must_use]
     pub fn into_parts(self) -> (EvidenceRecord, ProbeRuleFindingKind) {
         (self.record, self.finding)
     }
 }
 
+/// Fixed deterministic rule evaluator converting a [`ProbeResult`] into a [`ProbeRuleFinding`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProbeDeterministicRule;
 
 impl ProbeDeterministicRule {
+    /// Evaluates `validated` against fixed local classification rules without executing actions.
     pub fn evaluate(
         &self,
         validated: &ProbeResult,
@@ -253,10 +289,12 @@ impl ProbeDeterministicRule {
     }
 }
 
+/// Parent-side validator verifying double-replay probe determinism, identity, and budgets.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProbeResultValidator;
 
 impl ProbeResultValidator {
+    /// Validates two identical fresh probe replay outcomes against `identity`, `job`, and freshness.
     pub fn validate_double_replay(
         &self,
         identity: &TrustedLocalDiagnosticsIdentity,

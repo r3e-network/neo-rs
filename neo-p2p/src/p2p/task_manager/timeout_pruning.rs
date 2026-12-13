@@ -5,23 +5,27 @@ use super::{
 };
 use std::time::Instant;
 
-/// The next stretch of consecutive heights of `run` that `free` accepts:
-/// at most `limit`, never more than one protocol batch, and none an earlier
-/// peer was given. Heights a peer is a source of are left for the others.
+/// The first stretch of consecutive unclaimed heights of `run` that `free` accepts:
+/// at most `limit` and never more than one protocol batch. Returns index bounds
+/// `[start, end)` into `run` so callers only mark heights claimed once a send succeeds.
 fn next_stretch(
     run: &[u32],
-    cursor: &mut usize,
+    claimed: &[bool],
     limit: u32,
     mut free: impl FnMut(u32) -> bool,
-) -> Option<(u32, u32)> {
+) -> Option<(usize, usize)> {
     let limit = limit.min(BLOCK_INDEX_REQUEST_BATCH) as usize;
-    let start = (*cursor..run.len()).find(|&position| free(run[position]))?;
+    let start = (0..run.len()).find(|&position| !claimed[position] && free(run[position]))?;
     let mut end = start + 1;
-    while end < run.len() && run[end] == run[end - 1] + 1 && end - start < limit && free(run[end]) {
+    while end < run.len()
+        && !claimed[end]
+        && run[end] == run[end - 1] + 1
+        && end - start < limit
+        && free(run[end])
+    {
         end += 1;
     }
-    *cursor = end;
-    Some((run[start], (end - start) as u32))
+    Some((start, end))
 }
 
 impl TaskManager {
@@ -92,6 +96,8 @@ impl TaskManager {
                 let expired_index_count = expired_indexes.len();
                 let expired_first = expired_indexes.first().copied().unwrap_or_default();
                 for index in expired_indexes {
+                    entry.session.remove_received_block(index);
+                    entry.session.record_timed_out_height(index);
                     this.decrement_index_task(index);
                 }
                 if had_expired_indexes {
@@ -121,6 +127,8 @@ impl TaskManager {
                     for (start, count) in dropped {
                         for index in start..start + count {
                             if entry.session.complete_index_task(index) {
+                                entry.session.remove_received_block(index);
+                                entry.session.record_timed_out_height(index);
                                 this.decrement_index_task(index);
                             }
                         }
@@ -284,7 +292,10 @@ impl TaskManager {
             }
             self.with_session_mut(path, |entry, this| {
                 let session = &mut entry.session;
-                if session.index_tasks.contains_key(&frontier) || session.is_unresponsive() {
+                if session.index_tasks.contains_key(&frontier)
+                    || session.is_unresponsive()
+                    || session.last_block_index < frontier
+                {
                     return;
                 }
                 session.reserve_received_block_slot_for(frontier);
@@ -380,16 +391,17 @@ impl TaskManager {
                     !hedged.contains(&path.as_str())
                         && self.sessions.get(path.as_str()).is_some_and(|entry| {
                             !entry.session.is_unresponsive()
-                                && !run
-                                    .iter()
-                                    .any(|height| entry.session.index_tasks.contains_key(height))
+                                && run.iter().any(|&height| {
+                                    height <= entry.session.last_block_index
+                                        && !entry.session.index_tasks.contains_key(&height)
+                                })
                         })
                 })
                 .count();
             let slice = (run.len() as u32).div_ceil(takers.max(1) as u32);
-            let mut cursor = 0;
+            let mut claimed = vec![false; run.len()];
             for path in hedge_order {
-                if cursor >= run.len() {
+                if claimed.iter().all(|&taken| taken) {
                     break;
                 }
                 if hedged.contains(&path.as_str()) {
@@ -399,11 +411,14 @@ impl TaskManager {
                     if entry.session.is_unresponsive() {
                         return;
                     }
-                    let Some((start, count)) = next_stretch(run, &mut cursor, slice, |height| {
-                        !entry.session.index_tasks.contains_key(&height)
+                    let Some((start_idx, end_idx)) = next_stretch(run, &claimed, slice, |height| {
+                        height <= entry.session.last_block_index
+                            && !entry.session.index_tasks.contains_key(&height)
                     }) else {
                         return;
                     };
+                    let start = run[start_idx];
+                    let count = (end_idx - start_idx) as u32;
                     for height in start..start + count {
                         if !this.increment_index_task(height) {
                             for granted in start..height {
@@ -417,6 +432,7 @@ impl TaskManager {
                     }
                     match send_get_blocks_by_index(&entry.actor, start, count as i16) {
                         Ok(()) => {
+                            claimed[start_idx..end_idx].fill(true);
                             entry.session.note_index_request(start, count);
                             this.tick.requests += 1;
                             this.tick.requested_heights += count;

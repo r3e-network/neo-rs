@@ -1,0 +1,792 @@
+#![allow(unused_imports)]
+
+use super::super::super::helpers::{
+    compute_header_hash, compute_merkle_root, compute_next_consensus_address,
+};
+use super::super::helpers::{create_validators_with_keys, sign_commit, sign_payload};
+use super::*;
+use crate::ConsensusMessageType;
+use crate::messages::{
+    ChangeViewMessage, ChangeViewPayloadCompact, CommitMessage, CommitPayloadCompact,
+    ConsensusPayload, PreparationPayloadCompact, PrepareRequestMessage, PrepareResponseMessage,
+    RecoveryMessage, RecoveryRequestMessage,
+};
+use crate::{ChangeViewReason, ConsensusEvent, ConsensusService};
+use neo_primitives::UInt256;
+use neo_vm::ScriptBuilder;
+use tokio::sync::mpsc;
+
+#[tokio::test]
+async fn recovery_without_prepare_request_does_not_sign_zero_hash_commit() {
+    // A01: preparation_hash + M prepare votes without PrepareRequest / proposed
+    // block hash must not cause this node to Commit over UInt256::zero.
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+
+    service.start(0, 1_000, UInt256::zero(), 0).unwrap();
+
+    let preparation_hash = UInt256::from_bytes(&[0xAB; 32]).expect("hash");
+    let mut recovery = RecoveryMessage::new(0, 0, 1);
+    recovery.preparation_hash = Some(preparation_hash);
+
+    let mut preparation_messages = Vec::new();
+    for (idx, key) in [(1u8, &keys[1]), (2, &keys[2]), (3, &keys[3])] {
+        let mut prep_payload = ConsensusPayload::new(
+            network,
+            0,
+            idx,
+            0,
+            ConsensusMessageType::PrepareResponse,
+            PrepareResponseMessage::new(0, 0, idx, preparation_hash).serialize(),
+        );
+        sign_payload(&service, &mut prep_payload, key);
+        preparation_messages.push(PreparationPayloadCompact {
+            validator_index: idx,
+            invocation_script: invocation_script(&prep_payload.witness),
+        });
+    }
+    recovery.preparation_messages = preparation_messages;
+
+    let mut payload = ConsensusPayload::new(
+        network,
+        0,
+        1,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut payload, &keys[1]);
+
+    service.process_message(payload).unwrap();
+
+    let mut saw_commit_broadcast = false;
+    while let Ok(event) = rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(msg) = event
+            && msg.message_type == ConsensusMessageType::Commit
+        {
+            saw_commit_broadcast = true;
+        }
+    }
+
+    assert!(
+        !saw_commit_broadcast,
+        "must not broadcast Commit without a verified proposal"
+    );
+    assert!(
+        service.context().commits.is_empty(),
+        "must not occupy local commit slot for a zero-hash signature"
+    );
+    assert!(service.context().proposed_block_hash.is_none());
+}
+
+#[tokio::test]
+async fn recovery_rejects_cross_view_prepare_request_replay() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(10, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Advance to view 4 where validator 0 is once again the primary (4 % 4 == 0).
+    service.context.reset_for_new_view(4, 2_000);
+
+    // Primary 0's signed view-0 PrepareRequest payload wrapped inside a view-4 RecoveryMessage.
+    let stale_req = PrepareRequestMessage::new(10, 0, 0, 0, UInt256::zero(), 1_500, 1, vec![]);
+    let mut stale_payload = ConsensusPayload::new(
+        network,
+        10,
+        0,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        stale_req.serialize(),
+    );
+    sign_payload(&service, &mut stale_payload, &keys[0]);
+
+    let mut recovery = RecoveryMessage::new(10, 4, 2);
+    recovery.prepare_request_message = Some(stale_req);
+    recovery
+        .preparation_messages
+        .push(PreparationPayloadCompact {
+            validator_index: 0,
+            invocation_script: invocation_script(&stale_payload.witness),
+        });
+
+    let mut recovery_payload = ConsensusPayload::new(
+        network,
+        10,
+        2,
+        4,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut recovery_payload, &keys[2]);
+
+    service.process_message(recovery_payload).unwrap();
+    assert!(
+        !service.context().prepare_request_received,
+        "stale view-0 PrepareRequest replayed inside view-4 RecoveryMessage must be ignored"
+    );
+}
+
+#[tokio::test]
+async fn recovery_request_while_not_running_ignores_prestart_and_dedups_committed() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(2), keys[2].to_vec(), tx);
+
+    // Pre-start (`!self.running && state == Initial`): must ignore RecoveryRequest.
+    let req = RecoveryRequestMessage::new(0, 0, 1, 1_234);
+    let mut prestart_payload = ConsensusPayload::new(
+        network,
+        0,
+        1,
+        0,
+        ConsensusMessageType::RecoveryRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut prestart_payload, &keys[1]);
+    service.process_message(prestart_payload.clone()).unwrap();
+    assert!(rx.try_recv().is_err());
+
+    // Committed (`!self.running && state == Committed`): answers once, deduplicates repeat.
+    service.start(0, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.state = crate::context::ConsensusState::Committed;
+    service.running = false;
+
+    service.process_message(prestart_payload.clone()).unwrap();
+    let mut count = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ConsensusEvent::BroadcastMessage(p) if p.message_type == ConsensusMessageType::RecoveryMessage)
+        {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+
+    service.process_message(prestart_payload).unwrap();
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ConsensusEvent::BroadcastMessage(p) if p.message_type == ConsensusMessageType::RecoveryMessage)
+        {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1, "replayed RecoveryRequest must be deduplicated");
+}
+
+#[tokio::test]
+async fn check_commits_keeps_earlier_view_commits_and_purges_all_three_maps_for_invalid_current() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.reset_for_new_view(1, 2_000);
+
+    let proposed_hash = UInt256::from([0x77; 32]);
+    service.context.proposed_block_hash = Some(proposed_hash);
+
+    // Off-view commit from view 0 retained as recovery evidence.
+    let v0_sig = sign_commit(network, &UInt256::from([0x11; 32]), &keys[1]);
+    service.context.add_commit(1, 0, v0_sig).unwrap();
+    service.context.commit_invocations.insert(1, vec![0xAA]);
+
+    // Invalid current-view commit from validator 2 alongside 2 valid current-view commits.
+    service.context.add_commit(2, 1, vec![0xBB; 64]).unwrap();
+    service.context.commit_invocations.insert(2, vec![0xCC]);
+    service
+        .context
+        .add_commit(0, 1, sign_commit(network, &proposed_hash, &keys[0]))
+        .unwrap();
+    service
+        .context
+        .add_commit(3, 1, sign_commit(network, &proposed_hash, &keys[3]))
+        .unwrap();
+
+    service.check_commits().unwrap();
+
+    // Earlier-view evidence survives; invalid current-view entry is evicted from all 3 maps.
+    assert!(service.context().commits.contains_key(&1));
+    assert!(!service.context().commits.contains_key(&2));
+    assert!(!service.context().commit_view_numbers.contains_key(&2));
+    assert!(!service.context().commit_invocations.contains_key(&2));
+    assert!(!service.finalization_pending);
+}
+
+#[tokio::test]
+async fn resume_seeds_last_seen_messages_and_uses_effective_block_time() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(
+        network,
+        validators.clone(),
+        Some(0),
+        keys[0].to_vec(),
+        tx.clone(),
+    );
+    service.start(10, 1_000, UInt256::zero(), 0).unwrap();
+
+    let bytes = service.context.to_bytes().unwrap();
+    let recovered_ctx = crate::ConsensusContext::from_bytes(&bytes, validators, Some(0)).unwrap();
+    let mut resumed = ConsensusService::with_context(network, recovered_ctx, keys[0].to_vec(), tx);
+    resumed.resume(5_000, UInt256::zero(), 0).unwrap();
+
+    assert_eq!(resumed.context().last_seen_messages.len(), 4);
+    assert_eq!(resumed.context().count_failed(), 0);
+    assert!(resumed.context().effective_block_time() > 0);
+}
+
+#[tokio::test]
+async fn recovery_message_omits_change_views_without_non_empty_invocation() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Validator 1 has a recorded ChangeView with a non-empty witness; validator 2 has an empty
+    // invocation (e.g., recovered or TxInvalid compact omission) and validator 3 has none.
+    service
+        .context
+        .add_change_view(1, 1, crate::ChangeViewReason::Timeout, 2_000)
+        .unwrap();
+    service
+        .context
+        .change_view_invocations
+        .insert(1, vec![0x40, 0x01]);
+    service
+        .context
+        .add_change_view(2, 1, crate::ChangeViewReason::TxInvalid, 2_100)
+        .unwrap();
+    service.context.change_view_invocations.insert(2, vec![]);
+    service
+        .context
+        .add_change_view(3, 1, crate::ChangeViewReason::Timeout, 2_200)
+        .unwrap();
+    service.context.reset_for_new_view(1, 2_500);
+
+    let recovery = service.build_recovery_message().unwrap();
+    let indices: Vec<u8> = recovery
+        .change_view_messages
+        .iter()
+        .map(|entry| entry.validator_index)
+        .collect();
+    assert_eq!(indices, vec![1]);
+    assert_eq!(
+        recovery.change_view_messages[0].invocation_script,
+        vec![0x40, 0x01]
+    );
+}
+
+#[tokio::test]
+async fn recovery_message_emits_no_change_views_in_view_zero() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Live ChangeView(0 -> 1) votes exist before view 1 is entered.
+    service
+        .context
+        .add_change_view(1, 1, ChangeViewReason::Timeout, 1_111)
+        .unwrap();
+    service
+        .context
+        .change_view_invocations
+        .insert(1, invocation_script(&[0xAA; 64]));
+
+    let recovery = service.build_recovery_message().unwrap();
+    assert!(
+        recovery.change_view_messages.is_empty(),
+        "view 0 RecoveryMessage must not emit live ChangeView votes before transition"
+    );
+}
+
+#[tokio::test]
+async fn subsequent_tx_invalid_change_view_preserves_last_change_views_snapshot() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Transition 0 -> 1 captures the view-change proof in last_change_views.
+    let v0_proof = invocation_script(&[0x5A; 64]);
+    service
+        .context
+        .add_change_view(1, 1, ChangeViewReason::Timeout, 1_111)
+        .unwrap();
+    service
+        .context
+        .change_view_invocations
+        .insert(1, v0_proof.clone());
+    service.context.reset_for_new_view(1, 1_500);
+
+    // Later in view 1, validator 1 sends a ChangeView(1 -> 2, TxInvalid) with empty invocation.
+    service
+        .context
+        .add_change_view(1, 2, ChangeViewReason::TxInvalid, 2_222)
+        .unwrap();
+    service.context.change_view_invocations.remove(&1);
+
+    let recovery = service.build_recovery_message().unwrap();
+    assert_eq!(recovery.change_view_messages.len(), 1);
+    assert_eq!(recovery.change_view_messages[0].validator_index, 1);
+    assert_eq!(recovery.change_view_messages[0].original_view_number, 0);
+    assert_eq!(recovery.change_view_messages[0].timestamp, 1_111);
+    assert_eq!(recovery.change_view_messages[0].invocation_script, v0_proof);
+}
+
+#[tokio::test]
+async fn stale_change_view_during_recovery_does_not_emit_recovery_message() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(2), keys[2].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.reset_for_new_view(1, 2_000);
+
+    // Build a stale ChangeView (view_number = 0 -> new_view_number = 1 <= current view 1)
+    // from validator 1, which normally selects validator 2 (`(1 + 1) % 4 == 2`) to respond.
+    let stale_cv =
+        crate::messages::ChangeViewMessage::new(5, 0, 1, 2_000, crate::ChangeViewReason::Timeout);
+    let mut stale_payload = ConsensusPayload::new(
+        network,
+        5,
+        1,
+        0,
+        ConsensusMessageType::ChangeView,
+        stale_cv.serialize(),
+    );
+    sign_payload(&service, &mut stale_payload, &keys[1]);
+
+    // While replaying a RecoveryMessage (`is_recovering = true`), stale ChangeViews
+    // must NOT trigger outbound RecoveryMessage responses.
+    service.is_recovering = true;
+    service.on_change_view(&stale_payload).unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "stale ChangeView replayed inside RecoveryMessage must not broadcast RecoveryMessage"
+    );
+
+    // Outside recovery replay, the same stale ChangeView triggers a RecoveryMessage response.
+    service.is_recovering = false;
+    service.on_change_view(&stale_payload).unwrap();
+    let mut recovery_count = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ConsensusEvent::BroadcastMessage(p)
+                if p.message_type == ConsensusMessageType::RecoveryMessage
+        ) {
+            recovery_count += 1;
+        }
+    }
+    assert_eq!(
+        recovery_count, 1,
+        "live stale ChangeView should emit one RecoveryMessage response"
+    );
+}
+
+#[tokio::test]
+async fn committed_validator_never_broadcasts_second_commit_or_prepare_response_in_new_view() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+    while rx.try_recv().is_ok() {}
+
+    // Validator 1 commits in view 0 for proposal A.
+    let proposal_a = UInt256::from([0x11; 32]);
+    let sig_a = sign_commit(network, &proposal_a, &keys[1]);
+    service.context.proposed_block_hash = Some(proposal_a);
+    service.context.add_commit(1, 0, sig_a.clone()).unwrap();
+    assert!(service.context.has_sent_commit());
+
+    // Advance to view 1 where validator 0 is primary, with a competing proposal B and M prepare responses.
+    service.context.reset_for_new_view(1, 2_000);
+    let proposal_b = UInt256::from([0x22; 32]);
+    service.context.proposed_block_hash = Some(proposal_b);
+    service.context.preparation_hash = Some(UInt256::from([0x33; 32]));
+    service.context.prepare_request_received = true;
+    service
+        .context
+        .add_prepare_response(0, vec![0xAA], None)
+        .unwrap();
+    service
+        .context
+        .add_prepare_response(2, vec![0xBB], None)
+        .unwrap();
+    service
+        .context
+        .add_prepare_response(3, vec![0xCC], None)
+        .unwrap();
+
+    service.send_prepare_response().unwrap();
+    service.check_prepare_responses().unwrap();
+    service.try_broadcast_own_commit().unwrap();
+
+    while let Ok(ev) = rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(p) = ev {
+            assert!(
+                !matches!(
+                    p.message_type,
+                    ConsensusMessageType::Commit | ConsensusMessageType::PrepareResponse
+                ),
+                "committed validator must never emit {:?} in a subsequent view",
+                p.message_type
+            );
+        }
+    }
+    assert_eq!(
+        service.context.commits.get(&1).map(Vec::as_slice),
+        Some(sig_a.as_slice())
+    );
+    assert_eq!(
+        service.context.commit_view_numbers.get(&1).copied(),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn on_commit_rejects_cross_view_replay_and_delays_timer_extension_until_verified() {
+    use crate::ConsensusError;
+
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Validator 1 sent Commit in view 0; round advanced to view 1.
+    let v0_sig = sign_commit(network, &UInt256::from([0x11; 32]), &keys[1]);
+    service.context.add_commit(1, 0, v0_sig).unwrap();
+    let now = crate::service::helpers::current_timestamp();
+    service.context.reset_for_new_view(1, now);
+    let deadline = |ctx: &crate::context::ConsensusContext| {
+        ctx.view_start_time.saturating_add(ctx.get_timeout())
+    };
+    let initial_deadline = deadline(&service.context);
+
+    // 1. Pre-proposal Commit in view 1 from validator 2 buffers and extends the timer (C# parity).
+    let proposed_hash = UInt256::from([0x77; 32]);
+    let valid_v2_sig = sign_commit(network, &proposed_hash, &keys[2]);
+    let mut p2 = ConsensusPayload::new(
+        network,
+        5,
+        2,
+        1,
+        ConsensusMessageType::Commit,
+        valid_v2_sig.clone(),
+    );
+    sign_payload(&service, &mut p2, &keys[2]);
+    service.on_commit(&p2).unwrap();
+    let pending_deadline = deadline(&service.context);
+    assert!(pending_deadline > initial_deadline);
+    assert!(service.pending_commits.contains_key(&2));
+
+    // Duplicate pre-proposal Commit for pending validator 2 must fail without changing timer.
+    let mut p2_dup = ConsensusPayload::new(
+        network,
+        5,
+        2,
+        1,
+        ConsensusMessageType::Commit,
+        vec![0xFF; 64],
+    );
+    sign_payload(&service, &mut p2_dup, &keys[2]);
+    assert!(matches!(
+        service.on_commit(&p2_dup),
+        Err(ConsensusError::AlreadyReceived(2))
+    ));
+    assert_eq!(deadline(&service.context), pending_deadline);
+
+    // 2. Install proposal hash; promoting pending validator 2's commit retains the extended timer.
+    service.context.proposed_block_hash = Some(proposed_hash);
+    service.promote_pending_commits().unwrap();
+    assert!(service.context.commits.contains_key(&2));
+    let baseline_deadline = deadline(&service.context);
+    assert!(baseline_deadline >= pending_deadline);
+
+    // 3. Cross-view Commit(view=1) from validator 1 (already committed in view 0) fails upfront without extending timer.
+    let mut p1_v1 = ConsensusPayload::new(
+        network,
+        5,
+        1,
+        1,
+        ConsensusMessageType::Commit,
+        sign_commit(network, &proposed_hash, &keys[1]),
+    );
+    sign_payload(&service, &mut p1_v1, &keys[1]);
+    assert!(matches!(
+        service.on_commit(&p1_v1),
+        Err(ConsensusError::AlreadyReceived(1))
+    ));
+    assert_eq!(deadline(&service.context), baseline_deadline);
+
+    // 4. Witness-valid Commit(view=1) from validator 3 with invalid block signature fails without extending timer.
+    let mut p3_bad = ConsensusPayload::new(
+        network,
+        5,
+        3,
+        1,
+        ConsensusMessageType::Commit,
+        vec![0xAB; 64],
+    );
+    sign_payload(&service, &mut p3_bad, &keys[3]);
+    assert!(matches!(
+        service.on_commit(&p3_bad),
+        Err(ConsensusError::SignatureVerificationFailed { .. })
+    ));
+    assert_eq!(deadline(&service.context), baseline_deadline);
+
+    // 5. Witness-valid and block-signature-valid Commit from validator 3 succeeds and advances timer.
+    let mut p3_ok = ConsensusPayload::new(
+        network,
+        5,
+        3,
+        1,
+        ConsensusMessageType::Commit,
+        sign_commit(network, &proposed_hash, &keys[3]),
+    );
+    sign_payload(&service, &mut p3_ok, &keys[3]);
+    service.on_commit(&p3_ok).unwrap();
+    assert!(service.context.commits.contains_key(&3));
+    assert!(deadline(&service.context) > baseline_deadline);
+}
+
+#[tokio::test]
+async fn higher_view_commit_stored_and_reconciled_on_prepare_request() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    // Start validator 1 at block 0, view 0 (view 1 primary is (0 - 1) mod 4 = 3).
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(0, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Build view-1 PrepareRequest from validator 3.
+    let mut prep_req_payload = ConsensusPayload::new(
+        network,
+        0,
+        3,
+        1,
+        ConsensusMessageType::PrepareRequest,
+        PrepareRequestMessage::new(0, 1, 3, 0, UInt256::zero(), 2_000, 9, Vec::new()).serialize(),
+    );
+    sign_payload(&service, &mut prep_req_payload, &keys[3]);
+    let expected_block_hash = compute_header_hash(
+        0,
+        UInt256::zero(),
+        compute_merkle_root(&[]),
+        2_000,
+        9,
+        0,
+        3,
+        service.context().next_consensus_address(),
+    );
+
+    // Validator 2 sends a valid view-1 Commit while we are still in view 0.
+    let valid_sig = sign_commit(network, &expected_block_hash, &keys[2]);
+    let mut valid_commit = ConsensusPayload::new(
+        network,
+        0,
+        2,
+        1,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(0, 1, 2, valid_sig).serialize(),
+    );
+    sign_payload(&service, &mut valid_commit, &keys[2]);
+    service.process_message(valid_commit).unwrap();
+    assert!(service.context().commits.contains_key(&2));
+
+    // Validator 0 sends a bogus-signature view-1 Commit while we are still in view 0.
+    let mut bogus_commit = ConsensusPayload::new(
+        network,
+        0,
+        0,
+        1,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(0, 1, 0, vec![0xAA; 64]).serialize(),
+    );
+    sign_payload(&service, &mut bogus_commit, &keys[0]);
+    service.process_message(bogus_commit).unwrap();
+    assert!(service.context().commits.contains_key(&0));
+
+    // Move to view 1 and receive view-1 PrepareRequest: bogus commit must be evicted, valid commit kept.
+    service.context.reset_for_new_view(1, 2_500);
+    service.process_message(prep_req_payload).unwrap();
+    assert!(service.context().commits.contains_key(&2));
+    assert!(!service.context().commits.contains_key(&0));
+
+    // Now valid view-1 commits from validator 1 and 3 finalize the block (M = 3).
+    for v in [1u8, 3u8] {
+        let sig = sign_commit(network, &expected_block_hash, &keys[v as usize]);
+        let mut commit = ConsensusPayload::new(
+            network,
+            0,
+            v,
+            1,
+            ConsensusMessageType::Commit,
+            CommitMessage::new(0, 1, v, sig).serialize(),
+        );
+        sign_payload(&service, &mut commit, &keys[v as usize]);
+        service.process_message(commit).unwrap();
+    }
+    let committed = std::iter::from_fn(|| rx.try_recv().ok())
+        .any(|ev| matches!(ev, ConsensusEvent::BlockCommitted { block_index: 0, .. }));
+    assert!(committed);
+}
+
+#[tokio::test]
+async fn recovery_message_prepares_before_commits_and_gates_commits_on_commit_sent() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(0, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Validator 2 already recorded a Commit, but local node (1) has not sent Commit yet:
+    // build_recovery_message must omit CommitPayloads until has_sent_commit() is true.
+    service.context.add_commit(2, 0, vec![0x33; 64]).unwrap();
+    service
+        .context
+        .commit_invocations
+        .insert(2, vec![0x0C, 0x40]);
+    assert!(
+        service
+            .build_recovery_message()
+            .unwrap()
+            .commit_messages
+            .is_empty()
+    );
+
+    // Verify a single RecoveryMessage carrying PrepareRequest + 3 Commits sets proposed_block_hash
+    // before validating the commits and finalizes the block.
+    service.context.reset_for_new_block(1, 2_000);
+    let mut prep_req_payload = ConsensusPayload::new(
+        network,
+        1,
+        1, // view 0 primary for block 1
+        0,
+        ConsensusMessageType::PrepareRequest,
+        PrepareRequestMessage::new(1, 0, 1, 0, UInt256::zero(), 2_500, 7, Vec::new()).serialize(),
+    );
+    sign_payload(&service, &mut prep_req_payload, &keys[1]);
+    let block_hash = compute_header_hash(
+        0,
+        UInt256::zero(),
+        compute_merkle_root(&[]),
+        2_500,
+        7,
+        1,
+        1,
+        service.context().next_consensus_address(),
+    );
+
+    let mut recovery = RecoveryMessage::new(1, 0, 2);
+    recovery.prepare_request_message = Some(PrepareRequestMessage::new(
+        1,
+        0,
+        1,
+        0,
+        UInt256::zero(),
+        2_500,
+        7,
+        Vec::new(),
+    ));
+    recovery
+        .preparation_messages
+        .push(PreparationPayloadCompact {
+            validator_index: 1,
+            invocation_script: invocation_script(&prep_req_payload.witness),
+        });
+    for v in 0..=2u8 {
+        let sig = sign_commit(network, &block_hash, &keys[v as usize]);
+        let mut commit_payload = ConsensusPayload::new(
+            network,
+            1,
+            v,
+            0,
+            ConsensusMessageType::Commit,
+            CommitMessage::new(1, 0, v, sig.clone()).serialize(),
+        );
+        sign_payload(&service, &mut commit_payload, &keys[v as usize]);
+        recovery.commit_messages.push(CommitPayloadCompact {
+            view_number: 0,
+            validator_index: v,
+            signature: sig,
+            invocation_script: invocation_script(&commit_payload.witness),
+        });
+    }
+
+    let mut rec_payload = ConsensusPayload::new(
+        network,
+        1,
+        2,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut rec_payload, &keys[2]);
+    service.process_message(rec_payload).unwrap();
+
+    let committed = std::iter::from_fn(|| rx.try_recv().ok())
+        .any(|ev| matches!(ev, ConsensusEvent::BlockCommitted { block_index: 1, .. }));
+    assert!(committed);
+}
+
+#[tokio::test]
+async fn recovery_message_preserves_higher_view_commits() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // RecoveryMessage is at view 0 (<= context.view_number == 0), carrying a commit
+    // produced in view 2 (> context.view_number) by validator 2.
+    let block_hash = UInt256::from([0x44; 32]);
+    let sig = sign_commit(network, &block_hash, &keys[2]);
+    let mut commit_payload = ConsensusPayload::new(
+        network,
+        5,
+        2,
+        2,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(5, 2, 2, sig.clone()).serialize(),
+    );
+    sign_payload(&service, &mut commit_payload, &keys[2]);
+
+    let mut recovery = RecoveryMessage::new(5, 0, 0);
+    recovery.commit_messages.push(CommitPayloadCompact {
+        view_number: 2,
+        validator_index: 2,
+        signature: sig,
+        invocation_script: invocation_script(&commit_payload.witness),
+    });
+
+    let mut rec_payload = ConsensusPayload::new(
+        network,
+        5,
+        0,
+        0,
+        ConsensusMessageType::RecoveryMessage,
+        recovery.serialize(),
+    );
+    sign_payload(&service, &mut rec_payload, &keys[0]);
+
+    service.process_message(rec_payload).unwrap();
+    assert!(
+        service.context().commits.contains_key(&2),
+        "RecoveryMessage must preserve commits with view_number > context.view_number"
+    );
+    assert_eq!(
+        service.context().commit_view_numbers.get(&2).copied(),
+        Some(2)
+    );
+}

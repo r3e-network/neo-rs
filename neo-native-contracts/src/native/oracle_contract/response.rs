@@ -11,6 +11,8 @@
 //! `neo_smart_contract::binary_serializer::*`.
 
 use super::OracleContract;
+use crate::native::{ledger_contract::LedgerContract, policy_contract::PolicyContract};
+use neo_protocol::Hardfork;
 use neo_protocol::payloads::{
     oracle_response::OracleResponse as TxOracleResponse,
     transaction_attribute::TransactionAttribute,
@@ -76,6 +78,23 @@ impl OracleContract {
         let request = self
             .read_request(snapshot, id)?
             .ok_or_else(|| Error::invalid_operation("Request not found"))?;
+        if engine.is_hardfork_enabled(Hardfork::HfIara) {
+            let original = LedgerContract::new()
+                .get_transaction_state(snapshot, &request.original_tx_id)?
+                .ok_or_else(|| {
+                    Error::invalid_operation(
+                        "Original Oracle request transaction not found".to_string(),
+                    )
+                })?;
+            let policy = PolicyContract::new();
+            for signer in original.transaction().signers() {
+                if policy.is_blocked_snapshot(snapshot, &signer.account)? {
+                    return Err(Error::invalid_operation(
+                        "An original Oracle request signer is blocked".to_string(),
+                    ));
+                }
+            }
+        }
         self.emit_oracle_response(engine, id, &request)?;
 
         let reference_counter = engine
@@ -92,6 +111,7 @@ impl OracleContract {
             &self.hash,
             &request.callback_contract,
             &request.callback_method,
+            false,
             vec![
                 StackItem::from_byte_string(request.url.into_bytes()),
                 user_data,

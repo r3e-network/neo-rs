@@ -24,9 +24,9 @@ pub struct RemoteNodeSnapshot {
 }
 
 impl RemoteNodeSnapshot {
-    /// Updates the last block height and refreshes the timestamp.
+    /// Updates the last block height monotonically and refreshes the timestamp.
     pub(super) fn touch(&mut self, last_block_index: u32, timestamp: u64) {
-        self.last_block_index = last_block_index;
+        self.last_block_index = self.last_block_index.max(last_block_index);
         self.timestamp = timestamp;
     }
 }
@@ -153,6 +153,13 @@ pub enum LocalNodeCommand {
         /// Optional block index context.
         block_index: Option<u32>,
     },
+    /// Broadcast `Inv` announcements (chunked via `InvPayload::create_group`) to all peers.
+    BroadcastInv {
+        /// Inventory type being announced.
+        inventory_type: InventoryType,
+        /// Hashes to announce.
+        hashes: Vec<neo_primitives::UInt256>,
+    },
     /// Get count of unconnected peers.
     UnconnectedCount {
         /// Reply channel for count.
@@ -200,5 +207,11 @@ pub enum LocalNodeCommand {
         timed_out: bool,
         /// Whether the failure was permission denied.
         permission_denied: bool,
+    },
+    /// External address reported by the UPnP gateway (C# `LocalAddresses.Add(UPnP.GetExternalIP())`).
+    #[cfg(feature = "upnp")]
+    UpnpExternalAddress {
+        /// Address the gateway reported.
+        address: IpAddr,
     },
 }

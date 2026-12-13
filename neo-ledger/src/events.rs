@@ -4,7 +4,7 @@
 //!
 //! The legacy `CommittingHandler` and `CommittedHandler` traits from
 //! `neo-core::events::handlers` are **superseded** by the canonical
-//! [`CommitParticipant`](crate::persistence::participant::CommitParticipant)
+//! `CommitParticipant` (`crate::persistence::participant::CommitParticipant`)
 //! trait in this crate. `CommitParticipant` unifies both handler roles:
 //!
 //! | participant phase | legacy handler |

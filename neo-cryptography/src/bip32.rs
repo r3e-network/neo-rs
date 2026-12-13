@@ -21,6 +21,7 @@ static SECP256K1_ORDER: LazyLock<BigUint> =
 /// This type intentionally does not parse derivation paths or own wallet state. It only exposes
 /// primitives that depend on hashing and curve internals, keeping wallet orchestration outside the
 /// crypto crate.
+#[derive(Debug, Clone, Copy)]
 pub struct Bip32Crypto;
 
 impl Bip32Crypto {

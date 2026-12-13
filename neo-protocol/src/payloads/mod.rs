@@ -1,18 +1,27 @@
 //! Normative Neo payload data and codecs, without VM or snapshot validation.
 
+/// Block payload serialization and verification helpers.
 pub mod block;
+/// `Conflicts` transaction attribute payload.
 pub mod conflicts;
 pub mod extensible;
+/// Block header payload type.
 pub mod header;
+/// `NotValidBefore` transaction attribute payload.
 pub mod not_valid_before;
+/// `NotaryAssisted` transaction attribute payload.
 pub mod notary_assisted;
+/// `OracleResponse` transaction attribute payload.
 pub mod oracle_response;
+/// Transaction signer declaration payload.
 pub mod signer;
+/// Transaction payload type and size constants.
 pub mod transaction;
+/// Tagged transaction attribute union.
 pub mod transaction_attribute;
 
-use neo_cryptography::Crypto;
 use neo_codec::{BinaryWriter, IoResult};
+use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::error::{PrimitiveError, PrimitiveResult};
 

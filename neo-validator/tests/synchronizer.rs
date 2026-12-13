@@ -1,3 +1,5 @@
+//! Integration tests for the two-upstream validator synchronizer state machine.
+
 use anyhow::Result;
 use async_trait::async_trait;
 use neo_codec::SerializableExtensions;
@@ -85,7 +87,7 @@ impl BlockExecutor for MockExecutor {
         Ok(self.checkpoint.read().clone())
     }
 
-    fn execute(&self, mut block: Block) -> Result<ExecutionOutcome> {
+    fn execute(&self, block: Block) -> Result<ExecutionOutcome> {
         if *self.fail.read() {
             anyhow::bail!("injected execution failure");
         }
@@ -285,7 +287,7 @@ async fn restart_baseline_is_rechecked_before_gateway_opens() {
 }
 
 fn evidence(height: u32) -> BlockEvidence {
-    let mut block = block(height);
+    let block = block(height);
     BlockEvidence {
         raw_block: block.to_array().unwrap(),
         block_hash: block.hash(),

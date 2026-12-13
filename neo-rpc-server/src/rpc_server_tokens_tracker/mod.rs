@@ -20,6 +20,8 @@ mod tests;
 
 use helpers::*;
 
+/// RPC handler provider for NEP-11 and NEP-17 token balance and transfer queries.
+#[derive(Debug)]
 pub struct RpcServerTokensTracker;
 
 const NEP11_PROPERTIES: [&str; 4] = ["name", "description", "image", "tokenURI"];
@@ -28,6 +30,7 @@ const NEP11_PROPERTIES: [&str; 4] = ["name", "description", "image", "tokenURI"]
 const DEFAULT_TRANSFER_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 impl RpcServerTokensTracker {
+    /// Registers the NEP-11 and NEP-17 token tracker RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "getnep11balances" => Self::get_nep11_balances,
@@ -110,13 +113,13 @@ impl RpcServerTokensTracker {
 
         let store_cache = server.system().store_cache();
         let snapshot = store_cache.data_cache().clone();
-        let engine = TrackerBase::run_script(
+        let engine = TrackerBase::run_script_allow_fault(
             &snapshot,
             None,
             server.system().settings(),
             TEST_MODE_GAS,
             &script.to_array(),
-            Some(script_hash),
+            None,
         )
         .map_err(internal_error)?;
 
@@ -196,8 +199,11 @@ fn get_transfers(
 
     let now_ms = unix_millis();
     let start = parse_optional_u64_field(params.get(1))?
+        .filter(|&ts| ts != 0)
         .unwrap_or_else(|| now_ms.saturating_sub(DEFAULT_TRANSFER_WINDOW_MS));
-    let end = parse_optional_u64_field(params.get(2))?.unwrap_or(now_ms);
+    let end = parse_optional_u64_field(params.get(2))?
+        .filter(|&ts| ts != 0)
+        .unwrap_or(now_ms);
     if end < start {
         return Err(RpcException::from(RpcError::invalid_params()));
     }

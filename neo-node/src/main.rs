@@ -49,9 +49,9 @@ mod import_acc {
     use neo_system::NeoSystem;
     use std::{path::Path, sync::Arc};
 
-    pub use crate::import_telemetry::ImportSummary;
+    pub(crate) use crate::import_telemetry::ImportSummary;
 
-    pub fn import_acc_file(
+    pub(crate) fn import_acc_file(
         _system: &Arc<NeoSystem>,
         path: &Path,
         _storage_path: Option<&str>,
@@ -60,6 +60,15 @@ mod import_acc {
             "ACC import requires neo-node full feature support because it verifies RocksDB checkpoints: {}",
             path.display()
         )
+    }
+
+    pub(crate) fn import_acc_file_with_default_empty_batch(
+        system: &Arc<NeoSystem>,
+        path: &Path,
+        storage_path: Option<&str>,
+        _default_empty_batch_size: usize,
+    ) -> Result<ImportSummary> {
+        import_acc_file(system, path, storage_path)
     }
 }
 mod logging;

@@ -43,6 +43,7 @@ fn provider_error(message: impl Into<String>) -> SignError {
     SignError::new(SignErrorCode::ProviderFailure, message)
 }
 
+/// Validates that a remote signer provider section specifies a credential-free HTTPS endpoint.
 pub fn validate_remote_provider_config(provider: &SignerProviderSection) -> Result<()> {
     let endpoint = provider
         .endpoint

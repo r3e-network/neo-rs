@@ -12,6 +12,7 @@
 //! this crate never names the system crate in production code.
 
 pub mod p2p;
+/// UPnP Internet Gateway Device (IGD) port-mapping helpers.
 #[cfg(feature = "upnp")]
 pub mod upnp;
 

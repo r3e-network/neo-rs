@@ -1,3 +1,5 @@
+//! Integration tests for `NetworkError` variants and display output.
+
 use neo_primitives::NetworkError;
 use std::net::SocketAddr;
 

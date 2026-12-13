@@ -43,6 +43,15 @@ impl ConsensusContext {
         self.my_index.is_some_and(|idx| idx != self.primary_index())
     }
 
+    /// Returns the `NextConsensus` script hash to embed in the block header,
+    /// honoring an explicitly configured rotation address when set.
+    #[must_use]
+    pub fn next_consensus_address(&self) -> UInt160 {
+        self.next_consensus.unwrap_or_else(|| {
+            crate::service::helpers::compute_next_consensus_address(&self.validators)
+        })
+    }
+
     /// Returns true if we have enough prepare responses (M signatures)
     #[must_use]
     pub fn has_enough_prepare_responses(&self) -> bool {
@@ -170,7 +179,7 @@ impl ConsensusContext {
 
     /// The configured block interval, falling back to
     /// [`DEFAULT_BLOCK_TIME_MS`] when no policy value is available.
-    pub(super) fn effective_block_time(&self) -> u64 {
+    pub(crate) fn effective_block_time(&self) -> u64 {
         if self.expected_block_time > 0 {
             self.expected_block_time
         } else {
@@ -179,18 +188,18 @@ impl ConsensusContext {
     }
 
     /// The C# view backoff `TimePerBlock << (viewNumber + 1)`, with the shift
-    /// clamped so late views cannot overflow the multiplication.
+    /// clamped at 20 (`GetViewTimeout`), matching C# `Math.Min(viewNumber + 1, 20)`.
     pub(super) fn shifted_timeout(&self, view_number: u8) -> u64 {
-        let shift = (u32::from(view_number) + 1).min(63);
+        let shift = (u32::from(view_number) + 1).min(20);
         self.effective_block_time().saturating_mul(1u64 << shift)
     }
 
     /// Gets the timeout before any explicit timer rescheduling.
     fn base_timeout(&self) -> u64 {
-        // C# dBFT InitializeConsensus: a primary at view 0 starts with a single
-        // TimePerBlock after the previous block persisted; every other case
-        // (backup, later views) uses TimePerBlock << (viewNumber + 1).
-        if self.is_primary() && self.view_number == 0 {
+        // C# dBFT `InitializeConsensus`: any non-recovery primary (across every
+        // view, not only view 0) uses a single `TimePerBlock`; recovery overrides
+        // the primary's timer explicitly in `change_view`.
+        if self.is_primary() {
             return self.effective_block_time();
         }
         self.shifted_timeout(self.view_number)
@@ -207,13 +216,7 @@ impl ConsensusContext {
     pub fn collect_commit_signatures(&self) -> Vec<(u8, Vec<u8>)> {
         self.commits
             .iter()
-            .filter(|(idx, _)| {
-                self.commit_view_numbers
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(self.view_number)
-                    == self.view_number
-            })
+            .filter(|(idx, _)| self.commit_view_numbers.get(idx).copied() == Some(self.view_number))
             .map(|(idx, sig)| (*idx, sig.clone()))
             .collect()
     }
@@ -258,6 +261,11 @@ impl ConsensusContext {
     #[must_use]
     pub fn count_committed(&self) -> usize {
         self.commits.len()
+            + self
+                .pending_commit_validators
+                .iter()
+                .filter(|idx| !self.commits.contains_key(idx))
+                .count()
     }
 
     /// Returns true once this validator has sent a `Commit` for the round.

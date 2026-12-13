@@ -1,3 +1,5 @@
+//! Integration tests validating protocol settings source loading.
+
 use neo_cryptography::Hex;
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::protocol_settings::ProtocolSettings;

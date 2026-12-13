@@ -1,7 +1,6 @@
 //! WebSocket event types and serialization
 
-use neo_cryptography::Hex;
-use neo_primitives::UInt256;
+use neo_primitives::{UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -66,6 +65,7 @@ macro_rules! ws_event_types {
 }
 
 ws_event_types! {
+    /// Types of events that can be subscribed to over WebSocket.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum WsEventType {
@@ -81,7 +81,7 @@ ws_event_types! {
 }
 
 fn prefixed_hash(hash: &UInt256) -> String {
-    format!("0x{}", Hex::encode(hash.as_bytes()))
+    hash.to_string()
 }
 
 /// WebSocket event payload
@@ -159,9 +159,9 @@ impl WsEvent {
 
     /// Create a notification event
     #[must_use]
-    pub fn notification(contract: &UInt256, event_name: &str, state: serde_json::Value) -> Self {
+    pub fn notification(contract: &UInt160, event_name: &str, state: serde_json::Value) -> Self {
         Self::Notification {
-            contract: prefixed_hash(contract),
+            contract: contract.to_string(),
             event_name: event_name.to_string(),
             state,
         }

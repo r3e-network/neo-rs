@@ -265,7 +265,9 @@ pub(super) fn unpack(engine: &mut ExecutionEngine, _instruction: &Instruction) -
         _ => return Err(VmError::invalid_type_simple("Expected Array or Struct")),
     }
 
-    engine.push(StackItem::from_int(length))?;
+    let length_item =
+        i64::try_from(length).map_or_else(|_| StackItem::from_int(length), StackItem::from_i64);
+    engine.push(length_item)?;
     engine.collect_op_length(length as i64);
 
     Ok(())

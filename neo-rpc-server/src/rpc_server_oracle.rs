@@ -14,7 +14,7 @@
 //! - When the service is missing or not running, submission is rejected with
 //!   an explicit error instead of being silently accepted.
 
-use neo_cryptography::ECPoint;
+use neo_cryptography::{ECCurve, ECPoint};
 use neo_system::oracle_service::{OracleService, OracleServiceError};
 use serde_json::{Value, json};
 
@@ -24,6 +24,7 @@ use super::rpc_helpers::{expect_base64_param, internal_error, invalid_params};
 use super::rpc_server::{RpcHandler, RpcServer};
 
 /// Oracle RPC service implementation.
+#[derive(Debug)]
 pub struct RpcServerOracle;
 
 impl RpcServerOracle {
@@ -51,7 +52,7 @@ impl RpcServerOracle {
     /// - `msg_sign` (string, base64): the signature of the submission message
     ///
     /// Returns:
-    /// - JSON object `{ "accepted": true }` once the signature is recorded
+    /// - Empty JSON object `{}` once the signature is recorded (matches C# `OracleService.SubmitOracleResponse`)
     ///
     /// Reference: C# Neo.Plugins.OracleService RpcServer.SubmitOracleResponse
     fn submit_oracle_response(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
@@ -67,7 +68,7 @@ impl RpcServerOracle {
             .map_err(internal_error)?
             .ok_or_else(|| {
                 RpcException::from(
-                    RpcError::method_not_found()
+                    RpcError::oracle_disabled()
                         .with_data("Oracle service is not enabled on this node"),
                 )
             })?;
@@ -79,7 +80,7 @@ impl RpcServerOracle {
         }
 
         let oracle_pub_bytes = expect_base64_param(params, 0, METHOD)?;
-        let oracle_pub = ECPoint::from_bytes(&oracle_pub_bytes)
+        let oracle_pub = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &oracle_pub_bytes)
             .map_err(|err| invalid_params(format!("Invalid oracle public key: {err}")))?;
 
         let request_id = params[1]
@@ -96,7 +97,7 @@ impl RpcServerOracle {
             .submit_oracle_response(oracle_pub, request_id, tx_sign, msg_sign)
             .map_err(|err| RpcException::from(rpc_error_for_service_error(err)))?;
 
-        Ok(json!({ "accepted": true }))
+        Ok(json!({}))
     }
 }
 
@@ -106,16 +107,19 @@ impl RpcServerOracle {
 /// rejected submission is treated as accepted.
 fn rpc_error_for_service_error(err: OracleServiceError) -> RpcError {
     match err {
-        OracleServiceError::Disabled => RpcError::method_not_found()
+        OracleServiceError::Disabled => RpcError::oracle_disabled()
             .with_data("Oracle service is not running; submission rejected"),
         OracleServiceError::NotDesignated(_) => {
-            RpcError::invalid_request().with_data(err.to_string())
+            RpcError::oracle_not_designated_node().with_data(err.to_string())
         }
         OracleServiceError::InvalidSignature(_) => {
-            RpcError::invalid_request().with_data(err.to_string())
+            RpcError::invalid_signature().with_data(err.to_string())
         }
-        OracleServiceError::RequestNotFound | OracleServiceError::RequestFinished => {
-            RpcError::invalid_params().with_data(err.to_string())
+        OracleServiceError::RequestNotFound => {
+            RpcError::oracle_request_not_found().with_data(err.to_string())
+        }
+        OracleServiceError::RequestFinished => {
+            RpcError::oracle_request_finished().with_data(err.to_string())
         }
         other => RpcError::invalid_params().with_data(other.to_string()),
     }
@@ -177,7 +181,7 @@ mod tests {
         let err = (handler.callback())(&server, &submission_params())
             .expect_err("must reject without oracle service");
         let rpc_error: RpcError = err.into();
-        assert_eq!(rpc_error.code(), RpcError::method_not_found().code());
+        assert_eq!(rpc_error.code(), RpcError::oracle_disabled().code());
         assert!(
             rpc_error.data().unwrap_or_default().contains("not enabled"),
             "rejection must state why the submission was refused, got: {:?}",
@@ -198,7 +202,7 @@ mod tests {
         let err = (handler.callback())(&server, &submission_params())
             .expect_err("unstarted oracle service must reject submissions");
         let rpc_error: RpcError = err.into();
-        assert_eq!(rpc_error.code(), RpcError::method_not_found().code());
+        assert_eq!(rpc_error.code(), RpcError::oracle_disabled().code());
         // The message is produced by the engine gate, proving the submission
         // reached the oracle service instead of a local shortcut.
         assert!(
@@ -262,5 +266,70 @@ mod tests {
         let err = (handler.callback())(&server, &params).expect_err("invalid request id");
         let rpc_error: RpcError = err.into();
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn submit_oracle_response_accepts_uncompressed_r1_and_rejects_non_secp256r1_keys() {
+        let server = server_with_registered_oracle_service();
+        let handlers = RpcServerOracle::register_handlers();
+        let handler = find_handler(&handlers, "submitoracleresponse");
+
+        // Uncompressed 65-byte valid Secp256r1 point passes ECPoint parsing (C# DecodePoint),
+        // failing later at the oracle service running gate rather than invalid_params.
+        let mut params = submission_params();
+        let uncompressed = ECPoint::from_bytes(&[
+            0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
+            0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e,
+            0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e,
+            0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ])
+        .expect("uncompressed generator")
+        .encode_point(false)
+        .expect("encoded uncompressed");
+        params[0] = Value::String(Base64::encode(uncompressed));
+        let err = (handler.callback())(&server, &params)
+            .expect_err("reaches service gate (unstarted oracle service)");
+        assert_eq!(
+            RpcError::from(err).code(),
+            RpcError::oracle_disabled().code()
+        );
+
+        // Compressed Secp256k1 generator (x = 0x79be667e...) is off-curve on Secp256r1.
+        let secp256k1_gen = [
+            0x02u8, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        params[0] = Value::String(Base64::encode(secp256k1_gen));
+        let err = (handler.callback())(&server, &params).expect_err("secp256k1 key");
+        assert_eq!(
+            RpcError::from(err).code(),
+            RpcError::invalid_params().code()
+        );
+    }
+
+    #[test]
+    fn service_errors_map_to_nep23_rpc_error_codes() {
+        assert_eq!(
+            rpc_error_for_service_error(OracleServiceError::Disabled).code(),
+            RpcError::oracle_disabled().code()
+        );
+        assert_eq!(
+            rpc_error_for_service_error(OracleServiceError::NotDesignated("peer".into())).code(),
+            RpcError::oracle_not_designated_node().code()
+        );
+        assert_eq!(
+            rpc_error_for_service_error(OracleServiceError::InvalidSignature("bad".into())).code(),
+            RpcError::invalid_signature().code()
+        );
+        assert_eq!(
+            rpc_error_for_service_error(OracleServiceError::RequestNotFound).code(),
+            RpcError::oracle_request_not_found().code()
+        );
+        assert_eq!(
+            rpc_error_for_service_error(OracleServiceError::RequestFinished).code(),
+            RpcError::oracle_request_finished().code()
+        );
     }
 }

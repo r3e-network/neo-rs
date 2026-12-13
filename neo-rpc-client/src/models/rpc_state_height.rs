@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 /// the C# `GetStateHeight` result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RpcStateHeight {
-    /// Latest state root index stored locally
+    /// Latest state root index stored locally, or `None` before genesis root persistence.
     #[serde(rename = "localrootindex")]
-    pub local_root_index: u32,
+    pub local_root_index: Option<u32>,
 
-    /// Latest state root index validated by this node
+    /// Latest state root index validated by this node, or `None` before any validated root.
     #[serde(rename = "validatedrootindex")]
-    pub validated_root_index: u32,
+    pub validated_root_index: Option<u32>,
 }
 
 impl RpcStateHeight {
@@ -32,25 +32,37 @@ impl RpcStateHeight {
         let mut json = JObject::new();
         json.insert(
             "localrootindex".to_string(),
-            JToken::Number(f64::from(self.local_root_index)),
+            self.local_root_index
+                .map_or(JToken::Null, |idx| JToken::Number(f64::from(idx))),
         );
         json.insert(
             "validatedrootindex".to_string(),
-            JToken::Number(f64::from(self.validated_root_index)),
+            self.validated_root_index
+                .map_or(JToken::Null, |idx| JToken::Number(f64::from(idx))),
         );
         json
     }
 
     /// Creates from JSON
     pub fn from_json(json: &JObject) -> Result<Self, String> {
-        let local_root_index =
-            json.get("localrootindex")
-                .and_then(JToken::as_number)
-                .ok_or("Missing or invalid 'localrootindex' field")? as u32;
-        let validated_root_index =
-            json.get("validatedrootindex")
-                .and_then(JToken::as_number)
-                .ok_or("Missing or invalid 'validatedrootindex' field")? as u32;
+        let local_root_index = match json.get("localrootindex") {
+            None => return Err("Missing 'localrootindex' field".to_string()),
+            Some(JToken::Null) => None,
+            Some(token) => Some(
+                token
+                    .as_number()
+                    .ok_or("Missing or invalid 'localrootindex' field")? as u32,
+            ),
+        };
+        let validated_root_index = match json.get("validatedrootindex") {
+            None => return Err("Missing 'validatedrootindex' field".to_string()),
+            Some(JToken::Null) => None,
+            Some(token) => Some(
+                token
+                    .as_number()
+                    .ok_or("Missing or invalid 'validatedrootindex' field")? as u32,
+            ),
+        };
 
         Ok(Self {
             local_root_index,
@@ -66,11 +78,23 @@ mod tests {
     #[test]
     fn rpc_state_height_roundtrip() {
         let height = RpcStateHeight {
-            local_root_index: 120,
-            validated_root_index: 119,
+            local_root_index: Some(120),
+            validated_root_index: Some(119),
         };
         let json = height.to_json();
         let parsed = RpcStateHeight::from_json(&json).expect("state height");
+        assert_eq!(parsed, height);
+    }
+
+    #[test]
+    fn rpc_state_height_roundtrips_null_indexes() {
+        let height = RpcStateHeight {
+            local_root_index: Some(0),
+            validated_root_index: None,
+        };
+        let json = height.to_json();
+        assert_eq!(json.get("validatedrootindex"), Some(&JToken::Null));
+        let parsed = RpcStateHeight::from_json(&json).expect("state height with null");
         assert_eq!(parsed, height);
     }
 
@@ -85,8 +109,8 @@ mod tests {
     #[test]
     fn rpc_state_height_serde_matches_the_wire_codec() {
         let height = RpcStateHeight {
-            local_root_index: 10,
-            validated_root_index: 9,
+            local_root_index: Some(10),
+            validated_root_index: Some(9),
         };
         let rendered = serde_json::to_value(&height).expect("serialize");
         assert_eq!(
@@ -95,5 +119,17 @@ mod tests {
         );
         let parsed: RpcStateHeight = serde_json::from_value(rendered).expect("deserialize");
         assert_eq!(parsed, height);
+
+        let null_height = RpcStateHeight {
+            local_root_index: None,
+            validated_root_index: None,
+        };
+        let rendered_null = serde_json::to_value(&null_height).expect("serialize null");
+        assert_eq!(
+            rendered_null,
+            serde_json::to_value(JToken::Object(null_height.to_json())).expect("wire null json")
+        );
+        let parsed_null: RpcStateHeight = serde_json::from_value(rendered_null).expect("null");
+        assert_eq!(parsed_null, null_height);
     }
 }

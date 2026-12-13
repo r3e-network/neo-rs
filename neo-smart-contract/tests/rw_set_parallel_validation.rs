@@ -136,7 +136,8 @@ fn emit_put(script: &mut ScriptBuilder, key: &[u8], value: &[u8]) {
         .expect("System.Storage.Put syscall");
 }
 
-/// `System.Storage.Find(context, prefix, options)` discards the iterator.
+/// `System.Storage.Find(context, prefix, options)` materializes via
+/// `System.Iterator.Next` (lazy `StorageIterator`) and discards the result.
 fn emit_find(script: &mut ScriptBuilder, prefix: &[u8]) {
     script.emit_push_int(0);
     script.emit_push(prefix);
@@ -144,6 +145,9 @@ fn emit_find(script: &mut ScriptBuilder, prefix: &[u8]) {
     script
         .emit_syscall("System.Storage.Find")
         .expect("System.Storage.Find syscall");
+    script
+        .emit_syscall("System.Iterator.Next")
+        .expect("System.Iterator.Next syscall");
     script.emit_opcode(OpCode::DROP);
 }
 

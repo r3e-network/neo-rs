@@ -1,5 +1,6 @@
 use super::*;
 impl AiAgentRuntime {
+    /// Evaluates policy, audits, durably records, and executes a bounded operational action.
     pub async fn apply_action(&self, request: OperationalActionRequest) -> ActionResult {
         if !matches!(
             request.action,

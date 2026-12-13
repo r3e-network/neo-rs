@@ -20,6 +20,7 @@ pub(super) fn execute(
     opcode: u8,
     stack: &mut Vec<StackValue>,
     semantics: InterpreterSemantics,
+    interop_eq: &dyn Fn(u64, u64) -> bool,
 ) -> Result<Dispatch, String> {
     let mut value_stack = InterpreterValueStack::new(stack);
 
@@ -38,12 +39,16 @@ pub(super) fn execute(
         EQUAL => {
             let right = value_stack.pop_interpreter_value()?;
             let left = value_stack.pop_interpreter_value()?;
-            value_stack.push_interpreter_value(StackValue::Boolean(vm_equal(&left, &right)?));
+            value_stack.push_interpreter_value(StackValue::Boolean(vm_equal_with(
+                &left, &right, interop_eq,
+            )?));
         }
         NOTEQUAL => {
             let right = value_stack.pop_interpreter_value()?;
             let left = value_stack.pop_interpreter_value()?;
-            value_stack.push_interpreter_value(StackValue::Boolean(!vm_equal(&left, &right)?));
+            value_stack.push_interpreter_value(StackValue::Boolean(!vm_equal_with(
+                &left, &right, interop_eq,
+            )?));
         }
         LT => stack_shape::binary_bool(&mut value_stack, comparison_rules::less_than_values)?,
         LE => stack_shape::binary_bool(&mut value_stack, comparison_rules::less_or_equal_values)?,
@@ -90,12 +95,12 @@ pub(super) fn execute(
         BOOLAND => stack_shape::bool_binary(
             &mut value_stack,
             comparison_rules::bool_and,
-            comparison_rules::boolean_value,
+            comparison_rules::strict_boolean_value,
         )?,
         BOOLOR => stack_shape::bool_binary(
             &mut value_stack,
             comparison_rules::bool_or,
-            comparison_rules::boolean_value,
+            comparison_rules::strict_boolean_value,
         )?,
         NZ => stack_shape::unary_bool(&mut value_stack, comparison_rules::nz_value)?,
         MIN => stack_shape::binary_value(&mut value_stack, arithmetic_rules::min_values)?,
@@ -112,25 +117,12 @@ fn shift_value(
     zero_shift_converts_to_integer: bool,
 ) -> Result<(), String> {
     let shift = stack.pop_shift_count()?;
-    let mut value = stack.pop_interpreter_value()?;
-    // Match the canonical numeric bridge's Buffer normalization for both
-    // hardforks, not only for the pre-Gorgon zero-shift case.
-    let buffer_bytes = match &mut value {
-        StackValue::Buffer(_, bytes) => Some(core::mem::take(bytes)),
-        _ => None,
-    };
-    if let Some(bytes) = buffer_bytes {
-        value = StackValue::ByteString(bytes);
-    }
     if shift == 0 && !zero_shift_converts_to_integer {
-        // Push the interpreter value directly so Array/Struct/Map identity and
-        // aliases survive a zero shift. Host-only objects still follow the
-        // canonical conversion error path below.
-        if !matches!(value, StackValue::Interop(_) | StackValue::Iterator(_)) {
-            stack.push_interpreter_value(value);
-            return Ok(());
-        }
+        // Pre-Gorgon Shl/Shr returns immediately after validating the shift
+        // count without popping or converting the operand.
+        return Ok(());
     }
+    let value = stack.pop_interpreter_value()?;
     stack.push_abi_value(op(into_abi_value(value), shift)?)
 }
 

@@ -4,10 +4,10 @@
 //! Protocol witness scripts, script hash caching, and wire encoding.
 //! Verification and VM execution belong to higher-layer adapters.
 
+use neo_codec::{Serializable, serializable::helper::get_var_size_bytes};
 use neo_cryptography::Base64;
 use neo_cryptography::Crypto;
 use neo_cryptography::Hex;
-use neo_codec::{Serializable, serializable::helper::get_var_size_bytes};
 use neo_primitives::UInt160;
 use serde::{Deserialize, Serialize};
 use std::fmt;

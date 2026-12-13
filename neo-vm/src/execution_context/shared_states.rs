@@ -72,13 +72,28 @@ impl SharedStates {
         reference_counter: ReferenceCounter,
         stack_buffer: Option<Vec<StackItem>>,
     ) -> Self {
-        let script = Arc::new(script);
+        Self::new_with_shared_script_and_stack_buffer(
+            Arc::new(script),
+            reference_counter,
+            stack_buffer,
+        )
+    }
+
+    /// Creates a new shared states instance bound to an existing `Arc<Script>`,
+    /// preserving script reference identity across invocations of the same
+    /// contract (matches C# `ContractState.Script` reuse).
+    #[must_use]
+    pub fn new_with_shared_script_and_stack_buffer(
+        script: Arc<Script>,
+        reference_counter: ReferenceCounter,
+        stack_buffer: Option<Vec<StackItem>>,
+    ) -> Self {
         let evaluation_stack = match stack_buffer {
             Some(buffer) => EvaluationStack::with_backing_buffer(reference_counter.clone(), buffer),
             None => EvaluationStack::new(reference_counter.clone()),
         };
         Self {
-            script: Arc::clone(&script),
+            script,
             evaluation_stack: Arc::new(Mutex::new(evaluation_stack)),
             static_fields: Arc::new(Mutex::new(None)),
             reference_counter,

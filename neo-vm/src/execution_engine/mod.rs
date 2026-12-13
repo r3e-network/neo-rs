@@ -74,6 +74,7 @@ use crate::script::Script;
 use crate::stack_item::StackItem;
 use neo_primitives::CallFlags;
 
+use std::borrow::Cow;
 use std::convert::TryFrom;
 
 /// A wrapper around a raw host pointer that centralizes all unsafe access.
@@ -144,6 +145,7 @@ impl HostPtr {
     /// # Safety (internal)
     ///
     /// Safe to call as long as the `HostPtr` invariants documented on the type are upheld.
+    #[inline]
     pub(crate) fn on_context_loaded(
         &self,
         engine: &mut ExecutionEngine,
@@ -155,6 +157,7 @@ impl HostPtr {
     }
 
     /// Calls [`InteropHost::on_context_unloaded`] on the wrapped host.
+    #[inline]
     pub(crate) fn on_context_unloaded(
         &self,
         engine: &mut ExecutionEngine,
@@ -164,6 +167,7 @@ impl HostPtr {
     }
 
     /// Calls [`InteropHost::pre_execute_instruction`] on the wrapped host.
+    #[inline]
     pub(crate) fn pre_execute_instruction(
         &self,
         engine: &mut ExecutionEngine,
@@ -172,11 +176,18 @@ impl HostPtr {
         unsafe { (*self.0).pre_execute_instruction(engine, instruction) }
     }
 
+    /// Returns whether [`InteropHost::post_execute_instruction`] must be called after each opcode.
+    #[inline]
+    pub(crate) fn needs_post_execute(&self) -> bool {
+        unsafe { (*self.0).needs_post_execute() }
+    }
+
     /// Calls [`InteropHost::post_execute_instruction`] on the wrapped host.
     ///
     /// `instruction` is `None` for the implicit `RET` that neo-vm substitutes
     /// once the instruction pointer reaches the end of the script; the host then
     /// charges nothing for it (neo-vm v3.11.2 `PostExecuteInstruction`).
+    #[inline]
     pub(crate) fn post_execute_instruction(
         &self,
         engine: &mut ExecutionEngine,
@@ -187,11 +198,13 @@ impl HostPtr {
     }
 
     /// Calls [`InteropHost::invoke_syscall`] on the wrapped host.
+    #[inline]
     pub(crate) fn invoke_syscall(&self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
         unsafe { (*self.0).invoke_syscall(engine, hash) }
     }
 
     /// Calls [`InteropHost::on_callt`] on the wrapped host.
+    #[inline]
     pub(crate) fn on_callt(&self, engine: &mut ExecutionEngine, token_id: u16) -> VmResult<()> {
         unsafe { (*self.0).on_callt(engine, token_id) }
     }
@@ -213,7 +226,7 @@ pub struct ExecutionEngine {
     pub is_jumping: bool,
 
     /// The jump table used to execute instructions
-    pub(crate) jump_table: JumpTable,
+    pub(crate) jump_table: Cow<'static, JumpTable>,
 
     /// Restrictions on the VM
     pub(crate) limits: ExecutionEngineLimits,
@@ -238,6 +251,9 @@ pub struct ExecutionEngine {
     /// safe method wrappers for every `InteropHost` callback. See the `HostPtr` type
     /// documentation for the safety invariants that callers must uphold.
     pub(crate) interop_host: Option<HostPtr>,
+
+    /// Cached result of [`InteropHost::needs_post_execute`] for the attached host.
+    pub(crate) host_needs_post_execute: bool,
 
     /// Effective call flags for the current execution context
     pub(crate) call_flags: CallFlags,
@@ -270,6 +286,19 @@ pub struct ExecutionEngine {
 
     /// Maximum gas allowed for this execution (in fractional GAS units)
     pub(crate) gas_limit: u64,
+}
+
+impl std::fmt::Debug for ExecutionEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionEngine")
+            .field("state", &self.state)
+            .field("is_jumping", &self.is_jumping)
+            .field("invocation_depth", &self.invocation_stack.len())
+            .field("instructions_executed", &self.instructions_executed)
+            .field("gas_consumed", &self.gas_consumed)
+            .field("gas_limit", &self.gas_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 mod context;

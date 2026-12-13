@@ -17,7 +17,7 @@ impl ApplicationEngine {
         };
         // 2. Transaction container path (witness rules and scopes).
         if let Some(tx) = container.as_any().downcast_ref::<Transaction>() {
-            let mut signers: Vec<_> = tx.signers().to_vec();
+            let mut signers = std::borrow::Cow::Borrowed(tx.signers());
             // OracleResponse transactions inherit signers from the original request.
             if let Some(oracle_id) = tx.attributes().iter().find_map(|attr| match attr {
                 TransactionAttribute::OracleResponse(resp) => Some(resp.id),
@@ -29,19 +29,57 @@ impl ApplicationEngine {
                 else {
                     return Ok((false, 0));
                 };
-                signers = original_signers;
+                signers = std::borrow::Cow::Owned(original_signers);
             }
             let Some(signer) = signers.iter().find(|s| s.account == *hash) else {
                 return Ok((false, 0));
             };
-            // Scope-derived rules are free; only the signer's own witness rules
-            // are priced through `rules_count`.
-            for rule in signer.get_scope_rules() {
-                if self.match_witness_condition(&rule.condition)? {
-                    return Ok((rule.action == WitnessRuleAction::Allow, 0));
+            // Scope-derived rules are free and evaluated in exact C# `Signer.GetScopeRules()`
+            // order (`Global`, `CalledByEntry`, `CustomContracts`, `CustomGroups`);
+            // only the signer's own witness rules are priced through `rules_count`.
+            let scopes = signer.scopes();
+            if scopes == WitnessScope::GLOBAL {
+                return Ok((true, 0));
+            }
+            if scopes.contains(WitnessScope::CALLED_BY_ENTRY)
+                && self.match_witness_condition(&WitnessCondition::CalledByEntry)?
+            {
+                return Ok((true, 0));
+            }
+            if scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
+                && self
+                    .current_script_hash()
+                    .is_some_and(|current| signer.allowed_contracts.contains(&current))
+            {
+                return Ok((true, 0));
+            }
+            if scopes.contains(WitnessScope::CUSTOM_GROUPS) && !signer.allowed_groups.is_empty() {
+                if !self.has_call_flags(CallFlags::READ_STATES) {
+                    return Err(Error::invalid_operation(
+                        "CallFlags::READ_STATES is required to evaluate Group witness conditions"
+                            .to_string(),
+                    ));
+                }
+                if let Some(contract) = self
+                    .current_script_hash()
+                    .map(|hash| {
+                        self.native_state_reader
+                            .contract(self.snapshot_cache.as_ref(), &hash)
+                    })
+                    .transpose()?
+                    .flatten()
+                    && signer.allowed_groups.iter().any(|group| {
+                        contract
+                            .manifest
+                            .groups
+                            .iter()
+                            .any(|entry| entry.pub_key == *group)
+                    })
+                {
+                    return Ok((true, 0));
                 }
             }
-            if signer.scopes().contains(WitnessScope::WITNESS_RULES) {
+            if scopes.contains(WitnessScope::WITNESS_RULES) {
                 for (index, rule) in signer.rules.iter().enumerate() {
                     if self.match_witness_condition(&rule.condition)? {
                         return Ok((rule.action == WitnessRuleAction::Allow, index as i64 + 1));
@@ -79,7 +117,10 @@ impl ApplicationEngine {
     }
     /// Evaluates a witness condition in the current execution context.
     /// Matches all Neo N3 witness condition types.
-    fn match_witness_condition(&self, condition: &WitnessCondition) -> Result<bool> {
+    pub(in crate::application_engine) fn match_witness_condition(
+        &self,
+        condition: &WitnessCondition,
+    ) -> Result<bool> {
         match condition {
             WitnessCondition::Boolean { value } => Ok(*value),
             WitnessCondition::Not { condition } => {
@@ -122,33 +163,52 @@ impl ApplicationEngine {
                 Ok(calling_state.calling_context.is_none())
             }
             WitnessCondition::Group { group } => {
-                let current_hash = self
+                if !self.has_call_flags(CallFlags::READ_STATES) {
+                    return Err(Error::invalid_operation(
+                        "CallFlags::READ_STATES is required to evaluate Group witness conditions"
+                            .to_string(),
+                    ));
+                }
+                let contract = self
                     .current_script_hash()
-                    .ok_or_else(|| Error::invalid_operation("No current script hash"))?;
-                self.contract_matches_group(&current_hash, group)
+                    .map(|hash| {
+                        self.native_state_reader
+                            .contract(self.snapshot_cache.as_ref(), &hash)
+                    })
+                    .transpose()?
+                    .flatten();
+                self.contract_matches_group(contract.as_ref(), group)
             }
             WitnessCondition::CalledByGroup { group } => {
-                let Some(calling_hash) = self.get_calling_script_hash() else {
-                    return Ok(false);
-                };
-                self.contract_matches_group(&calling_hash, group)
+                if !self.has_call_flags(CallFlags::READ_STATES) {
+                    return Err(Error::invalid_operation(
+                        "CallFlags::READ_STATES is required to evaluate CalledByGroup witness conditions"
+                            .to_string(),
+                    ));
+                }
+                let contract = self
+                    .get_calling_script_hash()
+                    .map(|hash| {
+                        self.native_state_reader
+                            .contract(self.snapshot_cache.as_ref(), &hash)
+                    })
+                    .transpose()?
+                    .flatten();
+                self.contract_matches_group(contract.as_ref(), group)
             }
         }
     }
-    fn contract_matches_group(&self, contract_hash: &UInt160, group: &[u8]) -> Result<bool> {
-        if !self.has_call_flags(CallFlags::READ_STATES) {
-            return Err(Error::invalid_operation(
-                "Read states not allowed".to_string(),
-            ));
-        }
-        let Some(contract) = self
-            .native_state_reader
-            .contract(self.snapshot_cache.as_ref(), contract_hash)?
-        else {
+    fn contract_matches_group(
+        &self,
+        contract: Option<&ContractState>,
+        group: &[u8],
+    ) -> Result<bool> {
+        let Some(contract) = contract else {
             return Ok(false);
         };
-        let group_point = ECPoint::from_bytes(group)
-            .map_err(|e| Error::invalid_data(format!("Invalid witness group: {e}")))?;
+        let group_point =
+            ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, group)
+                .map_err(|e| Error::invalid_data(format!("Invalid witness group: {e}")))?;
         Ok(contract
             .manifest
             .groups
@@ -255,7 +315,7 @@ impl ApplicationEngine {
     /// Returns true if successful, false if at the end.
     pub fn iterator_next(&mut self, iterator_id: u32) -> Result<bool> {
         match self.storage_iterators.get_mut(&iterator_id) {
-            Some(iterator) => Ok(iterator.next()),
+            Some(iterator) => iterator.try_next().map_err(Error::invalid_operation),
             None => Err(Error::not_found(format!(
                 "Iterator {iterator_id} not found"
             ))),
@@ -380,14 +440,15 @@ impl ApplicationEngine {
     /// Creates the script hash of a single-key (signature) account, charging the
     /// CheckSig fee (`System.Contract.CreateStandardAccount`).
     pub fn create_standard_account(&mut self, public_key: &[u8]) -> Result<UInt160> {
-        if public_key.len() != 33 {
-            return Err(Error::invalid_operation(
-                "Public key must be 33 bytes".to_string(),
-            ));
-        }
-        // C# takes an `ECPoint` parameter, which the interop layer decodes and
-        // validates; a 33-byte string that is not on the curve never gets here.
-        ECPoint::from_bytes(public_key)
+        // C# takes an `ECPoint` parameter, which the interop layer decodes from
+        // either compressed (33B) or uncompressed (65B) secp256r1 encoding.
+        let point =
+            ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, public_key)
+                .map_err(|error| {
+                    Error::invalid_operation(format!("Invalid public key: {error}"))
+                })?;
+        let compressed = point
+            .encode_point(true)
             .map_err(|error| Error::invalid_operation(format!("Invalid public key: {error}")))?;
         // C# v3.11.2: the legacy CheckSig fee is only charged before HF_Huyao,
         // which prices the call through its `[InteropPrice]` base instead.
@@ -399,7 +460,7 @@ impl ApplicationEngine {
             };
             self.add_cpu_fee(fee)?;
         }
-        let script = Helper::signature_redeem_script(public_key);
+        let script = Helper::signature_redeem_script(&compressed);
         let hash = UInt160::from_bytes(&Crypto::hash160(&script))
             .map_err(|e| Error::invalid_operation(format!("Invalid script hash: {e}")))?;
         Ok(hash)
@@ -411,9 +472,17 @@ impl ApplicationEngine {
         required_signatures: i32,
         public_keys_items: Vec<StackItem>,
     ) -> Result<UInt160> {
-        // C# parity (v3.11.2 Contract.CreateMultisigAccount): the parameter
-        // validation runs unconditionally before any fee is charged.
-        let count = public_keys_items.len() as i64;
+        // C# `CreateMultisigAccount(int m, byte[][] pubKeys)`: parameter conversion
+        // (`item.GetSpan()` -> `byte[]`) runs in `OnSysCall` BEFORE bounds validation
+        // and fee charging; `DecodePublicKeys` (secp256r1 curve decode) runs AFTER.
+        let mut raw_keys: Vec<Vec<u8>> = Vec::with_capacity(public_keys_items.len());
+        for item in public_keys_items {
+            let bytes = item
+                .as_bytes()
+                .map_err(|_| Error::invalid_operation("Cannot convert to bytes".to_string()))?;
+            raw_keys.push(bytes);
+        }
+        let count = raw_keys.len() as i64;
         let m = required_signatures as i64;
         if !(1 <= m && m <= count && count <= 1024) {
             return Err(Error::invalid_operation(format!(
@@ -421,13 +490,13 @@ impl ApplicationEngine {
             )));
         }
         let m = m as usize;
-        // The fee is charged before the public keys are decoded: legacy
+        // The fee is charged before DecodePublicKeys runs: legacy
         // hardforks keep the CheckSig-per-key rule, Huyao uses its per-key
         // price (C# `CreateMultisigAccountPricePerKey`).
         if !self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let fee = if self.is_hardfork_enabled(Hardfork::HfAspidochelone) {
                 CHECK_SIG_PRICE
-                    .checked_mul(public_keys_items.len() as i64)
+                    .checked_mul(count)
                     .ok_or_else(|| Error::invalid_operation("Multisig fee overflow"))?
             } else {
                 1 << 8
@@ -435,27 +504,19 @@ impl ApplicationEngine {
             self.add_cpu_fee(fee)?;
         } else {
             let femto = op_code_prices_v1::CREATE_MULTISIG_ACCOUNT_PRICE_PER_KEY
-                .checked_mul(public_keys_items.len() as i64)
+                .checked_mul(count)
                 .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
                 .ok_or_else(|| Error::invalid_operation("Multisig fee overflow"))?;
             self.add_femto_gas(femto, true)?;
         }
-        // The keys are decoded, not just measured: only validated points reach
-        // the script, so an unvalidated 33-byte string can neither panic the
-        // engine nor be written into a redeem script.
-        let mut public_keys: Vec<ECPoint> = Vec::with_capacity(public_keys_items.len());
-        for item in public_keys_items {
-            let bytes = item
-                .as_bytes()
-                .map_err(|_| Error::invalid_operation("Cannot convert to bytes".to_string()))?;
-            if bytes.len() != 33 {
-                return Err(Error::invalid_operation(
-                    "Each multisig public key must be 33 bytes".to_string(),
-                ));
-            }
-            let point = ECPoint::from_bytes(&bytes).map_err(|error| {
-                Error::invalid_operation(format!("Invalid multisig public key: {error}"))
-            })?;
+        // The keys are decoded after fee charging (`DecodePublicKeys`).
+        let mut public_keys: Vec<ECPoint> = Vec::with_capacity(raw_keys.len());
+        for bytes in raw_keys {
+            let point =
+                ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, &bytes)
+                    .map_err(|error| {
+                        Error::invalid_operation(format!("Invalid multisig public key: {error}"))
+                    })?;
             public_keys.push(point);
         }
         // The keys go into the script sorted (C# `Contract.CreateMultiSigRedeemScript`).
@@ -475,6 +536,7 @@ impl ApplicationEngine {
             "No current contract context".to_string(),
         ))
     }
+    /// Synchronizes cached script hash, calling hash, and call flags from the current VM execution context.
     pub fn refresh_context_tracking(&mut self) -> Result<()> {
         if let Some(current_context) = self.vm_engine.engine().current_context() {
             let state_arc = current_context
@@ -532,17 +594,18 @@ impl ApplicationEngine {
         let block_height = self.current_block_index();
         let contracts: Vec<Arc<dyn NativeContract>> = self.native_registry.contracts().collect();
         for contract in contracts {
-            if !contract.is_active(&self.protocol_settings, block_height) {
+            if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
                 continue;
             }
-            let (should_initialize, _hardforks_now) =
-                contract.is_initialize_block(&self.protocol_settings, block_height);
+            let (should_initialize, _hardforks_now) = contract
+                .is_initialize_block_with(&|hf| self.hardfork_activation_height(hf), block_height);
             if !should_initialize {
                 continue;
             }
             let hash = contract.hash();
             if !self.contracts.contains_key(&hash)
-                && let Some(state) = contract.contract_state(&self.protocol_settings, block_height)
+                && let Some(state) = contract
+                    .contract_state_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
             {
                 self.contracts.insert(hash, Arc::new(state));
             }
@@ -554,11 +617,35 @@ impl ApplicationEngine {
     }
     pub(super) fn refresh_policy_settings(&mut self) {
         if let Some(policy) = self.policy_contract() {
+            let block_height = self.persisting_index();
+            let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
+            let on_persist_transition = self.trigger == TriggerType::OnPersist
+                && block_height > 0
+                && !self.is_hardfork_enabled_at(Hardfork::HfFaun, block_height - 1);
+            let policy_id = policy.id();
+            let can_cache = super::fees_events_native::native_fee_cache_enabled()
+                && !self.native_fee_cache_dirty
+                && !self.snapshot_cache.has_pending_contract_writes(policy_id);
+            let store_generation = if can_cache {
+                self.snapshot_cache.store_generation()
+            } else {
+                0
+            };
+            if can_cache
+                && let Some((exec_fee_factor, storage_price)) = self
+                    .native_contract_cache
+                    .lock()
+                    .policy_fees(store_generation, faun_enabled, on_persist_transition)
+            {
+                self.exec_fee_factor = exec_fee_factor;
+                self.storage_price = storage_price;
+                return;
+            }
+
             let mut got_pico = false;
-            let block_height = self.current_block_index();
             // Native contract method getExecPicoFeeFactor exists since activeIn Hardfork::HfFaun
             // But we should check if hardfork is enabled to call it safely/logically.
-            if self.is_hardfork_enabled(Hardfork::HfFaun)
+            if faun_enabled
                 && let Ok(raw) = policy.invoke(self, "getExecPicoFeeFactor", &[])
                 && !raw.is_empty()
             {
@@ -578,12 +665,7 @@ impl ApplicationEngine {
                     let val = u32::from_le_bytes(buffer);
                     self.exec_fee_factor = val * (FEE_FACTOR as u32);
                 }
-            } else if self.trigger == TriggerType::OnPersist
-                && block_height > 0
-                && !self
-                    .protocol_settings
-                    .is_hardfork_enabled(Hardfork::HfFaun, block_height - 1)
-            {
+            } else if on_persist_transition {
                 self.exec_fee_factor = self.exec_fee_factor.saturating_mul(FEE_FACTOR as u32);
             }
             if let Ok(raw) = policy.invoke(self, "getStoragePrice", &[])
@@ -593,6 +675,17 @@ impl ApplicationEngine {
                 let len = raw.len().min(4);
                 buffer[..len].copy_from_slice(&raw[..len]);
                 self.storage_price = u32::from_le_bytes(buffer);
+            }
+            if can_cache {
+                self.native_contract_cache.lock().cache_policy_fees(
+                    super::native_contract_cache::CachedPolicyFees {
+                        store_generation,
+                        faun_enabled,
+                        on_persist_transition,
+                        exec_fee_factor: self.exec_fee_factor,
+                        storage_price: self.storage_price,
+                    },
+                );
             }
         }
     }

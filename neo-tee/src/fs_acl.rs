@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Restrict `path` so only the current owner/user can access it.
-pub fn restrict_owner_only(path: &Path) -> io::Result<()> {
+pub(crate) fn restrict_owner_only(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -30,7 +30,7 @@ pub fn restrict_owner_only(path: &Path) -> io::Result<()> {
 }
 
 /// Write `data` to `path` (create/truncate), then restrict to owner-only access.
-pub fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

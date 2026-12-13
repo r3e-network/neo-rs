@@ -20,6 +20,7 @@ use rayon::prelude::*;
 const PARALLEL_PREVERIFY_THRESHOLD: usize = 4;
 
 /// Transaction router for handling transaction pre-verification
+#[derive(Debug)]
 pub struct TransactionRouter {
     settings: ProtocolSettings,
 }

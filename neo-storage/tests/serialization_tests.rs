@@ -1,3 +1,5 @@
+//! Integration tests for storage key and item binary serialization.
+
 use neo_storage::persistence::serialization::{deserialize, serialize};
 use neo_storage::{StorageItem, StorageKey};
 

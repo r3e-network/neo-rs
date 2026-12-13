@@ -322,6 +322,7 @@ impl ChainJournal {
         let written = self.file.append(record).map_err(|error| match error {
             AppendError::Encode(_) => R::Error::serialization(),
             AppendError::Io(_) => R::Error::unavailable(),
+            _ => R::Error::unavailable(),
         })?;
         self.file_bytes += written as u64;
         self.file_entries += 1;

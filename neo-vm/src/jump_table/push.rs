@@ -57,7 +57,7 @@ macro_rules! push_small_int {
             #[inline]
             fn $name(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
                 let value = instruction.$read()?;
-                require_context(engine)?.push(StackItem::from_int(value))
+                require_context(engine)?.push(StackItem::from_i64(i64::from(value)))
             }
         )*
     };
@@ -84,6 +84,14 @@ fn push_fixed_width_int(
             "Expected {width} bytes for PUSHINT{opcode}, got {}",
             bytes.len()
         )));
+    }
+    if width == 16
+        && let Ok(bytes16) = <[u8; 16]>::try_from(bytes)
+    {
+        let value = i128::from_le_bytes(bytes16);
+        if let Ok(small) = i64::try_from(value) {
+            return require_context(engine)?.push(StackItem::from_i64(small));
+        }
     }
     let value = BigInt::from_signed_bytes_le(bytes);
     require_context(engine)?.push(StackItem::from_int(value))

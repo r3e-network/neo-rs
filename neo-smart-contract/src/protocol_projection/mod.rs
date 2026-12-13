@@ -1,4 +1,6 @@
+/// Interop projection for transaction signers.
 pub mod signer;
+/// Interop projection for Neo transactions.
 pub mod transaction;
 pub mod witness_rule;
 

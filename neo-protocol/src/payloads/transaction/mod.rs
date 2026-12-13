@@ -29,6 +29,10 @@ pub struct Transaction {
     _hash: Mutex<Option<UInt256>>,
     #[serde(skip)]
     _size: Mutex<Option<usize>>,
+    /// Exact serialized byte count captured during deserialization (may exceed
+    /// canonical recomputed size when uncompressed ECPoints appeared in signers).
+    #[serde(skip)]
+    _wire_size: Mutex<Option<usize>>,
 }
 impl Clone for Transaction {
     fn clone(&self) -> Self {
@@ -42,11 +46,9 @@ impl Clone for Transaction {
             attributes: self.attributes.clone(),
             script: self.script.clone(),
             witnesses: self.witnesses.clone(),
-            // Unsigned fields are deep-cloned without mutation, so a computed
-            // hash remains valid. WitnessData exposes historical direct mutable
-            // access that can leave `_size` stale, so cloning must recompute it.
             _hash: Mutex::new(*self._hash.lock()),
             _size: Mutex::new(None),
+            _wire_size: Mutex::new(*self._wire_size.lock()),
         }
     }
 }

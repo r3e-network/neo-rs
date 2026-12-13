@@ -87,18 +87,20 @@ impl ContractMethodDescriptor {
         let return_type = obj
             .get("returntype")
             .and_then(|v| v.as_str())
-            .and_then(|s| ContractParameterType::from_string(s).ok())
-            .unwrap_or(ContractParameterType::Void);
+            .ok_or_else(|| "Missing returntype".to_string())
+            .and_then(ContractParameterType::from_string)?;
 
-        let offset = obj
+        let offset_i64 = obj
             .get("offset")
             .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0) as i32;
+            .ok_or("Missing or invalid offset")?;
+        let offset =
+            i32::try_from(offset_i64).map_err(|_| "Offset out of i32 range".to_string())?;
 
         let safe = obj
             .get("safe")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+            .ok_or("Missing or invalid safe boolean")?;
 
         Self::new(name, parameters, return_type, offset, safe)
     }

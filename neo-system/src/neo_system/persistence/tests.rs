@@ -259,7 +259,7 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
         let sender_after_success =
             GasToken::new().balance_of_snapshot(&system.store_cache(), &sender);
         let mut fault_observations = Vec::new();
-        let mut previous_hash = block.hash().expect("block hash");
+        let mut previous_hash = block.try_hash().expect("block hash");
         for (offset, (from, amount)) in [(sender, i64::MAX), (stranger, 1)].into_iter().enumerate()
         {
             // The fee payer remains funded; the second case faults because
@@ -268,7 +268,7 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
             fault.header.set_index(2 + offset as u32);
             fault.header.set_prev_hash(previous_hash);
             fault.rebuild_merkle_root();
-            previous_hash = fault.hash().expect("fault block hash");
+            previous_hash = fault.try_hash().expect("fault block hash");
             let executions = system
                 .persist_block_with_receipts_and_execution_mode(Block::from(&fault), mode)
                 .expect("faulting transactions are persisted with rollback");
@@ -317,7 +317,7 @@ async fn consecutive_empty_blocks_keep_native_pipeline_across_committee_refresh(
             header,
             transactions: Vec::new(),
         };
-        previous_hash = payload.hash().expect("empty block hash");
+        previous_hash = payload.try_hash().expect("empty block hash");
         let executions = system
             .persist_block_with_receipts_and_execution_mode(
                 Block::from(&payload),
@@ -389,7 +389,7 @@ async fn empty_block_receipts_roots_and_pointers_match_across_execution_modes() 
         )
         .expect("system");
         let block = empty_block_at(1, system.genesis_block().hash());
-        let block_hash = block.hash().expect("empty block hash");
+        let block_hash = block.try_hash().expect("empty block hash");
 
         let executions = system
             .persist_block_with_receipts_and_execution_mode(Block::from(&block), mode)
@@ -477,7 +477,7 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
 
     for index in 1..=block_count {
         let payload = empty_block_at(index, previous_hash);
-        previous_hash = payload.hash().expect("empty block hash");
+        previous_hash = payload.try_hash().expect("empty block hash");
         let executions = system
             .persist_block_with_receipts_and_execution_mode(
                 Block::from(&payload),
@@ -565,7 +565,7 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
 #[test]
 fn execution_recorder_is_empty_before_capture() {
     let recorder = ExecutionRecorder::default();
-    assert!(recorder.snapshot().is_empty());
+    assert!(recorder.snapshot_shared().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -596,7 +596,7 @@ async fn empty_block_batch_physical_commit_failure_poisons_system() {
             header,
             transactions: Vec::new(),
         };
-        previous_hash = payload.hash().expect("empty block hash");
+        previous_hash = payload.try_hash().expect("empty block hash");
         blocks.push(payload);
     }
 
@@ -874,7 +874,7 @@ async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
     let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
     let recipient = UInt160::from_bytes(&[0x42; 20]).expect("recipient");
     let block = transfer_block(&system, sender, recipient, 1_000, sender);
-    let block_hash = block.hash().expect("block hash");
+    let block_hash = block.try_hash().expect("block hash");
     system
         .persist_block_with_receipts_and_execution_mode(
             Block::from(&block),
@@ -913,4 +913,85 @@ async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
 
     system.shutdown().await.expect("shutdown");
     subscribers.shutdown().await.expect("subscriber shutdown");
+}
+
+struct ExecutedProbe {
+    events: Arc<std::sync::Mutex<Vec<ApplicationExecuted>>>,
+}
+
+#[async_trait::async_trait]
+impl neo_actors::Actor for ExecutedProbe {
+    async fn handle(
+        &mut self,
+        message: Box<dyn Any + Send>,
+        _ctx: &mut neo_actors::ActorContext,
+    ) -> neo_actors::ActorResult {
+        if let Some(executed) = message.downcast_ref::<ApplicationExecuted>() {
+            self.events.lock().unwrap().push(executed.clone());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subscribers() {
+    use neo_actors::{ActorSystem, Props};
+
+    fn make_executed(gas: i64) -> ApplicationExecuted {
+        ApplicationExecuted::new(
+            None,
+            TriggerType::Application,
+            VmState::HALT,
+            None,
+            gas,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    let actor_system = ActorSystem::new("execution-recorder-test").expect("actor system");
+    let event_stream = actor_system.event_stream();
+    let recorder = ExecutionRecorder::with_event_stream(event_stream.clone());
+
+    // Unsubscribed publish still records execution cleanly.
+    recorder.publish(make_executed(10));
+    let snap1 = recorder.snapshot_shared();
+    let snap2 = recorder.snapshot_shared();
+    assert!(Arc::ptr_eq(&snap1, &snap2));
+    assert_eq!(snap1.len(), 1);
+    assert_eq!(snap1[0].gas_consumed, 10);
+
+    // Subscribe a probe and verify subsequent publish invalidates cached snapshot and delivers event.
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&delivered);
+    let probe = actor_system
+        .actor_of(
+            Props::new(move || ExecutedProbe {
+                events: Arc::clone(&recorded),
+            }),
+            "executed-probe",
+        )
+        .expect("probe");
+    event_stream.subscribe::<ApplicationExecuted>(probe);
+
+    recorder.publish(make_executed(25));
+    let snap3 = recorder.snapshot_shared();
+    assert!(!Arc::ptr_eq(&snap1, &snap3));
+    assert_eq!(snap3.len(), 2);
+    assert_eq!(snap3[1].gas_consumed, 25);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while delivered.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let received = delivered.lock().unwrap().clone();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].gas_consumed, 25);
+
+    let taken = recorder.take_executions();
+    assert_eq!(taken.len(), 2);
+    assert!(recorder.snapshot_shared().is_empty());
+
+    actor_system.shutdown().await.expect("shutdown");
 }

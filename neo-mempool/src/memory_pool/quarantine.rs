@@ -1,15 +1,15 @@
 use super::MemoryPool;
-use crate::pool_item::PoolItem;
+use crate::pool_item::{PoolItem, PriorityKey};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use std::sync::Arc;
 use thiserror::Error;
 
-pub const QUARANTINE_TTL_MS: u64 = 30_000;
-pub const QUARANTINE_MAX_EPISODES: u8 = 2;
-pub const QUARANTINE_MAX_CUMULATIVE_MS: u64 = 60_000;
-pub const QUARANTINE_ABSOLUTE_IMPACT_LIMIT: usize = 1_024;
-pub const QUARANTINE_PROPOSAL_SCAN_BUDGET: usize = 2_048;
+pub(super) const QUARANTINE_TTL_MS: u64 = 30_000;
+pub(super) const QUARANTINE_MAX_EPISODES: u8 = 2;
+pub(super) const QUARANTINE_MAX_CUMULATIVE_MS: u64 = 60_000;
+pub(super) const QUARANTINE_ABSOLUTE_IMPACT_LIMIT: usize = 1_024;
+pub(super) const QUARANTINE_PROPOSAL_SCAN_BUDGET: usize = 2_048;
 
 /// Bounded configuration for node-local proposal quarantine metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,16 +331,16 @@ impl MemoryPool {
         }
         let pool_len = self.verified.sorted_len();
         let scan_budget = self.quarantine_config.selection_scan_budget.min(pool_len);
-        let cursor = self.proposal_scan_cursor.clone();
+        let cursor = self.proposal_scan_cursor;
         let mut selected = Vec::with_capacity(limit.min(scan_budget));
         let mut inspected = 0usize;
-        let mut last_inspected = None;
+        let mut last_inspected: Option<PriorityKey> = None;
         let quarantine = &self.quarantine;
         let inspect = |item: &PoolItem,
                        selected: &mut Vec<Arc<Transaction>>,
-                       last_inspected: &mut Option<PoolItem>| {
-            *last_inspected = Some(item.clone());
-            if !quarantine.contains_key(&item.transaction.hash()) {
+                       last_inspected: &mut Option<PriorityKey>| {
+            *last_inspected = Some(item.priority);
+            if !quarantine.contains_key(&item.priority.hash) {
                 selected.push(Arc::clone(&item.transaction));
             }
             selected.len() == limit

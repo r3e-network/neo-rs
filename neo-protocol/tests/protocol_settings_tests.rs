@@ -1,3 +1,5 @@
+//! Integration tests validating Neo N3 protocol presets and hardforks.
+
 use neo_cryptography::ECPoint;
 use neo_cryptography::Hex;
 use neo_primitives::{Hardfork, constants};

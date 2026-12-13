@@ -14,7 +14,6 @@ use super::{NativeContract, NativeMethod};
 use neo_primitives::FindOptions;
 use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::CoreError;
 use neo_smart_contract::error::CoreResult;
@@ -87,7 +86,11 @@ impl NativeContract for TokenManagement {
         Some(Hardfork::HfFaun)
     }
 
-    fn supported_standards(&self, _settings: &ProtocolSettings, _block_height: u32) -> Vec<String> {
+    fn supported_standards_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> Vec<String> {
         Vec::new()
     }
 
@@ -185,13 +188,23 @@ impl TokenManagement {
             ));
         }
 
-        let token_type = if args[0].is_empty() || args[0][0] == 0 {
-            TokenType::Fungible
-        } else {
-            TokenType::NonFungible
+        let token_type = match BigInt::from_signed_bytes_le(&args[0]).to_u8() {
+            Some(0) => TokenType::Fungible,
+            Some(1) => TokenType::NonFungible,
+            _ => {
+                return Err(CoreError::native_contract(
+                    "TokenManagement.create: invalid token type",
+                ));
+            }
         };
 
         let owner = parse_uint160_arg(&args[1], "owner")?;
+        let caller = engine.calling_script_hash();
+        if caller != owner && !engine.check_witness_hash(&owner)? {
+            return Err(CoreError::native_contract(
+                "TokenManagement.create: unauthorized owner",
+            ));
+        }
 
         let name = String::from_utf8_lossy(&args[2]).to_string();
         let symbol = String::from_utf8_lossy(&args[3]).to_string();
@@ -295,6 +308,12 @@ impl TokenManagement {
             ));
         };
 
+        if token_state.token_type != TokenType::Fungible {
+            return Err(CoreError::native_contract(
+                "TokenManagement.mint: asset is not fungible",
+            ));
+        }
+
         if token_state.max_supply > BigInt::zero()
             && token_state.total_supply.clone() + &amount > token_state.max_supply
         {
@@ -346,6 +365,12 @@ impl TokenManagement {
             ));
         };
 
+        if token_state.token_type != TokenType::Fungible {
+            return Err(CoreError::native_contract(
+                "TokenManagement.burn: asset is not fungible",
+            ));
+        }
+
         let Some(mut account_state) = self.get_account_state(engine, &asset_id, &account)? else {
             return Ok(vec![0]);
         };
@@ -396,10 +421,6 @@ impl TokenManagement {
             ));
         }
 
-        if amount.is_zero() {
-            return Ok(vec![1]);
-        }
-
         let caller = engine.calling_script_hash();
         if from != caller && !engine.check_witness_hash(&from)? {
             return Ok(vec![0]);
@@ -407,12 +428,33 @@ impl TokenManagement {
 
         let context = engine.get_native_storage_context(&self.hash())?;
 
+        let Some(token_state) = self.get_token_state(engine, &asset_id)? else {
+            return Err(CoreError::native_contract(
+                "TokenManagement.transfer: token not found",
+            ));
+        };
+        if token_state.token_type != TokenType::Fungible {
+            return Err(CoreError::native_contract(
+                "TokenManagement.transfer: asset is not fungible",
+            ));
+        }
+
+        if amount.is_zero() {
+            self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
+            return Ok(vec![1]);
+        }
+
         let Some(from_state) = self.get_account_state(engine, &asset_id, &from)? else {
             return Ok(vec![0]);
         };
 
         if from_state.balance < amount {
             return Ok(vec![0]);
+        }
+
+        if from == to {
+            self.emit_transfer_event(engine, Some(&from), Some(&to), &amount)?;
+            return Ok(vec![1]);
         }
 
         let mut from_balance = from_state.balance;

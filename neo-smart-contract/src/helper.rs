@@ -32,6 +32,7 @@ use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
 
 /// Helper functions for smart contracts (matches C# Helper)
+#[derive(Debug)]
 pub struct Helper;
 
 /// The parameters captured while parsing a multi-signature verification script
@@ -187,8 +188,16 @@ impl Helper {
     pub fn try_multi_sig_redeem_script(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
         let mut points = Vec::with_capacity(public_keys.len());
         for key in public_keys {
-            let point = ECPoint::from_bytes(key)
-                .map_err(|e| CoreError::invalid_operation(format!("Invalid public key: {e}")))?;
+            if key.len() != 33 {
+                return Err(CoreError::invalid_operation(
+                    "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+                ));
+            }
+            let point =
+                ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, key)
+                    .map_err(|e| {
+                        CoreError::invalid_operation(format!("Invalid public key: {e}"))
+                    })?;
             points.push(point);
         }
 
@@ -328,15 +337,21 @@ impl Helper {
 
         match script.get(offset).copied()? {
             b if b == OpCode::PUSHINT8.byte() => {
-                let value = *script.get(offset + 1)? as usize;
-                Some((value, offset + 2))
+                let value = *script.get(offset + 1)? as i8;
+                if value <= 0 {
+                    return None;
+                }
+                Some((value as usize, offset + 2))
             }
             b if b == OpCode::PUSHINT16.byte() => {
                 if script.len() < offset + 3 {
                     return None;
                 }
-                let value = u16::from_le_bytes([script[offset + 1], script[offset + 2]]) as usize;
-                Some((value, offset + 3))
+                let value = i16::from_le_bytes([script[offset + 1], script[offset + 2]]);
+                if value <= 0 {
+                    return None;
+                }
+                Some((value as usize, offset + 3))
             }
             b if (OpCode::PUSH1.byte()..=OpCode::PUSH16.byte()).contains(&b) => {
                 Some(((b - OpCode::PUSH0.byte()) as usize, offset + 1))
@@ -659,5 +674,20 @@ mod tests {
         invocation.extend_from_slice(&sig);
 
         assert!(Helper::parse_multi_sig_invocation(&invocation, 2).is_none());
+    }
+
+    #[test]
+    fn read_multisig_push_rejects_negative_signed_int8_and_int16() {
+        let neg_int8 = [OpCode::PUSHINT8.byte(), 0x80];
+        assert_eq!(Helper::read_multisig_push(&neg_int8, 0), None);
+        let zero_int8 = [OpCode::PUSHINT8.byte(), 0x00];
+        assert_eq!(Helper::read_multisig_push(&zero_int8, 0), None);
+        let pos_int8 = [OpCode::PUSHINT8.byte(), 0x7F];
+        assert_eq!(Helper::read_multisig_push(&pos_int8, 0), Some((127, 2)));
+
+        let neg_int16 = [OpCode::PUSHINT16.byte(), 0x00, 0x80];
+        assert_eq!(Helper::read_multisig_push(&neg_int16, 0), None);
+        let pos_int16 = [OpCode::PUSHINT16.byte(), 0x00, 0x04];
+        assert_eq!(Helper::read_multisig_push(&pos_int16, 0), Some((1024, 3)));
     }
 }

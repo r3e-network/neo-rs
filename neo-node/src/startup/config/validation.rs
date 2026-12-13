@@ -1,0 +1,295 @@
+use anyhow::{Context, Result};
+use neo_protocol::ProtocolSettings;
+use std::path::Path;
+use tracing::{info, warn};
+
+/// Largest `[storage]` size, in MiB, that is plausible as written.
+const PLAUSIBLE_STORAGE_MIB: u64 = 64 * 1024;
+
+/// Validates node configuration for consistency and correctness.
+///
+/// This performs comprehensive validation of the entire node configuration,
+/// checking for conflicts, missing required values, and security issues.
+#[cfg(test)]
+pub(crate) fn validate_node_config(
+    config: &crate::config::NodeConfig,
+    storage_path: Option<&str>,
+    backend: Option<&str>,
+    protocol_settings: &ProtocolSettings,
+    rpc_hardened: bool,
+) -> Result<()> {
+    validate_node_config_with_wallet(
+        config,
+        storage_path,
+        backend,
+        protocol_settings,
+        rpc_hardened,
+        false,
+    )
+}
+
+/// Validates node configuration while accounting for CLI-supplied wallet/signer
+/// flags (`--wallet`, `--hsm`, `--tee`) that satisfy auto-start requirements.
+pub(crate) fn validate_node_config_with_wallet(
+    config: &crate::config::NodeConfig,
+    storage_path: Option<&str>,
+    backend: Option<&str>,
+    protocol_settings: &ProtocolSettings,
+    rpc_hardened: bool,
+    has_cli_wallet: bool,
+) -> Result<()> {
+    info!("Validating node configuration");
+
+    config
+        .execution
+        .mode
+        .parse::<neo_system::ExecutionMode>()
+        .map_err(anyhow::Error::msg)
+        .context("invalid execution.mode")?;
+
+    // Validate network consistency across all plugins
+    let expected_network = protocol_settings.network;
+
+    if let Some(ref state_service) = config.state_service
+        && let Some(network) = state_service.network
+        && network != expected_network
+    {
+        anyhow::bail!(
+            "State service network ({network}) doesn't match protocol network ({expected_network})"
+        );
+    }
+
+    if let Some(ref app_logs) = config.application_logs
+        && let Some(network) = app_logs.network
+        && network != expected_network
+    {
+        anyhow::bail!(
+            "Application logs network ({network}) doesn't match protocol network ({expected_network})"
+        );
+    }
+
+    if let Some(ref tokens_tracker) = config.tokens_tracker
+        && let Some(network) = tokens_tracker.network
+        && network != expected_network
+    {
+        anyhow::bail!(
+            "Tokens tracker network ({network}) doesn't match protocol network ({expected_network})"
+        );
+    }
+
+    // Validate RPC configuration
+    let rpc_config = &config.rpc;
+    if rpc_hardened {
+        info!("RPC server running in hardened mode (sensitive methods restricted)");
+    }
+    // Same rule the run path enforces, so `--check-config` reports unusable
+    // credentials before a restart takes the node down.
+    if config.rpc.enabled
+        && let Some(problem) = config.rpc_auth_problem()
+    {
+        anyhow::bail!("{problem}");
+    }
+
+    // Validate bind address
+    if let Some(ref bind_addr) = rpc_config.bind_address {
+        let trimmed = bind_addr.trim();
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        let parsed: std::net::IpAddr = inner.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid rpc.bind_address '{bind_addr}': must be a valid IPv4 or IPv6 address"
+            )
+        })?;
+        if !rpc_hardened && parsed.is_unspecified() {
+            warn!(
+                "RPC server binding to all interfaces ({bind_addr}). Consider using 127.0.0.1 \
+                 or enable --rpc-hardened for production."
+            );
+        }
+    }
+
+    // Validate P2P limits. The peer supervisor reads a zero limit as "no
+    // limit", which is never what an operator means by one.
+    if config.p2p.max_connections == Some(0) {
+        anyhow::bail!("p2p.max_connections must be greater than 0");
+    }
+    if config.p2p.max_connections_per_address == Some(0) {
+        anyhow::bail!("p2p.max_connections_per_address must be greater than 0");
+    }
+    if let (Some(min), Some(max)) = (
+        config.p2p.min_desired_connections,
+        config.p2p.max_connections,
+    ) && min > max
+    {
+        anyhow::bail!(
+            "p2p.min_desired_connections ({min}) is greater than p2p.max_connections ({max})"
+        );
+    }
+
+    // Validate max connections
+    if let Some(max_conn) = rpc_config.max_connections {
+        if max_conn == 0 {
+            anyhow::bail!("RPC max_connections must be greater than 0");
+        }
+        if max_conn > 10000 {
+            warn!("RPC max_connections ({max_conn}) is very high, may impact performance");
+        }
+    }
+
+    // Validate storage configuration
+    for warning in storage_size_warnings(&config.storage) {
+        warn!("{warning}");
+    }
+    if storage_path.is_some() && backend.is_none() {
+        warn!("Storage path specified but no backend selected, using default (memory)");
+    }
+
+    if backend.is_some() && storage_path.is_none() {
+        warn!("Storage backend specified but no path given, using default location");
+    }
+
+    // Validate logging configuration
+    for warning in logging_warnings(&config.logging) {
+        warn!("{warning}");
+    }
+
+    // Validate consensus configuration (`[dbft]` and `[consensus]`)
+    let has_config_wallet = config.unlock_wallet.is_active
+        && config
+            .unlock_wallet
+            .path
+            .as_ref()
+            .is_some_and(|path| !path.is_empty());
+    if let Some(ref dbft) = config.dbft {
+        if dbft.enabled && dbft.auto_start.unwrap_or(false) {
+            if !has_config_wallet && !has_cli_wallet {
+                anyhow::bail!(
+                    "Consensus auto-start enabled but no wallet unlock configuration found. \
+                     Either configure 'UnlockWallet' section in config or disable 'AutoStart' in dBFT settings."
+                );
+            }
+
+            info!("Consensus will start automatically with unlocked wallet");
+        }
+
+        // Validate block size limits
+        if let Some(max_block_size) = dbft.max_block_size {
+            if max_block_size == 0 {
+                anyhow::bail!("dBFT max_block_size must be greater than 0");
+            }
+            if max_block_size > 10_000_000 {
+                // 10MB
+                warn!("dBFT max_block_size ({max_block_size}) exceeds recommended maximum (10MB)");
+            }
+        }
+    }
+    if let Some(ref consensus) = config.consensus
+        && consensus.enabled
+        && consensus.auto_start.unwrap_or(false)
+        && !has_config_wallet
+        && !has_cli_wallet
+    {
+        anyhow::bail!(
+            "Consensus auto-start enabled but no wallet unlock configuration found. \
+             Either configure 'UnlockWallet' section in config or disable 'auto_start' in consensus settings."
+        );
+    }
+
+    // Validate oracle service configuration
+    if let Some(ref oracle) = config.oracle_service {
+        if oracle.enabled
+            && oracle.auto_start.unwrap_or(false)
+            && !has_config_wallet
+            && !has_cli_wallet
+        {
+            anyhow::bail!(
+                "Oracle service auto-start enabled but no wallet unlock configuration found."
+            );
+        }
+
+        if oracle.nodes.is_empty() {
+            warn!("Oracle service configured but no oracle nodes specified");
+        }
+
+        // Validate timeouts
+        if let Some(timeout) = oracle.max_task_timeout {
+            if timeout == 0 {
+                anyhow::bail!("Oracle max_task_timeout must be greater than 0");
+            }
+            if timeout > 300000 {
+                // 5 minutes
+                warn!("Oracle max_task_timeout ({timeout} ms) is very long");
+            }
+        }
+    }
+
+    // Validate wallet unlock configuration
+    if let Some(ref wallet_path_str) = config.unlock_wallet.path
+        && !wallet_path_str.is_empty()
+    {
+        let wallet_path = Path::new(wallet_path_str);
+        if !wallet_path.exists() {
+            warn!("Wallet file does not exist: {wallet_path_str}. Will fail at runtime if needed.");
+        }
+    }
+
+    info!("Node configuration validated successfully");
+    Ok(())
+}
+
+/// Flags `[storage]` sizes that look like byte counts typed into a MiB field.
+///
+/// `cache_size`, `row_cache_size` and `write_buffer_size` are MiB. A profile
+/// that states a byte count instead asks for terabytes of memory; a memtable
+/// that large is never flushed, so the node just grows until it is killed. A
+/// warning rather than an error because a value this large is not invalid,
+/// only almost certainly not what was meant.
+pub(super) fn storage_size_warnings(storage: &crate::config::StorageSection) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, mib) in [
+        ("cache_size", storage.cache_size),
+        ("row_cache_size", storage.row_cache_size.map(u64::from)),
+        ("write_buffer_size", storage.write_buffer_size),
+    ] {
+        if let Some(mib) = mib
+            && mib > PLAUSIBLE_STORAGE_MIB
+        {
+            warnings.push(format!(
+                "[storage] {name} = {mib} is read as MiB ({} TiB); the value looks like a byte count",
+                mib / (1024 * 1024)
+            ));
+        }
+    }
+    warnings
+}
+
+/// `[logging]` with logging active but neither sink enabled. The deployment
+/// template shipped exactly this for a while and ran without a single log line.
+pub(super) fn logging_discards_everything(logging: &crate::config::LoggingSection) -> bool {
+    logging.active && !logging.console_output && !logging.file_enabled
+}
+
+/// What `[logging]` gets wrong in a way that is worth a line, not a refusal.
+pub(super) fn logging_warnings(logging: &crate::config::LoggingSection) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if logging_discards_everything(logging) {
+        warnings.push(
+            "[logging] disables both the console and the file; the node will run without writing any log"
+                .to_string(),
+        );
+    }
+    // The file sink then keeps each file at the default size.
+    if let Some(size) = logging.max_file_size.as_deref().map(str::trim)
+        && !size.is_empty()
+        && crate::logging::parse_log_size(size).is_none()
+    {
+        warnings.push(format!(
+            "[logging] max_file_size = {size:?} is not a size such as \"100MB\" or \"0\" to switch it off; \
+             each log file is limited to the default of {} MB",
+            crate::logging::LogRotation::DEFAULT_MAX_BYTES / (1 << 20)
+        ));
+    }
+    warnings
+}

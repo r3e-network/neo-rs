@@ -1,11 +1,16 @@
 use super::*;
+use zeroize::Zeroizing;
+
+const MAX_REMOTE_SIGNER_RESPONSE_BYTES: usize = 1024 * 1024;
 /// HTTPS transport isolated from wallet and node RPC clients.
+#[derive(Debug)]
 pub struct MtlsRemoteSignerTransport {
     pub(super) client: Client,
     pub(super) endpoint: Url,
 }
 
 impl MtlsRemoteSignerTransport {
+    /// Builds an mTLS HTTP client transport from the remote provider configuration.
     pub fn from_config(provider: &SignerProviderSection) -> Result<Self> {
         let remote = provider
             .remote
@@ -25,15 +30,16 @@ impl MtlsRemoteSignerTransport {
                 provider.id
             )
         })?;
-        let client_key = fs::read(&remote.client_private_key_path).with_context(|| {
-            format!(
-                "failed to read remote signer client key for '{}'",
-                provider.id
-            )
-        })?;
+        let client_key =
+            Zeroizing::new(fs::read(&remote.client_private_key_path).with_context(|| {
+                format!(
+                    "failed to read remote signer client key for '{}'",
+                    provider.id
+                )
+            })?);
         let ca = Certificate::from_pem(&ca_pem)
             .context("remote signer CA is not a valid PEM certificate")?;
-        let mut identity_pem = client_cert;
+        let mut identity_pem = Zeroizing::new(client_cert);
         identity_pem.extend_from_slice(b"\n");
         identity_pem.extend_from_slice(&client_key);
         let identity = Identity::from_pem(&identity_pem)
@@ -46,6 +52,8 @@ impl MtlsRemoteSignerTransport {
             .identity(identity)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
             .build()
             .context("failed to build dedicated remote signer mTLS client")?;
         Ok(Self { client, endpoint })
@@ -55,6 +63,22 @@ impl MtlsRemoteSignerTransport {
         self.endpoint
             .join(path)
             .map_err(|error| provider_error(format!("invalid remote signer route: {error}")))
+    }
+
+    async fn read_bounded_body(
+        mut response: reqwest::Response,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if body.len().saturating_add(chunk.len()) > MAX_REMOTE_SIGNER_RESPONSE_BYTES {
+                return Err(format!(
+                    "remote signer response exceeded {} bytes",
+                    MAX_REMOTE_SIGNER_RESPONSE_BYTES
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     async fn post<T: serde::Serialize + ?Sized, R: DeserializeOwned>(
@@ -75,9 +99,10 @@ impl MtlsRemoteSignerTransport {
                 response.status()
             )));
         }
-        response
-            .json()
+        let bytes = Self::read_bounded_body(response)
             .await
+            .map_err(|error| provider_error(format!("invalid remote signer response: {error}")))?;
+        serde_json::from_slice(&bytes)
             .map_err(|error| provider_error(format!("invalid remote signer response: {error}")))
     }
 
@@ -130,9 +155,9 @@ impl MtlsRemoteSignerTransport {
                 ))
             })?;
         let status = response.status();
-        let body = response.bytes().await.map_err(|error| {
+        let body = Self::read_bounded_body(response).await.map_err(|error| {
             Self::result_unknown(format!(
-                "remote signer response body was interrupted after dispatch: {error}"
+                "remote signer response body was interrupted or too large after dispatch: {error}"
             ))
         })?;
         Self::decode_sign_response(status, &body)

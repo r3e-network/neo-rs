@@ -66,6 +66,7 @@ pub fn default_native_services() -> EngineNativeServices {
 /// `StandardWitnessHashResolver` (transaction / block / header / extensible),
 /// expressed over the protocol crate's payload types so the resolver can live
 /// in the decomposed native-contract layer without a `neo-core` dependency.
+#[derive(Debug)]
 pub struct StandardWitnessHashResolver;
 
 impl WitnessHashResolver for StandardWitnessHashResolver {
@@ -126,6 +127,7 @@ pub fn header_verifying_script_hashes(
 }
 
 /// Native-backed reads that preserve the original snapshot and error semantics.
+#[derive(Debug)]
 pub struct StandardNativeStateReader;
 
 impl NativeStateReader for StandardNativeStateReader {

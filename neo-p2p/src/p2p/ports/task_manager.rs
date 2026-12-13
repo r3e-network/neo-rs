@@ -61,6 +61,15 @@ pub trait TaskManagerPort: Send + Sync {
         block_index: Option<u32>,
     ) -> PortResult<()>;
 
+    /// Releases only `peer`'s local block task after peer-local `known_hashes`
+    /// deduplication without cancelling other peers' requests for `block_index`.
+    fn inventory_duplicate(
+        &self,
+        peer: PeerHandle,
+        hash: UInt256,
+        block_index: u32,
+    ) -> PortResult<()>;
+
     /// Records that a peer delivered a header batch.
     fn headers(&self, peer: PeerHandle) -> PortResult<()>;
 

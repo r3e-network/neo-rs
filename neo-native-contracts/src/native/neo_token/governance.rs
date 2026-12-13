@@ -10,38 +10,17 @@
 
 use super::*;
 use crate::native::helpers::{decode_bigint, encode_bigint};
-use crate::native::security_fixes::{
-    ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
-};
+use crate::native::security_fixes::{SafeArithmetic, StateValidator};
 use neo_primitives::FindOptions;
 use neo_smart_contract::iterators::StorageIterator;
+use std::sync::Arc;
 
-/// Outcome of the last GAS-per-block resolution, kept for the next block.
-struct GasPerBlockMemo {
-    /// Identity of the store the records were read from; `0` is never memoized.
-    store_token: usize,
-    /// Hash of the block whose post-persist resolved the records.
-    block_hash: neo_primitives::UInt256,
-    /// Index the scan covered (records at or below it).
-    resolved_index: u32,
-    /// Index of the record that decided the value; `0` when the default applied.
-    record_index: u32,
-    /// Value of that record; `None` when the default applied.
-    record_gas: Option<BigInt>,
-}
-
-static GAS_PER_BLOCK_MEMO: parking_lot::RwLock<Option<GasPerBlockMemo>> =
-    parking_lot::RwLock::new(None);
-
-/// Hits served from the memo, so tests can prove which path ran.
+mod fees;
 #[cfg(test)]
-pub(super) static GAS_PER_BLOCK_MEMO_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+mod tests;
 
-/// Serializes tests that assert on the process-wide memo.
 #[cfg(test)]
-pub(super) static GAS_PER_BLOCK_MEMO_TEST_LOCK: parking_lot::Mutex<()> =
-    parking_lot::Mutex::new(());
+pub(super) use fees::{GAS_PER_BLOCK_MEMO_HITS, GAS_PER_BLOCK_MEMO_TEST_LOCK};
 
 impl NeoToken {
     /// unclaimedGas invoke wrapper
@@ -126,46 +105,52 @@ impl NeoToken {
         Ok(bytes)
     }
 
-    /// getAllCandidates - returns iterator over all candidates
+    /// getAllCandidates - returns lazy live-cell iterator over all registered, unblocked candidates
     pub(super) fn get_all_candidates(&self, engine: &mut ApplicationEngine) -> CoreResult<Vec<u8>> {
         let snapshot = engine.snapshot_cache();
-        let prefix = StorageKey::create(Self::ID, Self::PREFIX_CANDIDATE);
+        let snapshot_for_filter = Arc::clone(&snapshot);
         let policy = PolicyContract::new();
-        let mut entries = Vec::new();
-
-        for (key, item) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
-            if key.id != Self::ID {
-                continue;
-            }
-            let suffix = key.suffix();
-            if suffix.first().copied() != Some(Self::PREFIX_CANDIDATE) {
-                continue;
-            }
-
-            let pk_bytes = &suffix[1..];
-            let Ok(pk) = ECPoint::from_bytes(pk_bytes) else {
-                continue;
-            };
-
-            let state = CandidateState::from_storage_item(&item).native_err()?;
-            if !state.registered {
-                continue;
-            }
-
-            let candidate_account = Contract::create_signature_contract(pk.clone()).script_hash();
-            if policy
-                .is_blocked_snapshot(snapshot.as_ref(), &candidate_account)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-
-            entries.push((key, item));
-        }
-
         let options =
             FindOptions::RemovePrefix | FindOptions::DeserializeValues | FindOptions::PickField1;
-        let iterator = StorageIterator::new(entries, 1, options);
+        let iterator = StorageIterator::new_lazy_mapped(
+            snapshot,
+            Self::ID,
+            vec![Self::PREFIX_CANDIDATE],
+            1,
+            SeekDirection::Forward,
+            options,
+            move |key, item| {
+                if key.id != Self::ID {
+                    return Ok(None);
+                }
+                let suffix = key.suffix();
+                if suffix.first().copied() != Some(Self::PREFIX_CANDIDATE) {
+                    return Ok(None);
+                }
+
+                let Ok(pk) = ECPoint::decode_compressed_with_curve(
+                    neo_cryptography::ECCurve::Secp256r1,
+                    &suffix[1..],
+                ) else {
+                    return Ok(None);
+                };
+
+                let state = CandidateState::from_storage_item(&item).map_err(|e| e.to_string())?;
+                if !state.registered {
+                    return Ok(None);
+                }
+
+                let candidate_account = Contract::create_signature_contract(pk).script_hash();
+                if policy
+                    .is_blocked_snapshot(snapshot_for_filter.as_ref(), &candidate_account)
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+
+                Ok(Some((key, item)))
+            },
+        );
         let iterator_id = engine.store_storage_iterator(iterator).native_err()?;
 
         Ok(iterator_id.to_le_bytes().to_vec())
@@ -283,7 +268,10 @@ impl NeoToken {
             }
             // Extract public key from suffix (after prefix byte)
             let pk_bytes = &suffix[1..];
-            let Ok(pk) = ECPoint::from_bytes(pk_bytes) else {
+            let Ok(pk) = ECPoint::decode_compressed_with_curve(
+                neo_cryptography::ECCurve::Secp256r1,
+                pk_bytes,
+            ) else {
                 continue;
             };
 
@@ -379,110 +367,6 @@ impl NeoToken {
         Ok(bytes)
     }
 
-    /// getGasPerBlock - returns current GAS generation rate per block
-    pub(super) fn get_gas_per_block(&self, engine: &mut ApplicationEngine) -> CoreResult<Vec<u8>> {
-        let snapshot = engine.snapshot_cache();
-        let ledger = LedgerContract::new();
-        let current_index = ledger.current_index(snapshot.as_ref()).unwrap_or(0);
-        let gas_per_block =
-            self.get_gas_per_block_internal(snapshot.as_ref(), current_index.saturating_add(1));
-        Ok(encode_bigint(&gas_per_block))
-    }
-
-    /// Internal helper to get GAS per block at specific height
-    pub(super) fn get_gas_per_block_internal<S>(&self, snapshot: &S, index: u32) -> BigInt
-    where
-        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
-    {
-        let records = self.get_sorted_gas_records(snapshot, index);
-        records
-            .first()
-            .map_or_else(|| BigInt::from(5_00000000i64), |(_, gas)| gas.clone()) // Default 5 GAS per block
-    }
-
-    /// Storage key of the GAS-per-block record written for `index`.
-    fn gas_per_block_key(index: u32) -> StorageKey {
-        StorageKey::create_with_bytes(Self::ID, Self::PREFIX_GAS_PER_BLOCK, &index.to_be_bytes())
-    }
-
-    /// GAS per block for the post-persist step of `block`; `index` is the record
-    /// index that applies to it, as passed to [`Self::get_gas_per_block_internal`].
-    ///
-    /// `setGasPerBlock` only writes the record of the persisting block, so a
-    /// chain normally resolves to the same record for many blocks. The last
-    /// resolution is kept process-wide and the reverse scan (a RocksDB iterator
-    /// per block) is skipped when the caller proves it continues that
-    /// resolution:
-    ///
-    /// * the same store, and `block` directly extends the memoized block;
-    /// * `index` is exactly one past the memoized range and no higher than the
-    ///   record `block` itself can write, so every lower record was covered by
-    ///   the memoized scan;
-    /// * no record exists at `index`, and the record that decided the memoized
-    ///   value still holds that value.
-    ///
-    /// Anything else, or a store without identity, takes the full scan.
-    pub(super) fn get_gas_per_block_for_block<S>(
-        &self,
-        snapshot: &S,
-        block: &neo_protocol::payloads::Block,
-        index: u32,
-    ) -> BigInt
-    where
-        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
-    {
-        let store_token = snapshot.store_token();
-        let mut decided = None;
-        if store_token != 0 {
-            let memo = GAS_PER_BLOCK_MEMO.read();
-            if let Some(memo) = memo.as_ref()
-                && memo.store_token == store_token
-                && memo.block_hash == *block.prev_hash()
-                && index == memo.resolved_index.wrapping_add(1)
-                && index <= block.index().saturating_add(1)
-                && snapshot.try_get(&Self::gas_per_block_key(index)).is_none()
-                && snapshot
-                    .try_get(&Self::gas_per_block_key(memo.record_index))
-                    .map(|item| item.to_bigint())
-                    == memo.record_gas
-            {
-                decided = Some((memo.record_index, memo.record_gas.clone()));
-                #[cfg(test)]
-                GAS_PER_BLOCK_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let (record_index, record_gas) = decided.unwrap_or_else(|| {
-            self.get_sorted_gas_records(snapshot, index)
-                .into_iter()
-                .next()
-                .map_or((0, None), |(index, gas)| (index, Some(gas)))
-        });
-        if store_token != 0 {
-            *GAS_PER_BLOCK_MEMO.write() = Some(GasPerBlockMemo {
-                store_token,
-                // The block hash is its header hash; hashing the header alone
-                // avoids cloning the transaction list.
-                block_hash: neo_primitives::Verifiable::hash(&block.header)
-                    .unwrap_or_else(|_| neo_primitives::UInt256::zero()),
-                resolved_index: index,
-                record_index,
-                record_gas: record_gas.clone(),
-            });
-        }
-        record_gas.unwrap_or_else(|| BigInt::from(5_00000000i64))
-    }
-
-    /// getRegisterPrice - returns current candidate registration price
-    pub(super) fn get_register_price(&self, engine: &mut ApplicationEngine) -> CoreResult<Vec<u8>> {
-        let snapshot = engine.snapshot_cache();
-        let key = StorageKey::create(Self::ID, Self::PREFIX_REGISTER_PRICE);
-        let price = snapshot.as_ref().try_get(&key).map_or_else(
-            || BigInt::from(Self::DEFAULT_REGISTER_PRICE),
-            |item| item.to_bigint(),
-        );
-        Ok(encode_bigint(&price))
-    }
-
     /// onNEP17Payment - candidate registration via GAS transfer (Echidna+).
     pub(super) fn on_nep17_payment(
         &self,
@@ -504,7 +388,14 @@ impl NeoToken {
 
         let from = Self::ft_read_account(&args[0])?;
         let amount = decode_bigint(&args[1]);
-        let pubkey = self.read_public_key(&args[2])?;
+        let pubkey_item = engine
+            .native_any_arg(2)
+            .cloned()
+            .unwrap_or_else(|| crate::native::helpers::stack_item_from_payload(&args[2]));
+        let pubkey_bytes = pubkey_item.as_bytes().map_err(|err| {
+            CoreError::native_contract(format!("Invalid candidate public key data: {err}"))
+        })?;
+        let pubkey = self.read_public_key(&pubkey_bytes)?;
 
         let snapshot = engine.snapshot_cache();
         let register_price_key = StorageKey::create(Self::ID, Self::PREFIX_REGISTER_PRICE);
@@ -672,9 +563,16 @@ impl NeoToken {
         }
 
         let account = Self::ft_read_account(&args[0])?;
-        // A Null StackItem is serialized as [0x00] (BinarySerializer type tag for Any/Null).
-        // Check for both empty and the serialized-null sentinel.
-        let vote_to = if args[1].is_empty() || args[1] == [0x00] {
+        // A Null StackItem carries bit 1 set in `NativeArgNullMask` when invoked
+        // via `CallNative`; direct Rust callers fall back to raw null sentinels.
+        let null_mask = engine
+            .get_state::<neo_smart_contract::application_engine_contract::NativeArgNullMask>()
+            .map(|mask| mask.0);
+        let vote_to_is_null = null_mask.map_or_else(
+            || args[1].is_empty() || args[1] == [0x00],
+            |mask| (mask & (1 << 1)) != 0,
+        );
+        let vote_to = if vote_to_is_null {
             None
         } else {
             Some(self.read_public_key(&args[1])?)
@@ -702,14 +600,11 @@ impl NeoToken {
         vote_to: Option<ECPoint>,
         gas_recipient: Option<UInt160>,
     ) -> CoreResult<bool> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::NeoVote)?;
-
-        let snapshot = engine.snapshot_cache();
-        let snapshot_ref = snapshot.as_ref();
         let context = engine.get_native_storage_context(&self.hash())?;
 
-        let Some(mut state_account) = self.get_account_state(snapshot_ref, account)? else {
+        let Some(mut state_account) =
+            self.get_account_state(engine.snapshot_cache().as_ref(), account)?
+        else {
             return Ok(false);
         };
 
@@ -723,19 +618,21 @@ impl NeoToken {
             engine.current_block_index(),
         )?;
 
-        let mut validator_new: Option<CandidateState> = None;
         if let Some(ref pk) = vote_to {
-            let Some(state) = self.get_candidate_state(snapshot_ref, pk)? else {
+            let snapshot = engine.snapshot_cache();
+            let Some(state) = self.get_candidate_state(snapshot.as_ref(), pk)? else {
                 return Ok(false);
             };
             if !state.registered {
                 return Ok(false);
             }
             StateValidator::validate_candidate_state(state.registered, &state.votes)?;
-            validator_new = Some(state);
         }
 
-        // Update voters count when switching between voting/non-voting.
+        // C# v3.11.2 VoteInternal order:
+        // 1. Update voters count when switching between voting and non-voting.
+        let snapshot = engine.snapshot_cache();
+        let snapshot_ref = snapshot.as_ref();
         if state_account.vote_to.is_none() ^ vote_to.is_none() {
             let voters_key = StorageKey::create(Self::ID, Self::PREFIX_VOTERS_COUNT);
             let current_voters = snapshot_ref
@@ -764,8 +661,11 @@ impl NeoToken {
             )?;
         }
 
-        let gas_distribution = self.distribute_gas(engine, account, &mut state_account)?;
+        // 2. Compute accrued GAS distribution and update account vote/candidate state.
+        let gas_reward = self.distribute_gas(engine, account, &mut state_account)?;
 
+        let snapshot = engine.snapshot_cache();
+        let snapshot_ref = snapshot.as_ref();
         let from = state_account.vote_to.clone();
 
         // In C#, candidate vote modifications use shared mutable references via
@@ -785,34 +685,34 @@ impl NeoToken {
             }
 
             // Add votes to new candidate.
-            if let Some(mut new_state) = validator_new {
+            if let Some(ref new_vote) = vote_to {
+                let mut new_state = self
+                    .get_candidate_state(snapshot_ref, new_vote)?
+                    .unwrap_or_default();
                 new_state.votes =
                     SafeArithmetic::safe_add(&new_state.votes, &state_account.balance)?;
                 StateValidator::validate_candidate_state(new_state.registered, &new_state.votes)?;
-                self.write_candidate_state(
-                    &context,
-                    engine,
-                    vote_to.as_ref().unwrap(),
-                    &new_state,
-                )?;
+                self.write_candidate_state(&context, engine, new_vote, &new_state)?;
             }
         }
 
         state_account.vote_to.clone_from(&vote_to);
 
         // C# Vote updates LastGasPerVote based on the new vote target:
-        // - Voting for a candidate: set to latest accumulated reward for that candidate
+        // - Voting for a different candidate: set to latest accumulated reward for that candidate
         // - Unvoting (null): reset to 0
-        // (DistributeGas separately updates lgpv for the OLD vote target before this.)
+        // (DistributeGas separately updates lgpv for the existing vote target before this.)
         if let Some(ref pk) = vote_to {
-            let snapshot = engine.snapshot_cache();
-            state_account.last_gas_per_vote = self.latest_gas_per_vote(snapshot.as_ref(), pk);
+            if from.as_ref() != Some(pk) {
+                state_account.last_gas_per_vote = self.latest_gas_per_vote(snapshot_ref, pk);
+            }
         } else {
             state_account.last_gas_per_vote = BigInt::zero();
         }
 
         self.write_account_state(&context, engine, account, &state_account)?;
 
+        // 3. Emit Vote notification before minting accrued GAS.
         engine
             .send_notification(
                 self.hash(),
@@ -825,88 +725,17 @@ impl NeoToken {
                     vote_to.as_ref().map_or_else(StackItem::null, |pk| {
                         StackItem::from_byte_string(pk.as_bytes().to_vec())
                     }),
-                    StackItem::from_int(state_account.balance.clone()),
+                    StackItem::from_int(state_account.balance),
                 ],
             )
             .native_err()?;
 
-        if let Some(reward) = gas_distribution {
+        // 4. Mint accrued GAS distribution last (which may invoke recipient onNEP17Payment).
+        if let Some(reward) = gas_reward {
             let recipient = gas_recipient.as_ref().unwrap_or(account);
             GasToken::new().mint(engine, recipient, &reward, true)?;
         }
 
         Ok(true)
-    }
-
-    /// setGasPerBlock - sets GAS generation rate (committee only)
-    pub(super) fn set_gas_per_block(
-        &self,
-        engine: &mut ApplicationEngine,
-        args: &[Vec<u8>],
-    ) -> CoreResult<Vec<u8>> {
-        NativeHelpers::require_committee_witness(engine, "setGasPerBlock")?;
-        let gas_per_block =
-            Self::committee_amount_arg(engine, args, "setGasPerBlock", "gasPerBlock")?;
-        if gas_per_block.is_negative() || gas_per_block > BigInt::from(10_00000000i64) {
-            return Err(CoreError::native_contract(
-                "Invalid gasPerBlock value (must be 0-10 GAS)".to_string(),
-            ));
-        }
-
-        let snapshot = engine.snapshot_cache();
-        let ledger = LedgerContract::new();
-        let fallback_index = ledger
-            .current_index(snapshot.as_ref())
-            .unwrap_or(0)
-            .saturating_add(1);
-        let index = engine
-            .persisting_block()
-            .map_or(fallback_index, |b| b.index().saturating_add(1));
-
-        let context = engine.get_native_storage_context(&self.hash())?;
-        // Create key with block index suffix
-        let mut key_data = vec![Self::PREFIX_GAS_PER_BLOCK];
-        key_data.extend_from_slice(&index.to_be_bytes());
-
-        engine.put_storage_item(&context, &key_data, &encode_bigint(&gas_per_block))?;
-        Ok(vec![])
-    }
-
-    /// setRegisterPrice - sets candidate registration price (committee only)
-    pub(super) fn set_register_price(
-        &self,
-        engine: &mut ApplicationEngine,
-        args: &[Vec<u8>],
-    ) -> CoreResult<Vec<u8>> {
-        let price = Self::committee_amount_arg(engine, args, "setRegisterPrice", "price")?;
-        if price.is_negative() || price.is_zero() {
-            return Err(CoreError::native_contract(
-                "Register price must be positive".to_string(),
-            ));
-        }
-
-        let context = engine.get_native_storage_context(&self.hash())?;
-        let key = StorageKey::create(Self::ID, Self::PREFIX_REGISTER_PRICE)
-            .suffix()
-            .to_vec();
-        engine.put_storage_item(&context, &key, &encode_bigint(&price))?;
-        Ok(vec![])
-    }
-
-    /// Checks the committee witness that the setter `method` requires and
-    /// decodes its single amount argument, named `arg` in error messages.
-    fn committee_amount_arg(
-        engine: &ApplicationEngine,
-        args: &[Vec<u8>],
-        method: &str,
-        arg: &str,
-    ) -> CoreResult<BigInt> {
-        NativeHelpers::require_committee_witness(engine, method)?;
-        if args.is_empty() {
-            return Err(CoreError::native_contract(format!(
-                "{method} expects {arg} argument"
-            )));
-        }
-        Ok(decode_bigint(&args[0]))
     }
 }

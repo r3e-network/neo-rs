@@ -9,6 +9,7 @@ use crate::payloads::{
 use neo_primitives::UInt256;
 
 /// Builder for transaction attributes.
+#[derive(Debug)]
 #[must_use]
 pub struct TransactionAttributesBuilder {
     attributes: Vec<TransactionAttribute>,

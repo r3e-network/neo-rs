@@ -65,8 +65,8 @@ struct SenderWindow {
 /// Bounded per-sender counter over tumbling windows.
 ///
 /// Every method is O(1), allocates only for a sender or hash seen for the
-/// first time, and holds at most [`MAX_TRACKED_SENDERS`] counters and
-/// [`MAX_REMEMBERED_HASHES`] hashes, so it is safe to feed from the mempool
+/// first time, and holds at most `MAX_TRACKED_SENDERS` counters and
+/// `MAX_REMEMBERED_HASHES` hashes, so it is safe to feed from the mempool
 /// lock.
 #[derive(Debug)]
 pub struct SenderBurstDetector {
@@ -102,7 +102,7 @@ impl SenderBurstDetector {
     /// finding when the sender's window just reached the threshold.
     ///
     /// A window yields at most one finding: the counter restarts when the
-    /// finding is produced. At most [`MAX_FINDINGS_PER_WINDOW`] findings are
+    /// finding is produced. At most `MAX_FINDINGS_PER_WINDOW` findings are
     /// produced across all senders inside one window; a sender past that budget
     /// is counted again from the next verdict without a finding.
     pub fn record(
@@ -155,6 +155,7 @@ impl SenderBurstDetector {
         }
         window.started_at_unix_ms = now_unix_ms;
         window.failures = 0;
+        let sample = std::mem::take(&mut window.sample);
         if self.findings_in_window >= MAX_FINDINGS_PER_WINDOW {
             return None;
         }
@@ -162,7 +163,7 @@ impl SenderBurstDetector {
         Some(SenderBurst {
             sender: sender.to_owned(),
             distinct_failures: self.threshold,
-            sample_transaction_hashes: std::mem::take(&mut window.sample),
+            sample_transaction_hashes: sample,
         })
     }
 
@@ -349,6 +350,28 @@ mod tests {
                 .record("sender-late", &hash(100), "Expired", 2_100)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn rate_limited_burst_clears_sample_hashes_for_subsequent_windows() {
+        let mut detector = SenderBurstDetector::new(1_000, 1);
+        for index in 0..MAX_FINDINGS_PER_WINDOW {
+            assert!(
+                detector
+                    .record(&format!("sender-{index}"), &hash(index), "Expired", 1_000)
+                    .is_some()
+            );
+        }
+
+        // Suppressed burst in window 1 must not retain hash(99) in `window.sample`.
+        assert_eq!(
+            detector.record("sender-suppressed", &hash(99), "Expired", 1_500),
+            None
+        );
+        let next = detector
+            .record("sender-suppressed", &hash(100), "Expired", 2_100)
+            .expect("new window allows finding");
+        assert_eq!(next.sample_transaction_hashes, vec![hash(100)]);
     }
 
     #[test]

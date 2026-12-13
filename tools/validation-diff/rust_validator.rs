@@ -2,8 +2,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use neo_cryptography::Hex;
 use neo_codec::{MemoryReader, Serializable};
+use neo_cryptography::Hex;
 use neo_json::JToken;
 use neo_ledger::verify_transaction_state_independent;
 use neo_primitives::{Verifiable, VerifyResult};
@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationResult {
+pub(crate) struct ValidationResult {
     pub valid: bool,
     pub error_type: Option<String>,
     pub error_message: Option<String>,
@@ -41,7 +41,7 @@ impl ValidationResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BlockValidationTest {
+pub(crate) struct BlockValidationTest {
     pub test_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_hex: Option<String>,
@@ -55,7 +55,7 @@ pub struct BlockValidationTest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TransactionValidationTest {
+pub(crate) struct TransactionValidationTest {
     pub test_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_hex: Option<String>,
@@ -72,18 +72,18 @@ enum Input {
     RpcJson(Value),
 }
 
-pub struct RustValidator {
+pub(crate) struct RustValidator {
     protocol_settings: ProtocolSettings,
 }
 
 impl RustValidator {
-    pub fn new(protocol_settings: ProtocolSettings) -> Self {
+    pub(crate) fn new(protocol_settings: ProtocolSettings) -> Self {
         Self { protocol_settings }
     }
 
     /// Validates a strict Neo wire block supplied as hex (optional `0x`) or Base64.
     #[cfg(test)]
-    pub fn validate_block(&self, encoded: &str) -> ValidationResult {
+    pub(crate) fn validate_block(&self, encoded: &str) -> ValidationResult {
         match decode_binary(encoded, "block") {
             Ok(bytes) => self.validate_block_bytes(&bytes),
             Err(error) => error,
@@ -92,7 +92,7 @@ impl RustValidator {
 
     /// Validates a strict Neo wire transaction supplied as hex or Base64.
     #[cfg(test)]
-    pub fn validate_transaction(&self, encoded: &str) -> ValidationResult {
+    pub(crate) fn validate_transaction(&self, encoded: &str) -> ValidationResult {
         match decode_binary(encoded, "transaction") {
             Ok(bytes) => self.validate_transaction_bytes(&bytes),
             Err(error) => error,
@@ -214,7 +214,7 @@ impl RustValidator {
     }
 
     /// Batch-validates blocks without aborting the differential run on bad vectors.
-    pub fn validate_blocks(
+    pub(crate) fn validate_blocks(
         &self,
         tests: &[BlockValidationTest],
     ) -> HashMap<String, ValidationResult> {
@@ -225,7 +225,7 @@ impl RustValidator {
     }
 
     /// Batch-validates transactions without aborting on bad vectors.
-    pub fn validate_transactions(
+    pub(crate) fn validate_transactions(
         &self,
         tests: &[TransactionValidationTest],
     ) -> HashMap<String, ValidationResult> {
@@ -287,8 +287,8 @@ fn decode_binary(encoded: &str, label: &str) -> Result<Vec<u8>, ValidationResult
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::Hex;
     use neo_codec::SerializableExtensions;
+    use neo_cryptography::Hex;
     use neo_primitives::WitnessScope;
     use neo_protocol::payloads::Signer;
     use neo_protocol::witness::Witness;

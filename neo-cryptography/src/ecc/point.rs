@@ -1,0 +1,564 @@
+use super::curve::ECCurve;
+use super::ordering::verify_signature;
+use crate::Hex;
+use crate::error::{CryptoError, CryptoResult};
+use ed25519_dalek::VerifyingKey;
+use k256::{
+    AffinePoint as K256AffinePoint,
+    elliptic_curve::CurveAffine,
+    elliptic_curve::sec1::{FromSec1Point as K256FromSec1Point, ToSec1Point as K256ToSec1Point},
+};
+use p256::AffinePoint as P256AffinePoint;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// SEC1 encoding of a secp256r1 point.
+type P256Sec1Point = p256::elliptic_curve::sec1::Sec1Point<p256::NistP256>;
+/// SEC1 encoding of a secp256k1 point.
+type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
+
+/// Upper bound on the number of distinct validated secp256r1 public keys kept in
+/// [`VALIDATED_P256_POINTS`].
+pub(super) const VALIDATED_P256_POINT_CAP: usize = 16_384;
+
+/// Compressed secp256r1 encodings that already passed the on-curve check,
+/// mapped to their 65-byte uncompressed SEC1 form.
+///
+/// Decoding or verifying a stored public key (committee candidates, voter targets,
+/// account states, witness keys) is a pure function of its bytes, so a key seen
+/// before skips both the finite-field square-root decompression and curve
+/// membership check. Only positive results are kept, and the map is cleared once
+/// it reaches [`VALIDATED_P256_POINT_CAP`] so that untrusted inputs cannot grow it
+/// without bound.
+static VALIDATED_P256_POINTS: std::sync::OnceLock<
+    parking_lot::RwLock<std::collections::HashMap<[u8; 33], [u8; 65]>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn validated_p256_points()
+-> &'static parking_lot::RwLock<std::collections::HashMap<[u8; 33], [u8; 65]>> {
+    VALIDATED_P256_POINTS.get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Represents a point on an elliptic curve.
+///
+/// This is the primary type for public keys in Neo.
+///
+/// # Security
+/// - Uses constant-time comparison to prevent timing side-channel attacks.
+/// - Key material is automatically zeroized when the point is dropped.
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+pub struct ECPoint {
+    /// The curve this point belongs to.
+    #[zeroize(skip)]
+    pub(super) curve: ECCurve,
+    /// Compressed representation of the point (33 bytes for secp256r1/k1, 32 for Ed25519).
+    /// This field is zeroized on drop to prevent memory disclosure.
+    pub(super) data: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ECPoint {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawECPoint {
+            curve: ECCurve,
+            data: Vec<u8>,
+        }
+
+        let raw = RawECPoint::deserialize(deserializer)?;
+        let infinity = Self::infinity(raw.curve);
+        if raw.data == infinity.data
+            || (matches!(raw.curve, ECCurve::Secp256r1 | ECCurve::Secp256k1)
+                && raw.data.as_slice() == [0x00])
+        {
+            return Ok(infinity);
+        }
+        Self::from_bytes_with_curve(raw.curve, &raw.data).map_err(serde::de::Error::custom)
+    }
+}
+
+// Implement constant-time equality comparison to prevent timing attacks.
+// This is critical for cryptographic operations where timing differences
+// could leak information about secret keys.
+impl ConstantTimeEq for ECPoint {
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        // First check curve equality (not secret, can be variable-time)
+        if self.curve != other.curve {
+            return subtle::Choice::from(0);
+        }
+        // Constant-time comparison of the key data
+        self.data.ct_eq(&other.data)
+    }
+}
+
+impl PartialEq for ECPoint {
+    fn eq(&self, other: &Self) -> bool {
+        // Use constant-time comparison to prevent timing attacks
+        self.ct_eq(other).into()
+    }
+}
+
+impl Eq for ECPoint {}
+
+// Hash/ordering are defined over the public compressed point bytes to mirror the
+// C# implementation (which uses bytewise comparisons). These operations are
+// variable-time but only ever apply to public key material, so they do not leak
+// secrets. Equality checks for sensitive contexts must use `ct_eq` / `PartialEq`.
+impl Hash for ECPoint {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Hash is not timing-sensitive, use normal operations
+        self.curve.hash(state);
+        self.data.hash(state);
+    }
+}
+
+impl fmt::Debug for ECPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ECPoint({:?}, {})", self.curve, Hex::encode(&self.data))
+    }
+}
+
+neo_primitives::impl_display_hex!(ECPoint, data);
+
+impl ECPoint {
+    /// Creates a new `ECPoint` from bytes with full on-curve validation.
+    ///
+    /// The input may be compressed (33 bytes for secp256r1/k1) or uncompressed (65 bytes).
+    /// Points are stored internally in compressed form for consistency.
+    pub fn new(curve: ECCurve, data: Vec<u8>) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(curve, &data)
+    }
+
+    /// Parses a public key from bytes with explicit curve selection.
+    ///
+    /// Accepts compressed (33 bytes) or uncompressed (65 bytes) SEC1 encodings for
+    /// secp256r1/k1, and 32-byte encodings for Ed25519. Points are validated to be on
+    /// the specified curve and normalized to compressed form.
+    pub fn from_bytes_with_curve(curve: ECCurve, data: &[u8]) -> CryptoResult<Self> {
+        match curve {
+            ECCurve::Secp256r1 => {
+                if let Some(point) = Self::validated_p256_point(data) {
+                    return Ok(point);
+                }
+                let affine = Self::parse_p256_point(data)?;
+                let compressed = affine.to_sec1_point(true);
+                let uncompressed = affine.to_sec1_point(false);
+                if let (Ok(comp_arr), Ok(uncomp_arr)) = (
+                    <[u8; 33]>::try_from(compressed.as_bytes()),
+                    <[u8; 65]>::try_from(uncompressed.as_bytes()),
+                ) {
+                    Self::remember_validated_p256_pair(comp_arr, uncomp_arr);
+                }
+                Self::new_unchecked(curve, compressed.as_bytes().to_vec())
+            }
+            ECCurve::Secp256k1 => {
+                let affine = Self::parse_k256_point(data)?;
+                let compressed = affine.to_sec1_point(true);
+                Self::new_unchecked(curve, compressed.as_bytes().to_vec())
+            }
+            ECCurve::Ed25519 => {
+                let bytes: [u8; 32] = data
+                    .try_into()
+                    .map_err(|_| CryptoError::invalid_point("Invalid Ed25519 point length"))?;
+
+                // VerifyingKey::from_bytes validates that the point is on the curve
+                VerifyingKey::from_bytes(&bytes).map_err(|e| {
+                    CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}"))
+                })?;
+                Self::new_unchecked(curve, bytes.to_vec())
+            }
+        }
+    }
+
+    /// Parses a public key from bytes, inferring the curve where possible.
+    ///
+    /// - 32 bytes: Ed25519
+    /// - 33 or 65 bytes: tries secp256r1 first, then secp256k1
+    ///
+    /// # Warning
+    ///
+    /// The secp256k1 fallback in this function is **not** appropriate for Neo N3
+    /// consensus or transaction-validation paths, which use secp256r1
+    /// exclusively.  In those paths, always call
+    /// [`decode_compressed_with_curve(ECCurve::Secp256r1, data)`] directly so
+    /// that an unexpected secp256k1 key is rejected rather than silently
+    /// accepted.
+    pub fn from_bytes(data: &[u8]) -> CryptoResult<Self> {
+        match data.len() {
+            32 => Self::from_bytes_with_curve(ECCurve::Ed25519, data),
+            33 | 65 => Self::from_bytes_with_curve(ECCurve::Secp256r1, data)
+                .or_else(|_| Self::from_bytes_with_curve(ECCurve::Secp256k1, data)),
+            _ => Err(CryptoError::invalid_point(format!(
+                "Invalid point length: {}",
+                data.len()
+            ))),
+        }
+    }
+
+    /// Creates a new `ECPoint` without on-curve validation.
+    ///
+    /// # Safety
+    /// This method skips curve validation and should only be used when the point
+    /// is known to be valid (e.g., from trusted internal sources or after prior validation).
+    ///
+    /// # Warning
+    /// Using this with untrusted input can lead to invalid-curve attacks.
+    pub fn new_unchecked(curve: ECCurve, data: Vec<u8>) -> CryptoResult<Self> {
+        let expected_size = curve.compressed_size();
+        if data.len() != expected_size {
+            return Err(CryptoError::invalid_point(format!(
+                "Invalid point size: expected {expected_size}, got {}",
+                data.len()
+            )));
+        }
+
+        // Validate prefix for secp256r1/k1
+        if matches!(curve, ECCurve::Secp256r1 | ECCurve::Secp256k1)
+            && data[0] != 0x02
+            && data[0] != 0x03
+        {
+            return Err(CryptoError::invalid_point(
+                "Invalid compressed point prefix (expected 0x02 or 0x03)".to_string(),
+            ));
+        }
+
+        Ok(Self { curve, data })
+    }
+
+    /// Creates an `ECPoint` from bytes with explicit curve specification.
+    pub fn decode_compressed_with_curve(curve: ECCurve, data: &[u8]) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(curve, data)
+    }
+
+    /// Creates an `ECPoint` from bytes, inferring the curve from data length.
+    ///
+    /// # Deprecated
+    /// Use `decode_compressed_with_curve` for explicit curve specification.
+    #[deprecated(
+        since = "0.7.1",
+        note = "Use decode_compressed_with_curve() with explicit curve to avoid curve confusion"
+    )]
+    pub fn decode_compressed(data: &[u8]) -> CryptoResult<Self> {
+        Self::from_bytes(data)
+    }
+
+    /// Decodes a secp256r1 (P-256) point (compressed or uncompressed).
+    pub fn decode_secp256r1(data: &[u8]) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(ECCurve::Secp256r1, data)
+    }
+
+    /// Decodes a secp256k1 point (compressed or uncompressed).
+    pub fn decode_secp256k1(data: &[u8]) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(ECCurve::Secp256k1, data)
+    }
+
+    /// Decodes an Ed25519 public key.
+    pub fn decode_ed25519(data: &[u8]) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(ECCurve::Ed25519, data)
+    }
+
+    /// Returns the compressed representation of this point.
+    pub fn encode_compressed(&self) -> CryptoResult<Vec<u8>> {
+        Ok(self.data.clone())
+    }
+
+    /// Returns the curve this point belongs to.
+    #[must_use]
+    pub const fn curve(&self) -> ECCurve {
+        self.curve
+    }
+
+    /// Returns the raw bytes of this point.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Backward-compatible alias returning the compressed bytes as an owned `Vec<u8>`.
+    ///
+    /// Neo's Rust codebase historically used an `ECPoint` wrapper that exposed `to_bytes()`.
+    /// The canonical representation in this crate is always compressed (except the internal
+    /// infinity representation), so this returns the stored bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+
+    /// Backward-compatible alias returning the encoded bytes as an owned `Vec<u8>`.
+    #[must_use]
+    pub fn encoded(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+
+    /// Backward-compatible helper mirroring the legacy `is_compressed()` API.
+    ///
+    /// Note: this crate stores points in compressed form for secp256r1/k1 and as raw 32-byte
+    /// keys for Ed25519.
+    #[must_use]
+    pub fn is_compressed(&self) -> bool {
+        match self.curve {
+            ECCurve::Secp256r1 | ECCurve::Secp256k1 => {
+                self.data.len() == 33 && matches!(self.data.first(), Some(0x02 | 0x03))
+            }
+            ECCurve::Ed25519 => self.data.len() == 32,
+        }
+    }
+
+    /// Backward-compatible helper mirroring the legacy `is_valid()` API.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.is_on_curve()
+    }
+
+    /// Backward-compatible decoding helper mirroring `ECPoint::decode(data, curve)`.
+    pub fn decode(data: &[u8], curve: ECCurve) -> CryptoResult<Self> {
+        Self::from_bytes_with_curve(curve, data)
+    }
+
+    /// Backward-compatible encoding helper mirroring `ECPoint::encode_point(compressed)`.
+    ///
+    /// - For secp256r1/k1, returns SEC1 compressed (33 bytes) or uncompressed (65 bytes).
+    /// - For Ed25519, returns the 32-byte public key regardless of `compressed`.
+    pub fn encode_point(&self, compressed: bool) -> CryptoResult<Vec<u8>> {
+        if self.is_infinity() {
+            return Ok(self.data.clone());
+        }
+        if compressed {
+            return self.encode_compressed();
+        }
+
+        match self.curve {
+            ECCurve::Secp256r1 => {
+                let affine = Self::parse_p256_point(&self.data)?;
+                Ok(affine.to_sec1_point(false).as_bytes().to_vec())
+            }
+            ECCurve::Secp256k1 => {
+                let affine = Self::parse_k256_point(&self.data)?;
+                Ok(affine.to_sec1_point(false).as_bytes().to_vec())
+            }
+            ECCurve::Ed25519 => Ok(self.data.clone()),
+        }
+    }
+
+    /// Returns the infinity point (identity element) for the given curve.
+    ///
+    /// # Note
+    /// The infinity point is represented using SEC1 encoding:
+    /// - For secp256r1/secp256k1: single byte 0x00
+    /// - For Ed25519: 32 zero bytes (Ed25519 identity point)
+    ///
+    /// This is a special internal representation and should not be serialized
+    /// as a regular public key.
+    #[must_use]
+    pub fn infinity(curve: ECCurve) -> Self {
+        let data = match curve {
+            // SEC1 encoding for point at infinity is a single 0x00 byte
+            ECCurve::Secp256r1 | ECCurve::Secp256k1 => vec![0x00],
+            // Ed25519 identity point (all zeros)
+            ECCurve::Ed25519 => vec![0u8; 32],
+        };
+        Self { curve, data }
+    }
+
+    /// Checks if this point is the infinity point (identity element).
+    ///
+    /// # Returns
+    /// `true` if this is the point at infinity, `false` otherwise.
+    #[must_use]
+    pub fn is_infinity(&self) -> bool {
+        match self.curve {
+            ECCurve::Secp256r1 | ECCurve::Secp256k1 => {
+                // SEC1 infinity is single 0x00 byte, or all zeros (legacy check)
+                !self.data.is_empty()
+                    && ((self.data.len() == 1 && self.data[0] == 0x00)
+                        || self.data.iter().all(|&b| b == 0))
+            }
+            ECCurve::Ed25519 => {
+                // Ed25519 identity is all zeros
+                !self.data.is_empty() && self.data.iter().all(|&b| b == 0)
+            }
+        }
+    }
+
+    /// Returns true if the point is on the declared curve.
+    #[must_use]
+    pub fn is_on_curve(&self) -> bool {
+        Self::validate_on_curve(self.curve, &self.data).is_ok()
+    }
+
+    /// Verifies a signature using this public key.
+    ///
+    /// For secp256r1/secp256k1, the message should be the message bytes (it will be hashed
+    /// with SHA-256 by the underlying ECDSA implementation). For Ed25519, the message is
+    /// verified directly.
+    pub fn verify_signature(&self, message: &[u8], signature: &[u8]) -> CryptoResult<bool> {
+        verify_signature(self.curve, self.as_bytes(), message, signature)
+    }
+
+    /// Validates that the given point data represents a valid point on the specified curve.
+    ///
+    /// # Security
+    /// This is critical for preventing invalid-curve attacks where an attacker provides
+    /// a point that is not on the expected curve, potentially leaking private key bits.
+    fn validate_on_curve(curve: ECCurve, data: &[u8]) -> CryptoResult<()> {
+        match curve {
+            ECCurve::Secp256r1 => {
+                Self::parse_p256_point(data)?;
+                Ok(())
+            }
+            ECCurve::Secp256k1 => {
+                Self::parse_k256_point(data)?;
+                Ok(())
+            }
+            ECCurve::Ed25519 => {
+                let bytes: [u8; 32] = data.try_into().map_err(|_| {
+                    CryptoError::invalid_point("Invalid Ed25519 point length".to_string())
+                })?;
+
+                VerifyingKey::from_bytes(&bytes).map_err(|e| {
+                    CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}"))
+                })?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the point for a compressed secp256r1 encoding that already passed
+    /// the on-curve check, or `None` when `data` has to be validated.
+    fn validated_p256_point(data: &[u8]) -> Option<Self> {
+        let compressed: &[u8; 33] = data.try_into().ok()?;
+        if !validated_p256_points().read().contains_key(compressed) {
+            return None;
+        }
+        Self::new_unchecked(ECCurve::Secp256r1, data.to_vec()).ok()
+    }
+
+    /// Records a validated `(compressed, uncompressed)` secp256r1 key pair.
+    pub(super) fn remember_validated_p256_pair(compressed: [u8; 33], uncompressed: [u8; 65]) {
+        let mut validated = validated_p256_points().write();
+        if validated.len() >= VALIDATED_P256_POINT_CAP {
+            validated.clear();
+        }
+        validated.insert(compressed, uncompressed);
+    }
+
+    pub(super) fn parse_p256_point(data: &[u8]) -> CryptoResult<P256AffinePoint> {
+        if !is_supported_sec1_point(data) {
+            return Err(CryptoError::invalid_point(format!(
+                "Invalid secp256r1 SEC1 point encoding (expected 33-byte 0x02/0x03 or 65-byte 0x04, got {} bytes)",
+                data.len()
+            )));
+        }
+
+        let encoded_point = P256Sec1Point::from_bytes(data).map_err(|e| {
+            CryptoError::invalid_point(format!("Invalid secp256r1 point encoding: {e}"))
+        })?;
+
+        let affine_point: Option<P256AffinePoint> =
+            P256AffinePoint::from_sec1_point(&encoded_point).into();
+
+        let Some(point) = affine_point else {
+            return Err(CryptoError::invalid_point(
+                "Point is not on the secp256r1 curve".to_string(),
+            ));
+        };
+
+        if bool::from(point.is_identity()) {
+            return Err(CryptoError::invalid_point(
+                "Point at infinity is not a valid secp256r1 public key".to_string(),
+            ));
+        }
+
+        Ok(point)
+    }
+
+    pub(super) fn parse_k256_point(data: &[u8]) -> CryptoResult<K256AffinePoint> {
+        if !is_supported_sec1_point(data) {
+            return Err(CryptoError::invalid_point(format!(
+                "Invalid secp256k1 SEC1 point encoding (expected 33-byte 0x02/0x03 or 65-byte 0x04, got {} bytes)",
+                data.len()
+            )));
+        }
+
+        let encoded_point = K256Sec1Point::from_bytes(data).map_err(|e| {
+            CryptoError::invalid_point(format!("Invalid secp256k1 point encoding: {e}"))
+        })?;
+
+        let affine_point: Option<K256AffinePoint> =
+            K256AffinePoint::from_sec1_point(&encoded_point).into();
+
+        let Some(point) = affine_point else {
+            return Err(CryptoError::invalid_point(
+                "Point is not on the secp256k1 curve".to_string(),
+            ));
+        };
+
+        if bool::from(point.is_identity()) {
+            return Err(CryptoError::invalid_point(
+                "Point at infinity is not a valid secp256k1 public key".to_string(),
+            ));
+        }
+
+        Ok(point)
+    }
+}
+
+/// Returns true when `data` uses the only SEC1 point encodings accepted by C# `ECPoint.DecodePoint`:
+/// 33-byte compressed (`0x02`/`0x03`) or 65-byte uncompressed (`0x04`), rejecting `0x05` (`Tag::Compact`)
+/// and `0x06`/`0x07` hybrid forms.
+#[inline]
+pub(crate) fn is_supported_sec1_point(data: &[u8]) -> bool {
+    matches!(
+        (data.len(), data.first().copied()),
+        (33, Some(0x02 | 0x03)) | (65, Some(0x04))
+    )
+}
+
+/// Resolves a SEC1 secp256r1 public key (33-byte compressed or 65-byte uncompressed)
+/// into its validated 65-byte uncompressed encoding, reusing the bounded cache of
+/// already-verified points to skip redundant finite-field square-root decompression.
+pub(crate) fn cached_or_decompress_p256_uncompressed(data: &[u8]) -> CryptoResult<[u8; 65]> {
+    if let Ok(compressed) = <[u8; 33]>::try_from(data) {
+        if let Some(uncompressed) = validated_p256_points().read().get(&compressed).copied() {
+            return Ok(uncompressed);
+        }
+        let affine = ECPoint::parse_p256_point(data)
+            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
+        let uncompressed: [u8; 65] = affine
+            .to_sec1_point(false)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| CryptoError::invalid_key("Invalid uncompressed secp256r1 point"))?;
+        ECPoint::remember_validated_p256_pair(compressed, uncompressed);
+        return Ok(uncompressed);
+    }
+
+    if data.len() == ECCurve::Secp256r1.uncompressed_size() {
+        let affine = ECPoint::parse_p256_point(data)
+            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
+        let compressed: [u8; 33] = affine
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| CryptoError::invalid_key("Invalid compressed secp256r1 point"))?;
+        let uncompressed: [u8; 65] = affine
+            .to_sec1_point(false)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| CryptoError::invalid_key("Invalid uncompressed secp256r1 point"))?;
+        ECPoint::remember_validated_p256_pair(compressed, uncompressed);
+        return Ok(uncompressed);
+    }
+
+    Err(CryptoError::invalid_key(format!(
+        "Invalid secp256r1 public key length: expected {} or {}, got {}",
+        ECCurve::Secp256r1.compressed_size(),
+        ECCurve::Secp256r1.uncompressed_size(),
+        data.len()
+    )))
+}

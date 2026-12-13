@@ -10,13 +10,15 @@
 // modifications are permitted.
 
 use super::models::RpcTransaction;
+use crate::contract_script::emit_contract_call;
 use crate::{Nep17Api, RpcClient, RpcError, RpcUtility};
 use neo_cryptography::ECPoint;
 use neo_native_contracts::native::{GasToken, NativeContract, NeoToken};
 use neo_primitives::BigDecimal;
-use neo_primitives::UInt160;
+use neo_primitives::{CallFlags, UInt160};
 use neo_protocol::payloads::Transaction;
 use neo_smart_contract::contract::Contract;
+use neo_vm::ScriptBuilder;
 use neo_wallets::KeyPair;
 use neo_wallets::helper::Helper as WalletHelper;
 use num_bigint::BigInt;
@@ -25,6 +27,7 @@ use std::sync::Arc;
 
 /// Wallet Common APIs
 /// Matches C# `WalletAPI`
+#[derive(Debug)]
 pub struct WalletApi {
     /// The RPC client instance
     rpc_client: Arc<RpcClient>,
@@ -57,18 +60,14 @@ impl WalletApi {
         let script_hash = neo_hash();
         let block_count = self.rpc_client.get_block_count().await?;
 
-        let result = self
-            .nep17_api
-            .contract_client()
-            .test_invoke(
-                &script_hash,
-                "unclaimedGas",
-                vec![
-                    serde_json::json!(account.to_string()),
-                    serde_json::json!(block_count - 1),
-                ],
-            )
-            .await?;
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_int(i64::from(block_count));
+        sb.emit_push(&account.to_array());
+        sb.emit_push_int(2);
+        sb.emit_pack();
+        emit_contract_call(&mut sb, &script_hash, "unclaimedGas", CallFlags::ALL)?;
+        let result = self.rpc_client.invoke_script(&sb.to_array()).await?;
+        crate::nep17_api::ensure_halt_result(&result, "unclaimedGas")?;
 
         let stack_item = result.stack.first().ok_or("No result returned")?;
 

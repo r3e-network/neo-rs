@@ -27,6 +27,7 @@ hyper-util = { workspace = true }
 tower-service = { workspace = true }
 # Request bodies arrive as `bytes::Bytes`.
 bytes = { workspace = true }
+futures = { workspace = true }
 # Only `sync` is required: the console shares the caller's tokio runtime.
 tokio = { workspace = true, features = ["sync"] }
 

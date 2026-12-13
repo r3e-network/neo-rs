@@ -1,3 +1,5 @@
+//! Edge-case regression tests for the Neo JSON parser and serializer.
+
 use neo_json::{JToken, JsonError, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER};
 
 #[test]
@@ -11,13 +13,56 @@ fn duplicate_properties_and_trailing_content_are_rejected() {
 
 #[test]
 fn nesting_limit_is_enforced_at_the_exact_boundary() {
+    // C# Utf8JsonReader: MaxDepth = 0 defaults to 64; MaxDepth = k allows k container levels,
+    // and scalars do not consume an extra container depth level.
+    assert!(JToken::parse("0", 0).is_ok());
     assert!(JToken::parse("0", 1).is_ok());
-    assert!(JToken::parse("0", 0).is_err());
-    assert!(JToken::parse("[0]", 2).is_ok());
-    let error = JToken::parse("[0]", 1).unwrap_err();
+    assert!(JToken::parse("[0]", 1).is_ok());
+    let error = JToken::parse("[[0]]", 1).unwrap_err();
     assert!(error.to_string().contains("Exceeded max depth"));
-    assert!(JToken::parse("[[0]]", 3).is_ok());
-    assert!(JToken::parse("[[0]]", 2).is_err());
+    assert!(JToken::parse("[[0]]", 2).is_ok());
+    assert!(JToken::parse("[[[0]]]", 2).is_err());
+}
+
+#[test]
+fn csharp_utf8_json_writer_escaping_numbers_and_comments_parity() {
+    let parsed = JToken::parse(
+        "/* header */\n{\"a\":\"\\\"<&>'+`\\u0080😀\"}\n// tail\n",
+        16,
+    )
+    .expect("comments skipped");
+    assert_eq!(
+        parsed.to_string_formatted(false).unwrap(),
+        r#"{"a":"\u0022\u003C\u0026\u003E\u0027\u002B\u0060\u0080\uD83D\uDE00"}"#
+    );
+    assert_eq!(
+        JToken::Number(-0.0).to_string_formatted(false).unwrap(),
+        "-0"
+    );
+    assert_eq!(
+        JToken::Number(1e16).to_string_formatted(false).unwrap(),
+        "10000000000000000"
+    );
+    assert_eq!(
+        JToken::Number(1e17).to_string_formatted(false).unwrap(),
+        "1E+17"
+    );
+    assert_eq!(
+        JToken::Number(1e-4).to_string_formatted(false).unwrap(),
+        "0.0001"
+    );
+    assert_eq!(
+        JToken::Number(1e-5).to_string_formatted(false).unwrap(),
+        "1E-05"
+    );
+    assert_eq!(
+        JToken::Number(-9.05e28).to_string_formatted(false).unwrap(),
+        "-9.05E+28"
+    );
+    assert_eq!(
+        String::from_utf8(parsed.json_path_to_bytes_bounded("$.a", 1024).unwrap()).unwrap(),
+        r#"["\u0022\u003C\u0026\u003E\u0027\u002B\u0060\u0080\uD83D\uDE00"]"#
+    );
 }
 
 #[test]
@@ -118,4 +163,44 @@ fn empty_json_path_returns_the_original_token() {
     let result = token.json_path("").expect("identity path");
     assert_eq!(result.len(), 1);
     assert_eq!(result.get(0), Some(&token));
+}
+
+#[test]
+fn csharp_comment_crlf_boolean_number_depth_and_display_parity() {
+    use neo_json::{JArray, JObject};
+
+    // 1. Line comment ends at '\r' in CRLF inputs.
+    let parsed = JToken::parse("// line comment\r{\"ok\":true}", 16).expect("CR terminates //");
+    assert_eq!(
+        parsed.get_property("ok").unwrap(),
+        Some(&JToken::Boolean(true))
+    );
+
+    // 2. Empty containers are truthy in C# JToken.AsBoolean().
+    assert!(JToken::Array(JArray::new()).as_boolean());
+    assert!(JToken::Object(JObject::new()).as_boolean());
+    assert!(!JToken::Null.as_boolean());
+
+    // 3. String AsNumber() matches C# JString.AsNumber() ("" -> 0.0, whitespace trimmed).
+    assert_eq!(JToken::String(String::new()).as_number(), Some(0.0));
+    assert_eq!(
+        JToken::String("  42.5 \r\n".to_string()).as_number(),
+        Some(42.5)
+    );
+    assert_eq!(JToken::String("   ".to_string()).as_number(), None);
+
+    // 4. Depth > 128 succeeds when explicit max_nest allows it.
+    let depth = 150;
+    let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    assert!(JToken::parse(&deep, depth).is_ok());
+
+    // 5. Display on JToken / JObject / JArray uses C# escaping and non-finite JNumber formatting.
+    let mut obj = JObject::new();
+    obj.insert("a+b".to_string(), JToken::String("x+y".to_string()));
+    assert_eq!(obj.to_string(), r#"{"a\u002Bb":"x\u002By"}"#);
+    let arr = JArray::from_vec(vec![Some(JToken::String("1<2".to_string()))]);
+    assert_eq!(arr.to_string(), r#"["1\u003C2"]"#);
+    assert_eq!(JToken::Number(f64::NAN).to_string(), "NaN");
+    assert_eq!(JToken::Number(f64::INFINITY).to_string(), "Infinity");
+    assert_eq!(JToken::Number(f64::NEG_INFINITY).to_string(), "-Infinity");
 }

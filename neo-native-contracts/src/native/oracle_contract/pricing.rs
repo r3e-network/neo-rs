@@ -10,7 +10,8 @@ use super::OracleContract;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};
 use neo_storage::StorageItem;
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 
 impl OracleContract {
     pub(super) fn set_price(
@@ -24,11 +25,13 @@ impl OracleContract {
             ));
         }
 
-        // Neo stores the price as a BigInteger; keep full precision instead of
-        // narrowing to i64 (which would reject or truncate valid prices).
-        let price = BigInt::from_signed_bytes_le(&args[0]);
+        // C# OracleContract.SetPrice takes `long price` (Int64) and rejects values outside i64.
+        let price_bigint = BigInt::from_signed_bytes_le(&args[0]);
+        let price = price_bigint
+            .to_i64()
+            .ok_or_else(|| Error::invalid_operation("Price must fit in Int64".to_string()))?;
 
-        if price.sign() != Sign::Plus {
+        if price <= 0 {
             return Err(Error::invalid_operation(
                 "Price must be positive".to_string(),
             ));
@@ -48,7 +51,7 @@ impl OracleContract {
         self.put_item(
             snapshot,
             self.price_key(),
-            StorageItem::from_bytes(price.to_signed_bytes_le()),
+            StorageItem::from_bytes(BigInt::from(price).to_signed_bytes_le()),
         );
 
         Ok(Vec::new())

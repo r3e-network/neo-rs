@@ -11,6 +11,7 @@ use neo_protocol::payloads::Transaction;
 
 /// namespace Neo.Ledger -> public sealed class TransactionRemovedEventArgs
 /// Represents the event data of MemoryPool.TransactionRemoved.
+#[derive(Debug)]
 pub struct TransactionRemovedEventArgs {
     /// The Transactions that is being removed.
     /// public IReadOnlyCollection\<Transaction> Transactions { get; init; }

@@ -35,8 +35,12 @@ fn committee_public_key_from_stack_value(value: &StackValue) -> Result<ECPoint, 
     let (StackValue::ByteString(bytes) | StackValue::Buffer(bytes)) = value else {
         return Err("committee entry public key must be byte array".to_string());
     };
+    if bytes.len() != 33 {
+        return Err("invalid committee public key: expected 33 bytes".to_string());
+    }
 
-    ECPoint::from_bytes(bytes).map_err(|e| format!("invalid committee public key: {e}"))
+    ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, bytes)
+        .map_err(|e| format!("invalid committee public key: {e}"))
 }
 
 impl NeoToken {
@@ -322,7 +326,10 @@ impl NeoToken {
             }
 
             if has_blocked_accounts {
-                let Ok(pk) = ECPoint::from_bytes(pk_bytes) else {
+                let Ok(pk) = ECPoint::decode_compressed_with_curve(
+                    neo_cryptography::ECCurve::Secp256r1,
+                    pk_bytes,
+                ) else {
                     continue;
                 };
                 let account = Contract::create_signature_contract(pk).script_hash();

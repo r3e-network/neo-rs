@@ -54,7 +54,8 @@ fn test_number_string_parses_as_number() {
 #[test]
 fn test_non_numeric_string_is_not_a_number() {
     assert_eq!(JToken::String("abc".to_string()).as_number(), None);
-    assert_eq!(JToken::String(String::new()).as_number(), None);
+    // C# JString.AsNumber(): empty string converts to 0.
+    assert_eq!(JToken::String(String::new()).as_number(), Some(0.0));
 }
 
 #[test]

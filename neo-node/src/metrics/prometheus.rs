@@ -2,6 +2,7 @@ use std::fmt::Display;
 use std::fmt::Write as _;
 
 use neo_system::ExecutionMode;
+use prometheus::Encoder as _;
 
 use super::acceleration::{AccelerationSnapshot, acceleration_snapshot};
 use super::enums::{
@@ -11,7 +12,7 @@ use super::telemetry;
 
 impl AccelerationSnapshot {
     /// Renders the acceleration families as Prometheus exposition text.
-    pub fn export_prometheus(&self) -> String {
+    pub(crate) fn export_prometheus(&self) -> String {
         let mut out = String::with_capacity(4 * 1024);
         self.write_prometheus(&mut out);
         out
@@ -497,8 +498,23 @@ fn nanos_to_seconds(nanos: u64) -> f64 {
 }
 
 /// Gathers Prometheus metrics
-pub fn gather_prometheus() -> Vec<u8> {
+pub(crate) fn gather_prometheus() -> Vec<u8> {
+    neo_rpc::server::RpcServer::ensure_prometheus_metrics_registered();
     let mut text = telemetry().export_prometheus();
     text.push_str(&acceleration_snapshot().export_prometheus());
+    let families = prometheus::gather();
+    if !families.is_empty() {
+        let mut encoded = Vec::new();
+        if prometheus::TextEncoder::new()
+            .encode(&families, &mut encoded)
+            .is_ok()
+            && let Ok(extra) = String::from_utf8(encoded)
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&extra);
+        }
+    }
     text.into_bytes()
 }

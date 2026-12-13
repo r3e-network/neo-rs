@@ -1,3 +1,5 @@
+//! Integration tests for `WitnessConditionType` logical operations.
+
 use neo_primitives::WitnessConditionType;
 
 #[test]

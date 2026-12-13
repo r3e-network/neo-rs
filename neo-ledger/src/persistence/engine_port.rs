@@ -58,6 +58,7 @@ pub type NativeCacheHandle = Arc<Mutex<NativeContractsCache>>;
 /// The scheduler adapter keeps any richer observation record (for example the
 /// `neo-system` `ApplicationExecuted` payload) on its own side; this struct stays
 /// ledger-neutral.
+#[derive(Debug)]
 pub struct SpeculativeExecution {
     /// The receipt the serial path would have projected for this transaction.
     pub receipt: ExecutionReceipt,
@@ -121,6 +122,14 @@ pub trait ApplicationEnginePort: Send {
     /// (step 10).
     fn take_transaction_states(&mut self) -> LedgerTransactionStates;
 
+    /// Returns whether `HF_Huyao` is active for the persisting block (step 10).
+    ///
+    /// Starting from `HF_Huyao`, C# `Blockchain.Persist` immediately persists each
+    /// transaction's executed `VMState` on the outer block snapshot even on `FAULT`.
+    fn is_huyao_enabled(&self) -> bool {
+        false
+    }
+
     /// GAS/fee consumed by the execution (step 10b evidence staging).
     fn fee_consumed(&self) -> i64;
 
@@ -145,6 +154,15 @@ pub trait ApplicationEnginePort: Send {
     /// the transaction observed. The default is a no-op: the canonical serial loop never
     /// asks for a read-write set and therefore never pays for one.
     fn enable_rw_set_tracking_at_generation(&mut self, _generation: u64) {}
+
+    /// Enables conflict-only read-write set recording without per-key version maps.
+    fn enable_rw_set_tracking_conflict_only(&mut self, generation: u64) {
+        self.enable_rw_set_tracking_at_generation(generation);
+    }
+
+    /// Records constructor-time `PolicyContract` reads when RW-set tracking is
+    /// enabled after [`ApplicationEnginePort`] construction.
+    fn record_policy_init_reads(&self) {}
 
     /// Captures the run as a [`SpeculativeExecution`] without publishing it.
     ///

@@ -26,16 +26,24 @@ fn service_dir(tag: &str) -> (tempfile::TempDir, SignerServerConfig) {
 }
 
 fn request(request_id: &str, purpose: SignPurpose) -> RemoteSignRequest {
+    let payload = if purpose == SignPurpose::Consensus {
+        SignPayload::Canonical {
+            encoding: "neo-consensus/v1/commit".to_string(),
+            bytes: vec![0, 0, 0, 1, 0, 7],
+        }
+    } else {
+        SignPayload::Digest {
+            algorithm: DigestAlgorithm::Sha256,
+            digest: [7; 32],
+        }
+    };
     RemoteSignRequest {
         schema_version: REMOTE_SIGNER_PROTOCOL_VERSION,
         request_id: request_id.to_string(),
         key_ref: KeyRef::new("remote", "validator-1", 2),
         network: 860_833_102,
         purpose,
-        payload: SignPayload::Digest {
-            algorithm: DigestAlgorithm::Sha256,
-            digest: [7; 32],
-        },
+        payload,
         request_digest: [9; 32],
         policy_version: "policy-v1".to_string(),
         attestation_session_id: None,
@@ -329,6 +337,55 @@ async fn sessions_are_bound_to_the_identity_that_attested() {
             assert!(reason.contains("session"), "unexpected reason: {reason}");
         }
         _ => panic!("another identity must not be able to use the session"),
+    }
+    assert_eq!(service.signatures_issued(), 0);
+}
+
+#[tokio::test]
+async fn consensus_requests_without_valid_slot_are_permanently_denied() {
+    let (_dir, config) = service_dir("slot-fail-closed");
+    let identity = identity();
+    let service = SignerService::new(config).expect("service");
+    let session = attest_session(&service, &identity, 7).await;
+
+    let mut digest_req = with_session(
+        request("req-no-slot-digest", SignPurpose::Consensus),
+        &session,
+    );
+    digest_req.payload = SignPayload::Digest {
+        algorithm: DigestAlgorithm::Sha256,
+        digest: [0x11; 32],
+    };
+    digest_req.request_digest = [0x11; 32];
+
+    let mut foreign_req = with_session(
+        request("req-no-slot-foreign", SignPurpose::Consensus),
+        &session,
+    );
+    foreign_req.payload = SignPayload::Canonical {
+        encoding: "other-encoding".to_string(),
+        bytes: vec![0, 0, 0, 1, 0, 0x22],
+    };
+    foreign_req.request_digest = [0x22; 32];
+
+    let mut bad_phase_req = with_session(
+        request("req-no-slot-phase", SignPurpose::Consensus),
+        &session,
+    );
+    bad_phase_req.payload = SignPayload::Canonical {
+        encoding: "neo-consensus/v1/commit2".to_string(),
+        bytes: vec![0, 0, 0, 1, 0, 0x33],
+    };
+    bad_phase_req.request_digest = [0x33; 32];
+
+    for bad in [digest_req, foreign_req, bad_phase_req] {
+        match service.sign(&identity, &bad) {
+            SignOutcome::Rejected(rejection) => {
+                assert_eq!(rejection.code, "policy_permanent_denial");
+                assert!(rejection.permanent);
+            }
+            other => panic!("unslotted consensus request must be rejected, got {other:?}"),
+        }
     }
     assert_eq!(service.signatures_issued(), 0);
 }

@@ -10,22 +10,62 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 const ACTION_STORE_SCHEMA_VERSION: u16 = 1;
+pub(super) const MAX_RETAINED_TERMINAL_OPERATIONS: usize = 4_096;
+
+impl ActionState {
+    pub(super) fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Uncertain | Self::ReconciliationRequired | Self::Rejected
+        )
+    }
+}
+
+pub(super) fn prune_terminal_operations(
+    operations: &mut BTreeMap<OperationId, ActionRecord>,
+    max_terminal: usize,
+) {
+    if operations.len() <= max_terminal {
+        return;
+    }
+    let mut terminal: Vec<(u64, OperationId)> = operations
+        .iter()
+        .filter(|(_, record)| record.state.is_terminal())
+        .map(|(id, record)| (record.updated_at_unix_ms, id.clone()))
+        .collect();
+    if terminal.len() <= max_terminal {
+        return;
+    }
+    let to_remove = terminal.len() - max_terminal;
+    terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, id) in terminal.into_iter().take(to_remove) {
+        operations.remove(&id);
+    }
+}
 
 pub use crate::chain_journal::RotatingJournalOptions as ActionStoreOptions;
 
+/// Immutable binding between a diagnostic action request and its supporting evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionBinding {
     schema_version: u16,
+    /// Unique identifier for the durable operation.
     pub operation_id: OperationId,
+    /// Fixed operational action to execute.
     pub action: OperationalAction,
+    /// Optional target identifier such as a transaction hash.
     pub target: Option<String>,
+    /// Identifiers of the evidence records authorizing this action.
     pub evidence_ids: Vec<String>,
+    /// SHA-256 content hashes matching `evidence_ids`.
     pub evidence_hashes: Vec<String>,
+    /// Deterministic rule version that authorized the action.
     pub rule_version: String,
 }
 
 impl ActionBinding {
+    /// Creates and validates a new action binding at the current schema version.
     pub fn new(
         operation_id: OperationId,
         action: OperationalAction,
@@ -76,14 +116,21 @@ impl ActionBinding {
     }
 }
 
+/// Lifecycle states of a persisted diagnostic action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionState {
+    /// Action was admitted and persisted prior to pre-effect auditing.
     Admitted,
+    /// Action effect is currently executing.
     Running,
+    /// Action effect and post-effect audit both completed.
     Completed,
+    /// Runtime restarted while the action was running, leaving completion unknown.
     Uncertain,
+    /// Action effect applied, but post-effect auditing failed.
     ReconciliationRequired,
+    /// Action was rejected before or during effect execution.
     Rejected,
 }
 
@@ -107,13 +154,19 @@ fn transition_outcomes(from: ActionState, to: ActionState) -> Option<&'static [&
     })
 }
 
+/// Persisted snapshot of an admitted diagnostic action and its current state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionRecord {
+    /// Bound action parameters and evidence references.
     pub binding: ActionBinding,
+    /// Canonical hash of `binding` used for idempotency checks.
     pub binding_hash: String,
+    /// Current lifecycle state of the action.
     pub state: ActionState,
+    /// Unix timestamp in milliseconds of the last state transition.
     pub updated_at_unix_ms: u64,
+    /// Machine-readable outcome code for the current state.
     pub outcome_code: String,
 }
 
@@ -123,18 +176,23 @@ struct StoreState {
     operations: BTreeMap<OperationId, ActionRecord>,
 }
 
+/// Durable hash-chained store tracking bounded diagnostic actions across restarts.
 #[derive(Debug)]
 pub struct DurableActionStore {
     state: Mutex<StoreState>,
 }
 
+/// Result of attempting to admit an [`ActionBinding`] into [`DurableActionStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
+    /// Newly admitted action record persisted to the journal.
     Admitted(ActionRecord),
+    /// Existing record returned idempotently for an identical binding hash.
     Existing(ActionRecord),
 }
 
 impl DurableActionStore {
+    /// Opens (or creates) the store with default rotation options.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ActionStoreError> {
         Self::open_with_options(path, ActionStoreOptions::default())
     }
@@ -166,6 +224,7 @@ impl DurableActionStore {
         Ok(store)
     }
 
+    /// Admits a new action binding or returns an existing record with the same hash.
     pub fn admit(
         &self,
         binding: ActionBinding,
@@ -196,6 +255,7 @@ impl DurableActionStore {
         Ok(AdmitOutcome::Admitted(record))
     }
 
+    /// Transitions an admitted action into [`ActionState::Running`].
     pub fn mark_running(
         &self,
         operation_id: &OperationId,
@@ -204,6 +264,7 @@ impl DurableActionStore {
         self.transition(operation_id, ActionState::Running, "running", now_unix_ms)
     }
 
+    /// Transitions a running action into [`ActionState::Completed`].
     pub fn mark_completed(
         &self,
         operation_id: &OperationId,
@@ -217,6 +278,7 @@ impl DurableActionStore {
         )
     }
 
+    /// Transitions a running action into [`ActionState::Uncertain`] after lost completion.
     pub fn mark_uncertain(
         &self,
         operation_id: &OperationId,
@@ -230,6 +292,7 @@ impl DurableActionStore {
         )
     }
 
+    /// Transitions a running action into [`ActionState::ReconciliationRequired`].
     pub fn mark_reconciliation_required(
         &self,
         operation_id: &OperationId,
@@ -243,6 +306,7 @@ impl DurableActionStore {
         )
     }
 
+    /// Rejects an admitted or running action with an allowed rejection `outcome_code`.
     pub fn reject(
         &self,
         operation_id: &OperationId,
@@ -260,6 +324,7 @@ impl DurableActionStore {
         )
     }
 
+    /// Returns the latest persisted record for `operation_id`, if any.
     pub fn query(
         &self,
         operation_id: &OperationId,
@@ -336,29 +401,41 @@ fn validate_timestamp(now_unix_ms: u64) -> Result<(), ActionStoreError> {
     }
 }
 
+/// Errors returned by [`DurableActionStore`] and [`ActionBinding`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ActionStoreError {
+    /// Journal or binding schema version is not supported.
     #[error("unsupported action store schema version: {0}")]
     UnsupportedVersion(u16),
+    /// Action binding fields failed validation.
     #[error("action binding is invalid")]
     InvalidBinding,
+    /// Store rotation options are invalid.
     #[error("action store rotation options are invalid")]
     InvalidOptions,
+    /// Operation ID already exists with different binding content.
     #[error("operation ID is already bound to different content")]
     BindingConflict,
+    /// Requested operation ID was not found in the store.
     #[error("action operation was not found")]
     NotFound,
+    /// Requested state transition is not permitted from the current state.
     #[error("invalid action transition from {0:?}")]
     InvalidTransition(ActionState),
+    /// Rejection outcome code is not in the allowed set.
     #[error("action outcome code is invalid")]
     InvalidOutcomeCode,
+    /// Provided Unix timestamp is zero or invalid.
     #[error("action timestamp is invalid")]
     InvalidTimestamp,
+    /// Store lock or underlying file is unavailable.
     #[error("action store is unavailable")]
     Unavailable,
+    /// JSON serialization or deserialization failed.
     #[error("action store serialization failed")]
     Serialization,
+    /// Hash chain or sequence verification failed at the reported sequence number.
     #[error("action journal is broken at sequence {0}")]
     BrokenJournal(u64),
 }

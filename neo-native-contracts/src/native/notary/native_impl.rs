@@ -12,15 +12,15 @@
 use super::{DEFAULT_MAX_NOT_VALID_BEFORE_DELTA, Notary, deserialize_deposit};
 use crate::native::{NativeContract, gas_token::GasToken, policy_contract::PolicyContract};
 use neo_primitives::UInt160;
+use neo_protocol::Hardfork;
 use neo_protocol::payloads::{TransactionAttribute, TransactionAttributeType};
-use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::contract::Contract;
 use neo_smart_contract::error::{CoreError as Error, CoreResult};
 use neo_smart_contract::impl_native_contract;
 use neo_storage::StorageItem;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use num_traits::Zero;
 
 neo_storage::impl_default_via_new!(Notary);
@@ -40,9 +40,13 @@ impl NativeContract for Notary {
         vec![Hardfork::HfEchidna, Hardfork::HfFaun]
     }
 
-    fn supported_standards(&self, settings: &ProtocolSettings, block_height: u32) -> Vec<String> {
+    fn supported_standards_with(
+        &self,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> Vec<String> {
         let mut standards = vec!["NEP-27".to_string()];
-        if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
+        if hf_checker(Hardfork::HfFaun, block_height) {
             standards.push("NEP-30".to_string());
         }
         standards
@@ -111,21 +115,34 @@ impl NativeContract for Notary {
                     .saturating_add(i64::from(attr.nkeys))
                     .saturating_add(1);
 
-                if tx.sender() == Some(self.hash()) && tx.signers().len() >= 2 {
-                    let payer = tx.signers()[1].account;
+                if tx.sender() == Some(self.hash()) {
+                    let payer = tx
+                        .signers()
+                        .get(1)
+                        .ok_or_else(|| {
+                            Error::invalid_operation("Notary transaction missing payer signer")
+                        })?
+                        .account;
                     let key = Self::deposit_key(&payer);
-                    if let Some(item) = snapshot_ref.try_get(&key) {
-                        let mut deposit = deserialize_deposit(&item.value_bytes())?;
-                        let total_fee = tx
-                            .system_fee()
-                            .checked_add(tx.network_fee())
-                            .ok_or_else(|| Error::native_contract("Transaction fee overflow"))?;
-                        deposit.amount -= BigInt::from(total_fee);
-                        if deposit.amount.is_zero() {
-                            snapshot.delete(&key);
-                        } else {
-                            Self::persist_deposit(&snapshot, key, true, &deposit);
-                        }
+                    let item = snapshot_ref.try_get(&key).ok_or_else(|| {
+                        Error::invalid_operation(format!("Deposit not found for {payer}"))
+                    })?;
+                    let mut deposit = deserialize_deposit(&item.value_bytes())?;
+                    let total_fee = tx
+                        .system_fee()
+                        .checked_add(tx.network_fee())
+                        .ok_or_else(|| Error::native_contract("Transaction fee overflow"))?;
+                    deposit.amount -= BigInt::from(total_fee);
+                    if deposit.amount.sign() == Sign::Minus {
+                        return Err(Error::invalid_operation(format!(
+                            "Insufficient deposit for {payer}: need {total_fee}, overdraw is {}",
+                            deposit.amount
+                        )));
+                    }
+                    if deposit.amount.is_zero() {
+                        snapshot.delete(&key);
+                    } else {
+                        Self::persist_deposit(&snapshot, key, true, &deposit);
                     }
                 }
             }

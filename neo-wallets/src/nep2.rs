@@ -33,6 +33,11 @@ const NEP2_FLAG: u8 = 0xe0;
 /// Largest scrypt scratch space accepted (1 GiB). The parameters come from wallet
 /// files; the NEP-6 default needs 16 MiB.
 const MAX_SCRYPT_SCRATCH_BYTES: u64 = 1 << 30;
+/// Upper bound on scrypt parallelization parameter `p` to prevent CPU exhaustion.
+const MAX_SCRYPT_P: u32 = 64;
+/// Upper bound on total scrypt work (`N * r * p`) to prevent CPU exhaustion while
+/// comfortably accommodating standard NEP-2 (`16384 * 8 * 8 = 1_048_576`).
+const MAX_SCRYPT_WORK: u64 = 1 << 25;
 /// AES block size in bytes: NEP-2 encrypts the key as two independent blocks.
 const AES_BLOCK_SIZE: usize = 16;
 /// Length of the scrypt derived key (split into two 32-byte halves).
@@ -67,12 +72,33 @@ impl ScryptParameters {
                 "scrypt N must be a non-zero power of two".to_string(),
             ));
         }
-        // scrypt keeps `128 * N * r` bytes of scratch memory, so a wallet file can
-        // ask for an allocation the node cannot survive. Refuse it up front.
-        if 128 * u64::from(self.n) * u64::from(self.r) > MAX_SCRYPT_SCRATCH_BYTES {
+        if self.r == 0 || self.p == 0 {
+            return Err(WalletError::Scrypt(
+                "scrypt r and p must be non-zero".to_string(),
+            ));
+        }
+        if self.p > MAX_SCRYPT_P {
             return Err(WalletError::Scrypt(format!(
-                "scrypt N and r need more than {} bytes of memory",
-                MAX_SCRYPT_SCRATCH_BYTES
+                "scrypt p ({}) exceeds maximum {MAX_SCRYPT_P}",
+                self.p
+            )));
+        }
+        // scrypt keeps `128 * N * r` bytes of scratch memory; saturating arithmetic
+        // prevents u64 wraparound from bypassing the limit.
+        let scratch = 128u64
+            .saturating_mul(u64::from(self.n))
+            .saturating_mul(u64::from(self.r));
+        if scratch > MAX_SCRYPT_SCRATCH_BYTES {
+            return Err(WalletError::Scrypt(format!(
+                "scrypt N and r need more than {MAX_SCRYPT_SCRATCH_BYTES} bytes of memory"
+            )));
+        }
+        let work = u64::from(self.n)
+            .saturating_mul(u64::from(self.r))
+            .saturating_mul(u64::from(self.p));
+        if work > MAX_SCRYPT_WORK {
+            return Err(WalletError::Scrypt(format!(
+                "scrypt work factor exceeds maximum {MAX_SCRYPT_WORK}"
             )));
         }
         scrypt::Params::new(
@@ -222,7 +248,7 @@ pub fn decrypt_with_params(
     if !ct_hash_slice_eq(computed_hash.as_slice(), expected_hash.as_slice()) {
         return Err(WalletError::InvalidPassword);
     }
-    Ok(private_key)
+    Ok(*private_key)
 }
 
 /// Checks the payload shape, runs scrypt and AES, and returns the candidate key
@@ -236,7 +262,7 @@ fn decrypt_payload(
     encrypted_key: &[u8],
     password: &str,
     params: &ScryptParameters,
-) -> WalletResult<([u8; PRIVATE_KEY_SIZE], [u8; 4])> {
+) -> WalletResult<(Zeroizing<[u8; PRIVATE_KEY_SIZE]>, [u8; 4])> {
     if encrypted_key.len() != NEP2_PAYLOAD_SIZE {
         return Err(WalletError::InvalidNep2Key(
             "invalid NEP-2 key length".to_string(),
@@ -281,7 +307,7 @@ fn decrypt_payload(
     for i in 0..PRIVATE_KEY_SIZE {
         private_key[i] = decrypted[i] ^ derived_half1[i];
     }
-    Ok((*private_key, address_hash))
+    Ok((private_key, address_hash))
 }
 
 /// Encrypts a private key and returns its NEP-2 key string (58-character
@@ -502,6 +528,24 @@ mod tests {
         };
         assert!(matches!(
             huge.to_scrypt_params(),
+            Err(WalletError::Scrypt(_))
+        ));
+        let overflow = ScryptParameters {
+            n: 1 << 30,
+            r: 1 << 27,
+            p: 1,
+        };
+        assert!(matches!(
+            overflow.to_scrypt_params(),
+            Err(WalletError::Scrypt(_))
+        ));
+        let excessive_p = ScryptParameters {
+            n: 16384,
+            r: 8,
+            p: 10_000,
+        };
+        assert!(matches!(
+            excessive_p.to_scrypt_params(),
             Err(WalletError::Scrypt(_))
         ));
     }

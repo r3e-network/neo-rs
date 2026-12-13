@@ -13,6 +13,7 @@ where
 }
 
 /// FIFO cache specialising in inventory payloads, keyed by their hash.
+#[derive(Debug)]
 pub struct RelayCache<TKey, TInventory>
 where
     TKey: Clone + Eq + Hash,

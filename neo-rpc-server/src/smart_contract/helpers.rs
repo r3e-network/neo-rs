@@ -11,7 +11,7 @@ use neo_vm::{NotifyEventArgs, ScriptBuilder, StackItem, StackValue, VmState};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::diagnostic::{Diagnostic, DiagnosticInvocation};
+use crate::diagnostic::DiagnosticInvocation;
 use crate::model::signers_and_witnesses::SignersAndWitnesses;
 use crate::parameter_converter::{ConversionContext, ParameterConverter};
 use crate::rpc_exception::RpcException;
@@ -52,6 +52,9 @@ pub(super) fn parse_signers_and_witnesses(
     let Some(token_value) = value else {
         return Ok((None, None));
     };
+    if token_value.is_null() {
+        return Ok((None, None));
+    }
     let jtoken: JToken = serde_json::from_value(token_value.clone())
         .map_err(|err| invalid_params(err.to_string()))?;
     let ctx = ConversionContext::new(server.system().settings().address_version);
@@ -103,11 +106,14 @@ pub(super) fn build_dynamic_call_script(
     Ok(builder.to_array())
 }
 
-pub(super) fn contract_parameter_to_stack_value(
+pub(crate) fn contract_parameter_to_stack_value(
     parameter: &ContractParameter,
 ) -> Result<StackValue, RpcException> {
     match &parameter.value {
-        ContractParameterValue::Any | ContractParameterValue::Void => Ok(StackValue::Null),
+        ContractParameterValue::Any
+        | ContractParameterValue::Void
+        | ContractParameterValue::Null(_)
+        | ContractParameterValue::InteropInterface => Ok(StackValue::Null),
         ContractParameterValue::Boolean(value) => Ok(StackValue::Boolean(*value)),
         // Kept at full width: `emit_push_bigint` picks PUSHINT8..256 and rejects
         // anything wider than 32 bytes, exactly like C# `EmitPush(BigInteger)`.
@@ -142,9 +148,6 @@ pub(super) fn contract_parameter_to_stack_value(
             }
             Ok(StackValue::Map(map))
         }
-        ContractParameterValue::InteropInterface => Err(invalid_params(
-            "InteropInterface parameters are not supported in invoke RPCs",
-        )),
     }
 }
 
@@ -154,6 +157,14 @@ pub(super) fn contract_parameter_to_stack_value(
 /// arbitrarily large JSON tree (result stack plus every notification state
 /// entry) regardless of the per-item `MaxStackSize` check.
 pub(super) const DEFAULT_RESPONSE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) enum IteratorRenderMode<'a> {
+    Session(&'a mut Session),
+    Inline {
+        session: &'a mut Session,
+        max_items: usize,
+    },
+}
 
 /// Converts a stack item to JSON, charging the conversion against the
 /// response-wide `remaining_budget`.
@@ -166,74 +177,191 @@ pub(super) fn stack_item_to_json(
     session: Option<&mut Session>,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcException> {
-    stack_item_to_json_with_budget(item, session, None, remaining_budget)
+    let mut mode = session.map(IteratorRenderMode::Session);
+    stack_item_to_json_with_mode(item, &mut mode, None, remaining_budget, 0)
 }
 
-/// Converts a single stack item with a per-item size ceiling.
+/// Converts a stack item to JSON using an explicit iterator rendering mode.
+pub(super) fn stack_item_to_json_with_mode(
+    item: &StackItem,
+    mode: &mut Option<IteratorRenderMode<'_>>,
+    max_size: Option<usize>,
+    remaining_budget: &mut usize,
+    inline_depth: usize,
+) -> Result<Value, RpcException> {
+    if *remaining_budget == 0 {
+        return Err(stack_item_error(
+            "response size budget exhausted while materialising invoke result",
+        ));
+    }
+    let effective_limit = Some(max_size.map_or(*remaining_budget, |m| m.min(*remaining_budget)));
+    let mut value = match stack_item_rpc_json_deferred_size_check(item, effective_limit) {
+        Ok(value) => value,
+        Err(err) => {
+            let message = err.to_string();
+            if message.contains("Max size reached")
+                && max_size.is_none_or(|m| *remaining_budget <= m)
+            {
+                *remaining_budget = 0;
+            }
+            return Err(stack_item_error(message));
+        }
+    };
+    charge_response_budget(&value, remaining_budget)?;
+    if mode.is_some() {
+        enrich_interop_interfaces(
+            item,
+            &mut value,
+            mode,
+            max_size,
+            remaining_budget,
+            inline_depth,
+        )?;
+    }
+    Ok(value)
+}
+
+/// Converts a single stack item with both a per-item size ceiling and a
+/// shared response-wide `remaining_budget`.
 ///
-/// Used by paths that expose exactly one value per call (contract
-/// verification), where the per-item check already bounds the output and a
-/// response-wide budget would only reject legitimate multi-item stacks.
+/// Used by contract verification paths so repeated stack items cannot blow past
+/// `DEFAULT_RESPONSE_BUDGET_BYTES` in aggregate even when each individual item
+/// stays under `max_size`.
 pub(super) fn stack_item_to_json_limited(
     item: &StackItem,
     session: Option<&mut Session>,
     max_size: usize,
-) -> Result<Value, RpcException> {
-    let mut budget = usize::MAX;
-    stack_item_to_json_with_budget(item, session, Some(max_size), &mut budget)
-}
-
-fn stack_item_to_json_with_budget(
-    item: &StackItem,
-    session: Option<&mut Session>,
-    max_size: Option<usize>,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcException> {
-    let mut value = stack_item_rpc_json_deferred_size_check(item, max_size)
-        .map_err(|err| stack_item_error(err.to_string()))?;
-    if let StackItem::InteropInterface(iface) = item
-        && let Some(session) = session
-        && let Some(iterator_id) = session.register_iterator_interface(iface)
-        && let Value::Object(obj) = &mut value
-    {
-        obj.insert(
-            "interface".to_string(),
-            Value::String("IIterator".to_string()),
-        );
-        obj.insert("id".to_string(), Value::String(iterator_id.to_string()));
-    }
-    charge_response_budget(&value, remaining_budget)?;
-    Ok(value)
+    let mut mode = session.map(IteratorRenderMode::Session);
+    stack_item_to_json_with_mode(item, &mut mode, Some(max_size), remaining_budget, 0)
 }
 
-/// Approximates the serialized size of a JSON value without allocating.
-fn json_value_size(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(_) => 5,
-        Value::Number(number) => number.to_string().len(),
-        Value::String(text) => text.len().saturating_add(2),
-        Value::Array(items) => items
-            .iter()
-            .fold(items.len().saturating_add(2), |total, item| {
-                total
-                    .saturating_add(json_value_size(item))
-                    .saturating_add(1)
-            }),
-        Value::Object(entries) => {
-            entries
-                .values()
-                .fold(entries.len().saturating_add(2), |total, entry| {
-                    total
-                        .saturating_add(json_value_size(entry))
-                        .saturating_add(4)
-                })
+fn enrich_interop_interfaces(
+    root_item: &StackItem,
+    root_value: &mut Value,
+    mode: &mut Option<IteratorRenderMode<'_>>,
+    max_size: Option<usize>,
+    remaining_budget: &mut usize,
+    inline_depth: usize,
+) -> Result<(), RpcException> {
+    let mut work: Vec<(StackItem, &mut Value)> = vec![(root_item.clone(), root_value)];
+    while let Some((cur_item, cur_val)) = work.pop() {
+        match (cur_item, cur_val) {
+            (StackItem::InteropInterface(iface), Value::Object(obj)) => {
+                match mode.as_mut() {
+                    Some(IteratorRenderMode::Session(session)) => {
+                        if let Some(iterator_id) = session.register_iterator_interface(&iface) {
+                            let id_str = iterator_id.to_string();
+                            // Account for `"interface":"IIterator"` and `"id":"<uuid>"` JSON overhead.
+                            let overhead = 25usize.saturating_add(id_str.len());
+                            charge_budget_bytes(overhead, remaining_budget)?;
+                            obj.insert(
+                                "interface".to_string(),
+                                Value::String("IIterator".to_string()),
+                            );
+                            obj.insert("id".to_string(), Value::String(id_str));
+                        }
+                    }
+                    Some(IteratorRenderMode::Inline { session, max_items }) => {
+                        let max_items = *max_items;
+                        if let Some((items, truncated)) =
+                            session.drain_iterator_interface(&iface, max_items)
+                        {
+                            // Account for `"interface":"IIterator","iterator":[...],"truncated":bool`.
+                            let overhead = 55usize.saturating_add(items.len().saturating_mul(2));
+                            charge_budget_bytes(overhead, remaining_budget)?;
+                            let mut rendered = Vec::with_capacity(items.len());
+                            for entry in items {
+                                let mut nested_mode = if inline_depth < 4 {
+                                    Some(IteratorRenderMode::Inline { session, max_items })
+                                } else {
+                                    None
+                                };
+                                rendered.push(stack_item_to_json_with_mode(
+                                    &entry,
+                                    &mut nested_mode,
+                                    max_size,
+                                    remaining_budget,
+                                    inline_depth + 1,
+                                )?);
+                            }
+                            obj.insert(
+                                "interface".to_string(),
+                                Value::String("IIterator".to_string()),
+                            );
+                            obj.insert("iterator".to_string(), Value::Array(rendered));
+                            obj.insert("truncated".to_string(), Value::Bool(truncated));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            (StackItem::Array(arr), Value::Object(obj)) => {
+                if let Some(Value::Array(vals)) = obj.get_mut("value") {
+                    for (child_item, child_val) in
+                        arr.items().into_iter().zip(vals.iter_mut()).rev()
+                    {
+                        work.push((child_item, child_val));
+                    }
+                }
+            }
+            (StackItem::Struct(structure), Value::Object(obj)) => {
+                if let Some(Value::Array(vals)) = obj.get_mut("value") {
+                    for (child_item, child_val) in
+                        structure.items().into_iter().zip(vals.iter_mut()).rev()
+                    {
+                        work.push((child_item, child_val));
+                    }
+                }
+            }
+            (StackItem::Map(map), Value::Object(obj)) => {
+                if let Some(Value::Array(entries)) = obj.get_mut("value") {
+                    for ((_k, entry_item), entry_val) in map.iter().zip(entries.iter_mut()).rev() {
+                        if let Some(entry_val_mut) = entry_val
+                            .as_object_mut()
+                            .and_then(|map_obj| map_obj.get_mut("value"))
+                        {
+                            work.push((entry_item, entry_val_mut));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    Ok(())
 }
 
-fn charge_response_budget(value: &Value, remaining_budget: &mut usize) -> Result<(), RpcException> {
-    let size = json_value_size(value);
+/// Approximates the serialized size of a JSON value iteratively without allocating.
+pub(super) fn json_value_size(value: &Value) -> usize {
+    let mut total = 0usize;
+    let mut pending = vec![value];
+    while let Some(current) = pending.pop() {
+        let added = match current {
+            Value::Null => 4,
+            Value::Bool(_) => 5,
+            Value::Number(number) => number.to_string().len(),
+            Value::String(text) => text.len().saturating_add(2),
+            Value::Array(items) => {
+                pending.extend(items.iter());
+                items.len().saturating_mul(2).saturating_add(2)
+            }
+            Value::Object(entries) => {
+                let mut overhead = entries.len().saturating_add(2);
+                for (key, entry) in entries {
+                    overhead = overhead.saturating_add(key.len()).saturating_add(4);
+                    pending.push(entry);
+                }
+                overhead
+            }
+        };
+        total = total.saturating_add(added);
+    }
+    total
+}
+
+fn charge_budget_bytes(size: usize, remaining_budget: &mut usize) -> Result<(), RpcException> {
     if size > *remaining_budget {
         *remaining_budget = 0;
         return Err(stack_item_error(
@@ -244,6 +372,13 @@ fn charge_response_budget(value: &Value, remaining_budget: &mut usize) -> Result
     Ok(())
 }
 
+pub(super) fn charge_response_budget(
+    value: &Value,
+    remaining_budget: &mut usize,
+) -> Result<(), RpcException> {
+    charge_budget_bytes(json_value_size(value), remaining_budget)
+}
+
 fn stack_item_error(message: impl Into<String>) -> RpcException {
     RpcException::new(INVALID_OPERATION_CODE, message.into())
 }
@@ -251,62 +386,134 @@ fn stack_item_error(message: impl Into<String>) -> RpcException {
 /// Serializes a notification the way every node does: `state` is the JSON of
 /// one `Array` stack item (`{"type":"Array","value":[...]}`), not a bare
 /// array, so the node's own client model and other nodes' clients read it.
+#[cfg(test)]
 pub(super) fn notification_to_json(
     notification: &NotifyEventArgs,
-    mut session: Option<&mut Session>,
+    session: Option<&mut Session>,
+    remaining_budget: &mut usize,
+) -> Result<Value, RpcException> {
+    let mut mode = session.map(IteratorRenderMode::Session);
+    notification_to_json_with_mode(notification, &mut mode, remaining_budget)
+}
+
+pub(super) fn notification_to_json_with_mode(
+    notification: &NotifyEventArgs,
+    mode: &mut Option<IteratorRenderMode<'_>>,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcException> {
     let mut state = Vec::new();
     for entry in &notification.state {
-        state.push(stack_item_to_json(
+        state.push(stack_item_to_json_with_mode(
             entry,
-            session.as_deref_mut(),
+            mode,
+            None,
             remaining_budget,
+            0,
         )?);
     }
+    let contract = notification.script_hash.to_string();
+    let wrapper_overhead = json_value_size(&json!({
+        "eventname": notification.event_name,
+        "contract": contract,
+        "state": { "type": "Array", "value": Value::Array(Vec::new()) },
+    }))
+    .saturating_add(state.len().saturating_mul(2));
+    charge_budget_bytes(wrapper_overhead, remaining_budget)?;
     let state = json!({ "type": "Array", "value": state });
-    charge_response_budget(&state, remaining_budget)?;
     Ok(json!({
         "eventname": notification.event_name,
-        "contract": notification.script_hash.to_string(),
+        "contract": contract,
         "state": state,
     }))
 }
 
-pub(super) fn diagnostic_invocation_to_json(diagnostic: &Diagnostic) -> Value {
-    fn to_json_node(node: DiagnosticInvocation) -> Value {
-        let mut obj = Map::new();
-        obj.insert("hash".to_string(), Value::String(node.hash.to_string()));
-        if !node.children.is_empty() {
-            let children = node
-                .children
-                .into_iter()
-                .map(to_json_node)
-                .collect::<Vec<_>>();
-            obj.insert("call".to_string(), Value::Array(children));
-        }
-        Value::Object(obj)
-    }
-
-    match diagnostic.invocation_root() {
-        Some(root) => to_json_node(root),
-        None => Value::Null,
-    }
+pub(super) struct DiagnosticStorageEntry {
+    pub(super) state: String,
+    pub(super) key: String,
+    pub(super) value: String,
 }
 
-pub(super) fn diagnostic_storage_changes(engine: &ApplicationEngine) -> Value {
-    let changes = engine.snapshot_cache().tracked_items();
-    let entries = changes
+pub(super) fn snapshot_diagnostic_storage_changes(
+    engine: &ApplicationEngine,
+) -> Vec<DiagnosticStorageEntry> {
+    engine
+        .snapshot_cache()
+        .tracked_items()
         .into_iter()
-        .map(|(key, trackable)| {
-            json!({
-                "state": format!("{:?}", trackable.state),
-                "key": Base64::encode(key.to_array()),
-                "value": Base64::encode(&*trackable.item.value_bytes()),
-            })
+        .map(|(key, trackable)| DiagnosticStorageEntry {
+            state: format!("{:?}", trackable.state),
+            key: Base64::encode(key.to_array()),
+            value: Base64::encode(&*trackable.item.value_bytes()),
         })
-        .collect::<Vec<_>>();
-    Value::Array(entries)
+        .collect()
+}
+
+pub(super) fn diagnostic_storage_changes_to_json(entries: Vec<DiagnosticStorageEntry>) -> Value {
+    Value::Array(
+        entries
+            .into_iter()
+            .map(|entry| {
+                json!({
+                    "state": entry.state,
+                    "key": entry.key,
+                    "value": entry.value,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocation>) -> Value {
+    let Some(root) = root else {
+        return Value::Null;
+    };
+
+    enum WorkItem {
+        Enter(DiagnosticInvocation),
+        Finish {
+            hash: UInt160,
+            truncated: bool,
+            child_count: usize,
+        },
+    }
+
+    let mut stack = vec![WorkItem::Enter(root)];
+    let mut results: Vec<Value> = Vec::new();
+
+    while let Some(work) = stack.pop() {
+        match work {
+            WorkItem::Enter(node) => {
+                let child_count = node.children.len();
+                stack.push(WorkItem::Finish {
+                    hash: node.hash,
+                    truncated: node.truncated,
+                    child_count,
+                });
+                for child in node.children.into_iter().rev() {
+                    stack.push(WorkItem::Enter(child));
+                }
+            }
+            WorkItem::Finish {
+                hash,
+                truncated,
+                child_count,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("hash".to_string(), Value::String(hash.to_string()));
+                if truncated {
+                    obj.insert("truncated".to_string(), Value::Bool(true));
+                }
+                if child_count > 0 {
+                    let split_at = results.len().saturating_sub(child_count);
+                    let children = results.split_off(split_at);
+                    obj.insert("call".to_string(), Value::Array(children));
+                }
+                results.push(Value::Object(obj));
+            }
+        }
+    }
+
+    results.pop().unwrap_or(Value::Null)
 }
 
 pub(super) fn expect_uuid_param(
@@ -317,4 +524,52 @@ pub(super) fn expect_uuid_param(
     let text = expect_string_param(params, index, method)?;
     Uuid::parse_str(text.trim())
         .map_err(|_| invalid_params(format!("{method} expects GUID parameter {}", index + 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_to_json_charges_state_once_plus_wrapper_overhead() {
+        let payload = vec![0x42u8; 64];
+        let notification = NotifyEventArgs {
+            script_container: None,
+            script_hash: UInt160::zero(),
+            event_name: "Transfer".to_string(),
+            state: vec![StackItem::from_byte_string(payload)],
+        };
+
+        let mut unlimited = usize::MAX;
+        let rendered =
+            notification_to_json(&notification, None, &mut unlimited).expect("render unlimited");
+        let charged = usize::MAX - unlimited;
+
+        let mut exact_budget = charged;
+        notification_to_json(&notification, None, &mut exact_budget)
+            .expect("exact single-pass notification budget must succeed");
+        assert_eq!(exact_budget, 0);
+
+        let total_size = json_value_size(&rendered);
+        assert!(
+            charged <= total_size + 8,
+            "notification budget {charged} must stay near single-pass size {total_size}"
+        );
+    }
+
+    #[test]
+    fn typed_null_and_interop_interface_map_to_stack_null() {
+        for json in [
+            serde_json::json!({"type": "Hash160"}),
+            serde_json::json!({"type": "Hash160", "value": null}),
+            serde_json::json!({"type": "InteropInterface"}),
+            serde_json::json!({"type": "Void"}),
+            serde_json::json!({"type": "Any"}),
+        ] {
+            let param = ContractParameter::from_json(&json).expect("valid nullable param");
+            let stack =
+                contract_parameter_to_stack_value(&param).expect("maps to StackValue::Null");
+            assert_eq!(stack, StackValue::Null);
+        }
+    }
 }

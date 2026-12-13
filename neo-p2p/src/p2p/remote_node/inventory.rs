@@ -9,13 +9,35 @@ use crate::p2p::payloads::merkle_block_payload::MerkleBlockPayload;
 use crate::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use crate::p2p::payloads::{block::Block, extensible_payload::ExtensiblePayload};
 use crate::p2p::task_manager::BLOCK_INDEX_LOOKAHEAD;
-use neo_codec::Serializable;
+use neo_codec::{HashSetCache, Serializable};
 use neo_ledger::BlockchainCommand;
 use neo_primitives::ContainsTransactionType;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{trace, warn};
+
+fn collect_extensible_get_data<F>(
+    sent_hashes: &HashSetCache<UInt256>,
+    hashes: &[UInt256],
+    mut lookup: F,
+) -> Vec<(UInt256, ExtensiblePayload)>
+where
+    F: FnMut(&UInt256) -> Option<ExtensiblePayload>,
+{
+    let mut seen = HashSet::with_capacity(hashes.len());
+    let mut replies = Vec::new();
+    for hash in hashes.iter().copied() {
+        if !seen.insert(hash) || sent_hashes.contains(&hash) {
+            continue;
+        }
+        if let Some(extensible) = lookup(&hash) {
+            replies.push((hash, extensible));
+        }
+    }
+    replies
+}
 
 fn should_reprocess_known_block(block_index: u32, current_height: u32) -> bool {
     // A previous attempt at exactly this height may have failed local commit
@@ -61,8 +83,12 @@ impl RemoteNode {
 
         let now = std::time::Instant::now();
         let mut hashes = Vec::with_capacity(payload.hashes.len());
+        let mut seen = HashSet::with_capacity(payload.hashes.len());
 
         for hash in payload.hashes.iter().copied() {
+            if !seen.insert(hash) {
+                continue;
+            }
             if self.should_skip_inventory(&hash) {
                 continue;
             }
@@ -120,6 +146,25 @@ impl RemoteNode {
         }
     }
 
+    pub(super) fn notify_inventory_duplicate(
+        &self,
+        hash: UInt256,
+        block_index: u32,
+        ctx: &neo_actors::ActorContext,
+    ) {
+        if let Err(err) =
+            self.system
+                .task_manager()
+                .inventory_duplicate(ctx.self_ref(), hash, block_index)
+        {
+            warn!(
+                target: "neo",
+                error = %err,
+                "failed to notify task manager about duplicate inventory drop"
+            );
+        }
+    }
+
     /// Admits a received payload by the `hash` it computed, provided this
     /// session is the first to see it: a hash failure is logged and the payload
     /// rejected, an already admitted hash is dropped, and otherwise the
@@ -153,7 +198,11 @@ impl RemoteNode {
     /// Sends `block` to the peer, filtered through its bloom filter when one is
     /// registered and in full otherwise; a filter payload that cannot be built
     /// is logged and the block skipped.
-    async fn send_block(&mut self, block: Block, hash: UInt256) -> neo_actors::ActorResult {
+    async fn send_block(
+        &mut self,
+        block: Block,
+        hash: UInt256,
+    ) -> neo_actors::ActorRuntimeResult<bool> {
         let message = match self.bloom_filter_flags(&block) {
             Some(flags) => match MerkleBlockPayload::try_create(&block, flags) {
                 Ok(payload) => ProtocolMessage::MerkleBlock(payload),
@@ -164,12 +213,13 @@ impl RemoteNode {
                         error = %error,
                         "failed to build merkle block payload"
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
             },
             None => ProtocolMessage::Block(block),
         };
-        self.enqueue_immediate(NetworkMessage::new(message)).await
+        self.try_enqueue_immediate(NetworkMessage::new(message))
+            .await
     }
 
     pub(super) async fn on_transaction(
@@ -197,24 +247,38 @@ impl RemoteNode {
 
         // Refused since the last block: the refusal still holds, so the
         // verification is not repeated for another peer.
-        let recently_rejected = self.system.is_recently_rejected(&hash);
+        if self.system.is_recently_rejected(&hash) {
+            trace!(
+                target: "neo",
+                hash = %hash,
+                "transaction skipped because it was recently refused"
+            );
+            return Ok(());
+        }
+
         let contains = self.system.contains_transaction(&hash);
+        if contains != ContainsTransactionType::NotExist {
+            trace!(
+                target: "neo",
+                hash = %hash,
+                contains = ?contains,
+                "transaction skipped because it is already known"
+            );
+            return Ok(());
+        }
+
         let signer_accounts: Vec<UInt160> = transaction
             .signers()
             .iter()
             .map(|signer| signer.account)
             .collect();
-        let has_conflict = !signer_accounts.is_empty()
-            && self.system.contains_conflict_hash(&hash, &signer_accounts);
-
-        if recently_rejected || contains != ContainsTransactionType::NotExist || has_conflict {
+        if !signer_accounts.is_empty()
+            && self.system.contains_conflict_hash(&hash, &signer_accounts)
+        {
             trace!(
                 target: "neo",
                 hash = %hash,
-                contains = ?contains,
-                has_conflict,
-                recently_rejected,
-                "transaction skipped because it is already known, recently refused or conflicts on-chain"
+                "transaction skipped because it conflicts on-chain"
             );
             return Ok(());
         }
@@ -248,7 +312,7 @@ impl RemoteNode {
 
     pub(super) async fn on_block(
         &mut self,
-        mut block: Block,
+        block: Block,
         ctx: &mut neo_actors::ActorContext,
     ) -> neo_actors::ActorResult {
         let block_idx = block.index();
@@ -281,26 +345,24 @@ impl RemoteNode {
         // when current_height advances and the block falls within the window.
         let max_ahead = BLOCK_INDEX_LOOKAHEAD;
         if block_idx > current_height.saturating_add(max_ahead) {
-            // C# v3.11.2 `OnInventoryReceived`: out-of-window blocks are not
-            // forwarded, but the task manager was already notified above so a
-            // matching task can still complete instead of stalling until the
-            // timeout.
-            self.notify_inventory_completed(hash, None, Some(block_idx), ctx);
+            // Do not notify task completion or record known_hashes for blocks
+            // outside the lookahead window: the payload was discarded, so other
+            // peers' active requests must remain untouched and the hash must
+            // remain fetchable once height catches up.
             return Ok(());
         }
 
         if !self.known_hashes.try_add(hash)
             && !should_reprocess_known_block(block_idx, current_height)
         {
-            // The payload was already forwarded. Still release the index task,
-            // otherwise a re-request sits in the window until the task timeout.
-            // Only the immediate persistence frontier may bypass this dedup:
-            // its previous local commit can have failed after block validation.
-            self.notify_inventory_completed(hash, None, Some(block.index()), ctx);
+            // The payload was already forwarded by this session. Release only
+            // this peer's local task so it can keep requesting, without
+            // cancelling other sessions' active requests for this height.
+            self.notify_inventory_duplicate(hash, block.index(), ctx);
             return Ok(());
         }
         self.pending_known_hashes.remove(&hash);
-        self.last_block_index = block.index();
+        self.update_last_block_index(block.index(), ctx);
         let block_clone = block.clone();
         self.notify_inventory_completed(hash, Some(block_clone), Some(block.index()), ctx);
 
@@ -312,7 +374,10 @@ impl RemoteNode {
             .system
             .blockchain()
             .tell_from_async(
-                BlockchainCommand::InventoryBlock { block, relay: true },
+                BlockchainCommand::InventoryBlock {
+                    block,
+                    relay: false,
+                },
                 Some(ctx.self_ref()),
             )
             .await
@@ -366,8 +431,12 @@ impl RemoteNode {
         }
 
         for group in InvPayload::create_group(InventoryType::Transaction, hashes) {
-            self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Inv(group)))
-                .await?;
+            if !self
+                .try_enqueue_immediate(NetworkMessage::new(ProtocolMessage::Inv(group)))
+                .await?
+            {
+                break;
+            }
         }
 
         Ok(())
@@ -379,20 +448,26 @@ impl RemoteNode {
         }
 
         let mut not_found = Vec::with_capacity(payload.hashes.len());
+        let mut seen = HashSet::with_capacity(payload.hashes.len());
 
         match payload.inventory_type {
             InventoryType::Transaction => {
                 for hash in payload.hashes.iter().copied() {
-                    if !self.sent_hashes.try_add(hash) {
+                    if !seen.insert(hash) || self.sent_hashes.contains(&hash) {
                         continue;
                     }
                     if let Some(transaction) = self.system.try_get_transaction_from_mempool(&hash) {
                         // `getdata` reply: the peer is waiting on it, so it must
                         // not wait behind a pending batch.
-                        self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Transaction(
-                            transaction,
-                        )))
-                        .await?;
+                        if !self
+                            .try_enqueue_immediate(NetworkMessage::new(
+                                ProtocolMessage::Transaction(transaction),
+                            ))
+                            .await?
+                        {
+                            break;
+                        }
+                        self.sent_hashes.try_add(hash);
                     } else {
                         not_found.push(hash);
                     }
@@ -400,40 +475,52 @@ impl RemoteNode {
             }
             InventoryType::Block => {
                 for hash in payload.hashes.iter().copied() {
-                    if !self.sent_hashes.try_add(hash) {
+                    if !seen.insert(hash) || self.sent_hashes.contains(&hash) {
                         continue;
                     }
                     if let Some(block) = self.system.try_get_block(&hash) {
-                        self.send_block(block, hash).await?;
+                        if !self.send_block(block, hash).await? {
+                            break;
+                        }
+                        self.sent_hashes.try_add(hash);
                     } else {
                         not_found.push(hash);
                     }
                 }
             }
             InventoryType::Consensus | InventoryType::Extensible => {
-                for hash in payload.hashes.iter().copied() {
-                    if !self.sent_hashes.try_add(hash) {
-                        continue;
-                    }
-                    if let Some(extensible) = self.system.try_get_relay_extensible(&hash) {
-                        self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Extensible(
+                let replies =
+                    collect_extensible_get_data(&self.sent_hashes, &payload.hashes, |hash| {
+                        self.system
+                            .try_get_relay_extensible(hash)
+                            .or_else(|| self.system.try_get_extensible(hash))
+                    });
+                for (hash, extensible) in replies {
+                    if !self
+                        .try_enqueue_immediate(NetworkMessage::new(ProtocolMessage::Extensible(
                             extensible,
                         )))
-                        .await?;
-                    } else if let Some(extensible) = self.system.try_get_extensible(&hash) {
-                        self.enqueue_immediate(NetworkMessage::new(ProtocolMessage::Extensible(
-                            extensible,
-                        )))
-                        .await?;
+                        .await?
+                    {
+                        break;
                     }
+                    self.sent_hashes.try_add(hash);
                 }
             }
         }
 
         if !not_found.is_empty() {
             for group in InvPayload::create_group(payload.inventory_type, not_found) {
-                self.enqueue_message(NetworkMessage::new(ProtocolMessage::NotFound(group)))
-                    .await?;
+                let group_hashes = group.hashes.clone();
+                if !self
+                    .try_enqueue_message(NetworkMessage::new(ProtocolMessage::NotFound(group)))
+                    .await?
+                {
+                    break;
+                }
+                for hash in group_hashes {
+                    self.sent_hashes.try_add(hash);
+                }
             }
         }
 
@@ -484,7 +571,9 @@ impl RemoteNode {
             let Some(block) = self.system.try_get_block(&hash) else {
                 break;
             };
-            self.send_block(block, hash).await?;
+            if !self.send_block(block, hash).await? {
+                return Ok(());
+            }
         }
 
         Ok(())
@@ -510,14 +599,4 @@ impl RemoteNode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::should_reprocess_known_block;
-
-    #[test]
-    fn known_block_retry_is_limited_to_the_persistence_frontier() {
-        assert!(should_reprocess_known_block(8, 7));
-        assert!(!should_reprocess_known_block(9, 7));
-        assert!(!should_reprocess_known_block(7, 7));
-        assert!(!should_reprocess_known_block(0, u32::MAX));
-    }
-}
+mod tests;

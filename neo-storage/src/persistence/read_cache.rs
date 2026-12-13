@@ -43,7 +43,7 @@ pub struct PrefetchAdmission {
 struct CacheEntry<V> {
     value: V,
     access_count: u64,
-    last_access: Instant,
+    last_access: Option<Instant>,
     size_bytes: usize,
     /// Cache generation observed when this entry was written.
     ///
@@ -54,19 +54,21 @@ struct CacheEntry<V> {
 }
 
 impl<V> CacheEntry<V> {
-    fn new(value: V, size_bytes: usize, generation: u64) -> Self {
+    fn new(value: V, size_bytes: usize, generation: u64, track_time: bool) -> Self {
         Self {
             value,
             access_count: 1,
-            last_access: Instant::now(),
+            last_access: track_time.then(Instant::now),
             size_bytes,
             generation,
         }
     }
 
-    fn record_access(&mut self) {
+    fn record_access(&mut self, track_time: bool) {
         self.access_count += 1;
-        self.last_access = Instant::now();
+        if track_time {
+            self.last_access = Some(Instant::now());
+        }
     }
 }
 
@@ -156,7 +158,7 @@ impl ReadCacheStats {
         match old_bytes {
             Some(old_bytes) => self.replace_current_bytes(old_bytes, new_bytes),
             None => {
-                self.current_entries.fetch_add(1, Ordering::Relaxed);
+                self.current_entries.fetch_add(1, Ordering::Release);
                 self.current_bytes.fetch_add(new_bytes, Ordering::Relaxed);
             }
         }
@@ -196,12 +198,19 @@ impl ReadCacheStats {
 pub struct ReadCacheStatsSnapshot {
     /// Lookups served, missed, and entries dropped for the byte budget.
     pub counters: CacheCountersSnapshot,
+    /// Number of prefetch batches requested.
     pub prefetches: u64,
+    /// Number of reads satisfied by a prefetched entry.
     pub prefetch_hits: u64,
+    /// Total entries inserted into the cache.
     pub inserts: u64,
+    /// Current number of resident entries.
     pub current_entries: usize,
+    /// Current total size in bytes of resident entries.
     pub current_bytes: usize,
+    /// Lookups short-circuited as definite negatives by the bloom filter.
     pub bloom_filter_negatives: u64,
+    /// Total membership checks against the negative-lookup bloom filter.
     pub bloom_filter_checks: u64,
     /// Inserts rejected because the entry alone exceeded the per-entry budget.
     pub rejected_oversized: u64,
@@ -270,6 +279,21 @@ where
     generation: AtomicU64,
 }
 
+impl<K, V> std::fmt::Debug for ReadCache<K, V>
+where
+    K: Clone + Eq + Hash + BloomFilterKey,
+    V: Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCache")
+            .field("config", &self.config)
+            .field("stats", &self.stats)
+            .field("has_bloom_filter", &self.bloom_filter.is_some())
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl<K, V> ReadCache<K, V>
 where
     K: Clone + Eq + Hash + BloomFilterKey,
@@ -328,15 +352,16 @@ where
             return None;
         }
 
+        let track_time = self.config.ttl.is_some();
         let mut data = self.data.write();
 
-        if let Some(entry) = data.peek(key) {
+        if let Some(entry) = data.get_mut(key) {
             // Check TTL
             if let Some(ttl) = self.config.ttl
-                && entry.last_access.elapsed() > ttl
+                && entry.last_access.is_some_and(|ts| ts.elapsed() > ttl)
             {
                 // Entry expired
-                let entry = data.pop(key).expect("peeked cache entry must exist");
+                let entry = data.pop(key).expect("matched cache entry must exist");
                 self.record_eviction(entry.size_bytes);
 
                 if self.config.enable_stats {
@@ -344,11 +369,9 @@ where
                 }
                 return None;
             }
-        }
 
-        if let Some(entry) = data.get_mut(key) {
             // Update entry
-            entry.record_access();
+            entry.record_access(track_time);
             let value = entry.value.clone();
 
             if self.config.enable_stats {
@@ -377,11 +400,12 @@ where
             return;
         }
 
+        let track_time = self.config.ttl.is_some();
+        let bloom_hash = self.bloom_filter.as_ref().map(|_| key.hash_for_bloom());
         let generation = self.next_generation();
         let mut data = self.data.write();
-        if data.peek(&key).is_some() {
-            let _ = data.get_mut(&key);
-        }
+        // Promote an existing key once up front so LRU eviction drops older peers first.
+        let _ = data.get_mut(&key);
 
         // Check if adding this would exceed byte limit
         while self.projected_bytes_after_put(&data, &key, size_bytes) > self.config.max_bytes
@@ -405,15 +429,17 @@ where
             return;
         }
 
-        // Insert new entry
-        let entry = CacheEntry::new(value, size_bytes, generation);
-        let key_for_bloom = key.clone();
-        let is_new = self.push_cache_entry(&mut data, key, entry);
-
-        // Update bloom filter for new entries
-        if is_new && let Some(ref bloom) = self.bloom_filter {
-            bloom.insert_hash(key_for_bloom.hash_for_bloom());
+        // Update bloom filter BEFORE committing `current_entries` release
+        // so concurrent `remove` sees the bloom bit whenever it sees non-zero entries.
+        if let Some(ref bloom) = self.bloom_filter
+            && let Some(hash) = bloom_hash
+        {
+            bloom.insert_hash(hash);
         }
+
+        // Insert new entry
+        let entry = CacheEntry::new(value, size_bytes, generation, track_time);
+        let _ = self.push_cache_entry(&mut data, key, entry);
 
         trace!(target: "neo", size_bytes, "cache insert");
     }
@@ -489,7 +515,8 @@ where
             }
         }
 
-        let mut keys_for_bloom = Vec::with_capacity(accepted.len());
+        let track_time = self.config.ttl.is_some();
+        let collect_bloom = self.bloom_filter.is_some();
 
         for (key, value, size_bytes) in accepted {
             // Never insert past the budget, even when eviction could not free
@@ -506,20 +533,13 @@ where
                 continue;
             }
 
-            let entry = CacheEntry::new(value, size_bytes, source_generation);
-            let key_for_bloom = key.clone();
-            if self.push_cache_entry(&mut data, key, entry) {
-                keys_for_bloom.push(key_for_bloom);
-            }
-            report.admitted += 1;
-            report.bytes = report.bytes.saturating_add(size_bytes);
-        }
-
-        // Update bloom filter
-        if let Some(ref bloom) = self.bloom_filter {
-            for key in keys_for_bloom {
+            if collect_bloom && let Some(ref bloom) = self.bloom_filter {
                 bloom.insert_hash(key.hash_for_bloom());
             }
+            let entry = CacheEntry::new(value, size_bytes, source_generation, track_time);
+            let _ = self.push_cache_entry(&mut data, key, entry);
+            report.admitted += 1;
+            report.bytes = report.bytes.saturating_add(size_bytes);
         }
 
         self.stats
@@ -539,6 +559,9 @@ where
 
     /// Removes a value from the cache.
     pub fn remove(&self, key: &K) -> Option<V> {
+        if self.stats.current_entries.load(Ordering::Relaxed) == 0 || !self.fast_bloom_check(key) {
+            return None;
+        }
         let mut data = self.data.write();
 
         if let Some(entry) = data.pop(key) {
@@ -547,6 +570,30 @@ where
             Some(entry.value)
         } else {
             None
+        }
+    }
+
+    /// Removes all matching `keys` from the cache under a single write lock,
+    /// skipping locking completely when the cache is empty.
+    pub fn remove_batch<'a, I>(&self, keys: I)
+    where
+        I: IntoIterator<Item = &'a K>,
+        K: 'a,
+    {
+        if self.stats.current_entries.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut data = self.data.write();
+        if data.is_empty() {
+            return;
+        }
+        for key in keys {
+            if !self.fast_bloom_check(key) {
+                continue;
+            }
+            if let Some(entry) = data.pop(key) {
+                self.stats.record_cache_removal(entry.size_bytes);
+            }
         }
     }
 

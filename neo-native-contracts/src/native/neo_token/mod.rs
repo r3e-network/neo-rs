@@ -50,6 +50,7 @@ static NEO_HASH: LazyLock<UInt160> =
 ///
 /// This type exposes the canonical identifiers used throughout the node and
 /// wires the NEP-17 surface alongside governance and committee management.
+#[derive(Debug)]
 pub struct NeoToken {
     methods: &'static [NativeMethod],
 }

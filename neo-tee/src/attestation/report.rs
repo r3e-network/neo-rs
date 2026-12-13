@@ -66,14 +66,14 @@ impl QuoteValidationResult {
 mod bytes64 {
     use super::*;
 
-    pub fn serialize<S>(data: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(data: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_str(&Hex::encode(data))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -111,14 +111,14 @@ mod bytes64 {
 mod bytes16 {
     use super::*;
 
-    pub fn serialize<S>(data: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(data: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_str(&Hex::encode(data))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 16], D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 16], D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -536,8 +536,22 @@ impl Quote {
             return None;
         }
 
-        // Parse SGX quote v3 header.
+        // Parse SGX quote v3/v4 header.
         let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if version != 3 && version != 4 {
+            return None;
+        }
+        // DCAP v4 shares the 48-byte header but introduces tee_type at bytes[4..8]:
+        // only SGX (0x0000_0000) matches the 384-byte sgx_report_body_t layout;
+        // TDX (0x0000_0081) uses a 584-byte body and would misalign every field.
+        if version == 4 && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 0 {
+            return None;
+        }
+        let signature_data_len =
+            u32::from_le_bytes([bytes[432], bytes[433], bytes[434], bytes[435]]) as usize;
+        if 436usize.checked_add(signature_data_len) != Some(bytes.len()) {
+            return None;
+        }
         let signature_type = u16::from_le_bytes([bytes[2], bytes[3]]); // att_key_type
 
         // Preserve header att_key_data_0 in legacy fields.
@@ -624,8 +638,8 @@ impl Quote {
 
     /// Validate the quote against expected values
     pub fn validate(&self, options: &QuoteValidationOptions) -> QuoteValidationResult {
-        // Check quote version (v3 or later for ECDSA)
-        if self.version < 3 {
+        // Check quote version (v3 or v4 SGX ECDSA quotes)
+        if self.version != 3 && self.version != 4 {
             return QuoteValidationResult::UnsupportedQuoteType;
         }
 
@@ -677,279 +691,4 @@ impl Quote {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_simulated_report() {
-        let report_data = [0x42u8; 64];
-        let report = AttestationReport::simulated(report_data);
-
-        assert_eq!(report.report_type, ReportType::Simulated);
-        assert_eq!(report.report_data, report_data);
-        assert!(report.verify());
-    }
-
-    #[test]
-    fn test_report_serialization() {
-        let report = AttestationReport::simulated([0u8; 64]);
-        let bytes = report.to_bytes();
-        let restored = AttestationReport::from_bytes(&bytes).unwrap();
-
-        assert_eq!(restored.mrenclave, report.mrenclave);
-        assert_eq!(restored.mrsigner, report.mrsigner);
-    }
-
-    #[test]
-    fn test_timestamp_verification() {
-        let report = AttestationReport::simulated([0u8; 64]);
-
-        // Should be valid within 24 hours
-        assert!(report.verify_timestamp(Duration::from_secs(MAX_REPORT_AGE_SECONDS)));
-
-        // Should be valid within 1 second (assuming test runs fast)
-        assert!(report.verify_timestamp(Duration::from_secs(1)));
-
-        // A report generated in the past must be rejected by a zero max-age.
-        // Using `simulated()`'s `now()` timestamp here was a race: on a fast
-        // machine the age can be exactly 0 and satisfy `age <= max_age`.
-        let mut expired = AttestationReport::simulated([0u8; 64]);
-        expired.timestamp = SystemTime::now() - Duration::from_secs(2);
-        assert!(!expired.verify_timestamp(Duration::from_secs(0)));
-    }
-
-    #[test]
-    fn test_security_version_verification() {
-        let mut report = AttestationReport::simulated([0u8; 64]);
-        report.isv_svn = 5;
-
-        assert!(report.verify_security_version(1));
-        assert!(report.verify_security_version(5));
-        assert!(!report.verify_security_version(6));
-    }
-
-    #[test]
-    fn test_mrenclave_verification() {
-        let expected = [0x42u8; 32];
-        let report = AttestationReport::simulated_with_measurements([0u8; 64], expected, [0u8; 32]);
-
-        assert!(report.verify_mrenclave(&expected));
-        assert!(!report.verify_mrenclave(&[0x00u8; 32]));
-    }
-
-    #[test]
-    fn test_mrsigner_verification() {
-        let expected = [0x42u8; 32];
-        let report = AttestationReport::simulated_with_measurements([0u8; 64], [0u8; 32], expected);
-
-        assert!(report.verify_mrsigner(&expected));
-        assert!(!report.verify_mrsigner(&[0x00u8; 32]));
-    }
-
-    #[test]
-    fn test_full_validation() {
-        let mrenclave = [0x42u8; 32];
-        let mrsigner = [0x43u8; 32];
-
-        let report = AttestationReport::simulated_with_measurements([0u8; 64], mrenclave, mrsigner);
-
-        let options = QuoteValidationOptions {
-            expected_mrenclave: Some(mrenclave),
-            expected_mrsigner: Some(mrsigner),
-            min_isv_svn: 1,
-            max_age: Duration::from_secs(MAX_REPORT_AGE_SECONDS),
-            require_non_debug: false,
-        };
-
-        assert_eq!(report.validate(&options), QuoteValidationResult::Valid);
-
-        // Wrong MRENCLAVE
-        let wrong_options = QuoteValidationOptions {
-            expected_mrenclave: Some([0x00u8; 32]),
-            expected_mrsigner: Some(mrsigner),
-            min_isv_svn: 1,
-            max_age: Duration::from_secs(MAX_REPORT_AGE_SECONDS),
-            require_non_debug: false,
-        };
-        assert_eq!(
-            report.validate(&wrong_options),
-            QuoteValidationResult::InvalidMrEnclave
-        );
-    }
-
-    #[test]
-    fn test_quote_validation_result() {
-        assert!(QuoteValidationResult::Valid.is_valid());
-        assert!(!QuoteValidationResult::Expired.is_valid());
-        assert!(!QuoteValidationResult::InvalidMrEnclave.is_valid());
-
-        assert_eq!(QuoteValidationResult::Valid.description(), "Quote is valid");
-        assert_eq!(
-            QuoteValidationResult::Expired.description(),
-            "Quote has expired"
-        );
-    }
-
-    #[test]
-    fn test_quote_parse_too_short() {
-        let short_bytes = vec![0u8; 100];
-        assert!(Quote::from_bytes(&short_bytes).is_none());
-    }
-
-    #[test]
-    fn test_quote_parse_minimal() {
-        // Create a minimal valid SGX quote v3 structure (436-byte fixed prefix).
-        let mut bytes = vec![0u8; 436];
-
-        // Set version to 3 (ECDSA)
-        bytes[0] = 3;
-        bytes[1] = 0;
-
-        // Set signature type to ECDSA
-        bytes[2] = 2;
-        bytes[3] = 0;
-
-        // Set ISV SVN to valid value (at offset 48 + 258)
-        bytes[48 + 258] = 1;
-        bytes[48 + 259] = 0;
-
-        let quote = Quote::from_bytes(&bytes).unwrap();
-        assert_eq!(quote.version, 3);
-        assert_eq!(quote.signature_type, 2);
-        assert_eq!(quote.isv_svn, 1);
-    }
-
-    #[test]
-    fn test_quote_parse_uses_sgx_v3_report_body_offsets() {
-        let mut bytes = vec![0u8; 436];
-        bytes[0] = 3;
-        bytes[2] = 2;
-
-        let mrenclave = [0x11u8; 32];
-        let mrsigner = [0x22u8; 32];
-        let report_data = [0x33u8; 64];
-
-        bytes[48 + 64..48 + 96].copy_from_slice(&mrenclave);
-        bytes[48 + 128..48 + 160].copy_from_slice(&mrsigner);
-        bytes[48 + 320..48 + 384].copy_from_slice(&report_data);
-
-        bytes[48 + 48] = 0x02; // debug bit
-        bytes[48 + 256] = 0x34;
-        bytes[48 + 257] = 0x12; // isv_prod_id = 0x1234
-        bytes[48 + 258] = 0x78;
-        bytes[48 + 259] = 0x56; // isv_svn = 0x5678
-
-        let quote = Quote::from_bytes(&bytes).expect("quote should parse");
-        assert_eq!(quote.mrenclave, mrenclave);
-        assert_eq!(quote.mrsigner, mrsigner);
-        assert_eq!(quote.report_data, report_data);
-        assert_eq!(quote.attributes[0] & 0x02, 0x02);
-        assert_eq!(quote.isv_prod_id, 0x1234);
-        assert_eq!(quote.isv_svn, 0x5678);
-    }
-
-    /// Build a minimal 436-byte SGX quote v3 prefix carrying the given fields.
-    fn build_quote(
-        mrenclave: [u8; 32],
-        mrsigner: [u8; 32],
-        report_data: [u8; 64],
-        isv_prod_id: u16,
-        isv_svn: u16,
-        debug: bool,
-    ) -> Vec<u8> {
-        let mut bytes = vec![0u8; 436];
-        bytes[0] = 3; // version 3 (ECDSA)
-        bytes[2] = 2; // ECDSA signature type
-        bytes[48 + 64..48 + 96].copy_from_slice(&mrenclave);
-        bytes[48 + 128..48 + 160].copy_from_slice(&mrsigner);
-        bytes[48 + 320..48 + 384].copy_from_slice(&report_data);
-        if debug {
-            bytes[48 + 48] = 0x02;
-        }
-        bytes[48 + 256..48 + 258].copy_from_slice(&isv_prod_id.to_le_bytes());
-        bytes[48 + 258..48 + 260].copy_from_slice(&isv_svn.to_le_bytes());
-        bytes
-    }
-
-    fn quote_backed_report(
-        mrenclave: [u8; 32],
-        mrsigner: [u8; 32],
-        report_data: [u8; 64],
-    ) -> AttestationReport {
-        let mut report =
-            AttestationReport::simulated_with_measurements(report_data, mrenclave, mrsigner);
-        report.report_type = ReportType::Remote;
-        report.quote = Some(build_quote(mrenclave, mrsigner, report_data, 1, 1, false));
-        report
-    }
-
-    #[test]
-    fn test_quote_binding_accepts_matching_fields() {
-        let mrenclave = [0x11u8; 32];
-        let mrsigner = [0x22u8; 32];
-        let report_data = [0x33u8; 64];
-
-        let report = quote_backed_report(mrenclave, mrsigner, report_data);
-        assert_eq!(report.verify_quote_binding(), QuoteValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_quote_binding_rejects_tampered_measurements() {
-        let mrenclave = [0x11u8; 32];
-        let mrsigner = [0x22u8; 32];
-        let report_data = [0x33u8; 64];
-
-        let mut report = quote_backed_report(mrenclave, mrsigner, report_data);
-        report.mrenclave = [0x99u8; 32];
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::ReportQuoteMismatch
-        );
-
-        let mut report = quote_backed_report(mrenclave, mrsigner, report_data);
-        report.mrsigner = [0x99u8; 32];
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::ReportQuoteMismatch
-        );
-    }
-
-    #[test]
-    fn test_quote_binding_rejects_tampered_version_and_report_data() {
-        let mrenclave = [0x11u8; 32];
-        let mrsigner = [0x22u8; 32];
-        let report_data = [0x33u8; 64];
-
-        let mut report = quote_backed_report(mrenclave, mrsigner, report_data);
-        report.isv_svn = 9;
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::ReportQuoteMismatch
-        );
-
-        let mut report = quote_backed_report(mrenclave, mrsigner, report_data);
-        report.report_data = [0x44u8; 64];
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::ReportQuoteMismatch
-        );
-
-        let mut report = quote_backed_report(mrenclave, mrsigner, report_data);
-        report.attributes.debug = true;
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::ReportQuoteMismatch
-        );
-    }
-
-    #[test]
-    fn test_quote_binding_requires_a_quote() {
-        let mut report = AttestationReport::simulated([0u8; 64]);
-        report.report_type = ReportType::Remote;
-
-        assert_eq!(
-            report.verify_quote_binding(),
-            QuoteValidationResult::InvalidFormat
-        );
-    }
-}
+mod tests;

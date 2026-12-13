@@ -2,19 +2,28 @@
 
 use std::net::IpAddr;
 
-/// Resolves the URL host and returns the socket addresses the request may
-/// connect to, or `None` when the host must not be contacted (localhost
-/// names, internal addresses).
+/// Outcome of resolving and validating a remote URL host against the SSRF policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedHostAddresses {
+    /// Host is a validated non-internal IP literal; connect directly without pinning.
+    Literal,
+    /// Host DNS resolved to one or more validated non-internal addresses to pin.
+    Resolved(Vec<std::net::SocketAddr>),
+    /// Host is localhost, internal, or otherwise blocked by SSRF policy.
+    Blocked,
+}
+
+/// Resolves the URL host and returns the validated socket addresses the request
+/// may connect to, or [`ValidatedHostAddresses::Blocked`] when blocked.
 ///
 /// EVERY resolved address is checked — inspecting only the first record
 /// lets multi-address responses or DNS rebinds slip an internal target
 /// through. Callers must pin the connection to the returned addresses (via
-/// reqwest `resolve`) so the checked addresses and the address actually
-/// connected to cannot diverge. An empty Vec means "validated, nothing to
-/// pin" (raw IP literal hosts).
+/// reqwest `resolve_to_addrs`) so the checked addresses and the address actually
+/// connected to cannot diverge.
 pub async fn validated_external_addresses(
     uri: &url::Url,
-) -> Result<Option<Vec<std::net::SocketAddr>>, std::io::Error> {
+) -> Result<ValidatedHostAddresses, std::io::Error> {
     let Some(host) = uri.host_str() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -24,33 +33,41 @@ pub async fn validated_external_addresses(
 
     // Check for common localhost names
     if is_localhost_name(host) {
-        return Ok(None);
+        return Ok(ValidatedHostAddresses::Blocked);
     }
 
-    // Raw IP address: no resolution step to race with; still enforce the
-    // internal filter. The caller connects to this literal host directly.
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // Raw IP address (strip IPv6 brackets from `url::Url::host_str()`):
+    // no DNS step to race with; enforce the internal filter directly.
+    let literal_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal_host.parse::<IpAddr>() {
         return Ok(if is_internal_ip(ip) {
-            None
+            ValidatedHostAddresses::Blocked
         } else {
-            Some(Vec::new())
+            ValidatedHostAddresses::Literal
         });
     }
 
     let mut addrs = Vec::new();
     for addr in tokio::net::lookup_host((host, 0u16)).await? {
         if is_internal_ip(addr.ip()) {
-            return Ok(None);
+            return Ok(ValidatedHostAddresses::Blocked);
         }
         addrs.push(addr);
     }
 
-    Ok(Some(addrs))
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS lookup returned no addresses",
+        ));
+    }
+
+    Ok(ValidatedHostAddresses::Resolved(addrs))
 }
 
 /// Check if a hostname is a localhost variant.
 pub fn is_localhost_name(host: &str) -> bool {
-    let host_lower = host.to_ascii_lowercase();
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     matches!(
         host_lower.as_str(),
         "localhost"
@@ -72,34 +89,49 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
             }
             let octets = ip.octets();
             match octets[0] {
-                0 => true,                                    // 0.0.0.0/8 (current network)
-                10 => true,                                   // 10.0.0.0/8 (private)
-                127 => true,                                  // 127.0.0.0/8 (loopback)
-                169 if octets[1] == 254 => true,              // 169.254.0.0/16 (link-local)
-                172 if (16..32).contains(&octets[1]) => true, // 172.16.0.0/12 (private)
+                0 => true,                                     // 0.0.0.0/8 (current network)
+                10 => true,                                    // 10.0.0.0/8 (private)
+                100 if (64..128).contains(&octets[1]) => true, // 100.64.0.0/10 (CGNAT)
+                127 => true,                                   // 127.0.0.0/8 (loopback)
+                169 if octets[1] == 254 => true,               // 169.254.0.0/16 (link-local)
+                172 if (16..32).contains(&octets[1]) => true,  // 172.16.0.0/12 (private)
                 192 => match octets[1] {
                     0 if octets[2] == 0 || octets[2] == 2 => true, // 192.0.0.0/24, 192.0.2.0/24 (test)
                     88 if octets[2] == 99 => true,                 // 192.88.99.0/24 (6to4 relay)
                     168 => true,                                   // 192.168.0.0/16 (private)
                     _ => false,
                 },
-                198 if octets[1] == 18 => true, // 198.18.0.0/15 (benchmark)
-                198 if (51..=100).contains(&octets[1]) => true, // 198.51.100.0/24, 203.0.113.0/24 (test)
+                198 if octets[1] == 18 || octets[1] == 19 => true, // 198.18.0.0/15 (benchmark)
+                198 if octets[1] == 51 && octets[2] == 100 => true, // 198.51.100.0/24 (TEST-NET-2)
                 203 if octets[1] == 0 && octets[2] == 113 => true, // 203.0.113.0/24 (test)
-                224..=239 => true,                              // 224.0.0.0/4 (multicast)
-                240..=255 => true,                              // 240.0.0.0/4 (reserved)
+                224..=239 => true,                                 // 224.0.0.0/4 (multicast)
+                240..=255 => true,                                 // 240.0.0.0/4 (reserved)
                 _ => false,
             }
         }
         IpAddr::V6(ip) => {
+            let segments = ip.segments();
             if ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || ((ip.segments()[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
-                || ((ip.segments()[0] & 0xffc0) == 0xfe80)
-            // fe80::/10 (link-local)
+                || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
+                || ((segments[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
+                || ((segments[0] & 0xffc0) == 0xfec0) // fec0::/10 (site-local)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4]) // 64:ff9b::/96 (NAT64)
+                || (segments[0..6] == [0; 6])
+            // ::/96 (deprecated IPv4-compatible, loopback, unspecified)
             {
                 return true;
+            }
+            // Handle 6to4 prefix (2002::/16) embedding an IPv4 address (bytes 2..6).
+            if segments[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_internal_ip(IpAddr::V4(embedded));
             }
             // Check for IPv4-mapped addresses
             if let Some(ipv4) = ip.to_ipv4_mapped() {
@@ -185,15 +217,47 @@ mod tests {
         assert!(is_internal_ip("::".parse().unwrap()));
         assert!(is_internal_ip("fc00::1".parse().unwrap()));
         assert!(is_internal_ip("fe80::1".parse().unwrap()));
+        assert!(is_internal_ip("fec0::1".parse().unwrap()));
+        assert!(is_internal_ip("2002:7f00:0001::".parse().unwrap()));
+        assert!(is_internal_ip("2002:0a00:0001::".parse().unwrap()));
+        assert!(!is_internal_ip("2002:0808:0808::".parse().unwrap()));
+        assert!(is_internal_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_internal_ip("::127.0.0.1".parse().unwrap()));
         assert!(!is_internal_ip("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_internal_ip_cgnat_and_benchmark_and_test_net_2() {
+        assert!(is_internal_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_internal_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_internal_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_internal_ip("198.19.255.254".parse().unwrap()));
+        assert!(is_internal_ip("198.51.100.42".parse().unwrap()));
+        assert!(!is_internal_ip("198.60.0.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn validated_external_addresses_strips_ipv6_brackets() {
+        let public_v6 = url::Url::parse("https://[2001:4860:4860::8888]/data").unwrap();
+        assert_eq!(
+            validated_external_addresses(&public_v6).await.unwrap(),
+            ValidatedHostAddresses::Literal
+        );
+
+        let local_v6 = url::Url::parse("https://[::1]/secret").unwrap();
+        assert_eq!(
+            validated_external_addresses(&local_v6).await.unwrap(),
+            ValidatedHostAddresses::Blocked
+        );
     }
 
     #[test]
     fn test_is_localhost_name() {
         assert!(is_localhost_name("localhost"));
+        assert!(is_localhost_name("localhost."));
         assert!(is_localhost_name("LOCALHOST"));
         assert!(is_localhost_name("localhost.localdomain"));
-        assert!(is_localhost_name("myhost.local"));
+        assert!(is_localhost_name("myhost.local."));
         assert!(!is_localhost_name("example.com"));
     }
 

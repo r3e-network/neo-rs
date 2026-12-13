@@ -17,7 +17,7 @@ use super::GasToken;
 use crate::native::fungible_token::PREFIX_ACCOUNT as ACCOUNT_PREFIX;
 use crate::native::{LedgerContract, NativeContract, NativeHelpers, NeoToken, PolicyContract};
 use neo_cryptography::Hex;
-use neo_protocol::ProtocolSettings;
+use neo_protocol::Hardfork;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_smart_contract::impl_native_contract;
@@ -37,11 +37,19 @@ impl NativeContract for GasToken {
         Self::ID
     }
 
-    fn is_active(&self, _settings: &ProtocolSettings, _block_height: u32) -> bool {
+    fn is_active_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> bool {
         true
     }
 
-    fn supported_standards(&self, _settings: &ProtocolSettings, _block_height: u32) -> Vec<String> {
+    fn supported_standards_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> Vec<String> {
         Self::supported_standards_metadata()
     }
 
@@ -81,8 +89,10 @@ impl NativeContract for GasToken {
             return Ok(());
         }
 
-        let block = engine.get_persisting_block()?;
-        let block_hash = block.header.clone().hash();
+        let block = engine
+            .persisting_block_arc()
+            .ok_or_else(|| CoreError::native_contract("No persisting block available"))?;
+        let block_hash = block.header.hash();
 
         let mut total_network_fee: i64 = 0;
         let snapshot = engine.snapshot_cache();
@@ -94,10 +104,10 @@ impl NativeContract for GasToken {
             let Some(sender) = tx.sender() else { continue };
             let total_fee = tx.system_fee() + tx.network_fee();
             let burn_amount = BigInt::from(total_fee);
-            let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
-            let sender_balance_key =
-                StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender).to_array();
             if Self::is_watched_account(&sender) {
+                let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                let sender_balance_key =
+                    StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender).to_array();
                 tracing::info!(
                     target: "neo",
                     block_index = block.index(),
@@ -112,40 +122,41 @@ impl NativeContract for GasToken {
                     "watched GAS on_persist sender burn preparation"
                 );
             }
-            if pre_balance < burn_amount {
-                // Diagnostic: dump key state to understand why sender has insufficient GAS
-                let total_supply = self.total_supply_snapshot(snapshot_ref);
-                // Diagnostics only: a configuration without standby validators
-                // has no BFT address to report, and constructing one would
-                // panic inside the multi-sig script builder.
-                let bft_account = {
-                    let validators = engine.protocol_settings().standby_validators();
-                    (!validators.is_empty()).then(|| {
-                        crate::native::helpers::NativeHelpers::get_bft_address(&validators)
-                    })
-                };
-                let bft_balance =
-                    bft_account.map(|account| self.balance_of_snapshot(snapshot_ref, &account));
-                let ledger = LedgerContract::new();
-                let current_idx = ledger.current_index(snapshot_ref).unwrap_or(999999);
-                tracing::warn!(
-                    target: "neo",
-                    block_index = block.index(),
-                    block_hash = %block_hash,
-                    tx_hash = %tx.hash(),
-                    sender = %sender,
-                    system_fee = tx.system_fee(),
-                    network_fee = tx.network_fee(),
-                    burn_amount = %burn_amount,
-                    pre_balance = %pre_balance,
-                    total_supply = %total_supply,
-                    bft_address = ?bft_account,
-                    bft_balance = ?bft_balance,
-                    ledger_current_index = current_idx,
-                    "insufficient sender balance before gas burn"
-                );
-            }
             self.burn(engine, &sender, &burn_amount).map_err(|err| {
+                let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                if pre_balance < burn_amount {
+                    // Diagnostic: dump key state to understand why sender has insufficient GAS
+                    let total_supply = self.total_supply_snapshot(snapshot_ref);
+                    // Diagnostics only: a configuration without standby validators
+                    // has no BFT address to report, and constructing one would
+                    // panic inside the multi-sig script builder.
+                    let bft_account = {
+                        let validators = engine.protocol_settings().standby_validators();
+                        (!validators.is_empty()).then(|| {
+                            crate::native::helpers::NativeHelpers::get_bft_address(&validators)
+                        })
+                    };
+                    let bft_balance =
+                        bft_account.map(|account| self.balance_of_snapshot(snapshot_ref, &account));
+                    let ledger = LedgerContract::new();
+                    let current_idx = ledger.current_index(snapshot_ref).unwrap_or(999999);
+                    tracing::warn!(
+                        target: "neo",
+                        block_index = block.index(),
+                        block_hash = %block_hash,
+                        tx_hash = %tx.hash(),
+                        sender = %sender,
+                        system_fee = tx.system_fee(),
+                        network_fee = tx.network_fee(),
+                        burn_amount = %burn_amount,
+                        pre_balance = %pre_balance,
+                        total_supply = %total_supply,
+                        bft_address = ?bft_account,
+                        bft_balance = ?bft_balance,
+                        ledger_current_index = current_idx,
+                        "insufficient sender balance before gas burn"
+                    );
+                }
                 CoreError::native_contract(format!(
                     "GasToken burn failed at block {} ({block_hash}), tx {} sender {sender} (system_fee={}, network_fee={}, burn={burn_amount}, balance={pre_balance}): {err}",
                     block.index(),

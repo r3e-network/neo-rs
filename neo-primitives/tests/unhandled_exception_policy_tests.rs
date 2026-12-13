@@ -1,3 +1,5 @@
+//! Integration tests for `UnhandledExceptionPolicy` and panic helpers.
+
 use neo_primitives::{UnhandledExceptionPolicy, panic_message};
 use std::sync::atomic::{AtomicBool, Ordering};
 

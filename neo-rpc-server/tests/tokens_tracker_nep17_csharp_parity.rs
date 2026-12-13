@@ -1,3 +1,5 @@
+//! Integration tests verifying NEP-17 token tracker parity with Neo C# history indexing.
+
 use neo_ledger::ApplicationExecuted;
 use neo_native_contracts::native::{GasToken, NativeContract, NeoToken};
 use neo_primitives::TriggerType;

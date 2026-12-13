@@ -220,10 +220,17 @@ async fn replayed_rejected_signature_message_skips_reverification() {
         executed_after_first, 1,
         "first delivery must execute exactly one secp256r1 verification"
     );
+    let rejected_hash = ConsensusService::rejected_message_key(&msg_hash, &payload.witness);
     assert!(
         service
             .context()
-            .has_recently_rejected_message(&msg_hash, current_timestamp())
+            .has_recently_rejected_message(&rejected_hash, current_timestamp())
+    );
+    assert!(
+        !service
+            .context()
+            .has_recently_rejected_message(&msg_hash, current_timestamp()),
+        "unsigned msg_hash itself must not be cached in rejected_message_hashes"
     );
 
     // Replaying the identical rejected payload must be dropped before any

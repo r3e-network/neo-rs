@@ -3,7 +3,7 @@
 //!
 //! The generic engine — request/timer loops, URL dispatch, dedup, signature
 //! aggregation, HTTPS/NeoFS transports — lives in the `neo-oracle` crate.
-//! This module composes it with the neo-core adapters in [`super::adapters`]
+//! This module composes it with the neo-core adapters in `super::adapters`
 //! and preserves the historical `OracleService::new(settings,
 //! Arc<NeoSystem>)` construction API for consumers (neo-node startup,
 //! neo-rpc).
@@ -13,7 +13,7 @@ mod response_tx_tests;
 
 pub(super) use super::OracleServiceSettings;
 use super::adapters::{
-    CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier,
+    CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier, CoreSnapshot,
     CoreSnapshotFactory, CoreTxRelay,
 };
 use crate::neo_system::NeoSystem;
@@ -34,10 +34,10 @@ use std::sync::Arc;
 /// building, relay and signature verification.
 ///
 /// Only the host entry points are exposed here — construction, self-reference
-/// wiring, signer installation and `submitoracleresponse` handling. The
-/// engine's operational surface (start/stop, lifecycle status, dedup and queue
-/// metrics) stays on [`EngineService`], which owns those loops; mirroring it
-/// here would add a second surface with no consumer.
+/// wiring, signer installation, wallet-change notification, lifecycle shutdown
+/// (`stop`), and `submitoracleresponse` handling. The engine's operational
+/// status, dedup and queue metrics stay on [`EngineService`], which owns those
+/// loops.
 pub struct OracleService {
     inner: Arc<
         EngineService<
@@ -49,6 +49,12 @@ pub struct OracleService {
             CoreSignatureVerifier,
         >,
     >,
+}
+
+impl std::fmt::Debug for OracleService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OracleService").finish_non_exhaustive()
+    }
 }
 
 impl OracleService {
@@ -78,6 +84,25 @@ impl OracleService {
         let network = self.inner.settings().network;
         self.inner
             .set_signer(Some(Arc::new(CoreOracleSigner::new(network, signer))));
+    }
+
+    /// Stops the background Oracle processing and timer loops and marks the
+    /// service as stopped.
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+
+    /// Notifies the Oracle service of the currently active node wallet,
+    /// starting or stopping background processing according to settings.
+    pub fn on_wallet_changed(&self, wallet: Option<Arc<dyn Wallet>>) {
+        self.inner
+            .handle_wallet_changed(wallet.map(|w| Arc::new(CoreOracleWallet::new(w))));
+    }
+
+    /// Returns the current lifecycle status of the underlying Oracle engine.
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> neo_oracle::OracleStatus {
+        self.inner.status()
     }
 
     /// Signs `payload` with the installed trusted signer (fails closed).
@@ -117,15 +142,17 @@ impl crate::events::handlers::CommittingHandler for OracleService {
         &self,
         system: &dyn std::any::Any,
         _block: &neo_protocol::execution::Block,
-        _snapshot: &neo_storage::persistence::PersistenceDataCache,
+        snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) {
         let Some(system) = system.downcast_ref::<NeoSystem>() else {
             return;
         };
-        // The engine takes a fresh store snapshot; the committing snapshot of
-        // this hook covers the same committed state at this point.
-        self.inner.handle_committing(system.settings().network);
+        // Inspect the committing snapshot directly (before Step 13 commits it to
+        // the backing store), matching C# `OracleService.Blockchain_Committing_Handler`.
+        let committing_snapshot = CoreSnapshot::new(snapshot.clone(), system.settings().clone());
+        self.inner
+            .handle_committing_with_snapshot(system.settings().network, &committing_snapshot);
     }
 }
 
@@ -451,5 +478,18 @@ mod task34_signing_tests {
         assert_ne!(request.key_ref, fallback);
         assert_eq!(request.purpose, SignPurpose::OracleResponse);
         assert_eq!(context, harness.context);
+    }
+
+    #[tokio::test]
+    async fn oracle_service_stop_transitions_to_stopped() {
+        let registered = KeyRef::new("oracle-hsm-34", "oracle-key-34-v7", 1);
+        let harness = signing_harness(registered.clone(), registered, 0x54);
+        assert_eq!(
+            harness.service.status(),
+            neo_oracle::OracleStatus::Unstarted
+        );
+        harness.service.on_wallet_changed(None);
+        harness.service.stop();
+        assert_eq!(harness.service.status(), neo_oracle::OracleStatus::Stopped);
     }
 }

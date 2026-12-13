@@ -20,10 +20,12 @@ use crate::StateRoot;
 use crate::commit_handlers::{
     PREFIX_STATE_ROOT, STATE_ROOT_STORAGE_ID, deserialize_state_root_record, state_root_record_key,
 };
+use crate::store::PREFIX_LOCAL_ROOT_INDEX;
 
 /// Error type for state verification operations.
 #[derive(Debug, Clone)]
 pub struct StateVerificationError {
+    /// Human-readable error description.
     pub message: String,
 }
 
@@ -81,6 +83,14 @@ pub struct StoreStateRootSource {
     settings: ProtocolSettings,
 }
 
+impl std::fmt::Debug for StoreStateRootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreStateRootSource")
+            .field("network", &self.settings.network)
+            .finish_non_exhaustive()
+    }
+}
+
 impl StoreStateRootSource {
     /// Creates a source over the canonical state-root storage layout.
     #[must_use]
@@ -97,21 +107,32 @@ impl StateRootSource for StoreStateRootSource {
     }
 
     fn current_index(&self) -> Option<u32> {
+        // Fast O(1) path via the highest backward record in lexicographic big-endian
+        // order: `[PREFIX_STATE_ROOT, index_be]`. The very first valid 5-byte entry in
+        // `SeekDirection::Backward` is the highest persisted state root index.
         let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
-        let mut highest = None;
-        for (key, item) in self.store.find(Some(&prefix), SeekDirection::Forward) {
+        for (key, item) in self.store.find(Some(&prefix), SeekDirection::Backward) {
             let raw = key.key();
             if raw.len() != 5 || raw[0] != PREFIX_STATE_ROOT {
                 continue;
             }
             let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-            if deserialize_state_root_record(index, item.value()).is_some()
-                && highest.is_none_or(|current| index > current)
-            {
-                highest = Some(index);
+            if deserialize_state_root_record(index, item.value()).is_some() {
+                return Some(index);
             }
         }
-        highest
+
+        // Fall back to the local root progress cursor if present.
+        if let Some(item) = self.store.try_get(&StorageKey::new(
+            STATE_ROOT_STORAGE_ID,
+            vec![PREFIX_LOCAL_ROOT_INDEX],
+        )) && let Ok(bytes) = <[u8; 8]>::try_from(item.value())
+            && let Ok(index) = u32::try_from(u64::from_be_bytes(bytes))
+            && self.state_root_at(index).is_some()
+        {
+            return Some(index);
+        }
+        None
     }
 
     fn protocol_settings(&self) -> &ProtocolSettings {
@@ -182,6 +203,15 @@ pub struct StateServiceVerification {
     settings: ProtocolSettings,
     armed: AtomicBool,
     _signer: TrustedSignerClient,
+}
+
+impl std::fmt::Debug for StateServiceVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateServiceVerification")
+            .field("network", &self.settings.network)
+            .field("armed", &self.armed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl StateServiceVerification {
@@ -374,6 +404,17 @@ mod tests {
         settings.network = 0x42_4242;
         let height: u32 = 5;
 
+        let mut current_block_payload = vec![0u8; 36];
+        current_block_payload[32..36].copy_from_slice(&(height - 1).to_le_bytes());
+        persist_bytes(
+            &store,
+            StorageKey::new(
+                neo_native_contracts::native::ledger_contract::LedgerContract::new().id(),
+                vec![neo_native_contracts::native::ledger_contract::PREFIX_CURRENT_BLOCK],
+            ),
+            current_block_payload,
+        );
+
         let mut designation_key = vec![Role::StateValidator as u8];
         designation_key.extend_from_slice(&height.to_be_bytes());
         persist_bytes(
@@ -477,5 +518,18 @@ mod tests {
         verification.on_wallet_changed(None);
         assert!(!verification.is_armed());
         assert!(verification.verify_root(9, &root.root_hash).is_err());
+    }
+
+    #[test]
+    fn current_index_returns_highest_state_root_in_backward_order() {
+        let settings = ProtocolSettings::default();
+        let store = empty_store();
+        let source = StoreStateRootSource::new(store.clone(), settings);
+        assert_eq!(source.current_index(), None);
+
+        persist_root(&store, &unsigned_root(3, 1));
+        persist_root(&store, &unsigned_root(42, 2));
+        persist_root(&store, &unsigned_root(17, 3));
+        assert_eq!(source.current_index(), Some(42));
     }
 }

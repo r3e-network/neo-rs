@@ -11,9 +11,11 @@ use super::{
 };
 use async_trait::async_trait;
 use dashmap::{DashMap, mapref::entry::Entry};
+use futures::FutureExt;
 use std::{
     any::Any,
     fmt,
+    panic::AssertUnwindSafe,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Hierarchical address of an actor: system name plus path segments.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -90,12 +92,28 @@ pub enum MailboxCommand {
     Message(MailboxMessage),
 }
 
+impl fmt::Debug for MailboxCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(_) => f
+                .debug_struct("MailboxCommand::Message")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Default mailbox capacity for bounded channels.
 pub(crate) const MAILBOX_CAPACITY: usize = 65536;
 // A stop request does not interrupt the handler currently executing. Leave
 // enough time for an expensive block or an in-flight state-root RPC to finish
 // before declaring the actor system stuck; queued work is still rejected.
 const ACTOR_SYSTEM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct RegisteredActor {
+    mailbox: mpsc::Sender<MailboxCommand>,
+    system_mailbox: mpsc::UnboundedSender<SystemMessage>,
+}
 
 /// Internal actor-system state shared between an [`ActorSystem`], its handles
 /// and every [`ActorRef`] it mints.
@@ -105,11 +123,22 @@ const ACTOR_SYSTEM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// without leaking a crate-private type. Callers build it via `Weak::new()`.
 pub struct ActorSystemInner {
     pub name: String,
-    registry: DashMap<String, mpsc::Sender<MailboxCommand>>,
+    registry: DashMap<String, RegisteredActor>,
     runtime: tokio::runtime::Handle,
     actor_tasks: TaskTracker,
     event_stream: Arc<EventStream>,
     shutting_down: AtomicBool,
+    shutdown_token: CancellationToken,
+}
+
+impl fmt::Debug for ActorSystemInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorSystemInner")
+            .field("name", &self.name)
+            .field("actors", &self.registry.len())
+            .field("shutting_down", &self.shutting_down.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ActorSystemInner {
@@ -124,6 +153,7 @@ impl ActorSystemInner {
             actor_tasks: TaskTracker::new(),
             event_stream: EventStream::new(),
             shutting_down: AtomicBool::new(false),
+            shutdown_token: CancellationToken::new(),
         }))
     }
 
@@ -167,7 +197,10 @@ impl ActorSystemInner {
         path: ActorPath,
     ) -> ActorRuntimeResult<ActorRef> {
         let (tx, rx) = mpsc::channel(MAILBOX_CAPACITY);
+        let (sys_tx, sys_rx) = mpsc::unbounded_channel();
         let key = path.to_string();
+        let actor = std::panic::catch_unwind(AssertUnwindSafe(|| props.create()))
+            .map_err(|_| ActorRuntimeError::system(format!("actor factory for {path} panicked")))?;
 
         match self.registry.entry(key) {
             Entry::Occupied(_) => {
@@ -176,15 +209,27 @@ impl ActorSystemInner {
                 )));
             }
             Entry::Vacant(entry) => {
-                entry.insert(tx.clone());
+                entry.insert(RegisteredActor {
+                    mailbox: tx.clone(),
+                    system_mailbox: sys_tx.clone(),
+                });
             }
         }
 
         let system = Arc::clone(self);
-        let actor_ref = ActorRef::new(path.clone(), tx.clone(), Arc::downgrade(self));
-        let actor = props.create();
+        let actor_ref =
+            ActorRef::with_system_channel(path.clone(), tx.clone(), sys_tx, Arc::downgrade(self));
         let mailbox = DefaultMailbox::default();
-        let cell = ActorCell::new(system, actor, props, mailbox, rx, actor_ref.clone(), parent);
+        let cell = ActorCell::new(
+            system,
+            actor,
+            props,
+            mailbox,
+            rx,
+            sys_rx,
+            actor_ref.clone(),
+            parent,
+        );
 
         self.actor_tasks.spawn_on(
             async move {
@@ -217,22 +262,18 @@ impl ActorSystemInner {
     }
 
     async fn request_actor_stops(&self) {
-        // Stop draining user work before enqueueing Stop behind a full mailbox.
-        // The in-flight handler may finish, but queued blocks must not keep executing.
+        // Signal immediate cooperative shutdown and deliver Stop over each
+        // actor's dedicated system channel so full user mailboxes never block
+        // or delay shutdown.
         self.shutting_down.store(true, Ordering::Release);
-        let mailboxes: Vec<_> = self
+        self.shutdown_token.cancel();
+        let system_mailboxes: Vec<_> = self
             .registry
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| entry.value().system_mailbox.clone())
             .collect();
-        for mailbox in mailboxes {
-            // A full mailbox must apply backpressure, not silently discard Stop.
-            // Dropping it left busy actors running after the shutdown wait expired.
-            let _ = mailbox
-                .send(MailboxCommand::Message(MailboxMessage::System(
-                    SystemMessage::Stop,
-                )))
-                .await;
+        for sys_tx in system_mailboxes {
+            let _ = sys_tx.send(SystemMessage::Stop);
         }
     }
 
@@ -241,16 +282,18 @@ impl ActorSystemInner {
     }
 
     pub fn resolve(self: &Arc<Self>, path: &ActorPath) -> Option<ActorRef> {
-        let mailbox = self.registry.get(&path.to_string())?;
-        Some(ActorRef::new(
+        let entry = self.registry.get(&path.to_string())?;
+        Some(ActorRef::with_system_channel(
             path.clone(),
-            mailbox.value().clone(),
+            entry.value().mailbox.clone(),
+            entry.value().system_mailbox.clone(),
             Arc::downgrade(self),
         ))
     }
 }
 
 /// Public entry point for spawning and supervising actors.
+#[derive(Debug)]
 pub struct ActorSystem {
     inner: Arc<ActorSystemInner>,
     user_guardian: ActorRef,
@@ -328,18 +371,22 @@ struct ActorCell {
     props: Props,
     mailbox: DefaultMailbox,
     commands: mpsc::Receiver<MailboxCommand>,
+    system_commands: mpsc::UnboundedReceiver<SystemMessage>,
     self_ref: ActorRef,
     parent: Option<ActorRef>,
     watchers: Vec<ActorRef>,
+    post_stopped: bool,
 }
 
 impl ActorCell {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         system: Arc<ActorSystemInner>,
         actor: Box<dyn Actor>,
         props: Props,
         mailbox: DefaultMailbox,
         commands: mpsc::Receiver<MailboxCommand>,
+        system_commands: mpsc::UnboundedReceiver<SystemMessage>,
         self_ref: ActorRef,
         parent: Option<ActorRef>,
     ) -> Self {
@@ -349,9 +396,32 @@ impl ActorCell {
             props,
             mailbox,
             commands,
+            system_commands,
             self_ref,
             parent,
             watchers: Vec::new(),
+            post_stopped: false,
+        }
+    }
+
+    fn panic_message(payload: &(dyn Any + Send)) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string())
+    }
+
+    async fn guarded<F: std::future::Future<Output = super::actor::ActorResult>>(
+        stage: &str,
+        fut: F,
+    ) -> super::actor::ActorResult {
+        match AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(result) => result,
+            Err(payload) => Err(ActorRuntimeError::actor(format!(
+                "actor {stage} panicked: {}",
+                Self::panic_message(payload.as_ref())
+            ))),
         }
     }
 
@@ -364,7 +434,7 @@ impl ActorCell {
             children: Vec::new(),
         };
 
-        if let Err(err) = self.actor.pre_start(&mut context).await
+        if let Err(err) = Self::guarded("pre_start", self.actor.pre_start(&mut context)).await
             && !self.handle_failure(err, &mut context).await
         {
             self.cleanup(&mut context).await;
@@ -372,7 +442,17 @@ impl ActorCell {
         }
 
         loop {
-            if self.system.shutting_down.load(Ordering::Acquire) {
+            // Drain priority system commands before checking user messages so
+            // Stop / Watch / Unwatch cannot be starved by a saturated mailbox.
+            while let Ok(sys_msg) = self.system_commands.try_recv() {
+                if self.process_system_message(sys_msg) {
+                    self.cleanup(&mut context).await;
+                    return;
+                }
+            }
+            if self.system.shutdown_token.is_cancelled()
+                || self.system.shutting_down.load(Ordering::Acquire)
+            {
                 break;
             }
             if let Some(message) = self.mailbox.dequeue() {
@@ -382,12 +462,28 @@ impl ActorCell {
                 continue;
             }
 
-            match self.commands.recv().await {
-                Some(MailboxCommand::Message(message)) => {
-                    self.mailbox.enqueue(message);
-                }
-                None => {
+            tokio::select! {
+                biased;
+                () = self.system.shutdown_token.cancelled() => {
                     break;
+                }
+                sys_msg = self.system_commands.recv() => {
+                    match sys_msg {
+                        Some(msg) => {
+                            if self.process_system_message(msg) {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                command = self.commands.recv() => {
+                    match command {
+                        Some(MailboxCommand::Message(message)) => {
+                            self.mailbox.enqueue(message);
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -404,36 +500,50 @@ impl ActorCell {
             MailboxMessage::User(envelope) => {
                 let (msg, sender) = envelope.take();
                 context.sender = sender;
-                if let Err(err) = self.actor.handle(msg, context).await
+                if let Err(err) = Self::guarded("handle", self.actor.handle(msg, context)).await
                     && !self.handle_failure(err, context).await
                 {
                     return true;
                 }
                 false
             }
-            MailboxMessage::System(system_msg) => match system_msg {
-                SystemMessage::Stop => true,
-                SystemMessage::Watch(watcher) => {
-                    if watcher != self.self_ref
-                        && !self.watchers.iter().any(|existing| existing == &watcher)
-                    {
-                        self.watchers.push(watcher);
-                    }
-                    false
+            MailboxMessage::System(system_msg) => self.process_system_message(system_msg),
+        }
+    }
+
+    fn process_system_message(&mut self, system_msg: SystemMessage) -> bool {
+        match system_msg {
+            SystemMessage::Stop => true,
+            SystemMessage::Watch(watcher) => {
+                if watcher != self.self_ref
+                    && !self.watchers.iter().any(|existing| existing == &watcher)
+                {
+                    self.watchers.push(watcher);
                 }
-                SystemMessage::Unwatch(watcher) => {
-                    self.watchers.retain(|existing| existing != &watcher);
-                    false
-                }
-            },
+                false
+            }
+            SystemMessage::Unwatch(watcher) => {
+                self.watchers.retain(|existing| existing != &watcher);
+                false
+            }
         }
     }
 
     async fn cleanup(&mut self, context: &mut ActorContext) {
-        let _ = self.actor.post_stop(context).await;
+        self.commands.close();
+        if !self.post_stopped {
+            self.post_stopped = true;
+            let _ = Self::guarded("post_stop", self.actor.post_stop(context)).await;
+        }
+        self.system_commands.close();
+        // Drain Watch / Unwatch requests that raced with post_stop before emitting Terminated.
+        while let Ok(sys_msg) = self.system_commands.try_recv() {
+            let _ = self.process_system_message(sys_msg);
+        }
         for child in context.children.drain(..) {
             let _ = child.stop();
         }
+        self.system.event_stream.unsubscribe_all(&self.self_ref);
         let path = self.self_ref.path();
         self.system.unregister(&path);
 
@@ -444,15 +554,31 @@ impl ActorCell {
     }
 
     async fn handle_failure(&mut self, error: ActorRuntimeError, ctx: &mut ActorContext) -> bool {
-        let directive = self.actor.on_failure(ctx, &error).await;
+        let directive = match AssertUnwindSafe(self.actor.on_failure(ctx, &error))
+            .catch_unwind()
+            .await
+        {
+            Ok(directive) => directive,
+            Err(_) => SupervisorDirective::Escalate,
+        };
         match directive {
             SupervisorDirective::Stop(_) | SupervisorDirective::Escalate => false,
             SupervisorDirective::Resume => true,
             SupervisorDirective::Restart => {
-                let _ = self.actor.post_stop(ctx).await;
-                self.actor = self.props.create();
+                if !self.post_stopped {
+                    self.post_stopped = true;
+                    let _ = Self::guarded("post_stop", self.actor.post_stop(ctx)).await;
+                }
+                let Ok(actor) = std::panic::catch_unwind(AssertUnwindSafe(|| self.props.create()))
+                else {
+                    return false;
+                };
+                self.actor = actor;
+                self.post_stopped = false;
                 ctx.sender = None;
-                self.actor.pre_start(ctx).await.is_ok()
+                Self::guarded("pre_start", self.actor.pre_start(ctx))
+                    .await
+                    .is_ok()
             }
         }
     }
@@ -474,7 +600,7 @@ impl Actor for Guardian {
 }
 
 /// Clonable handle to a running actor system; keeps it alive while held.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ActorSystemHandle {
     inner: Arc<ActorSystemInner>,
 }

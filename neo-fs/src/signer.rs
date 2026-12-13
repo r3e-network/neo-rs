@@ -55,6 +55,30 @@ impl UserId {
         Self(id)
     }
 
+    /// Parses raw 25-byte `refs.OwnerID.value` wire bytes, validating the Neo N3
+    /// address version byte and trailing 4-byte double-SHA-256 checksum.
+    pub fn from_raw(bytes: &[u8]) -> NeoFsResult<Self> {
+        if bytes.len() != USER_ID_SIZE {
+            return Err(NeoFsError::Client(format!(
+                "invalid owner ID length: expected {USER_ID_SIZE}, got {}",
+                bytes.len()
+            )));
+        }
+        if bytes[0] != NEO3_ADDRESS_PREFIX {
+            return Err(NeoFsError::Client(format!(
+                "invalid owner ID prefix: expected 0x{NEO3_ADDRESS_PREFIX:02x}, got 0x{:02x}",
+                bytes[0]
+            )));
+        }
+        let expected_checksum = address_checksum(&bytes[..21]);
+        if bytes[21..USER_ID_SIZE] != expected_checksum {
+            return Err(NeoFsError::Client("invalid owner ID checksum".to_string()));
+        }
+        let mut id = [0u8; USER_ID_SIZE];
+        id.copy_from_slice(bytes);
+        Ok(Self(id))
+    }
+
     /// Raw 25 address bytes (SDK `OwnerID.value` wire form).
     pub fn as_bytes(&self) -> &[u8; USER_ID_SIZE] {
         &self.0

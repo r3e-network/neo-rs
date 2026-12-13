@@ -5,14 +5,13 @@ use super::policy::{
 };
 use super::recovery::apply_proposal_verdict;
 
+use neo_codec::Serializable;
 use neo_consensus::{
     BlockLimitVerdict, ChangeViewReason, CommitEgressGuard, ConsensusPayload,
-    PrepareRequestPrecheck, ProposalCandidateSource, ProposalTransactionCheck,
-    ProposalTransactionVerdict, RejectionCause, TransactionSummary, TransactionSummarySource,
-    VerificationOutcome, precheck_prepare_request,
+    ProposalCandidateSource, ProposalTransactionCheck, ProposalTransactionVerdict, RejectionCause,
+    TransactionSummary, TransactionSummarySource, VerificationOutcome,
 };
 use neo_cryptography::MerkleTree;
-use neo_codec::Serializable;
 use neo_ledger::{TransactionVerificationContext, verify_transaction};
 use neo_p2p::p2p::payloads::InvPayload;
 use neo_primitives::{ContainsTransactionType, InventoryType, VerifyResult};
@@ -250,25 +249,21 @@ impl ConsensusActor {
             return;
         };
 
-        if service.context().is_primary() {
+        if !service.context().is_primary() && self.my_index.is_none() {
             return;
         }
 
-        let Some(my_index) = self.my_index else {
-            return;
-        };
-
-        if service.context().prepare_responses.contains_key(&my_index) {
+        if !service.context().prepare_request_received || service.context().transactions_available {
             return;
         }
-
-        if !service.context().prepare_request_received {
+        if self.proposal_rejected {
             return;
         }
 
         let proposed_hashes = service.context().proposed_tx_hashes.clone();
         if proposed_hashes.is_empty() {
             let _ = service.on_transactions_received(Vec::new());
+            self.sync_view_from_service();
             return;
         }
 
@@ -278,58 +273,59 @@ impl ConsensusActor {
         let snapshot = store_cache.data_cache();
         let pool = self.system.mempool();
         let pool_guard = pool.lock();
-        let verified_map: HashMap<UInt256, Transaction> = pool_guard
-            .verified_transactions_vec()
-            .into_iter()
-            .map(|arc_tx| ((*arc_tx).clone().hash(), (*arc_tx).clone()))
-            .collect();
-        let unverified_map: HashMap<UInt256, Transaction> = pool_guard
-            .unverified_transactions_vec()
-            .into_iter()
-            .map(|arc_tx| ((*arc_tx).clone().hash(), (*arc_tx).clone()))
+        let resolved: Vec<(UInt256, Option<(std::sync::Arc<Transaction>, bool)>)> = proposed_hashes
+            .iter()
+            .map(|hash| (*hash, pool_guard.try_get_with_verified(hash)))
             .collect();
         drop(pool_guard);
 
         let mut verification_context = TransactionVerificationContext::new();
+        let proposed_hash_set: HashSet<UInt256> = proposed_hashes.iter().copied().collect();
         let mut transactions = HashMap::new();
         let mut missing = HashSet::new();
 
-        for hash in &proposed_hashes {
-            let already_on_chain = self.system.context().contains_transaction(hash)
+        for (hash, entry) in resolved {
+            let already_on_chain = self.system.context().contains_transaction(&hash)
                 == ContainsTransactionType::ExistsInLedger;
 
-            let Some(tx) = verified_map.get(hash).or_else(|| unverified_map.get(hash)) else {
+            let Some((tx_arc, already_verified)) = entry else {
                 if already_on_chain {
                     apply_proposal_verdict(
                         service,
-                        hash,
+                        &hash,
                         ProposalTransactionVerdict::Reject {
-                            reason: ChangeViewReason::TxInvalid,
+                            reason: ChangeViewReason::BlockRejectedByPolicy,
                             cause: RejectionCause::AlreadyOnChain,
                         },
                         now,
                     );
+                    self.proposal_rejected = true;
                     return;
                 }
-                missing.insert(*hash);
+                missing.insert(hash);
                 continue;
             };
-            let already_verified = verified_map.contains_key(hash);
+            let tx = tx_arc.as_ref();
 
             let mut check = ProposalTransactionCheck {
                 already_on_chain,
                 conflicts_with_ledger: self
                     .system
                     .context()
-                    .contains_conflict_hash(hash, &signer_accounts(tx)),
-                conflicts_with_proposal: conflicts_with_context(tx, &transactions),
+                    .contains_conflict_hash(&hash, &signer_accounts(tx)),
+                conflicts_with_proposal: conflicts_with_context(
+                    tx,
+                    &proposed_hash_set,
+                    &transactions,
+                ),
                 system_fee: tx.system_fee(),
                 verification: VerificationOutcome::Succeeded,
             };
 
             // Ledger/proposal/fee checks run before deterministic verification,
             // matching the reference ordering.
-            if apply_proposal_verdict(service, hash, policy.evaluate_transaction(&check), now) {
+            if apply_proposal_verdict(service, &hash, policy.evaluate_transaction(&check), now) {
+                self.proposal_rejected = true;
                 return;
             }
 
@@ -353,12 +349,28 @@ impl ConsensusActor {
                 } else {
                     VerificationOutcome::Invalid
                 };
-                if apply_proposal_verdict(service, hash, policy.evaluate_transaction(&check), now) {
+                if apply_proposal_verdict(service, &hash, policy.evaluate_transaction(&check), now)
+                {
+                    self.proposal_rejected = true;
+                    return;
+                }
+            } else if !verification_context.check_transaction(tx, &[], snapshot) {
+                warn!(
+                    target: "neo::consensus",
+                    block_index = service.context().block_index,
+                    tx_hash = %hash,
+                    path = "prepare_response",
+                    "per-block verification context rejected already-verified proposal transaction"
+                );
+                check.verification = VerificationOutcome::Invalid;
+                if apply_proposal_verdict(service, &hash, policy.evaluate_transaction(&check), now)
+                {
+                    self.proposal_rejected = true;
                     return;
                 }
             }
 
-            transactions.insert(*hash, tx.clone());
+            transactions.insert(hash, tx.clone());
             verification_context.add_transaction(tx);
         }
 
@@ -393,6 +405,7 @@ impl ConsensusActor {
             policy.evaluate_block(transactions.len(), total_tx_size, total_system_fee)
         {
             let _ = service.request_change_view(reason, now);
+            self.proposal_rejected = true;
             return;
         }
 
@@ -462,7 +475,7 @@ impl ConsensusActor {
                 UInt256::zero()
             }
         };
-        let next_consensus = NativeHelpers::get_bft_address(&block_data.validator_pubkeys);
+        let next_consensus = block_data.next_consensus;
 
         let mut header = Header::new();
         header.set_version(0);
@@ -575,7 +588,7 @@ impl ConsensusActor {
         }
     }
 
-    fn on_extensible_payload(&mut self, payload: ExtensiblePayload) {
+    pub(super) fn on_extensible_payload(&mut self, payload: ExtensiblePayload) {
         if payload.category != "dBFT" || payload.data.is_empty() {
             return;
         }
@@ -594,7 +607,23 @@ impl ConsensusActor {
                 }
             };
 
-        if !self.precheck_prepare_request(&consensus_payload) {
+        let expected_sender = self
+            .validator_infos
+            .get(consensus_payload.validator_index as usize)
+            .map(|validator| validator.script_hash);
+        if payload.valid_block_start != 0
+            || payload.valid_block_end != consensus_payload.block_index
+            || expected_sender != Some(payload.sender)
+        {
+            debug!(
+                target: "neo",
+                valid_block_start = payload.valid_block_start,
+                valid_block_end = payload.valid_block_end,
+                payload_block_index = consensus_payload.block_index,
+                sender = %payload.sender,
+                validator_index = consensus_payload.validator_index,
+                "rejecting dBFT extensible payload with mismatched validity window or sender"
+            );
             return;
         }
 
@@ -607,25 +636,7 @@ impl ConsensusActor {
             return;
         }
 
+        self.sync_view_from_service();
         self.try_prepare_response(Self::current_time_ms());
-    }
-
-    fn precheck_prepare_request(&self, payload: &ConsensusPayload) -> bool {
-        let check = PrepareRequestPrecheck {
-            payload,
-            expected_block_index: self.current_block_index,
-            expected_prev_hash: self.current_prev_hash,
-            prev_timestamp: self.prev_timestamp.unwrap_or(0),
-            now_ms: Self::current_time_ms(),
-            time_per_block_ms: self.system.time_per_block().as_millis() as u64,
-            max_transactions_per_block: self.system.settings().max_transactions_per_block as usize,
-        };
-        match precheck_prepare_request(&check) {
-            Ok(()) => true,
-            Err(rejection) => {
-                debug!(target: "neo", ?rejection, "prepare request screened out");
-                false
-            }
-        }
     }
 }

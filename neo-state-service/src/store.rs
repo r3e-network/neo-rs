@@ -19,6 +19,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
+/// Atomics encode `None` as `0` and `Some(idx)` as `u64::from(idx) + 1` so
+/// `fetch_max` stays strictly monotonic across `None -> Some(0) -> Some(1) -> ...`.
+const fn encode_root_index(index: Option<u32>) -> u64 {
+    match index {
+        Some(idx) => idx as u64 + 1,
+        None => 0,
+    }
+}
+
+fn decode_root_index(raw: u64) -> Option<u32> {
+    raw.checked_sub(1).and_then(|v| u32::try_from(v).ok())
+}
+
 /// Progress cursor holding the highest state root this node computed and
 /// committed locally. Only an actually committed block advances it, so recovery
 /// may adopt the root it points at and nothing newer.
@@ -44,7 +57,24 @@ pub struct StateRootStore {
     write_lock: Mutex<()>,
 }
 
+impl std::fmt::Debug for StateRootStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateRootStore")
+            .field("network", &self.settings.network)
+            .field(
+                "local_root_index",
+                &self.local_root_index.load(Ordering::Relaxed),
+            )
+            .field(
+                "validated_root_index",
+                &self.validated_root_index.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl StateRootStore {
+    /// Creates a state-root store and recovers persisted root cursors.
     pub fn new(
         store: Arc<dyn Store>,
         store_cache: Arc<StoreCache>,
@@ -57,8 +87,8 @@ impl StateRootStore {
             store,
             store_cache,
             settings,
-            local_root_index: AtomicU64::new(u64::from(local_index)),
-            validated_root_index: AtomicU64::new(u64::from(validated_index)),
+            local_root_index: AtomicU64::new(encode_root_index(local_index)),
+            validated_root_index: AtomicU64::new(encode_root_index(validated_index)),
             reference_root_fetcher: Mutex::new(None),
             staged_local_roots: Mutex::new(HashMap::new()),
             write_lock: Mutex::new(()),
@@ -73,7 +103,10 @@ impl StateRootStore {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
             return false;
         }
-        if state_root.index <= self.local_root_index() as u32 {
+        if self
+            .local_root_index_opt()
+            .is_some_and(|current| state_root.index <= current)
+        {
             return true;
         }
         stage_progress_in_snapshot(snapshot, PREFIX_LOCAL_ROOT_INDEX, state_root.index).is_ok()
@@ -90,7 +123,10 @@ impl StateRootStore {
         if persisted.version != state_root.version || persisted.root_hash != state_root.root_hash {
             return false;
         }
-        if state_root.index <= self.local_root_index() as u32 {
+        if self
+            .local_root_index_opt()
+            .is_some_and(|current| state_root.index <= current)
+        {
             return true;
         }
 
@@ -110,12 +146,18 @@ impl StateRootStore {
             }
         }
         self.local_root_index
-            .fetch_max(u64::from(state_root.index), Ordering::AcqRel);
+            .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
         true
     }
 
     fn accept_validated_root(&self, state_root: StateRoot) -> bool {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_none() {
+            return false;
+        }
+        if self
+            .validated_root_index_opt()
+            .is_some_and(|current| state_root.index <= current)
+        {
             return false;
         }
         if let Some(expected) = self
@@ -177,7 +219,9 @@ impl StateRootStore {
         if staged.is_err() {
             return false;
         }
-        if self.validated_root_index() < u64::from(state_root.index)
+        if self
+            .validated_root_index_opt()
+            .is_none_or(|current| current < state_root.index)
             && stage_progress(&cache, PREFIX_VALIDATED_ROOT_INDEX, state_root.index).is_err()
         {
             return false;
@@ -186,7 +230,7 @@ impl StateRootStore {
             return false;
         }
         self.validated_root_index
-            .fetch_max(u64::from(state_root.index), Ordering::AcqRel);
+            .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
         true
     }
 }
@@ -209,7 +253,10 @@ impl StateStoreService for StateRootStore {
         if !self.stage_local_root_progress(state_root, snapshot) {
             return false;
         }
-        if state_root.index > self.local_root_index() as u32 {
+        if self
+            .local_root_index_opt()
+            .is_none_or(|current| state_root.index > current)
+        {
             self.staged_local_roots
                 .lock()
                 .insert(state_root.index, state_root.root_hash);
@@ -227,7 +274,7 @@ impl StateStoreService for StateRootStore {
                 return false;
             }
             self.local_root_index
-                .fetch_max(u64::from(state_root.index), Ordering::AcqRel);
+                .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
             return true;
         }
         // Compatibility for direct embedders that do not use the canonical
@@ -241,11 +288,19 @@ impl StateStoreService for StateRootStore {
     }
 
     fn local_root_index(&self) -> u64 {
-        self.local_root_index.load(Ordering::Acquire)
+        u64::from(self.local_root_index_opt().unwrap_or(0))
+    }
+
+    fn local_root_index_opt(&self) -> Option<u32> {
+        decode_root_index(self.local_root_index.load(Ordering::Acquire))
     }
 
     fn validated_root_index(&self) -> u64 {
-        self.validated_root_index.load(Ordering::Acquire)
+        u64::from(self.validated_root_index_opt().unwrap_or(0))
+    }
+
+    fn validated_root_index_opt(&self) -> Option<u32> {
+        decode_root_index(self.validated_root_index.load(Ordering::Acquire))
     }
 
     fn set_reference_root_fetcher(
@@ -307,7 +362,7 @@ fn recover_progress(
     cache: &StoreCache,
     progress_prefix: u8,
     validated: bool,
-) -> Result<u32, StateServiceError> {
+) -> Result<Option<u32>, StateServiceError> {
     if let Some(index) = read_progress(cache, progress_prefix)? {
         let record = read_state_root_record(cache, index)
             .map_err(StateServiceError::new)?
@@ -321,13 +376,13 @@ fn recover_progress(
                 "state-root progress 0x{progress_prefix:02x} references unsupported version at height {index}"
             )));
         }
-        return Ok(index);
+        return Ok(Some(index));
     }
 
     // Backward-compatible recovery for records written before explicit
     // progress cursors existed. A signed record proves only validated progress;
     // an unsigned record proves only local progress.
-    let mut recovered = 0;
+    let mut recovered: Option<u32> = None;
     let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
     for (key, item) in cache.find(Some(&prefix), SeekDirection::Forward) {
         let raw = key.key();
@@ -346,487 +401,11 @@ fn recover_progress(
             )));
         }
         if record.witness.is_some() == validated {
-            recovered = recovered.max(index);
+            recovered = Some(recovered.map_or(index, |cur| cur.max(index)));
         }
     }
     Ok(recovered)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::commit_handlers::read_validated_state_root_record;
-    use crate::test_support::serialize_role_public_keys;
-    use neo_native_contracts::{NativeContract, Role, role_management::RoleManagement};
-    use neo_protocol::witness::Witness;
-    use neo_smart_contract::Contract;
-    use neo_storage::error::{StorageError, StorageResult};
-    use neo_storage::persistence::providers::memory_store::MemoryStore;
-    use neo_storage::persistence::{
-        ReadOnlyStore, ReadOnlyStoreGeneric, StoreSnapshot, WriteStore,
-    };
-    use neo_vm::OpCode;
-    use neo_wallets::KeyPair;
-    use std::any::Any;
-
-    const HEIGHT: u32 = 5;
-
-    struct Fixture {
-        store: Arc<dyn Store>,
-        cache: Arc<StoreCache>,
-        settings: Arc<ProtocolSettings>,
-        validator: KeyPair,
-    }
-
-    fn fixture() -> Fixture {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let cache = Arc::new(StoreCache::new(store.clone()));
-        let validator = KeyPair::generate().expect("state validator keypair");
-        let public_key = validator
-            .get_public_key_point()
-            .expect("state validator public key");
-        let mut settings = ProtocolSettings::mainnet();
-        settings.network = 0x4242_4242;
-        settings.standby_committee = vec![public_key.clone()];
-        settings.validators_count = 1;
-
-        let mut designation = vec![Role::StateValidator as u8];
-        designation.extend_from_slice(&HEIGHT.to_be_bytes());
-        let mut writer = StoreCache::new(store.clone());
-        writer
-            .data_cache()
-            .try_add(
-                StorageKey::new(RoleManagement::new().id(), designation),
-                StorageItem::from_bytes(serialize_role_public_keys(&[public_key])),
-            )
-            .expect("stage state validator designation");
-        writer.try_commit().expect("commit state validators");
-
-        Fixture {
-            store,
-            cache,
-            settings: Arc::new(settings),
-            validator,
-        }
-    }
-
-    fn signed_root(fixture: &Fixture, index: u32, hash: UInt256) -> StateRoot {
-        let mut root = StateRoot::new_current(index, hash);
-        let root_hash = root.hash();
-        let mut sign_data = Vec::with_capacity(36);
-        sign_data.extend_from_slice(&fixture.settings.network.to_le_bytes());
-        sign_data.extend_from_slice(&root_hash.to_array());
-        let signature = fixture.validator.sign(&sign_data).expect("sign root");
-        let mut invocation = vec![OpCode::PUSHDATA1.byte(), signature.len() as u8];
-        invocation.extend_from_slice(&signature);
-        root.witness = Some(Witness::new_with_scripts(
-            invocation,
-            Contract::create_multi_sig_redeem_script(
-                1,
-                &[fixture
-                    .validator
-                    .get_public_key_point()
-                    .expect("state validator public key")],
-            ),
-        ));
-        root
-    }
-
-    fn persist_root(store: &Arc<dyn Store>, root: &StateRoot) {
-        let mut writer = StoreCache::new(store.clone());
-        let key = state_root_record_key(root.index);
-        let result = if writer.get(&key).is_some() {
-            writer.data_cache().try_update(
-                key,
-                StorageItem::from_bytes(serialize_state_root_record(root)),
-            )
-        } else {
-            writer.data_cache().try_add(
-                key,
-                StorageItem::from_bytes(serialize_state_root_record(root)),
-            )
-        };
-        result.expect("stage state root");
-        writer.try_commit().expect("commit state root");
-    }
-
-    fn reopen(fixture: &Fixture) -> StateRootStore {
-        StateRootStore::new(
-            fixture.store.clone(),
-            Arc::new(StoreCache::new(fixture.store.clone())),
-            fixture.settings.clone(),
-        )
-        .expect("reopen state root store")
-    }
-
-    #[test]
-    fn local_root_requires_committed_record_and_recovers_cursor() {
-        let fixture = fixture();
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        let root = StateRoot::new_current(HEIGHT, UInt256::from([1u8; 32]));
-
-        assert!(!state_store.on_new_state_root(root.clone()));
-        persist_root(&fixture.store, &root);
-        assert!(state_store.on_new_state_root(root));
-        assert_eq!(state_store.local_root_index(), u64::from(HEIGHT));
-        assert_eq!(state_store.validated_root_index(), 0);
-
-        let recovered = reopen(&fixture);
-        assert_eq!(recovered.local_root_index(), u64::from(HEIGHT));
-        assert_eq!(recovered.validated_root_index(), 0);
-    }
-
-    #[test]
-    fn precommitted_local_cursor_is_consumed_without_losing_recovery() {
-        let fixture = fixture();
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        let root = StateRoot::new_current(HEIGHT, UInt256::from([7u8; 32]));
-        let mut writer = StoreCache::new(fixture.store.clone());
-        writer
-            .data_cache()
-            .try_add(
-                state_root_record_key(HEIGHT),
-                StorageItem::from_bytes(serialize_state_root_record(&root)),
-            )
-            .unwrap();
-        assert!(state_store.stage_local_root(&root, writer.data_cache()));
-        writer.try_commit().unwrap();
-
-        assert_eq!(state_store.local_root_index(), 0);
-        assert!(state_store.on_local_root_committed(&root));
-        assert_eq!(state_store.local_root_index(), u64::from(HEIGHT));
-        assert_eq!(
-            read_progress(&fixture.cache, PREFIX_LOCAL_ROOT_INDEX).unwrap(),
-            Some(HEIGHT)
-        );
-        assert_eq!(reopen(&fixture).local_root_index(), u64::from(HEIGHT));
-    }
-
-    #[test]
-    fn rollback_discards_staged_local_root_marker() {
-        let fixture = fixture();
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        let root = StateRoot::new_current(HEIGHT, UInt256::from([8u8; 32]));
-        let snapshot = PersistenceDataCache::new(false);
-        assert!(state_store.stage_local_root(&root, &snapshot));
-        assert!(state_store.staged_local_roots.lock().contains_key(&HEIGHT));
-
-        state_store.discard_staged_local_root(HEIGHT);
-        assert!(state_store.staged_local_roots.lock().is_empty());
-        assert!(!state_store.on_local_root_committed(&root));
-        assert_eq!(state_store.local_root_index(), 0);
-    }
-
-    #[test]
-    fn validated_root_before_local_recovers_independent_progress() {
-        let fixture = fixture();
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        let root_hash = UInt256::from([2u8; 32]);
-        let signed = signed_root(&fixture, HEIGHT, root_hash);
-        assert!(state_store.on_new_state_root(signed));
-        assert_eq!(state_store.local_root_index(), 0);
-        assert_eq!(state_store.validated_root_index(), u64::from(HEIGHT));
-        let validated = read_validated_state_root_record(&fixture.cache, HEIGHT)
-            .unwrap()
-            .expect("the signed root accepted first is stored on its own");
-        assert!(validated.witness.is_some());
-        assert_eq!(validated.root_hash, root_hash);
-
-        let recovered = reopen(&fixture);
-        assert_eq!(recovered.local_root_index(), 0);
-        assert_eq!(recovered.validated_root_index(), u64::from(HEIGHT));
-
-        assert!(recovered.on_new_state_root(StateRoot::new_current(HEIGHT, root_hash)));
-        let recovered_again = reopen(&fixture);
-        assert_eq!(recovered_again.local_root_index(), u64::from(HEIGHT));
-        assert_eq!(recovered_again.validated_root_index(), u64::from(HEIGHT));
-    }
-
-    #[test]
-    fn validating_unsigned_local_record_preserves_it_and_recovers_both_cursors() {
-        let fixture = fixture();
-        let local = StateRoot::new_current(HEIGHT, UInt256::from([3u8; 32]));
-        persist_root(&fixture.store, &local);
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        assert!(
-            read_validated_state_root_record(&fixture.cache, HEIGHT)
-                .unwrap()
-                .is_none(),
-            "no signed root was accepted yet"
-        );
-        assert!(state_store.on_new_state_root(local.clone()));
-        let signed = signed_root(&fixture, HEIGHT, local.root_hash);
-        assert!(state_store.on_new_state_root(signed));
-
-        let persisted = read_state_root_record(&fixture.cache, HEIGHT)
-            .unwrap()
-            .unwrap();
-        assert!(persisted.witness.is_none());
-        assert_eq!(persisted.root_hash, local.root_hash);
-
-        let validated = read_validated_state_root_record(&fixture.cache, HEIGHT)
-            .unwrap()
-            .expect("the signed root is served beside the local record");
-        assert!(validated.witness.is_some());
-        assert_eq!(validated.root_hash, local.root_hash);
-        assert_eq!(validated.index, HEIGHT);
-
-        let recovered = reopen(&fixture);
-        assert_eq!(recovered.local_root_index(), u64::from(HEIGHT));
-        assert_eq!(recovered.validated_root_index(), u64::from(HEIGHT));
-        assert!(
-            read_validated_state_root_record(&fixture.cache, HEIGHT)
-                .unwrap()
-                .is_some_and(|root| root.witness.is_some()),
-            "the signed root survives a restart"
-        );
-    }
-
-    #[test]
-    fn reference_mismatch_and_invalid_witness_are_fail_closed() {
-        let fixture = fixture();
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        let hash = UInt256::from([4u8; 32]);
-        state_store.set_reference_root_fetcher(Arc::new(|_| Some(UInt256::from([9u8; 32]))));
-        assert!(!state_store.on_new_state_root(signed_root(&fixture, HEIGHT, hash)));
-        assert_eq!(state_store.validated_root_index(), 0);
-
-        state_store.set_reference_root_fetcher(Arc::new(move |_| Some(hash)));
-        let mut invalid = signed_root(&fixture, HEIGHT, hash);
-        let witness = invalid.witness.as_mut().unwrap();
-        let mut invocation_script = witness.invocation_script().to_vec();
-        if let Some(byte) = invocation_script.last_mut() {
-            *byte ^= 1;
-        }
-        witness.set_invocation_script(invocation_script);
-        assert!(!state_store.on_new_state_root(invalid));
-        assert_eq!(state_store.validated_root_index(), 0);
-        assert!(
-            read_validated_state_root_record(&fixture.cache, HEIGHT)
-                .unwrap()
-                .is_none(),
-            "a rejected signed root leaves nothing to serve"
-        );
-        assert!(
-            read_state_root_record(&fixture.cache, HEIGHT)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn malformed_or_orphaned_progress_fails_startup_closed() {
-        let malformed_fixture = fixture();
-        let mut writer = StoreCache::new(malformed_fixture.store.clone());
-        writer
-            .data_cache()
-            .try_add(
-                progress_key(PREFIX_VALIDATED_ROOT_INDEX),
-                StorageItem::from_bytes(vec![0; 7]),
-            )
-            .unwrap();
-        writer.try_commit().unwrap();
-        assert!(
-            StateRootStore::new(
-                malformed_fixture.store.clone(),
-                malformed_fixture.cache.clone(),
-                malformed_fixture.settings.clone(),
-            )
-            .is_err()
-        );
-
-        let fixture = fixture();
-        persist_root(
-            &fixture.store,
-            &StateRoot::new_current(HEIGHT, UInt256::from([5u8; 32])),
-        );
-        let mut writer = StoreCache::new(fixture.store.clone());
-        writer
-            .data_cache()
-            .try_add(
-                progress_key(PREFIX_VALIDATED_ROOT_INDEX),
-                StorageItem::from_bytes(u64::from(HEIGHT + 1).to_be_bytes().to_vec()),
-            )
-            .unwrap();
-        writer.try_commit().unwrap();
-        assert!(
-            StateRootStore::new(
-                fixture.store.clone(),
-                fixture.cache.clone(),
-                fixture.settings.clone(),
-            )
-            .is_err()
-        );
-    }
-
-    struct FailingStore {
-        inner: MemoryStore,
-    }
-
-    impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for FailingStore {
-        fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
-            self.inner.try_get(key)
-        }
-
-        fn find(
-            &self,
-            prefix: Option<&StorageKey>,
-            direction: SeekDirection,
-        ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
-            self.inner.find(prefix, direction)
-        }
-    }
-
-    impl ReadOnlyStore for FailingStore {}
-
-    impl WriteStore<Vec<u8>, Vec<u8>> for FailingStore {
-        fn delete(&mut self, _key: Vec<u8>) -> StorageResult<()> {
-            Err(injected_write_failure())
-        }
-
-        fn put(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> StorageResult<()> {
-            Err(injected_write_failure())
-        }
-    }
-
-    impl Store for FailingStore {
-        fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
-            Arc::new(FailingSnapshot {
-                inner: self.inner.snapshot(),
-            })
-        }
-
-        fn on_new_snapshot(
-            &self,
-            _handler: neo_storage::persistence::store::OnNewSnapshotDelegate,
-        ) {
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    struct FailingSnapshot {
-        inner: Arc<dyn StoreSnapshot>,
-    }
-
-    impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for FailingSnapshot {
-        fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
-            self.inner.try_get(key)
-        }
-
-        fn find(
-            &self,
-            prefix: Option<&Vec<u8>>,
-            direction: SeekDirection,
-        ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-            self.inner.find(prefix, direction)
-        }
-    }
-
-    impl WriteStore<Vec<u8>, Vec<u8>> for FailingSnapshot {
-        fn delete(&mut self, _key: Vec<u8>) -> StorageResult<()> {
-            Err(injected_write_failure())
-        }
-
-        fn put(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> StorageResult<()> {
-            Err(injected_write_failure())
-        }
-    }
-
-    impl StoreSnapshot for FailingSnapshot {
-        fn store(&self) -> Arc<dyn Store> {
-            self.inner.store()
-        }
-
-        fn try_commit(&mut self) -> StorageResult<()> {
-            Err(injected_write_failure())
-        }
-    }
-
-    fn injected_write_failure() -> StorageError {
-        StorageError::InvalidOperation {
-            message: "injected state-root write failure".to_string(),
-        }
-    }
-
-    #[test]
-    fn commit_failure_does_not_advance_validated_progress_or_persist_root() {
-        let mut fixture = fixture();
-        let inner = MemoryStore::new();
-        let mut designation = vec![Role::StateValidator as u8];
-        designation.extend_from_slice(&HEIGHT.to_be_bytes());
-        let public_key = fixture
-            .validator
-            .get_public_key_point()
-            .expect("state validator public key");
-        let mut writer = StoreCache::new(Arc::new(inner.clone()));
-        writer
-            .data_cache()
-            .try_add(
-                StorageKey::new(RoleManagement::new().id(), designation),
-                StorageItem::from_bytes(serialize_role_public_keys(&[public_key])),
-            )
-            .unwrap();
-        writer.try_commit().unwrap();
-
-        fixture.store = Arc::new(FailingStore { inner });
-        fixture.cache = Arc::new(StoreCache::new(fixture.store.clone()));
-        let state_store = StateRootStore::new(
-            fixture.store.clone(),
-            fixture.cache.clone(),
-            fixture.settings.clone(),
-        )
-        .unwrap();
-        assert!(!state_store.on_new_state_root(signed_root(
-            &fixture,
-            HEIGHT,
-            UInt256::from([6u8; 32]),
-        )));
-        assert_eq!(state_store.validated_root_index(), 0);
-        assert!(fixture.cache.get(&state_root_record_key(HEIGHT)).is_none());
-        assert!(
-            fixture
-                .cache
-                .get(&validated_state_root_record_key(HEIGHT))
-                .is_none()
-        );
-        assert!(
-            fixture
-                .cache
-                .get(&progress_key(PREFIX_VALIDATED_ROOT_INDEX))
-                .is_none()
-        );
-    }
-}
+mod tests;

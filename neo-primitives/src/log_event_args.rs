@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct LogEventArgs {
     /// The container that containing the executed script
-    pub script_container: Arc<dyn Verifiable>,
+    pub script_container: Option<Arc<dyn Verifiable>>,
 
     /// The script hash of the contract that sends the log
     pub script_hash: UInt160,
@@ -20,6 +20,15 @@ pub struct LogEventArgs {
 impl LogEventArgs {
     /// Initializes a new instance
     pub fn new(container: Arc<dyn Verifiable>, script_hash: UInt160, message: String) -> Self {
+        Self::new_with_optional_container(Some(container), script_hash, message)
+    }
+
+    /// Initializes a new instance when `script_container` may be `None` (containerless execution).
+    pub fn new_with_optional_container(
+        container: Option<Arc<dyn Verifiable>>,
+        script_hash: UInt160,
+        message: String,
+    ) -> Self {
         Self {
             script_container: container,
             script_hash,

@@ -13,10 +13,9 @@ use super::super::utility::{
     object_array, parse_number_or_string_token, parse_optional_present_token_array_strict,
 };
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Peers information matching C# `RpcPeers`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcPeers {
     /// Unconnected peers
     pub unconnected: Vec<RpcPeer>,
@@ -66,7 +65,7 @@ impl RpcPeers {
 }
 
 /// Individual peer information matching C# `RpcPeer`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcPeer {
     /// Peer address
     pub address: String,
@@ -105,6 +104,9 @@ impl RpcPeer {
         Ok(Self { address, port })
     }
 }
+
+wire_serde!(RpcPeers, RpcPeers::to_json, RpcPeers::from_json);
+wire_serde!(RpcPeer, RpcPeer::to_json, RpcPeer::from_json);
 
 fn parse_peer_list(json: &JObject, field: &str) -> Result<Vec<RpcPeer>, String> {
     parse_optional_present_token_array_strict(json, field, |token| {
@@ -235,5 +237,20 @@ mod tests {
         let parsed = RpcPeers::from_json(&expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn serde_accepts_wire_string_ports_and_omitted_lists() {
+        let parsed: RpcPeers =
+            serde_json::from_str(r#"{"connected":[{"address":"10.0.0.1","port":"20333"}]}"#)
+                .expect("deserialize wire peers");
+        assert!(parsed.unconnected.is_empty());
+        assert!(parsed.bad.is_empty());
+        assert_eq!(parsed.connected.len(), 1);
+        assert_eq!(parsed.connected[0].port, 20333);
+
+        let reencoded = serde_json::to_string(&parsed).expect("serialize");
+        let roundtrip: RpcPeers = serde_json::from_str(&reencoded).expect("roundtrip");
+        assert_eq!(roundtrip.connected[0].port, 20333);
     }
 }

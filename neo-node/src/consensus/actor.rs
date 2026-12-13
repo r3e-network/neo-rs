@@ -6,8 +6,8 @@ use super::recovery::{accept_recovery_context, open_recovery_store, resolve_reco
 
 use neo_actors::{Actor, ActorContext, ActorResult, Props};
 use neo_consensus::{
-    ChangeViewReason, ConsensusContext, ConsensusEvent, ConsensusPayload, RecoveryResumeAction,
-    recovery_resume_action, should_request_recovery_on_start,
+    ChangeViewReason, ConsensusContext, ConsensusEvent, ConsensusMessageType, ConsensusPayload,
+    RecoveryResumeAction, recovery_resume_action, should_request_recovery_on_start,
 };
 use neo_ledger::PersistCompleted;
 use neo_p2p::p2p::local_node::RelayInventory;
@@ -24,7 +24,7 @@ pub(super) enum ConsensusActorMessage {
     ManualStart,
 }
 impl ConsensusActor {
-    fn new(
+    pub(super) fn new(
         system: Arc<neo_system::NeoSystem>,
         settings: DbftSettings,
         wallet: Arc<dyn Wallet>,
@@ -41,7 +41,9 @@ impl ConsensusActor {
             proposal_transactions: HashMap::new(),
             pending_block: None,
             missing_transactions: None,
+            proposal_rejected: false,
             current_block_index: None,
+            current_view: 0,
             current_prev_hash: None,
             prev_timestamp: None,
             validators: Vec::new(),
@@ -85,10 +87,21 @@ impl ConsensusActor {
         }
     }
 
-    fn reset_round_state(&mut self) {
+    pub(super) fn reset_round_state(&mut self) {
         self.proposal_transactions.clear();
         self.pending_block = None;
         self.missing_transactions = None;
+        self.proposal_rejected = false;
+    }
+
+    pub(super) fn sync_view_from_service(&mut self) {
+        let Some(view) = self.service.as_ref().map(|s| s.context().view_number) else {
+            return;
+        };
+        if view != self.current_view {
+            self.current_view = view;
+            self.reset_round_state();
+        }
     }
 
     fn export_consensus_snapshot(&self, event: &'static str) {
@@ -120,8 +133,8 @@ impl ConsensusActor {
         );
     }
 
-    fn load_validators(&self, next_index: u32) -> Vec<neo_cryptography::ECPoint> {
-        load_validators(&self.system, next_index)
+    fn load_validators(&self) -> Vec<neo_cryptography::ECPoint> {
+        load_validators(&self.system)
     }
 
     fn build_validator_infos(validators: &[neo_cryptography::ECPoint]) -> Vec<ValidatorInfo> {
@@ -170,10 +183,12 @@ impl ConsensusActor {
     ) {
         self.reset_round_state();
         self.current_block_index = Some(block_index);
+        self.current_view = 0;
         self.current_prev_hash = Some(prev_hash);
         self.prev_timestamp = Some(prev_timestamp);
 
-        let validators = self.load_validators(block_index);
+        let validators = self.load_validators();
+        let next_consensus = compute_next_consensus(&self.system, block_index, &validators);
         let validator_infos = Self::build_validator_infos(&validators);
         let my_index = self.find_signing_key(&validators);
         let network = self.system.settings().network;
@@ -237,15 +252,18 @@ impl ConsensusActor {
             service.set_expected_block_time(expected_block_time);
             service.set_max_transactions_per_block(max_transactions_per_block);
             service.set_prev_timestamp(prev_timestamp);
+            service.set_next_consensus(next_consensus);
             if let Err(err) = service.resume(now, prev_hash, 0) {
                 warn!(target: "neo", %err, "failed to resume consensus from recovery log");
             }
             self.install_service(service, event_rx, ctx);
+            self.sync_view_from_service();
             match resume_action {
                 RecoveryResumeAction::AnnounceEmptyProposal => {
                     if let Some(service) = self.service.as_mut() {
                         let _ = service.on_transactions_received(Vec::new());
                     }
+                    self.sync_view_from_service();
                 }
                 RecoveryResumeAction::RebuildPrepareResponse => self.try_prepare_response(now),
             }
@@ -257,10 +275,11 @@ impl ConsensusActor {
             service.set_signer(Some(signer.clone()));
             service.set_expected_block_time(expected_block_time);
             service.set_max_transactions_per_block(max_transactions_per_block);
-            service.set_prev_timestamp(prev_timestamp);
             if let Err(err) = service.start(block_index, now, prev_hash, 0) {
                 warn!(target: "neo", %err, "failed to start consensus round");
             }
+            service.set_prev_timestamp(prev_timestamp);
+            service.set_next_consensus(next_consensus);
             return;
         }
 
@@ -275,10 +294,11 @@ impl ConsensusActor {
         service.set_signer(Some(signer));
         service.set_expected_block_time(expected_block_time);
         service.set_max_transactions_per_block(max_transactions_per_block);
-        service.set_prev_timestamp(prev_timestamp);
         if let Err(err) = service.start(block_index, now, prev_hash, 0) {
             warn!(target: "neo", %err, "failed to start consensus round");
         }
+        service.set_prev_timestamp(prev_timestamp);
+        service.set_next_consensus(next_consensus);
         self.install_service(service, event_rx, ctx);
     }
 
@@ -313,7 +333,7 @@ impl ConsensusActor {
         }
     }
 
-    fn on_persist_completed(&mut self, mut block: Block, ctx: &ActorContext) {
+    fn on_persist_completed(&mut self, block: Block, ctx: &ActorContext) {
         let next_index = block.index().saturating_add(1);
         let hash = block.hash();
         debug!(
@@ -350,32 +370,83 @@ impl ConsensusActor {
         if let Err(err) = service.on_timer_tick_with_reason(now, reason) {
             warn!(target: "neo", %err, ?reason, "failed to process consensus timer");
         }
+        self.sync_view_from_service();
         self.export_consensus_snapshot("timer");
     }
 
-    async fn on_service_event(&mut self, event: ConsensusEvent) {
+    pub(super) fn should_drop_broadcast_message(&self, payload: &ConsensusPayload) -> bool {
+        // `ChangeView` payloads carry the view being left (`target_view - 1`),
+        // so a view transition updates `self.current_view` to `target_view`
+        // before this queued broadcast is delivered.
+        let effective_view = if payload.message_type == ConsensusMessageType::ChangeView {
+            payload.view_number.saturating_add(1)
+        } else {
+            payload.view_number
+        };
+        self.current_block_index
+            .is_some_and(|block_index| payload.block_index != block_index)
+            || effective_view < self.current_view
+    }
+
+    pub(super) async fn on_service_event(&mut self, event: ConsensusEvent) {
         match event {
             ConsensusEvent::BroadcastMessage(payload) => {
+                if self.should_drop_broadcast_message(&payload) {
+                    return;
+                }
                 self.broadcast_consensus_message(payload).await;
             }
-            ConsensusEvent::RequestTransactions { max_count, .. } => {
+            ConsensusEvent::RequestTransactions {
+                block_index,
+                max_count,
+            } => {
+                if self
+                    .current_block_index
+                    .is_some_and(|current| block_index != current)
+                {
+                    return;
+                }
                 self.propose_transactions(max_count);
             }
-            ConsensusEvent::BlockCommitted { block_data, .. } => {
+            ConsensusEvent::BlockCommitted {
+                block_index,
+                block_data,
+                ..
+            } => {
+                if self
+                    .current_block_index
+                    .is_some_and(|current| block_index != current)
+                {
+                    return;
+                }
                 if !self.authorize_block_commit(&block_data) {
                     return;
                 }
                 self.pending_block = Some(block_data);
                 self.try_finalize_pending_block(Self::current_time_ms());
             }
-            ConsensusEvent::ViewChanged { .. } => {
-                self.reset_round_state();
+            ConsensusEvent::ViewChanged {
+                block_index,
+                new_view,
+                ..
+            } => {
+                if self
+                    .current_block_index
+                    .is_some_and(|current| block_index != current)
+                    || new_view < self.current_view
+                {
+                    return;
+                }
+                if new_view > self.current_view {
+                    self.current_view = new_view;
+                    self.reset_round_state();
+                }
                 self.export_consensus_snapshot("view_changed");
             }
         }
     }
 
-    async fn broadcast_consensus_message(&mut self, payload: ConsensusPayload) {
+    pub(super) async fn broadcast_consensus_message(&mut self, payload: ConsensusPayload) {
         if !self.authorize_consensus_payload(&payload) {
             return;
         }
@@ -390,6 +461,23 @@ impl ConsensusActor {
             .send_directly(RelayInventory::Extensible(extensible), None)
         {
             warn!(target: "neo", %err, "failed to broadcast consensus payload");
+            return;
+        }
+
+        if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
+            && let Ok(req) = neo_consensus::messages::PrepareRequestMessage::deserialize_body(
+                &payload.data,
+                payload.block_index,
+                payload.view_number,
+                payload.validator_index,
+            )
+            && !req.transaction_hashes.is_empty()
+            && let Err(err) = self.system.local_node_handle().broadcast_inv(
+                neo_p2p::p2p::payloads::InventoryType::Transaction,
+                req.transaction_hashes,
+            )
+        {
+            warn!(target: "neo", %err, "failed to broadcast PrepareRequest Inv(TX)");
         }
     }
 }

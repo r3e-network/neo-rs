@@ -20,9 +20,10 @@ where
 
     /// Builds a Merkle proof for the supplied key.
     pub fn try_get_proof(&mut self, key: &[u8]) -> MptResult<Option<HashSet<Vec<u8>>>> {
-        let path = Self::ensure_lookup_key(key)?;
+        let mut path_buf = [0u8; MAX_KEY_LENGTH];
+        let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
         let mut nodes = Vec::new();
-        if Self::get_proof_node(&mut self.cache, &mut self.root, &path, &mut nodes)? {
+        if Self::get_proof_node(&mut self.cache, &mut self.root, path, &mut nodes)? {
             Ok(Some(nodes.into_iter().collect()))
         } else {
             Ok(None)
@@ -66,11 +67,12 @@ where
         }
         // Validate the key before inserting anything, so malformed requests can
         // never occupy a cache slot.
-        let path = Self::ensure_lookup_key(key)?;
+        let mut path_buf = [0u8; MAX_KEY_LENGTH];
+        let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
         let cache_key = ProofCacheKey::new(committed, namespace, key);
         cache.get_or_construct(&cache_key, || {
             let mut nodes = Vec::new();
-            if Self::get_proof_node(&mut self.cache, &mut self.root, &path, &mut nodes)? {
+            if Self::get_proof_node(&mut self.cache, &mut self.root, path, &mut nodes)? {
                 Ok(Some(nodes))
             } else {
                 Ok(None)
@@ -118,52 +120,64 @@ where
 {
     fn get_proof_node(
         cache: &mut MptCache<S>,
-        node: &mut Node,
-        path: &[u8],
+        mut node: &mut Node,
+        mut path: &[u8],
         proof: &mut Vec<Vec<u8>>,
     ) -> MptResult<bool> {
-        match node.node_type {
-            NodeType::LeafNode => {
-                if path.is_empty() {
-                    proof.push(node.to_array_without_reference()?);
-                    Ok(true)
-                } else {
-                    Ok(false)
+        const MAX_TRAVERSAL_STEPS: usize = MAX_KEY_LENGTH * 2 + 4;
+        let mut steps = 0usize;
+
+        loop {
+            steps += 1;
+            if steps > MAX_TRAVERSAL_STEPS {
+                return Err(MptError::invalid("MPT proof traversal step limit exceeded"));
+            }
+
+            match node.node_type {
+                NodeType::LeafNode => {
+                    if path.is_empty() {
+                        proof.push(node.to_array_without_reference()?);
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
-            }
-            NodeType::Empty => Ok(false),
-            NodeType::HashNode => {
-                let resolved = cache
-                    .resolve_node(&node.hash())?
-                    .ok_or_else(|| MptError::storage("unable to resolve hash during proof"))?;
-                *node = resolved;
-                Self::get_proof_node(cache, node, path, proof)
-            }
-            NodeType::BranchNode => {
-                proof.push(node.to_array_without_reference()?);
-                if path.is_empty() {
-                    let child = node
-                        .get_child_mut(BRANCH_VALUE_INDEX)
-                        .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
-                    Self::get_proof_node(cache, child, path, proof)
-                } else {
-                    let index = path[0] as usize;
-                    let child = node
-                        .get_child_mut(index)
-                        .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
-                    Self::get_proof_node(cache, child, &path[1..], proof)
+                NodeType::Empty => return Ok(false),
+                NodeType::HashNode => {
+                    let resolved = cache
+                        .resolve_node(&node.hash())?
+                        .ok_or_else(|| MptError::storage("unable to resolve hash during proof"))?;
+                    if resolved.node_type == NodeType::HashNode {
+                        return Err(MptError::invalid(
+                            "hash node resolved to another hash node during proof",
+                        ));
+                    }
+                    *node = resolved;
                 }
-            }
-            NodeType::ExtensionNode => {
-                if path.starts_with(&node.key) {
+                NodeType::BranchNode => {
                     proof.push(node.to_array_without_reference()?);
-                    let consumed = node.key.len();
-                    let next = node
-                        .get_next_mut()
-                        .ok_or_else(|| MptError::invalid("extension node missing child"))?;
-                    Self::get_proof_node(cache, next, &path[consumed..], proof)
-                } else {
-                    Ok(false)
+                    if path.is_empty() {
+                        node = node
+                            .get_child_mut(BRANCH_VALUE_INDEX)
+                            .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
+                    } else {
+                        let index = path[0] as usize;
+                        path = &path[1..];
+                        node = node
+                            .get_child_mut(index)
+                            .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
+                    }
+                }
+                NodeType::ExtensionNode => {
+                    if path.starts_with(node.key()) {
+                        proof.push(node.to_array_without_reference()?);
+                        let consumed = node.key().len();
+                        path = &path[consumed..];
+                        node = node
+                            .get_next_mut()
+                            .ok_or_else(|| MptError::invalid("extension node missing child"))?;
+                    } else {
+                        return Ok(false);
+                    }
                 }
             }
         }

@@ -1,5 +1,4 @@
 use super::MemoryPool;
-#[cfg(test)]
 use crate::pool_item::PoolItem;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
@@ -58,24 +57,12 @@ impl MemoryPool {
         self.unverified.keys().copied().collect()
     }
 
-    /// Returns the total number of transactions in the pool attributed to `sender`.
+    /// Returns the total number of transactions in the pool attributed to `sender` in O(1).
     pub fn sender_transaction_count(&self, sender: &UInt160) -> usize {
-        self.verified
-            .values()
-            .filter(|item| item.transaction.sender() == Some(*sender))
-            .count()
-            + self
-                .unverified
-                .values()
-                .filter(|item| item.transaction.sender() == Some(*sender))
-                .count()
+        self.sender_counts.get(sender).copied().unwrap_or(0)
     }
 
-    /// Returns `true` when `sender` has at least `threshold` transactions in
-    /// the pool. Equivalent to
-    /// `sender_transaction_count(sender) >= threshold`, but the scan stops as
-    /// soon as the threshold is proven, which bounds the cost of the default
-    /// per-sender cap on the admission path.
+    /// Returns `true` when `sender` has at least `threshold` transactions in the pool in O(1).
     pub(crate) fn sender_transaction_count_reaches(
         &self,
         sender: &UInt160,
@@ -84,20 +71,10 @@ impl MemoryPool {
         if threshold == 0 {
             return true;
         }
-        let mut seen = 0;
-        for item in self.verified.values().chain(self.unverified.values()) {
-            if item.transaction.sender() == Some(*sender) {
-                seen += 1;
-                if seen >= threshold {
-                    return true;
-                }
-            }
-        }
-        false
+        self.sender_transaction_count(sender) >= threshold
     }
 
-    #[cfg(test)]
-    fn lowest_fee_item(&self) -> Option<&PoolItem> {
+    pub(super) fn lowest_fee_item(&self) -> Option<&PoolItem> {
         let verified = self.verified.lowest();
         let unverified = self.unverified.lowest();
 
@@ -116,7 +93,6 @@ impl MemoryPool {
     }
 
     /// Returns true if the pool has capacity for a transaction with at least the given priority.
-    #[cfg(test)]
     pub(crate) fn can_transaction_fit_in_pool(&self, tx: &Transaction) -> bool {
         if self.count() < self.capacity {
             return true;
@@ -137,6 +113,17 @@ impl MemoryPool {
         self.unverified
             .get(hash)
             .map(|item| Arc::clone(&item.transaction))
+    }
+
+    /// Attempts to fetch a transaction along with whether it resides in the
+    /// verified queue (`true`) or unverified queue (`false`), without scanning.
+    pub fn try_get_with_verified(&self, hash: &UInt256) -> Option<(Arc<Transaction>, bool)> {
+        if let Some(item) = self.verified.get(hash) {
+            return Some((Arc::clone(&item.transaction), true));
+        }
+        self.unverified
+            .get(hash)
+            .map(|item| (Arc::clone(&item.transaction), false))
     }
 
     /// Returns all verified transactions without any ordering guarantees.

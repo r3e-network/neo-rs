@@ -3,8 +3,8 @@ use super::*;
 use super::actor::ConsensusActorMessage;
 
 use neo_actors::ActorRef;
-use neo_consensus::ConsensusSigner;
 use neo_codec::{MemoryReader, Serializable};
+use neo_consensus::ConsensusSigner;
 use neo_p2p::p2p::{
     MessageCommand, MessageHandlerSubscription,
     events::{MessageReceivedHandler, NetworkMessageRef},
@@ -13,17 +13,19 @@ use neo_p2p::p2p::{
 use neo_primitives::UInt160;
 use parking_lot::Mutex;
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
-pub struct DbftConsensusController {
+pub(crate) struct DbftConsensusController {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
     actor: Mutex<Option<ActorRef>>,
+    actor_generation: AtomicU64,
     _message_subscription: MessageHandlerSubscription,
 }
 
 impl DbftConsensusController {
-    pub fn new(system: Arc<neo_system::NeoSystem>, settings: DbftSettings) -> Self {
+    pub(crate) fn new(system: Arc<neo_system::NeoSystem>, settings: DbftSettings) -> Self {
         let filter = Arc::new(DbftMessageFilter::new(settings.max_block_system_fee));
         let subscription = register_message_received_handler(filter);
         install_mempool_filter(&system, settings.max_block_system_fee);
@@ -31,11 +33,12 @@ impl DbftConsensusController {
             system,
             settings,
             actor: Mutex::new(None),
+            actor_generation: AtomicU64::new(0),
             _message_subscription: subscription,
         }
     }
 
-    pub fn start_with_wallet(&self, wallet: Arc<dyn Wallet>) -> bool {
+    pub(crate) fn start_with_wallet(&self, wallet: Arc<dyn Wallet>) -> bool {
         let mut guard = self.actor.lock();
         if guard.is_some() {
             return false;
@@ -43,7 +46,11 @@ impl DbftConsensusController {
 
         let props =
             ConsensusActor::props(self.system.clone(), self.settings.clone(), wallet.clone());
-        match self.system.actor_system().actor_of(props, "dbft-consensus") {
+        let actor_name = format!(
+            "dbft-consensus-{}",
+            self.actor_generation.fetch_add(1, Ordering::Relaxed)
+        );
+        match self.system.actor_system().actor_of(props, actor_name) {
             Ok(actor) => {
                 if !self.settings.auto_start {
                     let _ = actor.tell(ConsensusActorMessage::ManualStart);
@@ -58,7 +65,7 @@ impl DbftConsensusController {
         }
     }
 
-    pub fn stop(&self) -> bool {
+    pub(crate) fn stop(&self) -> bool {
         let mut guard = self.actor.lock();
         if let Some(actor) = guard.take() {
             if let Err(err) = self.system.actor_system().stop(&actor) {
@@ -70,7 +77,7 @@ impl DbftConsensusController {
         false
     }
 
-    pub fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.actor.lock().is_some()
     }
 }
@@ -149,9 +156,9 @@ impl WalletConsensusSigner {
 
 impl ConsensusSigner for WalletConsensusSigner {
     fn can_sign(&self, script_hash: &UInt160) -> bool {
-        self.wallet.get_account(script_hash).is_some_and(|account| {
-            !account.is_locked() && account.has_key() && account.get_key().is_some()
-        })
+        self.wallet
+            .get_account(script_hash)
+            .is_some_and(|account| !account.is_locked() && account.has_key())
     }
 
     fn sign(
@@ -170,12 +177,12 @@ impl ConsensusSigner for WalletConsensusSigner {
                 "Consensus validator account {script_hash} is locked"
             )));
         }
-        let key = account.get_key().ok_or_else(|| {
-            neo_consensus::ConsensusError::state_error(format!(
-                "Consensus validator account {script_hash} has no decrypted private key"
-            ))
-        })?;
-        key.sign(data).map_err(|error| {
+        if !account.has_key() {
+            return Err(neo_consensus::ConsensusError::state_error(format!(
+                "Consensus validator account {script_hash} has no signing key"
+            )));
+        }
+        self.wallet.sign(data, script_hash).map_err(|error| {
             neo_consensus::ConsensusError::state_error(format!(
                 "Consensus wallet signing failed for {script_hash}: {error}"
             ))

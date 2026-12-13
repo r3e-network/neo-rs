@@ -48,10 +48,21 @@ impl OracleNeoFsProtocol {
             return (code, String::new());
         }
 
-        match String::from_utf8(payload) {
-            Ok(text) => (OracleResponseCode::Success, text),
-            Err(_) => (OracleResponseCode::Error, String::new()),
-        }
+        finalize_range_payload(payload, offset, total)
+    }
+}
+
+fn finalize_range_payload(
+    payload: Vec<u8>,
+    offset: usize,
+    total: usize,
+) -> (OracleResponseCode, String) {
+    if offset != total {
+        return (OracleResponseCode::Error, String::new());
+    }
+    match String::from_utf8(payload) {
+        Ok(text) => (OracleResponseCode::Success, text),
+        Err(_) => (OracleResponseCode::Error, String::new()),
     }
 }
 
@@ -76,5 +87,27 @@ fn handle_range_part(
             Err(OracleResponseCode::Error)
         }
         None => Err(OracleResponseCode::Error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finalize_range_payload;
+    use neo_primitives::OracleResponseCode;
+
+    #[test]
+    fn finalize_range_payload_rejects_truncated_stream() {
+        let payload = vec![b'a', b'b', 0, 0];
+        let (code, body) = finalize_range_payload(payload, 2, 4);
+        assert_eq!(code, OracleResponseCode::Error);
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn finalize_range_payload_accepts_exact_utf8_stream() {
+        let payload = b"neofs-ok".to_vec();
+        let (code, body) = finalize_range_payload(payload.clone(), payload.len(), payload.len());
+        assert_eq!(code, OracleResponseCode::Success);
+        assert_eq!(body, "neofs-ok");
     }
 }

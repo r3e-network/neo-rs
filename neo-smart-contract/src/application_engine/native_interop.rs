@@ -10,18 +10,26 @@ const BLS_INTEROP_GT: u8 = 0x05;
 /// BLS group represented by a native interop payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bls12381Group {
+    /// First pairing group (`G1`).
     G1,
+    /// Second pairing group (`G2`).
     G2,
+    /// Target pairing group (`Gt`).
     Gt,
 }
 
 /// Tagged native interop representation, not a cryptographic point implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bls12381Kind {
+    /// Affine point in `G1`.
     G1Affine,
+    /// Projective point in `G1`.
     G1Projective,
+    /// Affine point in `G2`.
     G2Affine,
+    /// Projective point in `G2`.
     G2Projective,
+    /// Element in `Gt`.
     Gt,
 }
 
@@ -65,8 +73,11 @@ impl Bls12381Kind {
     }
 }
 
+use neo_vm::stack_item::InteropInterface as VmInteropInterface;
+use std::any::Any;
+
 /// Validated tagged bytes used by the existing native/VM dispatch boundary.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bls12381Interop {
     kind: Bls12381Kind,
     bytes: Vec<u8>,
@@ -112,5 +123,24 @@ impl Bls12381Interop {
     /// Returns the encoded point bytes without decoding a cryptographic point.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+impl VmInteropInterface for Bls12381Interop {
+    fn interface_type(&self) -> &str {
+        "Bls12381"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn value_equals(&self, other: &dyn VmInteropInterface) -> Option<bool> {
+        Some(
+            other
+                .as_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|rhs| self == rhs),
+        )
     }
 }

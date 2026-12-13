@@ -8,6 +8,12 @@ impl StateServiceCommitHandlers {
         self.state_root_enabled
     }
 
+    /// State root computation consumes only snapshot trie updates, not
+    /// per-transaction `ApplicationExecuted` receipts.
+    pub fn needs_execution_receipts(&self) -> bool {
+        false
+    }
+
     /// Pre-commit hook: computes the state root from the snapshot before it is
     /// persisted to storage, then stages the local-root cursor.
     ///
@@ -116,7 +122,7 @@ impl StateServiceCommitHandlers {
                 // ExEx-style post-persist broadcast: everything the committed
                 // block changed about the state, published once and only when
                 // somebody listens. Best-effort by contract.
-                let changeset = self.pending_changes.lock().unwrap().take();
+                let changeset = self.pending_changes.lock().take();
                 if let Some(context) = context
                     && context.has_post_persist_subscribers()
                 {

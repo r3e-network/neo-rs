@@ -119,7 +119,7 @@
 
   <script type="module">
     import {
-      NATIVE_TOKENS, LightClient, NeoRpc, formatAmount, parseAmount, loadNeoWeb, toDatoshi,
+      NATIVE_TOKENS, LightClient, NeoRpc, formatAmount, parseAmount, loadNeoWeb,
     } from "./neo-web.js";
 
     const $ = (id) => document.getElementById(id);
@@ -236,8 +236,8 @@
       sender: account.address,
       recipient: $("recipient").value.trim(),
       amount: parseAmount($("amount").value, token("token").decimals),
-      systemFee: toDatoshi($("system-fee").value || "0"),
-      networkFee: toDatoshi($("network-fee").value || "0"),
+      systemFee: parseAmount($("system-fee").value || "0", 8),
+      networkFee: parseAmount($("network-fee").value || "0", 8),
       validUntilBlock:
         Number($("valid-until").value) || (await client.tip()).index + VALID_FOR_BLOCKS,
     });

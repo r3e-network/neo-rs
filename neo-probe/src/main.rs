@@ -1,3 +1,5 @@
+//! Entry point for the isolated `neo-probe` worker process.
+
 use std::io::{self, BufReader, BufWriter};
 
 fn main() {

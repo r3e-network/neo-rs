@@ -1,6 +1,9 @@
 use super::runner::RunCancellation;
 use super::*;
-pub(super) fn validate_request_envelope(request: &ProbeRequestFrame) -> Result<(), ()> {
+pub(super) fn validate_request_envelope(
+    request: &ProbeRequestFrame,
+    frame_limit_bytes: usize,
+) -> Result<(), ()> {
     request.job.validate().map_err(|_| ())?;
     let expected = ProbeBindings::calculate(&request.job).map_err(|_| ())?;
     if request.bindings != expected
@@ -9,7 +12,10 @@ pub(super) fn validate_request_envelope(request: &ProbeRequestFrame) -> Result<(
     {
         return Err(());
     }
-    encode_frame(request).map_err(|_| ())?;
+    let framed = encode_frame(request).map_err(|_| ())?;
+    if framed.len() > frame_limit_bytes.saturating_add(4) {
+        return Err(());
+    }
     Ok(())
 }
 pub(super) async fn worker_loop(
@@ -96,6 +102,9 @@ async fn execute_item(
     let Ok(framed) = encode_frame(&item.request) else {
         return fail(ProbeUncertainReason::Protocol);
     };
+    if framed.len() > config.frame_limit_bytes.saturating_add(4) {
+        return fail(ProbeUncertainReason::Protocol);
+    }
     let suite_deadline = Instant::now() + config.suite_timeout;
     let cancellation = RunCancellation {
         controller: shutdown.clone(),

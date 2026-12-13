@@ -32,6 +32,22 @@ pub struct NeoSystemBuilder {
     storage_path: Option<String>,
 }
 
+impl std::fmt::Debug for NeoSystemBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeoSystemBuilder")
+            .field("has_settings", &self.settings.is_some())
+            .field(
+                "storage_provider",
+                &self
+                    .storage_provider
+                    .as_ref()
+                    .map(|provider| provider.name()),
+            )
+            .field("storage_path", &self.storage_path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NeoSystemBuilder {
     /// Creates a new builder with default settings.
     pub fn new() -> Self {

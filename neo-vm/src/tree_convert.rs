@@ -90,7 +90,10 @@ pub(crate) fn convert_tree<T, U, K, W: TreeWalk<T, U, K>>(
 }
 
 /// [`convert_tree`] for a walk whose `enter` cannot fail.
-pub(crate) fn rebuild_tree<T, U, K>(root: T, walk: &mut impl TreeWalk<T, U, K, Error = !>) -> U {
+pub(crate) fn rebuild_tree<T, U, K>(
+    root: T,
+    walk: &mut impl TreeWalk<T, U, K, Error = std::convert::Infallible>,
+) -> U {
     convert_tree(root, walk).unwrap()
 }
 

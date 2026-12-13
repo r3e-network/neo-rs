@@ -9,29 +9,33 @@ use serde_json::Value as JsonValue;
 use std::{fmt::Display, str::FromStr};
 
 /// Reads a required string field from a JSON object.
-pub fn required_string(json: &JObject, field: &str) -> Result<String, String> {
+pub(crate) fn required_string(json: &JObject, field: &str) -> Result<String, String> {
     json.get(field)
         .and_then(JToken::as_string)
         .ok_or_else(|| format!("Missing or invalid '{field}' field"))
 }
 
 /// Reads an optional string field from a JSON object.
-pub fn optional_string(json: &JObject, field: &str) -> Option<String> {
+pub(crate) fn optional_string(json: &JObject, field: &str) -> Option<String> {
     json.get(field).and_then(JToken::as_string)
 }
 
 /// Builds a string token for `Some` values and `Null` for missing values.
-pub fn optional_string_or_null(value: Option<impl Into<String>>) -> JToken {
+pub(crate) fn optional_string_or_null(value: Option<impl Into<String>>) -> JToken {
     value.map_or(JToken::Null, |value| JToken::String(value.into()))
 }
 
 /// Inserts a string token for `Some` values and `Null` for missing values.
-pub fn insert_optional_string(json: &mut JObject, field: &str, value: Option<impl Into<String>>) {
+pub(crate) fn insert_optional_string(
+    json: &mut JObject,
+    field: &str,
+    value: Option<impl Into<String>>,
+) {
     json.insert(field.to_string(), optional_string_or_null(value));
 }
 
 /// Reads a required numeric field as a `u64`.
-pub fn required_u64_number(json: &JObject, field: &str) -> Result<u64, String> {
+pub(crate) fn required_u64_number(json: &JObject, field: &str) -> Result<u64, String> {
     json.get(field)
         .and_then(JToken::as_number)
         .map(|value| value as u64)
@@ -39,7 +43,7 @@ pub fn required_u64_number(json: &JObject, field: &str) -> Result<u64, String> {
 }
 
 /// Reads a required numeric field as a `u32`.
-pub fn required_u32_number(json: &JObject, field: &str) -> Result<u32, String> {
+pub(crate) fn required_u32_number(json: &JObject, field: &str) -> Result<u32, String> {
     json.get(field)
         .and_then(JToken::as_number)
         .map(|value| value as u32)
@@ -47,7 +51,7 @@ pub fn required_u32_number(json: &JObject, field: &str) -> Result<u32, String> {
 }
 
 /// Reads a required numeric field as a `u16`.
-pub fn required_u16_number(json: &JObject, field: &str) -> Result<u16, String> {
+pub(crate) fn required_u16_number(json: &JObject, field: &str) -> Result<u16, String> {
     json.get(field)
         .and_then(JToken::as_number)
         .map(|value| value as u16)
@@ -55,7 +59,7 @@ pub fn required_u16_number(json: &JObject, field: &str) -> Result<u16, String> {
 }
 
 /// Parses a token that may be encoded as either a JSON number or decimal string.
-pub fn parse_number_or_string_token<T>(
+pub(crate) fn parse_number_or_string_token<T>(
     token: &JToken,
     value_name: &str,
     invalid_type_error: &str,
@@ -75,7 +79,7 @@ where
 }
 
 /// Reads a required decimal integer string field as a `BigInt`.
-pub fn required_bigint_string(
+pub(crate) fn required_bigint_string(
     json: &JObject,
     field: &str,
     value_name: &str,
@@ -85,13 +89,13 @@ pub fn required_bigint_string(
 }
 
 /// Reads a required `UInt256` string field.
-pub fn required_uint256(json: &JObject, field: &str) -> Result<UInt256, String> {
+pub(crate) fn required_uint256(json: &JObject, field: &str) -> Result<UInt256, String> {
     let value = required_string(json, field)?;
     UInt256::parse(&value).map_err(|_| format!("Missing or invalid '{field}' field"))
 }
 
 /// Parses either a hex script hash or an address using the supplied protocol settings.
-pub fn parse_script_hash_or_address(
+pub(crate) fn parse_script_hash_or_address(
     value: &str,
     protocol_settings: &ProtocolSettings,
 ) -> Result<UInt160, String> {
@@ -100,7 +104,7 @@ pub fn parse_script_hash_or_address(
 }
 
 /// Reads a required script-hash-or-address field.
-pub fn required_script_hash_or_address(
+pub(crate) fn required_script_hash_or_address(
     json: &JObject,
     field: &str,
     protocol_settings: &ProtocolSettings,
@@ -112,7 +116,7 @@ pub fn required_script_hash_or_address(
 }
 
 /// Reads an optional script-hash-or-address field, preserving lossy legacy parsing.
-pub fn optional_script_hash_or_address_lossy(
+pub(crate) fn optional_script_hash_or_address_lossy(
     json: &JObject,
     field: &str,
     protocol_settings: &ProtocolSettings,
@@ -123,7 +127,7 @@ pub fn optional_script_hash_or_address_lossy(
 }
 
 /// Reads a required parent address field, preserving the RPC model's legacy address parsing.
-pub fn required_address_script_hash(
+pub(crate) fn required_address_script_hash(
     json: &JObject,
     field: &str,
     protocol_settings: &ProtocolSettings,
@@ -138,19 +142,19 @@ pub fn required_address_script_hash(
 }
 
 /// Builds an ordered JSON object array token.
-pub fn object_array<T>(items: &[T], to_object: impl FnMut(&T) -> JObject) -> JToken {
+pub(crate) fn object_array<T>(items: &[T], to_object: impl FnMut(&T) -> JObject) -> JToken {
     object_array_from_iter(items.iter().map(to_object))
 }
 
 /// Builds an ordered JSON object array token from an object iterator.
-pub fn object_array_from_iter(objects: impl IntoIterator<Item = JObject>) -> JToken {
+pub(crate) fn object_array_from_iter(objects: impl IntoIterator<Item = JObject>) -> JToken {
     JToken::Array(JArray::from(
         objects.into_iter().map(JToken::Object).collect::<Vec<_>>(),
     ))
 }
 
 /// Builds an ordered JSON object array token from a fallible object mapper.
-pub fn fallible_object_array<T, E>(
+pub(super) fn fallible_object_array<T, E>(
     items: &[T],
     to_object: impl FnMut(&T) -> Result<JObject, E>,
 ) -> Result<JToken, E> {
@@ -159,22 +163,22 @@ pub fn fallible_object_array<T, E>(
 }
 
 /// Builds an ordered JSON array token.
-pub fn token_array<T>(items: &[T], to_token: impl FnMut(&T) -> JToken) -> JToken {
+pub(crate) fn token_array<T>(items: &[T], to_token: impl FnMut(&T) -> JToken) -> JToken {
     JToken::Array(JArray::from(items.iter().map(to_token).collect::<Vec<_>>()))
 }
 
 /// Builds an ordered JSON array token by cloning existing tokens.
-pub fn cloned_token_array(items: &[JToken]) -> JToken {
+pub(crate) fn cloned_token_array(items: &[JToken]) -> JToken {
     token_array(items, Clone::clone)
 }
 
 /// Builds an empty JSON array token.
-pub fn empty_array() -> JToken {
+pub(crate) fn empty_array() -> JToken {
     JToken::Array(JArray::new())
 }
 
 /// Parses a string array while preserving the RPC client's historical lossy behavior.
-pub fn parse_string_array_lossy(json: &JObject, field: &str) -> Vec<String> {
+pub(crate) fn parse_string_array_lossy(json: &JObject, field: &str) -> Vec<String> {
     json.get(field)
         .and_then(JToken::as_array)
         .map(|entries| {
@@ -188,7 +192,7 @@ pub fn parse_string_array_lossy(json: &JObject, field: &str) -> Vec<String> {
 }
 
 /// Parses a `UInt256` string array while preserving the RPC client's historical lossy behavior.
-pub fn parse_uint256_array_lossy(json: &JObject, field: &str) -> Vec<UInt256> {
+pub(crate) fn parse_uint256_array_lossy(json: &JObject, field: &str) -> Vec<UInt256> {
     parse_string_array_lossy(json, field)
         .into_iter()
         .filter_map(|value| UInt256::parse(&value).ok())
@@ -196,7 +200,7 @@ pub fn parse_uint256_array_lossy(json: &JObject, field: &str) -> Vec<UInt256> {
 }
 
 /// Parses a JSON object array while preserving the RPC client's historical lossy behavior.
-pub fn parse_object_array_lossy<T>(
+pub(crate) fn parse_object_array_lossy<T>(
     json: &JObject,
     field: &str,
     mut parse: impl FnMut(&JObject) -> Result<T, String>,
@@ -218,7 +222,7 @@ pub fn parse_object_array_lossy<T>(
 ///
 /// Missing and non-array fields become an empty vector. Internal `None` slots
 /// are skipped, while any present token that fails `parse` aborts the result.
-pub fn parse_optional_present_token_array_strict<T>(
+pub(crate) fn parse_optional_present_token_array_strict<T>(
     json: &JObject,
     field: &str,
     parse: impl FnMut(&JToken) -> Result<T, String>,
@@ -240,7 +244,7 @@ pub fn parse_optional_present_token_array_strict<T>(
 /// Missing and non-array fields become an empty vector. Internal `None` slots
 /// abort with `entry_error`, and any present token that fails `parse` aborts the
 /// result.
-pub fn parse_optional_token_array_strict<T>(
+pub(crate) fn parse_optional_token_array_strict<T>(
     json: &JObject,
     field: &str,
     entry_error: &str,
@@ -261,7 +265,7 @@ pub fn parse_optional_token_array_strict<T>(
 }
 
 /// Parses an optional string array where every slot must contain a string token.
-pub fn parse_optional_string_array_strict(
+pub(crate) fn parse_optional_string_array_strict(
     json: &JObject,
     field: &str,
     entry_error: &str,
@@ -283,7 +287,7 @@ pub fn parse_optional_string_array_strict(
 }
 
 /// Parses a base64-encoded string token.
-pub fn parse_base64_token(token: &JToken, field: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn parse_base64_token(token: &JToken, field: &str) -> Result<Vec<u8>, String> {
     let text = token
         .as_string()
         .ok_or_else(|| format!("Field '{field}' must be a base64 string"))?;
@@ -303,47 +307,82 @@ pub(crate) fn optional_base64_field_lossy(json: &JObject, field: &str) -> Option
 }
 
 /// Parses a u32 token that may be encoded as number or string.
-pub fn parse_u32_token(token: &JToken, field: &str) -> Result<u32, String> {
-    parse_integer_token(token, field, "unsigned", |number| number as u32)
+pub(crate) fn parse_u32_token(token: &JToken, field: &str) -> Result<u32, String> {
+    parse_integer_token(token, field, "unsigned", |number| {
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || !(0.0..=f64::from(u32::MAX)).contains(&number)
+        {
+            return Err(format!("Invalid unsigned integer for '{field}': {number}"));
+        }
+        Ok(number as u32)
+    })
 }
 
 /// Parses a u64 token that may be encoded as number or string.
-pub fn parse_u64_token(token: &JToken, field: &str) -> Result<u64, String> {
-    parse_integer_token(token, field, "unsigned", |number| number as u64)
+pub(crate) fn parse_u64_token(token: &JToken, field: &str) -> Result<u64, String> {
+    parse_integer_token(token, field, "unsigned", |number| {
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || number < 0.0
+            || number >= 18_446_744_073_709_551_616.0
+        {
+            return Err(format!("Invalid unsigned integer for '{field}': {number}"));
+        }
+        Ok(number as u64)
+    })
 }
 
 /// Parses an i64 token that may be encoded as number or string.
-pub fn parse_i64_token(token: &JToken, field: &str) -> Result<i64, String> {
-    parse_integer_token(token, field, "signed", |number| number as i64)
+pub(crate) fn parse_i64_token(token: &JToken, field: &str) -> Result<i64, String> {
+    parse_integer_token(token, field, "signed", |number| {
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || number < -9_223_372_036_854_775_808.0
+            || number >= 9_223_372_036_854_775_808.0
+        {
+            return Err(format!("Invalid signed integer for '{field}': {number}"));
+        }
+        Ok(number as i64)
+    })
 }
 
 fn parse_integer_token<T>(
     token: &JToken,
     field: &str,
     integer_kind: &str,
-    from_number: impl FnOnce(f64) -> T,
+    from_number: impl FnOnce(f64) -> Result<T, String>,
 ) -> Result<T, String>
 where
     T: FromStr,
     T::Err: Display,
 {
-    if let Some(number) = token.as_number() {
-        Ok(from_number(number))
-    } else if let Some(text) = token.as_string() {
-        text.parse::<T>()
-            .map_err(|err| format!("Invalid {integer_kind} integer for '{field}': {err}"))
-    } else {
-        Err(format!("Field '{field}' must be a number"))
+    match token {
+        JToken::Number(number) => from_number(*number),
+        JToken::String(text) => text
+            .parse::<T>()
+            .map_err(|err| format!("Invalid {integer_kind} integer for '{field}': {err}")),
+        _ => Err(format!("Field '{field}' must be a number")),
     }
 }
 
 /// Parses a nonce token that may be a hex string or number.
-pub fn parse_nonce_token(token: &JToken) -> Result<u64, String> {
+pub(crate) fn parse_nonce_token(token: &JToken) -> Result<u64, String> {
     if let Some(text) = token.as_string() {
-        let value = text.trim_start_matches("0x");
+        let value = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .unwrap_or(&text);
         u64::from_str_radix(value, 16)
             .map_err(|err| format!("Invalid nonce hex string '{text}': {err}"))
     } else if let Some(number) = token.as_number() {
+        if !number.is_finite()
+            || number.fract() != 0.0
+            || number < 0.0
+            || number >= 18_446_744_073_709_551_616.0
+        {
+            return Err(format!("Invalid nonce numeric value: {number}"));
+        }
         Ok(number as u64)
     } else {
         Err("Nonce value must be a hex string or number".to_string())
@@ -351,7 +390,7 @@ pub fn parse_nonce_token(token: &JToken) -> Result<u64, String> {
 }
 
 /// Parses an oracle response code supporting string, hex, or numeric values.
-pub fn parse_oracle_response_code(
+pub(crate) fn parse_oracle_response_code(
     token: &JToken,
 ) -> Result<neo_primitives::OracleResponseCode, String> {
     if let Some(text) = token.as_string() {
@@ -367,15 +406,26 @@ pub fn parse_oracle_response_code(
             "ContentTypeNotSupported" => Ok(OracleResponseCode::ContentTypeNotSupported),
             "Error" => Ok(OracleResponseCode::Error),
             other => {
-                let normalized = other.trim_start_matches("0x");
-                let value = u8::from_str_radix(normalized, 16)
-                    .map_err(|err| format!("Invalid oracle response code '{other}': {err}"))?;
+                let value = if let Some(hex) = other
+                    .strip_prefix("0x")
+                    .or_else(|| other.strip_prefix("0X"))
+                {
+                    u8::from_str_radix(hex, 16)
+                } else {
+                    other.parse::<u8>()
+                }
+                .map_err(|err| format!("Invalid oracle response code '{other}': {err}"))?;
                 OracleResponseCode::from_byte(value).ok_or_else(|| {
                     format!("Unknown oracle response code value '{other}' in RPC payload")
                 })
             }
         }
     } else if let Some(number) = token.as_number() {
+        if !number.is_finite() || number.fract() != 0.0 || !(0.0..=255.0).contains(&number) {
+            return Err(format!(
+                "Invalid oracle response code numeric value '{number}' in RPC payload"
+            ));
+        }
         let value = number as u8;
         OracleResponseCode::from_byte(value)
             .ok_or_else(|| format!("Unknown oracle response code value '{value}' in RPC payload"))
@@ -385,7 +435,7 @@ pub fn parse_oracle_response_code(
 }
 
 /// Converts an oracle response code to its RPC string representation.
-pub const fn oracle_response_code_to_str(code: OracleResponseCode) -> &'static str {
+pub(super) const fn oracle_response_code_to_str(code: OracleResponseCode) -> &'static str {
     match code {
         OracleResponseCode::Success => "Success",
         OracleResponseCode::ProtocolNotSupported => "ProtocolNotSupported",
@@ -400,447 +450,9 @@ pub const fn oracle_response_code_to_str(code: OracleResponseCode) -> &'static s
     }
 }
 
-pub fn jtoken_to_serde(token: &JToken) -> Result<JsonValue, String> {
+pub(crate) fn jtoken_to_serde(token: &JToken) -> Result<JsonValue, String> {
     serde_json::from_str(&token.to_string()).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use neo_json::{JArray, JObject};
-    use neo_primitives::UInt160;
-    use neo_protocol::ProtocolSettings;
-    use neo_wallets::helper::Helper as WalletHelper;
-
-    #[test]
-    fn optional_string_or_null_preserves_present_and_absent_values() {
-        assert_eq!(
-            optional_string_or_null(Some("value")).to_string(),
-            r#""value""#
-        );
-        assert_eq!(optional_string_or_null(None::<&str>), JToken::Null);
-
-        let mut json = JObject::new();
-        insert_optional_string(&mut json, "label", Some("main"));
-        insert_optional_string(&mut json, "missing", None::<&str>);
-        assert_eq!(
-            json.get("label").and_then(JToken::as_string).unwrap(),
-            "main"
-        );
-        assert_eq!(json.get("missing"), Some(&JToken::Null));
-    }
-
-    #[test]
-    fn integer_token_parsers_accept_numbers_and_strings() {
-        assert_eq!(parse_u32_token(&JToken::Number(10.0), "height"), Ok(10));
-        assert_eq!(
-            parse_u64_token(&JToken::String("42".to_string()), "id"),
-            Ok(42)
-        );
-        assert_eq!(
-            parse_i64_token(&JToken::String("-7".to_string()), "sysfee"),
-            Ok(-7)
-        );
-    }
-
-    #[test]
-    fn integer_token_parsers_preserve_legacy_errors() {
-        assert_eq!(
-            parse_u32_token(&JToken::String("bad".to_string()), "height")
-                .expect_err("invalid unsigned integer"),
-            "Invalid unsigned integer for 'height': invalid digit found in string"
-        );
-        assert_eq!(
-            parse_i64_token(&JToken::String("bad".to_string()), "sysfee")
-                .expect_err("invalid signed integer"),
-            "Invalid signed integer for 'sysfee': invalid digit found in string"
-        );
-        assert_eq!(
-            parse_u64_token(&JToken::Null, "id").expect_err("non-number token"),
-            "Field 'id' must be a number"
-        );
-    }
-
-    #[test]
-    fn object_array_lossy_keeps_only_successful_objects() {
-        let mut valid = JObject::new();
-        valid.insert("value".to_string(), JToken::String("ok".to_string()));
-
-        let mut invalid = JObject::new();
-        invalid.insert("value".to_string(), JToken::String("skip".to_string()));
-
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::Object(valid)));
-        entries.add(None);
-        entries.add(Some(JToken::String("not an object".to_string())));
-        entries.add(Some(JToken::Object(invalid)));
-
-        let mut root = JObject::new();
-        root.insert("items".to_string(), JToken::Array(entries));
-
-        let parsed = parse_object_array_lossy(&root, "items", |obj| {
-            let value = obj.get("value").and_then(JToken::as_string).unwrap();
-            if value == "ok" {
-                Ok(value)
-            } else {
-                Err("skip".to_string())
-            }
-        });
-
-        assert_eq!(parsed, vec!["ok".to_string()]);
-        let missing = parse_object_array_lossy(&root, "missing", |_| Ok::<_, String>("unused"));
-        assert!(missing.is_empty());
-    }
-
-    #[test]
-    fn script_hash_or_address_parsing_accepts_hex_and_address() {
-        let settings = ProtocolSettings::default_settings();
-        let hash = UInt160::zero();
-        let address = WalletHelper::to_address(&hash, settings.address_version);
-
-        assert_eq!(
-            parse_script_hash_or_address(&hash.to_string(), &settings).unwrap(),
-            hash
-        );
-        assert_eq!(
-            parse_script_hash_or_address(&address, &settings).unwrap(),
-            hash
-        );
-    }
-
-    #[test]
-    fn optional_script_hash_or_address_is_lossy() {
-        let settings = ProtocolSettings::default_settings();
-        let mut json = JObject::new();
-        json.insert(
-            "transferaddress".to_string(),
-            JToken::String("not a valid address".to_string()),
-        );
-
-        assert_eq!(
-            optional_script_hash_or_address_lossy(&json, "transferaddress", &settings),
-            None
-        );
-    }
-
-    #[test]
-    fn required_address_script_hash_preserves_parent_address_semantics() {
-        let settings = ProtocolSettings::default_settings();
-        let hash = UInt160::zero();
-        let address = WalletHelper::to_address(&hash, settings.address_version);
-
-        let mut base58 = JObject::new();
-        base58.insert("address".to_string(), JToken::String(address));
-        assert_eq!(
-            required_address_script_hash(&base58, "address", &settings).unwrap(),
-            hash
-        );
-
-        let mut prefixed_hex = JObject::new();
-        prefixed_hex.insert("address".to_string(), JToken::String(hash.to_string()));
-        assert_eq!(
-            required_address_script_hash(&prefixed_hex, "address", &settings).unwrap(),
-            hash
-        );
-
-        let mut bare_hex = JObject::new();
-        bare_hex.insert(
-            "address".to_string(),
-            JToken::String(hash.to_string().trim_start_matches("0x").to_string()),
-        );
-        assert!(required_address_script_hash(&bare_hex, "address", &settings).is_err());
-    }
-
-    #[test]
-    fn object_array_preserves_item_order() {
-        let values = ["first", "second"];
-        let token = object_array(&values, |value| {
-            let mut object = JObject::new();
-            object.insert("value".to_string(), JToken::String((*value).to_string()));
-            object
-        });
-
-        assert_eq!(
-            token.to_string(),
-            r#"[{"value":"first"},{"value":"second"}]"#
-        );
-    }
-
-    #[test]
-    fn object_array_from_iter_preserves_item_order() {
-        let values = ["first", "second"];
-        let token = object_array_from_iter(values.into_iter().map(|value| {
-            let mut object = JObject::new();
-            object.insert("value".to_string(), JToken::String(value.to_string()));
-            object
-        }));
-
-        assert_eq!(
-            token.to_string(),
-            r#"[{"value":"first"},{"value":"second"}]"#
-        );
-    }
-
-    #[test]
-    fn fallible_object_array_preserves_item_order() {
-        let values = ["first", "second"];
-        let token = fallible_object_array(&values, |value| {
-            let mut object = JObject::new();
-            object.insert("value".to_string(), JToken::String((*value).to_string()));
-            Ok::<_, String>(object)
-        })
-        .expect("fallible object array");
-
-        assert_eq!(
-            token.to_string(),
-            r#"[{"value":"first"},{"value":"second"}]"#
-        );
-    }
-
-    #[test]
-    fn fallible_object_array_propagates_errors() {
-        let values = ["ok", "bad"];
-
-        let err = fallible_object_array(&values, |value| {
-            if *value == "bad" {
-                return Err("bad value".to_string());
-            }
-            let mut object = JObject::new();
-            object.insert("value".to_string(), JToken::String((*value).to_string()));
-            Ok(object)
-        })
-        .expect_err("fallible object array should propagate mapper errors");
-
-        assert_eq!(err, "bad value");
-    }
-
-    #[test]
-    fn token_array_preserves_item_order() {
-        let values = ["first", "second"];
-        let token = token_array(&values, |value| JToken::String((*value).to_string()));
-
-        assert_eq!(token.to_string(), r#"["first","second"]"#);
-    }
-
-    #[test]
-    fn cloned_token_array_preserves_item_order() {
-        let values = [
-            JToken::String("first".to_string()),
-            JToken::String("second".to_string()),
-        ];
-        let token = cloned_token_array(&values);
-
-        assert_eq!(token.to_string(), r#"["first","second"]"#);
-    }
-
-    #[test]
-    fn empty_array_builds_array_token() {
-        assert_eq!(empty_array().to_string(), "[]");
-    }
-
-    #[test]
-    fn string_array_lossy_keeps_only_strings() {
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::String("first".to_string())));
-        entries.add(None);
-        entries.add(Some(JToken::Number(1.0)));
-        entries.add(Some(JToken::String("second".to_string())));
-
-        let mut root = JObject::new();
-        root.insert("items".to_string(), JToken::Array(entries));
-
-        assert_eq!(
-            parse_string_array_lossy(&root, "items"),
-            vec!["first".to_string(), "second".to_string()]
-        );
-        assert!(parse_string_array_lossy(&root, "missing").is_empty());
-    }
-
-    #[test]
-    fn uint256_array_lossy_keeps_only_valid_hash_strings() {
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::String(UInt256::zero().to_string())));
-        entries.add(Some(JToken::String("not a hash".to_string())));
-        entries.add(None);
-
-        let mut root = JObject::new();
-        root.insert("hashes".to_string(), JToken::Array(entries));
-
-        assert_eq!(
-            parse_uint256_array_lossy(&root, "hashes"),
-            vec![UInt256::zero()]
-        );
-    }
-
-    #[test]
-    fn optional_present_token_array_strict_skips_empty_slots_and_errors_present_tokens() {
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::Number(1.0)));
-        entries.add(None);
-        entries.add(Some(JToken::Number(2.0)));
-
-        let mut root = JObject::new();
-        root.insert("items".to_string(), JToken::Array(entries));
-
-        let parsed = parse_optional_present_token_array_strict(&root, "items", |token| {
-            token
-                .as_number()
-                .map(|value| value as u8)
-                .ok_or_else(|| "entry must be a number".to_string())
-        })
-        .expect("strict present entries");
-        assert_eq!(parsed, vec![1, 2]);
-        assert!(
-            parse_optional_present_token_array_strict(&root, "missing", |_| Ok::<_, String>(0))
-                .expect("missing defaults")
-                .is_empty()
-        );
-        let mut non_array = JObject::new();
-        non_array.insert("items".to_string(), JToken::Boolean(true));
-        assert!(
-            parse_optional_present_token_array_strict(&non_array, "items", |_| {
-                Ok::<_, String>(0)
-            })
-            .expect("non-array defaults")
-            .is_empty()
-        );
-
-        let mut invalid = JObject::new();
-        invalid.insert(
-            "items".to_string(),
-            JToken::Array(JArray::from(vec![JToken::String("bad".to_string())])),
-        );
-        assert_eq!(
-            parse_optional_present_token_array_strict(&invalid, "items", |token| {
-                token
-                    .as_number()
-                    .map(|value| value as u8)
-                    .ok_or_else(|| "entry must be a number".to_string())
-            })
-            .expect_err("present invalid token errors"),
-            "entry must be a number"
-        );
-    }
-
-    #[test]
-    fn optional_token_array_strict_errors_on_empty_or_invalid_slots() {
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::Number(1.0)));
-        entries.add(Some(JToken::Number(2.0)));
-
-        let mut root = JObject::new();
-        root.insert("items".to_string(), JToken::Array(entries));
-
-        let parsed =
-            parse_optional_token_array_strict(&root, "items", "entry must be a number", |token| {
-                token
-                    .as_number()
-                    .map(|value| value as u8)
-                    .ok_or_else(|| "entry must be a number".to_string())
-            })
-            .expect("strict tokens");
-        assert_eq!(parsed, vec![1, 2]);
-        assert!(
-            parse_optional_token_array_strict(&root, "missing", "entry must be a number", |_| {
-                Ok::<_, String>(0)
-            })
-            .expect("missing defaults")
-            .is_empty()
-        );
-        let mut non_array = JObject::new();
-        non_array.insert("items".to_string(), JToken::Boolean(true));
-        assert!(
-            parse_optional_token_array_strict(
-                &non_array,
-                "items",
-                "entry must be a number",
-                |_| { Ok::<_, String>(0) }
-            )
-            .expect("non-array defaults")
-            .is_empty()
-        );
-
-        let mut missing_slot = JArray::new();
-        missing_slot.add(None);
-        let mut invalid = JObject::new();
-        invalid.insert("items".to_string(), JToken::Array(missing_slot));
-        assert_eq!(
-            parse_optional_token_array_strict(
-                &invalid,
-                "items",
-                "entry must be a number",
-                |_| Ok::<_, String>(0)
-            )
-            .expect_err("empty slot errors"),
-            "entry must be a number"
-        );
-
-        invalid.insert(
-            "items".to_string(),
-            JToken::Array(JArray::from(vec![JToken::String("bad".to_string())])),
-        );
-        assert_eq!(
-            parse_optional_token_array_strict(
-                &invalid,
-                "items",
-                "entry must be a number",
-                |token| {
-                    token
-                        .as_number()
-                        .map(|value| value as u8)
-                        .ok_or_else(|| "entry parse failed".to_string())
-                },
-            )
-            .expect_err("present invalid token errors"),
-            "entry parse failed"
-        );
-    }
-
-    #[test]
-    fn optional_string_array_strict_errors_on_empty_or_non_string_slots() {
-        let mut entries = JArray::new();
-        entries.add(Some(JToken::String("first".to_string())));
-        entries.add(Some(JToken::String("second".to_string())));
-
-        let mut root = JObject::new();
-        root.insert("items".to_string(), JToken::Array(entries));
-
-        assert_eq!(
-            parse_optional_string_array_strict(&root, "items", "entry must be a string")
-                .expect("strict strings"),
-            vec!["first".to_string(), "second".to_string()]
-        );
-        assert!(
-            parse_optional_string_array_strict(&root, "missing", "entry must be a string")
-                .expect("missing defaults")
-                .is_empty()
-        );
-        let mut non_array = JObject::new();
-        non_array.insert("items".to_string(), JToken::Boolean(true));
-        assert!(
-            parse_optional_string_array_strict(&non_array, "items", "entry must be a string")
-                .expect("non-array defaults")
-                .is_empty()
-        );
-
-        let mut missing_slot = JArray::new();
-        missing_slot.add(None);
-        let mut invalid = JObject::new();
-        invalid.insert("items".to_string(), JToken::Array(missing_slot));
-        assert_eq!(
-            parse_optional_string_array_strict(&invalid, "items", "entry must be a string")
-                .expect_err("empty slot errors"),
-            "entry must be a string"
-        );
-
-        invalid.insert(
-            "items".to_string(),
-            JToken::Array(JArray::from(vec![JToken::Number(1.0)])),
-        );
-        assert_eq!(
-            parse_optional_string_array_strict(&invalid, "items", "entry must be a string")
-                .expect_err("non-string errors"),
-            "entry must be a string"
-        );
-    }
-}
+mod tests;

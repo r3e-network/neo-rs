@@ -4,14 +4,14 @@
 
 // Phase 3 S6d2: diagnostics config sank into neo-ai-agent; re-exported here
 // for NodeConfig and the historical crate::config paths.
-pub use neo_ai_agent::DiagnosticsSection;
+pub(crate) use neo_ai_agent::DiagnosticsSection;
 #[cfg(test)]
-pub use neo_ai_agent::ModelProviderSection;
+pub(crate) use neo_ai_agent::ModelProviderSection;
 use neo_primitives::UnhandledExceptionPolicy;
 // Phase 3 S6c: PrivacySection sank into neo-tee::config; re-exported here
 // (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so
 // the historical `crate::config::PrivacySection` path stays valid.
-pub use neo_tee::config::PrivacySection;
+pub(crate) use neo_tee::config::PrivacySection;
 use neo_wallets::signing::SignerServiceSection;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 /// High-level node configuration derived from the Neo CLI TOML files.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct NodeConfig {
+pub(crate) struct NodeConfig {
     pub network: NetworkSection,
     pub p2p: P2PSection,
     pub storage: StorageSection,
@@ -57,7 +57,7 @@ pub struct NodeConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct NetworkSection {
+pub(crate) struct NetworkSection {
     #[serde(alias = "NetworkType")]
     pub network_type: Option<String>,
     #[serde(alias = "Network")]
@@ -66,7 +66,7 @@ pub struct NetworkSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct P2PSection {
+pub(crate) struct P2PSection {
     #[serde(alias = "Port", alias = "port")]
     pub listen_port: Option<u16>,
     #[serde(alias = "MinDesiredConnections")]
@@ -91,7 +91,7 @@ pub struct P2PSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct StorageSection {
+pub(crate) struct StorageSection {
     #[serde(alias = "Path", alias = "data_dir")]
     pub path: Option<String>,
     #[serde(alias = "Engine")]
@@ -124,7 +124,7 @@ pub struct StorageSection {
 /// section leaves prefetching disabled, which is the production default.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct PrefetchSection {
+pub(crate) struct PrefetchSection {
     /// Master switch. `false` (the default) makes prefetching inert.
     #[serde(alias = "Enabled")]
     pub enabled: Option<bool>,
@@ -145,7 +145,7 @@ pub struct PrefetchSection {
 /// Per-scan ceilings for speculative prefetching (`[storage.prefetch.limits]`).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct PrefetchLimitsSection {
+pub(crate) struct PrefetchLimitsSection {
     /// Rows a single scan may read from the backing store.
     #[serde(alias = "MaxScanKeys")]
     pub max_scan_keys: Option<usize>,
@@ -159,7 +159,7 @@ pub struct PrefetchLimitsSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct BlockchainSection {
+pub(crate) struct BlockchainSection {
     /// Block time in milliseconds (ms)
     pub block_time: Option<u64>,
     /// Maximum transactions per block
@@ -170,7 +170,7 @@ pub struct BlockchainSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ExecutionSection {
+pub(crate) struct ExecutionSection {
     /// `canonical`, `auto`, or `verify`; invalid values are rejected at startup.
     #[serde(alias = "Mode")]
     pub mode: String,
@@ -205,7 +205,7 @@ impl Default for ExecutionSection {
 
 #[derive(Debug, Clone, Deserialize, Default, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RpcSection {
+pub(crate) struct RpcSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "BindAddress")]
@@ -273,7 +273,7 @@ pub struct RpcSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct ApplicationLogsSection {
+pub(crate) struct ApplicationLogsSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "Path")]
@@ -290,7 +290,7 @@ pub struct ApplicationLogsSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct StateServiceSection {
+pub(crate) struct StateServiceSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "Path")]
@@ -309,7 +309,7 @@ pub struct StateServiceSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct TokensTrackerSection {
+pub(crate) struct TokensTrackerSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "DBPath")]
@@ -328,7 +328,7 @@ pub struct TokensTrackerSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct OracleServiceSection {
+pub(crate) struct OracleServiceSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "Network")]
@@ -355,14 +355,16 @@ pub struct OracleServiceSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct OracleServiceHttpsSection {
+pub(crate) struct OracleServiceHttpsSection {
     #[serde(alias = "Timeout")]
     pub timeout: Option<u64>,
+    #[serde(alias = "MaxRedirects")]
+    pub max_redirects: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct OracleServiceNeoFsSection {
+pub(crate) struct OracleServiceNeoFsSection {
     #[serde(alias = "EndPoint")]
     pub endpoint: Option<String>,
     #[serde(alias = "Timeout")]
@@ -383,7 +385,7 @@ pub struct OracleServiceNeoFsSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct DbftSection {
+pub(crate) struct DbftSection {
     #[serde(alias = "Enabled")]
     pub enabled: bool,
     #[serde(alias = "RecoveryLogs")]
@@ -403,7 +405,7 @@ pub struct DbftSection {
 }
 
 #[derive(Debug, Clone)]
-pub struct DbftSettings {
+pub(crate) struct DbftSettings {
     pub recovery_logs: String,
     pub ignore_recovery_logs: bool,
     pub auto_start: bool,
@@ -415,7 +417,7 @@ pub struct DbftSettings {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct LoggingSection {
+pub(crate) struct LoggingSection {
     #[serde(alias = "Active")]
     pub active: bool,
     pub level: Option<String>,
@@ -447,7 +449,7 @@ impl Default for LoggingSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct UnlockWalletSection {
+pub(crate) struct UnlockWalletSection {
     #[serde(alias = "Path")]
     pub path: Option<String>,
     #[serde(alias = "Password")]
@@ -458,14 +460,14 @@ pub struct UnlockWalletSection {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct ContractsSection {
+pub(crate) struct ContractsSection {
     #[serde(alias = "NeoNameService")]
     pub neo_name_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PluginsSection {
+pub(crate) struct PluginsSection {
     #[serde(alias = "DownloadUrl")]
     pub download_url: String,
     #[serde(alias = "Prerelease")]
@@ -487,7 +489,7 @@ impl Default for PluginsSection {
 /// Consensus configuration section
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct ConsensusSection {
+pub(crate) struct ConsensusSection {
     /// Whether consensus is enabled
     pub enabled: bool,
     /// Whether to auto-start consensus
@@ -497,7 +499,7 @@ pub struct ConsensusSection {
 /// Telemetry configuration section
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct TelemetrySection {
+pub(crate) struct TelemetrySection {
     /// Metrics configuration
     pub metrics: Option<TelemetryMetricsSection>,
     /// Better Stack log forwarding configuration
@@ -507,7 +509,7 @@ pub struct TelemetrySection {
 /// Telemetry metrics configuration
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct TelemetryMetricsSection {
+pub(crate) struct TelemetryMetricsSection {
     /// Whether metrics are enabled
     pub enabled: bool,
     /// Metrics port
@@ -523,7 +525,7 @@ pub struct TelemetryMetricsSection {
 /// `source_token_env`, so no secret ever lands in the profile file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct BetterStackSection {
+pub(crate) struct BetterStackSection {
     /// Enables log forwarding to Better Stack. Off by default.
     pub enabled: bool,
     /// Environment variable holding the ingestion source token.
@@ -562,7 +564,7 @@ impl Default for BetterStackSection {
 /// Mempool configuration section
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct MempoolSection {
+pub(crate) struct MempoolSection {
     /// Maximum transactions in mempool
     pub max_transactions: Option<usize>,
     /// Maximum transactions per sender
@@ -580,7 +582,7 @@ pub struct MempoolSection {
 /// importer, and then joins the network normally for the tail sync.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FastSyncSection {
+pub(crate) struct FastSyncSection {
     /// Enables the automatic package bootstrap. Off by default.
     pub enabled: bool,
     /// NGD sync catalog URL. Override only for mirrors or testing.
@@ -612,7 +614,7 @@ impl Default for FastSyncSection {
 /// network code requires the `neofs-sync` build feature.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct NeoFsSyncSection {
+pub(crate) struct NeoFsSyncSection {
     /// Enables the automatic archive bootstrap. Off by default.
     pub enabled: bool,
     /// NeoFS storage node gRPC endpoints, e.g.

@@ -72,7 +72,7 @@ fn verify_with_cache_succeeds_for_sequential_header() {
     let consensus = deterministic_witness.script_hash();
     prev_header.witness = deterministic_witness.clone();
     prev_header.set_next_consensus(consensus);
-    let mut prev_clone = prev_header.clone();
+    let prev_clone = prev_header.clone();
     let prev_hash = prev_clone.hash();
     let cache = HeaderCache::new();
     cache.add(prev_header.clone());
@@ -105,7 +105,7 @@ fn verify_with_cache_rejects_when_timestamp_not_increasing() {
     let consensus = prev_witness.script_hash();
     prev_header.witness = prev_witness;
     prev_header.set_next_consensus(consensus);
-    let mut prev_clone = prev_header.clone();
+    let prev_clone = prev_header.clone();
     let prev_hash = prev_clone.hash();
     let cache = HeaderCache::new();
     cache.add(prev_header.clone());
@@ -257,7 +257,7 @@ fn verify_uses_persisted_state_when_cache_empty() {
     let consensus = prev_witness.script_hash();
     prev_header.witness = prev_witness;
     prev_header.set_next_consensus(consensus);
-    let mut prev_clone = prev_header.clone();
+    let prev_clone = prev_header.clone();
     let prev_hash = prev_clone.hash();
     let mut header = Header::new();
     header.set_version(0);
@@ -407,4 +407,90 @@ fn bench_header_witness_verification() {
             },
         );
     }
+}
+
+#[test]
+fn header_multisig_witness_fast_path_checks_signature_hash_and_gas_budget() {
+    use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256r1Crypto};
+    use neo_primitives::UInt160;
+    use neo_smart_contract::helper::Helper;
+
+    const KEYS: usize = 4;
+    let mut pairs: Vec<([u8; 32], ECPoint, Vec<u8>)> = (0..KEYS)
+        .map(|_| {
+            let private_key = Secp256r1Crypto::generate_private_key();
+            let public_key =
+                Secp256r1Crypto::derive_public_key(&private_key).expect("derive public key");
+            let point = ECPoint::decode(&public_key, ECCurve::Secp256r1).expect("ecpoint");
+            (private_key, point, public_key)
+        })
+        .collect();
+    pairs.sort_by(|left, right| left.1.cmp(&right.1));
+    let public_keys: Vec<Vec<u8>> = pairs.iter().map(|(_, _, key)| key.clone()).collect();
+    let verification_script = Helper::multi_sig_redeem_script(3, &public_keys);
+    let consensus = UInt160::from_script(&verification_script);
+    let settings = sample_settings();
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let store_cache = StoreCache::new_from_store(store, false);
+
+    let mut header = Header::new();
+    header.set_version(0);
+    header.set_index(1);
+    header.set_timestamp(MIN_TIMESTAMP_MS + 2_000);
+    header.set_primary_index(0);
+    header.set_next_consensus(consensus);
+
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&settings.network.to_le_bytes());
+    sign_data.extend_from_slice(&header.hash().to_bytes());
+    let digest = Crypto::sha256(&sign_data);
+
+    let mut invocation = Vec::new();
+    for slot in [1, 2, 3] {
+        let sig = Secp256r1Crypto::sign_prehash(&digest, &pairs[slot].0).expect("sign header");
+        invocation.push(OpCode::PUSHDATA1.byte());
+        invocation.push(64);
+        invocation.extend_from_slice(&sig);
+    }
+    header.witness = Witness::new_with_scripts(invocation, verification_script);
+
+    assert!(verify_header_witness_against_hash(
+        &header,
+        &settings,
+        store_cache.data_cache(),
+        &consensus,
+        &header.witness,
+        HEADER_VERIFY_GAS,
+    ));
+    // Insufficient gas budget must fail just like the VM path.
+    assert!(!verify_header_witness_against_hash(
+        &header,
+        &settings,
+        store_cache.data_cache(),
+        &consensus,
+        &header.witness,
+        1,
+    ));
+    // Mismatched target script hash must fail.
+    assert!(!verify_header_witness_against_hash(
+        &header,
+        &settings,
+        store_cache.data_cache(),
+        &UInt160::zero(),
+        &header.witness,
+        HEADER_VERIFY_GAS,
+    ));
+    // Corrupted signature must fail.
+    let mut bad_witness = header.witness.clone();
+    let mut bad_inv = bad_witness.invocation_script().to_vec();
+    bad_inv[10] ^= 0xff;
+    bad_witness = Witness::new_with_scripts(bad_inv, bad_witness.verification_script().to_vec());
+    assert!(!verify_header_witness_against_hash(
+        &header,
+        &settings,
+        store_cache.data_cache(),
+        &consensus,
+        &bad_witness,
+        HEADER_VERIFY_GAS,
+    ));
 }

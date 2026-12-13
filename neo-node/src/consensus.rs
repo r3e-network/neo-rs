@@ -23,37 +23,51 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-pub use controller::DbftConsensusController;
+pub(crate) use controller::DbftConsensusController;
 
 const CONSENSUS_STATE_KEY: [u8; 1] = [0xf4];
 
-fn load_validators(system: &neo_system::NeoSystem, next_index: u32) -> Vec<neo_cryptography::ECPoint> {
+fn load_validators(system: &neo_system::NeoSystem) -> Vec<neo_cryptography::ECPoint> {
     let store_cache = system.store_cache();
     let snapshot = store_cache.data_cache();
     let settings = system.settings();
     let validators_count = settings.validators_count.max(0) as usize;
-    let refresh =
-        NativeHelpers::should_refresh_committee(next_index, settings.committee_members_count());
-    let result = if refresh {
-        NeoToken::new().compute_next_block_validators_snapshot(snapshot, settings)
-    } else {
-        NeoToken::new().get_next_block_validators_snapshot(snapshot, validators_count, settings)
-    };
-    result.unwrap_or_else(|_| settings.standby_validators())
+    NeoToken::new()
+        .get_next_block_validators_snapshot(snapshot, validators_count, settings)
+        .unwrap_or_else(|_| settings.standby_validators())
 }
 
-fn find_signing_key(wallet: &Arc<dyn Wallet>, validators: &[neo_cryptography::ECPoint]) -> Option<u8> {
+fn compute_next_consensus(
+    system: &neo_system::NeoSystem,
+    block_index: u32,
+    current_validators: &[neo_cryptography::ECPoint],
+) -> neo_primitives::UInt160 {
+    let settings = system.settings();
+    if NativeHelpers::should_refresh_committee(block_index, settings.committee_members_count()) {
+        let store_cache = system.store_cache();
+        let snapshot = store_cache.data_cache();
+        if let Ok(next_validators) =
+            NeoToken::new().compute_next_block_validators_snapshot(snapshot, settings)
+            && !next_validators.is_empty()
+        {
+            return NativeHelpers::get_bft_address(&next_validators);
+        }
+    }
+    NativeHelpers::get_bft_address(current_validators)
+}
+
+fn find_signing_key(
+    wallet: &Arc<dyn Wallet>,
+    validators: &[neo_cryptography::ECPoint],
+) -> Option<u8> {
     validators
         .iter()
         .enumerate()
         .find_map(|(index, public_key)| {
             let script_hash = Contract::create_signature_contract(public_key.clone()).script_hash();
             let account = wallet.get_account(&script_hash)?;
-            (index <= u8::MAX as usize
-                && !account.is_locked()
-                && account.has_key()
-                && account.get_key().is_some())
-            .then_some(index as u8)
+            (index <= u8::MAX as usize && !account.is_locked() && account.has_key())
+                .then_some(index as u8)
         })
 }
 
@@ -64,7 +78,7 @@ pub(crate) fn ensure_wallet_can_validate(
     let next_index = system.current_block_index().checked_add(1).ok_or_else(|| {
         "dBFT cannot start because the next block height overflows u32".to_string()
     })?;
-    let validators = load_validators(system, next_index);
+    let validators = load_validators(system);
     if validators.is_empty() {
         return Err(format!(
             "dBFT validator mode has no validators at next block height {next_index}"
@@ -89,7 +103,9 @@ struct ConsensusActor {
     proposal_transactions: HashMap<UInt256, Transaction>,
     pending_block: Option<BlockData>,
     missing_transactions: Option<HashSet<UInt256>>,
+    proposal_rejected: bool,
     current_block_index: Option<u32>,
+    current_view: u8,
     current_prev_hash: Option<UInt256>,
     prev_timestamp: Option<u64>,
     validators: Vec<neo_cryptography::ECPoint>,

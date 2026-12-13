@@ -135,21 +135,23 @@ where
         .take_while(|(left, right)| left == right)
         .count();
     let scan_prefix = start_key[..common_len].to_vec();
+    let end_prefix = end_key.to_vec();
 
     let snapshot = db.snapshot();
     // `scanned` is the number of entries examined before this one, whether
-    // or not they fell inside the range.
+    // or not they fell inside the range. Use bounded backward seek so entries
+    // strictly past `end_key` are skipped in O(log N) by the store.
     for (scanned, (key_bytes, value_bytes)) in snapshot
-        .find(Some(&scan_prefix), SeekDirection::Forward)
+        .find_backward_from(Some(&scan_prefix), &end_prefix)
         .enumerate()
     {
-        if key_bytes.as_slice() > end_key
+        if key_bytes.as_slice() < start_key
             || results.len() >= max_results
             || scanned >= max_scan_count
         {
             break;
         }
-        if key_bytes.as_slice() < start_key {
+        if !key_bytes.starts_with(end_key) && key_bytes.as_slice() > end_key {
             continue;
         }
 
@@ -222,17 +224,46 @@ mod tests {
 
     #[test]
     fn find_range_counts_skipped_entries_against_scan_limit() {
-        let store = seeded_store(50);
-        // Entries 0..=9 lie below the range and are skipped, but they are
-        // scanned all the same: a cap of 12 leaves room for entries 10 and 11.
+        // Bounded reverse seek starts at `end_key` (39) rather than reading
+        // every newer entry (40..=499) and exhausting `max_scan_count`.
+        let store = seeded_store(500);
+        let found = find_range_with_limits::<UInt256, UInt160>(
+            &store as &dyn Store,
+            &key(0x01, 0),
+            &key(0x01, 39),
+            50,
+            5,
+        )
+        .expect("range scan");
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[0].1.to_bytes()[0], 39);
+        assert_eq!(found[1].1.to_bytes()[0], 38);
+        assert_eq!(found[2].1.to_bytes()[0], 37);
+        assert_eq!(found[3].1.to_bytes()[0], 36);
+        assert_eq!(found[4].1.to_bytes()[0], 35);
+    }
+
+    #[test]
+    fn find_range_returns_descending_and_includes_end_prefix_extensions() {
+        let mut store = MemoryStore::new();
+        for index in [10u32, 20, 21, 30] {
+            store
+                .put(key(0x01, index), vec![index as u8; 20])
+                .expect("seed record");
+        }
+        // An end_key prefix covering [0x01, 0, 0, 0, 20] is shorter than full
+        // 33-byte keys, so keys starting with that prefix (index 20) compare
+        // lexicographically greater than `end_key` yet must be included.
+        let end_prefix = vec![0x01, 0, 0, 0, 20];
         let found = find_range_with_limits::<UInt256, UInt160>(
             &store as &dyn Store,
             &key(0x01, 10),
-            &key(0x01, 49),
+            &end_prefix,
             50,
-            12,
+            50,
         )
-        .expect("range scan");
-        assert_eq!(found.len(), 2);
+        .expect("range scan with short end prefix");
+        let seen: Vec<u8> = found.iter().map(|(_, v)| v.to_bytes()[0]).collect();
+        assert_eq!(seen, vec![20, 10]);
     }
 }

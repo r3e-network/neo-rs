@@ -18,7 +18,7 @@ const EMPTY: &str = "Array is empty";
 compound_wrapper!(
     /// Represents an array of stack items in the VM.
     ///
-    /// The state and its locking live in [`Compound`]; this wrapper only adds the
+    /// The state and its locking live in `Compound`; this wrapper only adds the
     /// array's type tag and diagnostics.
     Array,
     "array",

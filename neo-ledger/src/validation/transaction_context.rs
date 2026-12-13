@@ -10,17 +10,29 @@ use std::sync::Arc;
 type Payer = (UInt160, Option<UInt160>);
 type BalanceProvider = Arc<dyn Fn(&PersistenceDataCache, &UInt160) -> BigInt + Send + Sync>;
 
+/// Tracks per-sender pending fees and oracle responses across a set of transactions.
 pub struct TransactionVerificationContext {
     sender_fee: HashMap<Payer, BigInt>,
     oracle_responses: HashMap<u64, UInt256>,
     balance_provider: BalanceProvider,
 }
 
+impl std::fmt::Debug for TransactionVerificationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionVerificationContext")
+            .field("sender_fee", &self.sender_fee)
+            .field("oracle_responses", &self.oracle_responses)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TransactionVerificationContext {
+    /// Creates an empty verification context backed by the native `GasToken` balance provider.
     pub fn new() -> Self {
         Self::with_balance_provider(default_balance_provider())
     }
 
+    /// Creates an empty verification context using a custom `provider` for account balances.
     pub fn with_balance_provider<F>(provider: F) -> Self
     where
         F: Fn(&PersistenceDataCache, &UInt160) -> BigInt + Send + Sync + 'static,
@@ -33,10 +45,12 @@ impl TransactionVerificationContext {
         }
     }
 
+    /// Returns the accumulated pending fees for `sender`, if any non-notary transactions are tracked.
     pub fn total_fee_for_sender(&self, sender: &UInt160) -> Option<&BigInt> {
         self.sender_fee.get(&(*sender, None))
     }
 
+    /// Resolves the fee-paying account key `(primary, optional_notary_payer)` for `tx`.
     pub fn payer(tx: &Transaction) -> Option<(UInt160, Option<UInt160>)> {
         let primary = tx.sender()?;
         if primary == Notary::new().hash() && tx.signers().len() >= 2 {
@@ -46,6 +60,7 @@ impl TransactionVerificationContext {
         }
     }
 
+    /// Records `tx`'s fee and oracle response ID into this context.
     pub fn add_transaction(&mut self, tx: &Transaction) {
         let Some(payer) = Self::payer(tx) else {
             return;
@@ -60,6 +75,7 @@ impl TransactionVerificationContext {
         }
     }
 
+    /// Removes `tx`'s fee and oracle response ID from this context.
     pub fn remove_transaction(&mut self, tx: &Transaction) {
         let Some(payer) = Self::payer(tx) else {
             return;
@@ -71,11 +87,15 @@ impl TransactionVerificationContext {
                 self.sender_fee.remove(&payer);
             }
         }
-        if let Some(oracle) = Self::oracle_response(tx) {
+        if let Some(oracle) = Self::oracle_response(tx)
+            && let Some(recorded_hash) = self.oracle_responses.get(&oracle.id)
+            && *recorded_hash == tx.hash()
+        {
             self.oracle_responses.remove(&oracle.id);
         }
     }
 
+    /// Checks whether `tx` has sufficient remaining balance and does not duplicate an oracle response.
     pub fn check_transaction<'a, I>(
         &self,
         tx: &Transaction,

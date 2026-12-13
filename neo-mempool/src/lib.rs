@@ -14,6 +14,7 @@
 pub mod admission;
 pub mod memory_pool;
 pub mod new_transaction_event_args;
+/// Pool entry metadata and ordering comparator.
 pub mod pool_item;
 pub mod services;
 pub mod transaction_removed_event_args;
@@ -21,7 +22,8 @@ pub mod transaction_router;
 
 // Re-export primary types at crate root for ergonomic consumption.
 pub use admission::{
-    AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult, admit_transaction,
+    AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult,
+    admit_preverified_transaction, admit_preverified_transaction_unobserved, admit_transaction,
     admit_transaction_unobserved,
 };
 pub use memory_pool::MemoryPool;

@@ -1,9 +1,9 @@
 //! State Service RPC endpoints backed by the canonical `neo-state-service` store.
 //!
 //! `getstateroot` / `getstateheight` expose the persisted roots; `getproof`,
-//! `verifyproof` and `getstate` serve and check MPT state proofs in the C#
-//! StateService wire format, which is what light clients verify against a
-//! header's state root. `findstates` and `getunclaimedgas` are not registered.
+//! `verifyproof`, `getstate` and `findstates` serve and check MPT state proofs
+//! in the C# StateService wire format, which is what light clients verify
+//! against a header's state root. `getunclaimedgas` lives in smart-contract RPCs.
 
 use neo_cryptography::Base64;
 use neo_primitives::{UInt160, UInt256};
@@ -11,8 +11,8 @@ use neo_state_service::{
     StateProofError, StateRoot,
     commit_handlers::{read_state_root_record, read_validated_state_root_record},
     proofs::{
-        get_proof as build_state_proof, get_state as read_state_value,
-        verify_proof as check_state_proof,
+        MAX_FIND_STATES_RESULTS, find_states as scan_state_values, get_proof as build_state_proof,
+        get_state as read_state_value, verify_proof as check_state_proof,
     },
 };
 use serde_json::{Map, Value, json};
@@ -25,6 +25,7 @@ use super::rpc_helpers::{decode_trimmed_base64_text, internal_error, invalid_par
 use super::rpc_server::{RpcHandler, RpcServer};
 
 /// State Service RPC implementation.
+#[derive(Debug)]
 pub struct RpcServerState;
 
 impl RpcServerState {
@@ -37,6 +38,7 @@ impl RpcServerState {
             "getproof" => Self::get_proof,
             "verifyproof" => Self::verify_proof,
             "getstate" => Self::get_state,
+            "findstates" => Self::find_states,
         ]
     }
 
@@ -93,6 +95,74 @@ impl RpcServerState {
         Ok(Value::String(Base64::encode(value)))
     }
 
+    /// Scans storage entries matching a key prefix at one state root and returns
+    /// base64 results plus MPT boundary proofs (`findstates`).
+    ///
+    /// Parameters: root hash (`UInt256`), script hash (`UInt160`), prefix (base64),
+    /// optional `from` key (base64, default empty), optional `count` (integer,
+    /// default [`MAX_FIND_STATES_RESULTS`]).
+    pub fn find_states(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+        Self::ensure_state_service(server)?;
+        if !(3..=5).contains(&params.len()) {
+            return Err(invalid_params(
+                "findstates expects root hash, script hash, prefix, and optional from/count",
+            ));
+        }
+        let root_hash = Self::parse_root_hash(params, 0)?;
+        let script_hash = Self::parse_script_hash(params, 1)?;
+        let prefix = Self::parse_base64(params, 2, "Invalid prefix")?;
+        let from = match params.get(3) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => Self::parse_base64(params, 3, "Invalid from key")?,
+        };
+        let count = match params.get(4) {
+            None | Some(Value::Null) => MAX_FIND_STATES_RESULTS,
+            Some(value) => {
+                let raw = value
+                    .as_i64()
+                    .ok_or_else(|| invalid_params("Invalid count parameter"))?;
+                if raw <= 0 {
+                    MAX_FIND_STATES_RESULTS
+                } else {
+                    usize::try_from(raw)
+                        .unwrap_or(MAX_FIND_STATES_RESULTS)
+                        .min(MAX_FIND_STATES_RESULTS)
+                }
+            }
+        };
+
+        let store = server.system().store_cache();
+        let found = scan_state_values(&store, root_hash, &script_hash, &prefix, &from, count)
+            .map_err(Self::proof_error)?;
+
+        let results: Vec<Value> = found
+            .results
+            .into_iter()
+            .map(|(k, v)| {
+                json!({
+                    "key": Base64::encode(k),
+                    "value": Base64::encode(v),
+                })
+            })
+            .collect();
+        let mut obj = Map::new();
+        obj.insert("results".to_string(), Value::Array(results));
+        if let Some(first_proof) = found.first_proof {
+            obj.insert(
+                "firstProof".to_string(),
+                Value::String(Base64::encode(first_proof)),
+            );
+        }
+        if let Some(last_proof) = found.last_proof {
+            obj.insert(
+                "lastProof".to_string(),
+                Value::String(Base64::encode(last_proof)),
+            );
+        }
+        obj.insert("truncated".to_string(), Value::Bool(found.truncated));
+        Ok(Value::Object(obj))
+    }
+
     /// Reads the string at `index`, reporting it with the C# StateService
     /// message when it is missing or not a string.
     fn param_text(params: &[Value], index: usize, label: &str) -> Result<String, RpcException> {
@@ -132,6 +202,7 @@ impl RpcServerState {
             StateProofError::MalformedProof => RpcError::invalid_proof(),
             StateProofError::InvalidProof => RpcError::invalid_proof(),
             StateProofError::Storage(detail) => return internal_error(detail),
+            _ => return internal_error("unknown state proof error"),
         };
         RpcException::from(rpc_error)
     }
@@ -168,8 +239,8 @@ impl RpcServerState {
         }
         let state_store = Self::ensure_state_service(server)?;
         Ok(json!({
-            "localrootindex": state_store.local_root_index(),
-            "validatedrootindex": state_store.validated_root_index(),
+            "localrootindex": state_store.local_root_index_opt(),
+            "validatedrootindex": state_store.validated_root_index_opt(),
         }))
     }
 

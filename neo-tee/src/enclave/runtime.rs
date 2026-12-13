@@ -6,7 +6,6 @@ use crate::sgx::VerifiedSgxEvidence;
 #[cfg(feature = "tee-sgx")]
 use crate::sgx_quote_service::{self, QuoteServiceConfig};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "tee-sgx", test, feature = "tee-sgx-sim"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,127 +13,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
-/// Enclave configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnclaveConfig {
-    /// Path to store sealed data
-    pub sealed_data_path: PathBuf,
-    /// Enable debug mode (allows inspection of enclave memory)
-    pub debug_mode: bool,
-    /// Maximum heap size for the enclave (in MB)
-    pub heap_size_mb: usize,
-    /// Number of TCS (Thread Control Structures)
-    pub tcs_count: usize,
-    /// Enable simulation mode
-    pub simulation: bool,
-    /// Expected MRENCLAVE for verification (optional, for production)
-    pub expected_mrenclave: Option<[u8; 32]>,
-    /// Expected MRSIGNER for verification (optional)
-    pub expected_mrsigner: Option<[u8; 32]>,
-    /// Allow debug mode in production (default: false)
-    pub allow_debug_in_production: bool,
-    /// Minimum ISV SVN (security version) allowed
-    pub min_isv_svn: u16,
-}
+mod config;
+#[cfg(test)]
+mod tests;
 
-impl Default for EnclaveConfig {
-    fn default() -> Self {
-        Self {
-            sealed_data_path: PathBuf::from("./tee_data"),
-            debug_mode: false,
-            heap_size_mb: 256,
-            tcs_count: 4,
-            simulation: false,
-            expected_mrenclave: None,
-            expected_mrsigner: None,
-            allow_debug_in_production: false,
-            min_isv_svn: 1,
-        }
-    }
-}
-
-impl EnclaveConfig {
-    /// Validate the configuration
-    pub fn validate(&self) -> TeeResult<()> {
-        // Validate heap size
-        if self.heap_size_mb == 0 || self.heap_size_mb > 4096 {
-            return Err(TeeError::enclave_init_error(
-                EnclaveInitError::InvalidConfiguration,
-                format!(
-                    "Invalid heap_size_mb: {}, must be between 1 and 4096",
-                    self.heap_size_mb
-                ),
-            ));
-        }
-
-        // Validate TCS count
-        if self.tcs_count == 0 || self.tcs_count > 256 {
-            return Err(TeeError::enclave_init_error(
-                EnclaveInitError::InvalidConfiguration,
-                format!(
-                    "Invalid tcs_count: {}, must be between 1 and 256",
-                    self.tcs_count
-                ),
-            ));
-        }
-
-        // Validate sealed data path
-        if self.sealed_data_path.as_os_str().is_empty() {
-            return Err(TeeError::enclave_init_error(
-                EnclaveInitError::InvalidConfiguration,
-                "sealed_data_path cannot be empty",
-            ));
-        }
-
-        // Check debug mode restrictions
-        if self.debug_mode && !self.simulation && !self.allow_debug_in_production {
-            return Err(TeeError::enclave_init_error(
-                EnclaveInitError::DebugNotAllowed,
-                "Debug mode not allowed in production (set allow_debug_in_production=true to override)",
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Check if MRENCLAVE verification is required
-    pub fn requires_mrenclave_verification(&self) -> bool {
-        self.expected_mrenclave.is_some() && !self.simulation
-    }
-
-    /// Check if MRSIGNER verification is required
-    pub fn requires_mrsigner_verification(&self) -> bool {
-        self.expected_mrsigner.is_some() && !self.simulation
-    }
-}
-
-/// Current state of the enclave
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnclaveState {
-    /// Enclave not initialized
-    Uninitialized,
-    /// Enclave is initializing
-    Initializing,
-    /// Enclave is ready for operations
-    Ready,
-    /// Enclave encountered an error
-    Error,
-    /// Enclave is shutting down
-    ShuttingDown,
-}
-
-/// Detailed initialization result
-#[derive(Debug, Clone)]
-pub struct InitResult {
-    /// Final enclave state after initialization
-    pub state: EnclaveState,
-    /// Whether the sealing key was successfully derived
-    pub sealing_key_derived: bool,
-    /// Whether the monotonic counter was successfully loaded
-    pub counter_loaded: bool,
-    /// Whether hardware attestation is available on this system
-    pub hardware_attestation_available: bool,
-}
+pub use config::{EnclaveConfig, EnclaveState, InitResult};
 
 /// Per-request quote cache bounds (strict hardware mode only).
 ///
@@ -163,6 +46,8 @@ pub struct TeeEnclave {
     sealing_key: RwLock<Option<zeroize::Zeroizing<[u8; 32]>>>,
     /// Monotonic counter for replay protection
     monotonic_counter: RwLock<u64>,
+    /// Serializes external rollback-floor updates so concurrent threads cannot regress the floor.
+    floor_lock: parking_lot::Mutex<()>,
     /// Initialization error details (if any)
     init_error: RwLock<Option<String>>,
     /// Verified SGX quote evidence (strict hardware mode only).
@@ -174,6 +59,17 @@ pub struct TeeEnclave {
     quote_cache: RwLock<Vec<QuoteCacheEntry>>,
 }
 
+impl std::fmt::Debug for TeeEnclave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeEnclave")
+            .field("config", &self.config)
+            .field("state", &*self.state.read())
+            .field("has_sealing_key", &self.sealing_key.read().is_some())
+            .field("monotonic_counter", &*self.monotonic_counter.read())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TeeEnclave {
     /// Create a new TEE enclave with the given configuration
     pub fn new(config: EnclaveConfig) -> Self {
@@ -182,6 +78,7 @@ impl TeeEnclave {
             state: RwLock::new(EnclaveState::Uninitialized),
             sealing_key: RwLock::new(None),
             monotonic_counter: RwLock::new(0),
+            floor_lock: parking_lot::Mutex::new(()),
             init_error: RwLock::new(None),
             #[cfg(feature = "tee-sgx")]
             sgx_evidence: RwLock::new(None),
@@ -574,6 +471,12 @@ impl TeeEnclave {
             .map(|entry| entry.evidence.clone())
     }
 
+    /// Raises the external rollback floor witness under `self.floor_lock`.
+    pub(crate) fn raise_rollback_floor(&self, counter: u64) -> TeeResult<()> {
+        let _guard = self.floor_lock.lock();
+        super::rollback_floor::raise_to_cover(self.config.sealed_data_path.as_path(), counter)
+    }
+
     /// Increment and return the monotonic counter
     pub fn increment_counter(&self) -> TeeResult<u64> {
         if !self.is_ready() {
@@ -581,11 +484,13 @@ impl TeeEnclave {
         }
 
         let mut counter = self.monotonic_counter.write();
-        *counter += 1;
-        let value = *counter;
+        let value = counter
+            .checked_add(1)
+            .ok_or_else(|| TeeError::Other("monotonic counter overflow".to_string()))?;
 
-        // Persist counter to sealed storage
+        // Persist counter to sealed storage before updating in-memory state.
         self.save_monotonic_counter(value)?;
+        *counter = value;
 
         Ok(value)
     }
@@ -827,333 +732,5 @@ impl TeeEnclave {
 impl Drop for TeeEnclave {
     fn drop(&mut self) {
         let _ = self.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn test_enclave_lifecycle() {
-        let temp = tempdir().unwrap();
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        assert_eq!(enclave.state(), EnclaveState::Uninitialized);
-
-        let result = enclave.initialize().unwrap();
-        assert_eq!(result.state, EnclaveState::Ready);
-        assert!(result.sealing_key_derived);
-        assert_eq!(enclave.state(), EnclaveState::Ready);
-        assert!(enclave.is_ready());
-
-        // Test monotonic counter
-        let c1 = enclave.increment_counter().unwrap();
-        let c2 = enclave.increment_counter().unwrap();
-        assert_eq!(c2, c1 + 1);
-        assert!(enclave.sealing_key().is_ok());
-
-        enclave.shutdown().unwrap();
-        assert_eq!(enclave.state(), EnclaveState::Uninitialized);
-        assert!(enclave.sealing_key().is_err());
-    }
-
-    #[test]
-    fn test_corrupt_monotonic_counter_fails_closed() {
-        let temp = tempdir().unwrap();
-        let counter_path = temp.path().join(".monotonic_counter");
-        std::fs::write(&counter_path, [0u8; 4]).expect("write truncated counter");
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        let err = enclave
-            .initialize()
-            .expect_err("corrupt counter must fail closed");
-        match err {
-            TeeError::EnclaveInitError { error, .. } => {
-                assert_eq!(error, EnclaveInitError::CounterLoadFailed);
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-        assert!(!enclave.is_ready());
-    }
-
-    #[test]
-    fn test_sealing_key_is_refused_after_failed_initialization() {
-        let temp = tempdir().unwrap();
-        let counter_path = temp.path().join(".monotonic_counter");
-        std::fs::write(&counter_path, [0u8; 4]).expect("write truncated counter");
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        assert!(enclave.initialize().is_err());
-        assert!(enclave.sealing_key().is_err());
-    }
-
-    #[test]
-    fn test_counter_increment_is_durably_replaced() {
-        let temp = tempdir().unwrap();
-        let counter_path = temp.path().join(".monotonic_counter");
-        std::fs::write(&counter_path, 7_u64.to_le_bytes()).expect("write prior counter");
-        // A counter history needs its rollback floor witness.
-        crate::enclave::rollback_floor::store(
-            &crate::enclave::rollback_floor::floor_path(temp.path()),
-            7,
-        )
-        .expect("prior floor");
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        enclave.initialize().unwrap();
-        assert_eq!(enclave.increment_counter().unwrap(), 8);
-
-        assert_eq!(std::fs::read(&counter_path).unwrap(), 8_u64.to_le_bytes());
-        assert!(!temp.path().join(".monotonic_counter.tmp").exists());
-    }
-
-    #[test]
-    fn test_double_initialization() {
-        let temp = tempdir().unwrap();
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        enclave.initialize().unwrap();
-
-        // Second initialization should fail
-        let result = enclave.initialize();
-        assert!(result.is_err());
-
-        match result.unwrap_err() {
-            TeeError::EnclaveInitError { error, .. } => {
-                assert_eq!(error, EnclaveInitError::AlreadyInitialized);
-            }
-            _ => panic!("Expected AlreadyInitialized error"),
-        }
-    }
-
-    #[test]
-    fn test_invalid_configuration() {
-        let temp = tempdir().unwrap();
-
-        // Test invalid heap size
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            heap_size_mb: 0,
-            simulation: true,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        let result = enclave.initialize();
-        assert!(result.is_err());
-
-        // Test invalid TCS count
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            tcs_count: 0,
-            simulation: true,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        let result = enclave.initialize();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_debug_mode_restriction() {
-        let temp = tempdir().unwrap();
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            debug_mode: true,
-            simulation: false, // Production mode
-            allow_debug_in_production: false,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        let result = enclave.initialize();
-        assert!(result.is_err());
-
-        // Allow debug mode
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            debug_mode: true,
-            simulation: false,
-            allow_debug_in_production: true,
-            ..Default::default()
-        };
-        let enclave = TeeEnclave::new(config);
-        // Will still fail in simulation mode without SGX device, but not due to debug restriction
-        // Just check the error is NOT about debug mode
-        let result = enclave.initialize();
-        if let Err(e) = result {
-            let msg = e.to_string();
-            assert!(!msg.contains("Debug mode not allowed"));
-        }
-    }
-
-    #[cfg(feature = "tee-sgx")]
-    #[test]
-    fn test_sgx_hardware_mode_fails_closed_without_verified_evidence() {
-        let temp = tempdir().unwrap();
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: false,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        let err = enclave
-            .initialize()
-            .expect_err("hardware mode must fail closed without verified SGX quote evidence");
-
-        match err {
-            TeeError::EnclaveInitError { error, .. } => {
-                assert_eq!(error, EnclaveInitError::HardwareUnavailable);
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-    }
-
-    #[cfg(feature = "tee-sgx")]
-    #[test]
-    fn test_sgx_hardware_mode_accepts_real_evidence_when_opted_in() {
-        if std::env::var("NEO_TEE_RUN_REAL_SGX_TEST").as_deref() != Ok("1") {
-            // Opt-in only: requires operator-provided real SGX quote + sealing key evidence.
-            return;
-        }
-
-        let temp = tempdir().unwrap();
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: false,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        let init = enclave.initialize().expect(
-            "real SGX test requires valid evidence (NEO_TEE_SGX_QUOTE_PATH + NEO_TEE_SGX_SEALING_KEY_PATH/HEX)",
-        );
-        assert!(init.hardware_attestation_available);
-        assert!(enclave.is_ready());
-    }
-
-    #[test]
-    fn test_mrenclave_verification() {
-        let temp = tempdir().unwrap();
-        let expected = [0x42u8; 32];
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true, // Simulation mode skips verification
-            expected_mrenclave: Some(expected),
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        enclave.initialize().unwrap();
-
-        // Correct MRENCLAVE should pass
-        assert!(enclave.verify_mrenclave(&expected).is_ok());
-
-        // Wrong MRENCLAVE should fail
-        let wrong = [0x00u8; 32];
-        let result = enclave.verify_mrenclave(&wrong);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TeeError::MrEnclaveMismatch { .. } => {}
-            _ => panic!("Expected MrEnclaveMismatch error"),
-        }
-    }
-
-    #[test]
-    fn test_mrsigner_verification() {
-        let temp = tempdir().unwrap();
-        let expected = [0x42u8; 32];
-
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            expected_mrsigner: Some(expected),
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-        enclave.initialize().unwrap();
-
-        // Correct MRSIGNER should pass
-        assert!(enclave.verify_mrsigner(&expected).is_ok());
-
-        // Wrong MRSIGNER should fail
-        let wrong = [0x00u8; 32];
-        let result = enclave.verify_mrsigner(&wrong);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TeeError::MrSignerMismatch { .. } => {}
-            _ => panic!("Expected MrSignerMismatch error"),
-        }
-    }
-
-    #[test]
-    fn test_operations_before_init() {
-        let temp = tempdir().unwrap();
-        let config = EnclaveConfig {
-            sealed_data_path: temp.path().to_path_buf(),
-            simulation: true,
-            ..Default::default()
-        };
-
-        let enclave = TeeEnclave::new(config);
-
-        // Operations should fail before initialization
-        assert!(enclave.increment_counter().is_err());
-        assert!(enclave.current_counter().is_err());
-    }
-
-    #[test]
-    fn test_config_validation() {
-        // Valid config
-        let config = EnclaveConfig {
-            heap_size_mb: 256,
-            tcs_count: 4,
-            ..Default::default()
-        };
-        assert!(config.validate().is_ok());
-
-        // Invalid heap size (too large)
-        let config = EnclaveConfig {
-            heap_size_mb: 5000,
-            ..Default::default()
-        };
-        assert!(config.validate().is_err());
-
-        // Invalid TCS count
-        let config = EnclaveConfig {
-            tcs_count: 300,
-            ..Default::default()
-        };
-        assert!(config.validate().is_err());
     }
 }

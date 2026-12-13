@@ -154,12 +154,12 @@ impl TokenState {
     }
 }
 
-/// Fungible token account state holding the current balance.
-///
-/// The canonical account projection from [`crate::native::account_state`] is
-/// reused here: both contracts persist the same
-/// `Struct(BigInteger(balance))` stack-value encoding, so one type and one
-/// [`Interoperable`] implementation serve both.
+// Fungible token account state holding the current balance.
+//
+// The canonical account projection from [`crate::native::account_state`] is
+// reused here: both contracts persist the same
+// `Struct(BigInteger(balance))` stack-value encoding, so one type and one
+// [`Interoperable`] implementation serve both.
 impl_state_interoperable!(crate::native::account_state::AccountState, "AccountState");
 
 /// Non-fungible token state describing an asset, its owner, and its properties.

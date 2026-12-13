@@ -34,6 +34,16 @@ pub struct ObjectPool<T> {
     total_allocated: AtomicCounter,
 }
 
+impl<T: std::fmt::Debug> std::fmt::Debug for ObjectPool<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.buffer.lock().map_or(0, |b| b.len());
+        f.debug_struct("ObjectPool")
+            .field("pooled", &len)
+            .field("total_allocated", &self.total_allocated.value())
+            .finish()
+    }
+}
+
 impl<T> ObjectPool<T> {
     /// Create new pool with specified capacity
     pub fn new(capacity: usize) -> Self {
@@ -74,6 +84,15 @@ pub struct PooledRef<'a, T> {
     inner: ManuallyDrop<T>,
     pool: &'a ObjectPool<T>,
     returned: Cell<bool>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for PooledRef<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledRef")
+            .field("inner", &*self.inner)
+            .field("returned", &self.returned.get())
+            .finish()
+    }
 }
 
 impl<'a, T> PooledRef<'a, T> {

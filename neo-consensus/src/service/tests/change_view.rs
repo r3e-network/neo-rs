@@ -514,3 +514,271 @@ async fn m_minus_one_change_views_not_enough() {
     assert_eq!(service.context.view_number, 0);
     assert_eq!(service.context.change_views.len(), 2);
 }
+
+#[tokio::test]
+async fn multi_view_jump_emits_change_agreement_for_target_view() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // M = 3 validators send ChangeView jumping directly to new_view = 3 (original_view = 2).
+    for idx in 1..=3u8 {
+        let msg =
+            ChangeViewMessage::new(5, 2, idx, 2_000 + u64::from(idx), ChangeViewReason::Timeout);
+        let mut payload = ConsensusPayload::new(
+            network,
+            5,
+            idx,
+            2,
+            ConsensusMessageType::ChangeView,
+            msg.serialize(),
+        );
+        sign_payload(&service, &mut payload, &keys[idx as usize]);
+        service.process_message(payload).unwrap();
+    }
+
+    assert_eq!(service.context().view_number, 3);
+    let mut saw_agreement = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(payload) = ev
+            && payload.message_type == ConsensusMessageType::ChangeView
+        {
+            let cv = ChangeViewMessage::deserialize(
+                &payload.data,
+                payload.block_index,
+                payload.view_number,
+                payload.validator_index,
+            )
+            .expect("valid ChangeView");
+            if cv.reason == ChangeViewReason::ChangeAgreement {
+                assert_eq!(payload.view_number, 2);
+                assert_eq!(cv.new_view_number().expect("new view"), 3);
+                saw_agreement = true;
+            }
+        }
+    }
+    assert!(saw_agreement, "expected ChangeAgreement targeting view 3");
+}
+
+#[tokio::test]
+async fn off_view_commit_reaches_on_commit_and_triggers_recovery() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.reset_for_new_view(2, 2_000);
+
+    // Off-view Commit from view 0 must still be recorded as recovery evidence.
+    let block_hash = UInt256::from([0x22; 32]);
+    let sig = sign_commit(network, &block_hash, &keys[1]);
+    let commit = CommitMessage::new(5, 0, 1, sig);
+    let mut payload = ConsensusPayload::new(
+        network,
+        5,
+        1,
+        0,
+        ConsensusMessageType::Commit,
+        commit.serialize(),
+    );
+    sign_payload(&service, &mut payload, &keys[1]);
+
+    service.process_message(payload).unwrap();
+    assert!(service.context().commits.contains_key(&1));
+    assert_eq!(
+        service.context().commit_view_numbers.get(&1).copied(),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn tx_invalid_change_view_broadcasts_rejected_hashes_without_compact_invocation() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    let rejected_hash = UInt256::from([0x77; 32]);
+    service.record_rejected_transaction(rejected_hash);
+    service
+        .request_change_view(ChangeViewReason::TxInvalid, 2_000)
+        .expect("request change view");
+
+    assert!(
+        !service.context().change_view_invocations.contains_key(&1),
+        "ChangeView with rejected_hashes must not cache compact recovery invocation"
+    );
+
+    let cv_payload = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|ev| match ev {
+            ConsensusEvent::BroadcastMessage(payload)
+                if payload.message_type == ConsensusMessageType::ChangeView =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .expect("ChangeView broadcast");
+    let parsed = ChangeViewMessage::deserialize(
+        &cv_payload.data,
+        cv_payload.block_index,
+        cv_payload.view_number,
+        cv_payload.validator_index,
+    )
+    .expect("deserialize ChangeView");
+    assert_eq!(parsed.reason, ChangeViewReason::TxInvalid);
+    assert_eq!(parsed.rejected_hashes, vec![rejected_hash]);
+}
+
+#[tokio::test]
+async fn send_change_view_broadcast_failure_leaves_local_state_unchanged() {
+    let network = 0x4E454F;
+    let (tx, rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Dropping the receiver simulates a transport/broadcast failure.
+    drop(rx);
+
+    let err = service
+        .request_change_view(ChangeViewReason::Timeout, 2_000)
+        .expect_err("closed event channel must fail broadcast");
+    assert!(!err.to_string().is_empty());
+
+    assert!(service.context().change_views.is_empty());
+    assert!(service.context().last_change_view_timestamps.is_empty());
+    assert!(service.context().change_view_invocations.is_empty());
+}
+
+#[tokio::test]
+async fn request_change_view_at_view_255_requests_recovery() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+    service.context.reset_for_new_view(u8::MAX, 2_000);
+    service.context.change_timer(1, 1);
+
+    service
+        .request_change_view(ChangeViewReason::Timeout, 3_000)
+        .expect("view 255 must fall back to recovery instead of overflowing");
+
+    assert_eq!(
+        service.context().get_timeout(),
+        service
+            .context()
+            .effective_block_time()
+            .saturating_mul(1u64 << 20),
+        "view 255 recovery fallback must reschedule timer with 20-bit clamped backoff"
+    );
+
+    let broadcast = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|ev| match ev {
+            ConsensusEvent::BroadcastMessage(payload) => Some(payload),
+            _ => None,
+        })
+        .expect("broadcast message");
+    assert_eq!(
+        broadcast.message_type,
+        ConsensusMessageType::RecoveryRequest
+    );
+}
+
+#[tokio::test]
+async fn pre_prepare_request_pending_commit_survives_change_view() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(1), keys[1].to_vec(), tx);
+    service.start(5, 1_000, UInt256::zero(), 0).unwrap();
+
+    // Validator 2 commits on view 0 BEFORE PrepareRequest has arrived (`proposed_block_hash == None`).
+    let block_hash = UInt256::from([0x22; 32]);
+    let sig = sign_commit(network, &block_hash, &keys[2]);
+    let commit = CommitMessage::new(5, 0, 2, sig.clone());
+    let mut commit_payload = ConsensusPayload::new(
+        network,
+        5,
+        2,
+        0,
+        ConsensusMessageType::Commit,
+        commit.serialize(),
+    );
+    sign_payload(&service, &mut commit_payload, &keys[2]);
+
+    service.process_message(commit_payload).unwrap();
+    assert!(service.pending_commits.contains_key(&2));
+    assert!(service.context().pending_commit_validators.contains(&2));
+    let timeout_after_pending = service.context().get_timeout();
+    assert!(
+        timeout_after_pending >= service.context().effective_block_time(),
+        "buffering pre-PrepareRequest commit must extend the view timer"
+    );
+
+    // 3 change views drive view 0 -> view 1 (`m = 3` for 4 validators).
+    for validator_idx in [0u8, 1u8, 3u8] {
+        let cv = ChangeViewMessage::new(5, 0, validator_idx, 1, ChangeViewReason::Timeout);
+        let mut cv_payload = ConsensusPayload::new(
+            network,
+            5,
+            validator_idx,
+            0,
+            ConsensusMessageType::ChangeView,
+            cv.serialize(),
+        );
+        sign_payload(&service, &mut cv_payload, &keys[validator_idx as usize]);
+        service.process_message(cv_payload).unwrap();
+    }
+
+    assert_eq!(service.context().view_number, 1);
+    assert!(service.pending_commits.is_empty());
+    assert!(
+        service.context().commits.contains_key(&2),
+        "pending commit from view 0 must migrate into context.commits across change_view"
+    );
+    assert_eq!(
+        service.context().commit_view_numbers.get(&2).copied(),
+        Some(0),
+        "migrated commit must retain its original view number"
+    );
+    assert_eq!(service.context().count_committed(), 1);
+    assert!(!service.context().has_enough_commits());
+
+    // A duplicate commit from validator 2 in the new view must still be rejected.
+    let dup_sig = sign_commit(network, &block_hash, &keys[2]);
+    let dup_commit = CommitMessage::new(5, 1, 2, dup_sig);
+    let mut dup_payload = ConsensusPayload::new(
+        network,
+        5,
+        2,
+        1,
+        ConsensusMessageType::Commit,
+        dup_commit.serialize(),
+    );
+    sign_payload(&service, &mut dup_payload, &keys[2]);
+    assert!(matches!(
+        service.process_message(dup_payload),
+        Err(crate::ConsensusError::AlreadyReceived(2))
+    ));
+
+    // Once this node commits in view 1, RecoveryMessage must include validator 2's migrated commit.
+    let my_sig = sign_commit(network, &block_hash, &keys[1]);
+    service.context.add_commit(1, 1, my_sig).unwrap();
+    service
+        .context
+        .commit_invocations
+        .insert(1, vec![0x0C, 0x40]);
+    let recovery = service.build_recovery_message().unwrap();
+    let recovered_commit = recovery
+        .commit_messages
+        .iter()
+        .find(|entry| entry.validator_index == 2)
+        .expect("migrated commit must appear in RecoveryMessage");
+    assert_eq!(recovered_commit.view_number, 0);
+    assert_eq!(recovered_commit.signature, sig);
+}

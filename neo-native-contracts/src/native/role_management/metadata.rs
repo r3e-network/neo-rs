@@ -13,7 +13,6 @@ use super::RoleManagement;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::method_macros::neo_native_contract_methods;
 use neo_protocol::Hardfork;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 macro_rules! role_management_method_table {
@@ -37,10 +36,10 @@ neo_native_contract_methods!(RoleManagement, table = role_management_method_tabl
 
 impl RoleManagement {
     pub(super) fn event_descriptors(
-        settings: &ProtocolSettings,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         block_height: u32,
     ) -> Vec<ContractEventDescriptor> {
-        if settings.is_hardfork_enabled(Hardfork::HfEchidna, block_height) {
+        if hf_checker(Hardfork::HfEchidna, block_height) {
             return vec![event_descriptor!(
                 "Designation",
                 ["Role" => Integer, "BlockIndex" => Integer, "Old" => Array, "New" => Array]

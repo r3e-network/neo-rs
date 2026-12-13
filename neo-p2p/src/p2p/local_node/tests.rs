@@ -10,7 +10,7 @@ use super::*;
 mod tests {
     use super::*;
     use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
-    use crate::p2p::{BanEntry, DEFAULT_REPUTATION_THRESHOLD, PeerFault};
+    use crate::p2p::{BanEntry, DEFAULT_REPUTATION_THRESHOLD, PeerContribution, PeerFault};
     use std::net::{IpAddr, SocketAddr};
     use std::sync::Arc;
     use std::time::Duration;
@@ -131,6 +131,8 @@ mod tests {
         };
 
         assert!(!node.allow_new_connection(&incoming, &version));
+        assert!(node.allow_new_connection_with_trust(&incoming, &version, true));
+        assert!(node.allow_new_connection_with_trust(&existing, &version, true));
     }
 
     #[test]
@@ -371,14 +373,19 @@ mod tests {
 
     #[test]
     fn broadcast_history_is_bounded() {
+        assert_eq!(ChannelsConfig::DEFAULT_BROADCAST_HISTORY_LIMIT, 0);
         let settings = Arc::new(ProtocolSettings::default());
         let node = LocalNode::new(settings, 10333, "/agent".to_string());
+
+        let cap = 16;
+        let mut config = node.config();
+        config.broadcast_history_limit = cap;
+        node.apply_channels_config(&config);
 
         let mut payload = ExtensiblePayload::new();
         payload.valid_block_end = 1;
         let inventory = RelayInventory::Extensible(payload);
 
-        let cap = ChannelsConfig::DEFAULT_BROADCAST_HISTORY_LIMIT;
         for _ in 0..(cap + 50) {
             node.record_relay(&inventory);
         }
@@ -404,5 +411,56 @@ mod tests {
 
         node.record_relay(&inventory);
         assert!(node.broadcast_history().is_empty());
+    }
+
+    #[test]
+    fn ipv4_compatible_ipv6_ban_does_not_ban_ipv4() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let node = LocalNode::new(settings, 10333, "/agent".to_string());
+        let compat: IpAddr = "::198.51.100.24".parse().unwrap();
+        let plain: IpAddr = "198.51.100.24".parse().unwrap();
+
+        node.ban_peer(compat, Duration::from_secs(60), "test ban");
+
+        assert!(node.is_ip_banned(&compat));
+        assert!(!node.is_ip_banned(&plain));
+    }
+
+    #[tokio::test]
+    async fn update_peer_height_updates_both_peers_and_registered_remote_nodes() {
+        let settings = Arc::new(ProtocolSettings::default());
+        let network = settings.network;
+        let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
+        let remote: SocketAddr = "127.0.0.1:20333".parse().unwrap();
+        let snapshot = RemoteNodeSnapshot {
+            remote_address: remote,
+            remote_port: 20333,
+            listen_tcp_port: 20333,
+            last_block_index: 10,
+            version: 0,
+            services: 1,
+            timestamp: 100,
+        };
+        let system = neo_actors::ActorSystem::new("test-height-sync").unwrap();
+        let actor = system
+            .actor_of(LocalNode::props(Arc::clone(&node)), "remote-test")
+            .unwrap();
+        let version = VersionPayload::create(network, 0, "/neo:3.11.2".to_string(), vec![]);
+        node.register_remote_node(actor, snapshot, version);
+
+        node.update_peer_height(&remote, 42);
+
+        let peers = node.remote_nodes();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].last_block_index, 42);
+        let registered = node.remote_entries();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].snapshot.last_block_index, 42);
+
+        // Stale lower heights must not regress snapshot.last_block_index.
+        node.update_peer_height(&remote, 15);
+        assert_eq!(node.remote_nodes()[0].last_block_index, 42);
+        assert_eq!(node.remote_entries()[0].snapshot.last_block_index, 42);
+        let _ = system.shutdown().await;
     }
 }

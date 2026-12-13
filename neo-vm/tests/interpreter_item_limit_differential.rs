@@ -19,6 +19,8 @@ impl SyscallProvider for PureHost {
         InterpreterSemantics {
             zero_shift_converts_to_integer: true,
             pre_gorgon_collection_semantics: false,
+            pre_huyao_roll_semantics: false,
+            pre_huyao_set_item_buffer_unsigned: false,
         }
     }
 

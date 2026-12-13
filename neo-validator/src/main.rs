@@ -1,3 +1,5 @@
+//! Binary entry point for the `neo-validator` daemon and configuration checker.
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use neo_validator::audit::AuditLog;

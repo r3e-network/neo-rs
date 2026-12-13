@@ -7,7 +7,7 @@ use crate::reference_counter::ReferenceCounter;
 use crate::stack_item::StackItem;
 
 /// Represents the evaluation stack in the VM.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EvaluationStack {
     /// The underlying storage for the stack. The top of the stack is the
     /// element at the end of the vector, matching the C# implementation.
@@ -310,6 +310,12 @@ impl EvaluationStack {
     /// neo-vm v3.11.2 `EvaluationStack.RemoveNoRef`.
     #[inline(always)]
     fn remove_no_ref(&mut self, index_from_top: usize) -> VmResult<StackItem> {
+        if index_from_top == 0 {
+            return self
+                .stack
+                .pop()
+                .ok_or_else(|| VmError::stack_underflow_msg(0, 0));
+        }
         let idx = self.resolve_top_index(index_from_top)?;
         Ok(self.stack.remove(idx))
     }

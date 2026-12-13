@@ -437,10 +437,7 @@ impl WalletAccount for StandardWalletAccount {
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
-        let (nep2, has_key) = {
-            let secret = self.secrets.read();
-            (secret.nep2_key.clone(), secret.key_pair.is_some())
-        };
+        let nep2 = self.secrets.read().nep2_key.clone();
         match nep2 {
             Some(nep2) => {
                 let version = self.protocol_settings.address_version;
@@ -450,7 +447,7 @@ impl WalletAccount for StandardWalletAccount {
                         .is_ok(),
                 )
             }
-            None => Ok(has_key),
+            None => Ok(false),
         }
     }
 

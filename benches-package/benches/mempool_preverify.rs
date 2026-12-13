@@ -1,6 +1,6 @@
 //! Deterministic serial versus parallel mempool preverification benchmarks.
 
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, black_box};
 use neo_mempool::TransactionRouter;
 use neo_primitives::{VerifyResult, WitnessScope};
 use neo_protocol::get_sign_data_vec;
@@ -83,5 +83,8 @@ fn bench_preverify_batch(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_preverify_batch);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_preverify_batch(&mut criterion);
+    criterion.final_summary();
+}

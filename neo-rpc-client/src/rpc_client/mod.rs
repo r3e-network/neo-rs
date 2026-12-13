@@ -33,7 +33,7 @@ const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The RPC client to call NEO RPC methods
 /// Matches C# `RpcClient`
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RpcClient {
     base_address: Url,
     http_client: Client,

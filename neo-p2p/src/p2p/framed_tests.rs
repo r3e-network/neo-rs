@@ -145,7 +145,7 @@ async fn read_frame(
     stream: &mut TcpStream,
     cfg: &FrameConfig,
     handshake_complete: bool,
-) -> NetworkResult<Vec<u8>> {
+) -> NetworkResult<bytes::Bytes> {
     let mut reader = FrameReader::new();
     reader
         .read_from_stream(stream, cfg, handshake_complete)
@@ -543,7 +543,7 @@ async fn reader_paths_share_the_message_payload_limit_and_primitive_error() {
 
     let mut reader = FrameReader::new();
     reader.buffer.extend_from_slice(&header);
-    let full: NetworkResult<Vec<u8>> = reader
+    let full: NetworkResult<bytes::Bytes> = reader
         .read_from_stream(&mut client_stream, &cfg, true)
         .await;
     assert!(matches!(full, Err(NetworkError::InvalidMessage { .. })));
@@ -648,4 +648,35 @@ async fn vectored_batch_write_rejects_a_writer_that_makes_no_progress() {
         Err(NetworkError::ConnectionError(message))
             if message.contains("wrote zero bytes")
     ));
+}
+
+#[tokio::test]
+async fn read_frame_rejects_slowloris_trickle_past_frame_deadline() {
+    let Some((mut client_stream, mut server_stream)) = silent_pair().await else {
+        return;
+    };
+    let cfg = test_frame_config(Duration::from_millis(30), Duration::from_millis(30));
+
+    let trickler = tokio::spawn(async move {
+        // Advertise a 1 KiB Ping frame header, then trickle 1 byte every 15ms
+        // (< 30ms idle timeout per read, but exceeds the 120ms 4x frame ceiling).
+        let mut header = vec![0x00, 0x04, 0xFD, 0x00, 0x04];
+        header.extend_from_slice(&[0u8; 4]);
+        if server_stream.write_all(&header).await.is_err() {
+            return;
+        }
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if server_stream.write_all(&[0x01]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = read_frame(&mut client_stream, &cfg, true).await;
+    trickler.abort();
+    assert!(
+        matches!(result, Err(NetworkError::Timeout { .. })),
+        "slowloris trickle must hit per-frame ceiling, got: {result:?}"
+    );
 }

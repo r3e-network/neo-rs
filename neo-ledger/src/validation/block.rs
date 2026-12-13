@@ -7,9 +7,13 @@ use super::rules::{
 use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
 use neo_protocol::execution::Block as ExecutionBlock;
-use neo_protocol::payloads::Block;
+use neo_protocol::payloads::{Block, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
+use rayon::prelude::*;
+use std::collections::HashSet;
+
+const PARALLEL_TX_HASH_THRESHOLD: usize = 16;
 
 /// Checks that a block body is the one its header commits to, using the rules
 /// C# `Block.Deserialize` enforces on the wire: supported version, at most
@@ -26,27 +30,64 @@ use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 /// There is intentionally no byte-size bound: C# has none at acceptance. The
 /// effective bounds are the transaction count above and whatever carried the
 /// block (32 MiB for a P2P payload).
-pub fn verify_block_integrity(block: &Block) -> Result<(), BlockValidationError> {
-    validate_block_version(block.header.version())?;
-    validate_wire_transaction_count_raw(block.transactions.len())?;
-    if !block.verify_no_duplicate_transactions() {
-        return Err(BlockValidationError::DuplicateTransactions);
+fn verify_body_parts(
+    version: u32,
+    expected_root: UInt256,
+    transactions: &[Transaction],
+) -> Result<(), BlockValidationError> {
+    validate_block_version(version)?;
+    validate_wire_transaction_count_raw(transactions.len())?;
+
+    if transactions.is_empty() {
+        let computed = UInt256::zero();
+        if expected_root != computed {
+            return Err(BlockValidationError::InvalidMerkleRoot {
+                expected: expected_root,
+                computed,
+            });
+        }
+        return Ok(());
     }
-    if !block.verify_merkle_root() {
-        let computed = block
-            .transactions
-            .iter()
-            .map(neo_protocol::payloads::Transaction::try_hash)
+
+    // Compute transaction hashes once (in parallel when large) instead of
+    // re-hashing separately for the duplicate check and Merkle root verification.
+    let tx_hashes = if transactions.len() >= PARALLEL_TX_HASH_THRESHOLD {
+        transactions
+            .par_iter()
+            .map(Transaction::try_hash)
             .collect::<Result<Vec<_>, _>>()
-            .ok()
-            .and_then(|hashes| MerkleTree::compute_root(&hashes))
-            .unwrap_or_else(UInt256::zero);
+    } else {
+        transactions
+            .iter()
+            .map(Transaction::try_hash)
+            .collect::<Result<Vec<_>, _>>()
+    }
+    .map_err(|_| BlockValidationError::DuplicateTransactions)?;
+
+    let mut seen = HashSet::with_capacity(tx_hashes.len());
+    for hash in &tx_hashes {
+        if !seen.insert(*hash) {
+            return Err(BlockValidationError::DuplicateTransactions);
+        }
+    }
+
+    let computed = MerkleTree::compute_root(&tx_hashes).unwrap_or_else(UInt256::zero);
+    if computed != expected_root {
         return Err(BlockValidationError::InvalidMerkleRoot {
-            expected: *block.header.merkle_root(),
+            expected: expected_root,
             computed,
         });
     }
     Ok(())
+}
+
+/// Verifies the structural and merkle integrity of a payload `Block`.
+pub fn verify_block_integrity(block: &Block) -> Result<(), BlockValidationError> {
+    verify_body_parts(
+        block.header.version(),
+        *block.header.merkle_root(),
+        &block.transactions,
+    )
 }
 
 /// [`verify_block_integrity`] for an execution block, plus the wire rule that a
@@ -57,8 +98,8 @@ pub fn verify_block_integrity(block: &Block) -> Result<(), BlockValidationError>
 /// list is empty, so it cannot detect a bad count. This is an encoding check
 /// only; the witness is neither executed nor cryptographically verified.
 ///
-/// On success returns the payload projection, which is faithful once the count
-/// is known to be one.
+/// Checking body integrity directly on `&ExecutionBlock` warms every transaction's
+/// interior `_hash` cache before cloning into the payload projection.
 pub fn verify_execution_block_integrity(
     block: &ExecutionBlock,
 ) -> Result<Block, BlockValidationError> {
@@ -66,9 +107,12 @@ pub fn verify_execution_block_integrity(
     if count != 1 {
         return Err(BlockValidationError::InvalidHeaderWitnessCount { count });
     }
-    let payload_block = block.to_payload_block();
-    verify_block_integrity(&payload_block)?;
-    Ok(payload_block)
+    verify_body_parts(
+        block.header.version,
+        block.header.merkle_root,
+        &block.transactions,
+    )?;
+    Ok(block.to_payload_block())
 }
 
 /// Consensus proposal policy: at most `MAX_TRANSACTIONS_PER_BLOCK` (512)
@@ -104,12 +148,12 @@ pub fn verify_block_with_cache(
         && verify_header_with_cache(&block.header, settings, store_cache, header_cache)
 }
 
+/// Calculates the total network fee paid by all transactions in `block`.
 pub fn calculate_block_network_fee(block: &Block, _snapshot: &PersistenceDataCache) -> i64 {
     block
         .transactions
         .iter()
-        .map(neo_protocol::payloads::Transaction::network_fee)
-        .sum()
+        .fold(0i64, |acc, tx| acc.saturating_add(tx.network_fee()))
 }
 
 #[cfg(test)]
@@ -141,8 +185,7 @@ mod tests {
         previous.set_primary_index(0);
         previous.witness = deterministic_witness.clone();
         previous.set_next_consensus(consensus);
-        let mut previous_for_hash = previous.clone();
-        let previous_hash = Header::hash(&mut previous_for_hash);
+        let previous_hash = previous.hash();
 
         let mut header = Header::new();
         header.set_version(0);
@@ -462,5 +505,49 @@ mod tests {
         };
 
         assert!(verify_with(&header_cache, &block));
+    }
+
+    #[test]
+    fn verify_block_integrity_parallel_batch_validates_duplicates_and_merkle_root() {
+        let transactions: Vec<Transaction> = (0..24u32)
+            .map(|nonce| {
+                let mut tx = Transaction::new();
+                tx.set_nonce(nonce);
+                tx
+            })
+            .collect();
+        let root = merkle_root_of(&transactions);
+        let (_, header) = header_with_cached_parent(root);
+        let valid_block = Block {
+            header: header.clone(),
+            transactions: transactions.clone(),
+        };
+        assert_eq!(verify_block_integrity(&valid_block), Ok(()));
+
+        let mut dup_transactions = transactions.clone();
+        dup_transactions[20] = dup_transactions[5].clone();
+        let (_, dup_header) = header_with_cached_parent(merkle_root_of(&dup_transactions));
+        let dup_block = Block {
+            header: dup_header,
+            transactions: dup_transactions,
+        };
+        assert_eq!(
+            verify_block_integrity(&dup_block),
+            Err(BlockValidationError::DuplicateTransactions)
+        );
+
+        let wrong_root = UInt256::from([0xcd; 32]);
+        let (_, bad_header) = header_with_cached_parent(wrong_root);
+        let bad_block = Block {
+            header: bad_header,
+            transactions,
+        };
+        assert_eq!(
+            verify_block_integrity(&bad_block),
+            Err(BlockValidationError::InvalidMerkleRoot {
+                expected: wrong_root,
+                computed: root,
+            })
+        );
     }
 }

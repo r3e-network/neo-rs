@@ -1,7 +1,9 @@
 use super::super::api::InterpreterSemantics;
 use super::super::helpers::*;
 use super::super::opcodes::*;
-use super::super::runtime_types::{CompoundIds, NESTING_DEPTH_ERROR, StackValue, ensure_nestable};
+use super::super::runtime_types::{
+    CompoundIds, NESTING_DEPTH_ERROR, StackValue, contains_compound_id, ensure_nestable,
+};
 use super::super::state::{MAX_STACK_SIZE, PendingException, TryStack, commit_collection_update};
 use super::control::Dispatch;
 use crate::{
@@ -115,6 +117,7 @@ pub(super) fn execute(
     consumed_mutations: &mut Vec<StackValue>,
     try_frames: &mut TryStack,
     pending_error: &mut Option<PendingException>,
+    unwinding: &mut bool,
     semantics: InterpreterSemantics,
 ) -> Result<Dispatch, String> {
     let mut ip = *ip_ref;
@@ -143,7 +146,20 @@ pub(super) fn execute(
         // =============================================================================
         PACKMAP => {
             let pairs = crate::tree_convert::map_entries(pop_pack_operands(stack, "PACKMAP", 2)?);
-            stack.push(ids.map(pairs));
+            let mut entries = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs {
+                if let Some(index) = collection_rules::map_entry_index_by(
+                    &entries,
+                    &key,
+                    primitive_key_equals,
+                    validate_map_key,
+                )? {
+                    entries[index].1 = value;
+                } else {
+                    entries.push((key, value));
+                }
+            }
+            stack.push(ids.map(entries));
         }
         PACKSTRUCT => {
             let items = pop_pack_operands(stack, "PACKSTRUCT", 1)?;
@@ -187,8 +203,10 @@ pub(super) fn execute(
             if ip + 2 > script.len() {
                 return Err("truncated NEWARRAY_T type".to_string());
             }
-            let count = pop_bounded_count(stack, "NEWARRAY_T")?;
             let kind = script[ip + 1];
+            crate::StackItemType::from_byte(kind)
+                .ok_or_else(|| format!("invalid NEWARRAY_T type tag 0x{kind:02x}"))?;
+            let count = pop_bounded_count(stack, "NEWARRAY_T")?;
             let default_value = ids.import_abi(new_array_default_value_for_neovm_type_tag(kind));
             stack.push(ids.array(vec![default_value; count]));
             ip += 2;
@@ -264,78 +282,91 @@ pub(super) fn execute(
             let Some(mut sequence) = Sequence::take(&mut item) else {
                 return Err("APPEND expects an array or struct".to_string());
             };
+            if contains_compound_id(&value, sequence.id) {
+                return Err("cyclic compound reference is not supported".to_string());
+            }
             sequence.items.push(ids.clone_for_mutation(&value));
             commit!(sequence.rebuild());
         }
         PICKITEM => {
-            let pick_result = (|| -> Result<(), String> {
-                let key_or_index = pop_item(stack)?;
-                let mut item = pop_item(stack)?;
-                match &mut item {
-                    StackValue::Map(_, items) => {
-                        // Map key can be any primitive type
-                        let index = collection_rules::map_entry_index_by(
-                            &*items,
-                            &key_or_index,
-                            primitive_key_equals,
-                            validate_map_key,
-                        )?
-                        .ok_or_else(|| "key not found for PICKITEM".to_string())?;
-                        stack.push(items[index].1.clone());
-                    }
-                    StackValue::ByteString(_)
-                    | StackValue::Buffer(_, _)
-                    | StackValue::Integer(_)
-                    | StackValue::BigInteger(_)
-                    | StackValue::Boolean(_) => {
-                        let value = collection_rules::pick_item(
+            let key_or_index = pop_item(stack)?;
+            let mut item = pop_item(stack)?;
+            match &mut item {
+                StackValue::Map(_, items) => {
+                    let index = collection_rules::map_entry_index_by(
+                        &*items,
+                        &key_or_index,
+                        primitive_key_equals,
+                        validate_map_key,
+                    )?;
+                    let Some(index) = index else {
+                        return throw_catchable_or_fault(
+                            "key not found for PICKITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
+                    };
+                    stack.push(items[index].1.clone());
+                }
+                StackValue::ByteString(_)
+                | StackValue::Buffer(_, _)
+                | StackValue::Integer(_)
+                | StackValue::BigInteger(_)
+                | StackValue::Boolean(_) => {
+                    let Some(idx) = parse_collection_index_with_semantics(
+                        &key_or_index,
+                        semantics.pre_gorgon_collection_semantics,
+                    )?
+                    else {
+                        return throw_catchable_or_fault(
+                            "index out of range for PICKITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
+                    };
+                    let picked = i64::try_from(idx).ok().and_then(|signed| {
+                        collection_rules::pick_item(
                             &to_abi_value(&item),
-                            &to_abi_value(&key_or_index),
+                            &crate::StackValue::Integer(signed),
                         )
-                        .map_err(|_| "index out of range for PICKITEM".to_string())?;
-                        stack.push(ids.import_abi(value));
-                    }
-                    _ => {
-                        // Array and Struct preserve interpreter object identity when
-                        // a compound value is picked from them.
-                        let index = match &key_or_index {
-                            StackValue::Integer(v) if *v >= 0 => *v as usize,
-                            StackValue::Boolean(v) => usize::from(*v),
-                            StackValue::Null => 0,
-                            _ => {
-                                return Err(
-                                    "PICKITEM index must be a non-negative integer".to_string()
-                                );
-                            }
-                        };
-                        match &mut item {
-                            StackValue::Array(_, items) | StackValue::Struct(_, items) => {
-                                let value = items
-                                    .get(index)
-                                    .cloned()
-                                    .ok_or_else(|| "index out of range for PICKITEM".to_string())?;
-                                if cfg!(target_arch = "riscv32") {
-                                    core::mem::forget(core::mem::take(items));
-                                }
-                                stack.push(value);
-                            }
-                            _ => {
-                                return Err(
-                                    "PICKITEM expects an array, map, byte string, or integer"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
+                        .ok()
+                    });
+                    let Some(value) = picked else {
+                        return throw_catchable_or_fault(
+                            "index out of range for PICKITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
+                    };
+                    stack.push(ids.import_abi(value));
                 }
-                Ok(())
-            })();
-            if let Err(error) = pick_result {
-                if try_frames.is_empty() {
-                    return Err(error);
+                StackValue::Array(_, items) | StackValue::Struct(_, items) => {
+                    let Some(idx) = parse_collection_index_with_semantics(
+                        &key_or_index,
+                        semantics.pre_gorgon_collection_semantics,
+                    )?
+                    .filter(|&i| i < items.len()) else {
+                        return throw_catchable_or_fault(
+                            "index out of range for PICKITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
+                    };
+                    let value = items[idx].clone();
+                    if cfg!(target_arch = "riscv32") {
+                        core::mem::forget(core::mem::take(items));
+                    }
+                    stack.push(value);
                 }
-                *pending_error = Some(PendingException::message(error));
-                finish!(Dispatch::Continue);
+                _ => {
+                    return Err(
+                        "PICKITEM expects an array, map, byte string, or integer".to_string()
+                    );
+                }
             }
         }
         SETITEM => {
@@ -351,20 +382,36 @@ pub(super) fn execute(
                 }
                 StackValue::Buffer(id, bytes) => {
                     let id = *id;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= bytes.len() {
-                        return Err("index out of range for SETITEM".to_string());
-                    }
-                    let byte = match &value {
-                        StackValue::Integer(value) if (-128..=255).contains(value) => *value as u8,
-                        StackValue::ByteString(value) if value.len() == 1 => value[0],
-                        _ => return Err("SETITEM on buffer expects a byte value".to_string()),
+                    let Some(index) = parse_collection_index_with_semantics(
+                        &key,
+                        semantics.pre_gorgon_collection_semantics,
+                    )?
+                    .filter(|&i| i < bytes.len()) else {
+                        return throw_catchable_or_fault(
+                            "index out of range for SETITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
                     };
-                    bytes[index as usize] = byte;
+                    let byte_int = integer_value_for_collection_index(&value)
+                        .map_err(|_| "SETITEM on buffer expects a byte value".to_string())?;
+                    let min_byte = if semantics.pre_huyao_set_item_buffer_unsigned {
+                        0
+                    } else {
+                        -128
+                    };
+                    if !(min_byte..=255).contains(&byte_int) {
+                        return Err("SETITEM on buffer expects a byte value".to_string());
+                    }
+                    bytes[index] = byte_int as u8;
                     commit!(StackValue::Buffer(id, core::mem::take(bytes)));
                 }
                 StackValue::Map(id, entries) => {
                     let id = *id;
+                    if contains_compound_id(&value, id) {
+                        return Err("cyclic compound reference is not supported".to_string());
+                    }
                     let mut entries = core::mem::take(entries);
                     if let Some(index) = collection_rules::map_entry_index_by(
                         &entries,
@@ -381,11 +428,22 @@ pub(super) fn execute(
                 _ => {
                     let mut sequence = Sequence::take(&mut item)
                         .ok_or_else(|| "SETITEM expects an array, buffer, or map".to_string())?;
-                    let index = integer_value_for_collection_index(&key)?;
-                    if index < 0 || (index as usize) >= sequence.items.len() {
-                        return Err("index out of range for SETITEM".to_string());
+                    if contains_compound_id(&value, sequence.id) {
+                        return Err("cyclic compound reference is not supported".to_string());
                     }
-                    sequence.items[index as usize] = ids.clone_for_mutation(&value);
+                    let Some(index) = parse_collection_index_with_semantics(
+                        &key,
+                        semantics.pre_gorgon_collection_semantics,
+                    )?
+                    .filter(|&i| i < sequence.items.len()) else {
+                        return throw_catchable_or_fault(
+                            "index out of range for SETITEM".to_string(),
+                            try_frames,
+                            pending_error,
+                            unwinding,
+                        );
+                    };
+                    sequence.items[index] = ids.clone_for_mutation(&value);
                     commit!(sequence.rebuild());
                 }
             }
@@ -397,14 +455,14 @@ pub(super) fn execute(
                 StackValue::Map(id, entries) => {
                     let id = *id;
                     let mut entries = core::mem::take(entries);
-                    let index = collection_rules::map_entry_index_by(
+                    if let Some(index) = collection_rules::map_entry_index_by(
                         &entries,
                         &key,
                         primitive_key_equals,
                         validate_map_key,
-                    )?
-                    .ok_or_else(|| "key not found for REMOVE".to_string())?;
-                    entries.remove(index);
+                    )? {
+                        entries.remove(index);
+                    }
                     commit!(StackValue::Map(id, entries));
                 }
                 _ => {
@@ -425,8 +483,7 @@ pub(super) fn execute(
                 StackValue::Array(id, _) => StackValue::Array(*id, Vec::new()),
                 StackValue::Struct(id, _) => StackValue::Struct(*id, Vec::new()),
                 StackValue::Map(id, _) => StackValue::Map(*id, Vec::new()),
-                StackValue::Buffer(id, _) => StackValue::Buffer(*id, Vec::new()),
-                _ => return Err("CLEARITEMS expects a compound value".to_string()),
+                _ => return Err("CLEARITEMS expects an array, struct, or map".to_string()),
             };
             commit!(updated);
         }
@@ -443,24 +500,7 @@ pub(super) fn execute(
                     commit!(sequence.rebuild());
                     stack.push(popped);
                 }
-                StackValue::Map(id, entries) => {
-                    let id = *id;
-                    let (key, value) = entries
-                        .pop()
-                        .ok_or_else(|| "POPITEM on empty map".to_string())?;
-                    commit!(StackValue::Map(id, core::mem::take(entries)));
-                    stack.push(key);
-                    stack.push(value);
-                }
-                StackValue::Buffer(id, bytes) => {
-                    let id = *id;
-                    let byte = bytes
-                        .pop()
-                        .ok_or_else(|| "POPITEM on empty buffer".to_string())?;
-                    commit!(StackValue::Buffer(id, core::mem::take(bytes)));
-                    stack.push(StackValue::Integer(byte as i64));
-                }
-                _ => return Err("POPITEM expects a compound value".to_string()),
+                _ => return Err("POPITEM expects an array or struct".to_string()),
             }
         }
         CONVERT => {
@@ -521,4 +561,51 @@ pub(super) fn execute(
     }
     *ip_ref = ip;
     Ok(Dispatch::Fallthrough)
+}
+
+fn throw_catchable_or_fault(
+    error: String,
+    try_frames: &TryStack,
+    pending_error: &mut Option<PendingException>,
+    unwinding: &mut bool,
+) -> Result<Dispatch, String> {
+    if try_frames.is_empty() {
+        return Err(error);
+    }
+    *pending_error = Some(PendingException::message(error));
+    *unwinding = true;
+    Ok(Dispatch::Continue)
+}
+
+fn parse_collection_index_with_semantics(
+    key: &StackValue,
+    pre_gorgon: bool,
+) -> Result<Option<usize>, String> {
+    match key {
+        StackValue::Integer(value) => {
+            if pre_gorgon && i32::try_from(*value).is_err() {
+                return Err("Arithmetic operation resulted in an overflow.".to_string());
+            }
+            Ok(usize::try_from(*value).ok())
+        }
+        StackValue::Boolean(value) => Ok(Some(usize::from(*value))),
+        StackValue::BigInteger(bytes) | StackValue::ByteString(bytes) => {
+            if bytes.len() > crate::semantics::numeric::MAX_INTEGER_SIZE {
+                return Err("expected integer-compatible collection index".to_string());
+            }
+            match collection_rules::collection_index_value(&to_abi_value(key)) {
+                Ok(idx) => {
+                    if pre_gorgon && i32::try_from(idx).is_err() {
+                        return Err("Arithmetic operation resulted in an overflow.".to_string());
+                    }
+                    Ok(usize::try_from(idx).ok())
+                }
+                Err(_) if pre_gorgon => {
+                    Err("Arithmetic operation resulted in an overflow.".to_string())
+                }
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Err("expected integer-compatible collection index".to_string()),
+    }
 }

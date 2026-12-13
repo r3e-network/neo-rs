@@ -71,14 +71,14 @@ fn assertmsg_with_null_message_and_false_condition_fails() {
     );
 }
 
-/// `GetString()` throws an `InvalidCastException` on every type but byte
-/// strings, buffers and `Null`; the fault does not depend on the condition.
+/// Compound / non-primitive stack items throw `InvalidCastException` on `GetString()`
+/// regardless of condition; `Integer` and `Boolean` are `PrimitiveType`s and succeed.
 #[test]
 fn assertmsg_with_non_string_message_faults() {
     for message in [
-        vec![OpCode::PUSH1.byte()],
-        vec![OpCode::PUSHINT8.byte(), 1],
         vec![OpCode::PUSH1.byte(), OpCode::NEWARRAY.byte()],
+        vec![OpCode::PUSH1.byte(), OpCode::NEWSTRUCT.byte()],
+        vec![OpCode::NEWMAP.byte()],
     ] {
         for condition in [OpCode::PUSH1, OpCode::PUSH0] {
             let (state, _, _) = run(assert_script(condition, &message));
@@ -89,6 +89,31 @@ fn assertmsg_with_non_string_message_faults() {
             );
         }
     }
+
+    // Verified against live C# Neo N3 (seed1.neo.org): Integer(65) -> "A", Boolean(true) -> "\u{01}".
+    let (state, top, _) = run(assert_script(OpCode::PUSH1, &[OpCode::PUSHINT8.byte(), 65]));
+    assert_eq!(state, VmState::HALT);
+    assert_eq!(top, Some(StackItem::from_int(42)));
+
+    let (state, _, exc) = run(assert_script(OpCode::PUSH0, &[OpCode::PUSHINT8.byte(), 65]));
+    assert_eq!(state, VmState::FAULT);
+    assert!(
+        exc.as_deref()
+            .is_some_and(|s| s.contains("false result: A [ip="))
+    );
+
+    let (state, top, _) = run(assert_script(OpCode::PUSH1, &[OpCode::PUSH1.byte()]));
+    assert_eq!(state, VmState::HALT);
+    assert_eq!(top, Some(StackItem::from_int(42)));
+
+    // Verified against live C# Neo N3 (seed1.neo.org): Integer(0) -> empty "" (not "\0").
+    let (state, _, exc) = run(assert_script(OpCode::PUSH0, &[OpCode::PUSH0.byte()]));
+    assert_eq!(state, VmState::FAULT);
+    assert!(
+        exc.as_deref()
+            .is_some_and(|s| s.contains("false result:  [ip=")),
+        "Integer(0) reason must be empty string, got {exc:?}"
+    );
 }
 
 /// Strict UTF-8: bytes that are not valid UTF-8 fault instead of being
@@ -146,4 +171,73 @@ fn abortmsg_reads_the_message_like_get_string() {
 
     let (state, _, _) = run(vec![OpCode::PUSH1.byte(), OpCode::ABORTMSG.byte()]);
     assert_eq!(state, VmState::FAULT, "an integer is not a message");
+}
+
+#[test]
+fn newarray_t_boolean_initializes_false_elements() {
+    let script = vec![
+        OpCode::PUSH2.byte(),
+        OpCode::NEWARRAY_T.byte(),
+        neo_vm::StackItemType::Boolean as u8,
+        OpCode::RET.byte(),
+    ];
+    let (state, top, exc) = run(script);
+    assert_eq!(state, VmState::HALT, "unexpected fault: {exc:?}");
+    let StackItem::Array(items) = top.expect("array on stack") else {
+        panic!("expected Array");
+    };
+    assert_eq!(
+        items.items(),
+        vec![StackItem::Boolean(false), StackItem::Boolean(false)]
+    );
+}
+
+#[test]
+fn endtry_endfinally_and_throw_out_of_bounds_fault() {
+    // Live C# `[0x3b, 0x7f, 0x00, 0x11, 0x3d, 0x7f]` -> FAULT (Out of script bounds).
+    let (state, _, _) = run(vec![
+        OpCode::TRY.byte(),
+        0x7f,
+        0x00,
+        OpCode::PUSH1.byte(),
+        OpCode::ENDTRY.byte(),
+        0x7f,
+    ]);
+    assert_eq!(state, VmState::FAULT);
+
+    // ENDFINALLY after ENDTRY jumping into out-of-bounds offset also faults cleanly.
+    let (state, _, _) = run(vec![
+        OpCode::TRY.byte(),
+        0x00,
+        0x05,
+        OpCode::ENDTRY.byte(),
+        0x7f,
+        OpCode::ENDFINALLY.byte(),
+        OpCode::RET.byte(),
+    ]);
+    assert_eq!(state, VmState::FAULT);
+
+    // THROW unwinding into a catch offset past script bounds faults cleanly.
+    let (state, _, _) = run(vec![
+        OpCode::TRY.byte(),
+        0x7f,
+        0x00,
+        OpCode::PUSH1.byte(),
+        OpCode::THROW.byte(),
+    ]);
+    assert_eq!(state, VmState::FAULT);
+}
+
+#[test]
+fn haskey_collection_index_beyond_i32_faults() {
+    // HASKEY `[1]` with key `2_147_483_648` (`i32::MAX as i64 + 1`) faults on live C#.
+    let mut script = vec![
+        OpCode::PUSH1.byte(),
+        OpCode::NEWARRAY.byte(),
+        OpCode::PUSHINT64.byte(),
+    ];
+    script.extend_from_slice(&(i64::from(i32::MAX) + 1).to_le_bytes());
+    script.extend_from_slice(&[OpCode::HASKEY.byte(), OpCode::RET.byte()]);
+    let (state, _, _) = run(script);
+    assert_eq!(state, VmState::FAULT);
 }

@@ -39,11 +39,7 @@ impl ApplicationEngine {
         if !self.has_call_flags(CallFlags::READ_STATES) {
             return Err("Read states not allowed".to_string());
         }
-        // Check key size
-        if key.len() > MAX_STORAGE_KEY_SIZE {
-            return Err("Key too large".to_string());
-        }
-        Ok(self.get_storage_item(&context, &key))
+        Ok(self.get_storage_item_owned(&context, key))
     }
     /// Sets a storage value
     pub fn storage_put(
@@ -65,7 +61,7 @@ impl ApplicationEngine {
         if value.len() > MAX_STORAGE_VALUE_SIZE {
             return Err("Value too large".to_string());
         }
-        self.put_storage_item(&context, &key, &value)
+        self.put_storage_item_owned(&context, key, value)
             .map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -77,11 +73,7 @@ impl ApplicationEngine {
         if !self.has_call_flags(CallFlags::WRITE_STATES) {
             return Err("Write states not allowed".to_string());
         }
-        // Check key size
-        if key.len() > MAX_STORAGE_KEY_SIZE {
-            return Err("Key too large".to_string());
-        }
-        self.delete_storage_item(&context, &key)
+        self.delete_storage_item_owned(&context, key)
             .map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -94,10 +86,6 @@ impl ApplicationEngine {
     ) -> Result<StorageIterator, String> {
         if !self.has_call_flags(CallFlags::READ_STATES) {
             return Err("Read states not allowed".to_string());
-        }
-        // Check prefix size
-        if prefix.len() > MAX_STORAGE_KEY_SIZE {
-            return Err("Prefix too large".to_string());
         }
         self.find_storage_entries(&context, &prefix, options)
     }
@@ -137,10 +125,6 @@ impl ApplicationEngine {
         if !self.has_call_flags(CallFlags::READ_STATES) {
             return Err("Read states not allowed".to_string());
         }
-        // Check prefix size
-        if prefix.len() > MAX_STORAGE_KEY_SIZE {
-            return Err("Prefix too large".to_string());
-        }
         self.find_storage_entries_with_start(&context, &prefix, &start, options)
     }
     /// Finds entries with the given prefix in the current contract's storage
@@ -162,13 +146,17 @@ fn pop_storage_context(app: &mut ApplicationEngine, service: &str) -> VmResult<S
 }
 fn pop_storage_bytes(app: &mut ApplicationEngine, service: &str, label: &str) -> VmResult<Vec<u8>> {
     let item = app.pop().map_err(|e| interop_service_error(service, e))?;
-    item.as_bytes().map_err(|error| {
+    if item.is_null() {
+        return Err(interop_service_error(
+            service,
+            format!("Storage {label} conversion failed for Any: The argument can't be null."),
+        ));
+    }
+    let item_type = item.stack_item_type();
+    item.into_bytes().map_err(|error| {
         interop_service_error(
             service,
-            format!(
-                "Storage {label} conversion failed for {:?}: {error}",
-                item.stack_item_type()
-            ),
+            format!("Storage {label} conversion failed for {item_type:?}: {error}"),
         )
     })
 }
@@ -189,15 +177,17 @@ pub(crate) fn register_storage_interops(
         CallFlags::READ_STATES,
         storage_get_read_only_context_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Storage.AsReadOnly",
         1 << 4,
+        op_code_prices_v1::AS_READ_ONLY_PRICE,
         CallFlags::READ_STATES,
         storage_as_read_only_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Storage.Get",
         1 << 15,
+        op_code_prices_v1::READ_FROM_DISK_PRICE,
         CallFlags::READ_STATES,
         storage_get_handler,
     )?;
@@ -221,9 +211,10 @@ pub(crate) fn register_storage_interops(
         storage_find_handler,
     )?;
     if engine.is_hardfork_enabled(Hardfork::HfFaun) {
-        engine.register_host_service(
+        engine.register_host_service_huyao(
             "System.Storage.Local.Get",
             1 << 15,
+            op_code_prices_v1::READ_FROM_DISK_PRICE,
             CallFlags::READ_STATES,
             storage_get_local_handler,
         )?;

@@ -5,7 +5,7 @@ use neo_protocol::witness::Witness as PayloadWitness;
 
 use super::parsing::parse_base64_token;
 
-pub fn witness_from_json(json: &JObject) -> Result<Witness, String> {
+pub(super) fn witness_from_json(json: &JObject) -> Result<Witness, String> {
     let (invocation_bytes, verification_bytes) = parse_witness_scripts(json)?;
 
     Ok(Witness::new_with_scripts(
@@ -14,7 +14,7 @@ pub fn witness_from_json(json: &JObject) -> Result<Witness, String> {
     ))
 }
 
-pub fn payload_witness_from_json(json: &JObject) -> Result<PayloadWitness, String> {
+pub(crate) fn payload_witness_from_json(json: &JObject) -> Result<PayloadWitness, String> {
     let (invocation_bytes, verification_bytes) = parse_witness_scripts(json)?;
     Ok(PayloadWitness::new_with_scripts(
         invocation_bytes,
@@ -22,7 +22,7 @@ pub fn payload_witness_from_json(json: &JObject) -> Result<PayloadWitness, Strin
     ))
 }
 
-pub fn scripts_to_witness_json(invocation: &[u8], verification: &[u8]) -> neo_json::JObject {
+pub(crate) fn scripts_to_witness_json(invocation: &[u8], verification: &[u8]) -> neo_json::JObject {
     let mut json = neo_json::JObject::new();
     json.insert(
         "invocation".to_string(),
@@ -35,11 +35,11 @@ pub fn scripts_to_witness_json(invocation: &[u8], verification: &[u8]) -> neo_js
     json
 }
 
-pub fn witness_to_json(witness: &neo_protocol::witness::Witness) -> neo_json::JObject {
+pub(crate) fn witness_to_json(witness: &neo_protocol::witness::Witness) -> neo_json::JObject {
     scripts_to_witness_json(witness.invocation_script(), witness.verification_script())
 }
 
-pub fn payload_witness_to_json(witness: &PayloadWitness) -> neo_json::JObject {
+pub(crate) fn payload_witness_to_json(witness: &PayloadWitness) -> neo_json::JObject {
     scripts_to_witness_json(witness.invocation_script(), witness.verification_script())
 }
 

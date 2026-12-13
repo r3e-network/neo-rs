@@ -340,11 +340,11 @@ fn resolve_plugin_store_path(template: &str, network: u32, plugin: &str) -> Path
     }
 }
 
-pub fn resolve_application_logs_store_path(settings: &ApplicationLogsSettings) -> PathBuf {
+pub(crate) fn resolve_application_logs_store_path(settings: &ApplicationLogsSettings) -> PathBuf {
     resolve_plugin_store_path(&settings.path, settings.network, "ApplicationLogs")
 }
 
-pub fn resolve_tokens_tracker_store_path(settings: &TokensTrackerSettings) -> PathBuf {
+pub(crate) fn resolve_tokens_tracker_store_path(settings: &TokensTrackerSettings) -> PathBuf {
     resolve_plugin_store_path(&settings.db_path, settings.network, "TokensTracker")
 }
 
@@ -439,7 +439,7 @@ fn build_dbft_settings(
         auto_start: false,
         network: default_network,
         max_block_size: MAX_BLOCK_SIZE as u32,
-        max_block_system_fee: 150_000_000_000,
+        max_block_system_fee: 2_000_000_000,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::StopNode,
     };
 
@@ -497,10 +497,13 @@ fn build_oracle_service_settings(
     if !allowed_content_types.is_empty() {
         settings.allowed_content_types = allowed_content_types;
     }
-    if let Some(https) = https
-        && let Some(timeout) = https.timeout
-    {
-        settings.https_timeout = Duration::from_millis(timeout);
+    if let Some(https) = https {
+        if let Some(timeout) = https.timeout {
+            settings.https_timeout = Duration::from_millis(timeout);
+        }
+        if let Some(max_redirects) = https.max_redirects {
+            settings.max_redirects = max_redirects.clamp(0, i64::from(u8::MAX)) as u8;
+        }
     }
     if let Some(neofs) = neofs {
         apply_neofs_settings(&mut settings, neofs);

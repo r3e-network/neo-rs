@@ -21,6 +21,7 @@ pub(super) enum EffectOutcome {
 }
 
 impl AiAgentRuntime {
+    /// Attempts to enqueue a pre-constructed [`EvidenceRecord`] onto the worker queue without blocking.
     pub fn try_submit_record(&self, record: EvidenceRecord) -> EvidenceSubmitResult {
         if !self.inner.config.enabled {
             return EvidenceSubmitResult::Disabled;
@@ -84,10 +85,13 @@ impl AiAgentRuntime {
                 entry.evidence_ids.clear();
                 entry.candidate_emitted = false;
             }
+            if entry.candidate_emitted {
+                return None;
+            }
             if !entry.evidence_ids.iter().any(|id| id == &record.id) {
                 entry.evidence_ids.push(record.id.clone());
             }
-            if entry.evidence_ids.len() < 2 || entry.candidate_emitted {
+            if entry.evidence_ids.len() < 2 {
                 return None;
             }
             entry.candidate_emitted = true;
@@ -250,6 +254,21 @@ impl AiAgentRuntime {
         quarantine: bool,
         transaction_hash: &str,
     ) -> ActionResult {
+        let policy = &self.inner.config.policy;
+        let decision = if !self.inner.config.enabled || !policy.enabled {
+            Some(OperationalDecision::Disabled)
+        } else if policy.kill_switch {
+            Some(OperationalDecision::Killed)
+        } else if quarantine && !policy.allow_transaction_quarantine {
+            Some(OperationalDecision::TransactionQuarantineDisabled)
+        } else if policy.observe_only {
+            Some(OperationalDecision::ObserveOnly)
+        } else {
+            None
+        };
+        if let Some(rejected) = decision {
+            return ActionResult::Rejected(rejected);
+        }
         let request = action_request(
             if quarantine {
                 OperationalAction::QuarantineTransaction

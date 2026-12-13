@@ -48,20 +48,25 @@ pub use version_payload::VersionPayload;
 pub use super::InventoryType;
 
 // Re-export modules for compatibility
+/// Block payload types re-exported from `neo_protocol`.
 pub mod block {
     pub use neo_protocol::payloads::Block;
 }
 
+/// Transaction payload types and size limits re-exported from `neo_protocol`.
 pub mod transaction {
     pub use neo_protocol::payloads::Transaction;
+    /// Maximum serialized transaction size in bytes (`102_400`).
     pub const MAX_TRANSACTION_SIZE: usize =
         neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 }
 
+/// Extensible payload types re-exported from `neo_protocol`.
 pub mod extensible_payload {
     pub use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 }
 
+/// Block header types re-exported from `neo_protocol`.
 pub mod header {
     pub use neo_protocol::payloads::Header;
 }

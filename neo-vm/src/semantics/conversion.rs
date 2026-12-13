@@ -5,8 +5,8 @@ use alloc::{format, string::String};
 use crate::semantics::{arithmetic, comparison, numeric};
 use crate::{
     COMPACT_TAG_ARRAY, COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_BOOLEAN, COMPACT_TAG_BUFFER,
-    COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_STRUCT, StackValue,
-    normalize_stack_item_type_tag,
+    COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_POINTER, COMPACT_TAG_STRUCT,
+    StackValue, normalize_stack_item_type_tag,
 };
 
 /// Return whether a value has the requested compact or NeoVM stack item type.
@@ -25,7 +25,8 @@ pub fn is_type(value: &StackValue, type_tag: u8) -> bool {
 pub fn convert_value(value: StackValue, target_type: u8) -> Result<StackValue, String> {
     if matches!(value, StackValue::Null) {
         match normalize_stack_item_type_tag(target_type) {
-            COMPACT_TAG_INTEGER
+            COMPACT_TAG_POINTER
+            | COMPACT_TAG_INTEGER
             | COMPACT_TAG_BOOLEAN
             | COMPACT_TAG_BYTESTRING
             | COMPACT_TAG_BUFFER
@@ -36,8 +37,14 @@ pub fn convert_value(value: StackValue, target_type: u8) -> Result<StackValue, S
     }
 
     match normalize_stack_item_type_tag(target_type) {
+        COMPACT_TAG_POINTER => match value {
+            StackValue::Pointer(_) => Ok(value),
+            _ => Err("CONVERT: cannot convert to Pointer".into()),
+        },
         COMPACT_TAG_INTEGER => convert_to_integer(&value),
-        COMPACT_TAG_BOOLEAN => Ok(StackValue::Boolean(comparison::boolean_value(&value))),
+        COMPACT_TAG_BOOLEAN => Ok(StackValue::Boolean(comparison::strict_boolean_value(
+            &value,
+        )?)),
         COMPACT_TAG_BYTESTRING => value
             .convert_to_byte_string_value()
             .ok_or_else(|| "CONVERT: cannot convert to ByteString".into()),

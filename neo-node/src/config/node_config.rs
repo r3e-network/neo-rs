@@ -33,7 +33,7 @@ use super::sections::*;
 
 impl NodeConfig {
     /// Loads configuration from disk using the Neo CLI TOML schema.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("unable to read configuration at {}", path.display()))?;
         let config = toml::from_str(&contents)
@@ -42,7 +42,7 @@ impl NodeConfig {
     }
 
     /// Converts the parsed config into `ProtocolSettings`, overriding the defaults.
-    pub fn protocol_settings(&self) -> ProtocolSettings {
+    pub(crate) fn protocol_settings(&self) -> ProtocolSettings {
         // First, determine base settings from network_type or infer from magic
         let network_magic = self.network.network_magic.or_else(|| {
             self.network
@@ -100,7 +100,7 @@ impl NodeConfig {
     }
 
     /// Builds the `ChannelsConfig` used to start the P2P subsystem.
-    pub fn channels_config(&self) -> ChannelsConfig {
+    pub(crate) fn channels_config(&self) -> ChannelsConfig {
         let mut config = ChannelsConfig::default();
 
         if let Some(port) = self.p2p.listen_port {
@@ -133,17 +133,17 @@ impl NodeConfig {
     }
 
     /// Returns the configured storage path, if any.
-    pub fn storage_path(&self) -> Option<String> {
+    pub(crate) fn storage_path(&self) -> Option<String> {
         self.storage.path.clone()
     }
 
     /// Returns the configured backend identifier, if provided.
-    pub fn storage_backend(&self) -> Option<&str> {
+    pub(crate) fn storage_backend(&self) -> Option<&str> {
         self.storage.backend.as_deref()
     }
 
     /// Builds the storage configuration used by persistent providers.
-    pub fn storage_config(&self) -> StorageConfig {
+    pub(crate) fn storage_config(&self) -> StorageConfig {
         let mut config = StorageConfig::default();
         if let Some(path) = &self.storage.path {
             config.path = PathBuf::from(path);
@@ -180,7 +180,7 @@ impl NodeConfig {
     /// the feature existed. Explicitly enabling it keeps every ceiling inside the
     /// storage crate's hard limits, so no operator value can request an unbounded
     /// scan.
-    pub fn storage_prefetch(&self) -> PrefetchConfig {
+    pub(crate) fn storage_prefetch(&self) -> PrefetchConfig {
         let section = &self.storage.prefetch;
         let mut config = PrefetchConfig::default();
         if let Some(enabled) = section.enabled {
@@ -212,12 +212,12 @@ impl NodeConfig {
     ///
     /// A section that is switched on while a ceiling is zero would silently do
     /// nothing; startup uses this to warn instead of pretending prefetching works.
-    pub fn storage_prefetch_is_effective(&self) -> bool {
+    pub(crate) fn storage_prefetch_is_effective(&self) -> bool {
         self.storage_prefetch().is_active()
     }
 
     /// Returns ApplicationLogs settings if enabled via node or plugin config.
-    pub fn application_logs_settings(
+    pub(crate) fn application_logs_settings(
         &self,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<ApplicationLogsSettings>> {
@@ -235,7 +235,7 @@ impl NodeConfig {
     }
 
     /// Returns StateService settings if enabled via node or plugin config.
-    pub fn state_service_settings(
+    pub(crate) fn state_service_settings(
         &self,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<StateServiceSettings>> {
@@ -253,7 +253,7 @@ impl NodeConfig {
     }
 
     /// Returns TokensTracker settings if enabled via node or plugin config.
-    pub fn tokens_tracker_settings(
+    pub(crate) fn tokens_tracker_settings(
         &self,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<TokensTrackerSettings>> {
@@ -271,7 +271,7 @@ impl NodeConfig {
     }
 
     /// Returns OracleService settings if enabled via node or plugin config.
-    pub fn oracle_service_settings(
+    pub(crate) fn oracle_service_settings(
         &self,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<OracleServiceSettings>> {
@@ -292,7 +292,7 @@ impl NodeConfig {
     }
 
     /// Returns dBFT (consensus) settings if enabled via node or plugin config.
-    pub fn dbft_settings(
+    pub(crate) fn dbft_settings(
         &self,
         protocol_settings: &ProtocolSettings,
     ) -> Result<Option<DbftSettings>> {
@@ -343,7 +343,8 @@ impl NodeConfig {
         }
         // The deployment templates ship this placeholder; starting with it would
         // expose an authenticated endpoint under a publicly known login.
-        if password.eq_ignore_ascii_case("change_me") {
+        let lower = password.to_ascii_lowercase();
+        if lower.starts_with("change_me") || lower.starts_with("change-me") {
             return Some(
                 "rpc.rpc_pass is still the template placeholder CHANGE_ME; set a real credential "
                     .into(),
@@ -353,7 +354,7 @@ impl NodeConfig {
     }
 
     /// Writes the RPC server configuration JSON consumed by the RpcServer plugin.
-    pub fn write_rpc_server_plugin_config(
+    pub(crate) fn write_rpc_server_plugin_config(
         &self,
         settings: &ProtocolSettings,
     ) -> Result<Option<PathBuf>> {
@@ -463,13 +464,17 @@ impl NodeConfig {
                 server.insert(key.into(), json!(value));
             }
         }
-        if let Some(max_gas) = self.rpc.max_gas_invoke {
-            let rounded = max_gas.round().max(0.0) as i64;
-            server.insert("max_gas_invoke".into(), json!(rounded));
+        if let Some(max_gas) = self.rpc.max_gas_invoke
+            && max_gas.is_finite()
+            && max_gas >= 0.0
+        {
+            server.insert("max_gas_invoke".into(), gas_json_value(max_gas));
         }
-        if let Some(max_fee) = self.rpc.max_fee {
-            let rounded = max_fee.round().max(0.0) as i64;
-            server.insert("max_fee".into(), json!(rounded));
+        if let Some(max_fee) = self.rpc.max_fee
+            && max_fee.is_finite()
+            && max_fee >= 0.0
+        {
+            server.insert("max_fee".into(), gas_json_value(max_fee));
         }
         if let Some(max_iter) = self.rpc.max_iterator_result_items {
             server.insert("max_iterator_result_items".into(), json!(max_iter));
@@ -524,12 +529,20 @@ impl NodeConfig {
     }
 }
 
-pub fn infer_magic_from_type(network_type: &str) -> Option<u32> {
+pub(super) fn infer_magic_from_type(network_type: &str) -> Option<u32> {
     match network_type.to_ascii_lowercase().as_str() {
         "mainnet" | "main" => Some(0x334F454E),
         "testnet" | "test" => Some(0x3554334E),
         "privatenet" | "private" => Some(0x4E454F50),
         _ => None,
+    }
+}
+
+fn gas_json_value(value: f64) -> Value {
+    if value.fract() == 0.0 && value <= i64::MAX as f64 {
+        json!(value as i64)
+    } else {
+        json!(value)
     }
 }
 

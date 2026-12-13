@@ -6,11 +6,12 @@
 //! It speaks HTTP/1 only, cuts off a request head that does not arrive in time,
 //! and serves no more than a fixed number of connections at once.
 
-pub const DEFAULT_MAX_HEADER_LAG: u32 = 300;
+pub(crate) const DEFAULT_MAX_HEADER_LAG: u32 = 300;
 /// Default listener address: loopback only.
-pub const DEFAULT_BIND: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+pub(crate) const DEFAULT_BIND: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 /// Port of the `[telemetry.metrics]` listener when the profile sets none.
-pub const DEFAULT_METRICS_PORT: u16 = 9090;
+pub(crate) const DEFAULT_METRICS_PORT: u16 = 9090;
 
 /// The `(address, port)` pairs the health and metrics server listens on.
 ///
@@ -18,7 +19,7 @@ pub const DEFAULT_METRICS_PORT: u16 = 9090;
 /// `[telemetry.metrics]` section, both already resolved to an address and a port.
 /// Both listeners open when they name different sockets, so a container can keep
 /// its health check on a private port while a scraper reaches the profile's.
-pub fn listener_addresses(
+pub(crate) fn listener_addresses(
     cli: Option<(String, u16)>,
     metrics: Option<(String, u16)>,
 ) -> Vec<(String, u16)> {
@@ -40,7 +41,7 @@ pub fn listener_addresses(
 
 /// The header lag `/healthz` tolerates. `0` switches the check off, as the
 /// `--health-max-header-lag` help documents.
-pub fn max_header_lag(configured: Option<u32>) -> u32 {
+pub(crate) fn max_header_lag(configured: Option<u32>) -> u32 {
     match configured {
         Some(0) => u32::MAX,
         Some(lag) => lag,
@@ -54,7 +55,7 @@ pub fn max_header_lag(configured: Option<u32>) -> u32 {
 ///
 /// Returns a message naming the rejected address when it does not parse as an
 /// IP address.
-pub fn resolve_bind(address: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+pub(crate) fn resolve_bind(address: &str, port: u16) -> Result<std::net::SocketAddr, String> {
     address
         .parse::<std::net::IpAddr>()
         .map(|ip| std::net::SocketAddr::new(ip, port))
@@ -62,7 +63,7 @@ pub fn resolve_bind(address: &str, port: u16) -> Result<std::net::SocketAddr, St
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct HealthState {
+pub(crate) struct HealthState {
     pub current_height: u32,
     pub header_height: u32,
     pub block_height: u32,
@@ -112,7 +113,7 @@ impl Limits {
 const ACCEPT_RETRY: Duration = Duration::from_millis(250);
 
 /// Serves the health endpoint with shared runtime state until shutdown resolves.
-pub async fn serve_health_with_state<F>(
+pub(crate) async fn serve_health_with_state<F>(
     bind: std::net::SocketAddr,
     max_header_lag: u32,
     rpc_enabled: bool,
@@ -165,6 +166,7 @@ async fn serve_http1<F>(
     loop {
         let (stream, _) = tokio::select! {
             _ = &mut shutdown => break,
+            Some(_) = open.join_next(), if !open.is_empty() => continue,
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -174,6 +176,7 @@ async fn serve_http1<F>(
                 }
             },
         };
+        while open.try_join_next().is_some() {}
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             tracing::warn!(
                 target: "neo",
@@ -678,5 +681,47 @@ mod tests {
             listener_addresses(pair("localhost", 9090), pair("127.0.0.1", 9090)).len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn health_server_reaps_completed_connections_across_repeated_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let health_state = Arc::new(RwLock::new(HealthState::default()));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let port = std::net::TcpListener::bind(std::net::SocketAddr::new(DEFAULT_BIND, 0))
+            .expect("probe bind")
+            .local_addr()
+            .expect("probe address")
+            .port();
+        let bind = std::net::SocketAddr::new(DEFAULT_BIND, port);
+
+        let server = tokio::spawn(serve_health_with_state(
+            bind,
+            DEFAULT_MAX_HEADER_LAG,
+            false,
+            health_state,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        for _ in 0..5 {
+            let mut stream = tokio::net::TcpStream::connect(bind)
+                .await
+                .expect("connect to health listener");
+            stream
+                .write_all(b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.expect("read");
+            assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+        }
+
+        let _ = shutdown_tx.send(());
+        let result = tokio::time::timeout(tokio::time::Duration::from_secs(2), server).await;
+        assert!(result.is_ok(), "Server should drain and exit promptly");
     }
 }

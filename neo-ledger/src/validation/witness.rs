@@ -15,6 +15,7 @@ use neo_vm::VmState;
 use std::any::Any;
 use std::sync::Arc;
 
+/// Verifies all witnesses on `verifiable` within the given `max_gas` budget.
 pub fn verify_witnesses<V: VerifiableExt>(
     verifiable: &V,
     settings: &ProtocolSettings,
@@ -55,6 +56,7 @@ pub fn verify_witnesses<V: VerifiableExt>(
     true
 }
 
+/// Verifies a single `witness` for `hash` on `verifiable` and returns the GAS consumed.
 pub fn verify_witness<V: VerifiableExt>(
     verifiable: &V,
     settings: &ProtocolSettings,
@@ -73,6 +75,7 @@ pub fn verify_witness<V: VerifiableExt>(
         Arc::new(VerifiableHashContainer {
             hash: container_hash,
             hash_data: verifiable.hash_data(),
+            script_hashes: verifiable.script_hashes_for_verifying(snapshot),
         })
     };
     let mut engine = ApplicationEngine::new(
@@ -85,6 +88,8 @@ pub fn verify_witness<V: VerifiableExt>(
         None,
         standard_native_services(Arc::new(LedgerWitnessHashResolver)),
     )?;
+    neo_vm::validate_strict_script(witness.invocation_script())
+        .map_err(|err| CoreError::invalid_operation(err.to_string()))?;
     if witness.verification_script().is_empty() {
         load_contract_verification(&mut engine, snapshot, hash)?;
     } else {
@@ -98,6 +103,8 @@ pub fn verify_witness<V: VerifiableExt>(
                 "Witness script hash mismatch".to_string(),
             ));
         }
+        neo_vm::validate_strict_script(witness.verification_script())
+            .map_err(|err| CoreError::invalid_operation(err.to_string()))?;
         engine.load_script(
             witness.verification_script().to_vec(),
             CallFlags::READ_ONLY,
@@ -152,14 +159,16 @@ pub(super) fn load_contract_verification(
             VerifyMethodError::NotBoolean(_, _) => {
                 CoreError::invalid_operation("Verify method must return Boolean".to_string())
             }
+            _ => CoreError::invalid_operation("Unknown verify method error".to_string()),
         })?;
     engine.load_contract_method(contract, method, CallFlags::READ_ONLY)?;
     Ok(())
 }
 
-struct VerifiableHashContainer {
+pub(super) struct VerifiableHashContainer {
     hash: UInt256,
     hash_data: Vec<u8>,
+    pub(super) script_hashes: Vec<UInt160>,
 }
 
 impl Verifiable for VerifiableHashContainer {
@@ -179,7 +188,7 @@ impl Verifiable for VerifiableHashContainer {
 
 impl VerifiableExt for VerifiableHashContainer {
     fn script_hashes_for_verifying(&self, _snapshot: &PersistenceDataCache) -> Vec<UInt160> {
-        Vec::new()
+        self.script_hashes.clone()
     }
 }
 
@@ -189,5 +198,113 @@ impl WitnessData for VerifiableHashContainer {
     }
     fn witnesses_mut(&mut self) -> Vec<&mut Witness> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_vm::OpCode;
+
+    struct DummyVerifiable {
+        hash: UInt256,
+        account: UInt160,
+        witness: Witness,
+    }
+
+    impl Verifiable for DummyVerifiable {
+        fn verify(&self) -> bool {
+            true
+        }
+        fn hash(&self) -> neo_primitives::error::PrimitiveResult<UInt256> {
+            Ok(self.hash)
+        }
+        fn hash_data(&self) -> Vec<u8> {
+            self.hash.to_bytes()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl VerifiableExt for DummyVerifiable {
+        fn script_hashes_for_verifying(&self, _snapshot: &PersistenceDataCache) -> Vec<UInt160> {
+            vec![self.account]
+        }
+    }
+
+    impl WitnessData for DummyVerifiable {
+        fn witnesses(&self) -> Vec<&Witness> {
+            vec![&self.witness]
+        }
+        fn witnesses_mut(&mut self) -> Vec<&mut Witness> {
+            vec![&mut self.witness]
+        }
+    }
+
+    #[test]
+    fn verify_witness_rejects_non_strict_verification_script() {
+        let verification_script = vec![OpCode::PUSH1.byte(), OpCode::RET.byte(), 0xFF];
+        let witness = Witness::new_with_scripts(Vec::new(), verification_script);
+        let verifiable = DummyVerifiable {
+            hash: UInt256::zero(),
+            account: witness.script_hash(),
+            witness: witness.clone(),
+        };
+        let snapshot = PersistenceDataCache::new(false);
+        let settings = ProtocolSettings::default();
+
+        assert!(
+            verify_witness(
+                &verifiable,
+                &settings,
+                &snapshot,
+                &verifiable.account,
+                &witness,
+                100_000_000,
+            )
+            .is_err(),
+            "non-strict trailing invalid opcode 0xFF in verification script must be rejected"
+        );
+    }
+
+    #[test]
+    fn verify_witness_resolves_check_witness_for_non_transaction_containers() {
+        let mut sb = neo_vm::ScriptBuilder::new();
+        let account = UInt160::from_bytes(&[0x33; 20]).expect("account");
+        sb.emit_push(&account.as_bytes());
+        sb.emit_syscall("System.Runtime.CheckWitness")
+            .expect("CheckWitness");
+        sb.emit_opcode(OpCode::RET);
+        let verification_script = sb.to_array();
+        let witness = Witness::new_with_scripts(Vec::new(), verification_script);
+        let verifiable = DummyVerifiable {
+            hash: UInt256::zero(),
+            account,
+            witness: witness.clone(),
+        };
+        let snapshot = PersistenceDataCache::new(false);
+        let settings = ProtocolSettings::default();
+
+        verify_witness(
+            &verifiable,
+            &settings,
+            &snapshot,
+            &witness.script_hash(),
+            &witness,
+            100_000_000,
+        )
+        .expect("non-transaction container must expose verifying hashes to CheckWitness");
+
+        let mut extensible = neo_protocol::payloads::Extensible::new();
+        extensible.sender = account;
+        assert_eq!(
+            neo_smart_contract::application_engine::WitnessHashResolver::resolve(
+                &LedgerWitnessHashResolver,
+                &extensible,
+                &snapshot,
+            ),
+            vec![account]
+        );
     }
 }

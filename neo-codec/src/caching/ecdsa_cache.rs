@@ -4,7 +4,7 @@ use super::fifo_cache::FIFOCache;
 use std::hash::Hash;
 
 /// Cache item storing an elliptic-curve key and its associated signer instance.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ECDsaCacheItem<TPoint, TSigner>
 where
     TPoint: Clone,
@@ -28,6 +28,7 @@ where
 }
 
 /// FIFO cache specialised for ECDSA signer instances keyed by elliptic-curve points.
+#[derive(Debug)]
 pub struct ECDsaCache<TPoint, TSigner>
 where
     TPoint: Eq + Hash + Clone,

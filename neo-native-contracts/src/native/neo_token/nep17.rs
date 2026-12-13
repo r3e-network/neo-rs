@@ -7,20 +7,14 @@
 
 use super::*;
 use crate::native::helpers::encode_bigint;
-use crate::native::security_fixes::{
-    ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
-};
+use crate::native::security_fixes::{SafeArithmetic, StateValidator};
 
 /// NEP-17 and governance method implementations
 impl NeoToken {
-    /// Reads an ECPoint public key from argument bytes
+    /// Reads an ECPoint public key from argument bytes (compressed 33B or uncompressed 65B).
     pub(super) fn read_public_key(&self, data: &[u8]) -> CoreResult<ECPoint> {
-        if data.len() != 33 {
-            return Err(CoreError::native_contract(
-                "Public key argument must be 33 bytes".to_string(),
-            ));
-        }
-        ECPoint::from_bytes(data).map_err(|err| CoreError::native_contract(err.to_string()))
+        ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, data)
+            .map_err(|err| CoreError::native_contract(err.to_string()))
     }
 
     /// transfer implementation - transfers NEO between accounts
@@ -29,10 +23,8 @@ impl NeoToken {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::NeoTransfer)?;
-
         let (from, to, amount, data_item) = Self::ft_parse_transfer_args(
+            engine,
             args,
             "transfer expects from, to, amount, data arguments",
         )?;
@@ -49,8 +41,7 @@ impl NeoToken {
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
         let context = engine.get_native_storage_context(&self.hash())?;
-
-        let mut gas_distributions: Vec<(UInt160, BigInt)> = Vec::with_capacity(2);
+        let mut distributions: Vec<(UInt160, BigInt)> = Vec::new();
 
         let mut from_state_opt = self.get_account_state(snapshot_ref, &from)?;
 
@@ -63,16 +54,14 @@ impl NeoToken {
                     engine.current_block_index(),
                 )?;
 
-                if let Some(reward) = self.on_balance_changing(
+                self.on_balance_changing(
                     engine,
                     &from,
                     &mut state_from,
                     &BigInt::zero(),
                     &context,
-                )? {
-                    gas_distributions.push((from, reward));
-                }
-                self.write_account_state(&context, engine, &from, &state_from)?;
+                    &mut distributions,
+                )?;
             }
         } else {
             let Some(mut state_from) = from_state_opt.take() else {
@@ -92,25 +81,25 @@ impl NeoToken {
             )?;
 
             if from == to {
-                if let Some(reward) = self.on_balance_changing(
+                self.on_balance_changing(
                     engine,
                     &from,
                     &mut state_from,
                     &BigInt::zero(),
                     &context,
-                )? {
-                    gas_distributions.push((from, reward));
-                }
-                self.write_account_state(&context, engine, &from, &state_from)?;
+                    &mut distributions,
+                )?;
             } else {
                 let neg_amount = -amount.clone();
-                if let Some(reward) =
-                    self.on_balance_changing(engine, &from, &mut state_from, &neg_amount, &context)?
-                {
-                    gas_distributions.push((from, reward));
-                }
+                self.on_balance_changing(
+                    engine,
+                    &from,
+                    &mut state_from,
+                    &neg_amount,
+                    &context,
+                    &mut distributions,
+                )?;
 
-                // Use safe arithmetic
                 state_from.balance = SafeArithmetic::safe_sub(&state_from.balance, &amount)?;
                 if state_from.balance.is_zero() {
                     self.delete_account_state(&context, engine, &from)?;
@@ -119,7 +108,7 @@ impl NeoToken {
                 }
 
                 let mut state_to = self
-                    .get_account_state(snapshot_ref, &to)?
+                    .get_account_state(engine.snapshot_cache().as_ref(), &to)?
                     .unwrap_or_default();
 
                 // Validate state before modification
@@ -129,13 +118,15 @@ impl NeoToken {
                     engine.current_block_index(),
                 )?;
 
-                if let Some(reward) =
-                    self.on_balance_changing(engine, &to, &mut state_to, &amount, &context)?
-                {
-                    gas_distributions.push((to, reward));
-                }
+                self.on_balance_changing(
+                    engine,
+                    &to,
+                    &mut state_to,
+                    &amount,
+                    &context,
+                    &mut distributions,
+                )?;
 
-                // Use safe arithmetic
                 state_to.balance = SafeArithmetic::safe_add(&state_to.balance, &amount)?;
                 self.write_account_state(&context, engine, &to, &state_to)?;
 
@@ -148,36 +139,33 @@ impl NeoToken {
             }
         }
 
+        // C# v3.11.2 NeoToken.PostTransferAsync order:
+        // 1. Base FungibleToken.PostTransferAsync: emit Transfer notification, then invoke to.onNEP17Payment.
         self.ft_emit_transfer(engine, Some(&from), Some(&to), &amount)?;
-        self.ft_queue_nep17_payment(engine, &to, Some(&from), &amount, data_item)?;
-
-        if !gas_distributions.is_empty() {
-            let gas_token = GasToken::new();
-            // v3.11.2: payment callbacks may block or destroy an account after its
-            // reward was calculated. From Huyao the accrued GAS of a blocked
-            // account is minted to the Treasury instead.
-            let huyao = engine.is_hardfork_enabled(Hardfork::HfHuyao);
-            let policy = if huyao {
-                Some(crate::native::PolicyContract::new())
-            } else {
-                None
-            };
-            for (account, datoshi) in gas_distributions {
-                let recipient = match policy.as_ref() {
-                    Some(policy)
-                        if policy
-                            .is_blocked_snapshot(engine.snapshot_cache().as_ref(), &account)
-                            .unwrap_or(false) =>
-                    {
-                        crate::native::TreasuryContract::new().hash()
-                    }
-                    _ => account,
-                };
-                gas_token.mint(engine, &recipient, &datoshi, true)?;
-            }
+        self.ft_invoke_nep17_payment_inline(engine, &to, Some(&from), &amount, data_item)?;
+        // 2. Mint recorded GAS distributions after to.onNEP17Payment completes (with blocked redirect since Huyao).
+        for (account, reward) in distributions {
+            self.distribute_gas_reward(engine, &account, &reward)?;
         }
 
         Ok(vec![1])
+    }
+
+    fn distribute_gas_reward(
+        &self,
+        engine: &mut ApplicationEngine,
+        account: &UInt160,
+        datoshi: &BigInt,
+    ) -> CoreResult<()> {
+        let recipient = if engine.is_hardfork_enabled(Hardfork::HfHuyao)
+            && crate::native::PolicyContract::new()
+                .is_blocked_snapshot(engine.snapshot_cache().as_ref(), account)?
+        {
+            crate::native::TreasuryContract::new().hash()
+        } else {
+            *account
+        };
+        GasToken::new().mint(engine, &recipient, datoshi, true)
     }
 
     pub(super) fn delete_account_state(
@@ -242,7 +230,9 @@ impl NeoToken {
         }
     }
 
-    /// Mirrors C# NeoToken.OnBalanceChanging.
+    /// Mirrors C# NeoToken.OnBalanceChanging: records any unclaimed GAS distribution
+    /// to mint later in `PostTransferAsync`, persists updated height/vote reward markers,
+    /// and adjusts voters count and candidate votes without issuing callbacks yet.
     pub(super) fn on_balance_changing(
         &self,
         engine: &mut ApplicationEngine,
@@ -250,18 +240,28 @@ impl NeoToken {
         state: &mut NeoAccountState,
         amount: &BigInt,
         context: &StorageContext,
-    ) -> CoreResult<Option<BigInt>> {
-        let distribution = self.distribute_gas(engine, account, state)?;
+        distributions: &mut Vec<(UInt160, BigInt)>,
+    ) -> CoreResult<()> {
+        let prev_height = state.balance_height;
+        let prev_gas_per_vote = state.last_gas_per_vote.clone();
+        if let Some(reward) = self.distribute_gas(engine, account, state)? {
+            distributions.push((*account, reward));
+        }
+        if !state.balance.is_zero()
+            && (state.balance_height != prev_height || state.last_gas_per_vote != prev_gas_per_vote)
+        {
+            self.write_account_state(context, engine, account, state)?;
+        }
 
         if amount.is_zero() {
-            return Ok(distribution);
+            return Ok(());
         }
 
         let Some(vote_to) = state.vote_to.clone() else {
-            return Ok(distribution);
+            return Ok(());
         };
 
-        // Update voters count.
+        // Update voters count using post-callback snapshot state.
         let snapshot = engine.snapshot_cache();
         let voters_key = StorageKey::create(Self::ID, Self::PREFIX_VOTERS_COUNT);
         let current_voters = snapshot
@@ -272,13 +272,16 @@ impl NeoToken {
         let voters_suffix = voters_key.suffix().to_vec();
         engine.put_storage_item(context, &voters_suffix, &encode_bigint(&updated_voters))?;
 
-        // Update candidate votes.
+        // Update candidate votes using post-callback snapshot state.
         let mut candidate = self
             .get_candidate_state(snapshot.as_ref(), &vote_to)?
             .unwrap_or_default();
         candidate.votes += amount;
         self.write_candidate_state(context, engine, &vote_to, &candidate)?;
 
-        Ok(distribution)
+        Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

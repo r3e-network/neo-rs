@@ -14,6 +14,7 @@ use num_bigint::BigInt;
 use std::collections::{HashSet, VecDeque};
 
 /// Binary serializer helpers for VM stack items.
+#[derive(Debug, Clone, Copy)]
 pub struct BinarySerializer;
 
 #[derive(Debug, Clone, Copy)]
@@ -59,8 +60,18 @@ impl BinarySerializer {
         limits: &ExecutionEngineLimits,
         reference_counter: Option<ReferenceCounter>,
     ) -> Result<StackItem, String> {
+        Self::deserialize_with_bytes_read(data, limits, reference_counter).map(|(item, _)| item)
+    }
+
+    /// Deserialize a [`StackItem`] and return the stream `bytes_read` count
+    /// matching C# `BinarySerializer.Deserialize(..., out int bytesRead)`.
+    pub fn deserialize_with_bytes_read(
+        data: &[u8],
+        limits: &ExecutionEngineLimits,
+        reference_counter: Option<ReferenceCounter>,
+    ) -> Result<(StackItem, i64), String> {
         let mut reader = MemoryReader::new(data);
-        Self::deserialize_with_limits(
+        Self::deserialize_with_limits_and_bytes_read(
             &mut reader,
             limits.max_item_size,
             limits.max_stack_size,
@@ -76,10 +87,22 @@ impl BinarySerializer {
         reader: &mut MemoryReader<'_>,
         max_size: u32,
         max_items: u32,
-        _reference_counter: Option<ReferenceCounter>,
+        reference_counter: Option<ReferenceCounter>,
     ) -> Result<StackItem, String> {
+        Self::deserialize_with_limits_and_bytes_read(reader, max_size, max_items, reference_counter)
+            .map(|(item, _)| item)
+    }
+
+    /// Deserialize using explicit limits and return `(item, bytes_read)`.
+    pub fn deserialize_with_limits_and_bytes_read(
+        reader: &mut MemoryReader<'_>,
+        max_size: u32,
+        max_items: u32,
+        _reference_counter: Option<ReferenceCounter>,
+    ) -> Result<(StackItem, i64), String> {
         let mut pending: Vec<PendingItem> = Vec::new();
         let mut remaining = 1usize;
+        let mut bytes_read = 0usize;
 
         while remaining > 0 {
             remaining -= 1;
@@ -110,12 +133,14 @@ impl BinarySerializer {
                     let bytes = reader
                         .read_var_bytes(max_size as usize)
                         .map_err(Self::io_error_to_string)?;
+                    bytes_read = bytes_read.saturating_add(bytes.len());
                     pending.push(PendingItem::Value(StackItem::from_byte_string(bytes)));
                 }
                 StackItemType::Buffer => {
                     let bytes = reader
                         .read_var_bytes(max_size as usize)
                         .map_err(Self::io_error_to_string)?;
+                    bytes_read = bytes_read.saturating_add(bytes.len());
                     let buffer = bytes.clone();
                     pending.push(PendingItem::Value(StackItem::from_buffer(buffer)));
                 }
@@ -177,7 +202,9 @@ impl BinarySerializer {
                                 StackItem::from_struct(elements)
                             }
                             StackItemType::Map => {
-                                let mut entries = Vec::with_capacity(container.element_count);
+                                let map = crate::stack_item::Map::new(
+                                    Vec::<(StackItem, StackItem)>::new(),
+                                );
                                 for _ in 0..container.element_count {
                                     let key = constructed
                                         .pop()
@@ -185,9 +212,9 @@ impl BinarySerializer {
                                     let value = constructed.pop().ok_or_else(|| {
                                         "Invalid serialized map value".to_string()
                                     })?;
-                                    entries.push((key, value));
+                                    map.set(key, value).map_err(|e| e.to_string())?;
                                 }
-                                StackItem::from_map(entries)
+                                StackItem::Map(map)
                             }
                             _ => return Err("Invalid container descriptor".to_string()),
                         };
@@ -196,9 +223,10 @@ impl BinarySerializer {
             }
         }
 
-        constructed
+        let item = constructed
             .pop()
-            .ok_or_else(|| "Empty serialization payload".to_string())
+            .ok_or_else(|| "Empty serialization payload".to_string())?;
+        Ok((item, bytes_read as i64))
     }
 
     /// Deserialize a binary-serialized stack item into the shared `neo-vm-rs` value type.
@@ -647,5 +675,51 @@ mod tests {
             serialized, reserialized,
             "Roundtrip must produce identical bytes"
         );
+    }
+
+    #[test]
+    fn deserialize_rejects_non_primitive_and_oversized_map_keys() {
+        // Map(1 entry): key = Null (0x00), value = Integer(1) -> [0x48, 0x01, 0x00, 0x21, 0x01, 0x01]
+        let non_primitive_key = [0x48, 0x01, 0x00, 0x21, 0x01, 0x01];
+        assert!(
+            BinarySerializer::deserialize(
+                &non_primitive_key,
+                &ExecutionEngineLimits::default(),
+                None
+            )
+            .is_err()
+        );
+
+        // Map(1 entry): key = ByteString(65 bytes), value = Integer(1)
+        let mut oversized_key = vec![0x48, 0x01, 0x28, 65];
+        oversized_key.extend_from_slice(&[b'k'; 65]);
+        oversized_key.extend_from_slice(&[0x21, 0x01, 0x01]);
+        assert!(
+            BinarySerializer::deserialize(&oversized_key, &ExecutionEngineLimits::default(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deserialize_with_bytes_read_counts_duplicate_map_key_stream_bytes() {
+        // Map(2 entries):
+        //   key "a" (1B) -> ByteString([0x01; 1000])
+        //   key "a" (1B) -> ByteString([0x02; 1])
+        let mut payload = vec![StackItemType::Map.to_byte(), 2];
+        payload.extend_from_slice(&[StackItemType::ByteString.to_byte(), 1, b'a']);
+        payload.push(StackItemType::ByteString.to_byte());
+        payload.extend_from_slice(&[0xFD, 0xE8, 0x03]); // varint 1000
+        payload.extend(std::iter::repeat_n(0x01u8, 1000));
+        payload.extend_from_slice(&[StackItemType::ByteString.to_byte(), 1, b'a']);
+        payload.extend_from_slice(&[StackItemType::ByteString.to_byte(), 1, 0x02]);
+
+        let (item, bytes_read) = BinarySerializer::deserialize_with_bytes_read(
+            &payload,
+            &ExecutionEngineLimits::default(),
+            None,
+        )
+        .expect("deserialize");
+        assert_eq!(bytes_read, 1 + 1000 + 1 + 1);
+        assert_eq!(item.as_map().unwrap().len(), 1);
     }
 }

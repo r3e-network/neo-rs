@@ -1,3 +1,5 @@
+//! Integration tests for [`TaskManagerActor`](neo_system::network::p2p::TaskManagerActor) restart behavior.
+
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorResult, ActorSystem, Props};
 use neo_primitives::UInt256;

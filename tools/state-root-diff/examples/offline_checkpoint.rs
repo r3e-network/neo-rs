@@ -1,3 +1,5 @@
+//! Example inspecting local state-root metadata from an offline RocksDB checkpoint.
+
 use anyhow::{Context, Result};
 use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_state_service::commit_handlers::read_state_root_record;

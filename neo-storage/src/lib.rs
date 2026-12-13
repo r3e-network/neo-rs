@@ -15,10 +15,10 @@
 //!
 //! ## Core Components
 //!
-//! - [`ReadOnlyStore`]: Read-only storage operations (`try_get`, contains)
-//! - [`WriteStore`]: Write operations (put, delete)
-//! - [`Store`]: Combined read/write interface
-//! - [`StoreSnapshot`]: Point-in-time snapshot with seek/find operations
+//! - [`persistence::ReadOnlyStore`]: Read-only storage operations (`try_get`, contains)
+//! - [`persistence::WriteStore`]: Write operations (put, delete)
+//! - [`persistence::Store`]: Combined read/write interface
+//! - [`persistence::StoreSnapshot`]: Point-in-time snapshot with seek/find operations
 //! - [`StorageKey`]: Storage key with contract ID and key suffix (C# parity)
 //! - [`StorageItem`]: Storage value with constant flag support
 //! - [`DataCache`]: In-memory cache with change tracking
@@ -40,13 +40,11 @@
 //! let key = StorageKey::create_with_uint160(-1, 0x14, &hash);
 //! ```
 
-// TODO: #![warn(missing_docs)] once the public surface (~85 undocumented
-// items) has been documented.
-
 pub mod cache;
 pub mod error;
 pub mod hash_utils;
 pub mod key_builder;
+/// Persistence traits, caches, snapshots, and storage backends.
 pub mod persistence;
 pub mod types;
 

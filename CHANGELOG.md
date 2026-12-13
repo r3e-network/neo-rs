@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-13
+
+### Protocol & State Parity — Neo N3 v3.11.3
+
+- Full `v3.11.3` parity across all 12 native contracts (128 methods / 151 metadata windows), 196 NeoVM opcodes, 43 syscalls, 23 P2P commands, and 230 live MainNet goldens.
+- **NeoVM & `ApplicationEngine`**:
+  - Enforced pre-`HF_Gorgon` signed-byte (`-128..=-1`) `SETITEM` semantics on `Buffer`.
+  - Wired custom `engine.limits().max_item_size` bounds across `NEWBUFFER`, `CAT` (pre-checked before buffer allocation), and `HASKEY`.
+  - Keyed `parsed_contract_scripts` by `(contract.hash, script_scope)` so nested contract calls preserve pre-`HF_Huyao` vs. post-`HF_Huyao` `Script` identity semantics.
+  - Aligned `System.Runtime.LoadScript` `invocation_counter` updates with C# `TryAdd(..., 1)` behavior.
+  - Added O(1) compound rejection in primitive stack conversion and enforced `MAX_CONVERT_NODES = 65_536`.
+- **Native Contracts & Storage**:
+  - Updated `helpers::encode_bigint(0)` to `[]` and aligned `GasToken::adjust_total_supply` zero-encoding parity.
+  - Fixed `LedgerContract::on_persist` conflict-stub ordering and `LedgerContract::get_transaction_from_block` trimmed-block lookup.
+  - Preserved existing `(method, arg_count)` entries on same-offset updates in `PolicyContract::set_whitelist_fee_contract`.
+  - Converted `StorageIterator::new_lazy_mapped` to evaluate transforms lazily per step over `LiveStorageItem` cells and wired `NeoToken::get_all_candidates` to read live state on `Next()`.
+- **Consensus, Oracle, Crypto & RPC**:
+  - Aligned `ConsensusActor::should_drop_broadcast_message` `ChangeView` filtering with effective view calculation.
+  - Added `OracleService::handle_committing_with_snapshot` and passed the in-progress committing snapshot from `Blockchain_Committing_Handler`.
+  - Fixed `ECPoint::encode_point(false)` when encoding the point at infinity.
+  - Validated and Secp256r1-compressed `Group` / `CalledByGroup` ECPoints in RPC `signers[].rules` parameter conversion.
+
+### Performance
+
+- **Sync, Storage & State Root**:
+  - Added `Trie::put_owned` and in-place `RocksDbStore` commit batch sorting to eliminate redundant allocations on block commits.
+  - Added `ReadCache::remove` empty/bloom fast paths and `remove_batch`.
+  - Added bitmask-first `has_pending_contract_writes`, conflict-only `RwSetTracker` mode in `ParallelTransactionLoop`, and single-lock `prepare_native_contract_call`.
+  - Switched `LedgerTransactionStates` to `Arc` CoW, preserved `Transaction._wire_size` across `clone()`, avoided duplicate P-256 point decompression in `verify_signature`, added zero-alloc Secp256r1 scalar bounds checking, and hoisted `(height, exec_fee_factor)` in `handle_headers`.
+  - Skipped redundant `StorageKey` cloning in `StorageIterator::materialize_if_needed` when RW tracking is inactive.
+- **NeoVM Execution**:
+  - Used `Cow<'static, JumpTable>` in `ExecutionEngine`.
+  - Consolidated `EvaluationStack` mutex acquisitions and used zero-allocation `try_to_i64` fast paths across stack (`dup`, `tuck`, `over`, `depth`, `nip`, `xdrop`, `clear`, `pick`, `roll`, `reversen`), splice (`new_buffer`, `memcpy`, `cat`, `substr`, `left`, `right`), comparison jump (`comparison_jump`), equality, and numeric (`unary_numeric`, `ternary_numeric`, `not`, `nz`, `pow`, `shift`, `compare_with_null`, `numeric_equality`, `booland`, `boolor`) handlers.
+
+### Changed & Fixed
+
+- Modularized oversized production and test source files across the workspace so every production `.rs` file is under 800 lines and every test `.rs` file is under 1,000 lines.
+- Added `#[cfg_attr(not(feature = "admin"), allow(...))]` guards in `neo-node` startup modules so `--no-default-features` builds pass cleanly under `CARGO_BUILD_WARNINGS = "deny"`.
+- Fixed `Dockerfile` and `deployment/mainnet/Dockerfile` workspace member `COPY` paths (`neo-cryptography/`, `neo-codec/`).
+- Corrected `max_gas_invoke` units (`50` GAS) in `neo_mainnet_node.toml`, `neo_production_node.toml`, and `neo_testnet_node.toml`.
+- Documented `neo_rpc_requests_total` and `neo_rpc_errors_total` in [docs/METRICS.md](docs/METRICS.md).
+
 ## [0.24.0] - 2026-12-04
 
 ### Changed

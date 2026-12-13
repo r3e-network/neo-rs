@@ -76,10 +76,11 @@ fn contract_hash_text(text: &str) -> Option<(&str, &str)> {
         return Some((hash, &inner[end + 1..]));
     }
     const HASH_LEN: usize = 42;
-    if text.len() < HASH_LEN || !is_script_hash_text(&text[..HASH_LEN]) {
+    let (prefix, suffix) = (text.get(..HASH_LEN)?, text.get(HASH_LEN..)?);
+    if !is_script_hash_text(prefix) {
         return None;
     }
-    Some((&text[..HASH_LEN], &text[HASH_LEN..]))
+    Some((prefix, suffix))
 }
 
 fn is_script_hash_text(text: &str) -> bool {
@@ -191,4 +192,24 @@ pub(super) fn promote_native_persist_vmstate(value: &mut Value) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csharp_fault_exception_message;
+
+    #[test]
+    fn missing_contract_method_handles_multibyte_utf8_across_hash_boundary_without_panicking() {
+        let mut message =
+            String::from("Method \"x\" with 0 parameter(s) doesn't exist in the contract 0x");
+        message.push_str(&"é".repeat(30));
+
+        assert_eq!(csharp_fault_exception_message(&message), message);
+        assert_eq!(
+            csharp_fault_exception_message(
+                "Method \"x\" with 0 parameter(s) doesn't exist in the contract 0x1234"
+            ),
+            "Method \"x\" with 0 parameter(s) doesn't exist in the contract 0x1234"
+        );
+    }
 }

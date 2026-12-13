@@ -1,3 +1,5 @@
+//! Integration tests for [`BTreeIndex`](neo_storage::persistence::index::BTreeIndex) and [`HashIndex`](neo_storage::persistence::index::HashIndex).
+
 use neo_storage::persistence::index::{BTreeIndex, HashIndex, IndexConfig, IndexType};
 use neo_storage::{StorageItem, StorageKey};
 

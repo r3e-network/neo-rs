@@ -14,7 +14,6 @@ use super::PolicyContract;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::method_macros::neo_native_contract_methods;
 use neo_protocol::Hardfork;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 macro_rules! policy_method_table {
@@ -43,7 +42,8 @@ macro_rules! policy_method_table {
                 safe "isBlocked", fee = Self::CPU_FEE, flags = [READ_STATES], params = [Hash160], returns = Boolean, names = ["account"] => engine is_blocked;
                 unsafe "blockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, deprecated = HfFaun, names = ["account"] => engine block_account;
                 unsafe "blockAccount", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160], returns = Boolean, active = HfFaun, names = ["account"] => engine block_account;
-                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, names = ["account"] => engine unblock_account;
+                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, deprecated = HfIara, names = ["account"] => engine unblock_account;
+                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160], returns = Boolean, active = HfIara, names = ["account"] => engine unblock_account;
                 safe "getBlockedAccounts", fee = Self::CPU_FEE, flags = [READ_STATES], params = [], returns = InteropInterface, active = HfFaun => engine_only get_blocked_accounts;
                 unsafe "setWhitelistFeeContract", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160, String, Integer, Integer], returns = Void, active = HfFaun, names = ["contractHash", "method", "argCount", "fixedFee"] => engine set_whitelist_fee_contract;
                 unsafe "removeWhitelistFeeContract", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160, String, Integer], returns = Void, active = HfFaun, names = ["contractHash", "method", "argCount"] => engine remove_whitelist_fee_contract;
@@ -73,10 +73,10 @@ neo_native_contract_methods!(
 
 impl PolicyContract {
     pub(super) fn event_descriptors(
-        settings: &ProtocolSettings,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         block_height: u32,
     ) -> Vec<ContractEventDescriptor> {
-        if !settings.is_hardfork_enabled(Hardfork::HfEchidna, block_height) {
+        if !hf_checker(Hardfork::HfEchidna, block_height) {
             return Vec::new();
         }
 
@@ -86,7 +86,7 @@ impl PolicyContract {
             ["old" => Integer, "new" => Integer]
         )];
 
-        if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
+        if hf_checker(Hardfork::HfFaun, block_height) {
             events.push(event_descriptor!(
                 "WhitelistFeeChanged",
                 [
@@ -103,10 +103,23 @@ impl PolicyContract {
             ));
         }
 
-        if settings.is_hardfork_enabled(Hardfork::HfHuyao, block_height) {
+        if hf_checker(Hardfork::HfHuyao, block_height) {
             events.push(event_descriptor!(
                 "HardforkActivationScheduled",
                 ["hardfork" => String, "activationHeight" => Integer]
+            ));
+        }
+
+        if hf_checker(Hardfork::HfIara, block_height) {
+            events.push(event_descriptor!(
+                Self::ACCOUNT_BLOCKED_EVENT_NAME,
+                expect = "AccountBlocked",
+                ["account" => Hash160]
+            ));
+            events.push(event_descriptor!(
+                Self::ACCOUNT_UNBLOCKED_EVENT_NAME,
+                expect = "AccountUnblocked",
+                ["account" => Hash160]
             ));
         }
 

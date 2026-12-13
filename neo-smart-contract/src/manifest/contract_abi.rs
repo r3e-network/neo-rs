@@ -3,11 +3,12 @@
 use crate::error::CoreError;
 use crate::manifest::stack_value_helpers::{decode_stack_value_objects, required_struct_fields};
 use crate::manifest::{ContractEventDescriptor, ContractMethodDescriptor};
+use neo_primitives::ContractParameterType;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Represents the ABI of a smart contract (matches C# ContractAbi)
@@ -53,7 +54,7 @@ impl ContractAbi {
             let mut dict = HashMap::new();
             for (i, method) in self.methods.iter().enumerate() {
                 dict.insert((method.name.clone(), method.parameters.len() as i32), i);
-                dict.insert((method.name.clone(), -1), i);
+                dict.entry((method.name.clone(), -1)).or_insert(i);
             }
             self.method_dictionary = Some(dict);
         }
@@ -95,25 +96,23 @@ impl ContractAbi {
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
         let obj = json.as_object().ok_or("Expected object")?;
 
-        let methods: Vec<ContractMethodDescriptor> = obj
-            .get("methods")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| ContractMethodDescriptor::from_json(m).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let methods: Vec<ContractMethodDescriptor> = match obj.get("methods") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .map(ContractMethodDescriptor::from_json)
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err("Expected methods array".to_string()),
+        };
 
-        let events: Vec<ContractEventDescriptor> = obj
-            .get("events")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| ContractEventDescriptor::from_json(e).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let events: Vec<ContractEventDescriptor> = match obj.get("events") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .map(ContractEventDescriptor::from_json)
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err("Expected events array".to_string()),
+        };
 
         if methods.is_empty() {
             return Err("ABI must have at least one method".to_string());
@@ -192,6 +191,40 @@ impl ContractAbi {
         if self.methods.is_empty() {
             return Err("ABI must contain at least one method".to_string());
         }
+        for method in &self.methods {
+            if method.name.is_empty() {
+                return Err("Method name cannot be empty".to_string());
+            }
+            let mut param_names = HashSet::with_capacity(method.parameters.len());
+            for param in &method.parameters {
+                if param.name.is_empty() {
+                    return Err("Parameter name cannot be empty".to_string());
+                }
+                if param.param_type == ContractParameterType::Void {
+                    return Err("Parameter type cannot be Void".to_string());
+                }
+                if !param_names.insert(param.name.as_str()) {
+                    return Err(format!("Duplicate parameter name '{}'", param.name));
+                }
+            }
+        }
+        for event in &self.events {
+            if event.name.is_empty() {
+                return Err("Event name cannot be empty".to_string());
+            }
+            let mut param_names = HashSet::with_capacity(event.parameters.len());
+            for param in &event.parameters {
+                if param.name.is_empty() {
+                    return Err("Parameter name cannot be empty".to_string());
+                }
+                if param.param_type == ContractParameterType::Void {
+                    return Err("Parameter type cannot be Void".to_string());
+                }
+                if !param_names.insert(param.name.as_str()) {
+                    return Err(format!("Duplicate event parameter name '{}'", param.name));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -221,6 +254,38 @@ mod tests {
 
     fn event(name: &str) -> ContractEventDescriptor {
         ContractEventDescriptor::new(name.to_string(), Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn get_method_wildcard_returns_first_overload() {
+        let param = crate::manifest::ContractParameterDefinition::new(
+            "account".to_string(),
+            ContractParameterType::Hash160,
+        )
+        .unwrap();
+        let first = ContractMethodDescriptor::new(
+            "verify".to_string(),
+            Vec::new(),
+            ContractParameterType::Boolean,
+            7,
+            true,
+        )
+        .unwrap();
+        let second = ContractMethodDescriptor::new(
+            "verify".to_string(),
+            vec![param],
+            ContractParameterType::Boolean,
+            19,
+            true,
+        )
+        .unwrap();
+        let mut abi = ContractAbi::new(vec![first, second], Vec::new());
+
+        let resolved = abi
+            .get_method("verify", -1)
+            .expect("wildcard get_method must resolve verify");
+        assert_eq!(resolved.offset, 7);
+        assert!(resolved.parameters.is_empty());
     }
 
     #[test]

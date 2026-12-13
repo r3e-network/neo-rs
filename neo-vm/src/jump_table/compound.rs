@@ -34,6 +34,19 @@ fn counted(item: &StackItem) -> StackItem {
     }
 }
 
+#[inline(never)]
+fn ensure_pre_gorgon_int32_index(
+    engine: &ExecutionEngine,
+    index: &num_bigint::BigInt,
+) -> VmResult<()> {
+    if engine.limits().pre_gorgon_collection_semantics && index.to_i32().is_none() {
+        return Err(VmError::invalid_operation_msg(
+            "Arithmetic operation resulted in an overflow.",
+        ));
+    }
+    Ok(())
+}
+
 fn collection_stack_item(value: Result<crate::StackValue, String>) -> VmResult<StackItem> {
     StackItem::try_from(value.map_err(VmError::invalid_operation_msg)?)
 }
@@ -41,39 +54,68 @@ fn collection_stack_item(value: Result<crate::StackValue, String>) -> VmResult<S
 fn byte_sequence_key_value(key: &StackItem) -> VmResult<crate::StackValue> {
     let index = key
         .as_int()?
-        .to_i64()
+        .to_i32()
         .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
-    Ok(crate::StackValue::Integer(index))
+    Ok(crate::StackValue::Integer(i64::from(index)))
 }
 
 fn byte_sequence_has_key(
     value: crate::StackValue,
     key: &StackItem,
     pre_gorgon: bool,
+    max_item_size: u32,
 ) -> VmResult<bool> {
     let key = byte_sequence_key_value(key)?;
-    let result = if pre_gorgon {
-        crate::semantics::collections::has_key_pre_gorgon(&value, &key)
-    } else {
-        crate::semantics::collections::has_key(&value, &key)
+    let limit = (!pre_gorgon).then_some(max_item_size as usize);
+    crate::semantics::collections::has_key_with_limit(&value, &key, limit)
+        .map_err(VmError::invalid_operation_msg)
+}
+
+fn byte_sequence_has_key_fast(
+    key: &StackItem,
+    pre_gorgon: bool,
+    max_item_size: u32,
+) -> Option<VmResult<usize>> {
+    let v = key.try_to_i64()?;
+    let Ok(index) = i32::try_from(v) else {
+        return Some(Err(VmError::invalid_operation_msg("Invalid index")));
     };
-    result.map_err(VmError::invalid_operation_msg)
+    if index < 0 {
+        return Some(Err(VmError::invalid_operation_msg(
+            "HASKEY: negative index",
+        )));
+    }
+    if !pre_gorgon && i64::from(index) >= i64::from(max_item_size) {
+        return Some(Err(VmError::invalid_operation_msg(
+            "HASKEY: index exceeds MaxItemSize",
+        )));
+    }
+    Some(Ok(index as usize))
 }
 
 /// Post-Gorgon HASKEY rejects indices at/above `MaxItemSize`; pre-Gorgon only
 /// rejects negative values (Neo PR #543). Arrays/structs must follow the same
 /// rule as ByteString/Buffer.
-fn has_key_collection_index(key: &StackItem, pre_gorgon: bool, type_name: &str) -> VmResult<usize> {
-    let index = key
-        .as_int()?
-        .to_i64()
-        .ok_or_else(|| VmError::invalid_operation_msg(format!("Invalid {type_name} index")))?;
+fn has_key_collection_index(
+    key: &StackItem,
+    pre_gorgon: bool,
+    max_item_size: u32,
+    type_name: &str,
+) -> VmResult<usize> {
+    let index = match key.try_to_i64() {
+        Some(v) => i32::try_from(v)
+            .map_err(|_| VmError::invalid_operation_msg(format!("Invalid {type_name} index")))?,
+        None => key
+            .as_int()?
+            .to_i32()
+            .ok_or_else(|| VmError::invalid_operation_msg(format!("Invalid {type_name} index")))?,
+    };
     if index < 0 {
         return Err(VmError::invalid_operation_msg(format!(
             "HASKEY: negative {type_name} index"
         )));
     }
-    if !pre_gorgon && index >= crate::MAX_ITEM_SIZE as i64 {
+    if !pre_gorgon && i64::from(index) >= i64::from(max_item_size) {
         return Err(VmError::invalid_operation_msg(
             "HASKEY: index exceeds MaxItemSize",
         ));
@@ -92,12 +134,17 @@ fn pick_byte_sequence_item(value: crate::StackValue, index: usize) -> VmResult<S
     )
 }
 
-/// Formats a map key for a not-found diagnostic, like the C# `key is Integer
-/// ? key.GetInteger().ToString(InvariantCulture) : key.ToString()` fallback.
+/// Formats a map key for a not-found diagnostic, matching C# `ByteString.ToString()`,
+/// `Boolean.ToString()`, and `Integer.ToString()`.
 fn key_text(key: &StackItem) -> String {
-    match key.as_integer() {
-        Ok(integer) => integer.to_string(),
-        Err(_) => format!("{key:?}"),
+    match key {
+        StackItem::Integer(integer) => integer.to_string(),
+        StackItem::Boolean(boolean) => if *boolean { "True" } else { "False" }.to_string(),
+        StackItem::ByteString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => format!("\"{s}\""),
+            Err(_) => format!("\"Base64: {}\"", neo_cryptography::Base64::encode(bytes)),
+        },
+        _ => format!("{key:?}"),
     }
 }
 
@@ -157,7 +204,11 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
 }
 
 /// The byte a `SETITEM` value denotes, or the C# fault for a non-byte value.
-fn set_item_byte(value: &StackItem, opcode: OpCode) -> VmResult<u8> {
+///
+/// Pre-`HF_Huyao` (`SetItem_Before606`), .NET's `(byte)(BigInteger)` checked cast
+/// faulted on negative values (`-128..=-1`). Post-`HF_Huyao` (Neo.VM PR #606),
+/// `-128..=255` are accepted via `(byte)(sbyte)`.
+fn set_item_byte(value: &StackItem, opcode: OpCode, allow_signed: bool) -> VmResult<u8> {
     let not_primitive = || {
         VmError::invalid_operation_msg(format!(
             "Only primitive type values can be set in Buffer in {opcode:?}."
@@ -168,7 +219,8 @@ fn set_item_byte(value: &StackItem, opcode: OpCode) -> VmResult<u8> {
         .map_err(|_| not_primitive())?
         .to_i32()
         .ok_or_else(not_primitive)?;
-    if !(i32::from(i8::MIN)..=i32::from(u8::MAX)).contains(&byte) {
+    let min = if allow_signed { i32::from(i8::MIN) } else { 0 };
+    if !(min..=i32::from(u8::MAX)).contains(&byte) {
         return Err(VmError::invalid_operation_msg(format!(
             "Overflow in {opcode:?}, {byte} is not a byte type."
         )));
@@ -284,7 +336,7 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
             let index = key.as_integer()?;
             match index.to_usize() {
                 Some(idx) if idx < buffer.len() => {
-                    buffer.set(idx, set_item_byte(&item, instruction.opcode())?)?;
+                    buffer.set(idx, set_item_byte(&item, instruction.opcode(), true)?)?;
                 }
                 _ => {
                     let r4 = engine.reference_count();
@@ -361,6 +413,7 @@ pub(crate) fn set_item_before_606(
                     }
                 }
                 _ => {
+                    ensure_pre_gorgon_int32_index(engine, &index)?;
                     let exception = StackItem::from_byte_string(
                         format!(
                             "The index of VMArray is out of range, {index}/[0, {count}).",
@@ -388,6 +441,7 @@ pub(crate) fn set_item_before_606(
                     }
                 }
                 _ => {
+                    ensure_pre_gorgon_int32_index(engine, &index)?;
                     let exception = StackItem::from_byte_string(
                         format!(
                             "The index of VMArray is out of range, {index}/[0, {count}).",
@@ -414,9 +468,14 @@ pub(crate) fn set_item_before_606(
             let index = key.as_integer()?;
             match index.to_usize() {
                 Some(idx) if idx < buffer.len() => {
-                    buffer.set(idx, set_item_byte(&value, instruction.opcode())?)?;
+                    let allow_signed = engine.limits().pre_gorgon_collection_semantics;
+                    buffer.set(
+                        idx,
+                        set_item_byte(&value, instruction.opcode(), allow_signed)?,
+                    )?;
                 }
                 _ => {
+                    ensure_pre_gorgon_int32_index(engine, &index)?;
                     let exception = StackItem::from_byte_string(
                         format!(
                             "The index of Buffer is out of range, {index}/[0, {count}).",
@@ -436,4 +495,95 @@ pub(crate) fn set_item_before_606(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::Script;
+    use crate::script_builder::ScriptBuilder;
+    use crate::{ExecutionEngineLimits, VmState};
+    use num_bigint::BigInt;
+
+    #[test]
+    fn pre_gorgon_pickitem_and_setitem_fault_uncatchably_on_int32_overflow() {
+        fn build_pickitem_try_script() -> Vec<u8> {
+            // TRY -> catch(+9) -> finally(0) ; PUSH array[1] ; PUSH 2^40 ; PICKITEM ; ENDTRY(+7) ; CATCH: DROP ; PUSH 99 ; ENDTRY(+2) ; RET
+            let mut sb = ScriptBuilder::new();
+            let mut body = ScriptBuilder::new();
+            body.emit_push_int(1);
+            body.emit_push_int(1);
+            body.emit_opcode(OpCode::PACK);
+            body.emit_push_bigint(BigInt::from(1i64 << 40)).unwrap();
+            body.emit_opcode(OpCode::PICKITEM);
+            let body_bytes = body.to_array();
+
+            let catch_body = vec![OpCode::DROP.byte(), OpCode::PUSH1.byte()];
+            // TRY offset layout: catch at body + 2 (ENDTRY) + 2, finally = 0
+            let catch_offset = (3 + body_bytes.len() + 2) as i8;
+            let end_offset = (2 + catch_body.len() + 2) as i8;
+            sb.emit_raw(&[OpCode::TRY.byte(), catch_offset as u8, 0]);
+            sb.emit_raw(&body_bytes);
+            sb.emit_raw(&[OpCode::ENDTRY.byte(), end_offset as u8]);
+            sb.emit_raw(&catch_body);
+            sb.emit_raw(&[OpCode::ENDTRY.byte(), 2]);
+            sb.emit_opcode(OpCode::RET);
+            sb.to_array()
+        }
+
+        fn build_setitem_try_script() -> Vec<u8> {
+            let mut sb = ScriptBuilder::new();
+            let mut body = ScriptBuilder::new();
+            body.emit_push_int(1);
+            body.emit_push_int(1);
+            body.emit_opcode(OpCode::PACK);
+            body.emit_push_bigint(BigInt::from(1i64 << 40)).unwrap();
+            body.emit_push_int(2);
+            body.emit_opcode(OpCode::SETITEM);
+            let body_bytes = body.to_array();
+
+            let catch_body = vec![OpCode::DROP.byte(), OpCode::PUSH1.byte()];
+            let catch_offset = (3 + body_bytes.len() + 2) as i8;
+            let end_offset = (2 + catch_body.len() + 2) as i8;
+            sb.emit_raw(&[OpCode::TRY.byte(), catch_offset as u8, 0]);
+            sb.emit_raw(&body_bytes);
+            sb.emit_raw(&[OpCode::ENDTRY.byte(), end_offset as u8]);
+            sb.emit_raw(&catch_body);
+            sb.emit_raw(&[OpCode::ENDTRY.byte(), 2]);
+            sb.emit_opcode(OpCode::RET);
+            sb.to_array()
+        }
+
+        for script_bytes in [build_pickitem_try_script(), build_setitem_try_script()] {
+            // Pre-Gorgon: uncaught OverflowException -> FAULT.
+            let pre_limits = ExecutionEngineLimits {
+                pre_gorgon_collection_semantics: true,
+                ..ExecutionEngineLimits::default()
+            };
+            let mut pre_engine = ExecutionEngine::new_with_limits(
+                Some(JumpTable::not_huyao()),
+                crate::ReferenceCounter::new(),
+                pre_limits,
+            );
+            pre_engine
+                .load_script(Script::new_relaxed(script_bytes.clone()), -1, 0)
+                .unwrap();
+            assert_eq!(pre_engine.execute(), VmState::FAULT);
+
+            // Post-Gorgon: caught by TRY/CATCH -> HALT.
+            let post_limits = ExecutionEngineLimits {
+                pre_gorgon_collection_semantics: false,
+                ..ExecutionEngineLimits::default()
+            };
+            let mut post_engine = ExecutionEngine::new_with_limits(
+                Some(JumpTable::default()),
+                crate::ReferenceCounter::new(),
+                post_limits,
+            );
+            post_engine
+                .load_script(Script::new_relaxed(script_bytes), -1, 0)
+                .unwrap();
+            assert_eq!(post_engine.execute(), VmState::HALT);
+        }
+    }
 }

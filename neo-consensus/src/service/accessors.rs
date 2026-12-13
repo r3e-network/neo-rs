@@ -39,7 +39,11 @@ impl ConsensusService {
 
     /// Sets the expected block time (in milliseconds) for timeout calculations.
     pub fn set_expected_block_time(&mut self, expected_block_time_ms: u64) {
-        self.context.expected_block_time = expected_block_time_ms;
+        self.context.expected_block_time = if expected_block_time_ms > 0 {
+            expected_block_time_ms
+        } else {
+            crate::context::DEFAULT_BLOCK_TIME_MS
+        };
     }
 
     /// Sets the protocol limit for transactions in a proposed block.
@@ -52,6 +56,12 @@ impl ConsensusService {
     /// Leaving it at `0` disables the lower-bound check.
     pub fn set_prev_timestamp(&mut self, prev_timestamp_ms: u64) {
         self.context.prev_timestamp = prev_timestamp_ms;
+    }
+
+    /// Configures the `NextConsensus` script hash for the current block header
+    /// when a committee rotation occurs on persist.
+    pub fn set_next_consensus(&mut self, next_consensus: neo_primitives::UInt160) {
+        self.context.next_consensus = Some(next_consensus);
     }
 
     /// Updates the test-only private key used by consensus unit tests.

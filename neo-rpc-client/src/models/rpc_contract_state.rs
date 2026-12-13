@@ -151,8 +151,27 @@ mod tests {
     use super::*;
     use neo_cryptography::Base64;
     use neo_json::{JArray, JToken};
+    use neo_primitives::ContractParameterType;
     use neo_smart_contract::contract_state::NefFile;
-    use neo_smart_contract::manifest::ContractManifest;
+    use neo_smart_contract::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
+
+    fn manifest_with_method(name: &str) -> ContractManifest {
+        let mut manifest = ContractManifest::new(name.into());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "main".into(),
+                    Vec::new(),
+                    ContractParameterType::Void,
+                    0,
+                    false,
+                )
+                .expect("method"),
+            ],
+            Vec::new(),
+        );
+        manifest
+    }
 
     #[test]
     fn rpc_contract_state_parses_minimal_contract() {
@@ -182,7 +201,7 @@ mod tests {
         nef_json.insert("checksum".to_string(), JToken::Number(nef.checksum as f64));
         json.insert("nef".to_string(), JToken::Object(nef_json));
 
-        let manifest = ContractManifest::new("TestContract".into());
+        let manifest = manifest_with_method("TestContract");
         let manifest_value = manifest.to_json().expect("manifest json");
         let manifest_token =
             JToken::parse(&manifest_value.to_string(), 128).expect("neo-json parse");
@@ -208,7 +227,7 @@ mod tests {
             script: vec![1, 2, 3],
             checksum: 321,
         };
-        let manifest = ContractManifest::new("Contract".into());
+        let manifest = manifest_with_method("Contract");
         let state = RpcContractState {
             contract_state: ContractState {
                 id: 5,

@@ -5,7 +5,7 @@
 //! `Arc` references; this benchmark keeps both paths visible so regressions are
 //! caught.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_native_contracts::native::composition::{default_native_services, standard_registry};
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
@@ -104,9 +104,9 @@ fn bench_engine_initialization(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_native_contract_seeding,
-    bench_engine_initialization
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_native_contract_seeding(&mut criterion);
+    bench_engine_initialization(&mut criterion);
+    criterion.final_summary();
+}

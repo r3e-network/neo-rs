@@ -1,3 +1,5 @@
+//! Integration tests for `InventoryType` and `SerializablePayload` contracts.
+
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt256};
 use std::sync::Arc;
 

@@ -18,7 +18,6 @@ pub fn collection_index_value(value: &StackValue) -> Result<i64, String> {
         StackValue::ByteString(value) | StackValue::BigInteger(value) => {
             numeric::decode_signed_le_bytes_i64(value)
         }
-        StackValue::Null => Ok(0),
         _ => Err("expected integer-compatible collection index".into()),
     }
 }
@@ -26,7 +25,14 @@ pub fn collection_index_value(value: &StackValue) -> Result<i64, String> {
 /// Validate a NeoVM primitive map key.
 pub fn validate_map_key_value(key: &StackValue) -> Result<(), String> {
     match key {
-        StackValue::Integer(_) | StackValue::Boolean(_) | StackValue::Null => Ok(()),
+        StackValue::Integer(_) | StackValue::Boolean(_) => Ok(()),
+        StackValue::BigInteger(value) => {
+            if value.len() > numeric::MAX_INTEGER_SIZE {
+                Err("map key integer exceeds maximum size".into())
+            } else {
+                Ok(())
+            }
+        }
         StackValue::ByteString(value) => {
             if value.len() > 64 {
                 Err("map key exceeds maximum size".into())
@@ -43,8 +49,15 @@ pub fn validate_map_key_value(key: &StackValue) -> Result<(), String> {
 pub fn primitive_key_equal(left: &StackValue, right: &StackValue) -> bool {
     match (left, right) {
         (StackValue::Integer(left), StackValue::Integer(right)) => left == right,
+        (StackValue::Integer(small), StackValue::BigInteger(big))
+        | (StackValue::BigInteger(big), StackValue::Integer(small)) => {
+            num_bigint::BigInt::from(*small) == num_bigint::BigInt::from_signed_bytes_le(big)
+        }
+        (StackValue::BigInteger(left), StackValue::BigInteger(right)) => {
+            num_bigint::BigInt::from_signed_bytes_le(left)
+                == num_bigint::BigInt::from_signed_bytes_le(right)
+        }
         (StackValue::Boolean(left), StackValue::Boolean(right)) => left == right,
-        (StackValue::Null, StackValue::Null) => true,
         (StackValue::ByteString(left), StackValue::ByteString(right)) => left == right,
         _ => false,
     }
@@ -112,13 +125,18 @@ fn bounded_collection_count(
     Ok(count)
 }
 
-/// Create a zero-filled buffer.
-pub fn new_buffer(size: i64) -> Result<StackValue, String> {
+/// Create a zero-filled buffer, bounding allocation by `max_item_size`.
+pub fn new_buffer_with_limit(size: i64, max_item_size: usize) -> Result<StackValue, String> {
     let size = non_negative_count(size, "NEWBUFFER: negative size")?;
-    if size > MAX_ITEM_SIZE {
-        return Err("buffer size exceeds MaxItemSize (1MB)".into());
+    if size > max_item_size {
+        return Err("buffer size exceeds MaxItemSize".into());
     }
     Ok(StackValue::Buffer(vec![0u8; size]))
+}
+
+/// Create a zero-filled buffer.
+pub fn new_buffer(size: i64) -> Result<StackValue, String> {
+    new_buffer_with_limit(size, MAX_ITEM_SIZE)
 }
 
 /// Create an empty ordered map.
@@ -250,27 +268,28 @@ pub fn size(value: &StackValue) -> Result<i64, String> {
 
 /// Return whether a key exists in a collection-like value.
 pub fn has_key(collection: &StackValue, key: &StackValue) -> Result<bool, String> {
-    has_key_with_limit(collection, key, true)
+    has_key_with_limit(collection, key, Some(MAX_ITEM_SIZE))
 }
 
 /// Pre-Gorgon HASKEY: no `MaxItemSize` bound (Neo PR #543).
 pub fn has_key_pre_gorgon(collection: &StackValue, key: &StackValue) -> Result<bool, String> {
-    has_key_with_limit(collection, key, false)
+    has_key_with_limit(collection, key, None)
 }
 
-fn has_key_with_limit(
+/// Return whether a key exists in a collection-like value, enforcing an optional `MaxItemSize` bound.
+pub fn has_key_with_limit(
     collection: &StackValue,
     key: &StackValue,
-    check_max_item_size: bool,
+    max_item_size: Option<usize>,
 ) -> Result<bool, String> {
     match collection {
         StackValue::Array(items) | StackValue::Struct(items) => {
-            let index = has_key_index(key, check_max_item_size)?;
+            let index = has_key_index(key, max_item_size)?;
             Ok(index < items.len())
         }
         StackValue::Map(pairs) => Ok(map_entry_index(pairs, key)?.is_some()),
         StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
-            let index = has_key_index(key, check_max_item_size)?;
+            let index = has_key_index(key, max_item_size)?;
             Ok(index < bytes.len())
         }
         _ => Err("HASKEY: unsupported types".into()),
@@ -282,12 +301,17 @@ fn has_key_with_limit(
 /// Post-Gorgon C# `JumpTable.HasKey` faults when the index is negative **or**
 /// `index >= engine.Limits.MaxItemSize` — not merely when it is out of range
 /// of the collection. Pre-Gorgon only rejects negative/out-of-range values.
-fn has_key_index(key: &StackValue, check_max_item_size: bool) -> Result<usize, String> {
+fn has_key_index(key: &StackValue, max_item_size: Option<usize>) -> Result<usize, String> {
     let index = collection_index_value(key)?;
     if index < 0 {
         return Err("HASKEY: negative index".into());
     }
-    if check_max_item_size && index >= MAX_ITEM_SIZE as i64 {
+    if i32::try_from(index).is_err() {
+        return Err("HASKEY: index out of range".into());
+    }
+    if let Some(limit) = max_item_size
+        && index as usize >= limit
+    {
         return Err("HASKEY: index exceeds MaxItemSize".into());
     }
     non_negative_index(index).ok_or_else(|| "HASKEY: index out of range".into())
@@ -368,7 +392,7 @@ pub fn clear_items(collection: &mut StackValue) -> Result<(), String> {
     }
 }
 
-/// Pop one item from a collection-like value, returning values to push in order.
+/// Pop one item from an Array or Struct collection.
 pub fn pop_item(value: StackValue) -> Result<Vec<StackValue>, String> {
     match value {
         StackValue::Array(mut items) => items
@@ -379,15 +403,7 @@ pub fn pop_item(value: StackValue) -> Result<Vec<StackValue>, String> {
             .pop()
             .map(|value| vec![value])
             .ok_or_else(|| "POPITEM: struct is empty".into()),
-        StackValue::Map(mut pairs) => pairs
-            .pop()
-            .map(|(key, value)| vec![key, value])
-            .ok_or_else(|| "POPITEM: map is empty".into()),
-        StackValue::Buffer(mut bytes) => bytes
-            .pop()
-            .map(|value| vec![StackValue::Integer(i64::from(value))])
-            .ok_or_else(|| "POPITEM: buffer is empty".into()),
-        _ => Err("POPITEM: not a collection".into()),
+        _ => Err("POPITEM: not an array or struct".into()),
     }
 }
 
@@ -519,5 +535,27 @@ mod tests {
         // The bound is the engine's configured limit, not a constant.
         assert!(new_array(5, 4).is_err());
         assert!(new_array(MAX_STACK_SIZE as i64 + 1, MAX_STACK_SIZE + 1).is_ok());
+    }
+
+    #[test]
+    fn map_keys_reject_null_and_support_big_integers() {
+        assert!(validate_map_key_value(&StackValue::Null).is_err());
+        assert!(validate_map_key_value(&StackValue::BigInteger(vec![0xff; 33])).is_err());
+
+        let mut big = vec![0u8; 10];
+        big[0] = 0x01;
+        big[9] = 0x02;
+        assert!(validate_map_key_value(&StackValue::BigInteger(big.clone())).is_ok());
+
+        let small_encoded = StackValue::BigInteger(vec![42, 0]);
+        assert!(primitive_key_equal(
+            &StackValue::Integer(42),
+            &small_encoded
+        ));
+        assert!(primitive_key_equal(
+            &StackValue::BigInteger(big.clone()),
+            &StackValue::BigInteger(big)
+        ));
+        assert!(!primitive_key_equal(&StackValue::Null, &StackValue::Null));
     }
 }

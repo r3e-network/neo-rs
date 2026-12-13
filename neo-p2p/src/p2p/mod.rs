@@ -29,7 +29,9 @@ pub mod context;
 pub mod error;
 pub mod events;
 pub mod framed;
+/// P2P wire framing decoder and encoder.
 pub mod framed_codec;
+/// Network inventory item types.
 pub mod inventory_type;
 pub mod message_command;
 pub mod message_flags;
@@ -78,7 +80,7 @@ pub use protocol_message::{MessageHeader, NetworkMessage, ProtocolMessage};
 pub use verify_result::VerifyResult;
 
 // Connection
-pub use connection::PeerConnection;
+pub use connection::{PeerConnection, PeerReader, PeerWriter};
 
 // Peer policy
 pub use peer_policy::{

@@ -83,6 +83,21 @@ pub const GET_STORAGE_CONTEXT_PRICE: i64 = 12_200;
 /// The price of `System.Storage.GetReadOnlyContext` since `HF_Huyao`, in
 /// 1e-11 GAS.
 pub const GET_READ_ONLY_CONTEXT_PRICE: i64 = 11_933;
+/// The price of `System.Storage.AsReadOnly` since `HF_Huyao`, in 1e-11 GAS.
+pub const AS_READ_ONLY_PRICE: i64 = 11_233;
+/// The price of `System.Runtime.GetTrigger` since `HF_Huyao`, in 1e-11 GAS.
+pub const GET_TRIGGER_PRICE: i64 = 8_700;
+/// The price of `System.Runtime.GasLeft` since `HF_Huyao`, in 1e-11 GAS.
+pub const GAS_LEFT_PRICE: i64 = 8_900;
+/// The price of `System.Runtime.GetExecutingScriptHash` since `HF_Huyao`, in
+/// 1e-11 GAS.
+pub const CURRENT_SCRIPT_HASH_PRICE: i64 = 9_900;
+/// The price of `System.Runtime.GetCallingScriptHash` since `HF_Huyao`, in
+/// 1e-11 GAS.
+pub const CALLING_SCRIPT_HASH_PRICE: i64 = 9_567;
+/// The price of `System.Runtime.GetEntryScriptHash` since `HF_Huyao`, in 1e-11
+/// GAS.
+pub const ENTRY_SCRIPT_HASH_PRICE: i64 = 9_900;
 /// The price of `System.Storage.Find`, `System.Storage.Local.Find`,
 /// `System.Storage.FindWithStart` and `System.Storage.Local.FindWithStart`
 /// since `HF_Huyao`, in 1e-11 GAS.

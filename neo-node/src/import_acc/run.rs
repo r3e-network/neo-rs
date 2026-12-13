@@ -287,6 +287,9 @@ impl<'a> ImportRun<'a> {
     }
 }
 
+/// Hard upper bound on a single archived block record (64 MiB).
+pub(super) const MAX_IMPORT_BLOCK_SIZE: usize = 64 * 1024 * 1024;
+
 /// Reads and decodes one archive record.
 ///
 /// Returns `None` for a record the local chain already holds, which is how an
@@ -303,8 +306,10 @@ pub(super) fn read_decoded_block(
         .read_exact(&mut size_buf[..])
         .with_context(|| format!("failed to read block size at item {item}"))?;
     let block_size = u32::from_le_bytes(*size_buf) as usize;
-    if block_size == 0 {
-        bail!("encountered zero-sized block payload at item {item}");
+    if block_size == 0 || block_size > MAX_IMPORT_BLOCK_SIZE {
+        bail!(
+            "invalid block payload size {block_size} at item {item} (max {MAX_IMPORT_BLOCK_SIZE})"
+        );
     }
 
     let Some(declared_index) = declared_start.checked_add(item) else {
@@ -335,7 +340,7 @@ pub(super) fn read_decoded_block(
         .with_context(|| format!("failed to read block payload at item {item}"))?;
 
     let mut block_reader = MemoryReader::new(&payload[..block_size]);
-    let mut block = <Block as Serializable>::deserialize(&mut block_reader)
+    let block = <Block as Serializable>::deserialize(&mut block_reader)
         .with_context(|| format!("failed to deserialize block payload at item {item}"))?;
     let block_index = block.index();
 

@@ -308,3 +308,69 @@ async fn an_http2_connection_is_refused() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn body_read_errors_map_to_distinct_http_statuses() {
+    let oversize = Full::new(Bytes::from(vec![b'x'; 65]));
+    let err = read_bounded(oversize, 64).await.unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let pending = http_body_util::StreamBody::new(futures::stream::pending::<
+        std::result::Result<Frame<Bytes>, Infallible>,
+    >());
+    let err = read_bounded_with_timeout(pending, 64, Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::REQUEST_TIMEOUT);
+
+    let err_stream = futures::stream::iter([Err::<Frame<Bytes>, std::io::Error>(
+        std::io::Error::other("broken stream"),
+    )]);
+    let err = read_bounded(http_body_util::StreamBody::new(err_stream), 64)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn strict_json_rejects_duplicate_unknown_and_case_variant_keys() {
+    let gates = healthy_gates();
+    let (url, server) = spawn_upstream(gates.clone(), false, false).await;
+    let gateway = gateway(gates, &url);
+
+    for bad_body in [
+        // Duplicate `method` key (second would bypass allow-list if forwarded raw).
+        br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","method":"submitblock","params":[]}"#
+            .as_slice(),
+        // Case-variant key.
+        br#"{"jsonrpc":"2.0","id":1,"Method":"getblockcount","params":[]}"#.as_slice(),
+        // Unknown extra key.
+        br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","extra":true,"params":[]}"#.as_slice(),
+    ] {
+        let req = Request::builder()
+            .method(hyper::Method::POST)
+            .uri("/")
+            .body(Full::new(Bytes::from_static(bad_body)))
+            .unwrap();
+        let resp = gateway.handle(req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "body must be rejected: {}",
+            String::from_utf8_lossy(bad_body)
+        );
+    }
+
+    // Valid non-canonical whitespace/key ordering succeeds via canonical re-serialization.
+    let valid_noncanonical = Request::builder()
+        .method(hyper::Method::POST)
+        .uri("/")
+        .body(Full::new(Bytes::from_static(
+            b"{\n  \"method\" : \"getblockcount\",\n  \"params\" : [ ],\n  \"id\" : 1,\n  \"jsonrpc\" : \"2.0\"\n}",
+        )))
+        .unwrap();
+    let ok_resp = gateway.handle(valid_noncanonical).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    server.abort();
+}

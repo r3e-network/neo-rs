@@ -76,6 +76,21 @@ impl TaskManagerHandle {
         })
     }
 
+    /// Releases only `peer`'s local block task after peer-local `known_hashes`
+    /// deduplication without cancelling other peers' requests for `block_index`.
+    pub fn inventory_duplicate(
+        &self,
+        peer: ActorRef,
+        hash: UInt256,
+        block_index: u32,
+    ) -> ActorRuntimeResult<()> {
+        self.tell(TaskManagerCommand::InventoryDuplicate {
+            peer,
+            hash,
+            block_index,
+        })
+    }
+
     /// Records that a peer delivered headers.
     pub fn headers(&self, peer: ActorRef) -> ActorRuntimeResult<()> {
         self.tell(TaskManagerCommand::Headers { peer })

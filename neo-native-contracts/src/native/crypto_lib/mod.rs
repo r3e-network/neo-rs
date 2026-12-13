@@ -20,6 +20,7 @@ mod metadata;
 
 /// The CryptoLib native contract exposing hashing primitives (SHA-256, RIPEMD-160,
 /// Murmur32, Keccak-256) plus signature verification and secp256k1 public-key recovery.
+#[derive(Debug)]
 pub struct CryptoLib {
     id: i32,
     hash: UInt160,
@@ -100,7 +101,14 @@ impl CryptoLib {
         // C# VerifyWithECDsa versions: V0 (pre-Cockatrice) and V1 (Cockatrice
         // ..Gorgon) degrade malformed input to `false`; V2 (Gorgon+) throws.
         let reject_with_false = cockatrice_enabled && !gorgon_enabled;
-        let curve_hash = match Self::parse_named_curve_hash(curve_arg) {
+        // C# marshals `NamedCurveHash : byte` before entering VerifyWithECDsa,
+        // throwing OverflowException outside V1's try/catch when out of 0..=255.
+        let curve_byte = BigInt::from_signed_bytes_le(curve_arg)
+            .to_u8()
+            .ok_or_else(|| {
+                Error::invalid_argument("Invalid curve hash for verifyWithECDsa".to_string())
+            })?;
+        let curve_hash = match NamedCurveHash::from_byte(curve_byte) {
             Some(value) => value,
             None if reject_with_false => return Ok(vec![0]),
             None => {
@@ -132,6 +140,13 @@ impl CryptoLib {
         }
 
         let curve = curve_hash.curve();
+        if gorgon_enabled
+            && neo_cryptography::ECPoint::from_bytes_with_curve(curve, public_key).is_err()
+        {
+            return Err(Error::invalid_argument(
+                "Invalid public key for verifyWithECDsa".to_string(),
+            ));
+        }
         let hash_algorithm = if cockatrice_enabled {
             curve_hash.hash_algorithm()
         } else {
@@ -194,7 +209,15 @@ impl CryptoLib {
             Err(_) => return Ok(vec![0]),
         };
 
-        let is_valid = Ed25519Crypto::verify(message, &sig_bytes, &pub_bytes).unwrap_or(false);
+        let is_valid = match Ed25519Crypto::verify(message, &sig_bytes, &pub_bytes) {
+            Ok(valid) => valid,
+            Err(_) if gorgon_enabled => {
+                return Err(Error::invalid_argument(
+                    "Invalid public key for verifyWithEd25519".to_string(),
+                ));
+            }
+            Err(_) => false,
+        };
         Ok(vec![u8::from(is_valid)])
     }
 
@@ -224,12 +247,6 @@ impl CryptoLib {
             Ok(public_key) => Ok(public_key),
             Err(_) => Ok(Vec::new()),
         }
-    }
-
-    fn parse_named_curve_hash(arg: &[u8]) -> Option<NamedCurveHash> {
-        BigInt::from_signed_bytes_le(arg)
-            .to_u8()
-            .and_then(NamedCurveHash::from_byte)
     }
 }
 
@@ -419,5 +436,112 @@ mod tests {
             .expect("G1 identity is valid in every hardfork");
         assert_eq!(result.len(), 1 + 48);
         assert_eq!(&result[1..], &g1_identity[..]);
+    }
+
+    #[test]
+    fn verify_with_ecdsa_rejects_invalid_pubkey_point_in_gorgon() {
+        let lib = CryptoLib::new();
+        let mut off_curve = vec![0xff; 33];
+        off_curve[0] = 0x02;
+        let sig = vec![0x01; 64];
+        let curve = vec![NamedCurveHash::Secp256r1SHA256 as u8];
+
+        let pre_gorgon = lib
+            .verify_with_ecdsa(
+                &engine_with_hardforks(&[Hardfork::HfCockatrice]),
+                &[
+                    b"msg".to_vec(),
+                    off_curve.clone(),
+                    sig.clone(),
+                    curve.clone(),
+                ],
+            )
+            .expect("pre-Gorgon returns false for off-curve key");
+        assert_eq!(pre_gorgon, vec![0]);
+
+        let err = lib
+            .verify_with_ecdsa(
+                &engine_with_hardforks(&[Hardfork::HfCockatrice, Hardfork::HfGorgon]),
+                &[b"msg".to_vec(), off_curve, sig, curve],
+            )
+            .expect_err("Gorgon+ must fault on invalid pubkey encoding");
+        assert!(err.to_string().contains("Invalid public key"));
+    }
+
+    #[test]
+    fn verify_with_ecdsa_faults_on_out_of_u8_curve_hash_in_cockatrice() {
+        let lib = CryptoLib::new();
+        let cockatrice_only = engine_with_hardforks(&[Hardfork::HfCockatrice]);
+        let pk = vec![0x02; 33];
+        let sig = vec![0x01; 64];
+
+        for out_of_range in [
+            BigInt::from(256).to_signed_bytes_le(),
+            BigInt::from(-1).to_signed_bytes_le(),
+        ] {
+            assert!(
+                lib.verify_with_ecdsa(
+                    &cockatrice_only,
+                    &[b"msg".to_vec(), pk.clone(), sig.clone(), out_of_range],
+                )
+                .is_err(),
+                "curveHash outside u8 must fault during parameter marshaling"
+            );
+        }
+
+        // Unknown in-range byte (e.g. 1) still returns false in Cockatrice..Gorgon.
+        let unknown_in_range = lib
+            .verify_with_ecdsa(&cockatrice_only, &[b"msg".to_vec(), pk, sig, vec![1]])
+            .expect("unknown enum byte degrades to false under V1");
+        assert_eq!(unknown_in_range, vec![0]);
+    }
+
+    #[test]
+    fn verify_with_ed25519_matches_csharp_v0_and_v1_semantics() {
+        let lib = CryptoLib::new();
+        let echidna_only = engine_with_hardforks(&[Hardfork::HfEchidna]);
+        let gorgon = engine_with_hardforks(&[Hardfork::HfEchidna, Hardfork::HfGorgon]);
+
+        // Small-order R (C# ed25519-speccheck #2) succeeds under both V0 and V1.
+        let msg = neo_cryptography::Hex::decode(
+            "aebf3f2601a0c8c5d39cc7d8911642f740b78168218da8471772b35f9d35b9ab",
+        )
+        .unwrap();
+        let pk = neo_cryptography::Hex::decode(
+            "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+        )
+        .unwrap();
+        let sig = neo_cryptography::Hex::decode(
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa\
+             8c4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e",
+        )
+        .unwrap();
+        assert_eq!(
+            lib.verify_with_ed25519(&echidna_only, &[msg.clone(), pk.clone(), sig.clone()])
+                .unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            lib.verify_with_ed25519(&gorgon, &[msg, pk, sig]).unwrap(),
+            vec![1]
+        );
+
+        // Small-order public key: V0 returns false, V1 faults.
+        let small_pk = neo_cryptography::Hex::decode(
+            "d65a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )
+        .unwrap();
+        assert_eq!(
+            lib.verify_with_ed25519(
+                &echidna_only,
+                &[b"msg".to_vec(), small_pk.clone(), vec![0u8; 64]],
+            )
+            .unwrap(),
+            vec![0]
+        );
+        assert!(
+            lib.verify_with_ed25519(&gorgon, &[b"msg".to_vec(), small_pk, vec![0u8; 64]])
+                .is_err()
+        );
     }
 }

@@ -2,9 +2,10 @@
 
 pub mod stack_item_json;
 
-use neo_cryptography::Base64;
 use neo_codec::{BinaryWriter, IoResult, Serializable};
+use neo_cryptography::Base64;
 
+/// Serializes a Neo wire-format value into its binary byte representation.
 pub fn serializable_to_bytes<T>(value: &T) -> IoResult<Vec<u8>>
 where
     T: Serializable,
@@ -14,6 +15,7 @@ where
     Ok(writer.into_bytes())
 }
 
+/// Serializes a Neo wire-format value to bytes and encodes it as Base64.
 pub fn serializable_to_base64<T>(value: &T) -> IoResult<String>
 where
     T: Serializable,

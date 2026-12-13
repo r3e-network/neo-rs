@@ -136,7 +136,21 @@ pub fn admit_transaction(
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
-    let verdict = admit_transaction_unobserved(pool, transaction, chain, settings);
+    let verdict = admit_transaction_inner(pool, transaction, chain, settings, false);
+    pool.observe_admission(transaction, verdict);
+    verdict
+}
+
+/// Admits a transaction that already passed state-independent verification in
+/// [`crate::TransactionRouter`], reporting the verdict to the admission observer.
+#[must_use]
+pub fn admit_preverified_transaction(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+) -> VerifyResult {
+    let verdict = admit_transaction_inner(pool, transaction, chain, settings, true);
     pool.observe_admission(transaction, verdict);
     verdict
 }
@@ -159,6 +173,27 @@ pub fn admit_transaction_unobserved(
     transaction: &Transaction,
     chain: &dyn AdmissionChainPort,
     settings: &ProtocolSettings,
+) -> VerifyResult {
+    admit_transaction_inner(pool, transaction, chain, settings, false)
+}
+
+/// Unobserved counterpart of [`admit_preverified_transaction`].
+#[must_use]
+pub fn admit_preverified_transaction_unobserved(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+) -> VerifyResult {
+    admit_transaction_inner(pool, transaction, chain, settings, true)
+}
+
+fn admit_transaction_inner(
+    pool: &mut MemoryPool,
+    transaction: &Transaction,
+    chain: &dyn AdmissionChainPort,
+    settings: &ProtocolSettings,
+    preverified: bool,
 ) -> VerifyResult {
     let hash = match transaction.try_hash() {
         Ok(hash) => hash,
@@ -229,7 +264,11 @@ pub fn admit_transaction_unobserved(
         }
     }
 
-    pool.try_add(transaction.clone(), chain.snapshot(), settings)
+    if preverified {
+        pool.try_add_preverified(transaction.clone(), chain.snapshot(), settings)
+    } else {
+        pool.try_add(transaction.clone(), chain.snapshot(), settings)
+    }
 }
 
 #[cfg(test)]

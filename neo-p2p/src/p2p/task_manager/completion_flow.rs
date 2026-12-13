@@ -50,11 +50,29 @@ impl TaskManager {
         block: Option<Block>,
         block_index: Option<u32>,
     ) {
-        if hash != HEADER_TASK_HASH {
-            self.record_known_hash(hash);
-        }
-        self.remove_available_task_from_all(&hash);
+        self.complete_inventory_inner(actor, hash, block, block_index, true);
+    }
 
+    /// Releases only the completing session's task for `block_index` after
+    /// peer-local `known_hashes` deduplication without cancelling other peers'
+    /// requests for the height.
+    pub(super) fn complete_inventory_duplicate(
+        &mut self,
+        actor: &ActorRef,
+        hash: UInt256,
+        block_index: u32,
+    ) {
+        self.complete_inventory_inner(actor, hash, None, Some(block_index), false);
+    }
+
+    fn complete_inventory_inner(
+        &mut self,
+        actor: &ActorRef,
+        hash: UInt256,
+        block: Option<Block>,
+        block_index: Option<u32>,
+        allow_empty_block_supply: bool,
+    ) {
         let path = actor.path().to_string();
         let index = block.as_ref().map(Block::index).or(block_index);
 
@@ -64,6 +82,7 @@ impl TaskManager {
             hash = %hash,
             block_index = ?block_index,
             has_block = block.is_some(),
+            allow_empty_block_supply,
             "inventory completed"
         );
 
@@ -74,6 +93,38 @@ impl TaskManager {
 
         let actor_ref = entry.actor.clone();
 
+        let authorized = if let Some(payload) = block.as_ref() {
+            let payload_index = payload.index();
+            entry.session.was_height_requested(payload_index)
+                || entry.session.inv_tasks.contains_key(&hash)
+        } else if let Some(idx) = block_index {
+            hash == HEADER_TASK_HASH
+                || entry.session.inv_tasks.contains_key(&hash)
+                || entry.session.was_height_requested(idx)
+        } else {
+            hash == HEADER_TASK_HASH || entry.session.inv_tasks.contains_key(&hash)
+        };
+        if !authorized {
+            trace!(
+                target: "neo",
+                actor = %actor_ref.path(),
+                block_index = ?index,
+                hash = %hash,
+                "dropping unsolicited inventory completion"
+            );
+            self.sessions.insert(path, entry);
+            return;
+        }
+
+        if hash != HEADER_TASK_HASH {
+            self.record_known_hash(hash);
+        }
+        if allow_empty_block_supply {
+            self.remove_available_task_from_all(&hash);
+        } else {
+            entry.session.available_tasks.remove(&hash);
+        }
+
         // Any copy the peer sends proves that it has taken its last block
         // request out of its mailbox, so the next one may be sent.
         match (&block, block_index) {
@@ -82,35 +133,10 @@ impl TaskManager {
             (None, None) => {}
         }
 
-        if let Some(payload) = block.as_ref() {
-            let payload_index = payload.index();
-            let requested_here = entry.session.index_tasks.contains_key(&payload_index)
-                || entry.session.inv_tasks.contains_key(&hash)
-                || entry.session.received_block.contains_key(&payload_index);
-            // A copy of a height that another session still waits for is a
-            // late answer of a request this session no longer tracks, not an
-            // unsolicited payload: keep it, the request it answers is FIFO on
-            // the peer and may never arrive.
-            if !requested_here && !self.global_index_tasks.is_tracked(&payload_index) {
-                // Never retain unsolicited blocks: they are the cheapest way
-                // for a peer to pin memory before validation. Nothing is
-                // released, so no pending request is cancelled by a drop.
-                trace!(
-                    target: "neo",
-                    actor = %actor_ref.path(),
-                    block_index = payload_index,
-                    hash = %hash,
-                    "dropping unsolicited block payload"
-                );
-                self.sessions.insert(path.clone(), entry);
-                return;
-            }
-        }
-
         // The completing session's own entries end here. The entries of the
         // other sessions are released below, and only when this completion
         // actually supplies the height.
-        entry.session.complete_inv_task(&hash);
+        let completed_inv = entry.session.complete_inv_task(&hash);
 
         if let Some(requested_at) =
             index.and_then(|index| entry.session.complete_index_task_at(index))
@@ -120,10 +146,14 @@ impl TaskManager {
             self.tick.latency_count += 1;
             self.tick.latency_max = self.tick.latency_max.max(latency);
         }
+        if let Some(index) = index {
+            entry.session.clear_timed_out_height(index);
+        }
 
         // Whether this completion supplies the height: a block that is kept
-        // here, or a payload dropped upstream because another copy was taken.
-        let mut supplied = block.is_none();
+        // here, or an empty-block completion authorized to release the height
+        // globally (persisted block or non-block inventory).
+        let mut supplied = allow_empty_block_supply && block.is_none();
         let mut should_request = true;
         let mut disconnect = None;
 
@@ -132,8 +162,8 @@ impl TaskManager {
             // persistence may lag behind block download by many blocks.
             let index = block_payload.index();
             match validate_incoming_block(block_payload, entry.session.received_block.get(&index)) {
-                IncomingBlockOutcome::Store { index, block } => {
-                    if entry.session.store_received_block(index, block) {
+                IncomingBlockOutcome::Store { index, hash } => {
+                    if entry.session.store_received_block(index, hash) {
                         supplied = true;
                     } else {
                         // The index task is already complete. Requesting the
@@ -154,7 +184,6 @@ impl TaskManager {
                     index,
                     reason,
                     hash_error,
-                    remove_cached,
                 } => {
                     if let Some(error) = hash_error {
                         match reason {
@@ -167,20 +196,8 @@ impl TaskManager {
                                     "disconnecting peer after receiving block with unhashable header"
                                 );
                             }
-                            IncomingBlockDisconnect::InvalidCachedHash => {
-                                warn!(
-                                    target: "neo",
-                                    actor = %actor_ref.path(),
-                                    block_index = index,
-                                    %error,
-                                    "discarding cached received block with unhashable header"
-                                );
-                            }
                             IncomingBlockDisconnect::ConflictingBlock => {}
                         }
-                    }
-                    if remove_cached {
-                        entry.session.discard_received_block(index);
                     }
                     disconnect = Some((reason.reason().to_string(), reason.fault()));
                 }
@@ -211,6 +228,8 @@ impl TaskManager {
                     other.session.note_height_supplied(index);
                 }
             }
+        } else if completed_inv {
+            self.decrement_inv_task(&hash);
         }
         // Otherwise the copies the other sessions still wait for are the only
         // way to get the height: a payload dropped here cancels none of them.
@@ -295,17 +314,6 @@ impl TaskManager {
                         // committed at this height.
                         to_disconnect.push((entry.actor.clone(), Some(PeerFault::InvalidBlock)));
                     }
-                    PersistedBlockMatch::Unhashable(error) => {
-                        warn!(
-                            target: "neo",
-                            actor = %entry.actor.path(),
-                            block_index = index,
-                            %error,
-                            "disconnecting peer after cached block hash failed during persistence match"
-                        );
-                        // Our own copy could not be hashed: not the peer's fault.
-                        to_disconnect.push((entry.actor.clone(), None));
-                    }
                 }
             }
             if sequential {
@@ -314,8 +322,10 @@ impl TaskManager {
                 // their schedule; the timer round and the other completion
                 // paths give them one whenever their state changes.
                 released |= entry.session.index_tasks.remove(&index).is_some();
+                entry.session.note_height_supplied(index);
             } else {
                 entry.session.index_tasks.retain(|&idx, _| idx > index);
+                entry.session.prune_unanswered_up_to(index);
             }
             if released || !sequential {
                 to_request.push(path.clone());

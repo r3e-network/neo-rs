@@ -20,7 +20,7 @@ use super::enums::{
 /// is not running in this build, which the exposition reports as zero with the
 /// matching `*_enabled` gauge at zero instead of omitting the family.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AccelerationSnapshot {
+pub(crate) struct AccelerationSnapshot {
     /// Fast-path counters already classified by the execution strategy.
     pub fast_path: FastPathStatsSnapshot,
     /// Speculative parallel transaction scheduler counters.
@@ -48,7 +48,7 @@ impl AccelerationSnapshot {
     ///
     /// This is a pure mapping: it reads the given snapshots and performs no
     /// evaluation, caching, or persistence work.
-    pub fn capture(
+    pub(crate) fn capture(
         fast_path: FastPathStatsSnapshot,
         parallel: ParallelExecutionSnapshot,
         execution_mode: ExecutionMode,
@@ -87,17 +87,17 @@ impl AccelerationSnapshot {
     }
 
     /// Reads one MPT stage from the snapshot.
-    pub fn mpt_stage_seconds(&self, stage: MptStage) -> f64 {
+    pub(crate) fn mpt_stage_seconds(&self, stage: MptStage) -> f64 {
         self.mpt_seconds[stage.index()]
     }
 
     /// Reads one native hook phase's seconds across all blocks.
-    pub fn native_hook_seconds(&self, phase: NativeHookPhase) -> f64 {
+    pub(crate) fn native_hook_seconds(&self, phase: NativeHookPhase) -> f64 {
         self.native_hook_seconds[phase.index()]
     }
 
     /// Reads the empty-block subset of one native hook phase.
-    pub fn native_hook_empty_block_seconds(&self, phase: NativeHookPhase) -> f64 {
+    pub(crate) fn native_hook_empty_block_seconds(&self, phase: NativeHookPhase) -> f64 {
         self.native_hook_empty_block_seconds[phase.index()]
     }
 
@@ -137,11 +137,11 @@ static ACCELERATION: LazyLock<RwLock<AccelerationSnapshot>> =
     LazyLock::new(|| RwLock::new(AccelerationSnapshot::default()));
 
 /// Replaces the exported acceleration snapshot.
-pub fn update_acceleration_metrics(snapshot: AccelerationSnapshot) {
+pub(crate) fn update_acceleration_metrics(snapshot: AccelerationSnapshot) {
     *ACCELERATION.write() = snapshot;
 }
 
 /// Returns the currently exported acceleration snapshot.
-pub fn acceleration_snapshot() -> AccelerationSnapshot {
+pub(super) fn acceleration_snapshot() -> AccelerationSnapshot {
     *ACCELERATION.read()
 }

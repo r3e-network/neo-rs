@@ -5,7 +5,7 @@ use super::*;
 impl NeoSystem {
     /// Persists a block through the configured execution and commit pipeline.
     pub fn persist_block(&self, block: Block) -> Result<(), String> {
-        self.persist_block_internal(block, true, self.execution_mode())
+        self.persist_block_internal(block, true, self.execution_mode(), false)
             .map(|_| ())
     }
 
@@ -15,7 +15,7 @@ impl NeoSystem {
         block: Block,
         execution_mode: ExecutionMode,
     ) -> Result<(), String> {
-        self.persist_block_internal(block, true, execution_mode)
+        self.persist_block_internal(block, true, execution_mode, false)
             .map(|_| ())
     }
 
@@ -24,7 +24,7 @@ impl NeoSystem {
         &self,
         block: Block,
     ) -> Result<Vec<ApplicationExecuted>, String> {
-        self.persist_block_internal(block, true, self.execution_mode())
+        self.persist_block_internal(block, true, self.execution_mode(), true)
     }
 
     /// Persists with receipts and an explicitly selected execution engine.
@@ -33,7 +33,7 @@ impl NeoSystem {
         block: Block,
         execution_mode: ExecutionMode,
     ) -> Result<Vec<ApplicationExecuted>, String> {
-        self.persist_block_internal(block, true, execution_mode)
+        self.persist_block_internal(block, true, execution_mode, true)
     }
 
     /// Verifies a block taken from an offline source (an `.acc` archive, a NeoFS
@@ -99,7 +99,7 @@ impl NeoSystem {
         block: neo_protocol::payloads::Block,
         execution_mode: ExecutionMode,
     ) -> CoreResult<Vec<ApplicationExecuted>> {
-        self.persist_block_internal(Block::from(&block), false, execution_mode)
+        self.persist_block_internal(Block::from(&block), false, execution_mode, true)
             .map_err(CoreError::system)
     }
 
@@ -161,6 +161,7 @@ impl NeoSystem {
                     false,
                     execution_mode,
                     &store,
+                    true,
                 )?);
             }
             store.finish_empty_block_batch()?;
@@ -177,6 +178,7 @@ impl NeoSystem {
         block: Block,
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
+        capture_receipts: bool,
     ) -> Result<Vec<ApplicationExecuted>, String> {
         self.ensure_persistence_live()?;
         let commit_profiler = self
@@ -185,7 +187,13 @@ impl NeoSystem {
             .load(Ordering::Relaxed)
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let store = SystemSnapshotStore::new(self.store(), commit_profiler);
-        self.persist_block_with_store(block, update_runtime_cache, execution_mode, &store)
+        self.persist_block_with_store(
+            block,
+            update_runtime_cache,
+            execution_mode,
+            &store,
+            capture_receipts,
+        )
     }
 
     fn persist_block_with_store(
@@ -194,11 +202,12 @@ impl NeoSystem {
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
         store: &SystemSnapshotStore,
+        capture_receipts: bool,
     ) -> Result<Vec<ApplicationExecuted>, String> {
         let context = self.context();
         let recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
         let engines = SystemEngineFactory {
-            settings: self.settings().clone(),
+            settings: context.settings(),
             native_services: self.native_services.clone(),
             native_method_cache: self.native_method_cache_handle(),
             recorder: Arc::clone(&recorder),
@@ -217,6 +226,12 @@ impl NeoSystem {
             fast_sync: context.is_fast_sync_mode(),
             update_runtime_cache,
         };
+        let needs_executed = capture_receipts
+            || recorder.has_event_subscribers()
+            || participants.iter().any(|p| {
+                (!options.fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
+            });
+        recorder.set_materialize_executed(needs_executed);
 
         let profiler = self
             .execution_stats
@@ -252,7 +267,11 @@ impl NeoSystem {
             }
             error.to_string()
         })?;
-        Ok(recorder.snapshot())
+        Ok(if capture_receipts {
+            recorder.take_executions()
+        } else {
+            Vec::new()
+        })
     }
 
     fn commit_participants(
@@ -271,13 +290,14 @@ impl NeoSystem {
 
         for handler in committing {
             let run_during_fast_sync = handler.run_during_fast_sync();
+            let needs_execution_receipts = handler.needs_execution_receipts();
             let system_for_commit = Arc::clone(&system);
             let system_for_rollback = Arc::clone(&system);
             let rollback_handler = Arc::clone(&handler);
             let recorder_for_commit = Arc::clone(&recorder);
             let participant = HandlerParticipantBridge::new(
                 move |stage| {
-                    let executed = recorder_for_commit.snapshot();
+                    let executed = recorder_for_commit.snapshot_shared();
                     handler
                         .try_blockchain_committing_handler(
                             system_for_commit.as_ref(),
@@ -303,7 +323,8 @@ impl NeoSystem {
                     );
                 }
             })
-            .with_fast_sync(run_during_fast_sync);
+            .with_fast_sync(run_during_fast_sync)
+            .with_needs_execution_receipts(needs_execution_receipts);
             participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
         }
 
@@ -314,7 +335,8 @@ impl NeoSystem {
                 move |commit| {
                     handler.blockchain_committed_handler(system_for_commit.as_ref(), commit.block);
                 },
-            );
+            )
+            .with_needs_execution_receipts(false);
             participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
         }
 

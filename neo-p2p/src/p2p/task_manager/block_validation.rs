@@ -3,22 +3,17 @@ use crate::p2p::error::HashComputationError;
 use crate::p2p::payloads::block::Block;
 use neo_primitives::UInt256;
 
-// `Store` carries the whole block while the other variants are cheap
-// outcomes; the enum is constructed once per incoming block, so boxing the
-// payload would add allocation/indirection for no benefit. Lint consciously
-// suppressed.
 #[derive(Debug, Clone)]
 pub(super) enum IncomingBlockOutcome {
     Store {
         index: u32,
-        block: Block,
+        hash: UInt256,
     },
     KeepExisting,
     Disconnect {
         index: u32,
         reason: IncomingBlockDisconnect,
         hash_error: Option<HashComputationError>,
-        remove_cached: bool,
     },
 }
 
@@ -26,7 +21,6 @@ pub(super) enum IncomingBlockOutcome {
 pub(super) enum IncomingBlockDisconnect {
     InvalidIncomingHash,
     ConflictingBlock,
-    InvalidCachedHash,
 }
 
 impl IncomingBlockDisconnect {
@@ -34,7 +28,6 @@ impl IncomingBlockDisconnect {
         match self {
             Self::InvalidIncomingHash => "invalid block hash",
             Self::ConflictingBlock => "conflicting block received",
-            Self::InvalidCachedHash => "invalid cached block hash",
         }
     }
 
@@ -46,21 +39,19 @@ impl IncomingBlockDisconnect {
             // with another copy of the same height.
             Self::ConflictingBlock => Some(PeerFault::InvalidBlock),
             Self::InvalidIncomingHash => Some(PeerFault::InvalidMessage),
-            Self::InvalidCachedHash => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PersistedBlockMatch {
     Matches,
     Mismatch,
-    Unhashable(HashComputationError),
 }
 
 pub(super) fn validate_incoming_block(
-    mut block: Block,
-    existing: Option<&Block>,
+    block: Block,
+    existing_hash: Option<&UInt256>,
 ) -> IncomingBlockOutcome {
     let index = block.index();
     let incoming_hash = match block.try_hash() {
@@ -70,53 +61,40 @@ pub(super) fn validate_incoming_block(
                 index,
                 reason: IncomingBlockDisconnect::InvalidIncomingHash,
                 hash_error: Some(error.into()),
-                remove_cached: false,
             };
         }
     };
 
-    let Some(existing) = existing else {
-        return IncomingBlockOutcome::Store { index, block };
+    let Some(&existing_hash) = existing_hash else {
+        return IncomingBlockOutcome::Store {
+            index,
+            hash: incoming_hash,
+        };
     };
 
-    // Clone required: `existing` is `&Block` (shared reference), but
-    // `try_hash` requires `&mut self`. Changing the parameter to
-    // `Option<&mut Block>` would ripple through all callers; a targeted
-    // clone here is the least-invasive safe approach.
-    let mut existing = existing.clone();
-    match existing.try_hash() {
-        Ok(existing_hash) if existing_hash == incoming_hash => IncomingBlockOutcome::KeepExisting,
-        Ok(_) => IncomingBlockOutcome::Disconnect {
+    if existing_hash == incoming_hash {
+        IncomingBlockOutcome::KeepExisting
+    } else {
+        IncomingBlockOutcome::Disconnect {
             index,
             reason: IncomingBlockDisconnect::ConflictingBlock,
             hash_error: None,
-            remove_cached: false,
-        },
-        Err(error) => IncomingBlockOutcome::Disconnect {
-            index,
-            reason: IncomingBlockDisconnect::InvalidCachedHash,
-            hash_error: Some(error.into()),
-            remove_cached: true,
-        },
+        }
     }
 }
 
 pub(super) fn persisted_block_hash(block: &Block) -> Result<UInt256, HashComputationError> {
-    // Clone required: `try_hash` requires `&mut self` but callers hold `&Block`.
-    // Changing to `&mut Block` would require all call sites to hold a mutable
-    // reference, which is not always convenient at the call site.
-    let mut block = block.clone();
-    block.try_hash().map_err(HashComputationError::from)
+    block.computed_hash().map_err(HashComputationError::from)
 }
 
 pub(super) fn match_persisted_block(
-    mut stored: Block,
+    stored_hash: UInt256,
     persisted_hash: &UInt256,
 ) -> PersistedBlockMatch {
-    match stored.try_hash() {
-        Ok(stored_hash) if stored_hash == *persisted_hash => PersistedBlockMatch::Matches,
-        Ok(_) => PersistedBlockMatch::Mismatch,
-        Err(error) => PersistedBlockMatch::Unhashable(error.into()),
+    if stored_hash == *persisted_hash {
+        PersistedBlockMatch::Matches
+    } else {
+        PersistedBlockMatch::Mismatch
     }
 }
 
@@ -128,21 +106,22 @@ mod tests {
     #[test]
     fn incoming_block_without_cached_copy_is_stored() {
         let block = block_with_index_and_nonce(7, 1);
+        let expected_hash = block_hash(&block);
 
         let outcome = validate_incoming_block(block, None);
 
         assert!(matches!(
             outcome,
-            IncomingBlockOutcome::Store { index: 7, .. }
+            IncomingBlockOutcome::Store { index: 7, hash } if hash == expected_hash
         ));
     }
 
     #[test]
     fn incoming_block_matching_cached_copy_is_kept() {
         let block = block_with_index_and_nonce(7, 1);
-        let cached = block.clone();
+        let cached_hash = block_hash(&block);
 
-        let outcome = validate_incoming_block(block, Some(&cached));
+        let outcome = validate_incoming_block(block, Some(&cached_hash));
 
         assert!(matches!(outcome, IncomingBlockOutcome::KeepExisting));
     }
@@ -150,9 +129,9 @@ mod tests {
     #[test]
     fn incoming_block_conflicting_with_cached_copy_disconnects() {
         let block = block_with_index_and_nonce(7, 1);
-        let cached = block_with_index_and_nonce(7, 2);
+        let cached_hash = block_hash(&block_with_index_and_nonce(7, 2));
 
-        let outcome = validate_incoming_block(block, Some(&cached));
+        let outcome = validate_incoming_block(block, Some(&cached_hash));
 
         assert!(matches!(
             outcome,
@@ -160,7 +139,6 @@ mod tests {
                 index: 7,
                 reason: IncomingBlockDisconnect::ConflictingBlock,
                 hash_error: None,
-                remove_cached: false
             }
         ));
     }
@@ -172,11 +150,11 @@ mod tests {
         let conflicting_hash = block_hash(&block_with_index_and_nonce(7, 2));
 
         assert_eq!(
-            match_persisted_block(block.clone(), &hash),
+            match_persisted_block(hash, &hash),
             PersistedBlockMatch::Matches
         );
         assert_eq!(
-            match_persisted_block(block, &conflicting_hash),
+            match_persisted_block(hash, &conflicting_hash),
             PersistedBlockMatch::Mismatch
         );
     }
@@ -191,6 +169,5 @@ mod tests {
             IncomingBlockDisconnect::InvalidIncomingHash.fault(),
             Some(PeerFault::InvalidMessage)
         );
-        assert_eq!(IncomingBlockDisconnect::InvalidCachedHash.fault(), None);
     }
 }

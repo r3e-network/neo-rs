@@ -23,7 +23,7 @@ mod handlers;
 #[cfg(test)]
 mod tests;
 
-pub use cors::BasicAuth;
+pub(crate) use cors::BasicAuth;
 use cors::{CorsConfig, apply_cors};
 pub(crate) use gate::HttpGate;
 use handlers::handle_post_request;
@@ -54,7 +54,7 @@ struct RpcQueryParams {
     params: Option<String>,
 }
 
-pub fn build_rpc_routes(
+pub(crate) fn build_rpc_routes(
     handle: Weak<RwLock<RpcServer>>,
     disabled: Arc<HashSet<String>>,
     auth: Arc<Option<BasicAuth>>,
@@ -117,7 +117,7 @@ pub fn build_rpc_routes(
     post_route.or(get_route).unify().or(options_route).unify()
 }
 
-pub fn build_ws_route(
+pub(crate) fn build_ws_route(
     event_tx: tokio::sync::broadcast::Sender<super::ws::WsEvent>,
     subscription_mgr: std::sync::Arc<super::ws::SubscriptionManager>,
     auth: Arc<Option<BasicAuth>>,

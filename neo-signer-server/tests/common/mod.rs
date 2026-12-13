@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-pub mod client;
+pub(crate) mod client;
 
 use neo_signer_server::{
     FaultPolicy, SignerServerConfig, TlsPaths,
@@ -21,7 +21,7 @@ use tempfile::TempDir;
 
 /// Self-signed PKI for one test run: one CA, one server certificate, one
 /// node-client certificate.
-pub struct Pki {
+pub(crate) struct Pki {
     pub ca_cert_pem: Vec<u8>,
     pub server_cert_pem: Vec<u8>,
     pub server_key_pem: Vec<u8>,
@@ -31,7 +31,7 @@ pub struct Pki {
 
 /// Generates a fresh CA + server (SAN: 127.0.0.1, localhost) + client
 /// certificate chain with rcgen.
-pub fn generate_pki() -> Pki {
+pub(crate) fn generate_pki() -> Pki {
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair,
         PKCS_ECDSA_P256_SHA256, SanType,
@@ -92,7 +92,7 @@ pub fn generate_pki() -> Pki {
 }
 
 /// A running signer server plus everything a test client needs to reach it.
-pub struct Harness {
+pub(crate) struct Harness {
     pub server: neo_signer_server::SignerServerHandle,
     pub endpoint: reqwest::Url,
     pub pki: Pki,
@@ -105,7 +105,7 @@ pub struct Harness {
 }
 
 /// Locations of the neo-tee sealed state inside a temp directory.
-pub fn sealed_paths(files: &TempDir) -> (PathBuf, PathBuf) {
+pub(crate) fn sealed_paths(files: &TempDir) -> (PathBuf, PathBuf) {
     (
         files.path().join("sealed-data"),
         files.path().join("sealed-key.json"),
@@ -114,7 +114,7 @@ pub fn sealed_paths(files: &TempDir) -> (PathBuf, PathBuf) {
 
 /// Starts a signer server with a fresh PKI and fresh sealed state, applying
 /// the given fault-injection policy.
-pub async fn start_signer(faults: FaultPolicy) -> Harness {
+pub(crate) async fn start_signer(faults: FaultPolicy) -> Harness {
     let files = TempDir::new().expect("tempdir for server files");
     let (sealed_data_dir, sealed_key_path) = sealed_paths(&files);
     start_signer_with(faults, files, sealed_data_dir, sealed_key_path).await
@@ -122,7 +122,7 @@ pub async fn start_signer(faults: FaultPolicy) -> Harness {
 
 /// Starts a signer server reusing externally managed sealed-state locations
 /// (used by the restart test).
-pub async fn start_signer_with(
+pub(crate) async fn start_signer_with(
     faults: FaultPolicy,
     files: TempDir,
     sealed_data_dir: PathBuf,
@@ -174,7 +174,7 @@ pub async fn start_signer_with(
 
 /// Default client expectations matching the neo-tee simulation enclave
 /// measurements used by the server's attestation reports.
-pub fn client_policy(harness: &Harness) -> client::ClientPolicy {
+pub(crate) fn client_policy(harness: &Harness) -> client::ClientPolicy {
     client::ClientPolicy {
         service_identity: harness.service_identity.clone(),
         policy_version: harness.policy_version.clone(),

@@ -22,17 +22,21 @@ impl ApplicationEngine {
         self.verify_signature(&message_bytes, &public_key, &signature)
     }
     /// Verifies multiple signatures (m-of-n multisig)
-    /// Stack order: pubkeys on top, signatures below
-    /// Each can be either an Array of byte arrays, or an integer count followed by that many byte arrays
+    /// Pop order matching C# `ApplicationEngine.CheckMultisig(byte[][] pubkeys, byte[][] signatures)`:
+    /// pubkeys on top, signatures below.
     pub fn crypto_check_multisig(&mut self) -> Result<bool, String> {
-        // Pop public keys first (top of stack)
+        // Pop public keys first (top of stack), then signatures below.
         let public_keys = self.pop_sig_elements()?;
+        let signatures = self.pop_sig_elements()?;
         let n = public_keys.len();
-        if n == 0 || n > 1024 {
+        let m = signatures.len();
+        if n == 0 {
             return Err("Invalid public key count".to_string());
         }
-        // C# v3.11.2: per-signature Huyao price (1e-11 GAS); the legacy charge
-        // applies before HF_Huyao.
+        if m == 0 || m > n {
+            return Err("Invalid signature count".to_string());
+        }
+        // C# v3.11.2 charges fees after validating `n > 0` and `0 < m <= n`.
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let femto = CHECK_SIG_PRICE_SINCE_HUYAO
                 .checked_mul(n as i64)
@@ -44,35 +48,19 @@ impl ApplicationEngine {
             self.add_cpu_fee(CHECK_SIG_PRICE.saturating_mul(n as i64))
                 .map_err(|e| e.to_string())?;
         }
-        // Pop signatures second
-        let signatures = self.pop_sig_elements()?;
-        let m = signatures.len();
-        if m == 0 || m > n {
-            return Err("Invalid signature count".to_string());
-        }
         let message_bytes = self.get_sign_data()?;
-        let mut verified = 0;
-        let mut key_index = 0;
-        for signature in &signatures {
-            while key_index < public_keys.len() {
-                match self.verify_signature(&message_bytes, &public_keys[key_index], signature) {
-                    Ok(true) => {
-                        verified += 1;
-                        key_index += 1;
-                        break;
-                    }
-                    Ok(false) => {
-                        key_index += 1;
-                    }
-                    Err(err) => return Err(err),
-                }
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            if self.verify_signature(&message_bytes, &public_keys[j], &signatures[i])? {
+                i += 1;
             }
-            // Early exit if remaining signatures exceed remaining keys
-            if m - verified > n - key_index {
+            j += 1;
+            if m - i > n - j {
                 return Ok(false);
             }
         }
-        Ok(verified >= m)
+        Ok(true)
     }
     fn get_sign_data(&self) -> Result<Vec<u8>, String> {
         let container = self
@@ -85,15 +73,28 @@ impl ApplicationEngine {
         sign_data.extend_from_slice(&hash.as_bytes());
         Ok(sign_data)
     }
-    /// Pop signature elements from stack - handles both Array format and N+items format
+    /// Pop signature elements from stack - handles Array/Struct and N+items format
     fn pop_sig_elements(&mut self) -> Result<Vec<Vec<u8>>, String> {
         let item = self.pop()?;
         match &item {
             StackItem::Array(arr) => {
-                // Array format: extract all byte arrays
                 let items = arr.items();
                 let mut result = Vec::with_capacity(items.len());
                 for item in items {
+                    if item.is_null() {
+                        return Err("The element can't be null.".to_string());
+                    }
+                    result.push(item.as_bytes().map_err(|e| e.to_string())?);
+                }
+                Ok(result)
+            }
+            StackItem::Struct(structure) => {
+                let items = structure.items();
+                let mut result = Vec::with_capacity(items.len());
+                for item in items {
+                    if item.is_null() {
+                        return Err("The element can't be null.".to_string());
+                    }
                     result.push(item.as_bytes().map_err(|e| e.to_string())?);
                 }
                 Ok(result)
@@ -106,7 +107,13 @@ impl ApplicationEngine {
                     .try_into()
                     .map_err(|_| "Count out of range")?;
                 let count: usize = count;
-                if count == 0 || count > 1024 {
+                let available = self
+                    .vm_engine
+                    .engine()
+                    .current_context()
+                    .map_or(0, |ctx| ctx.evaluation_stack().len());
+                let max_stack_size = self.vm_engine.engine().limits().max_stack_size as usize;
+                if count == 0 || count > available || count > max_stack_size {
                     return Err("Invalid element count".to_string());
                 }
                 let mut result = Vec::with_capacity(count);
@@ -116,6 +123,13 @@ impl ApplicationEngine {
                 Ok(result)
             }
         }
+    }
+    fn decode_secp256r1_uncompressed(public_key: &[u8]) -> Result<[u8; 65], String> {
+        if public_key.len() != 33 && public_key.len() != 65 {
+            return Err("Invalid public key length".to_string());
+        }
+        Secp256r1Crypto::decompress_uncompressed(public_key)
+            .map_err(|_| "Invalid public key".to_string())
     }
     /// SHA256 hash
     pub fn crypto_sha256(&mut self) -> Result<(), String> {
@@ -137,16 +151,17 @@ impl ApplicationEngine {
         public_key: &[u8],
         signature: &[u8],
     ) -> Result<bool, String> {
+        let uncompressed = Self::decode_secp256r1_uncompressed(public_key)?;
         if signature.len() != 64 {
+            if self.is_hardfork_enabled(Hardfork::HfGorgon) {
+                return Err("Signature size should be 64 bytes.".to_string());
+            }
             return Ok(false);
         }
         let signature: &[u8; 64] = signature
             .try_into()
             .expect("signature length checked before conversion");
-        if public_key.len() != 33 && public_key.len() != 65 {
-            return Err("Invalid public key length".to_string());
-        }
-        match Secp256r1Crypto::verify(message, signature, public_key) {
+        match Secp256r1Crypto::verify_uncompressed(message, signature, &uncompressed) {
             Ok(verified) => Ok(verified),
             Err(CryptoError::InvalidSignature { .. }) => Ok(false),
             Err(CryptoError::InvalidKey { .. } | CryptoError::InvalidPoint { .. }) => {

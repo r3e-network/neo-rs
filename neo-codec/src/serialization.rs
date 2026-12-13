@@ -72,8 +72,11 @@ where
 /// Gets the serialized size of data without actually serializing it (production implementation)
 pub fn estimate_serialized_size<T: Serialize>(data: &T) -> CodecResult<usize> {
     bincode::serialized_size(data)
-        .map(|size| size as usize)
         .map_err(|e| CodecError::serialization(format!("Size estimation failed: {e}")))
+        .and_then(|size| {
+            usize::try_from(size)
+                .map_err(|_| CodecError::serialization("Serialized size overflows usize"))
+        })
 }
 
 /// Validates that data can be serialized and deserialized correctly (production implementation)

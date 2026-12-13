@@ -2,35 +2,42 @@ use neo_protocol::payloads::Header;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::VecDeque;
 
+/// Maximum number of verified headers retained in [`HeaderCache`].
 pub const MAX_HEADERS: usize = 50_000;
 
-#[derive(Default)]
+/// Thread-safe bounded FIFO cache of recently verified block headers.
+#[derive(Debug, Default)]
 pub struct HeaderCache {
     headers: RwLock<VecDeque<Header>>,
 }
 
 impl HeaderCache {
+    /// Creates an empty header cache preallocated for [`MAX_HEADERS`] entries.
     pub fn new() -> Self {
         Self {
             headers: RwLock::new(VecDeque::with_capacity(MAX_HEADERS)),
         }
     }
 
+    /// Returns the number of headers currently retained in the cache.
     #[inline]
     pub fn count(&self) -> usize {
         self.read().len()
     }
 
+    /// Returns `true` if the cache has reached [`MAX_HEADERS`].
     #[inline]
     pub fn full(&self) -> bool {
         self.count() >= MAX_HEADERS
     }
 
+    /// Returns the most recently added header, if any.
     #[inline]
     pub fn last(&self) -> Option<Header> {
         self.read().back().cloned()
     }
 
+    /// Returns the block index of the oldest cached header, if any.
     #[inline]
     pub fn first_index(&self) -> Option<u32> {
         self.read()
@@ -38,6 +45,7 @@ impl HeaderCache {
             .map(neo_protocol::payloads::Header::index)
     }
 
+    /// Returns an iterator over a snapshot of the currently cached headers.
     pub fn iter(&self) -> HeaderCacheIter {
         let snapshot = self.read().iter().cloned().collect::<Vec<_>>();
         HeaderCacheIter {
@@ -45,6 +53,7 @@ impl HeaderCache {
         }
     }
 
+    /// Returns the cached header at block `index`, if retained.
     #[inline]
     pub fn get(&self, index: u32) -> Option<Header> {
         let headers = self.read();
@@ -56,19 +65,27 @@ impl HeaderCache {
         headers.get(offset).cloned()
     }
 
+    /// Appends `header` to the cache, returning `false` if the cache is full or non-contiguous.
     pub fn add(&self, header: Header) -> bool {
         let mut headers = self.write();
         if headers.len() >= MAX_HEADERS {
+            return false;
+        }
+        if let Some(last) = headers.back()
+            && header.index() != last.index().saturating_add(1)
+        {
             return false;
         }
         headers.push_back(header);
         true
     }
 
+    /// Removes and returns the oldest header from the cache, if any.
     pub fn try_remove_first(&self) -> Option<Header> {
         self.write().pop_front()
     }
 
+    /// Removes all cached headers up to and including `up_to_index`, returning the number removed.
     pub fn remove_up_to(&self, up_to_index: u32) -> usize {
         let mut headers = self.write();
         let mut removed = 0;
@@ -91,6 +108,8 @@ impl HeaderCache {
     }
 }
 
+/// Owned iterator over a snapshot of headers from [`HeaderCache`].
+#[derive(Debug)]
 pub struct HeaderCacheIter {
     inner: std::vec::IntoIter<Header>,
 }
@@ -149,5 +168,14 @@ mod tests {
         let removed = cache.remove_up_to(2);
         assert_eq!(removed, 3);
         assert_eq!(cache.first_index(), Some(3));
+    }
+
+    #[test]
+    fn rejects_non_contiguous_header() {
+        let cache = HeaderCache::new();
+        assert!(cache.add(make_header(0)));
+        assert!(!cache.add(make_header(2)));
+        assert!(!cache.add(make_header(0)));
+        assert_eq!(cache.count(), 1);
     }
 }

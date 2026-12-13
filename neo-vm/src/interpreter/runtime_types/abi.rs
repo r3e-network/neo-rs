@@ -108,12 +108,12 @@ fn abi_close(kind: Compound, children: Vec<AbiStackValue>) -> AbiStackValue {
 struct Lending;
 
 impl<'a> TreeWalk<&'a StackValue, AbiStackValue, Compound> for Lending {
-    type Error = !;
+    type Error = std::convert::Infallible;
 
     fn enter(
         &mut self,
         value: &'a StackValue,
-    ) -> Result<Step<&'a StackValue, AbiStackValue, Compound>, !> {
+    ) -> Result<Step<&'a StackValue, AbiStackValue, Compound>, std::convert::Infallible> {
         Ok(match value {
             StackValue::Integer(value) => Step::Leaf(AbiStackValue::Integer(*value)),
             StackValue::BigInteger(bytes) => {
@@ -155,12 +155,12 @@ pub(crate) fn to_abi_value(value: &StackValue) -> AbiStackValue {
 struct HandingOver;
 
 impl TreeWalk<StackValue, AbiStackValue, Compound> for HandingOver {
-    type Error = !;
+    type Error = std::convert::Infallible;
 
     fn enter(
         &mut self,
         mut value: StackValue,
-    ) -> Result<Step<StackValue, AbiStackValue, Compound>, !> {
+    ) -> Result<Step<StackValue, AbiStackValue, Compound>, std::convert::Infallible> {
         Ok(match &mut value {
             StackValue::Integer(inner) => Step::Leaf(AbiStackValue::Integer(*inner)),
             StackValue::BigInteger(bytes) => {

@@ -11,28 +11,45 @@ use alloc::{
 pub(in crate::interpreter) type RestoredCallFrame = (usize, Vec<StackValue>, Vec<StackValue>, bool);
 
 pub(in crate::interpreter) struct CallStack {
+    #[cfg(target_arch = "riscv32")]
     frames: [core::mem::MaybeUninit<CallFrame>; MAX_CALL_DEPTH],
+    #[cfg(target_arch = "riscv32")]
     len: usize,
     #[cfg(target_arch = "riscv32")]
     retained_len: usize,
+    #[cfg(not(target_arch = "riscv32"))]
+    frames: Vec<CallFrame>,
 }
 
 impl CallStack {
     #[inline]
     pub(in crate::interpreter) fn new() -> Self {
-        Self {
-            // MaybeUninit slots are valid while uninitialized. Const repeat
-            // avoids assume_init on the whole array.
-            frames: [const { core::mem::MaybeUninit::uninit() }; MAX_CALL_DEPTH],
-            len: 0,
-            #[cfg(target_arch = "riscv32")]
-            retained_len: 0,
+        #[cfg(target_arch = "riscv32")]
+        {
+            Self {
+                // MaybeUninit slots are valid while uninitialized. Const repeat
+                // avoids assume_init on the whole array.
+                frames: [const { core::mem::MaybeUninit::uninit() }; MAX_CALL_DEPTH],
+                len: 0,
+                retained_len: 0,
+            }
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            Self { frames: Vec::new() }
         }
     }
 
     #[inline]
     pub(in crate::interpreter) fn len(&self) -> usize {
-        self.len
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.len
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            self.frames.len()
+        }
     }
 
     #[cfg(target_arch = "riscv32")]
@@ -73,42 +90,16 @@ impl CallStack {
         args: Vec<StackValue>,
         initialized: bool,
     ) -> Result<(), String> {
-        if self.len >= MAX_CALL_DEPTH {
+        if self.frames.len() >= MAX_CALL_DEPTH {
             return Err("call depth exceeds maximum".to_string());
         }
 
-        #[cfg(target_arch = "riscv32")]
-        {
-            let retained_offset = self.retained_len;
-            let buf = unsafe { RETAINED_CALL_STACK_BUF.as_mut_slice() };
-            let args_len = encode_retained_prefix_to_slice(&args, &mut buf[retained_offset..])?;
-            let locals_offset = retained_offset + args_len;
-            let locals_len = encode_retained_prefix_to_slice(&locals, &mut buf[locals_offset..])?;
-            self.retained_len = locals_offset + locals_len;
-
-            self.frames[self.len] = core::mem::MaybeUninit::new(CallFrame {
-                return_ip,
-                initialized,
-                #[cfg(target_arch = "riscv32")]
-                retained_offset,
-                #[cfg(target_arch = "riscv32")]
-                args_len,
-                #[cfg(target_arch = "riscv32")]
-                locals_len,
-            });
-        }
-        #[cfg(not(target_arch = "riscv32"))]
-        {
-            self.frames[self.len] = core::mem::MaybeUninit::new(CallFrame {
-                return_ip,
-                initialized,
-                #[cfg(not(target_arch = "riscv32"))]
-                locals,
-                #[cfg(not(target_arch = "riscv32"))]
-                args,
-            });
-        }
-        self.len += 1;
+        self.frames.push(CallFrame {
+            return_ip,
+            initialized,
+            locals,
+            args,
+        });
         Ok(())
     }
 
@@ -120,11 +111,8 @@ impl CallStack {
     /// deduplicating walk gets that right.
     #[cfg(not(target_arch = "riscv32"))]
     pub(in crate::interpreter) fn saved_values(&self) -> Vec<&[StackValue]> {
-        let mut slices = Vec::with_capacity(self.len.saturating_mul(2));
-        for frame in &self.frames[..self.len] {
-            // SAFETY: every slot below `len` was initialized by a successful
-            // push and has not been removed by `pop_and_restore`.
-            let frame = unsafe { frame.assume_init_ref() };
+        let mut slices = Vec::with_capacity(self.frames.len().saturating_mul(2));
+        for frame in &self.frames {
             slices.push(frame.locals.as_slice());
             slices.push(frame.args.as_slice());
         }
@@ -162,15 +150,15 @@ impl CallStack {
     pub(in crate::interpreter) fn pop_and_restore(
         &mut self,
     ) -> Result<Option<RestoredCallFrame>, String> {
-        if self.len == 0 {
-            return Ok(None);
-        }
-
-        self.len -= 1;
-        // Safety: frames[self.len] was previously initialized by push_frame()
-        let frame = unsafe { self.frames[self.len].assume_init_read() };
         #[cfg(target_arch = "riscv32")]
         {
+            if self.len == 0 {
+                return Ok(None);
+            }
+
+            self.len -= 1;
+            // Safety: frames[self.len] was previously initialized by push_frame()
+            let frame = unsafe { self.frames[self.len].assume_init_read() };
             let locals_offset = frame.retained_offset + frame.args_len;
             let end = locals_offset + frame.locals_len;
             let bytes = unsafe { RETAINED_CALL_STACK_BUF.as_slice(end) };
@@ -192,16 +180,15 @@ impl CallStack {
         }
         #[cfg(not(target_arch = "riscv32"))]
         {
-            Ok(Some((
-                frame.return_ip,
-                frame.locals,
-                frame.args,
-                frame.initialized,
-            )))
+            Ok(self
+                .frames
+                .pop()
+                .map(|frame| (frame.return_ip, frame.locals, frame.args, frame.initialized)))
         }
     }
 }
 
+#[cfg(target_arch = "riscv32")]
 impl Drop for CallStack {
     fn drop(&mut self) {
         for frame in &mut self.frames[..self.len] {

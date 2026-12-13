@@ -121,7 +121,7 @@ impl PersistedBodyCache for crate::LedgerContext {
 /// A verified block that cannot be persisted yet sits in both caches. The two
 /// entries are clones sharing one reservation, so the block is charged once
 /// and its bytes are returned when the last of them is dropped.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RetainedBlock {
     // Declared before the reservation so the block is released before its
     // bytes are returned to the budget.
@@ -170,6 +170,7 @@ impl RetainedBlock {
 /// entry gives way for an incoming block. Callers hand in the persisted chain
 /// as [`PersistedBodyCache`] and get verbatim verdicts; they never decide
 /// retention themselves.
+#[derive(Debug)]
 pub struct BlockCachePolicy {
     budget: Arc<BlockCacheBudget>,
     verified: DashMap<UInt256, RetainedBlock>,

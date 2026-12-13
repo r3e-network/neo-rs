@@ -7,7 +7,7 @@ use crate::cli::NodeCli;
 use anyhow::{Result, anyhow};
 use neo_hsm::{ConsoleCredentialProvider, HsmConfig, HsmDeviceType, HsmRuntime};
 
-pub use neo_hsm::print_hsm_status;
+pub(crate) use neo_hsm::print_hsm_status;
 
 /// Maps the CLI flags onto the validated `neo-hsm` configuration.
 fn config_from_cli(cli: &NodeCli) -> Result<HsmConfig> {
@@ -30,7 +30,7 @@ fn config_from_cli(cli: &NodeCli) -> Result<HsmConfig> {
 /// Phase 9 (F15): the CLI is the adapter that owns terminal interaction, so the
 /// console credential provider is injected here; `neo-hsm` itself no longer
 /// reads stdin.
-pub async fn initialize_hsm(cli: &NodeCli, address_version: u8) -> Result<HsmRuntime> {
+pub(crate) async fn initialize_hsm(cli: &NodeCli, address_version: u8) -> Result<HsmRuntime> {
     initialize_hsm_with_credentials(cli, address_version, &ConsoleCredentialProvider).await
 }
 
@@ -38,7 +38,7 @@ pub async fn initialize_hsm(cli: &NodeCli, address_version: u8) -> Result<HsmRun
 ///
 /// Library-style embeddings (tests, remote orchestrators, future CLI frontends)
 /// pass their own provider instead of inheriting the console behavior above.
-pub async fn initialize_hsm_with_credentials(
+pub(crate) async fn initialize_hsm_with_credentials(
     cli: &NodeCli,
     address_version: u8,
     credentials: &dyn neo_hsm::CredentialProvider,

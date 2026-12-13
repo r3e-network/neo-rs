@@ -22,7 +22,7 @@ const CLONE_LIMIT_EXCEEDED: &str = "Beyond struct subitem clone limits!";
 compound_wrapper!(
     /// Represents a struct of stack items in the VM.
     ///
-    /// The state and its locking live in [`Compound`]; this wrapper only adds the
+    /// The state and its locking live in `Compound`; this wrapper only adds the
     /// struct's type tag and diagnostics.
     Struct,
     "struct",

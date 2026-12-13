@@ -9,25 +9,35 @@ use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
 
+/// Current schema version for durable operational action records.
 pub const ACTION_LOG_SCHEMA_VERSION: u16 = 1;
 
 pub use crate::chain_journal::RotatingJournalOptions as DurableActionLogOptions;
 
+/// Bounded execution resource budget reserved for a durable operational action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionResourceReservation {
+    /// Worker concurrency slots reserved for the action.
     pub slots: u16,
+    /// Memory ceiling in bytes reserved for the action.
     pub memory_bytes: u64,
+    /// Maximum runtime in milliseconds permitted for the action.
     pub max_runtime_ms: u64,
 }
 
+/// Catalog entry defining the resource limits and target requirement for an [`OperationalAction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionCatalogEntry {
+    /// Operational action governed by this catalog entry.
     pub action: OperationalAction,
+    /// Upper bound on resources an action of this kind may reserve.
     pub maximum_reservation: ActionResourceReservation,
+    /// Whether the action requires a non-empty target identifier.
     pub target_required: bool,
 }
 
+/// Fixed catalog of supported operational actions and their resource caps.
 pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 6] = [
     ActionCatalogEntry {
         action: OperationalAction::IncreaseSampling,
@@ -85,18 +95,26 @@ pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 6] = [
     },
 ];
 
+/// Immutable binding of a durable operational action to its deterministic authorizer and budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DurableActionBinding {
+    /// Durable action record schema version.
     pub schema_version: u16,
+    /// Unique operation identifier for idempotency and tracking.
     pub operation_id: OperationId,
+    /// Fixed operational action to perform.
     pub action: OperationalAction,
+    /// Optional target identifier required by target-scoped actions.
     pub target: Option<String>,
+    /// Deterministic rule evidence metadata authorizing this action.
     pub authorizer: ProbeAuthorizerMetadata,
+    /// Resource budget reserved for executing this action.
     pub reservation: ActionResourceReservation,
 }
 
 impl DurableActionBinding {
+    /// Creates and validates a new durable action binding at the current schema version.
     pub fn new(
         operation_id: OperationId,
         action: OperationalAction,
@@ -116,6 +134,7 @@ impl DurableActionBinding {
         Ok(binding)
     }
 
+    /// Validates schema version, deterministic authority, target requirement, and resource caps.
     pub fn validate(&self) -> Result<(), DurableActionError> {
         if self.schema_version != ACTION_LOG_SCHEMA_VERSION {
             return Err(DurableActionError::UnsupportedVersion(self.schema_version));
@@ -151,25 +170,36 @@ impl DurableActionBinding {
         Ok(())
     }
 
+    /// Computes the canonical SHA-256 hash of this binding for conflict detection.
     pub fn binding_hash(&self) -> Result<String, DurableActionError> {
         hash_json_value(self)
     }
 }
 
+/// Persisted lifecycle state of an operation in [`DurableActionLog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurableActionState {
+    /// Action passed admission and reserved resources prior to pre-effect audit.
     AuthorizedReserved,
+    /// Pre-effect audit succeeded and the action is cleared to execute.
     ReadyForEffect,
+    /// Effect execution has started and has not yet been recorded as complete.
     EffectInFlight,
+    /// Effect succeeded and is awaiting post-effect audit.
     EffectApplied,
+    /// Action failed or was confirmed absent before any effect took place.
     FailedBeforeEffect,
+    /// Crash or timeout occurred mid-effect, leaving effect status unknown.
     Uncertain,
+    /// Effect completed or recovered mid-audit and requires operator reconciliation.
     ReconciliationRequired,
+    /// Effect and post-effect audit both completed or were reconciled.
     Completed,
 }
 
 impl DurableActionState {
+    /// Returns `true` if the action's effect may already have occurred on node state.
     #[must_use]
     pub const fn effect_may_have_occurred(self) -> bool {
         matches!(
@@ -182,30 +212,45 @@ impl DurableActionState {
         )
     }
 
+    /// Returns `true` only when the operation is cleared to begin effect execution.
     #[must_use]
     pub const fn may_execute(self) -> bool {
         matches!(self, Self::ReadyForEffect)
     }
 }
 
+/// Persisted snapshot of a durable operation and its current lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DurableActionSnapshot {
+    /// Bound operational action and authorization metadata.
     pub binding: DurableActionBinding,
+    /// Canonical SHA-256 hash of `binding`.
     pub binding_hash: String,
+    /// Current state in the durable state machine.
     pub state: DurableActionState,
+    /// Unix timestamp in milliseconds of the last recorded transition.
     pub updated_at_unix_ms: u64,
+    /// Machine-readable outcome code associated with `state`.
     pub outcome_code: String,
 }
 
+/// Explicit state-machine transition events recorded in [`DurableActionLog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionTransition {
+    /// Pre-effect audit succeeded.
     PreAuditSucceeded,
+    /// Pre-effect audit failed before executing the effect.
     PreAuditFailed,
+    /// Effect execution is starting.
     EffectStarted,
+    /// Effect execution completed successfully.
     EffectCompleted,
+    /// Completion status of an in-flight effect was lost.
     EffectCompletionLost,
+    /// Post-effect audit succeeded.
     PostAuditSucceeded,
+    /// Post-effect audit failed after the effect applied.
     PostAuditFailed,
 }
 
@@ -264,9 +309,12 @@ fn transition_outcome(from: DurableActionState, to: DurableActionState) -> Optio
     })
 }
 
+/// Resolution decision applied to an operation in `Uncertain` or `ReconciliationRequired` state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconciliationDecision {
+    /// Effect was verified to have applied and been audited.
     ConfirmedAndAudited,
+    /// Effect was verified not to have applied.
     ConfirmedAbsent,
 }
 
@@ -280,9 +328,12 @@ impl ReconciliationDecision {
     }
 }
 
+/// Result of admitting a [`DurableActionBinding`] into [`DurableActionLog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionAdmissionOutcome {
+    /// Newly admitted operation snapshot written to the journal.
     Admitted(DurableActionSnapshot),
+    /// Existing operation snapshot returned idempotently for an identical binding hash.
     Existing(DurableActionSnapshot),
 }
 
@@ -299,6 +350,7 @@ pub struct DurableActionLog {
 }
 
 impl DurableActionLog {
+    /// Opens (or creates) the durable action log with default rotation options.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DurableActionError> {
         Self::open_with_options(path, DurableActionLogOptions::default())
     }
@@ -330,6 +382,7 @@ impl DurableActionLog {
         Ok(log)
     }
 
+    /// Admits a binding or returns the existing snapshot when the binding hash matches.
     pub fn admit(
         &self,
         binding: DurableActionBinding,
@@ -362,6 +415,7 @@ impl DurableActionLog {
         Ok(ActionAdmissionOutcome::Admitted(snapshot))
     }
 
+    /// Applies a lifecycle [`ActionTransition`] to `operation_id` and persists it.
     pub fn transition(
         &self,
         operation_id: &OperationId,
@@ -375,6 +429,7 @@ impl DurableActionLog {
         })
     }
 
+    /// Returns the latest persisted snapshot for `operation_id`, if present.
     pub fn query(
         &self,
         operation_id: &OperationId,
@@ -385,6 +440,7 @@ impl DurableActionLog {
             .map_err(|_| DurableActionError::Unavailable)
     }
 
+    /// Resolves an operation awaiting reconciliation to a terminal state.
     pub fn reconcile(
         &self,
         operation_id: &OperationId,
@@ -459,31 +515,47 @@ impl DurableActionLog {
     }
 }
 
+/// Errors returned by [`DurableActionLog`] and [`DurableActionBinding`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DurableActionError {
+    /// Durable action schema version is unsupported.
     #[error("unsupported durable action schema version: {0}")]
     UnsupportedVersion(u16),
+    /// Action binding fields or authorizer metadata failed validation.
     #[error("durable action binding is invalid")]
     InvalidBinding,
+    /// Log rotation options are invalid.
     #[error("durable action log rotation options are invalid")]
     InvalidOptions,
+    /// Resource reservation or target constraint violated [`OPERATIONAL_ACTION_CATALOG`].
     #[error("durable action resource reservation is invalid")]
     InvalidReservation,
+    /// Action authorizer did not hold [`EvidenceAuthority::DeterministicRule`].
     #[error("model or observation authority cannot authorize a durable action")]
     UntrustedAuthorizer,
+    /// Operation ID is already bound to a different binding hash.
     #[error("operation ID is already bound to different content")]
     BindingConflict,
+    /// Operation ID was not found in the durable action log.
     #[error("durable action operation was not found")]
     NotFound,
+    /// Requested transition or reconciliation is invalid from the current state.
     #[error("invalid durable action transition from {from:?}")]
-    InvalidTransition { from: DurableActionState },
+    InvalidTransition {
+        /// State of the operation before the rejected transition.
+        from: DurableActionState,
+    },
+    /// Timestamp was zero or preceded the authorization timestamp.
     #[error("durable action timestamp is invalid")]
     InvalidTimestamp,
+    /// Log lock or backing storage is unavailable.
     #[error("durable action log is unavailable")]
     Unavailable,
+    /// JSON serialization or deserialization failed.
     #[error("durable action serialization failed")]
     Serialization,
+    /// Journal hash chain or sequence verification failed at the reported sequence number.
     #[error("durable action journal is broken at sequence {0}")]
     BrokenJournal(u64),
 }

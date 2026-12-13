@@ -133,6 +133,20 @@ macro_rules! bounded_cache {
             entries: Mutex<BoundedEntries<TKey, TValue>>,
         }
 
+        impl<TKey, TValue> std::fmt::Debug for $name<TKey, TValue>
+        where
+            TKey: Eq + Hash + Clone,
+            TValue: Clone,
+        {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let len = self.entries.lock().len();
+                f.debug_struct(stringify!($name))
+                    .field("max_capacity", &self.max_capacity)
+                    .field("len", &len)
+                    .finish()
+            }
+        }
+
         impl<TKey, TValue> $name<TKey, TValue>
         where
             TKey: Eq + Hash + Clone,

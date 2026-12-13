@@ -1,3 +1,5 @@
+//! Architecture tests enforcing ledger persistence layer boundaries.
+
 use std::fs;
 use std::path::Path;
 

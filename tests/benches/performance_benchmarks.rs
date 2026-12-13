@@ -6,7 +6,7 @@
 //! - Block/transaction serialization
 //! - Chain state operations
 
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, black_box};
 use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
 use neo_tests::state::{StateChanges, StateTrieManager, StorageItem, StorageKey};
@@ -182,31 +182,18 @@ fn bench_storage_key_hash(c: &mut Criterion) {
 // Criterion Groups
 // ============================================================================
 
-criterion_group!(crypto_benches, bench_sha256, bench_hash256, bench_hash160,);
-
-criterion_group!(
-    state_trie_benches,
-    bench_state_trie_single_insert,
-    bench_state_trie_batch_insert,
-    bench_state_trie_incremental_blocks,
-);
-
-criterion_group!(
-    primitive_benches,
-    bench_uint256_from_bytes,
-    bench_uint256_to_bytes,
-    bench_uint160_from_bytes,
-);
-
-criterion_group!(
-    storage_benches,
-    bench_storage_key_creation,
-    bench_storage_key_hash,
-);
-
-criterion_main!(
-    crypto_benches,
-    state_trie_benches,
-    primitive_benches,
-    storage_benches,
-);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_sha256(&mut criterion);
+    bench_hash256(&mut criterion);
+    bench_hash160(&mut criterion);
+    bench_state_trie_single_insert(&mut criterion);
+    bench_state_trie_batch_insert(&mut criterion);
+    bench_state_trie_incremental_blocks(&mut criterion);
+    bench_uint256_from_bytes(&mut criterion);
+    bench_uint256_to_bytes(&mut criterion);
+    bench_uint160_from_bytes(&mut criterion);
+    bench_storage_key_creation(&mut criterion);
+    bench_storage_key_hash(&mut criterion);
+    criterion.final_summary();
+}

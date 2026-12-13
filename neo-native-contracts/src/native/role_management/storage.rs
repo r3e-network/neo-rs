@@ -95,7 +95,7 @@ impl RoleManagement {
             Error::native_contract(format!("Failed to deserialize public keys: {e}"))
         })?;
 
-        let StackValue::Array(items) = value else {
+        let (StackValue::Array(items) | StackValue::Struct(items)) = value else {
             return Err(Error::native_contract(
                 "Public keys payload must be an array".to_string(),
             ));
@@ -106,7 +106,7 @@ impl RoleManagement {
             let bytes = element
                 .to_byte_string_bytes()
                 .ok_or_else(|| Error::native_contract("Invalid public key item"))?;
-            let pubkey = ECPoint::decode_compressed_with_curve(ECCurve::secp256r1(), &bytes)
+            let pubkey = ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &bytes)
                 .map_err(|e| Error::native_contract(format!("Invalid public key encoding: {e}")))?;
             keys.push(pubkey);
         }

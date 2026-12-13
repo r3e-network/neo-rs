@@ -5,17 +5,34 @@ use crate::iterators::IteratorInterop;
 use neo_cryptography::Hex;
 use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 const SYSTEM_CONTRACT_CALL_PRICE: i64 = 1 << 15;
 /// Bitmask tracking which native-call args were originally `StackItem::Null`.
 ///
 /// Bit `i` (LSB) is set if arg index `i` was popped as `StackItem::Null`.
-/// The dispatcher in [`contract_call_native_handler`] populates this state
+/// The dispatcher in `contract_call_native_handler` populates this state
 /// before invoking the native method, and the handler can query it via
 /// `ApplicationEngine::get_state::<NativeArgNullMask>()` to distinguish
 /// `Null` from `ByteString("")` (both of which collapse to ambiguous bytes
 /// at the `Vec<u8>` args layer — see `OracleContract::request` filter handling).
+#[derive(Debug)]
 pub struct NativeArgNullMask(pub u32);
+/// Raw `StackItem` arguments for `ContractParameterType::Any` parameters in
+/// the active `System.Contract.CallNative` invocation, indexed by argument
+/// position (`None` for non-`Any` parameters).
+///
+/// Forwarding the raw `StackItem` avoids eagerly calling `BinarySerializer` in
+/// `CallNative`, matching C# `Contract.CallNative` where `Any` parameters are
+/// passed through untouched (allowing non-serializable values like
+/// `InteropInterface`, `Pointer`, and shared DAG structures).
+#[derive(Debug, Default)]
+pub struct NativeAnyArgs(pub Vec<Option<StackItem>>);
+/// Overrides the VM stack item pushed after a native contract method returns.
+///
+/// Used when a nullable return type (`ContractParameterType::ByteArray`) needs
+/// to distinguish a valid empty byte string (`Some(vec![])`) from `StackItem::Null`.
+#[derive(Debug)]
+pub struct NativeStackItemOverride(pub StackItem);
 fn native_call_trace_enabled() -> bool {
     neo_primitives::process_flag!("NEO_TRACE_CALL_NATIVE", false)
 }
@@ -134,14 +151,50 @@ fn contract_create_multisig_account_handler(
     // then pubKeys. Caller's SWAP between LDLOC0/LDARG0 confirms m-on-top layout.
     let result = (|| {
         let m = app.pop_integer()?;
-        let public_keys_items = app.pop_array()?;
-        // C# v3.11.2: a negative `m` reaches `CreateMultisigAccount` and fails
-        // its combined parameter validation.
-        if m > i32::MAX as i64 {
+        let item = app.pop()?;
+        let public_keys_items = match item {
+            StackItem::Array(arr) => {
+                let items = arr.items();
+                if items.iter().any(StackItem::is_null) {
+                    return Err("The element of `publicKeys` can't be null.".to_string());
+                }
+                items
+            }
+            StackItem::Struct(s) => {
+                let items = s.items();
+                if items.iter().any(StackItem::is_null) {
+                    return Err("The element of `publicKeys` can't be null.".to_string());
+                }
+                items
+            }
+            other => {
+                let count = other
+                    .as_int()
+                    .map_err(|e| e.to_string())?
+                    .to_i64()
+                    .ok_or_else(|| "Multisig public key count out of range".to_string())?;
+                let max_stack_size = i64::from(app.execution_limits().max_stack_size);
+                if count < 0 || count > max_stack_size {
+                    return Err("Invalid multisig public key count".to_string());
+                }
+                let mut items = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let elem = app.pop()?;
+                    if elem.is_null() {
+                        return Err("The element of `publicKeys` can't be null.".to_string());
+                    }
+                    items.push(elem);
+                }
+                items
+            }
+        };
+        // C# v3.11.2: a negative or > i32::MAX threshold throws OverflowException / fails
+        // combined parameter validation; never truncate i64 to i32.
+        let Ok(m) = i32::try_from(m) else {
             return Err("Invalid multisig threshold".to_string());
-        }
+        };
         let account = app
-            .create_multisig_account(m as i32, public_keys_items)
+            .create_multisig_account(m, public_keys_items)
             .map_err(|e| e.to_string())?;
         app.push_bytes(account.to_bytes()).map_err(|e| e.clone())?;
         Ok(())
@@ -199,10 +252,24 @@ fn contract_call_native_handler(
                 "Native contract expected {arg_count} argument(s) but stack contains {stack_len}"
             ));
         }
+        // Check active contract, method existence, RequiredCallFlags, and charge
+        // upfront CpuFee/StorageFee BEFORE marshaling parameters (matches C#
+        // NativeContract.Invoke).
+        let prepared = app
+            .prepare_native_contract_call(script_hash, &method_name, arg_count)
+            .map_err(|e| e.to_string())?;
+        let return_nullable = prepared.nullable;
+        let huyao_enabled = app.is_hardfork_enabled(neo_protocol::hardfork::Hardfork::HfHuyao);
+        let limits = *engine.limits();
         let mut args = Vec::with_capacity(arg_count);
         let mut null_mask: u32 = 0;
+        let mut any_items: Option<Vec<Option<StackItem>>> = None;
+        let mut extra_pops: usize = 0;
         for index in 0..arg_count {
-            let item = engine.pop().map_err(|e| e.to_string())?;
+            // C# NativeContract.Invoke uses EvaluationStack.Peek(i) and only pops
+            // arguments after any queued callbacks finish cleanly, preserving stack
+            // references and HF_Huyao refsDelta during callbacks.
+            let item = engine.peek(index).map_err(|e| e.to_string())?;
             if matches!(item, StackItem::Null) && index < 32 {
                 null_mask |= 1u32 << index;
             }
@@ -215,11 +282,28 @@ fn contract_call_native_handler(
             }
             let bytes = match parameter_types.get(index) {
                 Some(ContractParameterType::Any) => {
-                    BinarySerializer::serialize(&item, app.execution_limits())
-                        .map_err(|e| e.clone())?
+                    any_items.get_or_insert_with(|| vec![None; arg_count])[index] = Some(item);
+                    Vec::new()
                 }
                 Some(ContractParameterType::InteropInterface) => stack_item_to_interop_bytes(item)?,
-                _ => ApplicationEngine::stack_item_to_bytes(item)?,
+                Some(&param_type) => {
+                    let is_nullable = is_native_param_nullable(
+                        prepared.native.name(),
+                        &method_name,
+                        index,
+                        huyao_enabled,
+                    );
+                    marshal_native_argument(
+                        item,
+                        param_type,
+                        is_nullable,
+                        &limits,
+                        engine,
+                        arg_count,
+                        &mut extra_pops,
+                    )?
+                }
+                None => ApplicationEngine::stack_item_to_bytes(item)?,
             };
             if native_call_trace_enabled() {
                 let preview_len = bytes.len().min(24);
@@ -232,10 +316,33 @@ fn contract_call_native_handler(
             }
             args.push(bytes);
         }
-        app.set_state(NativeArgNullMask(null_mask));
-        let call_result = app.call_native_contract(script_hash, &method_name, &args);
-        app.take_state::<NativeArgNullMask>();
-        let result_bytes = call_result.map_err(|e| e.to_string())?;
+        let prev_stack_override = app.native_stack_item_override.take();
+        let prev_null_mask = app
+            .native_arg_null_mask
+            .replace(NativeArgNullMask(null_mask));
+        let next_any_args = any_items.map(NativeAnyArgs);
+        let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+        let profiler = app.profiler.clone();
+        let started = profiler.as_ref().map(|_| std::time::Instant::now());
+        let call_result = app.invoke_prepared_native_contract(prepared, &args);
+        if let (Some(profiler), Some(started)) = (profiler, started) {
+            profiler.record_contract_call(script_hash, &method_name, arg_count, started.elapsed());
+        }
+        app.native_arg_null_mask = prev_null_mask;
+        app.native_any_args = prev_any_args;
+        let stack_override =
+            std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
+        {
+            let mut state = state_arc.lock();
+            state.argument_count = 0;
+            state.method_name = None;
+            state.return_type = None;
+            state.parameter_types.clear();
+        }
+        let result_bytes = match call_result {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(e.to_string()),
+        };
         if native_call_trace_enabled() {
             let preview_len = result_bytes.len().min(24);
             eprintln!(
@@ -244,35 +351,180 @@ fn contract_call_native_handler(
                 Hex::encode(&result_bytes[..preview_len])
             );
         }
-        {
-            let mut state = state_arc.lock();
-            state.argument_count = 0;
-            state.method_name = None;
-            state.return_type = None;
-            state.parameter_types.clear();
+        let total_pops = arg_count.saturating_add(extra_pops);
+        let return_item = if let Some(override_item) = stack_override {
+            Some(override_item.0)
+        } else if let Some(ret_type) = return_type {
+            decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
+        } else {
+            None
+        };
+        if app.pending_native_calls.is_empty() {
+            for _ in 0..total_pops {
+                let _ = engine.pop().map_err(|e| e.to_string())?;
+            }
+            if let Some(item) = return_item {
+                engine.push(item).map_err(|e| e.to_string())?;
+            }
+        } else {
+            let native_frame_depth = engine.invocation_stack().len();
+            // Load any queued calls requested by the native method (e.g. NEP-17 callbacks)
+            // while keeping the native parameters on the evaluation stack until completion.
+            app.process_pending_native_calls()
+                .map_err(|e| e.to_string())?;
+            app.pending_native_completions
+                .push(super::PendingNativeCompletion {
+                    native_frame_depth,
+                    arg_count: total_pops,
+                    return_item,
+                });
         }
-        if let Some(ret_type) = return_type {
-            let nullable = app.native_method_nullable(&script_hash, &method_name, arg_count);
-            push_native_result(engine, ret_type, result_bytes, nullable)?;
-        }
-        // Load any queued calls requested by the native method (e.g. NEP-17 callbacks).
-        app.process_pending_native_calls()
-            .map_err(|e| e.to_string())?;
         Ok(())
     })();
     interop_service_result("System.Contract.CallNative", result)
 }
-fn push_native_result(
-    engine: &mut ExecutionEngine,
-    return_type: ContractParameterType,
-    result: Vec<u8>,
-    nullable: bool,
-) -> Result<(), String> {
-    let Some(item) = decode_native_result(return_type, result, engine.limits(), nullable)? else {
-        return Ok(());
-    };
-    engine.push(item).map_err(|e| e.to_string())
+fn is_native_param_nullable(
+    contract_name: &str,
+    method: &str,
+    index: usize,
+    huyao_enabled: bool,
+) -> bool {
+    matches!(
+        (contract_name, method, index),
+        ("ContractManagement", "update", 0 | 1)
+            | ("NeoToken", "vote", 1)
+            | ("Notary", "withdraw", 1)
+            | ("OracleContract", "request", 1)
+    ) || (huyao_enabled
+        && contract_name == "Treasury"
+        && matches!(method, "onNEP17Payment" | "onNEP11Payment")
+        && index == 0)
 }
+
+fn marshal_native_argument(
+    item: StackItem,
+    param_type: ContractParameterType,
+    is_nullable: bool,
+    limits: &ExecutionEngineLimits,
+    engine: &ExecutionEngine,
+    arg_count: usize,
+    extra_pops: &mut usize,
+) -> Result<Vec<u8>, String> {
+    match param_type {
+        ContractParameterType::Boolean => {
+            if matches!(item, StackItem::Null) {
+                return Err("The argument can't be null.".to_string());
+            }
+            let value = item.as_bool().map_err(|e| e.to_string())?;
+            Ok(vec![u8::from(value)])
+        }
+        ContractParameterType::Integer => match &item {
+            StackItem::Null => Err("The argument can't be null.".to_string()),
+            StackItem::Integer(_) | StackItem::Boolean(_) | StackItem::ByteString(_) => {
+                let value = item.as_int().map_err(|e| e.to_string())?;
+                Ok(if value.is_zero() {
+                    Vec::new()
+                } else {
+                    value.to_signed_bytes_le()
+                })
+            }
+            _ => Err("Specified cast is not valid.".to_string()),
+        },
+        ContractParameterType::ByteArray
+        | ContractParameterType::String
+        | ContractParameterType::Hash160
+        | ContractParameterType::Hash256
+        | ContractParameterType::PublicKey
+        | ContractParameterType::Signature => match &item {
+            StackItem::Null => {
+                if is_nullable {
+                    Ok(Vec::new())
+                } else {
+                    Err("The argument can't be null.".to_string())
+                }
+            }
+            StackItem::ByteString(_)
+            | StackItem::Buffer(_)
+            | StackItem::Integer(_)
+            | StackItem::Boolean(_) => {
+                let bytes = item.as_bytes().map_err(|e| e.to_string())?;
+                match param_type {
+                    ContractParameterType::Hash160 if bytes.len() != 20 => Err(format!(
+                        "Invalid UInt160 length: expected 20 bytes, got {}",
+                        bytes.len()
+                    )),
+                    ContractParameterType::Hash256 if bytes.len() != 32 => Err(format!(
+                        "Invalid UInt256 length: expected 32 bytes, got {}",
+                        bytes.len()
+                    )),
+                    _ => Ok(bytes),
+                }
+            }
+            _ => Err("Specified cast is not valid.".to_string()),
+        },
+        ContractParameterType::Array => match &item {
+            StackItem::Null => {
+                if is_nullable {
+                    Ok(Vec::new())
+                } else {
+                    Err("The argument can't be null.".to_string())
+                }
+            }
+            StackItem::Array(arr) => {
+                if arr.items().iter().any(StackItem::is_null) {
+                    return Err("The element can't be null.".to_string());
+                }
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+            }
+            StackItem::Struct(s) => {
+                if s.items().iter().any(StackItem::is_null) {
+                    return Err("The element can't be null.".to_string());
+                }
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+            }
+            _ => {
+                let count = item
+                    .as_int()
+                    .map_err(|e| e.to_string())?
+                    .to_i64()
+                    .ok_or_else(|| "Array count out of range".to_string())?;
+                if count < 0 || count > i64::from(limits.max_stack_size) {
+                    return Err("Invalid array element count".to_string());
+                }
+                let mut elements = Vec::with_capacity(count as usize);
+                let base = arg_count.saturating_add(*extra_pops);
+                for j in 0..(count as usize) {
+                    let elem = engine.peek(base + j).map_err(|e| e.to_string())?;
+                    if elem.is_null() {
+                        return Err("The element can't be null.".to_string());
+                    }
+                    elements.push(elem);
+                }
+                *extra_pops = extra_pops.saturating_add(count as usize);
+                let array_item = StackItem::from_array(elements);
+                BinarySerializer::serialize(&array_item, limits).map_err(|e| e.to_string())
+            }
+        },
+        ContractParameterType::Map => match &item {
+            StackItem::Null => {
+                if is_nullable {
+                    Ok(Vec::new())
+                } else {
+                    Err("The argument can't be null.".to_string())
+                }
+            }
+            StackItem::Map(_) => {
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+            }
+            _ => Err("Specified cast is not valid.".to_string()),
+        },
+        ContractParameterType::Void => Err("Void is not a valid native parameter type".to_string()),
+        ContractParameterType::Any | ContractParameterType::InteropInterface => {
+            unreachable!("handled before marshal_native_argument")
+        }
+    }
+}
+
 fn decode_native_result(
     return_type: ContractParameterType,
     result: Vec<u8>,
@@ -298,13 +550,26 @@ fn decode_native_result(
                 // C# `byte[]?` returning null pushes `StackItem.Null`.
                 return Ok(Some(StackItem::null()));
             }
+            if result.len() > limits.max_item_size as usize {
+                return Err(format!(
+                    "Native contract byte array result exceeds MaxItemSize: {}/{}",
+                    result.len(),
+                    limits.max_item_size
+                ));
+            }
             Ok(Some(StackItem::from_byte_string(result)))
         }
         ContractParameterType::String => {
-            let string_bytes = String::from_utf8(result.clone())
-                .map_err(|_| "Invalid UTF-8 string returned by native contract".to_string())?
-                .into_bytes();
-            Ok(Some(StackItem::from_byte_string(string_bytes)))
+            if result.len() > limits.max_item_size as usize {
+                return Err(format!(
+                    "Native contract string result exceeds MaxItemSize: {}/{}",
+                    result.len(),
+                    limits.max_item_size
+                ));
+            }
+            std::str::from_utf8(&result)
+                .map_err(|_| "Invalid UTF-8 string returned by native contract".to_string())?;
+            Ok(Some(StackItem::from_byte_string(result)))
         }
         ContractParameterType::Array | ContractParameterType::Map => {
             if result.is_empty() {
@@ -340,8 +605,8 @@ fn decode_native_result(
                     iterator_id,
                 ))));
             }
-            Bls12381Interop::from_encoded_bytes(&result).map_err(|e| e.to_string())?;
-            Ok(Some(StackItem::from_byte_string(result)))
+            let bls = Bls12381Interop::from_encoded_bytes(&result).map_err(|e| e.to_string())?;
+            Ok(Some(StackItem::from_interface(bls)))
         }
         _ => Ok(Some(StackItem::from_byte_string(result))),
     }
@@ -349,12 +614,13 @@ fn decode_native_result(
 fn stack_item_to_interop_bytes(item: StackItem) -> Result<Vec<u8>, String> {
     match &item {
         StackItem::InteropInterface(_) => {
-            // Iterator handle on the stack: encode the u32 id (4 LE bytes), matching
-            // `decode_native_result`'s InteropInterface round-trip.
-            let interop = item
-                .as_interface::<IteratorInterop>()
-                .map_err(|e| e.to_string())?;
-            Ok(interop.id().to_le_bytes().to_vec())
+            if let Ok(interop) = item.as_interface::<IteratorInterop>() {
+                return Ok(interop.id().to_le_bytes().to_vec());
+            }
+            if let Ok(bls) = item.as_interface::<Bls12381Interop>() {
+                return Ok(bls.to_encoded_bytes());
+            }
+            Err("Stack item is not a supported InteropInterface".to_string())
         }
         StackItem::Integer(_) => {
             // Fallback: a raw integer iterator id pushed by a host path.
@@ -364,11 +630,6 @@ fn stack_item_to_interop_bytes(item: StackItem) -> Result<Vec<u8>, String> {
                 .to_u32()
                 .ok_or_else(|| "Iterator identifier out of range".to_string())?;
             Ok(id.to_le_bytes().to_vec())
-        }
-        StackItem::ByteString(bytes) => {
-            // Validate that the bytes are a valid Bls12381Interop encoding
-            Bls12381Interop::from_encoded_bytes(bytes).map_err(|e| e.to_string())?;
-            Ok(bytes.clone())
         }
         _ => Err("Stack item is not an InteropInterface".to_string()),
     }

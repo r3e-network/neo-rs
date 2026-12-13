@@ -1,45 +1,69 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Deterministic stall severity levels ordered by non-progress duration thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallLevel {
+    /// Initial stall tier triggering non-intrusive diagnostics and alerts.
     Level1,
+    /// Intermediate stall tier allowing validator review recommendations.
     Level2,
+    /// Severe stall tier allowing safe maintenance recommendations.
     Level3,
 }
 
+/// Reasons a [`StallDetector`] could not classify chain health deterministically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
+    /// Network height was not supplied in the observation.
     MissingNetworkHeight,
+    /// Connected peers were reported, but maximum peer height was missing.
     MissingPeerHeight,
+    /// Observation timestamp preceded the last recorded progress timestamp.
     ClockRegression,
+    /// Supplied network height disagreed with `max(local_height, max_peer_height)`.
     InconsistentHeights,
+    /// Expected validator count was zero.
     MissingValidatorSet,
+    /// Active validator count exceeded the expected validator set size.
     InconsistentValidatorSet,
+    /// Stall duration threshold elapsed with zero connected peers.
     NoConnectivity,
 }
 
+/// Deterministic consensus liveness classification produced by [`StallDetector`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DetectionResult {
+    /// Local chain progress is within configured stall thresholds.
     Healthy {
+        /// Local block height at observation time.
         local_height: u32,
+        /// Observed network height.
         network_height: u32,
     },
+    /// Local chain progress stopped past a configured stall threshold with peer connectivity.
     Stalled {
+        /// Highest crossed stall severity level.
         level: StallLevel,
+        /// Local block height at observation time.
         local_height: u32,
+        /// Observed network height.
         network_height: u32,
+        /// Elapsed milliseconds since the last local block height advance.
         no_progress_ms: u64,
     },
+    /// Required observation inputs were missing, inconsistent, or lacked connectivity.
     Unknown {
+        /// Specific reason deterministic classification could not conclude healthy or stalled.
         reason: UnknownReason,
     },
 }
 
 impl DetectionResult {
+    /// Returns the detected [`StallLevel`] when the result is [`DetectionResult::Stalled`].
     #[must_use]
     pub const fn stall_level(&self) -> Option<StallLevel> {
         match self {
@@ -49,24 +73,38 @@ impl DetectionResult {
     }
 }
 
+/// Point-in-time consensus, height, peer, and validator metrics fed to [`StallDetector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConsensusObservation {
+    /// Local node block height.
     pub local_height: u32,
+    /// Aggregate network height derived from local and peer state.
     pub network_height: Option<u32>,
+    /// Maximum block height advertised by connected peers.
     pub max_peer_height: Option<u32>,
+    /// Unix timestamp in milliseconds of the last local block progress.
     pub last_progress_unix_ms: u64,
+    /// Unix timestamp in milliseconds when this observation was captured.
     pub observed_at_unix_ms: u64,
+    /// Current consensus view number.
     pub view_number: u32,
+    /// Number of currently connected network peers.
     pub connected_peers: u32,
+    /// Number of active validators participating in consensus.
     pub active_validators: u16,
+    /// Total expected consensus validator count.
     pub expected_validators: u16,
 }
 
+/// Strictly increasing non-progress duration thresholds defining [`StallLevel`] tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StallPolicy {
+    /// Non-progress threshold in milliseconds for [`StallLevel::Level1`].
     pub level1_after_ms: u64,
+    /// Non-progress threshold in milliseconds for [`StallLevel::Level2`].
     pub level2_after_ms: u64,
+    /// Non-progress threshold in milliseconds for [`StallLevel::Level3`].
     pub level3_after_ms: u64,
 }
 
@@ -80,12 +118,14 @@ impl Default for StallPolicy {
     }
 }
 
+/// Pure deterministic consensus stall classifier driven by a validated [`StallPolicy`].
 #[derive(Debug, Clone)]
 pub struct StallDetector {
     policy: StallPolicy,
 }
 
 impl StallDetector {
+    /// Validates `policy` thresholds and constructs a [`StallDetector`].
     pub fn new(policy: StallPolicy) -> Result<Self, StallPolicyError> {
         if policy.level1_after_ms == 0
             || policy.level1_after_ms >= policy.level2_after_ms
@@ -96,6 +136,7 @@ impl StallDetector {
         Ok(Self { policy })
     }
 
+    /// Deterministically classifies `observation` into healthy, stalled, or unknown state.
     #[must_use]
     pub fn detect(&self, observation: &ConsensusObservation) -> DetectionResult {
         let Some(network_height) = observation.network_height else {
@@ -164,9 +205,11 @@ impl StallDetector {
     }
 }
 
+/// Errors returned when constructing a [`StallDetector`] from a [`StallPolicy`].
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StallPolicyError {
+    /// Policy thresholds were zero or not strictly increasing across levels.
     #[error("stall thresholds must be non-zero and strictly increasing")]
     InvalidThresholds,
 }

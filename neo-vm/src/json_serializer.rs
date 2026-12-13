@@ -10,7 +10,9 @@ use num_traits::{FromPrimitive, ToPrimitive};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use std::collections::HashSet;
 
+mod deserialize;
 /// JSON serialization utilities for VM stack items.
+#[derive(Debug, Clone, Copy)]
 pub struct JsonSerializer;
 
 impl JsonSerializer {
@@ -27,13 +29,140 @@ impl JsonSerializer {
     /// `<`, `>`, `&`, `'`, `+`, `` ` ``. This differs from serde_json's minimal escape
     /// set, so we bypass serde_json's string output and write our own JSON encoder.
     pub fn serialize_to_byte_array(item: &StackItem, max_size: u32) -> Result<Vec<u8>, String> {
-        let json = Self::serialize_to_json(item)?;
-        let mut payload = Vec::new();
-        Self::write_json_value(&json, &mut payload);
-        if payload.len() > max_size as usize {
-            return Err("JSON output too large".to_string());
+        let max_len = max_size as usize;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        enum WriteTask {
+            Item(StackItem),
+            Leave((usize, StackItemType)),
+            Key(String),
+            Literal(&'static [u8]),
         }
-        Ok(payload)
+
+        let mut tasks = vec![WriteTask::Item(item.clone())];
+        while let Some(task) = tasks.pop() {
+            match task {
+                WriteTask::Literal(bytes) => out.extend_from_slice(bytes),
+                WriteTask::Key(key) => Self::write_json_string(&key, &mut out),
+                WriteTask::Leave(identity) => {
+                    seen.remove(&identity);
+                }
+                WriteTask::Item(current) => match current {
+                    StackItem::Null => out.extend_from_slice(b"null"),
+                    StackItem::Boolean(true) => out.extend_from_slice(b"true"),
+                    StackItem::Boolean(false) => out.extend_from_slice(b"false"),
+                    StackItem::Integer(integer) => {
+                        let int_value = integer
+                            .to_bigint()
+                            .to_i64()
+                            .ok_or_else(|| "Integer out of safe JSON range".to_string())?;
+                        if !(Self::MIN_SAFE_INTEGER..=Self::MAX_SAFE_INTEGER).contains(&int_value) {
+                            return Err("Integer out of safe JSON range".to_string());
+                        }
+                        let _ = std::io::Write::write_fmt(&mut out, format_args!("{int_value}"));
+                    }
+                    StackItem::ByteString(bytes) => {
+                        let text = std::str::from_utf8(&bytes)
+                            .map_err(|_| "Invalid UTF-8 string".to_string())?;
+                        Self::write_json_string(text, &mut out);
+                    }
+                    StackItem::Buffer(buffer) => {
+                        buffer.with_data(|data| -> Result<(), String> {
+                            let text = std::str::from_utf8(data)
+                                .map_err(|_| "Invalid UTF-8 string".to_string())?;
+                            Self::write_json_string(text, &mut out);
+                            Ok(())
+                        })?;
+                    }
+                    StackItem::Pointer(_) => {
+                        return Err("Cannot serialize Pointer to JSON".to_string());
+                    }
+                    StackItem::InteropInterface(_) => {
+                        return Err("Cannot serialize InteropInterface to JSON".to_string());
+                    }
+                    StackItem::Array(array) => {
+                        let identity = (array.id(), StackItemType::Array);
+                        if !seen.insert(identity) {
+                            return Err("Cyclic compound references cannot be serialized to JSON."
+                                .to_string());
+                        }
+                        out.push(b'[');
+                        tasks.push(WriteTask::Leave(identity));
+                        tasks.push(WriteTask::Literal(b"]"));
+                        let items = array.items();
+                        if !items.is_empty() && out.len().saturating_add(items.len()) > max_len {
+                            return Err("JSON output too large".to_string());
+                        }
+                        for (index, elem) in items.into_iter().enumerate().rev() {
+                            tasks.push(WriteTask::Item(elem));
+                            if index > 0 {
+                                tasks.push(WriteTask::Literal(b","));
+                            }
+                        }
+                    }
+                    StackItem::Struct(structure) => {
+                        let identity = (structure.id(), StackItemType::Struct);
+                        if !seen.insert(identity) {
+                            return Err("Cyclic compound references cannot be serialized to JSON."
+                                .to_string());
+                        }
+                        out.push(b'[');
+                        tasks.push(WriteTask::Leave(identity));
+                        tasks.push(WriteTask::Literal(b"]"));
+                        let items = structure.items();
+                        if !items.is_empty() && out.len().saturating_add(items.len()) > max_len {
+                            return Err("JSON output too large".to_string());
+                        }
+                        for (index, elem) in items.into_iter().enumerate().rev() {
+                            tasks.push(WriteTask::Item(elem));
+                            if index > 0 {
+                                tasks.push(WriteTask::Literal(b","));
+                            }
+                        }
+                    }
+                    StackItem::Map(map) => {
+                        let identity = (map.id(), StackItemType::Map);
+                        if !seen.insert(identity) {
+                            return Err("Cyclic compound references cannot be serialized to JSON."
+                                .to_string());
+                        }
+                        out.push(b'{');
+                        tasks.push(WriteTask::Leave(identity));
+                        tasks.push(WriteTask::Literal(b"}"));
+                        let entries = map.iter();
+                        if entries.len() > 0
+                            && out.len().saturating_add(entries.len().saturating_mul(3)) > max_len
+                        {
+                            return Err("JSON output too large".to_string());
+                        }
+                        let mut encoded_entries = Vec::with_capacity(entries.len());
+                        for (k, v) in entries {
+                            let key_bytes = match k {
+                                StackItem::ByteString(bytes) => bytes,
+                                StackItem::Buffer(buffer) => buffer.data(),
+                                _ => return Err("Map key must be a byte string".to_string()),
+                            };
+                            let key_str = String::from_utf8(key_bytes)
+                                .map_err(|_| "Invalid UTF-8 in map key".to_string())?;
+                            encoded_entries.push((key_str, v));
+                        }
+                        for (index, (k, v)) in encoded_entries.into_iter().enumerate().rev() {
+                            tasks.push(WriteTask::Item(v));
+                            tasks.push(WriteTask::Literal(b":"));
+                            tasks.push(WriteTask::Key(k));
+                            if index > 0 {
+                                tasks.push(WriteTask::Literal(b","));
+                            }
+                        }
+                    }
+                },
+            }
+            if out.len() > max_len {
+                return Err("JSON output too large".to_string());
+            }
+        }
+        Ok(out)
     }
 
     /// Encodes a `serde_json::Value` to UTF-8 JSON bytes using .NET
@@ -193,14 +322,16 @@ impl JsonSerializer {
                     }
                     Ok(Some(JsonValue::Number(JsonNumber::from(int_value))))
                 }
-                StackItem::ByteString(bytes) => Ok(Some(JsonValue::String(
-                    String::from_utf8_lossy(bytes).to_string(),
-                ))),
-                StackItem::Buffer(buffer) => {
-                    Ok(Some(JsonValue::String(buffer.with_data(|data| {
-                        String::from_utf8_lossy(data).to_string()
-                    }))))
+                StackItem::ByteString(bytes) => {
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| "Invalid UTF-8 string".to_string())?;
+                    Ok(Some(JsonValue::String(text.to_string())))
                 }
+                StackItem::Buffer(buffer) => buffer.with_data(|data| {
+                    let text = std::str::from_utf8(data)
+                        .map_err(|_| "Invalid UTF-8 string".to_string())?;
+                    Ok(Some(JsonValue::String(text.to_string())))
+                }),
                 StackItem::Pointer(_) => Err("Cannot serialize Pointer to JSON".to_string()),
                 StackItem::InteropInterface(_) => {
                     Err("Cannot serialize InteropInterface to JSON".to_string())
@@ -358,123 +489,7 @@ impl JsonSerializer {
             }
         }
     }
-
-    /// Deserializes a JSON payload into a [`StackItem`].
-    pub fn deserialize(json: &[u8], max_depth: usize) -> Result<StackItem, String> {
-        let value: JsonValue = serde_json::from_slice(json).map_err(|e| e.to_string())?;
-        Self::deserialize_from_json(&value, max_depth)
-    }
-
-    /// Deserializes a [`JsonValue`] into a stack item.
-    pub fn deserialize_from_json(value: &JsonValue, max_depth: usize) -> Result<StackItem, String> {
-        Self::deserialize_internal(value, 0, max_depth)
-    }
-
-    fn deserialize_internal(
-        value: &JsonValue,
-        depth: usize,
-        max_depth: usize,
-    ) -> Result<StackItem, String> {
-        if depth >= max_depth {
-            return Err("Maximum JSON depth exceeded".to_string());
-        }
-
-        match value {
-            JsonValue::Null => Ok(StackItem::null()),
-            JsonValue::Bool(b) => Ok(StackItem::from_bool(*b)),
-            JsonValue::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Ok(StackItem::from_int(BigInt::from(i)))
-                } else if let Some(u) = n.as_u64() {
-                    Ok(StackItem::from_int(BigInt::from(u)))
-                } else if let Some(f) = n.as_f64() {
-                    if !f.is_finite() || f % 1.0 != 0.0 {
-                        Err("Decimal value is not allowed".to_string())
-                    } else {
-                        // C# parity: Utf8JsonReader.GetDouble() -> JNumber -> (BigInteger)val.
-                        // Converts integer-valued floating point numbers (e.g. 1e21, 1.0, 1e5)
-                        // into BigInt.
-                        BigInt::from_f64(f)
-                            .map(StackItem::from_int)
-                            .ok_or_else(|| "Unsupported JSON number".to_string())
-                    }
-                } else {
-                    Err("Unsupported JSON number".to_string())
-                }
-            }
-            JsonValue::String(s) => Ok(StackItem::from_byte_string(s.as_bytes())),
-            JsonValue::Array(arr) => {
-                let mut items = Vec::with_capacity(arr.len());
-                for element in arr {
-                    items.push(Self::deserialize_internal(element, depth + 1, max_depth)?);
-                }
-                Ok(StackItem::from_array(items))
-            }
-            JsonValue::Object(obj) => {
-                // C# parity: JSON object → StackItem::Map preserves insertion order.
-                // serde_json's `preserve_order` feature is enabled (workspace Cargo.toml),
-                // so iterating `obj` already yields entries in source order. Construct via
-                // Vec<(K, V)> instead of BTreeMap (which would alphabetically sort the keys).
-                let mut entries = Vec::with_capacity(obj.len());
-                for (key, element) in obj {
-                    let key_item = StackItem::from_byte_string(key.as_bytes());
-                    let value_item = Self::deserialize_internal(element, depth + 1, max_depth)?;
-                    entries.push((key_item, value_item));
-                }
-                Ok(StackItem::from_map(entries))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_deserialize_numbers() {
-        let cases = [
-            ("0", Some(BigInt::from(0))),
-            ("123", Some(BigInt::from(123))),
-            ("-456", Some(BigInt::from(-456))),
-            ("1.0", Some(BigInt::from(1))),
-            ("1e5", Some(BigInt::from(100000))),
-            ("1000000000000000000000", BigInt::from_f64(1e21)),
-            ("1.5", None),
-            ("-2.7", None),
-        ];
-        for (json_str, expected) in cases {
-            let res = JsonSerializer::deserialize(json_str.as_bytes(), 10);
-            match expected {
-                Some(exp) => {
-                    let item = res.unwrap_or_else(|e| panic!("failed to parse {json_str}: {e}"));
-                    assert_eq!(item.as_int().unwrap(), exp, "mismatch for {json_str}");
-                }
-                None => {
-                    assert!(res.is_err(), "expected error for {json_str}, got {res:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn csharp_encoding_escapes_quotes_inside_strings_as_unicode() {
-        let value = serde_json::json!({
-            "Deployment": "{\"p\":\"neoz-20\",\"op\":\"deploy\"}"
-        });
-
-        let encoded = JsonSerializer::encode_value_csharp_compatible(&value);
-
-        assert_eq!(
-            encoded,
-            br#"{"Deployment":"{\u0022p\u0022:\u0022neoz-20\u0022,\u0022op\u0022:\u0022deploy\u0022}"}"#
-        );
-    }
-
-    #[test]
-    fn test_deserialize_block_1497790_payload() {
-        let json_payload = br#"{"nft":{"tokenid":"1"},"settings":{"jd_name":"OG","price":1000000000000000000000,"init_supply":80,"is_transferable":true}}"#;
-        let item = JsonSerializer::deserialize(json_payload, 10).expect("should deserialize");
-        assert!(item.as_map().is_ok());
-    }
-}
+mod tests;

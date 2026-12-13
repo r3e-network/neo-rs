@@ -1,3 +1,5 @@
+//! Integration tests for `SerializablePayload` hashing contracts.
+
 use neo_primitives::{SerializablePayload, UInt256};
 
 // Mock SerializablePayload implementation for testing

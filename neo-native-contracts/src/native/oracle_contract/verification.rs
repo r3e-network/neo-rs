@@ -18,24 +18,23 @@ use neo_protocol::payloads::get_fixed_script;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::payloads::{OracleResponse, Transaction, WitnessScope};
 use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::error::CoreResult as Result;
+use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};
 use neo_storage::persistence::PersistenceDataCache;
 
 impl OracleContract {
     pub(super) fn verify(&self, engine: &mut ApplicationEngine) -> Result<Vec<u8>> {
-        let Some(tx) = engine
-            .script_container()
-            .and_then(|container| container.as_any().downcast_ref::<Transaction>())
-        else {
+        let Some(container) = engine.script_container() else {
             return Ok(vec![0]);
         };
-        let snapshot = engine.snapshot_cache();
-        let valid = tx.attributes().iter().any(|attr| match attr {
-            TransactionAttribute::OracleResponse(response) => {
-                Self::verify_oracle_response(response, snapshot.as_ref(), tx)
-            }
-            _ => false,
-        });
+        let Some(tx) = container.as_any().downcast_ref::<Transaction>() else {
+            return Err(Error::invalid_operation(
+                "Unable to cast ScriptContainer to Transaction".to_string(),
+            ));
+        };
+        let valid = tx
+            .attributes()
+            .iter()
+            .any(|attr| matches!(attr, TransactionAttribute::OracleResponse(_)));
         Ok(vec![u8::from(valid)])
     }
 
@@ -142,5 +141,68 @@ mod tests {
             .emit_syscall("System.Contract.Call")
             .expect("System.Contract.Call interop name is valid");
         assert_eq!(builder.to_array(), get_fixed_script());
+    }
+
+    #[test]
+    fn oracle_verify_matches_csharp_attribute_presence_and_non_tx_fault() {
+        use neo_primitives::{OracleResponseCode, TriggerType};
+        use neo_protocol::ProtocolSettings;
+        use neo_protocol::payloads::{
+            Block, OracleResponse, Transaction, transaction_attribute::TransactionAttribute,
+        };
+        use neo_smart_contract::application_engine::ApplicationEngine;
+        use neo_storage::persistence::PersistenceDataCache;
+        use std::sync::Arc;
+
+        let oracle = OracleContract::new();
+
+        // 1. None container -> Ok([0]).
+        let mut eng_none = ApplicationEngine::new(
+            TriggerType::Verification,
+            None,
+            Arc::new(PersistenceDataCache::new(false)),
+            None,
+            ProtocolSettings::default(),
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+        assert_eq!(oracle.verify(&mut eng_none).unwrap(), vec![0]);
+
+        // 2. Non-Transaction Verifiable (Block) -> Err.
+        let mut eng_block = ApplicationEngine::new(
+            TriggerType::Verification,
+            Some(Arc::new(Block::new())),
+            Arc::new(PersistenceDataCache::new(false)),
+            None,
+            ProtocolSettings::default(),
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+        assert!(oracle.verify(&mut eng_block).is_err());
+
+        // 3. Transaction with OracleResponse attribute -> Ok([1]) even without request/signers
+        // (matching C# `tx?.GetAttribute<OracleResponse>() != null`).
+        let mut tx = Transaction::new();
+        tx.set_attributes(vec![TransactionAttribute::OracleResponse(OracleResponse {
+            id: 42,
+            code: OracleResponseCode::Success,
+            result: b"ok".to_vec(),
+        })]);
+        let mut eng_tx = ApplicationEngine::new(
+            TriggerType::Verification,
+            Some(Arc::new(tx)),
+            Arc::new(PersistenceDataCache::new(false)),
+            None,
+            ProtocolSettings::default(),
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+        assert_eq!(oracle.verify(&mut eng_tx).unwrap(), vec![1]);
     }
 }

@@ -1,3 +1,4 @@
+use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
 use crate::{
     error::{StorageError, StorageResult},
     persistence::{
@@ -16,17 +17,18 @@ use crate::{
     },
     types::{StorageItem, StorageKey},
 };
+use hashbrown::HashMap as FastHashMap;
 use parking_lot::{Mutex, RwLock};
 use rocksdb::{
     DB, DBIteratorWithThreadMode, ReadOptions, Snapshot as DbSnapshot, WriteBatch, WriteOptions,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs, mem,
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tracing::{debug, error, warn};
@@ -48,7 +50,7 @@ pub struct RocksDbStore {
     pub(crate) db: Arc<DB>,
     pub(crate) snapshot_handlers: SnapshotHandlers,
     pub(crate) batch_committer: Arc<BatchCommitter>,
-    pub(crate) batch_config: RwLock<WriteBatchConfig>,
+    pub(crate) batch_config: Arc<RwLock<WriteBatchConfig>>,
     /// The batch configuration the store was opened with. A mode that is
     /// switched off returns to it, not to a preset of its own.
     opening_batch_config: WriteBatchConfig,
@@ -63,10 +65,33 @@ pub struct RocksDbStore {
     /// Serializes cache invalidation against cache fills: a fill may only
     /// publish a value whose observed generation is still current.
     cache_gate: Arc<RwLock<()>>,
-    /// Set when a write was accepted with the WAL disabled. Such a write has no
-    /// durable copy until its memtable is flushed, even after the batch
-    /// configuration is restored to WAL-backed mode.
-    memtable_only_writes: Arc<AtomicBool>,
+    /// Monotonic generation incremented on every WAL-disabled write.
+    pub(crate) wal_disabled_write_gen: Arc<AtomicU64>,
+    /// Highest `wal_disabled_write_gen` known to have reached disk via `flush_opt`.
+    pub(crate) flushed_memtable_gen: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for RocksDbStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RocksDbStore")
+            .field("path", &self.db.path())
+            .field("opening_batch_config", &self.opening_batch_config)
+            .field("has_read_cache", &self.read_cache.is_some())
+            .field("read_ahead_config", &self.read_ahead_config)
+            .field(
+                "cache_generation",
+                &self.cache_generation.load(Ordering::Relaxed),
+            )
+            .field(
+                "wal_disabled_write_gen",
+                &self.wal_disabled_write_gen.load(Ordering::Relaxed),
+            )
+            .field(
+                "flushed_memtable_gen",
+                &self.flushed_memtable_gen.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl RocksDbStore {
@@ -112,14 +137,15 @@ impl RocksDbStore {
             db,
             snapshot_handlers: SnapshotHandlers::default(),
             batch_committer,
-            batch_config: RwLock::new(batch_config),
+            batch_config: Arc::new(RwLock::new(batch_config)),
             opening_batch_config: batch_config,
             read_cache,
             read_ahead_config,
             caches,
             cache_generation: Arc::new(AtomicU64::new(0)),
             cache_gate: Arc::new(RwLock::new(())),
-            memtable_only_writes: Arc::new(AtomicBool::new(false)),
+            wal_disabled_write_gen: Arc::new(AtomicU64::new(0)),
+            flushed_memtable_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -154,17 +180,14 @@ impl RocksDbStore {
         );
     }
 
-    /// Advances the commit generation and drops the superseded keys.
-    ///
-    /// The generation bump and the key removal happen under the write side of
-    /// the invalidation gate, so no in-flight reader that observed an older
-    /// generation can republish a pre-commit value after this returns.
-    fn invalidate_read_cache(&self, keys: impl IntoIterator<Item = StorageKey>) {
+    /// Advances the commit generation and drops the superseded keys from raw bytes
+    /// without constructing temporary `StorageKey`s when no read cache is attached.
+    fn invalidate_read_cache_raw<'a>(&self, raw_keys: impl IntoIterator<Item = &'a [u8]>) {
         let _gate = self.cache_gate.write();
         self.cache_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(cache) = &self.read_cache {
-            for key in keys {
-                cache.remove(&key);
+            for raw in raw_keys {
+                cache.remove(&StorageKey::from_bytes(raw));
             }
         }
     }
@@ -246,7 +269,7 @@ fn property_bytes(properties: &str, key: &str) -> Option<usize> {
 /// value was read from the database.
 ///
 /// The generation check and the insertion happen under the read side of the
-/// invalidation gate, while [`RocksDbStore::invalidate_read_cache`] advances the
+/// invalidation gate, while [`RocksDbStore::invalidate_read_cache_raw`] advances the
 /// generation and clears superseded keys under its write side. A reader that
 /// observed an older generation therefore cannot re-insert a pre-commit value
 /// after the invalidation ran.
@@ -318,7 +341,7 @@ impl RocksDbStore {
                 message: format!("RocksDB delete failed: {err}"),
             }
         })?;
-        self.invalidate_read_cache(std::iter::once(StorageKey::from_bytes(&key)));
+        self.invalidate_read_cache_raw(std::iter::once(key.as_slice()));
         Ok(())
     }
 
@@ -330,7 +353,70 @@ impl RocksDbStore {
                 message: format!("RocksDB put failed: {err}"),
             }
         })?;
-        self.invalidate_read_cache(std::iter::once(StorageKey::from_bytes(&key)));
+        self.invalidate_read_cache_raw(std::iter::once(key.as_slice()));
+        Ok(())
+    }
+
+    /// Commits borrowed tracked entries directly into RocksDB via a single `WriteBatch`,
+    /// bypassing intermediate `RocksDbSnapshot` / `FastHashMap` allocation.
+    fn commit_tracked_entries_impl(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> StorageResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut write_opts = WriteOptions::default();
+        let mut wal_disabled = false;
+        {
+            let batch_config = self.batch_config.read();
+            write_opts.set_sync(batch_config.sync_on_flush);
+            if batch_config.disable_wal {
+                write_opts.disable_wal(true);
+                wal_disabled = true;
+            }
+        }
+
+        let batch = {
+            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::WriteBatchBuild);
+            entries.sort_unstable_by(|(lhs, _), (rhs, _)| {
+                (lhs.id().to_le_bytes(), lhs.key()).cmp(&(rhs.id().to_le_bytes(), rhs.key()))
+            });
+            let mut batch = WriteBatch::default();
+            for (key, value) in entries.iter() {
+                key.with_serialized_bytes(|raw| match value {
+                    Some(val) => batch.put(raw, val),
+                    None => batch.delete(raw),
+                });
+            }
+            batch
+        };
+
+        let write_result = {
+            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::DatabaseWrite);
+            self.db.write_opt(batch, &write_opts)
+        };
+        if let Err(err) = write_result {
+            error!(target: "neo", error = %err, "rocksdb direct commit failed");
+            return Err(StorageError::CommitFailed(format!(
+                "RocksDB write failed: {err}"
+            )));
+        }
+        if wal_disabled {
+            self.wal_disabled_write_gen.fetch_add(1, Ordering::AcqRel);
+        }
+
+        {
+            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
+            let _gate = self.cache_gate.write();
+            self.cache_generation.fetch_add(1, Ordering::AcqRel);
+            if let Some(cache) = &self.read_cache {
+                cache.remove_batch(entries.iter().map(|(key, _)| *key));
+            }
+        }
+
         Ok(())
     }
 
@@ -344,7 +430,7 @@ impl RocksDbStore {
                 message: format!("RocksDB put_sync failed: {err}"),
             }
         })?;
-        self.invalidate_read_cache(std::iter::once(StorageKey::from_bytes(&key)));
+        self.invalidate_read_cache_raw(std::iter::once(key.as_slice()));
         Ok(())
     }
 }
@@ -425,6 +511,14 @@ impl Store for RocksDbStore {
         self.read_cache_generation()
     }
 
+    fn commit_tracked_entries(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<StorageResult<()>> {
+        Some(self.commit_tracked_entries_impl(entries, profiler))
+    }
+
     fn cache_stats(&self) -> Option<StoreCacheStats> {
         Some(RocksDbStore::cache_stats(self))
     }
@@ -454,14 +548,15 @@ impl Clone for RocksDbStore {
             db: self.db.clone(),
             snapshot_handlers: SnapshotHandlers::default(),
             batch_committer: Arc::clone(&self.batch_committer),
-            batch_config: RwLock::new(*self.batch_config.read()),
+            batch_config: Arc::clone(&self.batch_config),
             opening_batch_config: self.opening_batch_config,
             read_cache: self.read_cache.clone(),
             read_ahead_config: self.read_ahead_config,
             caches: self.caches.clone(),
             cache_generation: Arc::clone(&self.cache_generation),
             cache_gate: Arc::clone(&self.cache_gate),
-            memtable_only_writes: Arc::clone(&self.memtable_only_writes),
+            wal_disabled_write_gen: Arc::clone(&self.wal_disabled_write_gen),
+            flushed_memtable_gen: Arc::clone(&self.flushed_memtable_gen),
         }
     }
 }

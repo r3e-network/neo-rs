@@ -8,33 +8,50 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use url::Url;
 
+/// Top-level configuration loaded from the validator TOML file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct ValidatorConfig {
+    /// Network magic and protocol configuration settings.
     pub network: NetworkConfig,
+    /// Local storage, polling, and execution parameters for the validator.
     pub validator: ValidationConfig,
+    /// Upstream configuration for the `neo-cli` reference node.
     pub neo_cli: UpstreamConfig,
+    /// Upstream configuration for the `neo-go` reference node.
     pub neo_go: UpstreamConfig,
+    /// Authentication tokens, listener bindings, and RPC policy limits.
     pub security: SecurityConfig,
 }
 
+/// Network identity and protocol definition overrides.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
+    /// Expected Neo network magic number.
     pub magic: Option<u32>,
+    /// Optional explicit path to the protocol configuration file.
     pub protocol_path: Option<PathBuf>,
 }
 
+/// Validator runtime, storage, and block verification settings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ValidationConfig {
+    /// Directory for the validator's local blockchain and state-root database.
     pub data_path: PathBuf,
+    /// File path for the append-only JSONL audit journal.
     pub audit_path: PathBuf,
+    /// Interval in milliseconds between upstream tip polling iterations.
     pub poll_interval_ms: u64,
+    /// Timeout in milliseconds for individual upstream RPC requests.
     pub rpc_timeout_ms: u64,
+    /// Maximum number of blocks verified in a single polling iteration.
     pub max_catch_up_blocks: u32,
+    /// Maximum allowed serialized block payload size in bytes.
     pub max_block_bytes: usize,
+    /// Whether application execution logs are required from both upstreams.
     pub require_application_logs: bool,
     /// `canonical` (default), `auto`, or fail-closed dual-execution `verify`.
     pub execution_mode: String,
@@ -55,27 +72,43 @@ impl Default for ValidationConfig {
     }
 }
 
+/// Connection, directory, and local proxy settings for a single upstream node.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpstreamConfig {
+    /// Filesystem directory containing the upstream node's configuration.
     pub path: PathBuf,
+    /// Base HTTP or HTTPS JSON-RPC endpoint URL for the upstream node.
     pub rpc_url: String,
+    /// Socket address on which the fail-closed RPC proxy listens for this upstream.
     pub proxy_listen: Option<SocketAddr>,
+    /// Environment variable name holding the upstream RPC basic-auth username.
     pub rpc_username_env: Option<String>,
+    /// Environment variable name holding the upstream RPC basic-auth password.
     pub rpc_password_env: Option<String>,
 }
 
+/// Listener bindings, bearer token digests, and size/method restrictions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
+    /// Loopback socket address for the validator administrative API.
     pub admin_listen: SocketAddr,
+    /// Hex-encoded SHA-256 digest of the administrative bearer token.
     pub admin_token_sha256: String,
+    /// Hex-encoded SHA-256 digest of the read-only status bearer token.
     pub read_token_sha256: String,
+    /// Optional hex-encoded SHA-256 digest of the proxy bearer token.
     pub proxy_token_sha256: Option<String>,
+    /// Allowlist of JSON-RPC method names permitted through the RPC proxy.
     pub allowed_methods: BTreeSet<String>,
+    /// Maximum HTTP request body size in bytes accepted by proxy and admin listeners.
     pub max_request_body_bytes: usize,
+    /// Maximum HTTP response body size in bytes read from upstream nodes.
     pub max_response_body_bytes: usize,
+    /// Whether non-loopback proxy listen addresses are permitted.
     pub allow_public_proxy: bool,
+    /// Whether non-loopback HTTPS upstream RPC endpoints are permitted.
     pub allow_remote_upstreams: bool,
 }
 
@@ -95,6 +128,7 @@ impl Default for SecurityConfig {
     }
 }
 
+/// Redacted SHA-256 digest of a bearer authentication token.
 #[derive(Clone)]
 pub struct TokenDigest([u8; 32]);
 
@@ -105,6 +139,7 @@ impl std::fmt::Debug for TokenDigest {
 }
 
 impl TokenDigest {
+    /// Parses a 32-byte hex-encoded SHA-256 token digest for `field`.
     pub fn parse(value: &str, field: &str) -> Result<Self> {
         let bytes = Hex::decode(value).with_context(|| format!("{field} must be hex"))?;
         let array: [u8; 32] = bytes
@@ -113,22 +148,28 @@ impl TokenDigest {
         Ok(Self(array))
     }
 
+    /// Computes a [`TokenDigest`] by hashing a raw bearer token string.
     pub fn from_token(token: &str) -> Self {
         Self(Crypto::sha256(token.as_bytes()))
     }
 
+    /// Performs constant-time verification of `presented` against this digest.
     pub fn verify(&self, presented: &str) -> bool {
         ct_hash_eq(&self.0, &Crypto::sha256(presented.as_bytes()))
     }
 }
 
+/// Basic-auth credentials loaded from environment variables for an upstream node.
 #[derive(Debug, Clone)]
 pub struct UpstreamCredentials {
+    /// Zeroized basic-auth username.
     pub username: zeroize::Zeroizing<String>,
+    /// Zeroized basic-auth password.
     pub password: zeroize::Zeroizing<String>,
 }
 
 impl UpstreamConfig {
+    /// Resolves optional upstream basic-auth credentials from configured environment variables.
     pub fn credentials(&self) -> Result<Option<UpstreamCredentials>> {
         match (&self.rpc_username_env, &self.rpc_password_env) {
             (None, None) => Ok(None),
@@ -153,6 +194,7 @@ impl UpstreamConfig {
         }
     }
 
+    /// Parses and validates the upstream HTTP(S) URL, rejecting embedded credentials.
     pub fn parsed_url(&self) -> Result<Url> {
         let url = Url::parse(&self.rpc_url).context("invalid upstream rpc_url")?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -166,6 +208,7 @@ impl UpstreamConfig {
 }
 
 impl ValidatorConfig {
+    /// Loads and validates a [`ValidatorConfig`] from the TOML file at `path`.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -174,6 +217,7 @@ impl ValidatorConfig {
         Ok(config)
     }
 
+    /// Validates security boundaries, listeners, credentials, and execution limits.
     pub fn validate(&self) -> Result<()> {
         self.validator
             .execution_mode
@@ -213,9 +257,11 @@ impl ValidatorConfig {
         if !self.security.admin_listen.ip().is_loopback() {
             bail!("security.admin_listen must be loopback");
         }
-        TokenDigest::parse(&self.security.admin_token_sha256, "admin_token_sha256")?;
-        TokenDigest::parse(&self.security.read_token_sha256, "read_token_sha256")?;
-        if self.security.admin_token_sha256 == self.security.read_token_sha256 {
+        let admin_digest =
+            TokenDigest::parse(&self.security.admin_token_sha256, "admin_token_sha256")?;
+        let read_digest =
+            TokenDigest::parse(&self.security.read_token_sha256, "read_token_sha256")?;
+        if ct_hash_eq(&admin_digest.0, &read_digest.0) {
             bail!("admin and read tokens must be different");
         }
         if self.security.allow_public_proxy {
@@ -299,5 +345,38 @@ mod tests {
         let mut config = ValidatorConfig::default();
         config.security.admin_listen = "0.0.0.0:20400".parse().unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn mixed_case_duplicate_admin_and_read_token_digests_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join("cli");
+        let go_dir = dir.path().join("go");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&go_dir).unwrap();
+
+        let mut config = ValidatorConfig::default();
+        config.network.magic = Some(860_833_102);
+        config.neo_cli.path = cli_dir;
+        config.neo_cli.rpc_url = "http://127.0.0.1:10332".to_owned();
+        config.neo_cli.proxy_listen = Some("127.0.0.1:20332".parse().unwrap());
+        config.neo_go.path = go_dir;
+        config.neo_go.rpc_url = "http://127.0.0.1:10333".to_owned();
+        config.neo_go.proxy_listen = Some("127.0.0.1:20333".parse().unwrap());
+        config.validator.data_path = dir.path().join("validator-data");
+        config.validator.audit_path = dir.path().join("validator-audit.jsonl");
+        config
+            .security
+            .allowed_methods
+            .insert("getblockcount".to_owned());
+
+        let lower = "ab".repeat(32);
+        let upper = "AB".repeat(32);
+        config.security.admin_token_sha256 = lower;
+        config.security.read_token_sha256 = upper;
+        assert!(config.validate().is_err());
+
+        config.security.read_token_sha256 = "cd".repeat(32);
+        assert!(config.validate().is_ok());
     }
 }

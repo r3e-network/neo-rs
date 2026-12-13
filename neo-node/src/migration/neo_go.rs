@@ -12,7 +12,7 @@ use tracing::info;
 /// - chains/mainnet/*.db - BoltDB storage
 /// - config.yml - configuration file
 /// - Different key encoding than neo-cli
-pub async fn migrate(config: &MigrationConfig) -> Result<MigrationResult> {
+pub(crate) async fn migrate(config: &MigrationConfig) -> Result<MigrationResult> {
     info!("Migrating from neo-go at {}", config.source_dir.display());
 
     // Step 1: Parse protocol configuration from config.yml

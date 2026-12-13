@@ -665,3 +665,97 @@ fn verify_mode_falls_back_without_isolated_context() {
         Some("missing isolated verification context")
     );
 }
+
+#[test]
+fn direct_transfer_requires_allow_call_and_uses_persisting_height_hardforks() {
+    use neo_native_contracts::PolicyContract;
+    use neo_protocol::Hardfork;
+    use neo_smart_contract::application_engine::DirectTransferDeclineReason;
+    use neo_storage::{StorageItem, StorageKey};
+
+    let gas = GasToken::new();
+    let neo = NeoToken::new();
+    let from = UInt160::from_bytes(&[26; 20]).unwrap();
+    let to = UInt160::from_bytes(&[27; 20]).unwrap();
+    let script = transfer_script(gas.hash(), from, to, 1000);
+    let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+
+    // 1. Direct dispatch must respect current frame CallFlags (READ_STATES | ALLOW_CALL).
+    for restricted_flags in [
+        CallFlags::STATES | CallFlags::READ_STATES,
+        CallFlags::ALLOW_CALL,
+        CallFlags::NONE,
+    ] {
+        let snapshot = funded_snapshot(&gas, from, 10_000);
+        let mut canonical = make_engine(Some(transaction(&script, from)), Arc::clone(&snapshot));
+        canonical
+            .load_script(script.clone(), restricted_flags, None)
+            .unwrap();
+        let canonical_state = canonical.execute_allow_fault();
+
+        let mut direct = make_engine(Some(transaction(&script, from)), snapshot);
+        direct
+            .load_script(script.clone(), restricted_flags, None)
+            .unwrap();
+        assert_eq!(
+            direct.direct_transfer_decline_reason(&params),
+            Some(DirectTransferDeclineReason::EngineState)
+        );
+        let report = execute_application_script(
+            &mut direct,
+            &ExecutionRequest::new(ExecutionMode::Auto)
+                .with_transfer(Some(&params))
+                .with_script(Some(&script)),
+        );
+        assert_eq!(report.strategy, ExecutionStrategy::Canonical);
+        assert_eq!(report.state, VmState::FAULT);
+        assert_eq!(direct.state(), canonical_state);
+    }
+
+    // 2. Hardfork checks must use persisting_index() rather than Ledger current_block_index().
+    let neo_from = bft_account();
+    let neo_script = transfer_script(neo.hash(), neo_from, to, 1);
+    let neo_params = Nep17Parser::parse_transfer_script(&neo_script).unwrap();
+    let snapshot = neo_funded_snapshot();
+    snapshot.add(
+        StorageKey::create_with_uint160(PolicyContract::new().id(), 15, &to),
+        StorageItem::from_bytes(vec![]),
+    );
+
+    let mut settings = genesis_settings();
+    settings.hardforks.insert(Hardfork::HfHuyao, 1);
+    let block_height_1 = Block::new(
+        BlockHeader::new(
+            0,
+            Default::default(),
+            Default::default(),
+            1_468_595_301_000,
+            0,
+            1,
+            0,
+            UInt160::zero(),
+            vec![],
+        ),
+        vec![],
+    );
+    let mut engine = ApplicationEngine::new_with_shared_block(
+        TriggerType::Application,
+        Some(transaction(&neo_script, neo_from)),
+        Arc::clone(&snapshot),
+        Some(Arc::new(
+            neo_protocol::execution::conversions::convert_ledger_block(block_height_1),
+        )),
+        settings,
+        TEST_MODE_GAS,
+        None,
+        neo_native_contracts::composition::default_native_services(),
+    )
+    .expect("application engine");
+    engine
+        .load_script(neo_script.clone(), CallFlags::ALL, None)
+        .unwrap();
+    assert_eq!(
+        engine.direct_transfer_decline_reason(&neo_params),
+        Some(DirectTransferDeclineReason::ParticipantKind)
+    );
+}

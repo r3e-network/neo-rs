@@ -139,7 +139,8 @@ fn registers_only_canonically_supported_state_methods() {
             "getstateheight",
             "getproof",
             "verifyproof",
-            "getstate"
+            "getstate",
+            "findstates"
         ]
     );
 }
@@ -149,7 +150,7 @@ async fn reports_real_local_and_validated_heights() {
     let (system, server, _temp) = make_server();
     let height = RpcServerState::get_state_height(&server, &[]).expect("state height");
     assert_eq!(height["localrootindex"], 0);
-    assert_eq!(height["validatedrootindex"], 0);
+    assert_eq!(height["validatedrootindex"], Value::Null);
     system.shutdown().await.expect("shutdown");
 }
 
@@ -388,5 +389,122 @@ async fn proof_methods_require_the_state_service() {
         RpcServerState::get_state(&server, &params),
         RpcError::method_not_found(),
     );
+    expect_code(
+        RpcServerState::find_states(&server, &params),
+        RpcError::method_not_found(),
+    );
     bare.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn findstates_paginates_and_matches_verifyproof() {
+    let (system, server, _temp) = make_server();
+    let nodes = Arc::new(MemoryNodes::default());
+    let mut trie = Trie::new(nodes.clone(), None, false);
+    let state = ContractState::new(
+        TOKEN_ID,
+        token_hash(),
+        NefFile::new("neo-rs-test".to_string(), vec![OpCode::RET.byte()]),
+        ContractManifest::new("proof-token".to_string()),
+    );
+    let contract = BinarySerializer::serialize_stack_value(
+        &state.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .expect("serialize contract state");
+    trie.put(
+        &StorageKey::new(-1, ContractManagement::contract_storage_key(&token_hash())).to_array(),
+        contract.as_slice(),
+    )
+    .expect("put contract");
+    for suffix in [b"\x20a".as_slice(), b"\x20b", b"\x20c"] {
+        trie.put(
+            &StorageKey::new(TOKEN_ID, suffix.to_vec()).to_array(),
+            &[suffix[1]],
+        )
+        .expect("put item");
+    }
+    trie.commit().expect("commit");
+    let root = trie.root_hash().expect("root");
+    let mut cache = system.context().store_cache();
+    for (mpt_key, value) in nodes.0.lock().unwrap().clone() {
+        cache
+            .try_add(
+                neo_state_service::record_schema::trie_node_key(&mpt_key),
+                StorageItem::from_bytes(value),
+            )
+            .expect("stage trie node");
+    }
+    cache.try_commit().expect("persist seeded state");
+
+    let page1 = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root.to_string()),
+            json!(token_hash().to_string()),
+            json!(STANDARD.encode([0x20u8])),
+            Value::Null,
+            json!(2),
+        ],
+    )
+    .expect("page1");
+    assert_eq!(page1.get("truncated"), Some(&json!(true)));
+    let results = page1
+        .get("results")
+        .and_then(Value::as_array)
+        .expect("results");
+    assert_eq!(results.len(), 2);
+    let first_proof = page1
+        .get("firstProof")
+        .and_then(Value::as_str)
+        .expect("firstProof");
+    let verified =
+        RpcServerState::verify_proof(&server, &[json!(root.to_string()), json!(first_proof)])
+            .expect("verify firstProof");
+    assert_eq!(verified, json!(STANDARD.encode(b"a")));
+
+    let cursor_key = results[1]
+        .get("key")
+        .and_then(Value::as_str)
+        .expect("cursor key");
+    let page2 = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root.to_string()),
+            json!(token_hash().to_string()),
+            json!(STANDARD.encode([0x20u8])),
+            json!(cursor_key),
+            json!(2),
+        ],
+    )
+    .expect("page2");
+    assert_eq!(page2.get("truncated"), Some(&json!(false)));
+    assert!(page2.get("lastProof").is_none());
+
+    // C# StatePlugin.FindStates parity: count <= 0 defaults to MaxFindResultItems.
+    let zero_count = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root.to_string()),
+            json!(token_hash().to_string()),
+            json!(STANDARD.encode([0x20u8])),
+            Value::Null,
+            json!(0),
+        ],
+    )
+    .expect("count=0 defaults to MAX_FIND_STATES_RESULTS");
+    assert_eq!(zero_count["results"].as_array().unwrap().len(), 3);
+    let neg_count = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root.to_string()),
+            json!(token_hash().to_string()),
+            json!(STANDARD.encode([0x20u8])),
+            Value::Null,
+            json!(-1),
+        ],
+    )
+    .expect("count=-1 defaults to MAX_FIND_STATES_RESULTS");
+    assert_eq!(neg_count["results"].as_array().unwrap().len(), 3);
+    system.shutdown().await.expect("shutdown");
 }

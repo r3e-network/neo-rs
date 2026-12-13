@@ -21,6 +21,7 @@ pub struct NetworkAddressWithTime {
 }
 
 impl NetworkAddressWithTime {
+    /// Creates an address record with timestamp, IP address, and advertised capabilities.
     pub fn new(timestamp: u32, address: IpAddr, capabilities: Vec<NodeCapability>) -> Self {
         Self {
             timestamp,
@@ -33,7 +34,6 @@ impl NetworkAddressWithTime {
     pub fn endpoint(&self) -> Option<SocketAddr> {
         self.capabilities.iter().find_map(|cap| match cap {
             NodeCapability::TcpServer { port } => Some(SocketAddr::new(self.address, *port)),
-            NodeCapability::WsServer { port } => Some(SocketAddr::new(self.address, *port)),
             _ => None,
         })
     }
@@ -91,5 +91,28 @@ impl Serializable for NetworkAddressWithTime {
             address,
             capabilities,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn endpoint_uses_tcp_server_only_and_ignores_ws_server() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ws_only = NetworkAddressWithTime::new(0, ip, vec![NodeCapability::ws_server(20334)]);
+        assert_eq!(ws_only.endpoint(), None);
+
+        let tcp_and_ws = NetworkAddressWithTime::new(
+            0,
+            ip,
+            vec![
+                NodeCapability::ws_server(20334),
+                NodeCapability::tcp_server(10333),
+            ],
+        );
+        assert_eq!(tcp_and_ws.endpoint(), Some(SocketAddr::new(ip, 10333)));
     }
 }

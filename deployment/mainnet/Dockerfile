@@ -38,9 +38,9 @@ WORKDIR /app
 # (`dockerfiles_copy_every_workspace_member`) fails when the two drift apart.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY neo-primitives/ neo-primitives/
-COPY neo-crypto/ neo-crypto/
+COPY neo-cryptography/ neo-cryptography/
 COPY neo-storage/ neo-storage/
-COPY neo-io/ neo-io/
+COPY neo-codec/ neo-codec/
 COPY neo-json/ neo-json/
 COPY neo-vm/ neo-vm/
 COPY neo-protocol/ neo-protocol/

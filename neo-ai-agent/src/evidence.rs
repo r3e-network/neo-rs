@@ -5,40 +5,64 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+/// Current schema version for redacted evidence bundles.
 pub const EVIDENCE_SCHEMA_VERSION: u16 = 1;
 const REDACTED: &str = "[REDACTED]";
 
+/// Category of diagnostic observation or deterministic finding carried by an [`EvidenceItem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
+    /// Local chain height and block progression observation.
     ChainProgress,
+    /// Consensus view, validator quorum, and stall observation.
     ConsensusState,
+    /// Validator participation and liveness observation.
     ValidatorState,
+    /// Peer connectivity and peer-height observation.
     PeerState,
+    /// Wall-clock timing and stall duration observation.
     Timing,
+    /// Fixed deterministic rule finding derived from node observations.
     DetectorFinding,
+    /// Deterministic transaction validation outcome in the mempool.
     TransactionValidation,
+    /// Block persistence or chain commit state observation.
     ChainCommit,
+    /// State root commit observation.
     StateRootCommit,
+    /// Signer or consensus key readiness observation.
     SignerState,
+    /// Node recovery state observation.
     RecoveryState,
+    /// Parent-validated output produced by the restricted probe worker.
     ProbeResult,
+    /// Bounded mempool transaction quarantine state observation.
     QuarantineState,
     // Keep new variants at the end to preserve existing binary enum discriminants.
+    /// Deterministic transaction execution outcome observed by the node runtime.
     TransactionExecution,
     /// A fixed local rule finding derived from a parent-validated probe result.
     ProbeRuleFinding,
 }
 
+/// Subsystem that emitted an [`EvidenceItem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
+    /// Node metrics sampler.
     NodeMetrics,
+    /// Consensus snapshot sampler.
     ConsensusSnapshot,
+    /// Peer state snapshot sampler.
     PeerSnapshot,
+    /// Fixed deterministic rule detector.
     DeterministicDetector,
+    /// Core node runtime observer.
     NodeRuntime,
+    /// Mempool admission and quarantine policy observer.
     MempoolPolicy,
+    /// Isolated restricted probe worker.
     RestrictedProbe,
 }
 
@@ -54,17 +78,23 @@ pub enum EvidenceAuthority {
     Model,
 }
 
+/// Redacted diagnostic evidence item exposed to deterministic rules and advisory models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
+    /// Unique identifier for this evidence item within a bundle or registry.
     pub id: String,
+    /// Category of evidence carried by `fields`.
     pub kind: EvidenceKind,
+    /// Subsystem that emitted the evidence.
     pub source: EvidenceSource,
+    /// Chain block height observed when the evidence was captured.
     pub observed_height: u32,
     fields: BTreeMap<String, Value>,
 }
 
 impl EvidenceItem {
+    /// Creates a validated evidence item after recursively redacting sensitive keys.
     pub fn new(
         id: impl Into<String>,
         kind: EvidenceKind,
@@ -92,6 +122,7 @@ impl EvidenceItem {
         })
     }
 
+    /// Returns the sanitized key-value payload of this evidence item.
     #[must_use]
     pub fn fields(&self) -> &BTreeMap<String, Value> {
         &self.fields
@@ -104,12 +135,17 @@ impl EvidenceItem {
     }
 }
 
+/// Versioned collection of validated, redacted [`EvidenceItem`] entries at a chain tip height.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceBundle {
+    /// Evidence bundle schema version.
     pub schema_version: u16,
+    /// Unix timestamp in milliseconds when the bundle was captured.
     pub captured_at_unix_ms: u64,
+    /// Local chain tip height when the bundle was captured.
     pub tip_height: u32,
+    /// Non-empty list of unique evidence items not exceeding `tip_height`.
     pub items: Vec<EvidenceItem>,
 }
 
@@ -117,21 +153,34 @@ pub struct EvidenceBundle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceRecord {
+    /// Identifier matching `item.id`.
     pub id: String,
+    /// Canonical SHA-256 hash covering metadata and the wrapped [`EvidenceItem`].
     pub content_hash: String,
+    /// Trust authority assigned by the receiver.
     pub authority: EvidenceAuthority,
+    /// Category matching `item.kind`.
     pub kind: EvidenceKind,
+    /// Source matching `item.source`.
     pub source: EvidenceSource,
+    /// Height matching `item.observed_height`.
     pub observed_height: u32,
+    /// Unix timestamp in milliseconds when the evidence was observed.
     pub observed_at_unix_ms: u64,
+    /// Optional transaction hash bound to this evidence record.
     pub transaction_hash: Option<String>,
+    /// Local chain tip height at the time the record was bound.
     pub tip_height: u32,
+    /// Optional block hash of the chain tip at binding time.
     pub tip_hash: Option<String>,
+    /// Version of the rule or observer that produced this record.
     pub rule_version: String,
+    /// Underlying redacted evidence item.
     pub item: EvidenceItem,
 }
 
 impl EvidenceRecord {
+    /// Wraps `item` into an integrity-hashed [`EvidenceRecord`] at `item.observed_height`.
     pub fn new(
         item: EvidenceItem,
         authority: EvidenceAuthority,
@@ -151,6 +200,7 @@ impl EvidenceRecord {
         )
     }
 
+    /// Wraps `item` into an integrity-hashed [`EvidenceRecord`] with explicit chain tip context.
     pub fn new_with_context(
         item: EvidenceItem,
         authority: EvidenceAuthority,
@@ -244,11 +294,13 @@ impl EvidenceRecord {
         Ok(record)
     }
 
+    /// Verifies both metadata consistency and the SHA-256 content hash of this record.
     pub fn verify_integrity(&self) -> Result<(), EvidenceError> {
         self.validate_metadata()?;
         self.verify_hash()
     }
 
+    /// Recomputes and verifies `content_hash` against this record's contents.
     pub fn verify_hash(&self) -> Result<(), EvidenceError> {
         if self.content_hash == self.calculate_hash()? {
             Ok(())
@@ -341,6 +393,7 @@ impl EvidenceRecord {
 }
 
 impl EvidenceBundle {
+    /// Creates and validates a non-empty evidence bundle at [`EVIDENCE_SCHEMA_VERSION`].
     pub fn new(
         captured_at_unix_ms: u64,
         tip_height: u32,
@@ -370,6 +423,7 @@ impl EvidenceBundle {
         })
     }
 
+    /// Validates the bundle schema version, non-emptiness, ID uniqueness, and item heights.
     pub fn validate(&self) -> Result<(), EvidenceError> {
         if self.schema_version != EVIDENCE_SCHEMA_VERSION {
             return Err(EvidenceError::UnsupportedVersion(self.schema_version));
@@ -382,6 +436,7 @@ impl EvidenceBundle {
         .map(|_| ())
     }
 
+    /// Returns `true` if the bundle contains an evidence item with identifier `id`.
     #[must_use]
     pub fn contains(&self, id: &str) -> bool {
         self.items.iter().any(|item| item.id == id)
@@ -435,33 +490,48 @@ fn is_sensitive_key(key: &str) -> bool {
     .any(|needle| normalized.contains(needle))
 }
 
+/// Errors returned when constructing or verifying evidence items, bundles, and records.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvidenceError {
+    /// Evidence bundle contained no items.
     #[error("evidence bundle must not be empty")]
     EmptyBundle,
+    /// Evidence item identifier was empty, oversized, or contained invalid characters.
     #[error("invalid evidence id: {0}")]
     InvalidId(String),
+    /// Evidence bundle contained duplicate item identifiers.
     #[error("duplicate evidence id: {0}")]
     DuplicateId(String),
+    /// Evidence item observed height exceeded the bundle tip height.
     #[error("evidence {evidence_id} has future height {observed}, tip is {tip}")]
     FutureHeight {
+        /// Identifier of the offending evidence item.
         evidence_id: String,
+        /// Height reported on the evidence item.
         observed: u32,
+        /// Tip height of the enclosing bundle.
         tip: u32,
     },
+    /// Evidence bundle schema version is unsupported.
     #[error("unsupported evidence schema version: {0}")]
     UnsupportedVersion(u16),
+    /// Evidence record metadata or timestamps failed validation.
     #[error("evidence record metadata is invalid")]
     InvalidRecord,
+    /// JSON serialization failed while computing an evidence digest.
     #[error("evidence record serialization failed")]
     Serialization,
+    /// Stored record hash did not match the recomputed digest.
     #[error("evidence record content hash does not match")]
     RecordHashMismatch,
+    /// Record header fields disagreed with the embedded [`EvidenceItem`].
     #[error("evidence record metadata does not match its item")]
     RecordMetadataMismatch,
+    /// Record transaction hash disagreed with the embedded item field.
     #[error("evidence record transaction binding does not match its item")]
     TransactionBindingMismatch,
+    /// Record authority is incompatible with its source and kind.
     #[error("evidence record authority is not valid for its source and kind")]
     InvalidAuthority,
 }

@@ -18,18 +18,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// only when a snapshot still holds the previous map.
 type SharedMap = Arc<BTreeMap<Vec<u8>, Vec<u8>>>;
 
-/// Bounds for a byte-prefix range in a `BTreeMap`.
-pub(crate) fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-    let start = Bound::Included(prefix.to_vec());
-    let end = prefix
+/// Exclusive byte upper bound for keys strictly past `prefix`.
+pub(crate) fn prefix_exclusive_upper(prefix: &[u8]) -> Bound<Vec<u8>> {
+    prefix
         .iter()
         .rposition(|byte| *byte != u8::MAX)
         .map_or(Bound::Unbounded, |index| {
             let mut upper = prefix[..=index].to_vec();
             upper[index] = upper[index].saturating_add(1);
             Bound::Excluded(upper)
-        });
-    (start, end)
+        })
+}
+
+/// Bounds for a byte-prefix range in a `BTreeMap`.
+pub(crate) fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    (
+        Bound::Included(prefix.to_vec()),
+        prefix_exclusive_upper(prefix),
+    )
+}
+
+/// Range bounds `[key_prefix, min(prefix_upper(key_prefix), prefix_upper(upper_bound_prefix)))`
+/// for bounded reverse scans. Returns `None` when the half-open interval is empty
+/// (e.g., when `upper_bound_prefix < key_prefix`).
+pub(crate) fn bounded_reverse_range(
+    key_prefix: Option<&[u8]>,
+    upper_bound_prefix: &[u8],
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let lower = key_prefix.map_or(Bound::Unbounded, |prefix| Bound::Included(prefix.to_vec()));
+    let prefix_upper = key_prefix.map_or(Bound::Unbounded, prefix_exclusive_upper);
+    let target_upper = prefix_exclusive_upper(upper_bound_prefix);
+    let upper = match (prefix_upper, target_upper) {
+        (Bound::Excluded(a), Bound::Excluded(b)) => Bound::Excluded(a.min(b)),
+        (Bound::Excluded(a), Bound::Unbounded) => Bound::Excluded(a),
+        (Bound::Unbounded, Bound::Excluded(b)) => Bound::Excluded(b),
+        _ => Bound::Unbounded,
+    };
+    if let (Bound::Included(lower_bytes), Bound::Excluded(upper_bytes)) = (&lower, &upper)
+        && upper_bytes <= lower_bytes
+    {
+        return None;
+    }
+    Some((lower, upper))
 }
 
 /// An in-memory Store implementation that uses BTreeMap as the underlying storage.
@@ -38,6 +68,15 @@ pub struct MemoryStore {
     snapshot_handlers: SnapshotHandlers,
     /// Monotonic commit version shared by every clone and snapshot of this store.
     generation: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("entries", &self.inner_data.try_read().map(|map| map.len()))
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryStore {
@@ -89,16 +128,36 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MemoryStore {
 
         Box::new(entries.into_iter())
     }
+
+    fn find_backward_from(
+        &self,
+        key_prefix: Option<&Vec<u8>>,
+        upper_bound_prefix: &Vec<u8>,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        let Some((lower, upper)) =
+            bounded_reverse_range(key_prefix.map(Vec::as_slice), upper_bound_prefix.as_slice())
+        else {
+            return Box::new(std::iter::empty());
+        };
+        let data = self.inner_data.read();
+        let entries: Vec<_> = data
+            .range((lower, upper))
+            .rev()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Box::new(entries.into_iter())
+    }
 }
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MemoryStore {
     fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
-        let raw_key = key.to_array();
-        self.inner_data
-            .read()
-            .get(&raw_key)
-            .cloned()
-            .map(StorageItem::from_bytes)
+        key.with_serialized_bytes(|raw_key| {
+            self.inner_data
+                .read()
+                .get(raw_key)
+                .cloned()
+                .map(StorageItem::from_bytes)
+        })
     }
 
     fn find(
@@ -166,33 +225,44 @@ impl ReadOnlyStore for MemoryStore {
 
         let data = self.inner_data.read();
         let prefix_bytes = key_prefix.map(StorageKey::to_array);
-        let start_bytes = start
-            .map(StorageKey::to_array)
-            // The cursor only narrows the range while it lies inside the
-            // namespace; anything else leaves the prefix bounds authoritative.
-            .filter(|cursor| {
-                prefix_bytes
-                    .as_ref()
-                    .is_none_or(|prefix| cursor.starts_with(prefix))
-            });
+        let start_bytes = start.map(StorageKey::to_array);
 
         let (prefix_lower, prefix_upper) = prefix_bytes
             .as_deref()
             .map_or((Bound::Unbounded, Bound::Unbounded), prefix_bounds);
         let (lower, upper) = match direction {
-            SeekDirection::Forward => (
-                start_bytes
-                    .as_ref()
-                    .map_or(prefix_lower, |cursor| Bound::Excluded(cursor.clone())),
-                prefix_upper,
-            ),
-            SeekDirection::Backward => (
-                prefix_lower,
-                start_bytes
-                    .as_ref()
-                    .map_or(prefix_upper, |cursor| Bound::Excluded(cursor.clone())),
-            ),
+            SeekDirection::Forward => {
+                let lower = match (prefix_lower, start_bytes) {
+                    (Bound::Included(p), Some(cursor)) if cursor.as_slice() < p.as_slice() => {
+                        Bound::Included(p)
+                    }
+                    (_, Some(cursor)) => Bound::Excluded(cursor),
+                    (bound, None) => bound,
+                };
+                (lower, prefix_upper)
+            }
+            SeekDirection::Backward => {
+                let upper = match (prefix_upper, start_bytes) {
+                    (Bound::Excluded(u), Some(cursor)) if u.as_slice() <= cursor.as_slice() => {
+                        Bound::Excluded(u)
+                    }
+                    (_, Some(cursor)) => Bound::Excluded(cursor),
+                    (bound, None) => bound,
+                };
+                (prefix_lower, upper)
+            }
         };
+
+        let is_empty_range = match (&lower, &upper) {
+            (Bound::Included(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
+            (Bound::Excluded(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
+            (Bound::Included(l), Bound::Included(u)) => u.as_slice() < l.as_slice(),
+            (Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
+            _ => false,
+        };
+        if is_empty_range {
+            return Vec::new();
+        }
 
         let range = data.range((lower, upper));
         match direction {
@@ -306,5 +376,40 @@ mod tests {
 
         assert_eq!(snapshot.try_get(&vec![1]), Some(vec![1]));
         assert_eq!(snapshot.try_get(&vec![2]), None);
+    }
+
+    #[test]
+    fn find_backward_from_starts_at_upper_bound_prefix() {
+        let mut store = MemoryStore::new();
+        for n in 0u8..50 {
+            store.put(vec![0x01, n], vec![n]).unwrap();
+        }
+        let limited: Vec<u8> = store
+            .find_backward_from(Some(&vec![0x01]), &vec![0x01, 20])
+            .take(4)
+            .map(|(k, _)| k[1])
+            .collect();
+        assert_eq!(limited, vec![20, 19, 18, 17]);
+
+        let snap = store.snapshot();
+        let snap_limited: Vec<u8> = snap
+            .find_backward_from(Some(&vec![0x01]), &vec![0x01, 20])
+            .take(4)
+            .map(|(k, _)| k[1])
+            .collect();
+        assert_eq!(snap_limited, vec![20, 19, 18, 17]);
+
+        // Inverted bounds (upper_bound_prefix < key_prefix) must return empty without panicking.
+        assert_eq!(
+            store
+                .find_backward_from(Some(&vec![0x05]), &vec![0x01])
+                .count(),
+            0
+        );
+        assert_eq!(
+            snap.find_backward_from(Some(&vec![0x05]), &vec![0x01])
+                .count(),
+            0
+        );
     }
 }

@@ -44,6 +44,14 @@ impl ConsensusService {
             return Err(ConsensusError::NotValidator);
         }
 
+        if self.context.last_seen_messages.is_empty() {
+            let previous_block = self.context.block_index.saturating_sub(1);
+            for validator in &self.context.validators {
+                self.context
+                    .last_seen_messages
+                    .insert(validator.index, previous_block);
+            }
+        }
         self.context.prev_hash = prev_hash;
         self.context.version = version;
         let timeout = self.context.get_timeout();
@@ -68,31 +76,43 @@ impl ConsensusService {
         Ok(())
     }
 
+    pub(in crate::service) fn rejected_message_key(msg_hash: &UInt256, witness: &[u8]) -> UInt256 {
+        let mut preimage = Vec::with_capacity(13 + 32 + witness.len());
+        preimage.extend_from_slice(b"dBFT-rejected");
+        preimage.extend_from_slice(&msg_hash.as_bytes());
+        preimage.extend_from_slice(witness);
+        let digest = neo_cryptography::Crypto::sha256(&preimage);
+        UInt256::from(digest)
+    }
+
     /// Processes a consensus message
     pub fn process_message(&mut self, payload: ConsensusPayload) -> ConsensusResult<()> {
         if !self.running {
             // Committed nodes must still respond to RecoveryRequests so that
             // lagging peers can collect the commit signatures needed to assemble
-            // the block. All other messages are ignored after commit.
-            if payload.message_type == ConsensusMessageType::RecoveryRequest {
-                return self.on_recovery_request(&payload);
+            // the block. Pre-start nodes and all other message types are ignored,
+            // while RecoveryRequests still go through hash dedup, block index,
+            // and rejected-signature caching below.
+            if self.context.state != crate::context::ConsensusState::Committed
+                || payload.message_type != ConsensusMessageType::RecoveryRequest
+            {
+                return Ok(());
             }
-            return Ok(());
         }
 
         // Compute ExtensiblePayload.Hash for deduplication (replay attack prevention).
         // C# DBFTPlugin caches messages by ExtensiblePayload.Hash (SHA256 of unsigned payload).
         let msg_hash = self.dbft_payload_hash(&payload)?;
 
-        // CPU-amplification guard: a payload whose signature verification
-        // recently failed is dropped before any secp256r1 work is redone, so an
-        // attacker replaying invalid-signature messages cannot force repeated
-        // verifications. Only hashes that actually failed verification land in
-        // the rejected cache, and the TTL bounds how long a legitimate
-        // retransmission with a valid signature over the same unsigned data
-        // could be suppressed.
+        // CPU-amplification guard: bind rejected-cache entries to both the unsigned
+        // payload hash and its witness bytes so an attacker supplying a forged
+        // witness cannot poison valid validator messages sharing the unsigned hash.
+        let rejected_hash = Self::rejected_message_key(&msg_hash, &payload.witness);
         let now = current_timestamp();
-        if self.context.has_recently_rejected_message(&msg_hash, now) {
+        if self
+            .context
+            .has_recently_rejected_message(&rejected_hash, now)
+        {
             debug!(
                 block_index = payload.block_index,
                 validator = payload.validator_index,
@@ -130,17 +150,21 @@ impl ConsensusService {
             });
         }
 
-        // Validate view number (ChangeView and Recovery messages can be for other views).
-        if !matches!(
-            payload.message_type,
+        // Validate view number (ChangeView, Commit, and Recovery messages can cross views).
+        if match payload.message_type {
             ConsensusMessageType::ChangeView
-                | ConsensusMessageType::RecoveryRequest
-                | ConsensusMessageType::RecoveryMessage
-        ) && payload.view_number != self.context.view_number
-        {
-            // Off-view messages are not accepted by the current round. Leave
-            // them unmarked so a retransmission can be handled after a view
-            // transition (RecoveryMessage is the explicit cross-view path).
+            | ConsensusMessageType::Commit
+            | ConsensusMessageType::RecoveryRequest
+            | ConsensusMessageType::RecoveryMessage => false,
+            ConsensusMessageType::PrepareRequest | ConsensusMessageType::PrepareResponse => {
+                payload.view_number != self.context.view_number
+                    || self.context.not_accepting_payloads_due_to_view_changing()
+            }
+        } {
+            // Off-view messages (and future-view Commits) are not accepted by
+            // the current round. Leave them unmarked so a retransmission can be
+            // handled after a view transition (RecoveryMessage is the explicit
+            // cross-view path).
             return Ok(());
         }
 
@@ -163,7 +187,7 @@ impl ConsensusService {
             if matches!(err, ConsensusError::SignatureVerificationFailed { .. })
                 && !payload.witness.is_empty()
             {
-                self.context.mark_message_rejected(&msg_hash, now);
+                self.context.mark_message_rejected(&rejected_hash, now);
             }
             return Err(err);
         }
@@ -225,7 +249,7 @@ impl ConsensusService {
                 let payload = self
                     .create_payload(ConsensusMessageType::RecoveryMessage, recovery.serialize())?;
                 self.broadcast(payload)?;
-                let two_block_times = self.context.expected_block_time.saturating_mul(2);
+                let two_block_times = self.context.effective_block_time().saturating_mul(2);
                 self.context.change_timer(timestamp, two_block_times);
             } else {
                 self.request_change_view(reason, timestamp)?;

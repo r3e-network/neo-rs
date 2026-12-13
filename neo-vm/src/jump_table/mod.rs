@@ -17,6 +17,7 @@ use crate::OpCode;
 use crate::StackValue;
 use crate::error::VmError;
 use crate::error::VmResult;
+use crate::evaluation_stack::EvaluationStack;
 use crate::execution_context::ExecutionContext;
 use crate::execution_engine::ExecutionEngine;
 use crate::stack_item::StackItem;
@@ -38,22 +39,68 @@ pub(crate) fn semantics_error(error: String) -> VmError {
     VmError::invalid_operation_msg(error)
 }
 
-/// Pops an operand as the value the semantics layer operates on.
+/// Pops an operand as the value the numeric/bitwise semantics layer operates on.
 ///
-/// A `Buffer` is handed over as its bytes: the operators treat buffers the same
-/// way C# `JumpTable` does, as byte strings.
+/// `Buffer` is intentionally rejected here because C# `Buffer` does not override
+/// `GetInteger()` and cannot participate in numeric/bitwise opcodes.
 #[inline]
 pub(crate) fn value_from_stack_item(item: StackItem) -> VmResult<StackValue> {
     match item {
-        StackItem::Buffer(buffer) => Ok(StackValue::ByteString(buffer.data())),
-        item => StackValue::try_from(item),
+        StackItem::Null => Ok(StackValue::Null),
+        StackItem::Boolean(value) => Ok(StackValue::Boolean(value)),
+        StackItem::Integer(value) => Ok(match value.to_i64() {
+            Some(v) => StackValue::Integer(v),
+            None => StackValue::BigInteger(value.to_signed_bytes_le()),
+        }),
+        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes)),
+        _ => Err(VmError::invalid_type_simple(
+            "Expected primitive numeric operand",
+        )),
     }
+}
+
+/// Pops an operand supporting `GetSpan()` semantics (`Boolean`, `Integer`, `ByteString`, `Buffer`)
+/// without recursing into compound items.
+#[inline]
+pub(crate) fn span_value_from_stack_item(item: StackItem) -> VmResult<StackValue> {
+    match item {
+        StackItem::Boolean(value) => Ok(StackValue::Boolean(value)),
+        StackItem::Integer(value) => Ok(match value.to_i64() {
+            Some(v) => StackValue::Integer(v),
+            None => StackValue::BigInteger(value.to_signed_bytes_le()),
+        }),
+        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes)),
+        StackItem::Buffer(buffer) => Ok(StackValue::Buffer(buffer.data())),
+        _ => Err(VmError::invalid_type_simple(
+            "Expected GetSpan-compatible operand",
+        )),
+    }
+}
+
+/// Pushes a value the semantics layer produced onto `stack`.
+#[inline]
+pub(crate) fn push_stack_value_to_stack(
+    stack: &mut EvaluationStack,
+    value: StackValue,
+) -> VmResult<()> {
+    let item = match value {
+        StackValue::Null => StackItem::Null,
+        StackValue::Boolean(b) => StackItem::from_bool(b),
+        StackValue::Integer(v) => StackItem::from_i64(v),
+        StackValue::BigInteger(bytes) => {
+            StackItem::from_int(num_bigint::BigInt::from_signed_bytes_le(&bytes))
+        }
+        StackValue::ByteString(bytes) => StackItem::from_byte_string(bytes),
+        StackValue::Buffer(bytes) => StackItem::from_buffer(bytes),
+        other => StackItem::try_from(other)?,
+    };
+    stack.push(item)
 }
 
 /// Pushes a value the semantics layer produced back onto the evaluation stack.
 #[inline]
 pub(crate) fn push_stack_value(ctx: &mut ExecutionContext, value: StackValue) -> VmResult<()> {
-    ctx.push(StackItem::try_from(value)?)
+    push_stack_value_to_stack(&mut ctx.evaluation_stack_mut(), value)
 }
 
 /// Runs the binary operator `op` over the two top-most operands.
@@ -93,6 +140,15 @@ pub struct JumpTable {
     pub(crate) handlers: [Option<InstructionHandler>; 256],
 }
 
+impl std::fmt::Debug for JumpTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let registered = self.handlers.iter().filter(|h| h.is_some()).count();
+        f.debug_struct("JumpTable")
+            .field("registered_handlers", &registered)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for JumpTable {
     fn default() -> Self {
         Self::new()
@@ -121,19 +177,31 @@ impl JumpTable {
         jump_table
     }
 
+    /// Returns a static reference to the default jump table without cloning.
+    #[must_use]
+    pub fn static_default() -> &'static Self {
+        DEFAULT.get_or_init(Self::new)
+    }
+
     /// Gets the default jump table.
     #[allow(clippy::should_implement_trait)]
     pub fn default() -> Self {
-        // Use OnceLock for safe one-time initialization
-        DEFAULT.get_or_init(Self::new).clone()
+        Self::static_default().clone()
+    }
+
+    /// Returns a static reference to the pre-`HF_Huyao` jump table without cloning.
+    #[must_use]
+    pub fn static_not_huyao() -> &'static Self {
+        NOT_HUYAO.get_or_init(Self::compose_not_huyao)
     }
 
     /// Gets the jump table used below the `HF_Huyao` hardfork (C#
     /// `NotHuyaoJumpTable`): the default table with the pre-neo-vm-PR-606
-    /// `SETITEM` and pre-PR-575 `ROLL` behaviours restored.
+    /// `SETITEM`, pre-PR-575 `ROLL`, and pointer reference-identity `CALLA` /
+    /// `EQUAL` / `NOTEQUAL` behaviours restored.
     #[must_use]
     pub fn not_huyao() -> Self {
-        NOT_HUYAO.get_or_init(Self::compose_not_huyao).clone()
+        Self::static_not_huyao().clone()
     }
 
     /// Builds the pre-`HF_Huyao` jump table (C# `ComposeNotHuyaoJumpTable`).
@@ -144,6 +212,10 @@ impl JumpTable {
         table.register(OpCode::SETITEM, compound::set_item_before_606);
         // Before https://github.com/neo-project/neo-vm/pull/575
         table.register(OpCode::ROLL, stack::roll_before_575);
+        // Pointer script identity (`ReferenceEquals`) prior to HF_Huyao
+        table.register(OpCode::CALLA, control::calla_before_huyao);
+        table.register(OpCode::EQUAL, bitwisee::equal_before_huyao);
+        table.register(OpCode::NOTEQUAL, bitwisee::not_equal_before_huyao);
 
         table
     }

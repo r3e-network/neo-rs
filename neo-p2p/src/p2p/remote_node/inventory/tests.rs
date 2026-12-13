@@ -1,0 +1,307 @@
+use super::{collect_extensible_get_data, should_reprocess_known_block};
+use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_codec::HashSetCache;
+use neo_primitives::UInt256;
+
+#[test]
+fn known_block_retry_is_limited_to_the_persistence_frontier() {
+    assert!(should_reprocess_known_block(8, 7));
+    assert!(!should_reprocess_known_block(9, 7));
+    assert!(!should_reprocess_known_block(7, 7));
+    assert!(!should_reprocess_known_block(0, u32::MAX));
+}
+
+#[test]
+fn extensible_get_data_miss_does_not_poison_sent_hashes() {
+    let mut sent_hashes = HashSetCache::new(16);
+    let hash = UInt256::from([0xAA; 32]);
+
+    // Initial GetData miss: must return nothing AND must not add `hash` to `sent_hashes`.
+    let first = collect_extensible_get_data(&sent_hashes, &[hash, hash], |_| None);
+    assert!(first.is_empty());
+    assert!(!sent_hashes.contains(&hash));
+
+    // Subsequent GetData once payload arrives: must serve once and record in `sent_hashes`.
+    let second = collect_extensible_get_data(&sent_hashes, &[hash, hash], |_| {
+        Some(ExtensiblePayload::default())
+    });
+    assert_eq!(second.len(), 1);
+    for (served_hash, _) in second {
+        sent_hashes.try_add(served_hash);
+    }
+    assert!(sent_hashes.contains(&hash));
+
+    // Follow-up GetData after it was served must be suppressed by `sent_hashes`.
+    let third =
+        collect_extensible_get_data(
+            &sent_hashes,
+            &[hash],
+            |_| Some(ExtensiblePayload::default()),
+        );
+    assert!(third.is_empty());
+}
+
+mod remote_node_backpressure_and_dedup {
+    use super::super::super::outbound_queue::DrainStep;
+    use super::super::RemoteNode;
+    use crate::TaskManagerHandle;
+    use crate::p2p::connection::PeerConnection;
+    use crate::p2p::framed::FrameConfig;
+    use crate::p2p::messages::ProtocolMessage;
+    use crate::p2p::payloads::get_block_by_index_payload::GetBlockByIndexPayload;
+    use crate::p2p::payloads::inv_payload::InvPayload;
+    use crate::p2p::payloads::transaction::Transaction;
+    use crate::p2p::payloads::{
+        VersionPayload, block::Block, extensible_payload::ExtensiblePayload,
+    };
+    use crate::p2p::{
+        ChannelsConfig, ContainsTransactionType, InventoryType, LocalNode, P2PContext,
+    };
+    use async_trait::async_trait;
+    use neo_actors::{ActorRef, ActorRuntimeResult, EventStreamHandle};
+    use neo_ledger::BlockchainHandle;
+    use neo_primitives::{UInt160, UInt256};
+    use neo_protocol::protocol_settings::ProtocolSettings;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Debug, Default)]
+    struct StubP2PContext {
+        blocks_by_hash: HashMap<UInt256, Block>,
+        blocks_by_index: HashMap<u32, UInt256>,
+        mempool_txs: HashMap<UInt256, Transaction>,
+    }
+
+    #[async_trait]
+    impl P2PContext for StubP2PContext {
+        fn highest_header_index(&self) -> u32 {
+            0
+        }
+        fn header_tip_index(&self) -> Option<u32> {
+            None
+        }
+        fn contains_block(&self, hash: &UInt256) -> bool {
+            self.blocks_by_hash.contains_key(hash)
+        }
+        fn contains_ledger_transaction(&self, _hash: &UInt256) -> bool {
+            false
+        }
+        fn event_stream(&self) -> EventStreamHandle {
+            unimplemented!()
+        }
+        fn blockchain(&self) -> BlockchainHandle {
+            unimplemented!()
+        }
+        fn task_manager(&self) -> TaskManagerHandle {
+            unimplemented!()
+        }
+        fn mempool_capacity(&self) -> usize {
+            100
+        }
+        fn is_fast_sync_mode(&self) -> bool {
+            false
+        }
+        fn current_block_index(&self) -> u32 {
+            0
+        }
+        fn try_get_block(&self, hash: &UInt256) -> Option<Block> {
+            self.blocks_by_hash.get(hash).cloned()
+        }
+        fn try_get_extensible(&self, _hash: &UInt256) -> Option<ExtensiblePayload> {
+            None
+        }
+        fn try_get_relay_extensible(&self, _hash: &UInt256) -> Option<ExtensiblePayload> {
+            None
+        }
+        fn block_hashes_from(&self, _hash_start: &UInt256, _count: usize) -> Vec<UInt256> {
+            Vec::new()
+        }
+        fn block_hash_at(&self, index: u32) -> Option<UInt256> {
+            self.blocks_by_index.get(&index).copied()
+        }
+        fn headers_from_index(
+            &self,
+            _index_start: u32,
+            _count: usize,
+        ) -> Vec<crate::p2p::payloads::header::Header> {
+            Vec::new()
+        }
+        fn try_get_transaction_from_mempool(&self, hash: &UInt256) -> Option<Transaction> {
+            self.mempool_txs.get(hash).cloned()
+        }
+        fn contains_transaction(&self, hash: &UInt256) -> ContainsTransactionType {
+            if self.mempool_txs.contains_key(hash) {
+                ContainsTransactionType::ExistsInPool
+            } else {
+                ContainsTransactionType::NotExist
+            }
+        }
+        fn contains_conflict_hash(&self, _hash: &UInt256, _signers: &[UInt160]) -> bool {
+            false
+        }
+        fn is_recently_rejected(&self, _hash: &UInt256) -> bool {
+            false
+        }
+        fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
+            self.mempool_txs.keys().copied().collect()
+        }
+        async fn enqueue_preverify(
+            &self,
+            _transaction: Transaction,
+            _relay: bool,
+            _sender: Option<ActorRef>,
+        ) -> ActorRuntimeResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn build_test_remote_node(
+        system: Arc<dyn P2PContext>,
+    ) -> Option<(RemoteNode, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let addr = listener.local_addr().ok()?;
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = client_res.ok()?;
+        let (peer, _) = server_res.ok()?;
+        let settings = Arc::new(ProtocolSettings::default());
+        let local_node = Arc::new(LocalNode::new(settings.clone(), 0, "/test".to_string()));
+        let version = VersionPayload::create(settings.network, 1, "/test".to_string(), Vec::new());
+        let conn = PeerConnection::new(client, addr, false, FrameConfig::default());
+        let node = RemoteNode::new(
+            system,
+            local_node,
+            conn,
+            addr,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            version,
+            settings,
+            ChannelsConfig::default(),
+            false,
+            false,
+        );
+        Some((node, peer))
+    }
+
+    #[tokio::test]
+    async fn get_data_deduplicates_repeated_block_and_tx_hashes() {
+        let mut ctx = StubP2PContext::default();
+        let block = Block::default();
+        let block_hash = block.hash();
+        ctx.blocks_by_hash.insert(block_hash, block);
+
+        let tx = Transaction::new();
+        let tx_hash = tx.hash();
+        ctx.mempool_txs.insert(tx_hash, tx);
+
+        let Some((mut node, _peer)) = build_test_remote_node(Arc::new(ctx)).await else {
+            return;
+        };
+
+        // Repeated Block hash in single GetData sends only once (and misses enqueue once).
+        let missing_hash = UInt256::from([0x99; 32]);
+        let block_inv = InvPayload::create(
+            InventoryType::Block,
+            &[block_hash, block_hash, missing_hash, missing_hash],
+        );
+        node.on_get_data(&block_inv).await.expect("get_data block");
+
+        // Repeated Transaction hash in single GetData sends only once.
+        let tx_inv = InvPayload::create(InventoryType::Transaction, &[tx_hash, tx_hash]);
+        node.on_get_data(&tx_inv).await.expect("get_data tx");
+
+        let mut block_msgs = 0usize;
+        let mut tx_msgs = 0usize;
+        let mut not_found_hashes = Vec::new();
+        let mut now = Instant::now();
+        loop {
+            match node.message_queues.next_drain_step(now) {
+                DrainStep::Idle => break,
+                DrainStep::Defer => {
+                    now += std::time::Duration::from_secs(1);
+                }
+                DrainStep::SendImmediate(q) => match q.message.payload {
+                    ProtocolMessage::Block(_) => block_msgs += 1,
+                    ProtocolMessage::Transaction(_) => tx_msgs += 1,
+                    ProtocolMessage::NotFound(inv) => {
+                        not_found_hashes.extend(inv.hashes);
+                    }
+                    _ => {}
+                },
+                DrainStep::SendBatch(b) => {
+                    for msg in b.messages {
+                        if let ProtocolMessage::NotFound(inv) = msg.payload {
+                            not_found_hashes.extend(inv.hashes);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(block_msgs, 1);
+        assert_eq!(tx_msgs, 1);
+        assert_eq!(not_found_hashes, vec![missing_hash]);
+    }
+
+    #[tokio::test]
+    async fn get_block_by_index_stops_when_outbound_queue_is_full() {
+        let mut ctx = StubP2PContext::default();
+        let mut b1 = Block::default();
+        b1.header.set_index(1);
+        let h1 = b1.hash();
+        let mut b2 = Block::default();
+        b2.header.set_index(2);
+        let h2 = b2.hash();
+        ctx.blocks_by_hash.insert(h1, b1);
+        ctx.blocks_by_hash.insert(h2, b2);
+        ctx.blocks_by_index.insert(1, h1);
+        ctx.blocks_by_index.insert(2, h2);
+
+        let Some((mut node, _peer)) = build_test_remote_node(Arc::new(ctx)).await else {
+            return;
+        };
+
+        // Pre-fill the low-priority outbound lane to MAX_QUEUE_SIZE - 1 so only 1 block fits.
+        for index in 0..(RemoteNode::MAX_QUEUE_SIZE - 1) {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let inv = crate::p2p::messages::NetworkMessage::new(ProtocolMessage::Inv(
+                InvPayload::create(InventoryType::Block, &[UInt256::from(bytes)]),
+            ));
+            assert!(node.try_enqueue_immediate(inv).await.unwrap());
+        }
+
+        let req = GetBlockByIndexPayload::create(1, 2);
+        node.on_get_block_by_index(req)
+            .await
+            .expect("backpressure should return Ok(()) early");
+
+        let queued_blocks = {
+            let mut count = 0usize;
+            let mut now = Instant::now();
+            loop {
+                match node.message_queues.next_drain_step(now) {
+                    DrainStep::Idle => break,
+                    DrainStep::Defer => {
+                        now += std::time::Duration::from_secs(1);
+                    }
+                    DrainStep::SendImmediate(q) => {
+                        if matches!(q.message.payload, ProtocolMessage::Block(_)) {
+                            count += 1;
+                        }
+                    }
+                    DrainStep::SendBatch(b) => {
+                        for m in b.messages {
+                            if matches!(m.payload, ProtocolMessage::Block(_)) {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            count
+        };
+        assert_eq!(queued_blocks, 1);
+    }
+}

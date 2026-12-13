@@ -68,6 +68,13 @@ impl Pointer {
     pub fn deep_copy(&self) -> Self {
         self.clone()
     }
+
+    /// Returns `true` when both pointers refer to the exact same `Arc<Script>`
+    /// instance and instruction position (pre-`HF_Huyao` `ReferenceEquals` semantics).
+    #[must_use]
+    pub fn ptr_eq_script(&self, other: &Self) -> bool {
+        self.position == other.position && Arc::ptr_eq(&self.script, &other.script)
+    }
 }
 
 impl PartialEq for Pointer {

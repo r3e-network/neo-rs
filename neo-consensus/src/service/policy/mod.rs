@@ -5,11 +5,11 @@
 //! `PrepareRequest` screening and recovery handling. The node adapter supplies
 //! the outside world through narrow ports:
 //!
-//! * [`ProposalCandidateSource`] — ordered candidate hashes (mempool order,
+//! * [`crate::ProposalCandidateSource`] — ordered candidate hashes (mempool order,
 //!   privacy-mode TEE ordering, isolation view),
-//! * [`TransactionSummarySource`] — the transaction facts behind those hashes
+//! * [`crate::TransactionSummarySource`] — the transaction facts behind those hashes
 //!   (hash, encoded size, system fee),
-//! * [`CommitPersistencePort`] — durable storage for the local Commit recovery
+//! * [`crate::CommitPersistencePort`] — durable storage for the local Commit recovery
 //!   record.
 //!
 //! Concrete wallet, actor, network and ledger code stays in the node.

@@ -4,9 +4,9 @@
 //! schemas can be converted and verified completely; configuration-only migration
 //! remains available and never claims that chain data was imported.
 
-pub mod detector;
-pub mod neo_cli;
-pub mod neo_go;
+pub(crate) mod detector;
+pub(crate) mod neo_cli;
+pub(crate) mod neo_go;
 
 use anyhow::{Result, bail};
 use neo_protocol::ProtocolSettings;
@@ -29,7 +29,7 @@ fn detect_network_name(settings: &ProtocolSettings) -> String {
 
 /// Supported Neo node implementations for migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeImplementation {
+pub(crate) enum NodeImplementation {
     /// C# neo-cli (official Neo implementation)
     NeoCli,
     /// Go neo-go implementation
@@ -37,7 +37,7 @@ pub enum NodeImplementation {
 }
 
 impl NodeImplementation {
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::NeoCli => "neo-cli",
             Self::NeoGo => "neo-go",
@@ -47,7 +47,7 @@ impl NodeImplementation {
 
 /// Migration configuration and options.
 #[derive(Debug, Clone)]
-pub struct MigrationConfig {
+pub(crate) struct MigrationConfig {
     /// Source node data directory
     pub source_dir: std::path::PathBuf,
     /// Target neo-rs storage directory
@@ -63,7 +63,7 @@ pub struct MigrationConfig {
 }
 
 /// Detect which Neo implementation the source directory belongs to.
-pub fn detect_implementation(source_dir: &Path) -> Result<NodeImplementation> {
+pub(crate) fn detect_implementation(source_dir: &Path) -> Result<NodeImplementation> {
     detector::detect_implementation(source_dir)
 }
 
@@ -72,7 +72,7 @@ pub fn detect_implementation(source_dir: &Path) -> Result<NodeImplementation> {
 /// Configuration-only mode parses the protocol settings and returns the detected
 /// network. It does not create a target chain database or imply that blocks were
 /// imported. Storage mode currently fails closed for both implementations.
-pub async fn migrate(config: MigrationConfig) -> Result<MigrationResult> {
+pub(crate) async fn migrate(config: MigrationConfig) -> Result<MigrationResult> {
     info!(
         "Starting migration from {} at {}",
         config.implementation.as_str(),
@@ -115,7 +115,7 @@ pub async fn migrate(config: MigrationConfig) -> Result<MigrationResult> {
 
 /// Result of a migration operation.
 #[derive(Debug, Clone)]
-pub struct MigrationResult {
+pub(crate) struct MigrationResult {
     /// Number of blocks migrated
     pub blocks_migrated: u64,
     /// Number of state entries migrated

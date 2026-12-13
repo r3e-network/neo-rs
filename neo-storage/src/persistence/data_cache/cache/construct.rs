@@ -34,26 +34,37 @@ impl PersistenceDataCache {
             ))
         });
 
+        let prefetch_enabled = config.prefetch.enabled;
+        let window_cap = prefetch_window_capacity(&config);
+
         Self {
             state: Arc::new(RwLock::new(InnerState::new())),
             read_only,
-            on_read: Arc::new(RwLock::new(Vec::new())),
-            on_update: Arc::new(RwLock::new(Vec::new())),
+            on_read: OnceLock::new(),
+            has_on_read: AtomicBool::new(false),
+            on_update: OnceLock::new(),
+            has_on_update: AtomicBool::new(false),
             store_get,
+            store_multi_get: None,
             store_find,
             store_seek: None,
-            ref_count: Arc::new(AtomicUsize::new(1)),
             read_cache,
             hot_key_cache,
-            prefetch_window: RwLock::new(PrefetchWindow::new(prefetch_window_capacity(&config))),
-            prefetch_metrics: Arc::new(PrefetchMetrics::new()),
+            prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
+            prefetch_metrics: (prefetch_enabled || config.enable_read_cache)
+                .then(|| Arc::new(PrefetchMetrics::new())),
             config,
-            pattern_tracker: RwLock::new(AccessPatternTracker::new()),
+            pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
             access_seq: AtomicU64::new(0),
             commit_apply: None,
+            commit_parent: None,
+            isolated_fork: false,
             generation_source: None,
             observed_generation: AtomicU64::new(0),
             store_token: 0,
+            access_observer: RwLock::new(None),
+            has_access_observer: AtomicBool::new(false),
+            pending_native_writes_mask: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -77,10 +88,20 @@ impl PersistenceDataCache {
         self.store_seek = Some(Arc::new(seek));
     }
 
+    /// Installs a batched lookup delegate used by `try_multi_get_uncached`.
+    pub fn set_store_multi_get<F>(&mut self, multi_get: F)
+    where
+        F: Fn(&[StorageKey]) -> Vec<Option<StorageItem>> + Send + Sync + 'static,
+    {
+        self.store_multi_get = Some(Arc::new(multi_get));
+    }
+
     /// Returns the prefetch counters as of this call.
     #[must_use]
     pub fn prefetch_metrics(&self) -> PrefetchMetricsSnapshot {
-        self.prefetch_metrics.snapshot()
+        self.prefetch_metrics
+            .as_deref()
+            .map_or_else(PrefetchMetricsSnapshot::default, PrefetchMetrics::snapshot)
     }
 
     pub(super) fn prefetch_window_capacity(&self) -> usize {
@@ -102,6 +123,55 @@ impl PersistenceDataCache {
         self.observed_generation.store(observed, Ordering::Release);
     }
 
+    #[inline]
+    pub(super) fn native_contract_bit(contract_id: i32) -> Option<u32> {
+        ((-32..=-1).contains(&contract_id)).then(|| 1u32 << ((-contract_id - 1) as u32))
+    }
+
+    #[inline]
+    pub(super) fn mark_pending_contract_write(&self, contract_id: i32) {
+        if let Some(bit) = Self::native_contract_bit(contract_id) {
+            self.pending_native_writes_mask
+                .fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    /// Returns the store generation counter currently seen by this cache.
+    #[inline]
+    pub fn store_generation(&self) -> u64 {
+        if let Some(source) = &self.generation_source {
+            source()
+        } else if let Some(parent) = &self.commit_parent {
+            parent.store_generation()
+        } else {
+            0
+        }
+    }
+
+    /// Returns true if any uncommitted write (`Added`, `Changed`, or `Deleted`)
+    /// in this cache or its parent overlay belongs to `contract_id`.
+    #[inline]
+    pub fn has_pending_contract_writes(&self, contract_id: i32) -> bool {
+        if let Some(parent) = &self.commit_parent
+            && parent.has_pending_contract_writes(contract_id)
+        {
+            return true;
+        }
+        if let Some(bit) = Self::native_contract_bit(contract_id) {
+            return (self.pending_native_writes_mask.load(Ordering::Acquire) & bit) != 0;
+        }
+        if !self.has_pending_changes() {
+            return false;
+        }
+        self.state.read().dictionary.iter().any(|(key, trackable)| {
+            key.id == contract_id
+                && matches!(
+                    trackable.state,
+                    TrackState::Added | TrackState::Changed | TrackState::Deleted
+                )
+        })
+    }
+
     /// Discards cached reads after the backing store changed outside this cache.
     ///
     /// Only `TrackState::None` mirrors are dropped: `Added`/`Changed`/`Deleted`
@@ -118,9 +188,14 @@ impl PersistenceDataCache {
 
         {
             let mut state = self.state.write();
-            state
-                .dictionary
-                .retain(|_, trackable| !matches!(trackable.state, TrackState::None));
+            let InnerState {
+                dictionary,
+                live_cells,
+            } = &mut *state;
+            dictionary.retain(|_, trackable| !matches!(trackable.state, TrackState::None));
+            if !live_cells.is_empty() {
+                live_cells.retain(|key, _| dictionary.contains_key(key));
+            }
         }
         if let Some(ref cache) = self.read_cache {
             cache.clear();
@@ -147,95 +222,110 @@ impl PersistenceDataCache {
     /// must retain a separate fallback only for detached caches without one.
     #[must_use]
     pub fn has_backing_store(&self) -> bool {
-        self.store_get.is_some()
+        self.store_get.is_some() || self.commit_parent.is_some()
     }
 
     /// Adds a handler for read events.
     pub fn on_read(&self, handler: OnEntryDelegate) {
-        self.on_read.write().push(handler);
+        self.on_read
+            .get_or_init(|| Arc::new(RwLock::new(Vec::new())))
+            .write()
+            .push(handler);
+        self.has_on_read.store(true, Ordering::Release);
     }
 
     /// Adds a handler for update events.
     pub fn on_update(&self, handler: OnEntryDelegate) {
-        self.on_update.write().push(handler);
+        self.on_update
+            .get_or_init(|| Arc::new(RwLock::new(Vec::new())))
+            .write()
+            .push(handler);
+        self.has_on_update.store(true, Ordering::Release);
     }
 
     /// Creates a cloned overlay cache that uses this cache as the backing store.
     pub fn clone_cache(&self) -> Self {
-        let parent = Arc::new(self.clone());
-        let store_get_parent = Arc::clone(&parent);
-        let store_find_parent = Arc::clone(&parent);
-        let commit_parent = Arc::clone(&parent);
+        self.clone_cache_with_parent(Arc::new(self.clone()))
+    }
 
-        let store_get: Arc<StoreGetFn> =
-            Arc::new(move |key: &StorageKey| store_get_parent.get(key));
-        let store_find: Arc<StoreFindFn> =
-            Arc::new(move |prefix, direction| store_find_parent.find(prefix, direction).collect());
+    /// Creates a cloned overlay cache sharing an existing `Arc<PersistenceDataCache>`
+    /// parent without cloning the outer cache struct.
+    #[must_use]
+    pub fn clone_cache_from_arc(self: &Arc<Self>) -> Self {
+        self.clone_cache_with_parent(Arc::clone(self))
+    }
 
+    fn clone_cache_with_parent(&self, parent: Arc<PersistenceDataCache>) -> Self {
         // Each overlay has an independent lifetime. A sibling may commit while this
         // overlay is still alive, so neither a private LRU nor TrackState::None read
         // mirrors may retain values with no opportunity for the parent to invalidate
         // them. Keep read caching in the shared parent; writes remain tracked locally.
-        let overlay_config = DataCacheConfig {
-            track_reads_in_write_cache: false,
-            enable_read_cache: false,
-            enable_hot_key_cache: false,
-            prefetch: PrefetchConfig::disabled(),
-            ..self.config
-        };
-        let mut overlay =
-            Self::new_with_config(false, Some(store_get), Some(store_find), overlay_config);
-        // The overlay reads through its parent, so it is still a view of the
-        // same backing store.
-        overlay.store_token = self.store_token;
-        overlay.commit_apply = Some(Arc::new(move |items: &[(StorageKey, Trackable)]| {
-            commit_parent.merge_tracked_items(items);
-        }));
-        overlay
+        // Reads and drained commits delegate directly via `commit_parent` without
+        // allocating closure wrappers or inactive hook/metrics structures.
+        let observer = self.current_access_observer();
+        let has_observer = observer.is_some();
+        Self {
+            state: Arc::new(RwLock::new(InnerState::new())),
+            read_only: false,
+            on_read: OnceLock::new(),
+            has_on_read: AtomicBool::new(false),
+            on_update: OnceLock::new(),
+            has_on_update: AtomicBool::new(false),
+            store_get: None,
+            store_multi_get: None,
+            store_find: None,
+            store_seek: None,
+            read_cache: None,
+            hot_key_cache: None,
+            config: DataCacheConfig {
+                track_reads_in_write_cache: false,
+                enable_read_cache: false,
+                enable_hot_key_cache: false,
+                prefetch: PrefetchConfig::disabled(),
+                ..self.config
+            },
+            pattern_tracker: None,
+            access_seq: AtomicU64::new(0),
+            prefetch_window: None,
+            prefetch_metrics: None,
+            commit_apply: None,
+            commit_parent: Some(parent),
+            isolated_fork: false,
+            generation_source: None,
+            observed_generation: AtomicU64::new(0),
+            store_token: self.store_token,
+            access_observer: RwLock::new(observer),
+            has_access_observer: AtomicBool::new(has_observer),
+            pending_native_writes_mask: Arc::new(AtomicU32::new(0)),
+        }
     }
 
     /// Merges tracked changes from another cache into this one.
     pub fn merge_tracked_items(&self, items: &[(StorageKey, Trackable)]) {
-        for (key, trackable) in items {
-            log_watched_storage_event(
-                "merge",
-                "merge_tracked_items",
-                key,
-                None,
-                Some(trackable.state),
-                Some(&trackable.item),
-            );
-            match trackable.state {
-                TrackState::Added => self.add(key.clone(), trackable.item.clone()),
-                TrackState::Changed => self.update(key.clone(), trackable.item.clone()),
-                TrackState::Deleted => self.delete(key),
-                TrackState::None | TrackState::NotFound => {}
-            }
-        }
+        self.merge_entries_batch(
+            items
+                .iter()
+                .filter(|(_, trackable)| {
+                    matches!(
+                        trackable.state,
+                        TrackState::Added | TrackState::Changed | TrackState::Deleted
+                    )
+                })
+                .map(|(key, trackable)| (key.clone(), trackable.clone())),
+            items.len(),
+        );
     }
 
     /// Drains tracked changes from a child cache and merges them into this cache without cloning.
     pub fn merge_from_child(&self, child: &PersistenceDataCache) {
         let drained: Vec<(StorageKey, Trackable)> = {
             let mut child_state = child.state.write();
+            child_state.live_cells.clear();
+            child.pending_native_writes_mask.store(0, Ordering::Release);
             child_state.dictionary.drain().collect()
         };
-        for (key, trackable) in drained {
-            log_watched_storage_event(
-                "merge",
-                "merge_tracked_items",
-                &key,
-                None,
-                Some(trackable.state),
-                Some(&trackable.item),
-            );
-            match trackable.state {
-                TrackState::Added => self.add(key, trackable.item),
-                TrackState::Changed => self.update(key, trackable.item),
-                TrackState::Deleted => self.delete(&key),
-                TrackState::None | TrackState::NotFound => {}
-            }
-        }
+        let len = drained.len();
+        self.merge_entries_batch(drained, len);
     }
 
     /// Creates an isolated writable fork backed by the same underlying store.
@@ -247,6 +337,7 @@ impl PersistenceDataCache {
         let state = self.state.read();
         let cloned_state = InnerState {
             dictionary: state.dictionary.clone(),
+            live_cells: InnerState::new().live_cells,
         };
         drop(state);
 
@@ -263,15 +354,28 @@ impl PersistenceDataCache {
             ))
         });
 
+        let on_read = OnceLock::new();
+        if let Some(existing) = self.on_read.get() {
+            let _ = on_read.set(Arc::clone(existing));
+        }
+        let on_update = OnceLock::new();
+        if let Some(existing) = self.on_update.get() {
+            let _ = on_update.set(Arc::clone(existing));
+        }
+        let observer = self.current_access_observer();
+        let has_observer = observer.is_some();
+
         Self {
             state: Arc::new(RwLock::new(cloned_state)),
             read_only: self.read_only,
-            on_read: Arc::clone(&self.on_read),
-            on_update: Arc::clone(&self.on_update),
+            on_read,
+            has_on_read: AtomicBool::new(self.has_on_read.load(Ordering::Acquire)),
+            on_update,
+            has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             store_get: self.store_get.as_ref().map(Arc::clone),
+            store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
             store_find: self.store_find.as_ref().map(Arc::clone),
             store_seek: self.store_seek.as_ref().map(Arc::clone),
-            ref_count: Arc::new(AtomicUsize::new(1)),
             read_cache,
             hot_key_cache,
             // A fork owns a private, short-lived read cache: speculative fills
@@ -280,14 +384,21 @@ impl PersistenceDataCache {
                 prefetch: PrefetchConfig::disabled(),
                 ..self.config
             },
-            pattern_tracker: RwLock::new(AccessPatternTracker::new()),
+            pattern_tracker: None,
             access_seq: AtomicU64::new(0),
-            prefetch_window: RwLock::new(PrefetchWindow::new(self.prefetch_window_capacity())),
-            prefetch_metrics: Arc::clone(&self.prefetch_metrics),
+            prefetch_window: None,
+            prefetch_metrics: self.prefetch_metrics.as_ref().map(Arc::clone),
             commit_apply: None,
+            commit_parent: self.commit_parent.as_ref().map(Arc::clone),
+            isolated_fork: true,
             generation_source: self.generation_source.as_ref().map(Arc::clone),
             observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
             store_token: self.store_token,
+            access_observer: RwLock::new(observer),
+            has_access_observer: AtomicBool::new(has_observer),
+            pending_native_writes_mask: Arc::new(AtomicU32::new(
+                self.pending_native_writes_mask.load(Ordering::Acquire),
+            )),
         }
     }
 }

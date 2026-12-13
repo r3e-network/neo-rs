@@ -47,7 +47,7 @@ impl SealedKey {
         // object), so a later rollback of the host-side counter state can be
         // detected at unseal time. Fail closed: if the floor cannot be loaded
         // (corrupt) or persisted, the seal is refused.
-        rollback_floor::raise_to_cover(enclave.config().sealed_data_path.as_path(), counter)?;
+        enclave.raise_rollback_floor(counter)?;
 
         let created_at = unix_secs();
 

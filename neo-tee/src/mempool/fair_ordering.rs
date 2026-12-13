@@ -117,7 +117,7 @@ impl PartialOrd for OrderingKey {
 /// ordering is `min(network_fee, reference_fee * max_gas_multiplier)`, so a
 /// transaction paying above the cap gains no additional ordering advantage
 /// while normal fee bidding below the cap is left intact.
-pub fn compute_ordering_key(
+pub(super) fn compute_ordering_key(
     policy: FairOrderingPolicy,
     timing: &TransactionTiming,
     tx_hash: &[u8; 32],
@@ -204,7 +204,7 @@ pub fn compute_ordering_key(
 /// time), with a deterministic domain-separated digest as tiebreaker. The key
 /// feeds the same `BTreeMap<OrderingKey, _>` index as every other policy, so
 /// `generate_ordering_proof` keeps working unchanged.
-pub fn compute_threshold_decrypted_ordering_key(
+pub(super) fn compute_threshold_decrypted_ordering_key(
     timing: &TransactionTiming,
     tx_hash: &[u8; 32],
 ) -> OrderingKey {

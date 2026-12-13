@@ -1,13 +1,13 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
 
-use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_codec::serializable::helper::{
     deserialize_array, deserialize_array_with, get_var_size_for_slice,
     get_var_size_serializable_slice, serialize_array, serialize_array_with,
 };
 use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
+use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_primitives::{UINT160_SIZE, UInt160, WitnessScope};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -30,6 +30,52 @@ pub struct Signer {
     pub allowed_groups: Vec<ECPoint>,
     /// Rules applied when WitnessRules is set.
     pub rules: Vec<WitnessRule>,
+}
+
+fn validate_witness_condition_groups(condition: &WitnessCondition) -> Result<(), String> {
+    let mut stack = vec![condition];
+    while let Some(current) = stack.pop() {
+        match current {
+            WitnessCondition::Boolean { .. }
+            | WitnessCondition::ScriptHash { .. }
+            | WitnessCondition::CalledByEntry
+            | WitnessCondition::CalledByContract { .. } => {}
+            WitnessCondition::Not { condition } => stack.push(condition),
+            WitnessCondition::And { conditions } | WitnessCondition::Or { conditions } => {
+                stack.extend(conditions.iter());
+            }
+            WitnessCondition::Group { group } | WitnessCondition::CalledByGroup { group } => {
+                ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, group)
+                    .map_err(|e| format!("Invalid secp256r1 group key: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_witness_condition_groups(condition: &mut WitnessCondition) -> Result<(), String> {
+    let mut stack = vec![condition];
+    while let Some(current) = stack.pop() {
+        match current {
+            WitnessCondition::Boolean { .. }
+            | WitnessCondition::ScriptHash { .. }
+            | WitnessCondition::CalledByEntry
+            | WitnessCondition::CalledByContract { .. } => {}
+            WitnessCondition::Not { condition } => stack.push(condition),
+            WitnessCondition::And { conditions } | WitnessCondition::Or { conditions } => {
+                stack.extend(conditions.iter_mut());
+            }
+            WitnessCondition::Group { group } | WitnessCondition::CalledByGroup { group } => {
+                let point = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, group)
+                    .map_err(|e| format!("Invalid secp256r1 group key: {e}"))?;
+                let compressed = point
+                    .encode_point(true)
+                    .map_err(|e| format!("Invalid secp256r1 group key: {e}"))?;
+                *group = compressed;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Signer {
@@ -209,7 +255,8 @@ impl Signer {
                         .as_str()
                         .ok_or_else(|| "allowedgroups items must be strings".to_string())?;
                     let bytes = neo_primitives::witness_rule::parse_group_bytes(text)?;
-                    ECPoint::from_bytes(&bytes).map_err(|e| format!("Invalid ECPoint: {e}"))
+                    ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &bytes)
+                        .map_err(|e| format!("Invalid ECPoint: {e}"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
         }
@@ -219,9 +266,12 @@ impl Signer {
             signer.rules = array
                 .iter()
                 .map(|value| {
-                    WitnessRule::from_json(value).map_err(|e| format!("Invalid witness rule: {e}"))
+                    let mut rule = WitnessRule::from_json(value)
+                        .map_err(|e| format!("Invalid witness rule: {e}"))?;
+                    normalize_witness_condition_groups(&mut rule.condition)?;
+                    Ok(rule)
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, String>>()?;
         }
         Ok(signer)
     }
@@ -275,7 +325,7 @@ impl Serializable for Signer {
             .ok_or_else(|| IoError::invalid_data("Invalid witness scope"))?;
         let mut allowed_contracts = Vec::new();
         let mut allowed_groups = Vec::new();
-        let mut rules = Vec::new();
+        let mut rules: Vec<WitnessRule> = Vec::new();
         let invalid_flags = !(WitnessScope::CALLED_BY_ENTRY
             | WitnessScope::CUSTOM_CONTRACTS
             | WitnessScope::CUSTOM_GROUPS
@@ -294,13 +344,29 @@ impl Serializable for Signer {
         }
         if scopes.contains(WitnessScope::CUSTOM_GROUPS) {
             allowed_groups = deserialize_array_with(reader, MAX_SUBITEMS, |reader| {
-                let encoded = reader.read_bytes(ECPOINT_COMPRESSED_SIZE)?;
-                ECPoint::decode_compressed_with_curve(ECCurve::secp256r1(), &encoded)
+                let prefix = reader.peek()?;
+                let encoded_len = match prefix {
+                    0x02 | 0x03 => ECPOINT_COMPRESSED_SIZE,
+                    0x04 => 65,
+                    _ => {
+                        return Err(IoError::invalid_data(
+                            "Invalid ECPoint encoding prefix for custom group",
+                        ));
+                    }
+                };
+                let encoded = reader.read_bytes(encoded_len)?;
+                ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &encoded)
                     .map_err(|e| IoError::invalid_data(e.to_string()))
             })?;
         }
         if scopes.contains(WitnessScope::WITNESS_RULES) {
             rules = deserialize_array(reader, MAX_SUBITEMS)?;
+            for rule in &mut rules {
+                validate_witness_condition_groups(&rule.condition)
+                    .map_err(IoError::invalid_data)?;
+                normalize_witness_condition_groups(&mut rule.condition)
+                    .map_err(IoError::invalid_data)?;
+            }
         }
         Ok(Self {
             account,
@@ -362,6 +428,100 @@ mod tests {
         assert!(
             <Signer as Serializable>::deserialize(&mut MemoryReader::new(writer.as_bytes()))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn signer_rejects_secp256k1_group_in_json_and_witness_rules() {
+        let k1_pk = (1u8..=255)
+            .map(|seed| neo_cryptography::Secp256k1Crypto::derive_public_key(&[seed; 32]).unwrap())
+            .find(|pk| ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, pk).is_err())
+            .expect("find secp256k1 key off-curve on secp256r1");
+        let k1_hex = Hex::encode(k1_pk);
+
+        let bad_allowed_group = serde_json::json!({
+            "account": UInt160::zero().to_string(),
+            "scopes": "CustomGroups",
+            "allowedgroups": [k1_hex],
+        });
+        assert!(Signer::from_json(&bad_allowed_group).is_err());
+
+        let mut bad_bytes = vec![0x02u8; 33];
+        bad_bytes[1..].fill(0xFF);
+        let bad_rule = WitnessRule::new(
+            WitnessRuleAction::Allow,
+            WitnessCondition::Group { group: bad_bytes },
+        );
+        let mut writer = BinaryWriter::new();
+        writer.write_serializable(&UInt160::zero()).unwrap();
+        writer.write_u8(WitnessScope::WITNESS_RULES.bits()).unwrap();
+        writer.write_var_uint(1).unwrap();
+        writer.write_serializable(&bad_rule).unwrap();
+        assert!(
+            <Signer as Serializable>::deserialize(&mut MemoryReader::new(writer.as_bytes()))
+                .is_err()
+        );
+
+        // Uncompressed 65-byte secp256r1 group in JSON is normalized to compressed 33 bytes
+        // so binary serialization and contract_matches_group remain consistent.
+        let r1_point = ECPoint::from_bytes_with_curve(
+            ECCurve::Secp256r1,
+            &neo_cryptography::Secp256r1Crypto::derive_public_key(&[1u8; 32]).unwrap(),
+        )
+        .unwrap();
+        let uncompressed_hex = Hex::encode(r1_point.encode_point(false).unwrap());
+        let expected_compressed = r1_point.encode_point(true).unwrap();
+        let uncompressed_json = serde_json::json!({
+            "account": UInt160::zero().to_string(),
+            "scopes": "WitnessRules",
+            "rules": [{
+                "action": "Allow",
+                "condition": {
+                    "type": "CalledByGroup",
+                    "group": uncompressed_hex,
+                }
+            }]
+        });
+        let parsed = Signer::from_json(&uncompressed_json).expect("uncompressed r1 group");
+        assert_eq!(
+            parsed.rules[0].condition,
+            WitnessCondition::CalledByGroup {
+                group: expected_compressed
+            }
+        );
+        assert!(
+            !neo_codec::SerializableExtensions::to_array(&parsed)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Binary deserialization of CUSTOM_GROUPS and WITNESS_RULES must also accept 65-byte uncompressed ECPoints.
+        let uncompressed = r1_point.encode_point(false).unwrap();
+        let mut custom_writer = BinaryWriter::new();
+        custom_writer.write_serializable(&UInt160::zero()).unwrap();
+        custom_writer
+            .write_u8((WitnessScope::CUSTOM_GROUPS | WitnessScope::WITNESS_RULES).bits())
+            .unwrap();
+        custom_writer.write_var_uint(1).unwrap();
+        custom_writer.write_bytes(&uncompressed).unwrap();
+        custom_writer.write_var_uint(1).unwrap();
+        custom_writer
+            .write_u8(neo_primitives::WitnessRuleAction::Allow.to_byte())
+            .unwrap();
+        custom_writer
+            .write_u8(neo_primitives::WitnessConditionType::Group.to_byte())
+            .unwrap();
+        custom_writer.write_bytes(&uncompressed).unwrap();
+
+        let deserialized =
+            <Signer as Serializable>::deserialize(&mut MemoryReader::new(custom_writer.as_bytes()))
+                .expect("binary Signer with 65-byte CUSTOM_GROUPS and Group condition");
+        assert_eq!(deserialized.allowed_groups, vec![r1_point.clone()]);
+        assert_eq!(
+            deserialized.rules[0].condition,
+            WitnessCondition::Group {
+                group: r1_point.encode_point(true).unwrap()
+            }
         );
     }
 }

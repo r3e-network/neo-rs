@@ -1,0 +1,759 @@
+use super::*;
+use crate::account::{Contract, StandardWalletAccount, WalletAccount};
+use crate::helper::Helper;
+use crate::key_pair::KeyPair;
+use crate::nep2::ScryptParameters;
+use crate::wallet::{Wallet, WalletError, WalletFactory};
+use neo_cryptography::Base64;
+use neo_primitives::ContractParameterType;
+use neo_protocol::ProtocolSettings;
+use std::fs;
+use std::sync::Arc;
+
+fn settings() -> Arc<ProtocolSettings> {
+    Arc::new(ProtocolSettings::default_settings())
+}
+
+#[test]
+fn create_and_manage_accounts() {
+    let wallet = Nep6Wallet::create(Some("test".into()), None, settings());
+    assert_eq!(wallet.name(), "test");
+    assert!(wallet.get_accounts().is_empty());
+
+    let key = KeyPair::generate().unwrap();
+    let account = wallet.create_account(key.private_key()).unwrap();
+    let hash = account.script_hash();
+    assert!(wallet.contains(&hash));
+    assert_eq!(wallet.get_accounts().len(), 1);
+
+    wallet.set_default_account(&hash).unwrap();
+    assert_eq!(wallet.get_default_account().unwrap().script_hash(), hash);
+
+    assert!(wallet.delete_account(&hash).unwrap());
+    assert!(!wallet.contains(&hash));
+}
+
+#[test]
+fn sign_with_stored_account() {
+    let wallet = Nep6Wallet::create(None, None, settings());
+    let key = KeyPair::generate().unwrap();
+    let account = wallet.create_account(key.private_key()).unwrap();
+    let sig = wallet.sign(b"message", &account.script_hash()).unwrap();
+    assert_eq!(sig.len(), 64);
+}
+
+#[test]
+fn save_and_open_round_trip() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("neo-wallets-nep6-{}.json", std::process::id()));
+    let path_str = path.to_string_lossy().to_string();
+
+    let wallet = Nep6Wallet::create(Some("rt".into()), Some(path_str.clone()), settings());
+    let key = KeyPair::generate().unwrap();
+    let nep2 = key.to_nep2("pw", settings().address_version).unwrap();
+    let imported = wallet.import_nep2(&nep2, "pw").unwrap();
+    let hash = imported.script_hash();
+    wallet.save().unwrap();
+
+    let reopened = Nep6Wallet::open(&path_str, "pw", settings()).unwrap();
+    assert!(reopened.contains(&hash));
+    assert_eq!(reopened.name(), "rt");
+    assert_eq!(
+        reopened.get_account(&hash).unwrap().export_wif().unwrap(),
+        key.to_wif()
+    );
+    reopened.lock();
+    assert!(reopened.get_account(&hash).unwrap().export_wif().is_err());
+    assert!(Nep6Wallet::open(&path_str, "wrong", settings()).is_err());
+
+    let _ = fs::remove_file(&path);
+}
+
+/// The `scrypt` object of the wallet file is honoured: keys are decrypted and
+/// re-encrypted with it, not with the NEP-2 default.
+#[test]
+fn the_wallet_file_scrypt_parameters_are_used() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-scrypt-{}.json",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+    let version = settings().address_version;
+    let custom = ScryptParameters {
+        n: 4096,
+        r: 8,
+        p: 8,
+    };
+
+    let key = KeyPair::generate().unwrap();
+    let nep2 = key.to_nep2_with_params("pw", version, &custom).unwrap();
+    assert!(KeyPair::from_nep2_string(&nep2, "pw", version).is_err());
+
+    // A NEP-6 wallet written by another client with its own scrypt settings.
+    let document = serde_json::json!({
+        "name": "scrypt",
+        "version": "1.0",
+        "scrypt": { "n": custom.n, "r": custom.r, "p": custom.p },
+        "accounts": [{
+            "address": Helper::to_address(&key.get_script_hash(), version),
+            "label": null,
+            "isDefault": false,
+            "lock": false,
+            "key": nep2,
+            "contract": null,
+            "extra": null
+        }],
+        "extra": null
+    });
+    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    assert!(Nep6Wallet::open(&path_str, "wrong", settings()).is_err());
+    let wallet = Nep6Wallet::open(&path_str, "pw", settings()).unwrap();
+    assert_eq!(wallet.scrypt, custom);
+    let handle = wallet.get_account(&key.get_script_hash()).unwrap();
+    assert_eq!(handle.export_wif().unwrap(), key.to_wif());
+    assert!(wallet.verify_password("pw").unwrap());
+    assert!(!wallet.verify_password("wrong").unwrap());
+
+    // Re-encryption keeps the wallet's parameters.
+    assert!(wallet.change_password("pw", "new").unwrap());
+    let reencrypted = handle.export_nep2("new").unwrap();
+    assert!(KeyPair::from_nep2_string(&reencrypted, "new", version).is_err());
+    assert!(KeyPair::from_nep2_string_with_params(&reencrypted, "new", version, &custom).is_ok());
+
+    wallet.save().unwrap();
+    let reopened = Nep6Wallet::open(&path_str, "new", settings()).unwrap();
+    assert_eq!(
+        reopened
+            .get_account(&key.get_script_hash())
+            .unwrap()
+            .export_wif()
+            .unwrap(),
+        key.to_wif()
+    );
+
+    let _ = fs::remove_file(&path);
+}
+
+/// C-5: handles issued before `lock` must lose their secret access.
+#[test]
+fn lock_revokes_previously_issued_account_handles() {
+    let wallet = Nep6Wallet::create(None, None, settings());
+    let key = KeyPair::generate().unwrap();
+    let handle = wallet.create_account(key.private_key()).unwrap();
+    let hash = handle.script_hash();
+    assert_eq!(handle.export_wif().unwrap(), key.to_wif());
+    assert_eq!(wallet.sign(b"message", &hash).unwrap().len(), 64);
+
+    wallet.lock();
+
+    // Every secret-revealing path fails closed on the handle obtained before
+    // the wallet was locked...
+    assert!(matches!(
+        handle.export_wif(),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(matches!(
+        handle.create_witness(b"message"),
+        Err(WalletError::WalletLocked)
+    ));
+    assert!(handle.get_key().is_none());
+    assert!(handle.is_locked());
+    // ...and on the wallet itself.
+    assert!(matches!(
+        wallet.sign(b"message", &hash),
+        Err(WalletError::WalletLocked)
+    ));
+    // The account still knows it owns key material; it just cannot use it.
+    assert!(handle.has_key());
+}
+
+/// C-6: a raw-key account must be encrypted before it is persisted so that a
+/// save/load round trip keeps its key material.
+#[test]
+fn save_encrypts_raw_keys_before_persisting() {
+    let path =
+        std::env::temp_dir().join(format!("neo-wallets-nep6-raw-{}.json", std::process::id()));
+    let path_str = path.to_string_lossy().to_string();
+
+    let wallet = Nep6Wallet::create(Some("raw".into()), Some(path_str.clone()), settings());
+    let key = KeyPair::generate().unwrap();
+    let account = wallet.create_account(key.private_key()).unwrap();
+    let hash = account.script_hash();
+
+    // Without a password the wallet refuses to write (and writes nothing)
+    // instead of silently turning the account into a watch-only entry.
+    assert!(matches!(wallet.save(), Err(WalletError::MissingPassword)));
+    assert!(!path.exists());
+
+    assert!(wallet.unlock("pw").unwrap());
+    wallet.save().unwrap();
+
+    let reopened = Nep6Wallet::open(&path_str, "pw", settings()).unwrap();
+    let reloaded = reopened
+        .get_account(&hash)
+        .expect("account survives reload");
+    assert!(reloaded.has_key());
+    assert_eq!(reloaded.export_wif().unwrap(), key.to_wif());
+    assert!(Nep6Wallet::open(&path_str, "wrong", settings()).is_err());
+
+    let _ = fs::remove_file(&path);
+}
+
+/// C-6: `export` encrypts raw keys with the password it is given.
+#[test]
+fn export_encrypts_raw_keys_with_the_supplied_password() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-export-{}.json",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+
+    let wallet = Nep6Wallet::create(None, None, settings());
+    let key = KeyPair::generate().unwrap();
+    let account = wallet.create_account(key.private_key()).unwrap();
+    let hash = account.script_hash();
+
+    // No stored password and none supplied: refuse rather than drop the key.
+    assert!(matches!(
+        wallet.export(&path_str, ""),
+        Err(WalletError::MissingPassword)
+    ));
+    assert!(!path.exists());
+
+    wallet.export(&path_str, "pw").unwrap();
+    let reopened = Nep6Wallet::open(&path_str, "pw", settings()).unwrap();
+    assert_eq!(
+        reopened.get_account(&hash).unwrap().export_wif().unwrap(),
+        key.to_wif()
+    );
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn change_password_reencrypts_and_keeps_wallet_openable() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-change-pw-{}.json",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+
+    let wallet = Nep6Wallet::create(Some("cp".into()), Some(path_str.clone()), settings());
+    let key = KeyPair::generate().unwrap();
+    let nep2 = key.to_nep2("old", settings().address_version).unwrap();
+    let handle = wallet.import_nep2(&nep2, "old").unwrap();
+    let hash = handle.script_hash();
+    wallet.save().unwrap();
+
+    assert!(wallet.change_password("old", "new").unwrap());
+    wallet.save().unwrap();
+
+    assert!(Nep6Wallet::open(&path_str, "old", settings()).is_err());
+    let reopened = Nep6Wallet::open(&path_str, "new", settings()).unwrap();
+    assert_eq!(
+        reopened.get_account(&hash).unwrap().export_wif().unwrap(),
+        key.to_wif()
+    );
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn factory_handles_json_paths() {
+    let factory = Nep6WalletFactory;
+    assert!(factory.handle("wallet.json"));
+    assert!(factory.handle("WALLET.JSON"));
+    assert!(!factory.handle("wallet.db3"));
+}
+
+/// A document parsed without a password keeps its keys as NEP-2 payloads
+/// until it is unlocked; `to_json` writes them back unchanged.
+#[test]
+fn json_round_trip_stays_locked_until_unlocked() {
+    let version = settings().address_version;
+    let key = KeyPair::generate().unwrap();
+    let nep2 = key.to_nep2("pw", version).unwrap();
+    // Written by another client: no `lock` field, no wallet name.
+    let json = serde_json::json!({
+        "name": null,
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [{
+            "address": Helper::to_address(&key.get_script_hash(), version),
+            "isDefault": true,
+            "key": nep2,
+        }],
+        "extra": { "source": "test" }
+    })
+    .to_string();
+
+    let wallet = Nep6Wallet::from_json(&json, settings()).unwrap();
+    assert!(wallet.path().is_none());
+    let handle = wallet.get_account(&key.get_script_hash()).unwrap();
+    assert!(handle.is_default());
+    // Locked: the key is not decrypted and no secret can be exported, but
+    // the stored NEP-2 payload is handed out by `export_nep2`.
+    assert!(handle.get_key().is_none());
+    assert!(matches!(
+        handle.export_wif(),
+        Err(WalletError::WalletLocked)
+    ));
+    assert_eq!(handle.export_nep2("unused").unwrap(), nep2);
+    // The document is written back as it was read.
+    let document: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    assert!(!document.accounts[0].lock);
+    assert_eq!(document.accounts[0].key.as_deref(), Some(nep2.as_str()));
+    assert_eq!(
+        document.extra,
+        Some(serde_json::json!({ "source": "test" }))
+    );
+
+    assert!(!wallet.unlock("wrong").unwrap());
+    assert!(wallet.unlock("pw").unwrap());
+    assert_eq!(handle.export_wif().unwrap(), key.to_wif());
+    // The password used to unlock is kept for later writes.
+    wallet.lock();
+    let reopened = Nep6Wallet::from_json(&wallet.to_json("").unwrap(), settings()).unwrap();
+    assert!(reopened.verify_password("pw").unwrap());
+}
+
+/// NEP-6 defines `lock` as defaulting to `false`; files that predate the
+/// field must load.
+#[test]
+fn a_document_without_lock_loads_and_writes_lock_false() {
+    let key = KeyPair::generate().unwrap();
+    let account: Nep6AccountFile = serde_json::from_value(serde_json::json!({
+        "address": Helper::to_address(&key.get_script_hash(), settings().address_version),
+        "isDefault": false
+    }))
+    .unwrap();
+    assert!(!account.lock);
+    let written = serde_json::to_value(&account).unwrap();
+    assert_eq!(written["lock"], false);
+}
+
+/// An account with `lock: true` keeps its key locked when the wallet is
+/// unlocked, and the flag is written back.
+#[test]
+fn an_account_locked_in_its_file_stays_locked_after_unlock() {
+    let version = settings().address_version;
+    let key = KeyPair::generate().unwrap();
+    let nep2 = key.to_nep2("pw", version).unwrap();
+    let json = serde_json::json!({
+        "name": "locked",
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [{
+            "address": Helper::to_address(&key.get_script_hash(), version),
+            "isDefault": false,
+            "lock": true,
+            "key": nep2,
+        }]
+    })
+    .to_string();
+
+    // The password is still checked against the locked account.
+    assert!(
+        !Nep6Wallet::from_json(&json, settings())
+            .unwrap()
+            .unlock("wrong")
+            .unwrap()
+    );
+    let wallet = Nep6Wallet::from_json(&json, settings()).unwrap();
+    assert!(wallet.unlock("pw").unwrap());
+    let handle = wallet.get_account(&key.get_script_hash()).unwrap();
+    assert!(handle.has_key());
+    assert!(handle.is_locked());
+    assert!(handle.get_key().is_none());
+    assert!(matches!(
+        handle.export_wif(),
+        Err(WalletError::AccountLocked)
+    ));
+    assert!(matches!(
+        wallet.sign(b"message", &key.get_script_hash()),
+        Err(WalletError::AccountLocked)
+    ));
+    // Unlocked and written back: the flag survives.
+    let document: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    assert!(document.accounts[0].lock);
+    assert_eq!(document.accounts[0].key.as_deref(), Some(nep2.as_str()));
+}
+
+/// A parameter type that is not a NEP-6 name is a corrupt document; turning
+/// it into `Any` would silently change the contract's signature.
+#[test]
+fn an_unknown_contract_parameter_type_is_rejected() {
+    let contract: Nep6ContractFile = serde_json::from_value(serde_json::json!({
+        "script": Base64::encode(vec![0x21; 22]),
+        "parameters": [{ "name": "signature", "type": "Signatre" }],
+        "deployed": false
+    }))
+    .unwrap();
+    let error = contract.to_contract().unwrap_err().to_string();
+    assert!(error.contains("Signatre"), "{error}");
+
+    // Every type the wallet writes reads back as the same contract.
+    for parameter_list in [
+        vec![],
+        vec![ContractParameterType::Signature],
+        vec![
+            ContractParameterType::Boolean,
+            ContractParameterType::Integer,
+            ContractParameterType::Hash160,
+            ContractParameterType::Hash256,
+            ContractParameterType::ByteArray,
+            ContractParameterType::PublicKey,
+            ContractParameterType::String,
+            ContractParameterType::Array,
+            ContractParameterType::Map,
+            ContractParameterType::InteropInterface,
+            ContractParameterType::Any,
+            ContractParameterType::Void,
+        ],
+    ] {
+        let contract = Contract::create(parameter_list.clone(), vec![0x21]);
+        let rebuilt = Nep6ContractFile::from_contract(&contract)
+            .to_contract()
+            .unwrap();
+        assert_eq!(rebuilt.script, contract.script);
+        assert_eq!(
+            rebuilt.parameter_list, contract.parameter_list,
+            "{parameter_list:?}"
+        );
+    }
+}
+
+/// A wallet file holds attackable key material: it must never be readable
+/// beyond the owner, not even when it replaced a wider-mode file.
+#[cfg(unix)]
+#[test]
+fn wallet_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let path =
+        std::env::temp_dir().join(format!("neo-wallets-nep6-mode-{}.json", std::process::id()));
+    let path_str = path.to_string_lossy().to_string();
+    let mode = || {
+        fs::metadata(&path)
+            .expect("wallet file")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    let wallet = Nep6Wallet::create(Some("mode".into()), Some(path_str.clone()), settings());
+    let key = KeyPair::generate().unwrap();
+    wallet.create_account(key.private_key()).unwrap();
+    wallet.unlock("pw").unwrap();
+    wallet.save().unwrap();
+    assert_eq!(mode(), 0o600, "a fresh wallet must be owner-only");
+
+    // A file left world-readable by an older release is narrowed on
+    // the next save.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    wallet.save().unwrap();
+    assert_eq!(mode(), 0o600, "save must narrow an existing wallet");
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn nep6_contract_uses_base64_and_version_1_0() {
+    let version = settings().address_version;
+    let key = KeyPair::generate().unwrap();
+    let script = Base64::decode("DCEDhEhWuuSSNuCc7nLsxQhI8nFlt+UfY3oP0/UkYmdH7G5BVuezJw==")
+        .expect("valid base64 signature script");
+    let contract = Contract::create(vec![ContractParameterType::Signature], script);
+    let address = Helper::to_address(&contract.script_hash(), version);
+    let nep2 = key.to_nep2("pw", version).unwrap();
+
+    let doc = serde_json::json!({
+        "name": "std-nep6",
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [{
+            "address": address,
+            "isDefault": true,
+            "key": nep2,
+            "contract": {
+                "script": Base64::encode(&contract.script),
+                "parameters": [{ "name": "signature", "type": "Signature" }],
+                "deployed": false
+            }
+        }]
+    })
+    .to_string();
+
+    let wallet = Nep6Wallet::from_json(&doc, settings()).unwrap();
+    let written: Nep6WalletFile = serde_json::from_str(&wallet.to_json("").unwrap()).unwrap();
+    assert_eq!(written.version, "1.0");
+    assert_eq!(
+        written.accounts[0].contract.as_ref().unwrap().script,
+        Base64::encode(&contract.script)
+    );
+}
+
+#[test]
+fn nep6_rejects_bad_version_duplicate_account_and_mismatched_contract() {
+    let version = settings().address_version;
+    let key1 = KeyPair::generate().unwrap();
+    let key2 = KeyPair::generate().unwrap();
+    let addr1 = Helper::to_address(&key1.get_script_hash(), version);
+
+    let bad_version = serde_json::json!({
+        "name": "bad",
+        "version": "2.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": []
+    })
+    .to_string();
+    assert!(Nep6Wallet::from_json(&bad_version, settings()).is_err());
+
+    let duplicate = serde_json::json!({
+        "name": "dup",
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [
+            { "address": addr1, "isDefault": false },
+            { "address": addr1, "isDefault": false }
+        ]
+    })
+    .to_string();
+    assert!(Nep6Wallet::from_json(&duplicate, settings()).is_err());
+
+    let other_contract = Contract::create_signature_contract(key2.get_public_key_point().unwrap());
+    let mismatched = serde_json::json!({
+        "name": "mismatch",
+        "version": "1.0",
+        "scrypt": { "n": 16384, "r": 8, "p": 8 },
+        "accounts": [{
+            "address": addr1,
+            "isDefault": false,
+            "contract": {
+                "script": Base64::encode(&other_contract.script),
+                "parameters": [{ "name": "signature", "type": "Signature" }],
+                "deployed": false
+            }
+        }]
+    })
+    .to_string();
+    assert!(Nep6Wallet::from_json(&mismatched, settings()).is_err());
+}
+
+#[test]
+fn change_password_and_import_nep2_preserve_locks_and_passphrase_consistency() {
+    let version = settings().address_version;
+    let locked_key = KeyPair::generate().unwrap();
+    let unlocked_key = KeyPair::generate().unwrap();
+    let imported_key = KeyPair::generate().unwrap();
+    let scrypt = ScryptParameters::default_nep6();
+
+    let json = serde_json::json!({
+        "name": "locks",
+        "version": "1.0",
+        "scrypt": { "n": scrypt.n, "r": scrypt.r, "p": scrypt.p },
+        "accounts": [
+            {
+                "address": Helper::to_address(&locked_key.get_script_hash(), version),
+                "isDefault": false,
+                "lock": true,
+                "key": locked_key.to_nep2("pw1", version).unwrap()
+            },
+            {
+                "address": Helper::to_address(&unlocked_key.get_script_hash(), version),
+                "isDefault": true,
+                "lock": false,
+                "key": unlocked_key.to_nep2("pw1", version).unwrap()
+            }
+        ]
+    })
+    .to_string();
+
+    let wallet = Nep6Wallet::from_json(&json, settings()).unwrap();
+    assert!(wallet.unlock("pw1").unwrap());
+    assert!(wallet.change_password("pw1", "pw2").unwrap());
+    // The file-locked account must remain locked after change_password.
+    let locked_handle = wallet.get_account(&locked_key.get_script_hash()).unwrap();
+    assert!(locked_handle.is_locked());
+    assert!(matches!(
+        locked_handle.export_wif(),
+        Err(WalletError::AccountLocked)
+    ));
+    assert!(matches!(
+        locked_handle.create_witness(b"msg"),
+        Err(WalletError::AccountLocked)
+    ));
+    assert!(matches!(
+        wallet.sign(b"msg", &locked_key.get_script_hash()),
+        Err(WalletError::AccountLocked)
+    ));
+
+    // Importing a NEP-2 encrypted under another passphrase re-encrypts it
+    // to the wallet's active password ("pw2").
+    let other_nep2 = imported_key.to_nep2("other-pw", version).unwrap();
+    wallet.import_nep2(&other_nep2, "other-pw").unwrap();
+    let reopened = Nep6Wallet::from_json(&wallet.to_json("").unwrap(), settings()).unwrap();
+    assert!(reopened.unlock("pw2").unwrap());
+    assert!(reopened.contains(&imported_key.get_script_hash()));
+}
+
+#[test]
+fn created_wallet_encrypts_new_accounts_and_enforces_password_and_lock() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-auth-enforce-{}.json",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+    let boxed = Nep6WalletFactory
+        .create_wallet("auth", &path_str, "pw", &settings())
+        .expect("create wallet");
+
+    let key1 = KeyPair::generate().unwrap();
+    let key2 = KeyPair::generate().unwrap();
+    let acc1 = boxed.create_account(key1.private_key()).unwrap();
+    let acc2 = boxed.import_wif(&key2.to_wif()).unwrap();
+
+    assert!(!boxed.verify_password("wrong").unwrap());
+    assert!(boxed.verify_password("pw").unwrap());
+    assert!(matches!(
+        boxed.change_password("wrong", "new"),
+        Err(WalletError::InvalidPassword)
+    ));
+
+    boxed.lock();
+    assert!(acc1.is_locked());
+    assert!(acc2.is_locked());
+    assert!(matches!(acc1.export_wif(), Err(WalletError::WalletLocked)));
+    assert!(!boxed.unlock("wrong").unwrap());
+    assert!(acc1.is_locked());
+    assert!(boxed.unlock("pw").unwrap());
+    assert!(!acc1.is_locked());
+    assert_eq!(acc1.export_wif().unwrap(), key1.to_wif());
+    assert_eq!(acc2.export_wif().unwrap(), key2.to_wif());
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn export_and_to_json_reject_wrong_password_for_existing_nep2_accounts() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-export-consistency-{}.json",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+    let export_path = std::env::temp_dir().join(format!(
+        "neo-wallets-nep6-export-out-{}.json",
+        std::process::id()
+    ));
+    let export_str = export_path.to_string_lossy().to_string();
+
+    let wallet = Nep6Wallet::create(
+        Some("export-test".to_string()),
+        Some(path_str.clone()),
+        settings(),
+    );
+    wallet.unlock("pw1").unwrap();
+    let key1 = KeyPair::generate().unwrap();
+    wallet.import_wif(&key1.to_wif()).unwrap();
+    wallet.save().unwrap();
+
+    // Reload with password and also add an unlocked transient WIF account so we exercise
+    // mixed existing-NEP2 + transient-WIF wallets under both unlocked and locked states.
+    let reloaded = Nep6Wallet::from_file(&path_str, "pw1", settings()).unwrap();
+    let key2 = KeyPair::generate().unwrap();
+    reloaded.import_wif(&key2.to_wif()).unwrap();
+
+    assert!(matches!(
+        reloaded.to_json("wrong-pw"),
+        Err(WalletError::InvalidPassword)
+    ));
+    assert!(matches!(
+        reloaded.export(&export_str, "wrong-pw"),
+        Err(WalletError::InvalidPassword)
+    ));
+    assert!(!export_path.exists());
+
+    // Locking clears transient stored password; wrong password must still be rejected.
+    reloaded.lock();
+    let locked_only = Nep6Wallet::from_file(&path_str, "pw1", settings()).unwrap();
+    locked_only.lock();
+    assert!(matches!(
+        locked_only.to_json("wrong-pw"),
+        Err(WalletError::InvalidPassword)
+    ));
+    assert!(matches!(
+        locked_only.export(&export_str, "wrong-pw"),
+        Err(WalletError::InvalidPassword)
+    ));
+
+    // Matching password succeeds and produces a wallet openable with the same passphrase.
+    reloaded.unlock("pw1").unwrap();
+    reloaded.export(&export_str, "pw1").unwrap();
+    let opened_export = Nep6Wallet::from_file(&export_str, "pw1", settings()).unwrap();
+    assert!(opened_export.contains(&key1.get_script_hash()));
+    assert!(opened_export.contains(&key2.get_script_hash()));
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&export_path);
+}
+
+#[test]
+fn get_default_account_falls_back_to_first_and_insert_preserves_metadata() {
+    let wallet = Nep6Wallet::create(Some("defaults-and-metadata".to_string()), None, settings());
+    let key1 = KeyPair::from_private_key(&[0x41; 32]).unwrap();
+    let key2 = KeyPair::from_private_key(&[0x42; 32]).unwrap();
+
+    let watch = wallet
+        .create_account_watch_only(key1.get_script_hash())
+        .unwrap();
+    let _second = wallet
+        .create_account_watch_only(key2.get_script_hash())
+        .unwrap();
+
+    // Neither account has `is_default == true`: `get_default_account` must fall back
+    // to the first entry instead of returning `None`.
+    let fallback = wallet
+        .get_default_account()
+        .expect("default account should fall back to first entry");
+    assert!(wallet.contains(&fallback.script_hash()));
+
+    // Attach metadata on `watch` (`label`, `is_default`, `lock`, `extra`, `contract`)
+    // via direct Nep6Account overwrite, then re-insert via `create_account` (private key)
+    // or `create_account_watch_only` (no contract) and verify metadata is preserved.
+    let mut enriched = Nep6Account::new(
+        StandardWalletAccount::new_watch_only(
+            key1.get_script_hash(),
+            Some(Contract::create_signature_contract(
+                key1.get_public_key_point().unwrap(),
+            )),
+            settings(),
+        ),
+        Some(serde_json::json!({ "role": "treasury" })),
+    );
+    enriched.set_label(Some("PrimaryLabel".to_string()));
+    enriched.set_is_default(true);
+    enriched.lock = true;
+    wallet
+        .accounts
+        .write()
+        .unwrap()
+        .insert(key1.get_script_hash(), enriched);
+
+    assert_eq!(
+        wallet.get_default_account().unwrap().script_hash(),
+        watch.script_hash()
+    );
+
+    let reinserted = wallet
+        .create_account_watch_only(key1.get_script_hash())
+        .unwrap();
+    assert_eq!(reinserted.label(), Some("PrimaryLabel"));
+    assert!(reinserted.is_default());
+    assert!(reinserted.is_locked());
+    assert!(reinserted.contract().is_some());
+    let accounts = wallet.accounts.read().unwrap();
+    assert_eq!(
+        accounts.get(&key1.get_script_hash()).unwrap().extra,
+        Some(serde_json::json!({ "role": "treasury" }))
+    );
+}

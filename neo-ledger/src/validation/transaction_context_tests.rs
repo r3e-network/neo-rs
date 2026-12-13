@@ -318,3 +318,28 @@ fn sponsored_fee_budgets_are_isolated_by_secondary_payer() {
     context.add_transaction(&tx_a);
     assert!(context.check_transaction(&tx_b, std::iter::empty::<&Transaction>(), &snapshot));
 }
+
+#[test]
+fn oracle_response_conflict_allows_replacement_and_remove_checks_tx_hash() {
+    let snapshot = PersistenceDataCache::new(false);
+    let mut context =
+        TransactionVerificationContext::with_balance_provider(|_, _| BigInt::from(100));
+    let mut tx_a = build_transaction(1, 0);
+    tx_a.set_script(vec![0x11]);
+    tx_a.set_attributes(vec![build_oracle_attribute(77)]);
+    let mut tx_b = build_transaction(1, 0);
+    tx_b.set_script(vec![0x22]);
+    tx_b.set_attributes(vec![build_oracle_attribute(77)]);
+
+    context.add_transaction(&tx_a);
+    // Reject duplicate oracle response unconditionally while the id is tracked in the context
+    // (C# TransactionVerificationContext.CheckTransaction ignores conflicting_txs for oracle ids).
+    assert!(!context.check_transaction(&tx_b, std::iter::empty::<&Transaction>(), &snapshot));
+    assert!(!context.check_transaction(&tx_b, [&tx_a], &snapshot));
+    // Removing a different tx with the same oracle id must not clear `tx_a`'s registration.
+    context.remove_transaction(&tx_b);
+    assert!(!context.check_transaction(&tx_b, std::iter::empty::<&Transaction>(), &snapshot));
+    // Removing the owning `tx_a` clears it.
+    context.remove_transaction(&tx_a);
+    assert!(context.check_transaction(&tx_b, std::iter::empty::<&Transaction>(), &snapshot));
+}

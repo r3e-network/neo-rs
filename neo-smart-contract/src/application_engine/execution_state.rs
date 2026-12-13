@@ -4,10 +4,11 @@ use neo_primitives::UInt256;
 use neo_protocol::transaction::Transaction;
 use neo_vm::VmState as VMState;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// A transaction persisted on-chain together with its containing block index and
 /// VM execution state (C# `TransactionState`).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTransactionState {
     block_index: u32,
     vm_state: u8,
@@ -69,20 +70,20 @@ impl PersistedTransactionState {
 }
 
 /// An ordered collection of persisted transaction states for a block.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LedgerTransactionStates {
-    states: Vec<PersistedTransactionState>,
+    states: Arc<Vec<PersistedTransactionState>>,
     /// Lazily built hash -> index map. The per-transaction execution loop calls
     /// `mark_vm_state` once for every transaction; without this map a block
     /// with N transactions paid O(N^2) hash lookups.
-    index: Option<std::collections::HashMap<UInt256, usize>>,
+    index: Option<Arc<std::collections::HashMap<UInt256, usize>>>,
 }
 
 impl LedgerTransactionStates {
     /// Creates a collection from the given transaction states.
     pub fn new(states: Vec<PersistedTransactionState>) -> Self {
         Self {
-            states,
+            states: Arc::new(states),
             index: None,
         }
     }
@@ -112,7 +113,7 @@ impl LedgerTransactionStates {
                 }
             }
         }
-        self.index = Some(index);
+        self.index = Some(Arc::new(index));
     }
 
     /// Sets the VM state of the transaction with `hash`, returning whether a match was found.
@@ -125,7 +126,7 @@ impl LedgerTransactionStates {
         else {
             return false;
         };
-        self.states[position].set_vm_state(vm_state);
+        Arc::make_mut(&mut self.states)[position].set_vm_state(vm_state);
         true
     }
 
@@ -138,11 +139,38 @@ impl LedgerTransactionStates {
     /// Consumes the collection into `(hash, VM state)` pairs, failing if any hash cannot be computed.
     pub fn try_into_updates(self) -> Result<Vec<(UInt256, VMState)>> {
         self.states
-            .into_iter()
+            .iter()
             .map(|state| {
                 let hash = state.try_transaction_hash()?;
                 Ok((hash, state.vm_state()))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_transaction_states_shares_buffers_until_mutated() {
+        let mut tx = Transaction::new();
+        tx.set_script(vec![0x40]);
+        let hash = tx.hash();
+        let mut original =
+            LedgerTransactionStates::new(vec![PersistedTransactionState::new(&tx, 7)]);
+        original.ensure_index();
+
+        let mut cloned = original.clone();
+        assert!(Arc::ptr_eq(&original.states, &cloned.states));
+        assert!(Arc::ptr_eq(
+            original.index.as_ref().expect("index"),
+            cloned.index.as_ref().expect("index"),
+        ));
+
+        assert!(cloned.mark_vm_state(&hash, VMState::HALT));
+        assert!(!Arc::ptr_eq(&original.states, &cloned.states));
+        assert_eq!(original.states()[0].vm_state(), VMState::NONE);
+        assert_eq!(cloned.states()[0].vm_state(), VMState::HALT);
     }
 }

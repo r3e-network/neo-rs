@@ -3,7 +3,7 @@
 //! The authoritative engine (request/timer loops, URL dispatch, dedup,
 //! signature aggregation, HTTPS/NeoFS transports) lives in the `neo-oracle`
 //! crate. This module keeps only the host binding: a thin shell
-//! ([`OracleService`]) composed with production adapters ([`adapters`]) plus a
+//! ([`OracleService`]) composed with production adapters (`adapters`) plus a
 //! settings re-export, preserving the historical neo-core API for consumers
 //! (neo-node startup, neo-rpc).
 //!

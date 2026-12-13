@@ -1,9 +1,14 @@
 use super::*;
+/// Read-only chain and peer state host capability injected into [`AiAgentRuntime`].
 #[async_trait]
 pub trait ChainHost: Send + Sync {
+    /// Returns the current local blockchain tip index.
     fn current_block_index(&self) -> u32;
+    /// Returns display and canonical block hashes at `height`, if available.
     fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash>;
+    /// Queries a snapshot of connected peers and highest advertised peer block height.
     async fn peer_observation(&self) -> Option<PeerObservation>;
+    /// Fetches raw unsigned transaction bytes and hash if available at `observed_height`.
     fn unsigned_transaction(
         &self,
         transaction_hash: &str,
@@ -11,11 +16,17 @@ pub trait ChainHost: Send + Sync {
     ) -> Option<UnsignedTransaction>;
 }
 
+/// Bounded mempool quarantine and admission-observation capability injected into [`AiAgentRuntime`].
 pub trait MempoolHost: Send + Sync {
+    /// Applies bounded quarantine configuration to the mempool.
     fn configure(&self, config: QuarantineConfig, now_unix_ms: u64) -> Result<(), String>;
+    /// Resolves a transaction target string to a canonical mempool transaction hash.
     fn resolve_target(&self, target: &str, now_unix_ms: u64) -> Option<String>;
+    /// Returns `true` if `transaction_hash` is actively quarantined at `now_unix_ms`.
     fn is_quarantined(&self, transaction_hash: &str, now_unix_ms: u64) -> bool;
+    /// Places `metadata.transaction_hash` into bounded local proposal quarantine.
     fn quarantine(&self, metadata: QuarantineMetadata, now_unix_ms: u64) -> Result<(), String>;
+    /// Releases `transaction_hash` from local proposal quarantine, returning `true` if present.
     fn release(&self, transaction_hash: &str) -> bool;
     /// Installs the receiver of refused admissions. It is invoked while the
     /// mempool lock is held, so it must stay constant-time and must not call
@@ -36,11 +47,15 @@ pub trait MempoolHost: Send + Sync {
     ) -> Vec<QuarantineExpiryReview>;
 }
 
+/// Host capability for registering the node's deterministic execution-observation sink.
 pub trait ExecutionObservationHost: Send + Sync {
+    /// Registers the bounded channel receiving [`ExecutionObservation`] events.
     fn register_sink(&self, sink: mpsc::Sender<ExecutionObservation>) -> Result<(), String>;
 }
 
+/// Host capability for launching the isolated restricted probe controller.
 pub trait ProbeHost: Send + Sync {
+    /// Validates configuration and starts a probe worker session if restricted probes are enabled.
     fn start(
         &self,
         section: &DiagnosticsSection,
@@ -49,12 +64,23 @@ pub trait ProbeHost: Send + Sync {
     ) -> anyhow::Result<Option<ProbeSession>>;
 }
 
+/// Bundle of reverse-injected host capabilities powering [`AiAgentRuntime`].
 #[derive(Clone)]
 pub struct RuntimeHost {
+    /// Read-only blockchain and peer observation host.
     pub chain: Arc<dyn ChainHost>,
+    /// Mempool quarantine and admission-tap host.
     pub mempool: Arc<dyn MempoolHost>,
+    /// Transaction execution observation registration host.
     pub execution: Arc<dyn ExecutionObservationHost>,
+    /// Restricted probe worker launcher host.
     pub probe: Arc<dyn ProbeHost>,
+}
+
+impl std::fmt::Debug for RuntimeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeHost").finish_non_exhaustive()
+    }
 }
 
 #[doc(hidden)]

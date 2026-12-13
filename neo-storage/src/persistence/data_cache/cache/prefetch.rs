@@ -4,6 +4,7 @@ impl PersistenceDataCache {
     pub(super) fn record_access_pattern(&self, key: &StorageKey) -> Option<PrefetchScanPlan> {
         let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         self.pattern_tracker
+            .as_ref()?
             .write()
             .record_access(key, seq, &self.config.prefetch)
     }
@@ -11,18 +12,26 @@ impl PersistenceDataCache {
     /// Gets the current detected prefetch pattern.
     pub fn current_prefetch_pattern(&self) -> PrefetchPattern {
         self.pattern_tracker
-            .read()
-            .current_pattern(self.config.prefetch.confidence_threshold)
+            .as_ref()
+            .map_or(PrefetchPattern::None, |tracker| {
+                tracker
+                    .read()
+                    .current_pattern(self.config.prefetch.confidence_threshold)
+            })
     }
 
     /// Checks if a key is inside the prefetch window.
     pub fn is_recently_prefetched(&self, key: &StorageKey) -> bool {
-        self.prefetch_window.read().contains(key)
+        self.prefetch_window
+            .as_ref()
+            .is_some_and(|window| window.read().contains(key))
     }
 
     /// Clears the prefetch window.
     pub fn clear_prefetch_window(&self) {
-        self.prefetch_window.write().clear();
+        if let Some(ref window) = self.prefetch_window {
+            window.write().clear();
+        }
     }
 
     #[inline]
@@ -35,7 +44,9 @@ impl PersistenceDataCache {
         if !self.config.prefetch.enabled {
             return false;
         }
-        self.prefetch_window.write().take(key)
+        self.prefetch_window
+            .as_ref()
+            .is_some_and(|window| window.write().take(key))
     }
 
     /// Returns true when this cache owns pending state for `key`.
@@ -60,7 +71,9 @@ impl PersistenceDataCache {
         let config = &self.config.prefetch;
         let admit_target = config.admit_target();
         if admit_target == 0 || config.limits.max_scan_keys == 0 {
-            self.prefetch_metrics.record_declined();
+            if let Some(ref metrics) = self.prefetch_metrics {
+                metrics.record_declined();
+            }
             return;
         }
 
@@ -69,16 +82,22 @@ impl PersistenceDataCache {
         let source_generation = cache.generation();
         let store_generation = self.observed_generation.load(Ordering::Acquire);
 
-        self.prefetch_metrics.record_request();
+        if let Some(ref metrics) = self.prefetch_metrics {
+            metrics.record_request();
+        }
         let scanned = seek(
             Some(&plan.prefix),
             Some(&plan.start),
             plan.direction,
             config.limits.max_scan_keys,
         );
-        self.prefetch_metrics.record_scan(scanned.len());
+        if let Some(ref metrics) = self.prefetch_metrics {
+            metrics.record_scan(scanned.len());
+        }
         if scanned.is_empty() {
-            self.prefetch_metrics.record_declined();
+            if let Some(ref metrics) = self.prefetch_metrics {
+                metrics.record_declined();
+            }
             return;
         }
 
@@ -87,7 +106,9 @@ impl PersistenceDataCache {
         if let Some(source) = &self.generation_source
             && source() != store_generation
         {
-            self.prefetch_metrics.record_canceled();
+            if let Some(ref metrics) = self.prefetch_metrics {
+                metrics.record_canceled();
+            }
             self.clear_prefetch_window();
             return;
         }
@@ -120,25 +141,29 @@ impl PersistenceDataCache {
         }
 
         if items.is_empty() {
-            self.prefetch_metrics.record_declined();
+            if let Some(ref metrics) = self.prefetch_metrics {
+                metrics.record_declined();
+            }
             return;
         }
 
-        {
-            let mut window = self.prefetch_window.write();
+        if let Some(ref prefetch_window) = self.prefetch_window {
+            let mut window = prefetch_window.write();
             for (key, _, _) in &items {
                 window.record(key.clone());
             }
         }
 
         let admission = cache.put_batch_with_generation(items, source_generation);
-        self.prefetch_metrics.record_admission(
-            admission.admitted as u64,
-            admission.stale_skips as u64,
-            admission.bytes as u64,
-        );
-        for _ in 0..declined.saturating_add(admission.rejected as u64) {
-            self.prefetch_metrics.record_declined();
+        if let Some(ref metrics) = self.prefetch_metrics {
+            metrics.record_admission(
+                admission.admitted as u64,
+                admission.stale_skips as u64,
+                admission.bytes as u64,
+            );
+            for _ in 0..declined.saturating_add(admission.rejected as u64) {
+                metrics.record_declined();
+            }
         }
         trace!(
             target: "neo",
@@ -165,11 +190,13 @@ impl PersistenceDataCache {
                 })
                 .collect();
             let admission = cache.put_batch_with_generation(cache_items, generation);
-            self.prefetch_metrics.record_admission(
-                admission.admitted as u64,
-                admission.stale_skips as u64,
-                admission.bytes as u64,
-            );
+            if let Some(ref metrics) = self.prefetch_metrics {
+                metrics.record_admission(
+                    admission.admitted as u64,
+                    admission.stale_skips as u64,
+                    admission.bytes as u64,
+                );
+            }
         }
     }
 }

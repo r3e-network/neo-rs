@@ -59,8 +59,11 @@ impl NeoAccountState {
                         }
                     };
                     Some(
-                        ECPoint::from_bytes(&bytes)
-                            .map_err(|err| format!("invalid vote public key: {err}"))?,
+                        ECPoint::decode_compressed_with_curve(
+                            neo_cryptography::ECCurve::Secp256r1,
+                            &bytes,
+                        )
+                        .map_err(|err| format!("invalid vote public key: {err}"))?,
                     )
                 };
 

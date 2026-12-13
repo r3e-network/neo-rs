@@ -1,5 +1,7 @@
 use super::super::super::super::super::proto::neofs_v2;
-use super::super::super::super::helpers::{json_string, push_json_field, token_lifetime_json};
+use super::super::super::super::helpers::{
+    finish_json, json_string, push_json_field, token_lifetime_json,
+};
 use super::super::super::super::object::neofs_json_owner_id;
 use super::super::context::{
     neofs_json_container_session_context, neofs_json_object_session_context,
@@ -34,21 +36,17 @@ pub(super) fn neofs_json_session_token_body(
         match context {
             neofs_v2::session::session_token::body::Context::Object(object) => {
                 let json =
-                    neofs_json_object_session_context(object).unwrap_or_else(|| "{ }".to_string());
+                    neofs_json_object_session_context(object).unwrap_or_else(|| "{}".to_string());
                 push_json_field(&mut out, &mut first, "object", &json);
             }
             neofs_v2::session::session_token::body::Context::Container(container) => {
                 let json = neofs_json_container_session_context(container)
-                    .unwrap_or_else(|| "{ }".to_string());
+                    .unwrap_or_else(|| "{}".to_string());
                 push_json_field(&mut out, &mut first, "container", &json);
             }
         }
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }

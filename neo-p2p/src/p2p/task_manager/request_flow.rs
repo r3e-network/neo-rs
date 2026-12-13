@@ -9,9 +9,12 @@ use super::{
     BLOCK_INDEX_PEER_PIPELINE, BLOCK_INDEX_PIPELINE_SECONDS, BLOCK_INDEX_URGENT_SPAN,
     HEADER_TASK_HASH, SessionEntry, TaskManager, request_mempool_once,
 };
-use crate::p2p::payloads::{
-    InventoryType,
-    inv_payload::{InvPayload, MAX_HASHES_COUNT},
+use crate::p2p::{
+    payloads::{
+        InventoryType,
+        inv_payload::{InvPayload, MAX_HASHES_COUNT},
+    },
+    sessions::TaskSession,
 };
 use neo_actors::ActorRef;
 use neo_primitives::UInt256;
@@ -32,6 +35,12 @@ impl TaskManager {
     ) -> bool {
         let mut scheduled = Vec::with_capacity(hashes.len());
         for &hash in hashes {
+            if entry.session.has_too_many_tasks() {
+                break;
+            }
+            if entry.session.inv_tasks.contains_key(&hash) {
+                continue;
+            }
             if self.increment_inv_task(hash) {
                 entry.session.register_inv_task(hash);
                 scheduled.push(hash);
@@ -113,6 +122,9 @@ impl TaskManager {
             let mut scheduled = Vec::with_capacity(candidates.len());
             let mut to_remove = Vec::with_capacity(candidates.len());
             for hash in candidates {
+                if session.has_too_many_tasks() {
+                    break;
+                }
                 if self.increment_inv_task(hash) {
                     session.register_inv_task(hash);
                     scheduled.push(hash);
@@ -418,6 +430,7 @@ impl TaskManager {
                 if inventory_type == InventoryType::Block
                     && this.global_inv_tasks.is_tracked(&hash)
                     && !entry.session.inv_tasks.contains_key(&hash)
+                    && entry.session.available_tasks.len() < TaskSession::MAX_PENDING_TASKS
                 {
                     entry.session.available_tasks.insert(hash);
                 }

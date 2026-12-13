@@ -11,26 +11,46 @@ use super::*;
 use crate::{ConsensusObservation, DetectionResult};
 use serde::Serialize;
 
+/// Serializable snapshot of diagnostics runtime health, worker state, and counters.
 #[derive(Debug, Clone, Serialize)]
 pub struct AiAgentStatusSnapshot {
+    /// Unix timestamp in milliseconds when this snapshot was sampled.
     pub reported_at_unix_ms: u64,
+    /// Whether diagnostics runtime processing is enabled.
     pub enabled: bool,
+    /// Whether operational actions are evaluated and audited without executing effects.
     pub observe_only: bool,
+    /// Whether the emergency kill switch has disabled all operational actions.
     pub kill_switch: bool,
+    /// Whether the background diagnostic worker task is currently running.
     pub worker_running: bool,
+    /// Whether the periodic evidence sampler task is currently running.
     pub sampler_running: bool,
+    /// Whether an external advisory model provider is configured.
     pub model_provider_configured: bool,
+    /// Current evidence sampling interval in milliseconds.
     pub sampling_interval_ms: u64,
+    /// Unix timestamp in milliseconds of the last observed local block height advance.
     pub last_progress_unix_ms: u64,
+    /// Latest local block height observed by the runtime.
     pub last_observed_local_height: u64,
+    /// Total evidence events received by the background worker.
     pub received_events: u64,
+    /// Total evidence events analyzed by the background worker.
     pub analyzed_events: u64,
+    /// Total periodic sampling ticks completed.
     pub sampling_ticks: u64,
+    /// Counters for the bounded non-blocking evidence ingress queue.
     pub evidence_queue: EvidenceQueueStats,
+    /// Whether at least one peer observation has been recorded.
     pub peer_observation_available: bool,
+    /// Most recently observed connected peer count.
     pub observed_peer_count: u64,
+    /// Highest block height advertised by connected peers in the latest observation.
     pub observed_peer_height: u64,
+    /// Unix timestamp in milliseconds of the latest peer observation.
     pub peer_observed_at_unix_ms: u64,
+    /// Number of failed audit log append attempts.
     pub audit_append_failures: u64,
     /// Refusals the mempool reported after the sender's witnesses verified.
     pub admission_failures_observed: u64,
@@ -40,18 +60,27 @@ pub struct AiAgentStatusSnapshot {
     pub quarantine_expiries_audited: u64,
 }
 
+/// Bounded evidence ingress queue statistics reported in [`AiAgentStatusSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EvidenceQueueStats {
+    /// Maximum capacity of the bounded evidence channel.
     pub capacity: usize,
+    /// Total evidence records successfully enqueued.
     pub enqueued: u64,
+    /// Total evidence records dropped because the queue was full.
     pub dropped_full: u64,
+    /// Total evidence records dropped because the worker channel had closed.
     pub dropped_closed: u64,
 }
 
+/// Output of an on-demand deterministic diagnosis via [`AiAgentRuntime::diagnose_now`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagnoseNowReport {
+    /// Unix timestamp in milliseconds when the diagnosis was performed.
     pub observed_at_unix_ms: u64,
+    /// Consensus observation assembled from local height, peer state, and latest context.
     pub observation: ConsensusObservation,
+    /// Deterministic stall classification computed by [`StallDetector`].
     pub detection: DetectionResult,
     /// Queue outcome for the exported consensus snapshot ("enqueued",
     /// "dropped_full", "dropped_closed", "invalid", "disabled").

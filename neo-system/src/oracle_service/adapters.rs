@@ -81,6 +81,12 @@ impl OracleSnapshot for CoreSnapshot {
             .saturating_add(1)
     }
 
+    fn current_index(&self) -> u32 {
+        LedgerContract::new()
+            .current_index(&self.data_cache)
+            .unwrap_or(0)
+    }
+
     fn designated_oracles(&self, height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
         Ok(RoleManagement::new()
             .get_designated_by_role_at(&self.data_cache, Role::Oracle, height)
@@ -332,7 +338,7 @@ impl ResponseTxHost for CoreResponseTxBuilder {
             Some(Arc::new(tx.clone())),
             Arc::new(host_snapshot.data_cache().clone()),
             None,
-            self.system.settings().clone(),
+            self.system.settings_arc(),
             Helper::MAX_VERIFICATION_GAS,
             None,
             // Production oracle verification must observe real chain state and

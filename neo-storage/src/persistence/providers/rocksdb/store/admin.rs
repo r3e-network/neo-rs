@@ -205,10 +205,11 @@ impl RocksDbStore {
         })?;
 
         // WAL-disabled writes have no durable copy until their memtable reaches
-        // disk. The flag also covers writes made before the batch configuration
-        // was restored to WAL-backed mode, which a plain WAL sync would miss.
+        // disk. Compare monotonic generations so concurrent WAL-disabled writes
+        // during `flush_opt` cannot have their flush requirement cleared.
+        let observed_gen = self.wal_disabled_write_gen.load(Ordering::Acquire);
         let memtable_only = self.batch_config.read().disable_wal
-            || self.memtable_only_writes.load(Ordering::Acquire);
+            || observed_gen > self.flushed_memtable_gen.load(Ordering::Acquire);
         if !memtable_only {
             return Ok(());
         }
@@ -218,7 +219,8 @@ impl RocksDbStore {
         self.db.flush_opt(&flush_options).map_err(|err| {
             StorageError::CommitFailed(format!("RocksDB durable memtable flush failed: {err}"))
         })?;
-        self.memtable_only_writes.store(false, Ordering::Release);
+        self.flushed_memtable_gen
+            .fetch_max(observed_gen, Ordering::Release);
         Ok(())
     }
 
@@ -314,10 +316,11 @@ impl RocksDbStore {
         if pending == 0 {
             return Ok(());
         }
-        if self.batch_committer.buffer.config().disable_wal {
-            self.memtable_only_writes.store(true, Ordering::Release);
-        }
+        let wal_disabled = self.batch_committer.buffer.config().disable_wal;
         self.batch_committer.buffer.force_flush()?;
+        if wal_disabled {
+            self.wal_disabled_write_gen.fetch_add(1, Ordering::AcqRel);
+        }
         self.invalidate_all_reads();
         Ok(())
     }

@@ -212,6 +212,7 @@ pub struct RpcProtocol {
     pub initial_gas_distribution: i64,
 
     /// Hardforks (BTreeMap for deterministic JSON serialization order)
+    #[serde(with = "hardforks_serde")]
     pub hardforks: BTreeMap<String, u32>,
 
     /// Seed list
@@ -454,5 +455,75 @@ mod tests {
         let parsed = RpcVersion::from_json(&expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn rpc_protocol_serde_uses_csharp_hardforks_array_and_accepts_legacy_map() {
+        let protocol = sample_protocol();
+        let serialized = serde_json::to_value(&protocol).expect("serialize RpcProtocol");
+        assert_eq!(
+            serialized["hardforks"],
+            serde_json::json!([{"name": "neo3", "blockheight": 0}])
+        );
+
+        let roundtrip: RpcProtocol =
+            serde_json::from_value(serialized).expect("deserialize array hardforks");
+        assert_eq!(roundtrip.hardforks, protocol.hardforks);
+
+        let mut legacy = serde_json::to_value(&protocol).expect("serialize template");
+        legacy["hardforks"] = serde_json::json!({"neo3": 0, "Aspidochelone": 1730000});
+        let from_map: RpcProtocol =
+            serde_json::from_value(legacy).expect("deserialize legacy map hardforks");
+        assert_eq!(from_map.hardforks.get("neo3"), Some(&0));
+        assert_eq!(from_map.hardforks.get("Aspidochelone"), Some(&1_730_000));
+    }
+}
+
+mod hardforks_serde {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    struct HardforkEntry {
+        name: String,
+        blockheight: u32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HardforksWire {
+        Array(Vec<HardforkEntry>),
+        Map(BTreeMap<String, u32>),
+    }
+
+    pub(super) fn serialize<S>(
+        hardforks: &BTreeMap<String, u32>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(hardforks.len()))?;
+        for (name, &blockheight) in hardforks {
+            seq.serialize_element(&HardforkEntry {
+                name: name.clone(),
+                blockheight,
+            })?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<String, u32>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match HardforksWire::deserialize(deserializer)? {
+            HardforksWire::Array(entries) => Ok(entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.blockheight))
+                .collect()),
+            HardforksWire::Map(map) => Ok(map),
+        }
     }
 }

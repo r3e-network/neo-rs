@@ -9,20 +9,31 @@ use std::time::{Duration, Instant};
 /// Non-nested and nested persistence stages observed by the ledger adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistenceStage {
+    /// Opening the backing store snapshot and base overlay.
     SnapshotOpen,
+    /// Precomputing transaction hashes for the block.
     TransactionHash,
+    /// Running native `OnPersist` contract hooks.
     OnPersist,
+    /// Executing the per-transaction application loop.
     TransactionLoop,
+    /// Executing an individual transaction's application script in the VM.
     TransactionVm,
+    /// Running native `PostPersist` contract hooks.
     PostPersist,
+    /// Staging and voting across registered commit participants.
     ParticipantPrecommit,
+    /// Committing the merged overlay to the underlying store.
     StoreCommit,
+    /// Updating post-commit in-memory runtime caches.
     RuntimeUpdate,
+    /// Finalizing registered commit participants after store commit.
     PostCommit,
 }
 
 /// Receives elapsed wall-clock measurements without influencing persistence.
 pub trait PersistenceProfiler: Send + Sync {
+    /// Records the elapsed wall-clock duration for a completed persistence `stage`.
     fn record(&self, stage: PersistenceStage, elapsed: Duration);
 }
 

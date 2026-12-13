@@ -1,11 +1,9 @@
 use super::super::ConsensusService;
 use super::super::helpers::invocation_script_from_signature;
-use super::super::helpers::{
-    compute_header_hash, compute_merkle_root, compute_next_consensus_address, current_timestamp,
-};
+use super::super::helpers::{compute_header_hash, compute_merkle_root, current_timestamp};
 use crate::context::{ConsensusState, MAX_PREPARE_REQUEST_FUTURE_MS_FACTOR};
 use crate::messages::{ConsensusPayload, PrepareRequestMessage, PrepareResponseMessage};
-use crate::{ConsensusError, ConsensusMessageType, ConsensusResult};
+use crate::{ChangeViewReason, ConsensusError, ConsensusMessageType, ConsensusResult};
 use tracing::{debug, info, warn};
 
 impl ConsensusService {
@@ -17,6 +15,18 @@ impl ConsensusService {
     ) -> ConsensusResult<()> {
         if self.context.not_accepting_payloads_due_to_view_changing() {
             return Ok(());
+        }
+        if payload.block_index != self.context.block_index {
+            return Err(ConsensusError::WrongBlock {
+                expected: self.context.block_index,
+                got: payload.block_index,
+            });
+        }
+        if payload.view_number != self.context.view_number {
+            return Err(ConsensusError::InvalidView {
+                expected: u32::from(self.context.view_number),
+                actual: u32::from(payload.view_number),
+            });
         }
 
         // Verify sender is the primary
@@ -57,21 +67,28 @@ impl ConsensusService {
         // block *we* are building; it never adopts the primary's values. Blindly
         // overwriting them lets a faulty/malicious primary make this node sign a
         // proposal built on the wrong parent.
-        if prepare_request.version != self.context.version
-            || prepare_request.prev_hash != self.context.prev_hash
-        {
+        if prepare_request.version != self.context.version {
             warn!(
                 validator = payload.validator_index,
                 local_version = self.context.version,
                 proposal_version = prepare_request.version,
-                "PrepareRequest rejected: version/prev_hash does not match local block"
+                "PrepareRequest rejected: invalid block version"
             );
-            return Err(ConsensusError::invalid_proposal(
-                "PrepareRequest version/prev_hash mismatch",
-            ));
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
+        }
+        if prepare_request.prev_hash != self.context.prev_hash {
+            warn!(
+                validator = payload.validator_index,
+                expected = %self.context.prev_hash,
+                proposal_prev_hash = %prepare_request.prev_hash,
+                "PrepareRequest rejected: prev_hash does not match local block"
+            );
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
         }
 
-        // C#: `if (message.TransactionHashes.Length > MaxTransactionsPerBlock) return;`
+        // C#: `if (message.TransactionHashes.Length > MaxTransactionsPerBlock)` -> `RequestChangeView(BlockRejectedByPolicy)`.
         if prepare_request.transaction_hashes.len() > self.context.max_transactions_per_block {
             warn!(
                 validator = payload.validator_index,
@@ -79,13 +96,12 @@ impl ConsensusService {
                 limit = self.context.max_transactions_per_block,
                 "PrepareRequest rejected: exceeds MaxTransactionsPerBlock"
             );
-            return Err(ConsensusError::invalid_proposal(
-                "PrepareRequest exceeds MaxTransactionsPerBlock",
-            ));
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
         }
 
         // C#: `if (message.Timestamp <= context.PrevHeader.Timestamp ||
-        //          message.Timestamp > now + 8 * MillisecondsPerBlock) return;`
+        //          message.Timestamp > now + 8 * MillisecondsPerBlock)` -> `RequestChangeView(BlockRejectedByPolicy)`.
         // The lower bound only applies when the caller supplied the parent
         // timestamp (`prev_timestamp != 0`).
         if self.context.prev_timestamp > 0
@@ -97,14 +113,13 @@ impl ConsensusService {
                 prev_timestamp = self.context.prev_timestamp,
                 "PrepareRequest rejected: timestamp not after parent block"
             );
-            return Err(ConsensusError::invalid_proposal(
-                "PrepareRequest timestamp must be greater than the parent block",
-            ));
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
         }
         let now_ms = current_timestamp();
         let horizon = self
             .context
-            .expected_block_time
+            .effective_block_time()
             .saturating_mul(MAX_PREPARE_REQUEST_FUTURE_MS_FACTOR);
         if prepare_request.timestamp > now_ms.saturating_add(horizon) {
             warn!(
@@ -113,9 +128,8 @@ impl ConsensusService {
                 now = now_ms,
                 "PrepareRequest rejected: timestamp too far in the future"
             );
-            return Err(ConsensusError::invalid_proposal(
-                "PrepareRequest timestamp too far in the future",
-            ));
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
         }
 
         // C# extends the timer after a valid PrepareRequest is accepted.
@@ -168,7 +182,7 @@ impl ConsensusService {
 
         // Calculate block header hash from proposal data (for commit signatures).
         let merkle_root = compute_merkle_root(&self.context.proposed_tx_hashes);
-        let next_consensus = compute_next_consensus_address(&self.context.validators);
+        let next_consensus = self.context.next_consensus_address();
         let block_hash = compute_header_hash(
             self.context.version,
             self.context.prev_hash,
@@ -181,8 +195,8 @@ impl ConsensusService {
         );
         self.context.proposed_block_hash = Some(block_hash);
 
-        // If there are no transactions, respond immediately.
-        if self.context.proposed_tx_hashes.is_empty() {
+        // If there are no transactions and we haven't committed yet, respond immediately.
+        if self.context.proposed_tx_hashes.is_empty() && !self.context.has_sent_commit() {
             self.send_prepare_response()?;
         }
 
@@ -191,7 +205,9 @@ impl ConsensusService {
 
         // Commits that arrived before this proposal can now be authenticated
         // against the block hash. If they already form M, finalize immediately.
+        self.reconcile_current_view_commits();
         self.promote_pending_commits()?;
+        self.check_commits()?;
 
         Ok(())
     }
@@ -204,6 +220,18 @@ impl ConsensusService {
         if self.context.not_accepting_payloads_due_to_view_changing() {
             return Ok(());
         }
+        if payload.block_index != self.context.block_index {
+            return Err(ConsensusError::WrongBlock {
+                expected: self.context.block_index,
+                got: payload.block_index,
+            });
+        }
+        if payload.view_number != self.context.view_number {
+            return Err(ConsensusError::InvalidView {
+                expected: u32::from(self.context.view_number),
+                actual: u32::from(payload.view_number),
+            });
+        }
 
         // Check if we already have this response
         if self
@@ -214,15 +242,13 @@ impl ConsensusService {
             return Err(ConsensusError::AlreadyReceived(payload.validator_index));
         }
 
-        // R01: the primary's preparation vote is its PrepareRequest. An extra
-        // PrepareResponse signed by the primary occupies the same validator
-        // slot in C#, so it must not add a second vote here.
-        if self.context.prepare_request_received
-            && payload.validator_index == self.context.primary_index()
-        {
+        // C# `if (message.ValidatorIndex == context.Block.PrimaryIndex) return;`:
+        // the primary's preparation vote is its PrepareRequest, so any explicit
+        // PrepareResponse signed by the primary is ignored unconditionally.
+        if payload.validator_index == self.context.primary_index() {
             debug!(
                 validator = payload.validator_index,
-                "Ignoring primary PrepareResponse: its PrepareRequest already occupies its slot"
+                "Ignoring primary PrepareResponse: its PrepareRequest occupies its slot"
             );
             return Ok(());
         }
@@ -277,7 +303,8 @@ impl ConsensusService {
             return Ok(());
         };
 
-        if self.context.prepare_responses.contains_key(&my_index) {
+        if self.context.has_sent_commit() || self.context.prepare_responses.contains_key(&my_index)
+        {
             return Ok(());
         }
 
@@ -298,6 +325,7 @@ impl ConsensusService {
             self.create_payload(ConsensusMessageType::PrepareResponse, response.serialize())?;
         let my_witness = response_payload.witness.clone();
         let invocation_script = invocation_script_from_signature(&my_witness);
+        self.context.extend_timer_by_factor(current_timestamp(), 2);
         self.broadcast(response_payload)?;
 
         // Add our own response
@@ -315,7 +343,7 @@ impl ConsensusService {
             return Ok(());
         }
 
-        if self.context.state == ConsensusState::Committed {
+        if self.context.state == ConsensusState::Committed || self.context.has_sent_commit() {
             return Ok(());
         }
 

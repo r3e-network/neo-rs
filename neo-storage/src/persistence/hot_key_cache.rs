@@ -83,6 +83,21 @@ pub struct HotKeyCache {
     shard_capacity: usize,
 }
 
+impl std::fmt::Debug for HotKeyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotKeyCache")
+            .field("shards", &self.shards.len())
+            .field("capacity", &self.capacity)
+            .field("shard_capacity", &self.shard_capacity)
+            .field(
+                "retained_entries",
+                &self.retained_entries.load(Ordering::Relaxed),
+            )
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for HotKeyCache {
     fn default() -> Self {
         Self::new(DEFAULT_HOT_KEY_CACHE_CAPACITY, HOT_KEY_CACHE_SHARDS)
@@ -118,6 +133,10 @@ impl HotKeyCache {
 
     /// Looks a committed item up, promoting it inside its shard.
     pub fn get(&self, key: &StorageKey) -> Option<StorageItem> {
+        if self.retained_entries.load(Ordering::Acquire) == 0 {
+            self.stats.counters.record_miss();
+            return None;
+        }
         let mut shard = self.shards[self.shard_index(key)].lock();
         match shard.get(key) {
             Some(item) => {
@@ -142,12 +161,15 @@ impl HotKeyCache {
         if displaced.is_some() {
             self.stats.counters.record_eviction();
         } else {
-            self.retained_entries.fetch_add(1, Ordering::Relaxed);
+            self.retained_entries.fetch_add(1, Ordering::Release);
         }
     }
 
     /// Drops a key because the current execution wrote it.
     pub fn invalidate(&self, key: &StorageKey) {
+        if self.retained_entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut shard = self.shards[self.shard_index(key)].lock();
         let removed = shard.pop(key);
         drop(shard);

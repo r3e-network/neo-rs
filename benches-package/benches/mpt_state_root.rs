@@ -4,7 +4,7 @@
 //! suite measures the trie itself with an in-memory snapshot so changes to the
 //! MPT path have a stable, replayable baseline.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_cryptography::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -77,5 +77,9 @@ fn bench_mpt_get(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_mpt_build, bench_mpt_get);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_mpt_build(&mut criterion);
+    bench_mpt_get(&mut criterion);
+    criterion.final_summary();
+}

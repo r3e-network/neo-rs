@@ -21,6 +21,9 @@ use crate::state::{
 use serde_json::json;
 use warp::Filter;
 
+mod handlers;
+use handlers::*;
+
 /// Hard cap for request bodies on the writing routes (config patches and
 /// operator actions). Everything the console accepts is a small JSON
 /// document; larger uploads are refused with 413 before the body is read.
@@ -78,6 +81,43 @@ fn body_limit() -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
         .untuple_one()
 }
 
+/// Reads a streamed request body up to [`MAX_BODY_BYTES`], rejecting chunked
+/// or un-sized uploads before buffering past the cap.
+async fn read_limited_body<S, B>(stream: S) -> Result<bytes::Bytes, warp::Rejection>
+where
+    S: futures::Stream<Item = Result<B, warp::Error>>,
+    B: warp::Buf,
+{
+    tokio::pin!(stream);
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let mut buf = chunk.map_err(|_| warp::reject())?;
+        let remaining = buf.remaining();
+        let new_len = body
+            .len()
+            .checked_add(remaining)
+            .ok_or_else(|| warp::reject::custom(BodyTooLarge))?;
+        if new_len as u64 > MAX_BODY_BYTES {
+            return Err(warp::reject::custom(BodyTooLarge));
+        }
+        while buf.has_remaining() {
+            let chunk_slice = buf.chunk();
+            body.extend_from_slice(chunk_slice);
+            let len = chunk_slice.len();
+            buf.advance(len);
+        }
+    }
+    Ok(body.freeze())
+}
+
+/// Extracts a request body up to [`MAX_BODY_BYTES`], enforcing the limit both
+/// from `Content-Length` and incrementally while streaming chunks.
+fn limited_body() -> impl Filter<Extract = (bytes::Bytes,), Error = warp::Rejection> + Clone {
+    body_limit()
+        .and(warp::body::stream())
+        .and_then(read_limited_body)
+}
+
 /// Builds one `/api/<segments...>` POST operator-action route: authenticated,
 /// body-capped, and dispatched to the action the embedder registered for it
 /// (503 when the embedder does not provide that action).
@@ -92,8 +132,7 @@ fn action_route(
     }
     path.and(warp::post())
         .and(auth)
-        .and(body_limit())
-        .and(warp::body::bytes())
+        .and(limited_body())
         .and_then(move |body: bytes::Bytes| dispatch_action(action.clone(), body))
         .boxed()
 }
@@ -228,8 +267,10 @@ pub(crate) async fn serve_http1<F>(
     let mut shutdown = Box::pin(shutdown);
 
     loop {
+        while open.try_join_next().is_some() {}
         let (stream, remote) = tokio::select! {
             _ = &mut shutdown => break,
+            Some(_) = open.join_next(), if !open.is_empty() => continue,
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -369,8 +410,7 @@ fn api_routes(
         .and(auth.clone())
         .and(state_filter.clone())
         .and(warp::method())
-        .and(body_limit())
-        .and(warp::body::bytes())
+        .and(limited_body())
         .and_then(config_handler)
         .boxed();
 
@@ -631,266 +671,6 @@ fn require_auth(
         // `and_then` wraps the closure output in a one-tuple; unwrap it so the
         // filter composes as "extracts nothing".
         .untuple_one()
-}
-
-async fn get_overview(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    let snapshot = state.sources.snapshot.read().await;
-    let now = unix_now();
-    let stale = now.saturating_sub(snapshot.updated_at_unix) > SNAPSHOT_STALE_AFTER_SECS;
-    let uptime_secs = now.saturating_sub(snapshot.started_at_unix);
-    Ok(json_ok(json!({
-        "snapshot": snapshot,
-        "stale": stale,
-        "uptime_secs": uptime_secs,
-        "server_time_unix": now,
-    })))
-}
-
-async fn get_config(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match config_api::load_config_view(&state.sources.config.path) {
-        Ok(view) => Ok(json_ok(json!({
-            "path": state.sources.config.path.display().to_string(),
-            "tree": view.tree,
-            "raw_masked": view.raw_masked,
-        }))),
-        Err(message) => Ok(json_error(
-            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-            message,
-        )),
-    }
-}
-
-async fn put_config(
-    state: Arc<AdminState>,
-    request: ConfigPatchRequest,
-) -> Result<warp::reply::Response, warp::Rejection> {
-    match config_api::apply_config_changes(
-        &state.sources.config.path,
-        &request.changes,
-        state.sources.config.validator.as_ref(),
-    ) {
-        Ok(report) => Ok(json_report(&report)),
-        Err(message) => Ok(json_error(warp::http::StatusCode::BAD_REQUEST, message)),
-    }
-}
-
-async fn get_keys(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(json_report(&(state.sources.keys)()))
-}
-
-async fn get_signers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(json_report(&state.sources.signers))
-}
-
-async fn get_tee(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(json_report(&state.sources.tee))
-}
-
-async fn get_peers(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.peers.as_ref() {
-        Some(store) => {
-            let table = store.read().await;
-            Ok(json_ok(json!({
-                "available": true,
-                "count": table.peers.len(),
-                "peers": table.peers,
-                "banned": table.banned,
-            })))
-        }
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "peer table is not available on this node".to_string(),
-        )),
-    }
-}
-
-async fn get_logs(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    match state.sources.logs.as_ref() {
-        Some(logs) => Ok(json_report(&logs())),
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "log tail is not available on this node".to_string(),
-        )),
-    }
-}
-
-async fn get_metrics(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    use warp::reply::Reply;
-    match state.sources.metrics.as_ref() {
-        Some(metrics) => {
-            let text = metrics();
-            // Same exposition shape as the health endpoint: plain text with
-            // the Prometheus content type.
-            Ok(warp::reply::with_header(
-                text,
-                "content-type",
-                "text/plain; version=0.0.4; charset=utf-8",
-            )
-            .into_response())
-        }
-        None => Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "metrics collection is not enabled on this node".to_string(),
-        )),
-    }
-}
-
-async fn get_roles(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.roles.as_ref(),
-        "roles report",
-    ))
-}
-
-async fn get_monitoring(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.monitoring.as_ref(),
-        "monitoring report",
-    ))
-}
-
-async fn get_ai_agent(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.ai_agent.as_ref(),
-        "AI agent report",
-    ))
-}
-
-async fn get_backup(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.backup.as_ref(),
-        "storage backup",
-    ))
-}
-
-async fn get_storage(state: Arc<AdminState>) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.storage.as_ref(),
-        "store sizes",
-    ))
-}
-
-/// Runs one operator action: an empty body counts as `{}`; the sync closure
-/// executes on the blocking pool (NEP-2 scrypt and TOML writes are CPU/IO
-/// bound); failures render as HTTP 400 with the embedder's message.
-async fn dispatch_action(
-    action: Option<AdminAction>,
-    body: bytes::Bytes,
-) -> Result<warp::reply::Response, warp::Rejection> {
-    // Second line of defense for requests without a content-length header
-    // and chunked uploads: the buffered body must fit the same cap.
-    if body.len() > MAX_BODY_BYTES as usize {
-        return Ok(body_limit_error());
-    }
-    let Some(action) = action else {
-        return Ok(json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            "action is not available on this node".to_string(),
-        ));
-    };
-    let params: serde_json::Value = if body.is_empty() {
-        serde_json::json!({})
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(params) => params,
-            Err(error) => {
-                return Ok(json_error(
-                    warp::http::StatusCode::BAD_REQUEST,
-                    format!("invalid request body: {error}"),
-                ));
-            }
-        }
-    };
-    let outcome = tokio::task::spawn_blocking(move || action(params)).await;
-    match outcome {
-        Ok(Ok(data)) => Ok(json_ok(json!({ "ok": true, "data": data }))),
-        Ok(Err(message)) => Ok(json_error(warp::http::StatusCode::BAD_REQUEST, message)),
-        Err(error) => Ok(json_error(
-            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("action failed: {error}"),
-        )),
-    }
-}
-
-fn json_ok(value: serde_json::Value) -> warp::reply::Response {
-    use warp::reply::Reply;
-    warp::reply::with_status(warp::reply::json(&value), warp::http::StatusCode::OK).into_response()
-}
-
-fn json_error(status: warp::http::StatusCode, message: String) -> warp::reply::Response {
-    use warp::reply::Reply;
-    warp::reply::with_status(warp::reply::json(&json!({"error": message})), status).into_response()
-}
-
-/// Serves one embedder-supplied JSON report, or 503 when the embedder does
-/// not provide that source (the console never fabricates data).
-fn optional_report(source: Option<&JsonSource>, label: &str) -> warp::reply::Response {
-    match source {
-        Some(source) => json_ok(source()),
-        None => json_error(
-            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-            format!("{label} is not available on this node"),
-        ),
-    }
-}
-
-/// Serializes a typed report into a JSON 200 response.
-fn json_report<T: serde::Serialize>(report: &T) -> warp::reply::Response {
-    json_ok(serde_json::to_value(report).unwrap_or_default())
-}
-
-async fn handle_rejection(
-    rejection: warp::Rejection,
-) -> Result<warp::reply::Response, std::convert::Infallible> {
-    use warp::reply::Reply;
-    if let Some(throttled) = rejection.find::<AuthThrottled>() {
-        // Ceiling to whole seconds for the `Retry-After` header.
-        let retry_after_secs = u64::div_ceil(throttled.0, 1000);
-        return Ok(warp::reply::with_header(
-            json_error(
-                warp::http::StatusCode::TOO_MANY_REQUESTS,
-                "too many failed attempts; retry later".to_string(),
-            ),
-            "retry-after",
-            retry_after_secs.to_string(),
-        )
-        .into_response());
-    }
-    if rejection.find::<ForbiddenSource>().is_some() {
-        // Checked before the token: the source is refused whatever it presents.
-        return Ok(json_error(
-            warp::http::StatusCode::FORBIDDEN,
-            "admin console accepts requests only through its configured trusted proxy".to_string(),
-        ));
-    }
-    if rejection.find::<Unauthorized>().is_some()
-        || rejection.find::<warp::reject::MissingHeader>().is_some()
-        || rejection.find::<warp::reject::InvalidHeader>().is_some()
-    {
-        return Ok(json_error(
-            warp::http::StatusCode::UNAUTHORIZED,
-            "missing or invalid admin token".to_string(),
-        ));
-    }
-    if rejection.find::<warp::reject::MethodNotAllowed>().is_some() {
-        return Ok(json_error(
-            warp::http::StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed".to_string(),
-        ));
-    }
-    if rejection.find::<BodyTooLarge>().is_some() {
-        return Ok(body_limit_error());
-    }
-    if let Some(error) = rejection.find::<warp::filters::body::BodyDeserializeError>() {
-        return Ok(json_error(
-            warp::http::StatusCode::BAD_REQUEST,
-            format!("invalid request body: {}", error),
-        ));
-    }
-    Ok(json_error(
-        warp::http::StatusCode::NOT_FOUND,
-        "not found".to_string(),
-    ))
 }
 
 /// Convenience constructor used by this crate's and the embedder's tests.

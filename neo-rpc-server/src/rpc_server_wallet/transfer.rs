@@ -17,13 +17,13 @@ impl RpcServerWallet {
             .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
         let system = server.system();
         let store = system.store_cache();
-        let wallet = server.wallet();
-        let wallet_ref = wallet.as_deref();
+        // Keep fee estimation stateless so an unauthenticated `calculatenetworkfee`
+        // caller cannot probe keys held by the node's open wallet.
         let fee = WalletHelper::calculate_network_fee_with_wallet(
             &transaction,
             store.data_cache(),
             system.settings(),
-            wallet_ref,
+            None,
             server.settings().max_gas_invoke,
         )
         .map_err(invalid_params)?;
@@ -166,7 +166,7 @@ impl RpcServerWallet {
             None,
             server.settings().max_gas_invoke,
         )
-        .map_err(Self::wallet_failure)?;
+        .map_err(|_| RpcException::from(RpcError::insufficient_funds()))?;
 
         if let Some(conflict_tx) = server.system().mempool().lock().try_get(&txid) {
             let bumped = tx
@@ -174,7 +174,10 @@ impl RpcServerWallet {
                 .max(conflict_tx.network_fee())
                 .saturating_add(1);
             tx.set_network_fee(bumped);
-        } else if let Some(extra_fee) = params.get(2).and_then(Value::as_str) {
+        } else if let Some(extra_val) = params.get(2).filter(|v| !v.is_null()) {
+            let extra_fee = extra_val
+                .as_str()
+                .ok_or_else(|| invalid_params("Incorrect amount format."))?;
             let decimals = GasToken::new().decimals();
             let (ok, fee) = BigDecimal::try_parse(extra_fee, decimals);
             let fee_amount = fee
@@ -187,7 +190,12 @@ impl RpcServerWallet {
             tx.set_network_fee(tx.network_fee().saturating_add(fee_amount));
         }
 
-        Self::sign_and_relay(server, &wallet, tx, snapshot_arc)
+        Self::sign_and_relay(server, &wallet, tx, snapshot_arc).map_err(|err| {
+            Self::map_insufficient_funds(
+                err,
+                |_| RpcException::from(RpcError::insufficient_funds()),
+            )
+        })
     }
 
     fn parse_send_many_output(
@@ -210,12 +218,9 @@ impl RpcServerWallet {
             .get("value")
             .and_then(|value| value.as_str())
             .ok_or_else(|| invalid_params(format!("no 'value' parameter at 'to[{index}]'.")))?;
-        let (ok, value) = BigDecimal::try_parse(value_str, descriptor.decimals);
-        if !ok {
-            return Err(invalid_params(format!(
-                "Invalid 'to' parameter at {index}."
-            )));
-        }
+        let amount_int = parse_strict_bigint(value_str)
+            .ok_or_else(|| invalid_params(format!("Invalid 'to' parameter at {index}.")))?;
+        let value = BigDecimal::new(amount_int, descriptor.decimals);
         if value.sign() <= 0 {
             return Err(invalid_params(format!(
                 "Amount of '{asset}' can't be negative."
@@ -273,8 +278,10 @@ impl RpcServerWallet {
         let settings = Arc::new(server.system().settings().clone());
         let descriptor =
             AssetDescriptor::new(store.data_cache(), &settings, asset).map_err(invalid_params)?;
-        let (ok, value) = BigDecimal::try_parse(&amount, descriptor.decimals);
-        if !ok || value.sign() <= 0 {
+        let amount_int =
+            parse_strict_bigint(&amount).ok_or_else(|| invalid_params("Invalid amount."))?;
+        let value = BigDecimal::new(amount_int, descriptor.decimals);
+        if value.sign() <= 0 {
             return Err(invalid_params("Amount can't be negative."));
         }
 
@@ -312,4 +319,13 @@ impl RpcServerWallet {
 
         Self::sign_and_relay(server, wallet, tx, snapshot_arc)
     }
+}
+
+fn parse_strict_bigint(text: &str) -> Option<BigInt> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    BigInt::from_str(trimmed).ok()
 }

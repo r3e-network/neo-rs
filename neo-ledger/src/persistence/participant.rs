@@ -43,6 +43,16 @@ pub struct StageContext<'a> {
     pub fast_sync: bool,
 }
 
+impl std::fmt::Debug for StageContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageContext")
+            .field("block", &self.block)
+            .field("receipts", &self.receipts)
+            .field("fast_sync", &self.fast_sync)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> StageContext<'a> {
     /// Height of the block being staged.
     pub fn height(&self) -> u32 {
@@ -51,6 +61,7 @@ impl<'a> StageContext<'a> {
 }
 
 /// Post-commit view handed to a participant during the infallible step 15a.
+#[derive(Debug)]
 pub struct CommitContext<'a> {
     /// The canonical block that was committed.
     pub block: &'a Block,
@@ -80,12 +91,22 @@ impl<'a> CommitContext<'a> {
 pub trait CommitParticipant: Send + Sync + 'static {
     /// Fast-sync opt-in gate.
     ///
-    /// Returning `true` keeps this participant active during fast-sync (and, when any
-    /// participant opts in, forces detailed execution receipts — step 1). Returning
+    /// Returning `true` keeps this participant active during fast-sync. Returning
     /// `false` (the default) skips [`CommitParticipant::precommit`] during fast-sync;
     /// [`CommitParticipant::committed`] still runs unconditionally (step 15a).
     fn run_during_fast_sync(&self) -> bool {
         false
+    }
+
+    /// Whether this participant inspects detailed per-transaction execution
+    /// receipts during [`CommitParticipant::precommit`].
+    ///
+    /// Defaults to `true` for conservative parity with legacy committing
+    /// handlers. Participants that only consume state-cache mutations (such as
+    /// state root calculation) may return `false` so fast-sync and headless
+    /// sync skip materializing `ApplicationExecuted` payloads and logs.
+    fn needs_execution_receipts(&self) -> bool {
+        true
     }
 
     /// Registration-order stage + precommit vote (step 12).

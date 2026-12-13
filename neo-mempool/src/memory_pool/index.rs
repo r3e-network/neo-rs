@@ -1,6 +1,4 @@
-#![allow(clippy::mutable_key_type)] // key is logically immutable once inserted
-
-use crate::pool_item::PoolItem;
+use crate::pool_item::{PoolItem, PriorityKey};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Transaction;
 use std::collections::{BTreeSet, HashMap};
@@ -10,7 +8,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct PoolIndex {
     transactions: HashMap<UInt256, PoolItem>,
-    sorted: BTreeSet<PoolItem>,
+    sorted: BTreeSet<PriorityKey>,
 }
 
 impl PoolIndex {
@@ -53,64 +51,72 @@ impl PoolIndex {
         self.transactions.values()
     }
 
-    pub(super) fn by_priority_ascending(&self) -> impl DoubleEndedIterator<Item = &PoolItem> {
-        self.sorted.iter()
-    }
-
     pub(super) fn by_priority_descending(&self) -> impl Iterator<Item = &PoolItem> {
-        self.sorted.iter().rev()
+        self.sorted
+            .iter()
+            .rev()
+            .filter_map(|key| self.transactions.get(&key.hash))
     }
 
     pub(super) fn by_priority_descending_before<'a>(
         &'a self,
-        cursor: &'a PoolItem,
+        cursor: &'a PriorityKey,
     ) -> impl Iterator<Item = &'a PoolItem> {
-        self.sorted.range((Unbounded, Excluded(cursor))).rev()
+        self.sorted
+            .range((Unbounded, Excluded(cursor)))
+            .rev()
+            .filter_map(|key| self.transactions.get(&key.hash))
     }
 
     pub(super) fn by_priority_descending_from<'a>(
         &'a self,
-        cursor: &'a PoolItem,
+        cursor: &'a PriorityKey,
     ) -> impl Iterator<Item = &'a PoolItem> {
-        self.sorted.range((Included(cursor), Unbounded)).rev()
+        self.sorted
+            .range((Included(cursor), Unbounded))
+            .rev()
+            .filter_map(|key| self.transactions.get(&key.hash))
     }
 
     pub(super) fn lowest(&self) -> Option<&PoolItem> {
-        self.sorted.iter().next()
+        self.sorted
+            .first()
+            .and_then(|key| self.transactions.get(&key.hash))
     }
 
     pub(super) fn reserve(&mut self, additional: usize) {
         self.transactions.reserve(additional);
     }
 
-    pub(super) fn insert(&mut self, hash: UInt256, item: PoolItem) {
-        if let Some(previous) = self.transactions.insert(hash, item.clone()) {
-            self.sorted.take(&previous);
+    pub(super) fn insert(&mut self, hash: UInt256, item: PoolItem) -> bool {
+        let key = item.priority;
+        let replaced = self.transactions.insert(hash, item);
+        if let Some(previous) = replaced {
+            self.sorted.remove(&previous.priority);
+            self.sorted.insert(key);
+            false
+        } else {
+            self.sorted.insert(key);
+            true
         }
-        self.sorted.insert(item);
     }
 
     pub(super) fn remove(&mut self, hash: &UInt256) -> Option<PoolItem> {
         let item = self.transactions.remove(hash)?;
-        self.sorted.take(&item);
+        self.sorted.remove(&item.priority);
         Some(item)
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.transactions.clear();
-        self.sorted.clear();
     }
 
     pub(super) fn drain_by_priority(&mut self) -> Vec<PoolItem> {
         let sorted = std::mem::take(&mut self.sorted);
-        let mut transactions = std::mem::take(&mut self.transactions);
-        let mut items = Vec::with_capacity(sorted.len().max(transactions.len()));
+        let mut items = Vec::with_capacity(sorted.len().max(self.transactions.len()));
 
-        for item in sorted {
-            let hash = item.transaction.hash();
-            items.push(transactions.remove(&hash).unwrap_or(item));
+        for key in sorted {
+            if let Some(item) = self.transactions.remove(&key.hash) {
+                items.push(item);
+            }
         }
-        items.extend(transactions.into_values());
+        items.extend(self.transactions.drain().map(|(_, item)| item));
         items
     }
 

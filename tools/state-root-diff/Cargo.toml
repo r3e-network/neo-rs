@@ -6,20 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-neo-storage = { path = "../../neo-storage" }
-neo-ledger = { path = "../../neo-ledger" }
-neo-native-contracts = { path = "../../neo-native-contracts" }
+neo-storage.workspace = true
+neo-ledger.workspace = true
+neo-native-contracts.workspace = true
 neo-codec.workspace = true
-neo-system = { path = "../../neo-system" }
+neo-system.workspace = true
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
-neo-state-service = { path = "../../neo-state-service" }
-neo-primitives = { path = "../../neo-primitives" }
-neo-protocol = { path = "../../neo-protocol" }
-neo-json = { path = "../../neo-json" }
-neo-rpc-client = { path = "../../neo-rpc-client" }
-neo-smart-contract = { path = "../../neo-smart-contract" }
-neo-validator = { path = "../../neo-validator" }
-neo-vm = { path = "../../neo-vm" }
+neo-state-service.workspace = true
+neo-primitives.workspace = true
+neo-protocol.workspace = true
+neo-json.workspace = true
+neo-rpc-client.workspace = true
+neo-smart-contract.workspace = true
+neo-validator.workspace = true
+neo-vm.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

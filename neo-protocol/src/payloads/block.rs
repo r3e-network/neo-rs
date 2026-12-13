@@ -2,8 +2,8 @@
 // Licensed under the MIT License. See LICENSE file for details.
 use super::{Header, Transaction, codec_hash};
 use crate::witness::{Witness, WitnessData};
-use neo_cryptography::MerkleTree;
 use neo_codec::{IoResult, Serializable};
+use neo_cryptography::MerkleTree;
 use neo_primitives::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
@@ -30,12 +30,16 @@ impl Block {
         }
     }
     /// Gets the header hash.
-    pub fn hash(&mut self) -> UInt256 {
-        Header::hash(&mut self.header)
+    pub fn hash(&self) -> UInt256 {
+        Header::hash(&self.header)
     }
     /// Gets the hash with low-level wire errors.
-    pub fn try_hash(&mut self) -> IoResult<UInt256> {
+    pub fn try_hash(&self) -> IoResult<UInt256> {
         self.header.try_hash()
+    }
+    /// Returns the cached or computed block hash without cloning the block or mutating it.
+    pub fn computed_hash(&self) -> IoResult<UInt256> {
+        self.header.computed_hash()
     }
     /// Gets the unsigned header hash preimage.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
@@ -99,8 +103,7 @@ impl Block {
 impl neo_primitives::BlockLike for Block {
     type Transaction = Transaction;
     fn hash(&self) -> UInt256 {
-        self.clone()
-            .try_hash()
+        self.try_hash()
             .unwrap_or_else(|err| panic!("Block hash serialization failed (fail-closed): {err}"))
     }
     fn index(&self) -> u32 {
@@ -141,7 +144,7 @@ impl neo_primitives::Verifiable for Block {
         true
     }
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        codec_hash(self.clone().try_hash())
+        codec_hash(self.try_hash())
     }
     fn hash_data(&self) -> Vec<u8> {
         self.header.hash_data()

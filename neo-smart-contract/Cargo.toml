@@ -17,6 +17,7 @@ description = "Smart contract application engine, manifests, and storage for neo
 # Internal crates
 neo-cryptography = { workspace = true }
 neo-codec = { workspace = true }
+neo-json = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }

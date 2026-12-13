@@ -99,7 +99,7 @@ pub fn admit_block_for_persistence(
     // (header sync / contiguous block receive). Hash equality proves the header
     // is the verified one; together with the integrity check above, the body is
     // the one that header's merkle root commits to.
-    if let Some(mut header) = port.header_at(block.index())
+    if let Some(header) = port.header_at(block.index())
         && header.index() == block.index()
     {
         return match header.try_hash() {

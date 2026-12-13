@@ -33,7 +33,7 @@ pub(super) fn vm_state_to_string(state: VMState) -> &'static str {
     }
 }
 
-pub(super) fn notification_to_json(event: &NotifyEventArgs) -> Value {
+pub(super) fn notification_to_json(event: &NotifyEventArgs, max_stack_size: usize) -> Value {
     let mut notification = Map::new();
     notification.insert(
         "contract".to_string(),
@@ -47,19 +47,43 @@ pub(super) fn notification_to_json(event: &NotifyEventArgs) -> Value {
     let state_values = event
         .state
         .iter()
-        .map(|item| stack_item_rpc_json(item, None))
-        .collect::<Result<Vec<_>, _>>();
+        .map(|item| {
+            stack_item_rpc_json(item, Some(max_stack_size))
+                .unwrap_or_else(|err| Value::String(format!("error: {err}")))
+        })
+        .collect::<Vec<_>>();
 
-    let state = match state_values {
-        Ok(values) => {
-            let mut state_obj = Map::new();
-            state_obj.insert("type".to_string(), Value::String("Array".to_string()));
-            state_obj.insert("value".to_string(), Value::Array(values));
-            Value::Object(state_obj)
-        }
-        Err(_) => Value::String("error: recursive reference".to_string()),
-    };
-    notification.insert("state".to_string(), state);
+    let mut state_obj = Map::new();
+    state_obj.insert("type".to_string(), Value::String("Array".to_string()));
+    state_obj.insert("value".to_string(), Value::Array(state_values));
+    notification.insert("state".to_string(), Value::Object(state_obj));
 
     Value::Object(notification)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_primitives::UInt160;
+    use neo_vm::StackItem;
+
+    #[test]
+    fn notification_to_json_caps_oversized_dag_payload() {
+        let mut node = StackItem::from_array(vec![StackItem::from_int(0), StackItem::from_int(0)]);
+        for _ in 0..30 {
+            node = StackItem::from_array(vec![node.clone(), node]);
+        }
+        let event = NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "DagBomb".to_string(),
+            vec![node],
+        );
+
+        let rendered = notification_to_json(&event, 65536);
+        let value = rendered["state"]["value"][0]
+            .as_str()
+            .expect("per-item error string inside state array");
+        assert!(value.starts_with("error: "), "got: {value}");
+    }
 }

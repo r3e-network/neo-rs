@@ -45,7 +45,7 @@ const PERMANENT_REJECTION_CODES: &[&str] = &[
 ];
 
 /// Mirrors `neo-node`'s `MAX_ATTESTATION_CLOCK_SKEW_MS`.
-pub const MAX_ATTESTATION_CLOCK_SKEW_MS: u64 = 60_000;
+pub(crate) const MAX_ATTESTATION_CLOCK_SKEW_MS: u64 = 60_000;
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -73,7 +73,7 @@ fn is_permanent_rejection_code(code: &str) -> bool {
 
 /// Client-side attestation/freshness expectations (mirrors the node's
 /// `RemoteAttestationPolicySection` mapping).
-pub struct ClientPolicy {
+pub(crate) struct ClientPolicy {
     pub service_identity: String,
     pub policy_version: String,
     pub key_ref: KeyRef,
@@ -88,7 +88,7 @@ pub struct ClientPolicy {
 
 /// A validated attested session.
 #[derive(Clone, Debug)]
-pub struct AttestedSession {
+pub(crate) struct AttestedSession {
     pub session_id: String,
     pub session_public_key: Vec<u8>,
     pub expires_at_unix_ms: i64,
@@ -104,14 +104,14 @@ impl AttestedSession {
 /// server. It parses the embedded `AttestationReport`, verifies it through
 /// the neo-tee `AttestationService` (simulation allowed), and returns only
 /// claims covered by that verification.
-pub struct SimulationTeeVerifier {
+pub(crate) struct SimulationTeeVerifier {
     service: AttestationService,
     _dir: tempfile::TempDir,
 }
 
 impl SimulationTeeVerifier {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::TempDir::new().expect("verifier tempdir");
         let enclave = Arc::new(TeeEnclave::new(EnclaveConfig {
             sealed_data_path: dir.path().to_path_buf(),
@@ -171,7 +171,7 @@ impl RemoteAttestationVerifier for SimulationTeeVerifier {
 }
 
 /// The minimal mTLS remote signer client.
-pub struct MtlsSignerClient {
+pub(crate) struct MtlsSignerClient {
     http: Client,
     endpoint: reqwest::Url,
     policy: ClientPolicy,
@@ -180,13 +180,13 @@ pub struct MtlsSignerClient {
 
 impl MtlsSignerClient {
     /// Client with a certificate/key identity trusted by the server.
-    pub fn new(endpoint: reqwest::Url, pki: &Pki, policy: ClientPolicy) -> Self {
+    pub(crate) fn new(endpoint: reqwest::Url, pki: &Pki, policy: ClientPolicy) -> Self {
         Self::build(endpoint, pki, policy, true)
     }
 
     /// Client without any client certificate: the server must refuse every
     /// request at the TLS layer.
-    pub fn anonymous(endpoint: reqwest::Url, pki: &Pki, policy: ClientPolicy) -> Self {
+    pub(crate) fn anonymous(endpoint: reqwest::Url, pki: &Pki, policy: ClientPolicy) -> Self {
         Self::build(endpoint, pki, policy, false)
     }
 
@@ -215,7 +215,7 @@ impl MtlsSignerClient {
         }
     }
 
-    pub fn policy(&self) -> &ClientPolicy {
+    pub(crate) fn policy(&self) -> &ClientPolicy {
         &self.policy
     }
 
@@ -307,7 +307,7 @@ impl MtlsSignerClient {
     // ===== attestation flow (mirrors RemoteSignerProvider::session_for) =====
 
     /// Builds a fresh attestation challenge exactly like the node client.
-    pub fn make_challenge(&self) -> AttestationChallenge {
+    pub(crate) fn make_challenge(&self) -> AttestationChallenge {
         let challenge_bytes = neo_primitives::random::random_array::<32>();
         AttestationChallenge {
             schema_version: REMOTE_SIGNER_PROTOCOL_VERSION,
@@ -320,7 +320,7 @@ impl MtlsSignerClient {
     }
 
     /// Raw attest call (no validation).
-    pub async fn attest_raw(
+    pub(crate) async fn attest_raw(
         &self,
         challenge: &AttestationChallenge,
     ) -> SignResult<AttestationEvidence> {
@@ -328,7 +328,7 @@ impl MtlsSignerClient {
     }
 
     /// Challenge → evidence → full client-side validation → attested session.
-    pub async fn ensure_session(&self) -> SignResult<AttestedSession> {
+    pub(crate) async fn ensure_session(&self) -> SignResult<AttestedSession> {
         let challenge = self.make_challenge();
         let evidence = self.attest_raw(&challenge).await?;
         self.validate_evidence(&challenge, &evidence)
@@ -369,7 +369,7 @@ impl MtlsSignerClient {
 
     // ===== key-info (mirrors RemoteSignerProvider::key_info) =====
 
-    pub async fn key_info(&self) -> SignResult<RemoteKeyInfoResponse> {
+    pub(crate) async fn key_info(&self) -> SignResult<RemoteKeyInfoResponse> {
         let response: RemoteKeyInfoResponse =
             self.post(KEY_INFO_PATH, &self.policy.key_ref).await?;
         validate_remote_schema(response.schema_version)?;
@@ -396,7 +396,7 @@ impl MtlsSignerClient {
     // ===== signing flow (mirrors RemoteSignerProvider::sign_authorized) =====
 
     /// Builds a sign request with a stable local authorization binding.
-    pub fn build_sign_request(
+    pub(crate) fn build_sign_request(
         &self,
         session: &AttestedSession,
         request_id: &str,
@@ -408,16 +408,29 @@ impl MtlsSignerClient {
         let request_digest = Crypto::sha256(
             &serde_json::to_vec(&(request_id, &key_ref, digest)).expect("binding encoding"),
         );
+        let payload = match purpose {
+            SignPurpose::Consensus => {
+                let mut bytes = Vec::with_capacity(5 + 32);
+                bytes.extend_from_slice(&u32::from(digest[0]).to_be_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&digest);
+                SignPayload::Canonical {
+                    encoding: "neo-consensus/v1/commit".to_string(),
+                    bytes,
+                }
+            }
+            _ => SignPayload::Digest {
+                algorithm: DigestAlgorithm::Sha256,
+                digest,
+            },
+        };
         RemoteSignRequest {
             schema_version: REMOTE_SIGNER_PROTOCOL_VERSION,
             request_id: request_id.to_string(),
             key_ref,
             network,
             purpose,
-            payload: SignPayload::Digest {
-                algorithm: DigestAlgorithm::Sha256,
-                digest,
-            },
+            payload,
             request_digest,
             policy_version: self.policy.policy_version.clone(),
             attestation_session_id: Some(session.session_id.clone()),
@@ -426,7 +439,7 @@ impl MtlsSignerClient {
 
     /// Dispatches the request; validates and returns the signature on
     /// success, or a terminal error for authenticated permanent rejections.
-    pub async fn dispatch_and_validate(
+    pub(crate) async fn dispatch_and_validate(
         &self,
         request: &RemoteSignRequest,
         session: &AttestedSession,
@@ -456,7 +469,7 @@ impl MtlsSignerClient {
 
     /// Raw dispatch without client-side validation (used by fault tests to
     /// observe the wire behavior directly).
-    pub async fn dispatch_raw(
+    pub(crate) async fn dispatch_raw(
         &self,
         request: &RemoteSignRequest,
     ) -> SignResult<RemoteSignDispatchResult> {
@@ -464,7 +477,7 @@ impl MtlsSignerClient {
     }
 
     /// Query recovery (mirrors RemoteSignerProvider::query_unknown).
-    pub async fn query_unknown(
+    pub(crate) async fn query_unknown(
         &self,
         session: Option<&AttestedSession>,
         request_id: &str,
@@ -510,7 +523,7 @@ impl MtlsSignerClient {
 
     // ===== response/rejection validation (ports of the node provider) =====
 
-    pub fn validate_response(
+    pub(crate) fn validate_response(
         &self,
         request: &RemoteSignRequest,
         response: &RemoteSignResponse,
@@ -576,7 +589,7 @@ impl MtlsSignerClient {
         Ok(())
     }
 
-    pub fn validate_rejection(
+    pub(crate) fn validate_rejection(
         &self,
         request: &RemoteSignRequest,
         rejection: &RemoteSignRejection,
@@ -648,7 +661,7 @@ impl MtlsSignerClient {
 
 /// Port of the node's evidence field validation (freshness, binding, session
 /// shape).
-pub fn validate_evidence_fields(
+pub(crate) fn validate_evidence_fields(
     evidence: &AttestationEvidence,
     expected: &AttestationExpectations,
     now: i64,
@@ -687,7 +700,7 @@ pub fn validate_evidence_fields(
 
 /// Port of the node's verified-claims validation (binding digest,
 /// measurement, product, SVN, debug, TCB, collateral, revocation).
-pub fn validate_verified_claims(
+pub(crate) fn validate_verified_claims(
     evidence: &AttestationEvidence,
     expected: &AttestationExpectations,
     verified: &VerifiedAttestation,

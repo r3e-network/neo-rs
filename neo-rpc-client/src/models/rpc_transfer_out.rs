@@ -13,10 +13,9 @@ use neo_json::{JObject, JToken};
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::helper::Helper as WalletHelper;
-use serde::{Deserialize, Serialize};
 
 /// Transfer output information matching C# `RpcTransferOut`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcTransferOut {
     /// Asset hash
     pub asset: UInt160,
@@ -87,6 +86,13 @@ impl RpcTransferOut {
         })
     }
 }
+
+wire_serde!(
+    RpcTransferOut,
+    RpcTransferOut::to_json,
+    RpcTransferOut::from_json,
+    render ProtocolSettings::default_settings()
+);
 
 #[cfg(test)]
 mod tests {
@@ -186,5 +192,22 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(transfers.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn serde_roundtrips_via_wire_address_field() {
+        let transfer = RpcTransferOut {
+            asset: UInt160::parse("0102030405060708090a0b0c0d0e0f1011121314").unwrap(),
+            script_hash: UInt160::parse("1112131415161718191a1b1c1d1e1f2021222324").unwrap(),
+            value: "42".to_string(),
+        };
+        let encoded = serde_json::to_value(&transfer).expect("serialize");
+        assert!(encoded.get("address").is_some());
+        assert!(encoded.get("script_hash").is_none());
+
+        let parsed: RpcTransferOut = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(parsed.asset, transfer.asset);
+        assert_eq!(parsed.script_hash, transfer.script_hash);
+        assert_eq!(parsed.value, transfer.value);
     }
 }

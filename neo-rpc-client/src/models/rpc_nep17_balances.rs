@@ -17,10 +17,9 @@ use neo_json::{JObject, JToken};
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 /// NEP17 balances for an address matching C# `RpcNep17Balances`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep17Balances {
     /// User script hash
     pub user_script_hash: UInt160,
@@ -58,21 +57,17 @@ impl RpcNep17Balances {
 
 /// Individual NEP17 balance entry matching C# `RpcNep17Balance`
 ///
-/// Serde is the canonical field-name mapping and mirrors the RPC wire format
-/// (`assethash`, `amount`, `lastupdatedblock`). The hand-written `to_json` /
-/// `from_json` converters below remain for address-aware parsing and C# parity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Both serde and `to_json` / `from_json` delegate to the same C# wire format
+/// (`assethash`, decimal-string `amount`, `lastupdatedblock`).
+#[derive(Debug, Clone)]
 pub struct RpcNep17Balance {
     /// Asset hash
-    #[serde(rename = "assethash")]
     pub asset_hash: UInt160,
 
     /// Balance amount (wire encodes this as a decimal string)
-    #[serde(rename = "amount")]
     pub amount: BigInt,
 
     /// Last updated block height
-    #[serde(rename = "lastupdatedblock")]
     pub last_updated_block: u32,
 }
 
@@ -113,6 +108,20 @@ impl RpcNep17Balance {
         })
     }
 }
+
+wire_serde!(
+    RpcNep17Balances,
+    RpcNep17Balances::to_json,
+    RpcNep17Balances::from_json,
+    render ProtocolSettings::default_settings()
+);
+
+wire_serde!(
+    RpcNep17Balance,
+    RpcNep17Balance::to_json,
+    RpcNep17Balance::from_json,
+    parse ProtocolSettings::default_settings()
+);
 
 #[cfg(test)]
 mod tests {
@@ -203,5 +212,26 @@ mod tests {
         let parsed = RpcNep17Balances::from_json(&expected, &settings).expect("parse");
         let actual = parsed.to_json(&settings);
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn nep17_balances_serde_matches_wire_codec() {
+        let settings = ProtocolSettings::default_settings();
+        let entry = RpcNep17Balance {
+            asset_hash: UInt160::from([0x01; 20]),
+            amount: BigInt::from(123_456_789u64),
+            last_updated_block: 42,
+        };
+        let list = RpcNep17Balances {
+            user_script_hash: UInt160::from([0x02; 20]),
+            balances: vec![entry],
+        };
+        let wire = JToken::Object(list.to_json(&settings));
+        let via_serde = serde_json::to_value(&list).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        assert_eq!(via_serde["balance"][0]["amount"], "123456789");
+        let decoded: RpcNep17Balances = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(decoded.balances[0].amount, BigInt::from(123_456_789u64));
+        assert_eq!(decoded.balances[0].last_updated_block, 42);
     }
 }

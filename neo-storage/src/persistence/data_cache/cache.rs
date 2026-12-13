@@ -2,7 +2,10 @@ use super::prefetch::AccessPatternTracker;
 use super::prefetch::{PrefetchConfig, PrefetchMetrics, PrefetchMetricsSnapshot};
 use super::prefetch::{PrefetchPattern, PrefetchScanPlan, PrefetchWindow};
 use super::storage_watch::log_watched_storage_event;
-use super::trackable::{DataCacheConfig, DataCacheError, DataCacheResult, InnerState, Trackable};
+use super::trackable::{
+    DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem, Trackable,
+    live_storage_item,
+};
 use crate::persistence::hot_key_cache::{
     HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStatsSnapshot,
 };
@@ -12,12 +15,13 @@ use crate::persistence::seek_direction::SeekDirection;
 use crate::types::{StorageItem, StorageKey, TrackState};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, trace, warn};
 
 mod commit;
 mod construct;
+mod find;
 mod prefetch;
 #[cfg(test)]
 mod tests;
@@ -29,6 +33,7 @@ pub type OnEntryDelegate =
 
 /// Represents a cache for the underlying storage of the NEO blockchain.
 pub(crate) type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
+pub(crate) type StoreMultiGetFn = dyn Fn(&[StorageKey]) -> Vec<Option<StorageItem>> + Send + Sync;
 pub(crate) type StoreFindFn =
     dyn Fn(Option<&StorageKey>, SeekDirection) -> Vec<(StorageKey, StorageItem)> + Send + Sync;
 /// Bounded scan delegate: `(prefix, exclusive cursor, direction, limit)`.
@@ -48,24 +53,38 @@ pub(crate) type CommitApplyFn = dyn Fn(&[(StorageKey, Trackable)]) + Send + Sync
 /// every commit that can alter previously read entries.
 pub(crate) type GenerationSource = dyn Fn() -> u64 + Send + Sync;
 
+/// Observer notified of reads, range scans, and writes against a [`PersistenceDataCache`].
+pub trait StorageAccessObserver: Send + Sync {
+    /// Invoked on cache read lookups (`get`, `try_get`, `try_multi_get_uncached`).
+    fn on_read(&self, key: &StorageKey, present: bool);
+    /// Invoked on range scans (`find`, `seek_limited`) with the scanned prefix and returned keys.
+    fn on_find(&self, prefix: Option<&StorageKey>, returned_keys: &[StorageKey]);
+    /// Invoked on successful writes (`try_add`, `try_update`, `try_delete`, `try_update_batch_uncached`).
+    fn on_write(&self, key: &StorageKey);
+}
+
 /// Represents a cache for the underlying storage of the NEO blockchain.
 pub struct PersistenceDataCache {
     /// Shared state with CoW optimization
     state: Arc<RwLock<InnerState>>,
     /// Read-only flag (determines if changes are tracked)
     read_only: bool,
-    /// Callbacks for read events
-    on_read: Arc<RwLock<Vec<OnEntryDelegate>>>,
-    /// Callbacks for update events
-    on_update: Arc<RwLock<Vec<OnEntryDelegate>>>,
+    /// Callbacks for read events (lazily initialized on root caches only)
+    on_read: OnceLock<Arc<RwLock<Vec<OnEntryDelegate>>>>,
+    /// Lock-free flag indicating at least one `on_read` callback is registered
+    has_on_read: AtomicBool,
+    /// Callbacks for update events (lazily initialized on root caches only)
+    on_update: OnceLock<Arc<RwLock<Vec<OnEntryDelegate>>>>,
+    /// Lock-free flag indicating at least one `on_update` callback is registered
+    has_on_update: AtomicBool,
     /// Optional store getter for cache misses
     store_get: Option<Arc<StoreGetFn>>,
+    /// Optional batched store getter for coalesced cache misses
+    store_multi_get: Option<Arc<StoreMultiGetFn>>,
     /// Optional store finder for prefix searches
     store_find: Option<Arc<StoreFindFn>>,
     /// Optional bounded store scan used by speculative prefetch
     store_seek: Option<Arc<StoreSeekFn>>,
-    /// Strong count for CoW detection
-    ref_count: Arc<AtomicUsize>,
     /// Optional LRU read cache for frequently accessed keys
     read_cache: Option<Arc<ReadCache<StorageKey, StorageItem>>>,
     /// Optional sharded hot-key cache for committed reads
@@ -73,16 +92,20 @@ pub struct PersistenceDataCache {
     /// Configuration
     config: DataCacheConfig,
     /// Access pattern tracker for intelligent prefetching
-    pattern_tracker: RwLock<AccessPatternTracker>,
+    pattern_tracker: Option<RwLock<AccessPatternTracker>>,
     /// Global access sequence counter
     access_seq: AtomicU64,
     /// Bounded window of keys that were prefetched and not yet consumed
-    prefetch_window: RwLock<PrefetchWindow>,
+    prefetch_window: Option<RwLock<PrefetchWindow>>,
     /// Counters describing what speculative prefetching actually did
-    prefetch_metrics: Arc<PrefetchMetrics>,
+    prefetch_metrics: Option<Arc<PrefetchMetrics>>,
     /// Optional commit sink used by cloned overlays to propagate tracked
     /// changes into their parent cache (mirrors Neo C# ClonedCache semantics).
     commit_apply: Option<Arc<CommitApplyFn>>,
+    /// Parent cache for zero-clone draining overlay commits and direct read delegation.
+    commit_parent: Option<Arc<PersistenceDataCache>>,
+    /// When `true`, `commit_parent` is used strictly as a read fallback (isolated forks never commit to it).
+    isolated_fork: bool,
     /// Optional backing-store version probe. Store-backed caches set this so
     /// reads served from mirrors/LRU cannot outlive an external commit.
     generation_source: Option<Arc<GenerationSource>>,
@@ -90,11 +113,38 @@ pub struct PersistenceDataCache {
     observed_generation: AtomicU64,
     /// Identity of the backing store (see `ReadOnlyStoreGeneric::store_token`).
     store_token: usize,
+    /// Optional per-overlay storage access observer for read/write set tracking.
+    access_observer: RwLock<Option<Arc<dyn StorageAccessObserver>>>,
+    /// Lock-free gate checked before acquiring `access_observer`.
+    has_access_observer: AtomicBool,
+    /// Lock-free bitmask of negative native contract IDs (-1..-32) with pending writes.
+    pending_native_writes_mask: Arc<AtomicU32>,
+}
+
+impl std::fmt::Debug for PersistenceDataCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistenceDataCache")
+            .field("read_only", &self.read_only)
+            .field("config", &self.config)
+            .field("store_token", &self.store_token)
+            .field(
+                "observed_generation",
+                &self.observed_generation.load(Ordering::Relaxed),
+            )
+            .field("has_store_get", &self.store_get.is_some())
+            .field("has_store_find", &self.store_find.is_some())
+            .field("has_store_seek", &self.store_seek.is_some())
+            .field("has_read_cache", &self.read_cache.is_some())
+            .field("has_hot_key_cache", &self.hot_key_cache.is_some())
+            .field("has_commit_apply", &self.commit_apply.is_some())
+            .field("has_generation_source", &self.generation_source.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn key_matches_prefix(key: &StorageKey, prefix: Option<&[u8]>) -> bool {
     // An absent prefix matches every key.
-    prefix.is_none_or(|prefix| key.as_bytes().starts_with(prefix))
+    prefix.is_none_or(|prefix| key.starts_with_serialized(prefix))
 }
 
 /// Capacity of the prefetch window: two scans' worth of keys, never unbounded.
@@ -124,26 +174,51 @@ fn overlay_item(trackable: &Trackable) -> Option<Option<StorageItem>> {
 
 impl Clone for PersistenceDataCache {
     fn clone(&self) -> Self {
+        let on_read = OnceLock::new();
+        if let Some(existing) = self.on_read.get() {
+            let _ = on_read.set(Arc::clone(existing));
+        }
+        let on_update = OnceLock::new();
+        if let Some(existing) = self.on_update.get() {
+            let _ = on_update.set(Arc::clone(existing));
+        }
+        let observer = self.current_access_observer();
+        let has_observer = observer.is_some();
         Self {
             state: Arc::clone(&self.state),
             read_only: self.read_only,
-            on_read: Arc::clone(&self.on_read),
-            on_update: Arc::clone(&self.on_update),
+            on_read,
+            has_on_read: AtomicBool::new(self.has_on_read.load(Ordering::Acquire)),
+            on_update,
+            has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             store_get: self.store_get.as_ref().map(Arc::clone),
+            store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
             store_find: self.store_find.as_ref().map(Arc::clone),
             store_seek: self.store_seek.as_ref().map(Arc::clone),
-            ref_count: Arc::clone(&self.ref_count),
             read_cache: self.read_cache.clone(),
             hot_key_cache: self.hot_key_cache.clone(),
             config: self.config,
-            pattern_tracker: RwLock::new(AccessPatternTracker::new()),
+            pattern_tracker: self
+                .config
+                .prefetch
+                .enabled
+                .then(|| RwLock::new(AccessPatternTracker::new())),
             access_seq: AtomicU64::new(0),
-            prefetch_window: RwLock::new(PrefetchWindow::new(self.prefetch_window_capacity())),
-            prefetch_metrics: Arc::clone(&self.prefetch_metrics),
+            prefetch_window: self
+                .config
+                .prefetch
+                .enabled
+                .then(|| RwLock::new(PrefetchWindow::new(self.prefetch_window_capacity()))),
+            prefetch_metrics: self.prefetch_metrics.as_ref().map(Arc::clone),
             commit_apply: self.commit_apply.as_ref().map(Arc::clone),
+            commit_parent: self.commit_parent.as_ref().map(Arc::clone),
+            isolated_fork: self.isolated_fork,
             generation_source: self.generation_source.as_ref().map(Arc::clone),
             observed_generation: AtomicU64::new(self.observed_generation.load(Ordering::Acquire)),
             store_token: self.store_token,
+            access_observer: RwLock::new(observer),
+            has_access_observer: AtomicBool::new(has_observer),
+            pending_native_writes_mask: Arc::clone(&self.pending_native_writes_mask),
         }
     }
 }
@@ -164,9 +239,188 @@ impl PersistenceDataCache {
         self.store_token = token;
     }
 
+    /// Installs or clears the per-cache storage access observer.
+    pub fn set_access_observer(&self, observer: Option<Arc<dyn StorageAccessObserver>>) {
+        let active = observer.is_some();
+        *self.access_observer.write() = observer;
+        self.has_access_observer.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn current_access_observer(&self) -> Option<Arc<dyn StorageAccessObserver>> {
+        if !self.has_access_observer.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.access_observer.read().as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    pub(super) fn notify_observed_find<V>(
+        &self,
+        prefix: Option<&StorageKey>,
+        rows: &[(StorageKey, V)],
+    ) {
+        if let Some(observer) = self.current_access_observer() {
+            let keys: Vec<StorageKey> = rows.iter().map(|(key, _)| key.clone()).collect();
+            observer.on_find(prefix, &keys);
+        }
+    }
+
+    /// Reads a single key without polluting `read_cache` or `hot_key_cache`
+    /// and without tracking `TrackState::None` mirrors in memory.
+    #[inline]
+    pub fn try_get_uncached(&self, key: &StorageKey) -> Option<StorageItem> {
+        let result = self.try_get_unobserved(key);
+        if let Some(observer) = self.current_access_observer() {
+            observer.on_read(key, result.is_some());
+        }
+        result
+    }
+
+    pub(super) fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
+        self.refresh_if_store_changed();
+        {
+            let state = self.state.read();
+            if let Some(trackable) = state.dictionary.get(key) {
+                return if matches!(trackable.state, TrackState::Deleted | TrackState::NotFound) {
+                    None
+                } else {
+                    Some(trackable.item.clone())
+                };
+            }
+        }
+        if let Some(store_get) = &self.store_get {
+            store_get(key)
+        } else if let Some(ref parent) = self.commit_parent {
+            parent.try_get_unobserved(key)
+        } else {
+            None
+        }
+    }
+
+    /// Reads a batch of keys without polluting `read_cache` or `hot_key_cache`
+    /// and without tracking `TrackState::None` mirrors in memory.
+    ///
+    /// Used by bulk cold-node resolution (such as level-wise MPT trie prefetching)
+    /// so every key resolved from the backing store flows through a single batched
+    /// `multi_get` lookup after checking pending overlay entries under one lock.
+    pub fn try_multi_get_uncached(&self, keys: &[StorageKey]) -> Vec<Option<StorageItem>> {
+        self.try_multi_get_inner(keys, true)
+    }
+
+    pub(super) fn try_multi_get_unobserved(&self, keys: &[StorageKey]) -> Vec<Option<StorageItem>> {
+        self.try_multi_get_inner(keys, false)
+    }
+
+    fn try_multi_get_inner(&self, keys: &[StorageKey], observed: bool) -> Vec<Option<StorageItem>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        self.refresh_if_store_changed();
+
+        let mut results = vec![None; keys.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+
+        {
+            let state = self.state.read();
+            for (idx, key) in keys.iter().enumerate() {
+                if let Some(trackable) = state.dictionary.get(key) {
+                    if !matches!(trackable.state, TrackState::Deleted | TrackState::NotFound) {
+                        results[idx] = Some(trackable.item.clone());
+                    }
+                } else {
+                    miss_indices.push(idx);
+                    miss_keys.push(key.clone());
+                }
+            }
+        }
+
+        if !miss_keys.is_empty() {
+            if let Some(store_multi_get) = &self.store_multi_get {
+                for (idx, item) in miss_indices.into_iter().zip(store_multi_get(&miss_keys)) {
+                    results[idx] = item;
+                }
+            } else if let Some(store_get) = &self.store_get {
+                for (idx, key) in miss_indices.into_iter().zip(&miss_keys) {
+                    results[idx] = store_get(key);
+                }
+            } else if let Some(ref parent) = self.commit_parent {
+                for (idx, item) in miss_indices
+                    .into_iter()
+                    .zip(parent.try_multi_get_unobserved(&miss_keys))
+                {
+                    results[idx] = item;
+                }
+            }
+        }
+
+        if observed && let Some(observer) = self.current_access_observer() {
+            for (key, result) in keys.iter().zip(&results) {
+                observer.on_read(key, result.is_some());
+            }
+        }
+
+        results
+    }
+
     /// Gets an item from the cache.
     #[inline]
     pub fn get(&self, key: &StorageKey) -> Option<StorageItem> {
+        let result = self.get_inner(key);
+        if let Some(observer) = self.current_access_observer() {
+            observer.on_read(key, result.is_some());
+        }
+        result
+    }
+
+    /// Gets an item from the cache and ensures any non-deleted hit is tracked in
+    /// the write dictionary (matching C# `DataCache.TryGet`).
+    #[inline]
+    pub fn get_tracked(&self, key: &StorageKey) -> Option<StorageItem> {
+        let (result, in_dictionary) = self.get_inner_status(key);
+        if !in_dictionary && let Some(ref item) = result {
+            self.insert_read_track_if_missing(key, item);
+        }
+        if let Some(observer) = self.current_access_observer() {
+            observer.on_read(key, result.is_some());
+        }
+        result
+    }
+
+    /// Returns the stored payload byte length without cloning the `StorageItem`
+    /// when it already lives in the write dictionary.
+    #[inline]
+    pub fn get_value_len_unobserved(&self, key: &StorageKey) -> Option<usize> {
+        self.refresh_if_store_changed();
+        {
+            let state = self.state.read();
+            if let Some(trackable) = state.dictionary.get(key) {
+                if trackable.state != TrackState::Deleted && trackable.state != TrackState::NotFound
+                {
+                    return Some(trackable.item.value_bytes().len());
+                }
+                return None;
+            }
+        }
+        self.get_inner(key).map(|item| item.value_bytes().len())
+    }
+
+    /// Gets an item from the cache without notifying the `StorageAccessObserver`.
+    ///
+    /// Used for cache-internal fee-sizing checks prior to recording a write.
+    #[inline]
+    pub fn get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
+        self.get_inner(key)
+    }
+
+    #[inline]
+    fn get_inner(&self, key: &StorageKey) -> Option<StorageItem> {
+        self.get_inner_status(key).0
+    }
+
+    #[inline]
+    fn get_inner_status(&self, key: &StorageKey) -> (Option<StorageItem>, bool) {
         self.refresh_if_store_changed();
 
         // A disabled prefetch configuration costs one predictable branch here
@@ -191,7 +445,7 @@ impl PersistenceDataCache {
                         Some(trackable.state),
                         Some(&trackable.item),
                     );
-                    return Some(trackable.item.clone());
+                    return (Some(trackable.item.clone()), true);
                 }
                 log_watched_storage_event(
                     "get",
@@ -201,7 +455,7 @@ impl PersistenceDataCache {
                     Some(trackable.state),
                     None,
                 );
-                return None;
+                return (None, true);
             }
         }
 
@@ -211,24 +465,24 @@ impl PersistenceDataCache {
         if let Some(ref hot) = self.hot_key_cache
             && let Some(item) = hot.get(key)
         {
-            if self.take_prefetched(key) {
-                self.prefetch_metrics.record_useful_hit();
+            if self.take_prefetched(key)
+                && let Some(ref metrics) = self.prefetch_metrics
+            {
+                metrics.record_useful_hit();
             }
 
             // No read mirror is added here: for a hot key the hot cache *is*
             // the read mirror, and mirroring it would make every first read
             // take the dictionary's exclusive lock for a value this hit already
             // serves.
-            for handler in self.on_read.read().iter() {
-                handler(self, key, &item);
-            }
+            self.notify_read_hooks(key, &item);
 
             if let Some(plan) = prefetch_plan {
                 self.run_prefetch(plan);
             }
 
             log_watched_storage_event("get", "hot_key_cache_hit", key, None, None, Some(&item));
-            return Some(item);
+            return (Some(item), false);
         }
 
         // Check read cache
@@ -237,7 +491,9 @@ impl PersistenceDataCache {
         {
             if self.take_prefetched(key) {
                 cache.record_prefetch_hit();
-                self.prefetch_metrics.record_useful_hit();
+                if let Some(ref metrics) = self.prefetch_metrics {
+                    metrics.record_useful_hit();
+                }
             }
 
             if let Some(plan) = prefetch_plan {
@@ -245,13 +501,18 @@ impl PersistenceDataCache {
             }
 
             log_watched_storage_event("get", "read_cache_hit", key, None, None, Some(&item));
-            return Some(item);
+            return (Some(item), false);
         }
 
-        // Fall back to store getter
-        if let Some(getter) = &self.store_get
-            && let Some(item) = getter(key)
-        {
+        // Fall back to backing store getter or direct parent cache delegation.
+        let fetched = if let Some(getter) = &self.store_get {
+            getter(key)
+        } else if let Some(ref parent) = self.commit_parent {
+            parent.get_unobserved(key)
+        } else {
+            None
+        };
+        if let Some(item) = fetched {
             if let Some(ref cache) = self.read_cache {
                 let size = item.value_bytes().len() + std::mem::size_of::<StorageKey>();
                 cache.put(key.clone(), item.clone(), size);
@@ -270,9 +531,7 @@ impl PersistenceDataCache {
                 self.track_in_write_cache(key, &item);
             }
 
-            for handler in self.on_read.read().iter() {
-                handler(self, key, &item);
-            }
+            self.notify_read_hooks(key, &item);
 
             log_watched_storage_event("get", "store_get_hit", key, None, None, Some(&item));
 
@@ -283,7 +542,10 @@ impl PersistenceDataCache {
                 self.run_prefetch(plan);
             }
 
-            return Some(item);
+            return (
+                Some(item),
+                !retained_in_hot_cache && self.config.track_reads_in_write_cache,
+            );
         }
 
         log_watched_storage_event("get", "miss", key, None, None, None);
@@ -294,20 +556,47 @@ impl PersistenceDataCache {
             self.run_prefetch(plan);
         }
 
-        None
+        (None, false)
+    }
+
+    #[inline]
+    fn notify_read_hooks(&self, key: &StorageKey, item: &StorageItem) {
+        if self.has_on_read.load(Ordering::Acquire)
+            && let Some(hooks) = self.on_read.get()
+        {
+            for handler in hooks.read().iter() {
+                handler(self, key, item);
+            }
+        }
+    }
+
+    /// Records `item` as `TrackState::None` in the write dictionary when not yet tracked.
+    ///
+    /// Mirrors C# `DataCache.TryGet` populating `_dictionary` on reads so subsequent
+    /// `Storage.Find` + `Storage.Put` sequences share the live `Trackable.Item` cell.
+    pub fn ensure_read_tracked(&self, key: &StorageKey, item: &StorageItem) {
+        self.refresh_if_store_changed();
+        if self.state.read().dictionary.contains_key(key) {
+            return;
+        }
+        self.insert_read_track_if_missing(key, item);
+    }
+
+    #[inline]
+    fn insert_read_track_if_missing(&self, key: &StorageKey, item: &StorageItem) {
+        let mut state = self.state.write();
+        if state.dictionary.len() < self.config.max_entries && !state.dictionary.contains_key(key) {
+            state
+                .dictionary
+                .insert(key.clone(), Trackable::new(item.clone(), TrackState::None));
+        }
     }
 
     fn track_in_write_cache(&self, key: &StorageKey, item: &StorageItem) {
         if !self.config.track_reads_in_write_cache {
             return;
         }
-        let mut state = self.state.write();
-        if state.dictionary.len() < self.config.max_entries {
-            state
-                .dictionary
-                .entry(key.clone())
-                .or_insert_with(|| Trackable::new(item.clone(), TrackState::None));
-        }
+        self.insert_read_track_if_missing(key, item);
     }
 
     /// Gets an item from the cache as a reference.
@@ -417,110 +706,6 @@ impl PersistenceDataCache {
         }
     }
 
-    /// Finds items by key prefix.
-    pub fn find(
-        &self,
-        key_prefix: Option<&StorageKey>,
-        direction: SeekDirection,
-    ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
-        let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
-
-        if let Some(store_find) = &self.store_find {
-            let state = self.state.read();
-            let mut overlays = BTreeMap::new();
-            for (key, trackable) in &state.dictionary {
-                let Some(item) = overlay_item(trackable) else {
-                    continue;
-                };
-                if !key_matches_prefix(key, prefix_bytes.as_deref()) {
-                    continue;
-                }
-                overlays.insert(key.clone(), item);
-            }
-            drop(state);
-
-            if overlays.is_empty() {
-                let prefix_bytes = prefix_bytes.clone();
-                return Box::new(
-                    store_find(key_prefix, direction)
-                        .into_iter()
-                        .filter(move |(key, _)| key_matches_prefix(key, prefix_bytes.as_deref())),
-                );
-            }
-
-            let mut merged = BTreeMap::new();
-            for (key, item) in store_find(key_prefix, direction) {
-                if key_matches_prefix(&key, prefix_bytes.as_deref()) {
-                    merged.insert(key, item);
-                }
-            }
-
-            for (key, item) in overlays {
-                match item {
-                    Some(item) => {
-                        merged.insert(key, item);
-                    }
-                    None => {
-                        merged.remove(&key);
-                    }
-                }
-            }
-
-            // With no contract id bounding the scan, C# seek order is the
-            // serialized byte order (StorageKeyComparer); the BTreeMap's
-            // numeric id order diverges for negative ids, so re-sort.
-            if prefix_bytes.is_none() {
-                let mut entries: Vec<_> = merged.into_iter().collect();
-                entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
-                return match direction {
-                    SeekDirection::Forward => Box::new(entries.into_iter()),
-                    SeekDirection::Backward => Box::new(entries.into_iter().rev()),
-                };
-            }
-
-            return match direction {
-                SeekDirection::Forward => Box::new(merged.into_iter()),
-                SeekDirection::Backward => Box::new(merged.into_iter().rev()),
-            };
-        }
-
-        let state = self.state.read();
-        let base_items: BTreeMap<StorageKey, StorageItem> = state
-            .dictionary
-            .iter()
-            .filter(|(key, _)| key_matches_prefix(key, prefix_bytes.as_deref()))
-            .filter_map(|(key, trackable)| {
-                visible_trackable_item(trackable).map(|item| (key.clone(), item))
-            })
-            .collect();
-
-        // Unprefixed scans must follow C# byte order like the merged path.
-        if prefix_bytes.is_none() {
-            let mut entries: Vec<_> = base_items.into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
-            return match direction {
-                SeekDirection::Forward => Box::new(entries.into_iter()),
-                SeekDirection::Backward => Box::new(entries.into_iter().rev()),
-            };
-        }
-
-        match direction {
-            SeekDirection::Forward => Box::new(base_items.into_iter()),
-            SeekDirection::Backward => Box::new(base_items.into_iter().rev()),
-        }
-    }
-
-    /// Finds items by key prefix, skipping the first `skip` entries in seek
-    /// order (C# v3.11.2 `DataCache.Find(keyPrefix, direction, skip)`).
-    pub fn find_with_skip(
-        &self,
-        key_prefix: Option<&StorageKey>,
-        direction: SeekDirection,
-        skip: usize,
-    ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
-        Box::new(self.find(key_prefix, direction).skip(skip))
-    }
-
     /// Returns the number of pending changes.
     pub fn pending_change_count(&self) -> usize {
         self.state
@@ -548,16 +733,44 @@ impl PersistenceDataCache {
 
     /// Extracts all tracked changes as raw key-value pairs.
     pub fn extract_raw_changes(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.extract_raw_changes_filtered(&[])
+    }
+
+    /// Extracts all tracked changes except entries owned by `excluded_contract_id`.
+    pub fn extract_raw_changes_excluding_contract(
+        &self,
+        excluded_contract_id: i32,
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.extract_raw_changes_filtered(&[excluded_contract_id])
+    }
+
+    /// Extracts all tracked changes except entries owned by any contract id in `excluded_contract_ids`.
+    pub fn extract_raw_changes_excluding_contracts(
+        &self,
+        excluded_contract_ids: &[i32],
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.extract_raw_changes_filtered(excluded_contract_ids)
+    }
+
+    fn extract_raw_changes_filtered(
+        &self,
+        excluded_contract_ids: &[i32],
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let state = self.state.read();
         state
             .dictionary
             .iter()
-            .filter_map(|(key, trackable)| match trackable.state {
-                TrackState::Added | TrackState::Changed => {
-                    Some((key.to_array(), Some(trackable.item.to_value())))
+            .filter_map(|(key, trackable)| {
+                if excluded_contract_ids.contains(&key.id) {
+                    return None;
                 }
-                TrackState::Deleted => Some((key.to_array(), None)),
-                TrackState::None | TrackState::NotFound => None,
+                match trackable.state {
+                    TrackState::Added | TrackState::Changed => {
+                        Some((key.to_array(), Some(trackable.item.to_value())))
+                    }
+                    TrackState::Deleted => Some((key.to_array(), None)),
+                    TrackState::None | TrackState::NotFound => None,
+                }
             })
             .collect()
     }

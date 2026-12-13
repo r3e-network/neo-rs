@@ -18,6 +18,7 @@ pub struct RpcNotificationEvent {
     /// Contract script hash that produced the notification.
     pub contract: String,
     /// Event name supplied by the contract.
+    #[serde(rename = "eventname")]
     pub event_name: String,
     /// Raw notification payload.
     #[serde(default)]
@@ -36,6 +37,10 @@ mod tests {
             state: serde_json::json!({"foo": "bar"}),
         };
         let json = serde_json::to_string(&notif).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(wire["eventname"], "Evt");
+        assert!(wire.get("event_name").is_none());
+
         let parsed: RpcNotificationEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.contract, notif.contract);
         assert_eq!(parsed.event_name, notif.event_name);

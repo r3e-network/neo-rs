@@ -60,6 +60,24 @@ impl Contract {
         Self::create(parameter_list, script)
     }
 
+    /// Creates a multi-sig contract, returning an error if parameters are invalid.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoreError` if:
+    /// - `public_keys` is empty
+    /// - `public_keys.len()` exceeds 1024
+    /// - `m` is not in range `1..=n`
+    pub fn try_create_multi_sig_contract(
+        m: usize,
+        public_keys: &[ECPoint],
+    ) -> Result<Self, CoreError> {
+        let script = Self::try_create_multi_sig_redeem_script(m, public_keys)?;
+        let parameter_list = vec![ContractParameterType::Signature; m];
+
+        Ok(Self::create(parameter_list, script))
+    }
+
     /// Creates the script of a multi-sig contract.
     ///
     /// # Errors

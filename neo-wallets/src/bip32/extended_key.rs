@@ -9,7 +9,7 @@
 
 use super::key_path::KeyPath;
 use neo_cryptography::{Bip32Crypto, CryptoError, ECC, ECCurve, ECPoint};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A BIP-32 extended key holding a private key, its public key, and a chain code.
 #[derive(Clone, Zeroize)]
@@ -56,9 +56,11 @@ impl ExtendedKey {
         if matches!(curve, ECCurve::Ed25519) {
             return Err("Ed25519 is not supported for BIP32".to_string());
         }
-        let i = Bip32Crypto::hmac_sha512(b"Bitcoin seed", seed).map_err(bip32_error_message)?;
-        let mut private_key = [0u8; 32];
-        let mut chain_code = [0u8; 32];
+        let i = Zeroizing::new(
+            Bip32Crypto::hmac_sha512(b"Bitcoin seed", seed).map_err(bip32_error_message)?,
+        );
+        let mut private_key = Zeroizing::new([0u8; 32]);
+        let mut chain_code = Zeroizing::new([0u8; 32]);
         private_key.copy_from_slice(&i[..32]);
         chain_code.copy_from_slice(&i[32..]);
 
@@ -66,9 +68,9 @@ impl ExtendedKey {
             ECC::generate_public_key(&private_key, curve).map_err(|e| e.to_string())?;
 
         Ok(Self {
-            private_key,
+            private_key: *private_key,
             public_key,
-            chain_code,
+            chain_code: *chain_code,
         })
     }
 
@@ -88,7 +90,7 @@ impl ExtendedKey {
 
     /// Derives a child extended key for the given index (hardened when bit 31 is set).
     pub fn derive(&self, index: u32) -> Result<Self, String> {
-        let mut data = [0u8; 37];
+        let mut data = Zeroizing::new([0u8; 37]);
         if index >= 0x8000_0000 {
             data[0] = 0;
             data[1..33].copy_from_slice(&self.private_key);
@@ -104,23 +106,27 @@ impl ExtendedKey {
         }
         data[33..].copy_from_slice(&index.to_be_bytes());
 
-        let i = Bip32Crypto::hmac_sha512(&self.chain_code, &data).map_err(bip32_error_message)?;
+        let i = Zeroizing::new(
+            Bip32Crypto::hmac_sha512(&self.chain_code, data.as_ref())
+                .map_err(bip32_error_message)?,
+        );
         let il: &[u8; 32] = i[..32]
             .try_into()
             .expect("HMAC-SHA512 left half is 32 bytes");
-        let mut chain_code = [0u8; 32];
+        let mut chain_code = Zeroizing::new([0u8; 32]);
         chain_code.copy_from_slice(&i[32..]);
 
-        let private_key =
+        let private_key = Zeroizing::new(
             Bip32Crypto::add_private_keys_mod_order(il, &self.private_key, self.public_key.curve())
-                .map_err(bip32_error_message)?;
+                .map_err(bip32_error_message)?,
+        );
         let public_key = ECC::generate_public_key(&private_key, self.public_key.curve())
             .map_err(|e| e.to_string())?;
 
         Ok(Self {
-            private_key,
+            private_key: *private_key,
             public_key,
-            chain_code,
+            chain_code: *chain_code,
         })
     }
 }

@@ -36,7 +36,7 @@ impl PolicyContract {
         let value =
             Self::parse_i64_argument(Self::single_value_argument(args, "setFeePerByte")?, "value")?;
 
-        // Validate range using security validator
+        // Validate range (C# PolicyContract.SetFeePerByte allows 0 <= value <= 100_000_000)
         PermissionValidator::validate_range(value, 0, 100_000_000, "FeePerByte")
             .map_err(|e| Error::invalid_operation(e.to_string()))?;
 
@@ -363,12 +363,22 @@ impl PolicyContract {
 
         let key = self.whitelist_entry_key(engine, &contract_hash, method, arg_count)?;
 
-        let whitelisted = WhitelistedContract {
+        // Match C# PolicyContract.SetWhitelistFeeContract: if an entry already
+        // exists for `(contract_hash, method.offset)`, update only `fixed_fee`
+        // and retain its existing `method` and `arg_count` in storage.
+        let mut whitelisted = {
+            let snapshot = engine.snapshot_cache();
+            snapshot
+                .try_get(&key)
+                .and_then(|item| Self::deserialize_whitelisted_contract(&item.value_bytes()).ok())
+        }
+        .unwrap_or_else(|| WhitelistedContract {
             contract_hash,
             method: method.to_string(),
             arg_count,
             fixed_fee,
-        };
+        });
+        whitelisted.fixed_fee = fixed_fee;
 
         let bytes = Self::serialize_whitelisted_contract(&whitelisted)?;
 

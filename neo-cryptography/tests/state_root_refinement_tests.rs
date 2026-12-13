@@ -577,3 +577,51 @@ mod integration_tests {
         println!("✓ Value mutation → Different root (Coq: root_resistant_to_leaf_modification)");
     }
 }
+
+#[test]
+fn stored_hash_node_cycle_is_rejected_without_stack_overflow() {
+    use neo_codec::{BinaryWriter, Serializable as _};
+    use neo_cryptography::MptError;
+    use neo_cryptography::mpt_trie::MptStoreSnapshot as _;
+    use neo_cryptography::mpt_trie::cache::NODE_KEY_PREFIX;
+    use neo_cryptography::mpt_trie::node::Node;
+    use neo_primitives::UInt256;
+
+    let store = create_memory_store();
+    let loop_hash = UInt256::from([0xAB; 32]);
+    let mut store_key = Vec::with_capacity(1 + 32);
+    store_key.push(NODE_KEY_PREFIX);
+    store_key.extend_from_slice(&loop_hash.to_bytes());
+
+    let mut writer = BinaryWriter::new();
+    Node::new_hash(loop_hash)
+        .serialize(&mut writer)
+        .expect("serialize hash node");
+    store
+        .put(store_key, writer.to_bytes())
+        .expect("store corrupted hash node");
+
+    let mut trie_get = Trie::new(Arc::clone(&store), Some(loop_hash), false);
+    assert!(matches!(
+        trie_get.get(b"k"),
+        Err(MptError::InvalidOperation(_))
+    ));
+
+    let mut trie_find = Trie::new(Arc::clone(&store), Some(loop_hash), false);
+    assert!(matches!(
+        trie_find.find(&[], None),
+        Err(MptError::InvalidOperation(_))
+    ));
+
+    let mut trie_put = Trie::new(Arc::clone(&store), Some(loop_hash), false);
+    assert!(matches!(
+        trie_put.put(b"k", b"v"),
+        Err(MptError::InvalidOperation(_))
+    ));
+
+    let mut trie_delete = Trie::new(store, Some(loop_hash), false);
+    assert!(matches!(
+        trie_delete.delete(b"k"),
+        Err(MptError::InvalidOperation(_))
+    ));
+}

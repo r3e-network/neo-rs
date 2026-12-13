@@ -10,14 +10,12 @@
 // modifications are permitted.
 
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Network fee reported by `calculatenetworkfee`, matching the C#
 /// `RpcNetworkFee` result.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpcNetworkFee {
     /// Network fee in GAS units
-    #[serde(rename = "networkfee")]
     pub network_fee: i64,
 }
 
@@ -46,6 +44,12 @@ impl RpcNetworkFee {
         Ok(Self { network_fee })
     }
 }
+
+wire_serde!(
+    RpcNetworkFee,
+    RpcNetworkFee::to_json,
+    RpcNetworkFee::from_json
+);
 
 #[cfg(test)]
 mod tests {

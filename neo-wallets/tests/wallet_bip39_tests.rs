@@ -1,3 +1,5 @@
+//! BIP-39 mnemonic derivation and entropy round-trip integration tests.
+
 use neo_cryptography::Hex;
 use neo_wallets::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_entropy};
 

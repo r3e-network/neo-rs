@@ -63,7 +63,7 @@ impl AssetDescriptor {
             None,
             snapshot,
             None,
-            settings.as_ref().clone(),
+            Arc::clone(settings),
             10_000_000, // 0.1 GAS gas limit for metadata query
             None,
             neo_native_contracts::native::composition::default_native_services(),
@@ -71,7 +71,7 @@ impl AssetDescriptor {
         .map_err(|e| format!("Failed to create engine: {e}"))?;
 
         engine
-            .load_script(script.to_array(), CallFlags::READ_ONLY, Some(*asset))
+            .load_script(script.to_array(), CallFlags::READ_ONLY, None)
             .map_err(|e| format!("Failed to load script: {e}"))?;
 
         engine
@@ -169,35 +169,92 @@ pub(super) fn authorization_json(
     network: u32,
     type_name: Option<&str>,
 ) -> Value {
-    let items: Vec<Value> = authorizer
-        .entries()
-        .map(|(script_hash, context)| {
-            let signatures: Vec<Value> = context
-                .collected_signatures()
-                .into_iter()
-                .map(|(public_key, signature)| {
+    let data = authorizer
+        .tx()
+        .try_get_hash_data()
+        .map(|bytes| neo_cryptography::Base64::encode(&bytes))
+        .unwrap_or_default();
+
+    let mut items = Map::new();
+    for (script_hash, context) in authorizer.entries() {
+        let mut signatures = Map::new();
+        for (public_key, signature) in context.collected_signatures() {
+            signatures.insert(
+                Hex::encode(public_key),
+                Value::String(neo_cryptography::Base64::encode(signature)),
+            );
+        }
+
+        let contract = authorizer.contract(script_hash);
+        let parameter_count = contract.map_or_else(
+            || context.required().max(1),
+            |entry| entry.parameter_list.len().max(1),
+        );
+        let mut parameters = if let Some(entry) = contract {
+            entry
+                .parameter_list
+                .iter()
+                .map(|ty| {
                     json!({
-                        "publicKey": Hex::encode(public_key),
-                        "signature": Hex::encode(signature)
+                        "type": super::context_signing::parameter_type_name(*ty)
                     })
                 })
-                .collect();
+                .collect::<Vec<_>>()
+        } else {
+            vec![json!({ "type": "Signature" }); parameter_count]
+        };
 
+        if context.is_complete() {
+            if let Some((_m, points)) = ContractHelper::parse_multi_sig_contract(context.script()) {
+                let mut ordered: Vec<(usize, &[u8])> = context
+                    .collected_signatures()
+                    .into_iter()
+                    .filter_map(|(pk, sig)| {
+                        points
+                            .iter()
+                            .position(|p| p.as_slice() == pk)
+                            .map(|idx| (idx, sig))
+                    })
+                    .collect();
+                // C# OrderByDescending(p => p.Index)
+                ordered.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+                for (slot, (_, sig)) in ordered.into_iter().enumerate().take(parameters.len()) {
+                    parameters[slot] = json!({
+                        "type": "Signature",
+                        "value": neo_cryptography::Base64::encode(sig),
+                    });
+                }
+            } else if let Some((_, sig)) = context.collected_signatures().first()
+                && !parameters.is_empty()
+            {
+                parameters[0] = json!({
+                    "type": "Signature",
+                    "value": neo_cryptography::Base64::encode(sig),
+                });
+            }
+        }
+
+        let script_val = if context.script().is_empty() {
+            Value::Null
+        } else {
+            Value::String(neo_cryptography::Base64::encode(context.script()))
+        };
+        items.insert(
+            script_hash.to_string(),
             json!({
-                "scriptHash": script_hash.to_string(),
-                "required": context.required(),
-                "collected": context.collected(),
-                "signatures": signatures
-            })
-        })
-        .collect();
+                "script": script_val,
+                "parameters": parameters,
+                "signatures": signatures,
+            }),
+        );
+    }
 
     json!({
         "type": type_name.unwrap_or(TRANSACTION_TYPE_NAME),
         "hash": authorizer.tx().hash().to_string(),
-        "network": network,
+        "data": data,
         "items": items,
-        "completed": authorizer.is_complete()
+        "network": network,
     })
 }
 #[derive(Debug)]

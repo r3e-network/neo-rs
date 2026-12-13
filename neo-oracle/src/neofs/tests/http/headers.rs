@@ -53,12 +53,36 @@ fn build_neofs_header_payload_falls_back_to_attribute_headers() {
     let container_b64 = base64::engine::general_purpose::STANDARD.encode(container_bytes);
     let mut headers = HeaderMap::new();
     headers.insert("X-Container-Id", HeaderValue::from_str(&container).unwrap());
+    headers.insert("Content-Length", HeaderValue::from_static("0"));
     headers.insert("X-Attribute-Filename", HeaderValue::from_static("file.txt"));
     headers.insert("X-Attribute-Custom", HeaderValue::from_static("value"));
 
     let payload = build_neofs_header_payload(&headers);
     let parsed: serde_json::Value = serde_json::from_str(&payload).expect("valid json");
     assert_eq!(parsed["header"]["containerID"]["value"], container_b64);
-    // Note: Attributes may or may not be present depending on the implementation
-    // Just verify the containerID is correctly parsed
+    assert!(parsed["header"].get("payloadLength").is_none());
+    let attributes = parsed["header"]["attributes"]
+        .as_array()
+        .expect("attributes array from X-Attribute-* headers");
+    let mut attrs = std::collections::HashMap::new();
+    for attr in attributes {
+        attrs.insert(
+            attr["key"].as_str().expect("attr key").to_string(),
+            attr["value"].as_str().expect("attr value").to_string(),
+        );
+    }
+    assert_eq!(attrs.get("filename").map(String::as_str), Some("file.txt"));
+    assert_eq!(attrs.get("custom").map(String::as_str), Some("value"));
+
+    // Empty attribute values/keys must follow proto3 JSON omission rules.
+    headers.insert("X-Attribute-EmptyVal", HeaderValue::from_static(""));
+    let payload_empty = build_neofs_header_payload(&headers);
+    let parsed_empty: serde_json::Value = serde_json::from_str(&payload_empty).expect("valid json");
+    let empty_entry = parsed_empty["header"]["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a.get("key").and_then(|v| v.as_str()) == Some("emptyval"))
+        .expect("emptyval attribute");
+    assert!(empty_entry.get("value").is_none());
 }

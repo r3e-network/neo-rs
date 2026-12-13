@@ -8,9 +8,12 @@ use super::rpc_server::{RpcHandler, RpcServer};
 use crate::application_logs::ApplicationLogsService;
 use crate::tokens_tracker::TokensTrackerService;
 
+/// RPC handler provider for utility methods (`listplugins`, `validateaddress`).
+#[derive(Debug)]
 pub struct RpcServerUtilities;
 
 impl RpcServerUtilities {
+    /// Registers the utility RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "listplugins" => Self::list_plugins_handler,
@@ -103,6 +106,7 @@ impl RpcServer {
         Value::Array(plugins)
     }
 
+    /// Validates whether `address` is a well-formed Neo address for the configured network version.
     #[must_use]
     pub fn validate_address(&self, address: &str) -> Value {
         let address_version = self.system().settings().address_version;

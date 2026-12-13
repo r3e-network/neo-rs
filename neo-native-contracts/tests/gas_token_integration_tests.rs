@@ -112,3 +112,31 @@ fn gas_token_rejects_unknown_method() {
     let result = gas.invoke(&mut engine, "unknownMethod", &[]);
     assert!(result.is_err());
 }
+
+#[test]
+fn gas_token_burning_to_zero_retains_total_supply_key_with_empty_bytes() {
+    use neo_storage::StorageKey;
+
+    let gas = GasToken::new();
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut engine = make_test_engine(Arc::clone(&snapshot));
+    let account = UInt160::from_bytes(&[0x33; 20]).unwrap();
+    let amount = BigInt::from(500);
+
+    gas.mint(&mut engine, &account, &amount, false)
+        .expect("mint");
+    assert_eq!(gas.total_supply_snapshot(snapshot.as_ref()), amount);
+
+    gas.burn(&mut engine, &account, &amount).expect("burn");
+    assert_eq!(
+        gas.total_supply_snapshot(snapshot.as_ref()),
+        BigInt::from(0)
+    );
+    let stored = snapshot
+        .get(&StorageKey::new(gas.id(), vec![11]))
+        .expect("PREFIX_TOTAL_SUPPLY must remain present after burning to zero");
+    assert!(
+        stored.value_bytes().is_empty(),
+        "zero total supply must be encoded as empty byte slice []"
+    );
+}

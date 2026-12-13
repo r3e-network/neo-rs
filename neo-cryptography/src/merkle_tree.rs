@@ -13,6 +13,7 @@ struct MerkleTreeNode {
     hash: UInt256,
     left: Option<Box<MerkleTreeNode>>,
     right: Option<Box<MerkleTreeNode>>,
+    shared_right: bool,
 }
 
 impl MerkleTreeNode {
@@ -21,6 +22,7 @@ impl MerkleTreeNode {
             hash,
             left: None,
             right: None,
+            shared_right: false,
         }
     }
 
@@ -55,7 +57,8 @@ impl MerkleTree {
             let mut index = 0;
             while index < nodes.len() {
                 let left = nodes[index].clone();
-                let right = if index + 1 < nodes.len() {
+                let shared_right = index + 1 >= nodes.len();
+                let right = if !shared_right {
                     nodes[index + 1].clone()
                 } else {
                     left.clone()
@@ -66,6 +69,7 @@ impl MerkleTree {
                     hash,
                     left: Some(Box::new(left)),
                     right: Some(Box::new(right)),
+                    shared_right,
                 });
 
                 index += 2;
@@ -136,17 +140,13 @@ impl MerkleTree {
                     .collect();
                 current = next;
             } else {
-                // For small levels, sequential processing is faster (avoids thread overhead)
-                let mut next = Vec::with_capacity(next_len);
-                let mut i = 0;
-                while i < len {
-                    let left = &current[i];
-                    // If odd number of elements, duplicate the last one
-                    let right = current.get(i + 1).unwrap_or(left);
-                    next.push(MerkleTree::hash_pair(left, right));
-                    i += 2;
+                // For small levels, reduce in-place to avoid allocating a new Vec per level.
+                for out in 0..next_len {
+                    let left = current[out * 2];
+                    let right = current.get(out * 2 + 1).copied().unwrap_or(left);
+                    current[out] = MerkleTree::hash_pair(&left, &right);
                 }
-                current = next;
+                current.truncate(next_len);
             }
         }
 
@@ -199,8 +199,8 @@ impl MerkleTree {
     /// Public helper for hashing two UInt256 values together (for testing).
     pub fn hash_pair(left: &UInt256, right: &UInt256) -> UInt256 {
         let mut bytes = [0u8; 64];
-        bytes[..32].copy_from_slice(&left.to_array());
-        bytes[32..].copy_from_slice(&right.to_array());
+        bytes[..32].copy_from_slice(left.as_ref());
+        bytes[32..].copy_from_slice(right.as_ref());
         UInt256::from(Crypto::hash256(&bytes))
     }
 }
@@ -238,23 +238,17 @@ fn trim_node(node: &mut MerkleTreeNode, index: usize, depth: usize, flags: &[boo
         trim_node(left, index * 2, depth - 1, flags);
     }
 
-    // Odd tree levels reuse the left subtree for the right slot: the C# tree
-    // stores a single shared node there, and v3.11.2 skips trimming it again
-    // so padded flags of unrelated slots never prune the duplicated subtree.
-    // This implementation clones instead of sharing, so duplicates are detected
-    // by equal subtree hashes (distinct subtrees collide only via SHA-256).
-    let right_is_shared = matches!(
-        (&node.left, &node.right),
-        (Some(left), Some(right)) if left.hash == right.hash
-    );
+    // Odd tree levels reuse the left subtree for the right slot: C# stores a
+    // single shared node reference so trimming the left slot simultaneously
+    // updates the right slot. We synchronize `node.right` with `node.left` when
+    // `node.shared_right` is true.
+    let right_is_shared = node.shared_right;
     if !right_is_shared && let Some(right) = node.right.as_mut() {
         trim_node(right, index * 2 + 1, depth - 1, flags);
     }
 
     let left_pruned = node.left.as_ref().is_none_or(|child| child.is_pruned());
     let right_pruned = if right_is_shared {
-        // The shared subtree is trimmed only through the left slot; the parent
-        // prunes when that single object is bare.
         left_pruned
     } else {
         node.right.as_ref().is_none_or(|child| child.is_pruned())
@@ -263,6 +257,8 @@ fn trim_node(node: &mut MerkleTreeNode, index: usize, depth: usize, flags: &[boo
     if left_pruned && right_pruned {
         node.left = None;
         node.right = None;
+    } else if right_is_shared {
+        node.right = node.left.clone();
     }
 }
 
@@ -537,6 +533,37 @@ mod tests {
         );
         let expected_root = MerkleTree::compute_root(&hashes).unwrap();
         assert_eq!(tree.root(), Some(&expected_root), "Trim must keep the root");
+    }
+
+    #[test]
+    fn test_trim_11_leaves_keeps_shared_right_subtree_synced_with_trimmed_left() {
+        let hashes: Vec<UInt256> = (1..=11).map(test_hash).collect();
+        let mut tree = MerkleTree::new(&hashes);
+        let mut flags = [false; 11];
+        flags[8] = true;
+
+        tree.trim(&flags);
+
+        let expected_root = MerkleTree::compute_root(&hashes).unwrap();
+        assert_eq!(tree.root(), Some(&expected_root), "Trim must keep the root");
+
+        let n0_1 = MerkleTree::hash_pair(&hashes[0], &hashes[1]);
+        let n2_3 = MerkleTree::hash_pair(&hashes[2], &hashes[3]);
+        let n4_5 = MerkleTree::hash_pair(&hashes[4], &hashes[5]);
+        let n6_7 = MerkleTree::hash_pair(&hashes[6], &hashes[7]);
+        let n0_7 = MerkleTree::hash_pair(
+            &MerkleTree::hash_pair(&n0_1, &n2_3),
+            &MerkleTree::hash_pair(&n4_5, &n6_7),
+        );
+        let h10_10 = MerkleTree::hash_pair(&hashes[10], &hashes[10]);
+
+        assert_eq!(
+            tree.to_hash_array(),
+            vec![
+                n0_7, hashes[8], hashes[9], h10_10, hashes[8], hashes[9], h10_10,
+            ],
+            "Shared right branch must reflect the trimmed left subtree rather than untrimmed leaves"
+        );
     }
 
     /// Stress test: ensure no panics with very large inputs

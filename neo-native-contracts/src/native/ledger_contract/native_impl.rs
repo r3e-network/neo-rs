@@ -53,19 +53,25 @@ impl NativeContract for LedgerContract {
     fn on_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         let snapshot = engine.snapshot_cache();
         let block = engine
-            .persisting_block()
-            .cloned()
+            .persisting_block_arc()
             .ok_or_else(|| Error::native_contract("No current block available for persistence"))?;
         let tx_states: Vec<PersistedTransactionState> = block
             .transactions
             .iter()
             .map(|tx| PersistedTransactionState::new(tx, block.index()))
             .collect();
-        engine.set_state(LedgerTransactionStates::new(tx_states.clone()));
-        let exec_block = neo_protocol::execution::Block::from(&block);
-        self.store_block_state(snapshot.as_ref(), &exec_block, &tx_states)?;
+        let exec_block = neo_protocol::execution::Block::from(block.as_ref());
+        let tx_records = self.prepare_transaction_records(&tx_states)?;
+        self.store_block_headers_and_trimmed(snapshot.as_ref(), &exec_block)?;
 
-        for tx in &block.transactions {
+        // Match C# LedgerContract.OnPersistAsync single-loop order: for each
+        // transaction, persist its full TransactionState before writing its
+        // Conflicts stubs so a later transaction in the same block overwrites
+        // an earlier Conflicts stub targeting it.
+        for (tx, (tx_hash, tx_bytes)) in block.transactions.iter().zip(tx_records) {
+            let tx_key = self.transaction_storage_key(&tx_hash);
+            snapshot.update(tx_key, StorageItem::from_bytes(tx_bytes));
+
             let conflicts: Vec<UInt256> = tx
                 .attributes()
                 .iter()
@@ -91,6 +97,7 @@ impl NativeContract for LedgerContract {
                 )?;
             }
         }
+        engine.set_state(LedgerTransactionStates::new(tx_states));
 
         Ok(())
     }
@@ -100,12 +107,13 @@ impl NativeContract for LedgerContract {
         let block = engine
             .persisting_block()
             .ok_or_else(|| Error::native_contract("No current block available for persistence"))?;
-        let mut block_clone = block.clone();
-        let hash = block_clone.hash();
-        let index = block_clone.index();
+        let hash = block.hash();
+        let index = block.index();
         self.update_current_block_state(snapshot.as_ref(), &hash, index)?;
 
-        if let Some(state_cache) = engine.take_state::<LedgerTransactionStates>() {
+        if let Some(state_cache) = engine.take_state::<LedgerTransactionStates>()
+            && engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
+        {
             let updates = state_cache.try_into_updates()?;
             if !updates.is_empty() {
                 self.update_transaction_vm_states(snapshot.as_ref(), &updates)?;
@@ -263,11 +271,6 @@ impl LedgerContract {
         let tx_index = BigInt::from_signed_bytes_le(&args[1])
             .to_i32()
             .ok_or_else(|| Error::invalid_argument("Invalid transaction index".to_string()))?;
-        if tx_index < 0 {
-            return Err(Error::invalid_argument(
-                "Transaction index out of range".to_string(),
-            ));
-        }
 
         let block_hash = match target {
             HashOrIndex::Hash(hash) => Some(hash),
@@ -278,7 +281,7 @@ impl LedgerContract {
             if let Some(tx) = self.get_transaction_from_block(
                 snapshot,
                 &block_hash,
-                tx_index as u32,
+                tx_index,
                 current_index,
                 max_traceable_blocks,
             )? {
@@ -477,28 +480,26 @@ impl LedgerContract {
         &self,
         snapshot: &S,
         block_hash: &UInt256,
-        tx_index: u32,
+        tx_index: i32,
         current_index: u32,
         max_traceable: u32,
     ) -> Result<Option<PersistedTransactionState>>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        if let Some(block) = self.try_read_block(snapshot, block_hash)? {
-            if !Self::is_traceable_block(current_index, block.index(), max_traceable) {
+        if let Some(trimmed) = self.get_trimmed_block(snapshot, block_hash)? {
+            if !Self::is_traceable_block(current_index, trimmed.header.index(), max_traceable) {
                 return Ok(None);
             }
 
-            let tx_index = tx_index as usize;
-            if tx_index >= block.transactions.len() {
-                // C# returns null (pushes Null on the stack) for an out-of-range
-                // transaction index rather than throwing an exception.
-                // Returning Ok(None) causes the caller to push Null instead of FAULTing.
-                return Ok(None);
+            if tx_index < 0 || (tx_index as usize) >= trimmed.hashes.len() {
+                // C# throws ArgumentOutOfRangeException after block lookup + traceability check.
+                return Err(Error::invalid_argument(
+                    "Transaction index out of range".to_string(),
+                ));
             }
 
-            let tx = &block.transactions[tx_index];
-            let tx_hash = tx.try_hash()?;
+            let tx_hash = trimmed.hashes[tx_index as usize];
             return self.get_transaction_state_if_traceable(
                 snapshot,
                 &tx_hash,

@@ -1,0 +1,419 @@
+//! Block persistence updates, reverification, and capacity eviction for `MemoryPool`.
+
+use super::*;
+
+impl MemoryPool {
+    /// Removes transactions committed in the provided block, evicts conflicts,
+    /// and re-verifies remaining transactions using the per-block time budget.
+    pub fn update_pool_for_block_persisted(
+        &mut self,
+        block: &neo_protocol::payloads::block::Block,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        header_backlog_present: bool,
+    ) {
+        if self.verified.is_empty() && self.unverified.is_empty() {
+            if !self.conflicts.is_empty() {
+                self.conflicts.clear();
+            }
+            return;
+        }
+
+        let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
+        let mut persisted: HashSet<UInt256> = HashSet::new();
+
+        for tx in &block.transactions {
+            let tx_hash = tx.hash();
+            persisted.insert(tx_hash);
+            if self.try_remove_verified(tx_hash).is_none() {
+                let _ = self.try_remove_unverified(tx_hash);
+            }
+
+            if !tx
+                .attributes()
+                .iter()
+                .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
+            {
+                continue;
+            }
+            let signers: Vec<UInt160> = tx.signers().iter().map(|signer| signer.account).collect();
+            if signers.is_empty() {
+                continue;
+            }
+
+            for attr in tx.attributes() {
+                if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
+                    let entry = conflicts.entry(*hash).or_default();
+                    entry.extend(signers.iter().copied());
+                }
+            }
+        }
+
+        let mut conflicting_items = Vec::new();
+        if !conflicts.is_empty() || !persisted.is_empty() {
+            // Direct indexed lookup for verified + unverified conflicting txs:
+            // (1) pool txs whose hash appears in `conflicts` with a common signer, and
+            // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
+            let mut stale = HashSet::new();
+            for (target_hash, block_signers) in &conflicts {
+                let item = self
+                    .verified
+                    .get(target_hash)
+                    .or_else(|| self.unverified.get(target_hash));
+                if let Some(item) = item
+                    && item
+                        .transaction
+                        .signers()
+                        .iter()
+                        .any(|signer| block_signers.contains(&signer.account))
+                {
+                    stale.insert(*target_hash);
+                }
+            }
+            for persisted_hash in &persisted {
+                if let Some(tx_hashes) = self.conflicts.get(persisted_hash) {
+                    stale.extend(tx_hashes.iter().copied());
+                }
+                if let Some(tx_hashes) = self.unverified_conflicts.get(persisted_hash) {
+                    stale.extend(tx_hashes.iter().copied());
+                }
+            }
+
+            for hash in stale {
+                if let Some(removed) = self
+                    .try_remove_verified(hash)
+                    .or_else(|| self.try_remove_unverified(hash))
+                {
+                    conflicting_items.push(Arc::unwrap_or_clone(removed.transaction));
+                }
+            }
+        }
+
+        self.invalidate_verified_transactions();
+
+        if !conflicting_items.is_empty()
+            && let Some(handler) = &self.transaction_removed
+        {
+            handler(
+                self,
+                &TransactionRemovedEventArgs {
+                    transactions: conflicting_items,
+                    reason: TransactionRemovalReason::Conflict,
+                },
+            );
+        }
+
+        if block.index() > 0 && header_backlog_present {
+            return;
+        }
+
+        let time_budget = reverify_time_budget(self._max_milliseconds_to_reverify_tx);
+
+        self.reverify_unverified_transactions(
+            settings.max_transactions_per_block as usize,
+            snapshot,
+            settings,
+            time_budget,
+        );
+    }
+
+    /// Invalidates all verified transactions by moving them back into the
+    /// unverified set and resetting the verification context, matching C#
+    /// `MemoryPool.InvalidateAllTransactions`, and clears quarantine state.
+    pub fn invalidate_all_transactions(&mut self) {
+        self.invalidate_verified_transactions();
+        self.clear_quarantine_state();
+    }
+
+    fn remove_quarantine_state(&mut self, hash: &UInt256) {
+        self.quarantine.remove(hash);
+        self.quarantine_history.remove(hash);
+    }
+
+    pub(super) fn clear_quarantine_state(&mut self) {
+        self.quarantine.clear();
+        self.quarantine_history.clear();
+        self.quarantine_expiry_reviews.clear();
+        self.proposal_scan_cursor = None;
+    }
+
+    /// Adds a transaction to the unverified set without running admission.
+    ///
+    /// For transactions restored from the local snapshot at startup: the next
+    /// reverify pass decides whether each one belongs in the verified set. A
+    /// pool that is already at capacity takes none, and the answer says so.
+    pub fn insert_unverified(&mut self, tx: Transaction) -> bool {
+        if self.count() >= self.capacity {
+            return false;
+        }
+        let hash = tx.hash();
+        if self.contains_key(&hash) {
+            return false;
+        }
+        let item = PoolItem::new(tx);
+        self.add_sender_count(&item.transaction);
+        self.register_unverified_conflicts(hash, &item.transaction);
+        self.unverified.insert(hash, item);
+        true
+    }
+
+    /// Re-verifies a limited number of unverified transactions, promoting valid ones back into the
+    /// verified set. Returns `true` if unverified entries still remain afterwards.
+    pub fn reverify_top_unverified_transactions(
+        &mut self,
+        max_to_verify: usize,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        header_backlog_present: bool,
+    ) -> bool {
+        // C# `MemoryPool.ReVerifyTopUnverifiedTransactionsIfNeeded`: pause
+        // reverification completely and return `false` while headers lag behind.
+        if header_backlog_present {
+            return false;
+        }
+
+        if max_to_verify > 0 && !self.unverified.is_empty() {
+            // Throttle reverification to 1 transaction when verified pool already
+            // holds more than a full block's worth of transactions.
+            let verify_count =
+                if self.verified.sorted_len() > settings.max_transactions_per_block as usize {
+                    1
+                } else {
+                    max_to_verify
+                };
+            let time_budget = reverify_time_budget(self._max_milliseconds_to_reverify_tx_per_idle);
+            return self.reverify_unverified_transactions(
+                verify_count,
+                snapshot,
+                settings,
+                time_budget,
+            );
+        }
+
+        !self.unverified.is_empty()
+    }
+
+    pub(super) fn reverify_unverified_transactions(
+        &mut self,
+        max_to_verify: usize,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        time_budget: Option<Duration>,
+    ) -> bool {
+        if max_to_verify == 0 || self.unverified.is_empty() {
+            return !self.unverified.is_empty();
+        }
+
+        let verify_count = max_to_verify.min(self.unverified.sorted_len());
+        if verify_count == 0 {
+            return !self.unverified.is_empty();
+        }
+
+        let start_instant = Instant::now();
+
+        let candidates: Vec<PoolItem> = self
+            .unverified
+            .by_priority_descending()
+            .take(verify_count)
+            .cloned()
+            .collect();
+
+        let mut reverified = Vec::with_capacity(candidates.len());
+        let mut invalidated = Vec::new();
+
+        for mut item in candidates {
+            if let Some(budget) = time_budget
+                && start_instant.elapsed() > budget
+            {
+                break;
+            }
+
+            let hash = item.transaction.hash();
+            if !self.unverified.contains_key(&hash) {
+                continue;
+            }
+
+            if !item.state_independent_verified {
+                if verify_transaction_state_independent(&item.transaction, settings)
+                    != VerifyResult::Succeed
+                {
+                    let _ = self.try_remove_unverified(hash);
+                    invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                    continue;
+                }
+                item.state_independent_verified = true;
+            }
+
+            let Ok(conflicts) = self.check_conflicts(&item.transaction) else {
+                let _ = self.try_remove_unverified(hash);
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                continue;
+            };
+
+            let conflict_txs: Vec<&Transaction> = conflicts
+                .iter()
+                .map(|pool_item| pool_item.transaction.as_ref())
+                .collect();
+
+            let verify_result = if item.state_independent_verified {
+                verify_transaction_state_dependent_preverified_refs(
+                    &item.transaction,
+                    settings,
+                    snapshot,
+                    Some(&self.verification_context),
+                    &conflict_txs,
+                )
+            } else {
+                verify_transaction_state_dependent_refs(
+                    &item.transaction,
+                    settings,
+                    snapshot,
+                    Some(&self.verification_context),
+                    &conflict_txs,
+                )
+            };
+
+            if verify_result == VerifyResult::Succeed {
+                self.unverified.remove(&hash);
+                self.unregister_unverified_conflicts(&hash, &item.transaction);
+                self.register_conflicts(hash, &item.transaction);
+                self.verification_context.add_transaction(&item.transaction);
+                self.verified.insert(hash, item.clone());
+
+                for conflict in conflicts {
+                    let conflict_hash = conflict.transaction.hash();
+                    if let Some(removed) = self.try_remove_verified(conflict_hash) {
+                        invalidated.push(Arc::unwrap_or_clone(removed.transaction));
+                    }
+                }
+
+                reverified.push(item);
+            } else {
+                let _ = self.try_remove_unverified(hash);
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
+            }
+        }
+
+        let now = SystemTime::now();
+        let mut blocks_till_rebroadcast = BLOCKS_TILL_REBROADCAST.max(1);
+        if self.count() as i32 > self.rebroadcast_multiplier_threshold() {
+            let scaled = (BLOCKS_TILL_REBROADCAST as i64)
+                .saturating_mul(self.count() as i64)
+                .saturating_div(self.rebroadcast_multiplier_threshold() as i64);
+            blocks_till_rebroadcast = scaled.clamp(1, i32::MAX as i64) as i32;
+        }
+
+        let time_per_block = resolve_time_per_block(snapshot, settings);
+        let rebroadcast_duration = time_per_block
+            .checked_mul(blocks_till_rebroadcast as u32)
+            .unwrap_or_else(|| Duration::from_secs(0));
+        let rebroadcast_cutoff = now
+            .checked_sub(rebroadcast_duration)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+
+        if !reverified.is_empty() {
+            for item in &reverified {
+                let hash = item.transaction.hash();
+                if let Some(stored) = self.verified.get_mut(&hash)
+                    && stored.last_broadcast_timestamp < rebroadcast_cutoff
+                {
+                    if let Some(relay) = &self.transaction_relay {
+                        relay(&stored.transaction);
+                    }
+                    stored.last_broadcast_timestamp = now;
+                }
+            }
+        }
+
+        if !invalidated.is_empty()
+            && let Some(handler) = &self.transaction_removed
+        {
+            handler(
+                self,
+                &TransactionRemovedEventArgs {
+                    transactions: invalidated,
+                    reason: TransactionRemovalReason::NoLongerValid,
+                },
+            );
+        }
+
+        !self.unverified.is_empty()
+    }
+
+    pub(super) fn try_remove_verified(&mut self, hash: UInt256) -> Option<PoolItem> {
+        let item = self.verified.remove(&hash)?;
+        self.sub_sender_count(&item.transaction);
+        self.verification_context
+            .remove_transaction(&item.transaction);
+        self.unregister_conflicts(&hash, &item.transaction);
+        self.remove_quarantine_state(&hash);
+        Some(item)
+    }
+
+    /// Removes `hash` from the unverified set if present, returning `true` when removed.
+    pub fn try_remove_unverified_tx(&mut self, hash: &UInt256) -> bool {
+        self.try_remove_unverified(*hash).is_some()
+    }
+
+    fn try_remove_unverified(&mut self, hash: UInt256) -> Option<PoolItem> {
+        let item = self.unverified.remove(&hash)?;
+        self.sub_sender_count(&item.transaction);
+        self.unregister_unverified_conflicts(&hash, &item.transaction);
+        self.remove_quarantine_state(&hash);
+        Some(item)
+    }
+
+    pub(crate) fn invalidate_verified_transactions(&mut self) {
+        if self.unverified.is_empty() {
+            std::mem::swap(&mut self.verified, &mut self.unverified);
+            std::mem::swap(&mut self.conflicts, &mut self.unverified_conflicts);
+        } else {
+            for item in self.verified.drain_by_priority() {
+                let hash = item.priority.hash;
+                self.register_unverified_conflicts(hash, &item.transaction);
+                self.unverified.insert(hash, item);
+            }
+            self.conflicts.clear();
+        }
+
+        self.verification_context = TransactionVerificationContext::new();
+    }
+
+    pub(super) fn remove_over_capacity(&mut self) -> Vec<Transaction> {
+        let mut removed = Vec::with_capacity(self.count().saturating_sub(self.capacity));
+
+        while self.count() > self.capacity {
+            let candidate_verified = self
+                .verified
+                .lowest()
+                .map(|item| (item.priority.hash, item.priority));
+            let candidate_unverified = self
+                .unverified
+                .lowest()
+                .map(|item| (item.priority.hash, item.priority));
+
+            let (hash, from_verified) = match (candidate_verified, candidate_unverified) {
+                (Some((vh, vp)), Some((uh, up))) => {
+                    if vp <= up {
+                        (vh, true)
+                    } else {
+                        (uh, false)
+                    }
+                }
+                (Some((vh, _)), None) => (vh, true),
+                (None, Some((uh, _))) => (uh, false),
+                (None, None) => break,
+            };
+
+            if from_verified {
+                if let Some(removed_item) = self.try_remove_verified(hash) {
+                    removed.push(Arc::unwrap_or_clone(removed_item.transaction));
+                }
+            } else if let Some(removed_item) = self.try_remove_unverified(hash) {
+                removed.push(Arc::unwrap_or_clone(removed_item.transaction));
+            }
+        }
+
+        removed
+    }
+}

@@ -4,9 +4,11 @@ use crate::config::{UpstreamConfig, UpstreamCredentials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
+use neo_codec::{MemoryReader, Serializable};
 use neo_cryptography::Base64;
 use neo_primitives::{Hardfork, UInt256};
 use neo_protocol::ProtocolSettings;
+use neo_protocol::payloads::Block;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -14,16 +16,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 
+/// Identifies one of the two external Neo reference node implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
+    /// Official C# `neo-cli` reference node.
     NeoCli,
+    /// Go `neo-go` reference node.
     NeoGo,
 }
 
 impl NodeKind {
+    /// Both supported upstream node kinds.
     pub const ALL: [Self; 2] = [Self::NeoCli, Self::NeoGo];
 
+    /// Returns the snake-case identifier string for this node kind.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NeoCli => "neo_cli",
@@ -32,30 +39,46 @@ impl NodeKind {
     }
 }
 
+/// Normalized per-trigger execution receipt extracted from a block application log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionReceipt {
+    /// Execution trigger name (such as `OnPersist` or `Application`).
     pub trigger: String,
+    /// Final NeoVM state name reported for this execution.
     pub vm_state: String,
+    /// Total GAS consumed in datoshi.
     pub gas_consumed: i64,
+    /// Whether the execution recorded a non-empty fault exception.
     pub has_exception: bool,
 }
 
+/// Complete block payload, hashes, and execution logs fetched from an upstream node.
 #[derive(Debug, Clone)]
 pub struct BlockEvidence {
+    /// Raw serialized block bytes.
     pub raw_block: Vec<u8>,
+    /// Reported block hash.
     pub block_hash: UInt256,
+    /// Reported state root hash for the block.
     pub state_root: UInt256,
+    /// Application log execution receipts associated with the block.
     pub executions: Vec<ExecutionReceipt>,
 }
 
+/// Strict JSON-RPC client interface for querying an upstream Neo node.
 #[async_trait]
 pub trait NodeRpc: Send + Sync {
+    /// Returns which reference node implementation this client targets.
     fn kind(&self) -> NodeKind;
+    /// Fetches the raw `getversion` JSON object from the upstream node.
     async fn protocol_identity(&self) -> Result<Value>;
+    /// Fetches the current block count (`height + 1`) from the upstream node.
     async fn block_count(&self) -> Result<u32>;
+    /// Fetches raw block bytes, block hash, state root, and execution logs for `height`.
     async fn block_evidence(&self, height: u32) -> Result<BlockEvidence>;
 }
 
+/// HTTP(S) JSON-RPC client for a single configured upstream Neo node.
 pub struct HttpNode {
     kind: NodeKind,
     client: reqwest::Client,
@@ -66,7 +89,21 @@ pub struct HttpNode {
     next_id: AtomicU64,
 }
 
+impl std::fmt::Debug for HttpNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpNode")
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("has_credentials", &self.credentials.is_some())
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_block_bytes", &self.max_block_bytes)
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl HttpNode {
+    /// Builds a new [`HttpNode`] client wrapped in `Arc` from `config` and size/timeout limits.
     pub fn new(
         kind: NodeKind,
         config: &UpstreamConfig,
@@ -89,6 +126,7 @@ impl HttpNode {
         }))
     }
 
+    /// Forwards a raw JSON-RPC request payload to the upstream node with bounded response reading.
     pub async fn send_raw(&self, body: &[u8]) -> Result<Vec<u8>> {
         let mut request = self
             .client
@@ -185,6 +223,19 @@ impl NodeRpc for HttpNode {
         let hash = self.call("getblockhash", json!([height])).await?;
         let block_hash = parse_hash(hash.as_str(), "block hash")?;
 
+        let mut reader = MemoryReader::new(&raw_block);
+        let block = <Block as Serializable>::deserialize(&mut reader)
+            .context("failed to decode upstream raw block")?;
+        if reader.position() != raw_block.len() {
+            bail!("upstream raw block has trailing bytes");
+        }
+        let decoded_hash = block
+            .computed_hash()
+            .context("failed to compute decoded block hash")?;
+        if decoded_hash != block_hash {
+            bail!("decoded block hash {decoded_hash} does not match getblockhash {block_hash}");
+        }
+
         let root = self.call("getstateroot", json!([height])).await?;
         if strict_u32(
             root.get("index").context("state root index missing")?,
@@ -203,13 +254,25 @@ impl NodeRpc for HttpNode {
         {
             bail!("application log belongs to another block");
         }
-        let executions = log
-            .get("executions")
-            .and_then(Value::as_array)
-            .context("application log executions missing")?
-            .iter()
-            .map(parse_execution)
-            .collect::<Result<Vec<_>>>()?;
+        let block_executions = parse_executions(&log, "application log executions missing")?;
+
+        let mut tx_executions = Vec::with_capacity(block.transactions.len());
+        for tx in &block.transactions {
+            let tx_hash = tx.hash();
+            let tx_log = self
+                .call("getapplicationlog", json!([tx_hash.to_string()]))
+                .await
+                .with_context(|| format!("failed to fetch application log for tx {tx_hash}"))?;
+            if let Some(log_txid) = tx_log.get("txid")
+                && parse_hash(log_txid.as_str(), "application-log txid")? != tx_hash
+            {
+                bail!("application log txid belongs to another transaction");
+            }
+            let context_msg = format!("application log executions missing for tx {tx_hash}");
+            tx_executions.extend(parse_executions(&tx_log, &context_msg)?);
+        }
+
+        let executions = assemble_block_executions(block_executions, tx_executions);
 
         Ok(BlockEvidence {
             raw_block,
@@ -220,6 +283,32 @@ impl NodeRpc for HttpNode {
     }
 }
 
+fn parse_executions(log: &Value, missing_context: &str) -> Result<Vec<ExecutionReceipt>> {
+    log.get("executions")
+        .and_then(Value::as_array)
+        .with_context(|| missing_context.to_owned())?
+        .iter()
+        .map(parse_execution)
+        .collect()
+}
+
+fn assemble_block_executions(
+    block_executions: Vec<ExecutionReceipt>,
+    tx_executions: Vec<ExecutionReceipt>,
+) -> Vec<ExecutionReceipt> {
+    let post_persist_pos = block_executions
+        .iter()
+        .position(|exec| exec.trigger == "PostPersist")
+        .unwrap_or(block_executions.len());
+    let mut combined = Vec::with_capacity(block_executions.len() + tx_executions.len());
+    let mut iter = block_executions.into_iter();
+    combined.extend(iter.by_ref().take(post_persist_pos));
+    combined.extend(tx_executions);
+    combined.extend(iter);
+    combined
+}
+
+/// Strictly parses an application log execution entry into an [`ExecutionReceipt`].
 pub fn parse_execution(value: &Value) -> Result<ExecutionReceipt> {
     let has_exception = match value.get("exception") {
         None | Some(Value::Null) => false,
@@ -245,11 +334,13 @@ pub fn parse_execution(value: &Value) -> Result<ExecutionReceipt> {
     })
 }
 
+/// Parses a required hex `UInt256` hash string for `field`.
 pub fn parse_hash(value: Option<&str>, field: &str) -> Result<UInt256> {
     let value = value.with_context(|| format!("{field} is not a string"))?;
     UInt256::parse(value).map_err(|error| anyhow::anyhow!("invalid {field}: {error}"))
 }
 
+/// Strictly converts an unsigned JSON integer value to `u32`.
 pub fn strict_u32(value: &Value, field: &str) -> Result<u32> {
     let number = value
         .as_u64()
@@ -257,6 +348,7 @@ pub fn strict_u32(value: &Value, field: &str) -> Result<u32> {
     u32::try_from(number).with_context(|| format!("{field} exceeds u32"))
 }
 
+/// Strictly parses a signed 64-bit integer from a JSON number or decimal string.
 pub fn strict_i64(value: &Value, field: &str) -> Result<i64> {
     if let Some(number) = value.as_i64() {
         return Ok(number);
@@ -268,6 +360,7 @@ pub fn strict_i64(value: &Value, field: &str) -> Result<i64> {
         .with_context(|| format!("{field} is not a signed 64-bit integer"))
 }
 
+/// Verifies that an upstream `getversion` response matches the expected [`ProtocolSettings`].
 pub fn validate_protocol_identity(identity: &Value, settings: &ProtocolSettings) -> Result<()> {
     let protocol = identity
         .get("protocol")
@@ -516,6 +609,157 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("hardfork configuration mismatch")
+        );
+    }
+
+    #[tokio::test]
+    async fn block_evidence_fetches_tx_logs_and_preserves_persist_order() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, body::Incoming};
+        use hyper_util::rt::TokioIo;
+        use neo_codec::SerializableExtensions;
+        use neo_primitives::{UInt160, WitnessScope};
+        use neo_protocol::payloads::{Signer, Transaction};
+        use neo_protocol::witness::Witness;
+
+        let mut tx = Transaction::new();
+        tx.set_valid_until_block(10);
+        tx.set_script(vec![0x40]); // RET
+        tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
+        tx.set_witnesses(vec![Witness::empty()]);
+        let tx_hash = tx.hash();
+
+        let mut block = Block::new();
+        block.header.set_index(1);
+        block.header.set_merkle_root(tx_hash);
+        block.header.witness = Witness::empty();
+        block.transactions = vec![tx];
+        let block_hash = block.hash();
+        let raw_block = block.to_array().expect("encode block");
+        let raw_block_b64 = Base64::encode(&raw_block);
+        let state_root = UInt256::from([0x22; 32]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let block_hash_str = block_hash.to_string();
+        let tx_hash_str = tx_hash.to_string();
+        let state_root_str = state_root.to_string();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let block_hash_str = block_hash_str.clone();
+                let tx_hash_str = tx_hash_str.clone();
+                let state_root_str = state_root_str.clone();
+                let raw_block_b64 = raw_block_b64.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let block_hash_str = block_hash_str.clone();
+                                let tx_hash_str = tx_hash_str.clone();
+                                let state_root_str = state_root_str.clone();
+                                let raw_block_b64 = raw_block_b64.clone();
+                                async move {
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    let req_json: Value = serde_json::from_slice(&body).unwrap();
+                                    let id = req_json["id"].clone();
+                                    let method = req_json["method"].as_str().unwrap();
+                                    let result = match method {
+                                        "getblock" => json!(raw_block_b64),
+                                        "getblockhash" => json!(block_hash_str),
+                                        "getstateroot" => json!({
+                                            "index": 1,
+                                            "roothash": state_root_str,
+                                        }),
+                                        "getapplicationlog" => {
+                                            let key = req_json["params"][0].as_str().unwrap();
+                                            if key == block_hash_str {
+                                                json!({
+                                                    "blockhash": block_hash_str,
+                                                    "executions": [
+                                                        { "trigger": "OnPersist", "vmstate": "HALT", "gasconsumed": "100" },
+                                                        { "trigger": "PostPersist", "vmstate": "HALT", "gasconsumed": "200" }
+                                                    ]
+                                                })
+                                            } else {
+                                                assert_eq!(key, tx_hash_str);
+                                                json!({
+                                                    "txid": tx_hash_str,
+                                                    "executions": [
+                                                        { "trigger": "Application", "vmstate": "HALT", "gasconsumed": "300" }
+                                                    ]
+                                                })
+                                            }
+                                        }
+                                        other => panic!("unexpected RPC method: {other}"),
+                                    };
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result,
+                                    });
+                                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                        Bytes::from(serde_json::to_vec(&resp).unwrap()),
+                                    )))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let config = UpstreamConfig {
+            rpc_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let node = HttpNode::new(
+            NodeKind::NeoCli,
+            &config,
+            Duration::from_secs(5),
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .expect("construct HttpNode");
+
+        let evidence = node.block_evidence(1).await.expect("block evidence");
+        server_task.abort();
+
+        assert_eq!(evidence.block_hash, block_hash);
+        assert_eq!(evidence.state_root, state_root);
+        assert_eq!(evidence.raw_block, raw_block);
+        assert_eq!(
+            evidence.executions,
+            vec![
+                ExecutionReceipt {
+                    trigger: "OnPersist".to_owned(),
+                    vm_state: "HALT".to_owned(),
+                    gas_consumed: 100,
+                    has_exception: false,
+                },
+                ExecutionReceipt {
+                    trigger: "Application".to_owned(),
+                    vm_state: "HALT".to_owned(),
+                    gas_consumed: 300,
+                    has_exception: false,
+                },
+                ExecutionReceipt {
+                    trigger: "PostPersist".to_owned(),
+                    vm_state: "HALT".to_owned(),
+                    gas_consumed: 200,
+                    has_exception: false,
+                },
+            ]
         );
     }
 }

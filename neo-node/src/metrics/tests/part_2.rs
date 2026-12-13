@@ -1,0 +1,368 @@
+#![allow(dead_code, unused_imports)]
+
+use super::super::acceleration::*;
+use super::super::enums::*;
+use super::super::*;
+use super::*;
+use crate::test_support::{read_workspace_file, workspace_root};
+use neo_codec::CacheCountersSnapshot;
+use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
+use neo_storage::persistence::store::StoreAccelerationStats;
+use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
+use neo_system::state_service::StateRootNodeCacheStats;
+use neo_system::{
+    ExecutionMode, ExecutionProfileSnapshot, FastPathStatsSnapshot, ParallelExecutionSnapshot,
+};
+use std::fs;
+use std::time::Duration;
+
+#[test]
+fn parallel_counters_export_every_family() {
+    let parallel = ParallelExecutionSnapshot {
+        speculative_blocks: 3,
+        speculative_transactions: 11,
+        conflicts: 4,
+        reexecutions: 4,
+        serial_fallbacks: 2,
+        parallel_nanos: 1_500_000_000,
+        serial_nanos: 2_000_000_000,
+    };
+    let snapshot = AccelerationSnapshot::capture(
+        FastPathStatsSnapshot::default(),
+        parallel,
+        ExecutionMode::Auto,
+        &ExecutionProfileSnapshot::default(),
+        None,
+        None,
+    );
+    let text = snapshot.export_prometheus();
+
+    assert_eq!(
+        value_of(&text, "neo_parallel_speculative_blocks_total"),
+        3.0
+    );
+    assert_eq!(
+        value_of(&text, "neo_parallel_speculative_transactions_total"),
+        11.0
+    );
+    assert_eq!(value_of(&text, "neo_parallel_conflicts_total"), 4.0);
+    assert_eq!(value_of(&text, "neo_parallel_reexecutions_total"), 4.0);
+    assert_eq!(value_of(&text, "neo_parallel_serial_fallbacks_total"), 2.0);
+    assert_eq!(
+        value_of(&text, "neo_parallel_seconds_total{phase=\"speculative\"}"),
+        1.5
+    );
+    assert_eq!(
+        value_of(&text, "neo_parallel_seconds_total{phase=\"serial\"}"),
+        2.0
+    );
+}
+
+#[test]
+fn mode_family_is_one_hot() {
+    let text = populated_snapshot().export_prometheus();
+    let mut active = 0.0;
+    for mode in ExecutionMode::ALL {
+        let value = value_of(
+            &text,
+            &format!("neo_fast_path_mode{{mode=\"{}\"}}", mode.as_str()),
+        );
+        assert!(value == 0.0 || value == 1.0, "mode gauge is 0/1");
+        active += value;
+    }
+    assert_eq!(active, 1.0);
+    assert_eq!(
+        value_of(&text, "neo_fast_path_mode{mode=\"auto\"}"),
+        1.0,
+        "auto is the configured mode"
+    );
+}
+
+#[test]
+fn absent_components_report_zero_and_disabled() {
+    let snapshot = AccelerationSnapshot::capture(
+        FastPathStatsSnapshot::default(),
+        ParallelExecutionSnapshot::default(),
+        ExecutionMode::Canonical,
+        &ExecutionProfileSnapshot::default(),
+        None,
+        None,
+    );
+    let text = snapshot.export_prometheus();
+
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_storage_acceleration_enabled{component=\"read_cache\"}"
+        ),
+        0.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_storage_acceleration_enabled{component=\"write_buffer\"}"
+        ),
+        0.0
+    );
+    assert_eq!(value_of(&text, "neo_state_root_node_cache_enabled"), 0.0);
+    assert_eq!(value_of(&text, "neo_execution_profiling_enabled"), 0.0);
+    assert_eq!(value_of(&text, "neo_storage_read_cache_hits_total"), 0.0);
+    assert_eq!(
+        value_of(&text, "neo_storage_write_buffer_flushes_total"),
+        0.0
+    );
+    assert_eq!(
+        value_of(&text, "neo_mpt_stage_seconds_total{stage=\"hash\"}"),
+        0.0
+    );
+    assert_eq!(
+        value_of(&text, "neo_native_hook_seconds_total{phase=\"on_persist\"}"),
+        0.0
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_native_hook_empty_block_seconds_total{phase=\"post_persist\"}"
+        ),
+        0.0
+    );
+}
+
+#[test]
+fn present_components_report_enabled() {
+    let text = populated_snapshot().export_prometheus();
+    for component in ["read_cache", "write_buffer"] {
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("neo_storage_acceleration_enabled{{component=\"{component}\"}}")
+            ),
+            1.0
+        );
+    }
+    assert_eq!(value_of(&text, "neo_state_root_node_cache_enabled"), 1.0);
+}
+
+#[test]
+fn gather_prometheus_includes_acceleration_families() {
+    let _guard = TEST_LOCK.lock();
+    update_acceleration_metrics(populated_snapshot());
+    let text = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+
+    assert!(text.contains("neo_fast_path_direct_attempts_total"));
+    assert!(text.contains("neo_block_height"), "node families are kept");
+    assert_eq!(acceleration_snapshot().fast_path.direct_attempts, 11);
+
+    update_acceleration_metrics(AccelerationSnapshot::default());
+    let cleared = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    assert_eq!(
+        value_of(&cleared, "neo_fast_path_direct_attempts_total"),
+        0.0
+    );
+}
+
+#[test]
+fn monitoring_assets_only_reference_exported_metrics() {
+    let _guard = TEST_LOCK.lock();
+    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let families: std::collections::BTreeSet<&str> = exposition
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .map(|rest| rest.split(' ').next().expect("# TYPE <name> <kind>"))
+        .collect();
+
+    for (dir, _) in MONITORING_STACKS {
+        let assets: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| {
+                [".json", ".yml", ".yaml"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+            })
+            .collect();
+        let expressions: Vec<(String, String)> = assets
+            .iter()
+            .flat_map(|path| {
+                promql_expressions(path, &read_workspace_file(path))
+                    .into_iter()
+                    .map(|expr| (path.clone(), expr))
+            })
+            .collect();
+        assert!(
+            expressions.len() >= 8,
+            "{dir}: only {} PromQL expressions found",
+            expressions.len()
+        );
+
+        for (path, expr) in &expressions {
+            for identifier in expr
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|token| token.starts_with("neo_"))
+            {
+                assert!(
+                    families.contains(identifier),
+                    "{path}: `{expr}` queries {identifier}, which the node never exports"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn monitoring_stacks_are_wired_together() {
+    for (dir, compose_path) in MONITORING_STACKS {
+        let compose = read_workspace_file(compose_path);
+        let compose_dir = compose_path
+            .rsplit_once('/')
+            .map_or(String::new(), |(dir, _)| format!("{dir}/"));
+        let mounts = compose_mounts(&compose);
+        assert!(mounts.len() >= 4, "{compose_path}: no bind mounts found");
+        // A `./source` that does not exist is an empty directory in the container.
+        for (source, target) in &mounts {
+            let path = workspace_root().join(format!("{compose_dir}{source}"));
+            assert!(
+                path.exists(),
+                "{compose_path}: mounts {source}, which does not exist, at {target}"
+            );
+        }
+        let mounted = |path: &str| {
+            mounts
+                .iter()
+                .any(|(source, _)| path == source || path.starts_with(&format!("{source}/")))
+        };
+
+        // Every asset must reach its container.
+        for path in workspace_files(dir).into_iter().filter(|path| {
+            path != compose_path
+                && [".yml", ".yaml", ".json"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+        }) {
+            let relative = path
+                .strip_prefix(compose_dir.as_str())
+                .unwrap_or(path.as_str());
+            assert!(mounted(relative), "{compose_path} never mounts {path}");
+        }
+
+        // Dashboards reference the provisioned datasource by uid, and a provider
+        // with a mounted path serves them.
+        let datasources = workspace_files(dir)
+            .into_iter()
+            .find(|path| read_workspace_file(path).contains("datasources:"))
+            .unwrap_or_else(|| panic!("{dir}: no Grafana datasource provisioning"));
+        let uid = yaml_value(&read_workspace_file(&datasources), "uid:")
+            .unwrap_or_else(|| panic!("{datasources}: the datasource needs a stable uid"));
+        assert_eq!(
+            uid, "prometheus",
+            "{datasources}: the dashboards reference uid `prometheus`"
+        );
+
+        let dashboards: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| path.ends_with(".json"))
+            .collect();
+        assert!(!dashboards.is_empty(), "{dir}: no dashboards");
+        let mut references = Vec::new();
+        for path in &dashboards {
+            let document: serde_json::Value = serde_json::from_str(&read_workspace_file(path))
+                .unwrap_or_else(|err| panic!("{path}: {err}"));
+            datasource_references(&document, &mut references);
+        }
+        assert!(
+            references.len() >= 8,
+            "{dir}: only {} panels reference a datasource",
+            references.len()
+        );
+        assert!(
+            references.iter().all(|reference| *reference == uid),
+            "{dir}: every panel must use the `{uid}` datasource, found {references:?}"
+        );
+
+        let provider = workspace_files(dir)
+            .into_iter()
+            .find(|path| read_workspace_file(path).contains("providers:"))
+            .unwrap_or_else(|| panic!("{dir}: no Grafana dashboard provider"));
+        let served_from = yaml_value(&read_workspace_file(&provider), "path:")
+            .unwrap_or_else(|| panic!("{provider}: no path:"))
+            .to_string();
+        let serves_dashboards = mounts.iter().any(|(source, target)| {
+            if *target != served_from && !target.starts_with(&format!("{served_from}/")) {
+                return false;
+            }
+            let source = format!("{compose_dir}{source}");
+            dashboards
+                .iter()
+                .any(|path| *path == source || path.starts_with(&format!("{source}/")))
+        });
+        assert!(
+            serves_dashboards,
+            "{compose_path}: nothing mounts the dashboards at {served_from} (see {provider})"
+        );
+
+        // The Prometheus container cannot reach the node through its own
+        // loopback interface, and Prometheus 3 removed the web console flags.
+        let prometheus_config: Vec<String> = workspace_files(dir)
+            .into_iter()
+            .filter(|path| read_workspace_file(path).contains("scrape_configs:"))
+            .collect();
+        assert_eq!(prometheus_config.len(), 1, "{dir}: one Prometheus config");
+        let node_job = read_workspace_file(&prometheus_config[0])
+            .split("job_name:")
+            .find(|section| section.contains("neo-node"))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{}: no neo-node job", prometheus_config[0]));
+        assert!(
+            !node_job.contains("localhost"),
+            "{}: the neo-node job scrapes localhost inside the Prometheus container",
+            prometheus_config[0]
+        );
+        assert!(
+            !compose.contains("--web.console"),
+            "{compose_path}: --web.console.* was removed in Prometheus 3"
+        );
+        for line in compose
+            .lines()
+            .filter(|line| line.contains("GF_SECURITY_ADMIN_PASSWORD="))
+        {
+            assert!(
+                line.contains(":?"),
+                "{compose_path}: the Grafana password must come from the environment: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metrics_documentation_matches_the_exposition() {
+    let _guard = TEST_LOCK.lock();
+    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let families: std::collections::BTreeSet<String> = exposition
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .map(|rest| {
+            rest.split(' ')
+                .next()
+                .expect("# TYPE <name> <kind>")
+                .to_string()
+        })
+        .collect();
+    let documented = documented_families(&read_workspace_file("docs/METRICS.md"));
+    assert!(
+        documented.len() >= 50,
+        "docs/METRICS.md names only {} families",
+        documented.len()
+    );
+
+    for name in &documented {
+        assert!(
+            families.contains(name),
+            "docs/METRICS.md documents `{name}`, which the node never exports"
+        );
+    }
+    for name in &families {
+        assert!(
+            documented.contains(name),
+            "docs/METRICS.md does not document `{name}`"
+        );
+    }
+}

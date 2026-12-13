@@ -42,6 +42,7 @@ fn read_body(body: impl std::io::Read) -> Result<String, String> {
 /// UDP sockets and `reqwest::blocking`). They must not be called directly from
 /// an async context on the Tokio runtime; use `tokio::task::spawn_blocking` if
 /// needed.
+#[derive(Debug)]
 pub struct UPnP;
 
 #[derive(Clone)]

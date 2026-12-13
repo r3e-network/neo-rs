@@ -21,7 +21,7 @@ use tracing_appender::{non_blocking, non_blocking::WorkerGuard};
 use tracing_subscriber::{EnvFilter, fmt};
 
 /// Handles for logging resources that need to be kept alive.
-pub struct LoggingHandles {
+pub(crate) struct LoggingHandles {
     pub guard: Option<WorkerGuard>,
     /// Better Stack forwarding health counters, surfaced through the admin
     /// console. `None` only when logging is inactive and forwarding disabled.
@@ -34,7 +34,7 @@ pub struct LoggingHandles {
 /// `[telemetry.betterstack]` is enabled a second JSON layer feeds the
 /// forwarding writer. Both layers share the global `logging.level` filter,
 /// intersected with the betterstack section's own `level` filter.
-pub fn init_tracing(
+pub(crate) fn init_tracing(
     logging: &LoggingSection,
     telemetry: Option<&TelemetrySection>,
     daemon_mode: bool,
@@ -172,7 +172,7 @@ fn betterstack_filter(section: &BetterStackSection) -> EnvFilter {
 
 // How the file sink is kept within bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogRotation {
+pub(crate) struct LogRotation {
     /// Bytes a log file may reach before it is moved aside. `None`: no limit.
     pub max_bytes: Option<u64>,
     /// Log files kept besides the current one. `0`: any number.
@@ -181,15 +181,15 @@ pub struct LogRotation {
 
 impl LogRotation {
     /// Size of one log file when `[logging] max_file_size` is unset.
-    pub const DEFAULT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+    pub(crate) const DEFAULT_MAX_BYTES: u64 = 50 * 1024 * 1024;
     /// Files kept when `[logging] max_files` is unset.
-    pub const DEFAULT_KEEP_FILES: u32 = 5;
+    pub(crate) const DEFAULT_KEEP_FILES: u32 = 5;
 
     /// Reads `max_file_size` and `max_files` of `[logging]`. A size of `0`
     /// switches the size limit off. A value that is not a size falls back on
     /// the default; the startup checks report it.
     #[must_use]
-    pub fn from_section(logging: &LoggingSection) -> Self {
+    pub(crate) fn from_section(logging: &LoggingSection) -> Self {
         Self {
             max_bytes: match logging.max_file_size.as_deref().map(str::trim) {
                 None | Some("") => Some(Self::DEFAULT_MAX_BYTES),
@@ -209,7 +209,7 @@ impl LogRotation {
 /// a space. A size below one byte is one byte. Returns `None` when `value` is
 /// not a size.
 #[must_use]
-pub fn parse_log_size(value: &str) -> Option<u64> {
+pub(crate) fn parse_log_size(value: &str) -> Option<u64> {
     let text = value.trim();
     let digits_end = text
         .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
@@ -258,7 +258,7 @@ static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// node runs, whatever the date.
 #[cfg(feature = "admin")]
 #[must_use]
-pub fn log_file() -> Option<&'static Path> {
+pub(crate) fn log_file() -> Option<&'static Path> {
     LOG_FILE.get().map(PathBuf::as_path)
 }
 

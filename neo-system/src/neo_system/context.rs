@@ -10,18 +10,15 @@ use std::any::Any;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::thread;
 
 use neo_actors::{ActorRef, ActorRuntimeResult, ActorSystemHandle, EventStreamHandle};
-use tokio::sync::mpsc;
 use tracing::trace;
 
 use super::actors::TransactionRouterHandle;
 use super::registry::ServiceRegistry;
-use super::relay::{RelayExtensibleCache, RelayExtensibleEntry};
+use super::relay::RelayExtensibleCache;
 use super::system::{ReadinessSource, ReadinessStatus};
 use crate::blockchain::BlockchainHandle;
-use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use crate::mempool::MemoryPool;
 use crate::network::p2p::{
@@ -33,96 +30,30 @@ use crate::services::SystemContext;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
 use neo_codec::HashSetCache;
 use neo_ledger::{HeaderCache, LedgerContext};
-use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_native_contracts::ledger_contract::LedgerContract;
 use neo_primitives::LogEventArgs;
-use neo_primitives::LogLevel;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
-use neo_primitives::{UInt160, UInt256, VerifyResult};
-use neo_protocol::execution::conversions::{convert_ledger_block, convert_ledger_header};
+use neo_primitives::{UInt160, UInt256};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::error::{CoreError, CoreResult};
+use neo_smart_contract::error::CoreResult;
 use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
 use neo_storage::persistence::{StoreCache, store::Store, store_provider::StoreProvider};
 use neo_vm::NotifyEventArgs;
-use neo_vm::VmState;
-use neo_wallets::{Wallet, WalletProvider};
+use neo_wallets::Wallet;
 
 use super::core::NeoSystem;
 use async_trait::async_trait;
 
-/// Schema version of the canonical transaction-execution observation contract.
-pub const TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION: u16 = 1;
+mod events;
+mod observation;
+mod queries;
 
-/// Version of the fixed canonical transaction-execution classification rule.
-pub const TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION: &str =
-    "canonical-transaction-execution-v1";
-
-/// Canonical execution stage that produced a read-only observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionExecutionStage {
-    /// Transaction application execution during block persistence.
-    Application,
-}
-
-impl TransactionExecutionStage {
-    /// Stable evidence representation for this stage.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Application => "application",
-        }
-    }
-}
-
-/// Coarse, non-authoritative category for a canonical execution anomaly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionExecutionExceptionCategory {
-    /// The VM entered FAULT without exposing a caught exception payload.
-    VmFault,
-    /// The VM safely converted an execution exception into FAULT.
-    CaughtVmException,
-}
-
-impl TransactionExecutionExceptionCategory {
-    /// Stable evidence representation for this category.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::VmFault => "vm_fault",
-            Self::CaughtVmException => "caught_vm_exception",
-        }
-    }
-}
-
-/// Read-only evidence emitted only after the containing block commits successfully.
-///
-/// This record is diagnostic input only. It cannot change transaction execution,
-/// state, block validity, persistence, or replay results.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransactionExecutionObservation {
-    /// Hash of the transaction whose canonical execution faulted.
-    pub transaction_hash: UInt256,
-    /// Height of the successfully committed containing block.
-    pub block_height: u32,
-    /// Hash of the successfully committed containing block.
-    pub block_hash: UInt256,
-    /// Canonical pipeline stage that produced the result.
-    pub execution_stage: TransactionExecutionStage,
-    /// Final VM state observed by canonical persistence.
-    pub vm_state: VmState,
-    /// Coarse category derived from the already-captured VM result.
-    pub exception_category: TransactionExecutionExceptionCategory,
-    /// GAS consumed by the canonical execution.
-    pub gas_consumed: i64,
-    /// Version of the observation payload schema.
-    pub schema_version: u16,
-    /// Version of the fixed classification rule.
-    pub rule_version: &'static str,
-    /// Diagnostic capture time; never used by canonical logic.
-    pub observed_at_unix_ms: u64,
-}
-
-/// Bounded sender used by canonical persistence as a non-blocking diagnostic sink.
-pub type TransactionExecutionSink = mpsc::Sender<TransactionExecutionObservation>;
+pub use observation::{
+    TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
+    TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
+    TransactionExecutionObservation, TransactionExecutionSink, TransactionExecutionStage,
+};
 
 /// Lightweight handle exposing shared system facilities to actors outside the core module.
 pub struct NeoSystemContext {
@@ -415,410 +346,6 @@ impl NeoSystemContext {
             .as_ref()
             .is_some_and(|weak| weak.strong_count() > 0)
     }
-
-    /// Broadcasts a plugin lifecycle event to all registered listeners.
-    pub fn broadcast_plugin_event(&self, event: PluginEvent) {
-        broadcast_plugin_event(&event);
-    }
-
-    /// Registers a handler invoked before each block's state is committed.
-    pub fn register_committing_handler(
-        &self,
-        handler: Arc<dyn CommittingHandler + Send + Sync>,
-    ) -> CoreResult<()> {
-        self.committing_handlers.write().push(handler);
-        Ok(())
-    }
-
-    /// Registers a handler invoked after each block has been persisted.
-    pub fn register_committed_handler(
-        &self,
-        handler: Arc<dyn CommittedHandler + Send + Sync>,
-    ) -> CoreResult<()> {
-        self.committed_handlers.write().push(handler);
-        Ok(())
-    }
-
-    /// Registers the single bounded sink used for canonical execution observations.
-    ///
-    /// Registration is one-time. Persistence only performs `try_send`; a full or
-    /// closed queue is ignored and can never affect the canonical result.
-    pub fn register_transaction_execution_sink(
-        &self,
-        sink: TransactionExecutionSink,
-    ) -> Result<(), TransactionExecutionSink> {
-        self.transaction_execution_sink.set(sink)
-    }
-
-    /// Returns a lock-free snapshot of capacity currently available to canonical persistence.
-    ///
-    /// A missing, full, or closed sink reports zero so persistence does not allocate
-    /// per-transaction staging for evidence that cannot currently be accepted.
-    pub(crate) fn transaction_execution_sink_available_capacity(&self) -> usize {
-        self.transaction_execution_sink
-            .get()
-            .filter(|sink| !sink.is_closed())
-            .map_or(0, tokio::sync::mpsc::Sender::capacity)
-    }
-
-    /// Attempts to enqueue diagnostic evidence without locks, waits, or callbacks.
-    pub(crate) fn try_emit_transaction_execution_observation(
-        &self,
-        observation: TransactionExecutionObservation,
-    ) -> bool {
-        self.transaction_execution_sink
-            .get()
-            .is_some_and(|sink| sink.try_send(observation).is_ok())
-    }
-
-    /// Returns the number of post-commit observations dropped by the bounded bridge.
-    pub fn dropped_transaction_execution_observation_count(&self) -> u64 {
-        self.dropped_transaction_execution_observations
-            .load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_dropped_transaction_execution_observations(&self, dropped: usize) {
-        let dropped = u64::try_from(dropped).unwrap_or(u64::MAX);
-        self.dropped_transaction_execution_observations
-            .fetch_add(dropped, Ordering::Relaxed);
-    }
-
-    /// Registers a wallet-changed handler and immediately replays the
-    /// current wallet to it.
-    pub fn register_wallet_changed_handler(
-        &self,
-        handler: Arc<dyn WalletChangedHandler + Send + Sync>,
-    ) -> CoreResult<()> {
-        let handler_clone = handler.clone();
-        self.wallet_changed_handlers.write().push(handler);
-        let current = self.current_wallet.read().clone();
-        handler_clone.wallet_provider_wallet_changed_handler(self, current);
-        Ok(())
-    }
-
-    /// Application-log notification; intentionally a no-op on this context.
-    pub fn notify_application_log(&self, _engine: &ApplicationEngine, _args: &LogEventArgs) {}
-
-    /// Logging notification; intentionally a no-op on this context.
-    pub fn notify_logging_handlers(&self, _source: &str, _level: LogLevel, _message: &str) {}
-
-    /// Notify-event notification; intentionally a no-op on this context.
-    pub fn notify_application_notify(&self, _engine: &ApplicationEngine, _args: &NotifyEventArgs) {}
-
-    /// Updates the active wallet, replays it to registered handlers, and
-    /// broadcasts a `WalletChanged` plugin event.
-    pub fn notify_wallet_changed(&self, sender: &dyn Any, wallet: Option<Arc<dyn Wallet>>) {
-        (*self.current_wallet.write()).clone_from(&wallet);
-        let handlers = { self.wallet_changed_handlers.read().clone() };
-        for handler in handlers {
-            handler.wallet_provider_wallet_changed_handler(sender, wallet.clone());
-        }
-        let wallet_name = wallet
-            .as_ref()
-            .map(|w| w.name().to_string())
-            .unwrap_or_default();
-        self.broadcast_plugin_event(PluginEvent::WalletChanged { wallet_name });
-    }
-
-    /// Attaches a wallet provider: spawns a listener thread that forwards
-    /// wallet changes into this context for the provider's lifetime.
-    pub fn attach_wallet_provider(
-        context: &Arc<Self>,
-        provider: Arc<dyn WalletProvider + Send + Sync>,
-    ) -> CoreResult<()> {
-        let receiver = provider.wallet_changed();
-        let provider_thread = Arc::clone(&provider);
-        let weak_context = Arc::downgrade(context);
-
-        thread::Builder::new()
-            .name("wallet-provider-listener".to_string())
-            .spawn(move || {
-                for wallet in receiver {
-                    if let Some(ctx) = weak_context.upgrade() {
-                        let sender = provider_thread.as_any();
-                        ctx.notify_wallet_changed(sender, wallet.clone());
-                    } else {
-                        break;
-                    }
-                }
-            })
-            .map_err(|err| {
-                CoreError::system(format!("failed to spawn wallet provider listener: {err}"))
-            })?;
-        context.notify_wallet_changed(provider.as_any(), provider.get_wallet());
-        Ok(())
-    }
-
-    /// Returns the shared registry of committing handlers.
-    pub fn committing_handlers(
-        &self,
-    ) -> Arc<RwLock<Vec<Arc<dyn CommittingHandler + Send + Sync>>>> {
-        Arc::clone(&self.committing_handlers)
-    }
-
-    /// Returns the shared registry of committed handlers.
-    pub fn committed_handlers(&self) -> Arc<RwLock<Vec<Arc<dyn CommittedHandler + Send + Sync>>>> {
-        Arc::clone(&self.committed_handlers)
-    }
-
-    /// Access to the actor system event stream.
-    pub fn event_stream(&self) -> EventStreamHandle {
-        self.actor_system.event_stream()
-    }
-
-    /// Retrieves the first registered service assignable to `T`.
-    pub fn get_service<T>(&self) -> CoreResult<Option<Arc<T>>>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        self.service_registry.get_service::<T>()
-    }
-
-    /// Returns `true` if a named service is registered.
-    pub fn has_named_service(&self, name: &str) -> bool {
-        self.service_registry.has_named_service(name)
-    }
-
-    /// Returns the current best block index known to the system. This will be wired
-    /// to the ledger subsystem once the persistence layer is fully ported.
-    pub fn current_block_index(&self) -> u32 {
-        self.ledger.current_height()
-    }
-
-    /// Attempts to retrieve a transaction from the local mempool or persisted store.
-    pub fn try_get_transaction(&self, hash: &UInt256) -> Option<Transaction> {
-        if let Some(tx) = self.ledger.get_transaction(hash) {
-            return Some(tx);
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        ledger_contract
-            .get_transaction_state(&store_cache, hash)
-            .ok()
-            .flatten()
-            .map(|state| state.transaction().clone())
-    }
-
-    /// Attempts to retrieve a block by its hash from the local store.
-    pub fn try_get_block(&self, hash: &UInt256) -> Option<neo_ledger::Block> {
-        if let Some(block) = self.ledger.get_block(hash) {
-            return Some(block);
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        ledger_contract
-            .get_block(&store_cache, HashOrIndex::Hash(*hash))
-            .ok()
-            .flatten()
-            .map(convert_ledger_block)
-    }
-
-    /// Attempts to retrieve an extensible payload by hash.
-    pub fn try_get_extensible(&self, hash: &UInt256) -> Option<ExtensiblePayload> {
-        self.ledger.get_extensible(hash)
-    }
-
-    /// Returns block hashes starting at the provided hash, limited by `count`.
-    pub fn block_hashes_from(&self, hash_start: &UInt256, count: usize) -> Vec<UInt256> {
-        let mut hashes = self.ledger.block_hashes_from(hash_start, count);
-        if count == 0 {
-            return hashes;
-        }
-
-        if hashes.len() >= count {
-            return hashes;
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        if let Ok(Some(block)) =
-            ledger_contract.get_block(&store_cache, HashOrIndex::Hash(*hash_start))
-        {
-            let mut next_index = block.index().saturating_add(1 + hashes.len() as u32);
-            while hashes.len() < count {
-                match ledger_contract.get_block_hash_by_index(&store_cache, next_index) {
-                    Ok(Some(hash)) => hashes.push(hash),
-                    _ => break,
-                }
-                next_index = next_index.saturating_add(1);
-            }
-        }
-
-        hashes
-    }
-
-    /// Exposes the shared memory pool instance.
-    pub fn memory_pool(&self) -> Arc<Mutex<MemoryPool>> {
-        self.memory_pool.clone()
-    }
-
-    /// Attempts to retrieve a transaction from the in-memory pool without touching persistence.
-    /// Returns the `Transaction` by cloning from the internal `Arc<Transaction>`.
-    pub fn try_get_transaction_from_mempool(&self, hash: &UInt256) -> Option<Transaction> {
-        self.memory_pool
-            .lock()
-            .try_get(hash)
-            .map(|arc| (*arc).clone())
-    }
-
-    /// Determines whether a transaction exists in the mempool or persisted store.
-    pub fn contains_transaction(&self, hash: &UInt256) -> ContainsTransactionType {
-        if self.memory_pool.lock().contains_key(hash) {
-            return ContainsTransactionType::ExistsInPool;
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        match ledger_contract.contains_transaction(&store_cache, hash) {
-            Ok(true) => return ContainsTransactionType::ExistsInLedger,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    target: "neo",
-                    error = %error,
-                    "ledger contains_transaction failed; treating as ExistsInLedger (fail-closed)"
-                );
-                return ContainsTransactionType::ExistsInLedger;
-            }
-        }
-
-        ContainsTransactionType::NotExist
-    }
-
-    /// Determines whether the supplied transaction conflicts with on-chain entries.
-    pub fn contains_conflict_hash(&self, hash: &UInt256, signers: &[UInt160]) -> bool {
-        if signers.is_empty() {
-            return false;
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        let settings = self.settings();
-        let max_traceable = ledger_contract
-            .max_traceable_blocks_snapshot(&store_cache, &settings)
-            .unwrap_or(settings.max_traceable_blocks);
-
-        ledger_contract
-            .contains_conflict_hash(&store_cache, hash, signers, max_traceable)
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    target: "neo",
-                    error = %error,
-                    "ledger contains_conflict_hash failed; treating as conflict (fail-closed)"
-                );
-                true
-            })
-    }
-
-    /// Returns true when the transaction was refused since the last block was
-    /// persisted.
-    ///
-    /// Nothing about a refused transaction can have changed in between, so a
-    /// peer announcing it again is answered without another verification.
-    pub fn is_recently_rejected(&self, hash: &UInt256) -> bool {
-        self.recent_rejects.lock().contains(hash)
-    }
-
-    /// Remembers a transaction refused with `result` until the next block is
-    /// persisted. A refusal that does not judge the transaction is not kept.
-    pub(crate) fn remember_rejection(&self, hash: UInt256, result: VerifyResult) {
-        if is_judgement(result) {
-            self.recent_rejects.lock().try_add(hash);
-        }
-    }
-
-    /// Forgets every refused transaction. Called when a block is persisted:
-    /// balances, conflicts and expiry all follow the chain tip, so a refusal
-    /// may no longer hold.
-    pub(crate) fn forget_rejections(&self) {
-        self.recent_rejects.lock().clear();
-    }
-
-    /// Protocol settings shared with network components.
-    pub fn settings(&self) -> Arc<ProtocolSettings> {
-        self.settings.clone()
-    }
-
-    /// Returns the block hash at the specified index if known.
-    pub fn block_hash_at(&self, index: u32) -> Option<UInt256> {
-        if let Some(hash) = self.ledger.block_hash_at(index) {
-            return Some(hash);
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        ledger_contract
-            .get_block_hash_by_index(&store_cache, index)
-            .ok()
-            .flatten()
-    }
-
-    /// Returns headers starting from the supplied index.
-    pub fn headers_from_index(&self, index_start: u32, count: usize) -> Vec<Header> {
-        let mut headers = self.ledger.headers_from_index(index_start, count);
-        if count == 0 || headers.len() >= count {
-            return headers;
-        }
-
-        let ledger_contract = LedgerContract::new();
-        let store_cache = self.store_cache();
-        let mut next_index = index_start.saturating_add(headers.len() as u32);
-
-        while headers.len() < count {
-            match ledger_contract.get_block(&store_cache, HashOrIndex::Index(next_index)) {
-                Ok(Some(block)) => headers.push(convert_ledger_header(block.header)),
-                _ => break,
-            }
-            next_index = next_index.saturating_add(1);
-        }
-
-        headers
-    }
-
-    /// Returns the hashes of every transaction in the memory pool, verified
-    /// first, as asked for by a `mempool` P2P message.
-    pub fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
-        let pool = self.memory_pool.lock();
-        let mut hashes = pool.verified_hashes();
-        hashes.extend(pool.unverified_hashes());
-        hashes
-    }
-
-    /// Registers a block with the in-memory ledger cache and returns its hash.
-    pub fn record_block(
-        &self,
-        block: neo_ledger::Block,
-    ) -> neo_smart_contract::error::CoreResult<UInt256> {
-        self.ledger.insert_block(block).map_err(|e| {
-            neo_smart_contract::error::CoreError::invalid_operation(format!(
-                "Failed to insert block: {e}"
-            ))
-        })
-    }
-
-    /// Registers an extensible payload with the in-memory ledger cache.
-    pub fn record_extensible(
-        &self,
-        payload: ExtensiblePayload,
-    ) -> neo_smart_contract::error::CoreResult<UInt256> {
-        let entry = RelayExtensibleEntry::try_new(payload.clone())?;
-        let hash = entry.hash();
-        self.relay_cache.add(entry);
-        self.ledger.insert_extensible(payload)?;
-        Ok(hash)
-    }
-
-    /// Attempts to retrieve a recently relayed extensible payload from the cache.
-    pub fn try_get_relay_extensible(&self, hash: &UInt256) -> Option<ExtensiblePayload> {
-        self.relay_cache.try_get(hash).map(|entry| entry.payload())
-    }
-
-    /// Provides shared access to the underlying ledger context for advanced consumers.
-    pub fn ledger_handle(&self) -> Arc<LedgerContext> {
-        Arc::clone(&self.ledger)
-    }
 }
 
 impl SystemContext for NeoSystemContext {
@@ -974,26 +501,10 @@ impl P2PContext for NeoSystemContext {
     }
 }
 
-/// Whether `result` judges the transaction it refused.
-///
-/// `Succeed` and `AlreadyInPool` are not refusals: the pool answers for the
-/// transaction. `UnableToVerify`, `LocalFailure` and `Unknown` report this
-/// node's condition rather than the transaction's, so a later attempt may
-/// succeed.
-fn is_judgement(result: VerifyResult) -> bool {
-    !matches!(
-        result,
-        VerifyResult::Succeed
-            | VerifyResult::AlreadyInPool
-            | VerifyResult::UnableToVerify
-            | VerifyResult::LocalFailure
-            | VerifyResult::Unknown
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::queries::is_judgement;
+    use neo_primitives::VerifyResult;
 
     #[test]
     fn only_the_pools_own_answers_and_this_nodes_condition_are_not_judgements() {

@@ -317,3 +317,46 @@ async fn single_validator_round_finalizes_block() {
     assert_eq!(service.context().state, ConsensusState::Committed);
     assert!(!service.is_running());
 }
+
+#[tokio::test]
+async fn forged_witness_rejection_does_not_poison_valid_witness_for_same_unsigned_payload() {
+    let network = 0x4E454F;
+    let (tx, _rx) = mpsc::channel(64);
+    let (validators, keys) = create_validators_with_keys(4);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+
+    service
+        .start(0, 1_000, UInt256::zero(), 0)
+        .expect("consensus service should start");
+
+    let msg = ChangeViewMessage::new(0, 0, 1, 1_500, ChangeViewReason::Timeout);
+    let mut forged = ConsensusPayload::new(
+        network,
+        0,
+        1,
+        0,
+        ConsensusMessageType::ChangeView,
+        msg.serialize(),
+    );
+    forged.witness = vec![0xFF; 64];
+
+    let mut valid = forged.clone();
+    valid.witness.clear();
+    sign_payload(&service, &mut valid, &keys[1]);
+
+    let err = service
+        .process_message(forged)
+        .expect_err("forged witness must fail signature verification");
+    assert!(matches!(
+        err,
+        ConsensusError::SignatureVerificationFailed { .. }
+    ));
+
+    service
+        .process_message(valid)
+        .expect("valid witness sharing the same unsigned hash must not be poisoned");
+    assert_eq!(
+        service.context().change_views.get(&1),
+        Some(&(1, ChangeViewReason::Timeout))
+    );
+}

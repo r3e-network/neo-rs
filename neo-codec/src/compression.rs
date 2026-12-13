@@ -49,11 +49,18 @@ pub fn decompress_lz4(data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>
 
     let declared_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
 
-    // IMPORTANT: check the declared output size before attempting decompression to avoid
-    // allocating attacker-controlled buffers (compression bomb / OOM).
+    // IMPORTANT: check the declared output size against both the caller budget and
+    // LZ4's physical expansion ceiling before allocating or decompressing
+    // (1 byte minimum per 255 literal/match bytes + 16 framing overhead).
     if declared_size > max_size {
         return Err(IoError::invalid_data(format!(
             "decompressed payload exceeds maximum size ({max_size} bytes)"
+        )));
+    }
+    let max_possible = (data.len() - 4).saturating_mul(255).saturating_add(16);
+    if declared_size > max_possible {
+        return Err(IoError::invalid_data(format!(
+            "decompressed payload exceeds maximum LZ4 expansion ratio (declared {declared_size} bytes, possible {max_possible} bytes)"
         )));
     }
 
@@ -435,6 +442,22 @@ mod tests {
 
         match decompress_lz4(&compressed, 16) {
             Err(e) => assert!(e.to_string().contains("exceeds maximum size")),
+            other => panic!("expected compression error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decompress_rejects_impossible_lz4_expansion_before_decode() {
+        let mut compressed = Vec::new();
+        // 4 bytes cannot possibly expand to 32 MiB under LZ4 framing (ceil = 4 * 255 + 16 = 1036).
+        compressed.extend_from_slice(&(32 * 1024 * 1024u32).to_le_bytes());
+        compressed.extend_from_slice(&[0u8; 4]);
+
+        match decompress_lz4(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE) {
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("exceeds maximum LZ4 expansion ratio")
+            ),
             other => panic!("expected compression error, got {other:?}"),
         }
     }

@@ -117,7 +117,18 @@ fn catch_up_mode_keeps_the_wal_that_fast_sync_mode_drops() {
             .expect("db directory")
             .filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
-            .map(|entry| entry.metadata().map(|meta| meta.len()).unwrap_or(0))
+            .map(|entry| {
+                // `DirEntry::metadata()` reads directory-entry metadata (`FindNextFileW` on
+                // Windows), which NTFS can lag behind open un-flushed WAL handles under heavy
+                // parallel workspace test I/O; query the open file handle first, then `stat`.
+                let path = entry.path();
+                fs::File::open(&path)
+                    .and_then(|file| file.metadata())
+                    .or_else(|_| fs::metadata(&path))
+                    .or_else(|_| entry.metadata())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            })
             .sum::<u64>()
     };
     let commit_row = |store: &RocksDbStore, key: u8| {

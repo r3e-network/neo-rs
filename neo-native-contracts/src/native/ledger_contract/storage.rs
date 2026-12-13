@@ -267,21 +267,16 @@ impl LedgerContract {
         self.try_read_transaction_state(snapshot, hash)
     }
 
-    /// Stores a trimmed block, its height index, and its transaction records.
-    ///
-    /// Callers must also update the current-block pointer after all block state
-    /// has been staged successfully, normally through [`Self::set_current_block_state`].
-    pub fn store_block_state(
+    /// Stores a trimmed block and its height index without transaction records.
+    pub(super) fn store_block_headers_and_trimmed(
         &self,
         snapshot: &PersistenceDataCache,
         block: &Block,
-        tx_states: &[PersistedTransactionState],
     ) -> Result<()> {
         let block_hash = block.hash();
         let index = block.index();
         let trimmed = TrimmedBlock::try_from_block(block)?;
         let block_bytes = serialize_trimmed_block(&trimmed)?;
-        let tx_records = self.prepare_transaction_records(tx_states)?;
 
         let hash_key = block_hash_storage_key(self.id, index);
         put_item(
@@ -303,9 +298,22 @@ impl LedgerContract {
             block_hash = %block_hash,
             "trimmed block persisted to storage"
         );
+        Ok(())
+    }
 
+    /// Stores a trimmed block, its height index, and its transaction records.
+    ///
+    /// Callers must also update the current-block pointer after all block state
+    /// has been staged successfully, normally through [`Self::set_current_block_state`].
+    pub fn store_block_state(
+        &self,
+        snapshot: &PersistenceDataCache,
+        block: &Block,
+        tx_states: &[PersistedTransactionState],
+    ) -> Result<()> {
+        let tx_records = self.prepare_transaction_records(tx_states)?;
+        self.store_block_headers_and_trimmed(snapshot, block)?;
         debug_assert_eq!(block.transactions.len(), tx_states.len());
-
         self.put_transaction_records(snapshot, tx_records);
         Ok(())
     }
@@ -345,7 +353,7 @@ impl LedgerContract {
         Ok(())
     }
 
-    fn prepare_transaction_records(
+    pub(super) fn prepare_transaction_records(
         &self,
         states: &[PersistedTransactionState],
     ) -> Result<Vec<(UInt256, Vec<u8>)>> {
@@ -369,6 +377,11 @@ impl LedgerContract {
             let tx_key = transaction_storage_key(self.id, &tx_hash);
             put_item(snapshot, tx_key, StorageItem::from_bytes(tx_bytes));
         }
+    }
+
+    /// Returns the storage key holding a transaction's persisted state record.
+    pub fn transaction_storage_key(&self, hash: &UInt256) -> StorageKey {
+        transaction_storage_key(self.id, hash)
     }
 
     /// Rewrites the stored VM execution state (`HALT`/`FAULT`) of a transaction

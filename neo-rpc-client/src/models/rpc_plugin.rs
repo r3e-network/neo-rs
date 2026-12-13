@@ -11,10 +11,9 @@
 
 use super::super::utility::{parse_optional_string_array_strict, token_array};
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Plugin information matching C# `RpcPlugin`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcPlugin {
     /// Plugin name
     pub name: String,
@@ -26,7 +25,6 @@ pub struct RpcPlugin {
     pub interfaces: Vec<String>,
 
     /// Optional category provided by newer nodes (e.g., "Consensus", "Rpc").
-    #[serde(default)]
     pub category: Option<String>,
 }
 
@@ -79,6 +77,8 @@ impl RpcPlugin {
         })
     }
 }
+
+wire_serde!(RpcPlugin, RpcPlugin::to_json, RpcPlugin::from_json);
 
 #[cfg(test)]
 mod tests {
@@ -157,5 +157,23 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn serde_roundtrips_without_category_and_with_missing_interfaces() {
+        let plugin = RpcPlugin {
+            name: "RpcServer".into(),
+            version: "1.0.0".into(),
+            interfaces: vec![],
+            category: None,
+        };
+        let encoded = serde_json::to_value(&plugin).expect("serialize");
+        assert!(encoded.get("category").is_none());
+
+        let parsed: RpcPlugin = serde_json::from_str(r#"{"name":"Minimal","version":"3.11.2"}"#)
+            .expect("deserialize without interfaces");
+        assert_eq!(parsed.name, "Minimal");
+        assert!(parsed.interfaces.is_empty());
+        assert!(parsed.category.is_none());
     }
 }

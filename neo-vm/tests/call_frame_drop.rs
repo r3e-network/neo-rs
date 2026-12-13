@@ -1,3 +1,5 @@
+//! Allocation-leak regression tests for dropped VM call frames.
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},

@@ -121,11 +121,13 @@ impl TeeMempool {
         let timing = TransactionTiming::new(sequence).with_batch(batch_id);
 
         // Reference fee anchoring the FcfsWithGasCap fee cap: the median
-        // network fee across the pool at intake time (0 for an empty pool, in
-        // which case the policy degrades to pure FCFS). Read under the shared
-        // read lock; the authoritative admission checks below still run under
-        // the write lock.
-        let reference_fee = {
+        // network fee across the pool at intake time (0 for an empty pool or
+        // policies that do not use `reference_fee`, avoiding O(N log N) work
+        // under the global mempool lock).
+        let reference_fee = if matches!(
+            self.config.ordering_policy,
+            FairOrderingPolicy::FcfsWithGasCap { .. }
+        ) {
             let transactions = self.transactions.read();
             if transactions.is_empty() {
                 0
@@ -134,9 +136,11 @@ impl TeeMempool {
                     .values()
                     .map(|entry| entry.network_fee)
                     .collect();
-                fees.sort_unstable();
-                fees[fees.len() / 2]
+                let mid = fees.len() / 2;
+                *fees.select_nth_unstable(mid).1
             }
+        } else {
+            0
         };
 
         // Compute ordering key based on policy

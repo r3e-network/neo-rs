@@ -68,8 +68,9 @@ curl -s http://127.0.0.1:9090/metrics | head
 
 ## Metric families
 
-The exposition is written by hand (`neo-node/src/metrics/prometheus.rs` and
-`telemetry.rs`); no metrics library is involved. Every label set is bounded by
+Most metric families are written directly (`neo-node/src/metrics/prometheus.rs`
+and `telemetry.rs`), while the JSON-RPC counters are gathered from the shared
+Prometheus registry (`neo-rpc-server`). Every label set is bounded by
 construction, so the exposition cannot grow with chain activity.
 
 ### Node and chain
@@ -92,6 +93,13 @@ Free share of that volume:
 ```promql
 neo_storage_free_bytes / neo_storage_total_bytes
 ```
+
+### JSON-RPC server
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `neo_rpc_requests_total` | counter | Total HTTP/WebSocket JSON-RPC requests handled |
+| `neo_rpc_errors_total` | counter | JSON-RPC requests that returned an error response |
 
 ### Execution fast path
 

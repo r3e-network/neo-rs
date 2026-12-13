@@ -1,0 +1,321 @@
+use super::*;
+use neo_cryptography::Hex;
+use tempfile::tempdir;
+
+#[test]
+fn test_tee_runtime_creation() {
+    let temp = tempdir().unwrap();
+    let runtime = TeeRuntime::new(temp.path().to_path_buf(), "batched", 1000);
+
+    #[cfg(feature = "tee-sgx")]
+    {
+        match runtime {
+            Err(err) => {
+                std::assert_matches!(
+                    err,
+                    crate::TeeError::EnclaveInitError { .. },
+                    "unexpected error: {err}"
+                );
+            }
+            Ok(_) => {
+                panic!("tee-sgx should fail closed without verified SGX evidence");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "tee-sgx"))]
+    {
+        let runtime = runtime.expect("TEE runtime should initialize in simulation mode");
+        assert!(runtime.enclave.is_ready());
+        // Test builds run a simulated debug enclave, which is never a
+        // hardware attestation.
+        assert!(!runtime.hardware_attested());
+    }
+}
+
+#[test]
+fn test_tee_runtime_startup_self_checks() {
+    let temp = tempdir().unwrap();
+    let runtime = TeeRuntime::new(temp.path().to_path_buf(), "batched", 1000);
+
+    #[cfg(feature = "tee-sgx")]
+    {
+        match runtime {
+            Err(err) => {
+                std::assert_matches!(
+                    err,
+                    crate::TeeError::EnclaveInitError { .. },
+                    "unexpected error: {err}"
+                );
+            }
+            Ok(_) => {
+                panic!("tee-sgx should fail closed without verified SGX evidence");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "tee-sgx"))]
+    {
+        let runtime = runtime.expect("TEE runtime should initialize in simulation mode");
+        runtime
+            .run_startup_self_checks()
+            .expect("TEE startup self-checks should pass");
+    }
+}
+
+#[test]
+fn test_pinned_sgx_identity_parses_and_rejects_invalid_values() {
+    assert!(!pinned_sgx_identity(|_| None).unwrap().is_pinned());
+
+    let pins = pinned_sgx_identity(|name| match name {
+        ENV_SGX_EXPECTED_MRENCLAVE => Some("ab".repeat(32)),
+        ENV_SGX_MIN_ISV_SVN => Some(" 3 ".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(pins.is_pinned());
+    assert_eq!(pins.mrenclave, Some([0xab; 32]));
+    assert_eq!(pins.mrsigner, None);
+    assert_eq!(pins.min_isv_svn, 3);
+
+    for (name, value) in [
+        (ENV_SGX_EXPECTED_MRENCLAVE, "ab".to_owned()),
+        (ENV_SGX_EXPECTED_MRSIGNER, "zz".repeat(32)),
+        (ENV_SGX_MIN_ISV_SVN, "0".to_owned()),
+        (ENV_SGX_MIN_ISV_SVN, "two".to_owned()),
+    ] {
+        assert!(
+            pinned_sgx_identity(|probe| (probe == name).then(|| value.clone())).is_err(),
+            "{name}={value:?} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn test_ordering_policy_parsing() {
+    std::assert_matches!(
+        parse_ordering_policy("fcfs"),
+        FairOrderingPolicy::FirstComeFirstServed
+    );
+    std::assert_matches!(
+        parse_ordering_policy("batched"),
+        FairOrderingPolicy::BatchedRandom { .. }
+    );
+    std::assert_matches!(
+        parse_ordering_policy("commit-reveal"),
+        FairOrderingPolicy::CommitReveal { .. }
+    );
+}
+
+#[cfg(feature = "tee-sgx")]
+#[test]
+fn test_tee_runtime_creation_with_real_sgx_evidence_when_opted_in() {
+    if std::env::var("NEO_TEE_RUN_REAL_SGX_TEST").as_deref() != Ok("1") {
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let runtime = TeeRuntime::new(temp.path().to_path_buf(), "batched", 1000)
+        .expect("real SGX mode requires valid quote + sealing evidence");
+    runtime
+        .run_startup_self_checks()
+        .expect("TEE startup self-checks should pass with real SGX evidence");
+}
+
+// ------------------------------------------------------------------
+// Privacy mode (strictly opt-in) — default-off and enabled-on behavior
+// ------------------------------------------------------------------
+
+// The privacy tests below are the only users of these types, and every one of
+// them compiles only when `tee-sgx` is off, so the import is gated the same way.
+#[cfg(not(feature = "tee-sgx"))]
+use crate::mempool::{ContentState, MODE_TEE_SEALED_KEY, MempoolCiphertext};
+
+#[test]
+fn privacy_encryption_resolve_validates_fail_closed() {
+    let mut section = crate::config::PrivacySection::default();
+    assert!(!section.enabled);
+    assert!(matches!(
+        PrivacyEncryption::resolve(&section).unwrap(),
+        PrivacyEncryption::TeeSealedKey
+    ));
+
+    section.encryption_mode = "committee_key".to_string();
+    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    assert!(err.contains("committee_epoch_key_hex"), "unexpected: {err}");
+
+    section.committee_epoch_key_hex = Some("zz".to_string());
+    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    assert!(err.contains("hex"), "unexpected: {err}");
+
+    section.committee_epoch_key_hex = Some("ab".repeat(31));
+    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    assert!(err.contains("32 bytes"), "unexpected: {err}");
+
+    section.committee_epoch_key_hex = Some("ab".repeat(33));
+    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    assert!(err.contains("32 bytes"), "unexpected: {err}");
+
+    section.committee_epoch_key_hex = Some("ab".repeat(32));
+    section.committee_epoch_id = Some(5);
+    match PrivacyEncryption::resolve(&section).unwrap() {
+        PrivacyEncryption::CommitteeKey { epoch_id, .. } => assert_eq!(epoch_id, 5),
+        other => panic!("unexpected mode: {other:?}"),
+    }
+
+    section.encryption_mode = "bogus".to_string();
+    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    assert!(err.contains("unknown encryption_mode"), "unexpected: {err}");
+}
+
+#[test]
+fn privacy_encryption_debug_redacts_secret() {
+    let secret = [0x5Au8; 32];
+    let mode = PrivacyEncryption::CommitteeKey {
+        epoch_id: 42,
+        secret: zeroize::Zeroizing::new(secret),
+    };
+
+    let rendered = format!("{mode:?}");
+    assert!(rendered.contains("[REDACTED]"), "unexpected: {rendered}");
+    assert!(rendered.contains("42"), "unexpected: {rendered}");
+    assert!(!rendered.contains("90, 90"), "secret leaked: {rendered}");
+    assert!(
+        !rendered.contains(&Hex::encode(secret)),
+        "secret leaked: {rendered}"
+    );
+
+    assert_eq!(
+        format!("{:?}", PrivacyEncryption::TeeSealedKey),
+        "TeeSealedKey"
+    );
+}
+
+#[cfg(not(feature = "tee-sgx"))]
+#[test]
+fn privacy_mode_tee_sealed_stores_only_ciphertext() {
+    let temp = tempdir().unwrap();
+    let runtime = TeeRuntime::with_privacy(
+        temp.path().to_path_buf(),
+        "fcfs",
+        1000,
+        PrivacyEncryption::TeeSealedKey,
+    )
+    .expect("TEE runtime with tee-sealed privacy");
+
+    assert!(runtime.privacy_enabled());
+    assert!(runtime.intake_kem().is_some());
+
+    let tx_hash = [3u8; 32];
+    let payload = b"privacy-encrypted-intake".to_vec();
+    runtime
+        .mempool
+        .add_transaction(tx_hash, payload.clone(), 1_000, 0, [7u8; 20])
+        .unwrap();
+
+    // Host-visible storage is only the ciphertext envelope, never the
+    // plaintext payload.
+    let stored = runtime
+        .mempool
+        .get_transaction(&tx_hash)
+        .expect("stored entry");
+    let envelope =
+        MempoolCiphertext::decode(&stored).expect("stored bytes are a ciphertext envelope");
+    assert_eq!(envelope.mode, MODE_TEE_SEALED_KEY);
+    assert!(
+        !stored
+            .windows(payload.len())
+            .any(|w| w == payload.as_slice())
+    );
+
+    // Encrypted entries are invisible to candidate ordering until the TEE
+    // decrypt state machine resolves them.
+    assert!(runtime.mempool.get_ordered_hashes(10).is_empty());
+    assert_eq!(
+        runtime.mempool.content_state(&tx_hash),
+        Some(ContentState::Encrypted)
+    );
+
+    let summary = runtime.mempool.resolve_pending();
+    assert_eq!(summary.resolved, 1);
+    assert_eq!(summary.rejected, 0);
+    assert_eq!(runtime.mempool.get_ordered_hashes(10), vec![tx_hash]);
+    assert_eq!(
+        runtime
+            .mempool
+            .get_resolved_transaction(&tx_hash)
+            .as_deref(),
+        Some(payload.as_slice())
+    );
+}
+
+#[cfg(not(feature = "tee-sgx"))]
+#[test]
+fn privacy_mode_rejected_entry_fails_closed_out_of_candidates() {
+    let temp = tempdir().unwrap();
+    let runtime = TeeRuntime::with_privacy(
+        temp.path().to_path_buf(),
+        "fcfs",
+        1000,
+        PrivacyEncryption::TeeSealedKey,
+    )
+    .expect("TEE runtime with tee-sealed privacy");
+
+    let tx1_hash = [1u8; 32];
+    let tx2_hash = [2u8; 32];
+    let payload = b"privacy-rejected-entry".to_vec();
+
+    runtime
+        .mempool
+        .add_transaction(tx1_hash, payload.clone(), 1_000, 0, [7u8; 20])
+        .unwrap();
+    runtime
+        .mempool
+        .add_transaction(tx2_hash, payload.clone(), 1_000, 0, [7u8; 20])
+        .unwrap();
+
+    assert_eq!(
+        runtime.mempool.content_state(&tx1_hash),
+        Some(ContentState::Encrypted)
+    );
+    assert_eq!(
+        runtime.mempool.content_state(&tx2_hash),
+        Some(ContentState::Encrypted)
+    );
+
+    // Simulate a partial rollback of the floor witness: tx1 burned counter
+    // 1 and tx2 counter 2, so a floor of 1 still covers tx1 while tx2 is no
+    // longer covered and must fail closed at decapsulation time.
+    let floor = crate::enclave::rollback_floor::floor_path(temp.path());
+    crate::enclave::rollback_floor::store(&floor, 1).expect("floor store");
+
+    let summary = runtime.mempool.resolve_pending();
+    assert_eq!(summary.resolved, 1);
+    assert_eq!(summary.rejected, 1);
+
+    // Only the resolved entry enters the candidate ordering.
+    assert_eq!(runtime.mempool.get_ordered_hashes(10), vec![tx1_hash]);
+    // Rejected fail closed: no plaintext is surfaced and the entry is
+    // reported through the rejected list instead.
+    assert_eq!(runtime.mempool.get_resolved_transaction(&tx2_hash), None);
+    assert_eq!(runtime.mempool.rejected_hashes(), vec![tx2_hash]);
+}
+
+#[cfg(not(feature = "tee-sgx"))]
+#[test]
+fn privacy_startup_self_checks_pass_when_enabled() {
+    for privacy in [
+        PrivacyEncryption::TeeSealedKey,
+        PrivacyEncryption::CommitteeKey {
+            epoch_id: 1,
+            secret: zeroize::Zeroizing::new([0x33u8; 32]),
+        },
+    ] {
+        let temp = tempdir().unwrap();
+        let runtime = TeeRuntime::with_privacy(temp.path().to_path_buf(), "batched", 1000, privacy)
+            .expect("TEE runtime with privacy");
+        runtime
+            .run_startup_self_checks()
+            .expect("privacy-mode startup self-checks pass");
+    }
+}

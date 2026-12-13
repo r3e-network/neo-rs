@@ -1,3 +1,5 @@
+//! Integration tests for the governor-backed per-IP and per-tier RPC rate limiter.
+
 use neo_rpc_server::middleware::{
     GovernorRateLimiter, RateLimitCheckResult, RateLimitConfig, RateLimitTier, RateLimiterBuilder,
 };

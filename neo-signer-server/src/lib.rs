@@ -13,7 +13,7 @@
 //!   [`neo_tee`] `AttestationService` in **simulation** mode, binding the
 //!   challenge nonce, the per-session P-256 public key, the service identity,
 //!   the policy version and the [`neo_wallets::signing::KeyRef`] via
-//!   [`AttestationEvidence::binding_digest`].
+//!   [`neo_wallets::signing::AttestationEvidence::binding_digest`].
 //! * `POST /v1/signer/sign` — authorized signing. Success responds `200` with
 //!   an authenticated [`neo_wallets::signing::RemoteSignResponse`]; a permanent
 //!   policy denial responds with a 4xx status carrying an authenticated

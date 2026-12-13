@@ -143,8 +143,8 @@ pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {
 /// historical behaviour and the default. A value of two or more coalesces runs
 /// of that length; anything above what the persistence layer accepts is clamped
 /// by [`clamp_empty_batch_size`] before it reaches a write-back.
-pub(super) fn import_empty_batch_size_from_env() -> usize {
-    neo_primitives::env::parse("NEO_IMPORT_EMPTY_BATCH_SIZE").unwrap_or(0)
+pub(super) fn import_empty_batch_size_from_env_or(default: usize) -> usize {
+    neo_primitives::env::parse("NEO_IMPORT_EMPTY_BATCH_SIZE").unwrap_or(default)
 }
 
 pub(super) fn import_flush_interval_from_env() -> u64 {

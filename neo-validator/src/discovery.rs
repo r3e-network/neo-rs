@@ -6,6 +6,7 @@ use neo_protocol::ProtocolSettings;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+/// Discovers and validates the [`ProtocolSettings`] and its source path for `config`.
 pub fn discover_protocol(config: &ValidatorConfig) -> Result<(ProtocolSettings, PathBuf)> {
     let expected_magic = config
         .network

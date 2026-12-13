@@ -34,8 +34,12 @@ where
         .unwrap_or(PolicyContract::DEFAULT_ATTRIBUTE_FEE as i64);
 
     match attribute {
-        TransactionAttribute::Conflicts(_) => transaction.signers().len() as i64 * base_fee,
-        TransactionAttribute::NotaryAssisted(attribute) => (attribute.nkeys as i64 + 1) * base_fee,
+        TransactionAttribute::Conflicts(_) => {
+            (transaction.signers().len() as i64).saturating_mul(base_fee)
+        }
+        TransactionAttribute::NotaryAssisted(attribute) => {
+            (i64::from(attribute.nkeys) + 1).saturating_mul(base_fee)
+        }
         _ => base_fee,
     }
 }

@@ -12,10 +12,9 @@
 use super::super::utility::{parse_number_or_string_token, parse_uint256_array_lossy, token_array};
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
-use serde::{Deserialize, Serialize};
 
 /// Raw memory pool information matching C# `RpcRawMemPool`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcRawMemPool {
     /// Current block height
     pub height: u32,
@@ -72,6 +71,12 @@ impl RpcRawMemPool {
     }
 }
 
+wire_serde!(
+    RpcRawMemPool,
+    RpcRawMemPool::to_json,
+    RpcRawMemPool::from_json
+);
+
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
@@ -123,5 +128,21 @@ mod tests {
         let parsed = RpcRawMemPool::from_json(&expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn serde_accepts_string_height_via_wire_codec() {
+        let hash = UInt256::zero();
+        let raw = format!(r#"{{"height":"42","verified":["{hash}"],"unverified":[]}}"#);
+        let parsed: RpcRawMemPool = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed.height, 42);
+        assert_eq!(parsed.verified, vec![hash]);
+        assert!(parsed.unverified.is_empty());
+
+        let roundtrip: RpcRawMemPool =
+            serde_json::from_str(&serde_json::to_string(&parsed).expect("serialize"))
+                .expect("roundtrip");
+        assert_eq!(roundtrip.height, 42);
+        assert_eq!(roundtrip.verified, vec![hash]);
     }
 }

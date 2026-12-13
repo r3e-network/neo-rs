@@ -90,6 +90,7 @@ enum Probe {
 /// cache.clear_no_dealloc();
 /// assert_eq!(cache.len(), 0);
 /// ```
+#[derive(Debug)]
 pub struct PooledHashMap<K, V>
 where
     K: Eq + Hash,

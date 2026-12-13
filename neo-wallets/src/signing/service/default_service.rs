@@ -9,6 +9,14 @@ pub struct DefaultSignerService {
     clock: Arc<dyn TimeSource>,
 }
 
+impl std::fmt::Debug for DefaultSignerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DefaultSignerService")
+            .field("providers", &self.providers)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DefaultSignerService {
     /// Creates a service using the current process time provider.
     pub fn new(
@@ -550,11 +558,24 @@ impl SignerService for DefaultSignerService {
 
         let authorized =
             Self::authorized_request(&request, request_digest, decision.policy_version.clone());
-        let sign_result = tokio::time::timeout(
-            self.remaining_timeout(&request)?,
-            provider.sign_authorized(&authorized),
-        )
-        .await;
+        let remaining_timeout = match self.remaining_timeout(&request) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                self.store.fail(&request.request_id, error.clone()).await?;
+                return Err(self
+                    .reject(
+                        &request,
+                        &context,
+                        digest,
+                        AuditOutcome::Failed,
+                        format!("{:?}", error.code),
+                        error,
+                    )
+                    .await);
+            }
+        };
+        let sign_result =
+            tokio::time::timeout(remaining_timeout, provider.sign_authorized(&authorized)).await;
         let provider_signature = match sign_result {
             Ok(Ok(signature)) => signature,
             Ok(Err(error)) => {

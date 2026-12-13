@@ -19,6 +19,7 @@ pub mod key_builder;
 pub mod manifest;
 pub mod max_length_attribute;
 pub mod method_token;
+/// Interop wrappers projecting Neo protocol types onto VM stack items.
 pub mod protocol_projection;
 pub mod storage_item;
 pub mod validator_attribute;

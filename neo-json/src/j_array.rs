@@ -168,17 +168,11 @@ impl FromIterator<JToken> for JArray {
 
 impl fmt::Display for JArray {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[")?;
-        for (index, item) in self.items.iter().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
-            }
-            match item {
-                Some(token) => write!(f, "{token}")?,
-                None => f.write_str("null")?,
-            }
-        }
-        f.write_str("]")
+        let mut buf = Vec::new();
+        crate::j_token::write_csharp_json_array(self, &mut buf, false, 0)
+            .map_err(|_| fmt::Error)?;
+        let text = String::from_utf8(buf).map_err(|_| fmt::Error)?;
+        f.write_str(&text)
     }
 }
 

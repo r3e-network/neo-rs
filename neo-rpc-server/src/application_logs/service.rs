@@ -5,16 +5,13 @@ use neo_primitives::TriggerType;
 use neo_primitives::UInt256;
 use neo_primitives::panic_message;
 use neo_protocol::execution::Block as ExecutionBlock;
-use neo_rpc_client::serialization::stack_item_json::{
-    stack_item_rpc_json, stack_items_rpc_json_per_item,
-};
+use neo_rpc_client::serialization::stack_item_json::stack_item_rpc_json;
 use neo_storage::persistence::{
     PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
 };
 use neo_system::NeoSystem;
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
 use neo_vm::NotifyEventArgs;
-use neo_vm::StackItem;
 use neo_vm::VmState as VMState;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -54,6 +51,15 @@ pub struct ApplicationLogsService {
     accepted: Mutex<AcceptedLogs>,
     /// The import-scoped persistence unit, when one is open.
     unit: Mutex<Option<OpenUnit>>,
+}
+
+impl std::fmt::Debug for ApplicationLogsService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplicationLogsService")
+            .field("settings", &self.settings)
+            .field("disabled", &self.disabled.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApplicationLogsService {
@@ -566,15 +572,15 @@ impl ApplicationLogsService {
         );
 
         let mut exception = include_exception.then(|| exec.exception.clone()).flatten();
-        let stack_items: &[StackItem] = &exec.stack;
-        match stack_items_rpc_json_per_item(stack_items, self.settings.max_stack_size) {
-            Ok(stack) => {
-                trigger.insert("stack".to_string(), Value::Array(stack));
-            }
-            Err(err) => {
-                exception = Some(err.to_string());
-            }
-        }
+        let stack = exec
+            .stack
+            .iter()
+            .map(|item| {
+                stack_item_rpc_json(item, Some(self.settings.max_stack_size))
+                    .unwrap_or_else(|err| Value::String(format!("error: {err}")))
+            })
+            .collect::<Vec<_>>();
+        trigger.insert("stack".to_string(), Value::Array(stack));
         if let Some(message) = exception.as_mut() {
             let normalized = csharp_fault_exception_message(message);
             if normalized != *message {
@@ -592,7 +598,7 @@ impl ApplicationLogsService {
         let notifications = exec
             .notifications
             .iter()
-            .map(notification_to_json)
+            .map(|event| notification_to_json(event, usize::from(u16::MAX) * 4))
             .collect::<Vec<_>>();
         trigger.insert("notifications".to_string(), Value::Array(notifications));
 

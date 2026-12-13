@@ -54,11 +54,12 @@ impl ContractManagement {
 
     /// Gets only the `update_counter` of a deployed contract record.
     ///
-    /// `ContractState` is serialized as `id: i32` followed by
-    /// `update_counter: u16` in little-endian order, so the counter occupies
-    /// bytes 4..6 of the stored value. Returning just that field lets callers
-    /// address a deserialized-record cache without paying for NEF checksum
-    /// verification and manifest parsing on every lookup.
+    /// Canonical Neo N3 records store `ContractState` via `BinarySerializer`
+    /// (`Struct[id, update_counter, hash, nef, manifest]`); legacy test
+    /// snapshots may also store raw `Serializable` bytes (`id: i32` +
+    /// `update_counter: u16` at bytes 4..6). Decodes `BinarySerializer` first
+    /// to avoid parsing NEF checksums or manifests, falling back to raw bytes
+    /// only when the payload is not a serialized stack `Struct`.
     pub fn get_contract_update_counter_from_snapshot(
         snapshot: &PersistenceDataCache,
         hash: &UInt160,
@@ -68,6 +69,15 @@ impl ContractManagement {
             return Ok(None);
         };
         let bytes = item.value_bytes();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
+            BinarySerializer::deserialize_stack_value(&bytes)
+            && let Some(counter) = fields.get(1)
+        {
+            return Ok(counter.to_bigint().and_then(|v| v.to_u16()));
+        }
         if bytes.len() < 6 {
             return Ok(None);
         }
@@ -154,14 +164,14 @@ impl ContractManagement {
 
     /// Checks if a contract has a specific method
     pub fn has_method(&self, hash: &UInt160, method: &str, parameter_count: i32) -> Result<bool> {
-        if parameter_count < -1 || parameter_count > u16::MAX as i32 {
-            return Err(Error::invalid_argument(
-                "Parameter count is out of range".to_string(),
-            ));
-        }
         let storage = self.storage.read();
 
         if let Some(contract) = storage.contracts.get(hash) {
+            if parameter_count < -1 || parameter_count > u16::MAX as i32 {
+                return Err(Error::invalid_argument(
+                    "Parameter count is out of range".to_string(),
+                ));
+            }
             let mut abi = contract.manifest.abi.clone();
             Ok(abi.get_method(method, parameter_count).is_some())
         } else {
@@ -169,8 +179,7 @@ impl ContractManagement {
         }
     }
 
-    /// Checks if a contract has a specific method using the provided snapshot cache,
-    /// falling back to the in-memory cache.
+    /// Checks if a contract has a specific method using the provided snapshot cache.
     pub fn has_method_from_snapshot(
         &self,
         snapshot: &PersistenceDataCache,
@@ -178,21 +187,16 @@ impl ContractManagement {
         method: &str,
         parameter_count: i32,
     ) -> Result<bool> {
+        let Some(contract) = Self::get_contract_from_snapshot(snapshot, hash)? else {
+            return Ok(false);
+        };
         if parameter_count < -1 || parameter_count > u16::MAX as i32 {
             return Err(Error::invalid_argument(
                 "Parameter count is out of range".to_string(),
             ));
         }
-        let contract = match Self::get_contract_from_snapshot(snapshot, hash)? {
-            Some(c) => Some(c),
-            None => self.storage.read().contracts.get(hash).cloned(),
-        };
-        if let Some(contract) = contract {
-            let mut abi = contract.manifest.abi.clone();
-            Ok(abi.get_method(method, parameter_count).is_some())
-        } else {
-            Ok(false)
-        }
+        let mut abi = contract.manifest.abi.clone();
+        Ok(abi.get_method(method, parameter_count).is_some())
     }
 
     /// Gets all contract hashes
@@ -290,7 +294,7 @@ impl ContractManagement {
     }
 
     /// Gets the minimum deployment fee from the provided snapshot cache,
-    /// falling back to the in-memory setting.
+    /// defaulting to `DEFAULT_MINIMUM_DEPLOYMENT_FEE` when uninitialized.
     pub fn get_minimum_deployment_fee_from_snapshot(
         &self,
         snapshot: &PersistenceDataCache,
@@ -302,7 +306,7 @@ impl ContractManagement {
                 return Ok(fee);
             }
         }
-        self.get_minimum_deployment_fee()
+        Ok(DEFAULT_MINIMUM_DEPLOYMENT_FEE)
     }
 
     /// Sets the minimum deployment fee (committee only)
@@ -324,15 +328,7 @@ impl ContractManagement {
             ));
         }
 
-        // Update storage
-        let min_fee_bytes = {
-            let mut storage = self.storage.write();
-
-            storage.minimum_deployment_fee = value;
-
-            Self::encode_storage_i64(storage.minimum_deployment_fee)
-        };
-
+        let min_fee_bytes = Self::encode_storage_i64(value);
         let context = engine.get_native_storage_context(&self.hash)?;
         engine.put_storage_item(
             &context,
@@ -346,6 +342,7 @@ impl ContractManagement {
 
 /// The parameterless `verify` method of a deployed contract, resolved for
 /// witness verification (the empty-verification-script path).
+#[derive(Debug)]
 pub struct ContractVerifyMethod {
     /// The deployed contract state.
     pub contract: ContractState,

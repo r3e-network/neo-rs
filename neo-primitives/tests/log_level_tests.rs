@@ -1,3 +1,5 @@
+//! Integration tests for `LogLevel` C# parity values.
+
 use neo_primitives::LogLevel;
 
 #[test]

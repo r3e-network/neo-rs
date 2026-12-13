@@ -15,7 +15,7 @@ use neo_vm::{NotifyEventArgs, StackItem, VmState};
 
 /// Result of executing a script in the application engine, matching the C#
 /// `Neo.SmartContract.ApplicationExecuted` notification.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ApplicationExecuted {
     /// The transaction that triggered the execution, if any.
     pub transaction: Option<Transaction>,

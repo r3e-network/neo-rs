@@ -153,17 +153,97 @@ fn static_slot_initialization_stays_on_canonical_engine() {
 }
 
 #[test]
-fn shared_caller_stack_never_truncates_initializer_arguments() {
-    assert_eq!(external_result_stack_limit(0, true), None);
-    assert_eq!(external_result_stack_limit(1, true), None);
-    assert_eq!(external_result_stack_limit(-1, true), None);
+fn external_vm_rvcount_mismatch_faults_instead_of_truncating() {
+    let script = vec![OpCode::PUSH1 as u8, OpCode::PUSH2 as u8, OpCode::RET as u8];
+    let mut engine = contract_engine(script.clone());
+    // Push a child context with rvcount = 1 while the script produces 2 stack items.
+    let rvcount_one_script = neo_vm::Script::new(script.clone(), false).expect("script");
+    engine
+        .vm_engine
+        .engine_mut()
+        .load_script(rvcount_one_script, 1, 0)
+        .expect("load rvcount 1");
+
+    let execution = ExternalVmExecution {
+        script,
+        initial_stack: Vec::new(),
+        initial_ip: 0,
+        result_stack_limit: None,
+        max_instructions: 1000,
+        instructions_executed: 0,
+    };
+
+    let mut host = ExternalVmHost::new(&mut engine, &execution);
+    let result = neo_vm::interpret_with_stack_and_syscalls(
+        &execution.script,
+        execution.initial_stack.clone(),
+        &mut host,
+    )
+    .expect("interpret");
+    assert_eq!(result.stack.len(), 2);
+    host.replace_canonical_stack(&result.stack)
+        .expect("replace canonical stack");
+    let vm_state = engine.apply_external_vm_result(result, 3);
+    assert_eq!(vm_state, VMState::FAULT);
 }
 
 #[test]
-fn independent_stack_retains_declared_return_limit() {
-    assert_eq!(external_result_stack_limit(0, false), Some(0));
-    assert_eq!(external_result_stack_limit(1, false), Some(1));
-    assert_eq!(external_result_stack_limit(-1, false), None);
+fn external_vm_host_interop_equals_uses_value_equals() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct ValuePoint(u64);
+    impl neo_vm::stack_item::InteropInterface for ValuePoint {
+        fn interface_type(&self) -> &'static str {
+            "ValuePoint"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn value_equals(&self, other: &dyn neo_vm::stack_item::InteropInterface) -> Option<bool> {
+            other.as_any().downcast_ref::<Self>().map(|rhs| self == rhs)
+        }
+    }
+
+    let script = vec![OpCode::EQUAL as u8, OpCode::RET as u8];
+    let mut engine = contract_engine(script.clone());
+    let execution = ExternalVmExecution {
+        script: script.clone(),
+        initial_stack: Vec::new(),
+        initial_ip: 0,
+        result_stack_limit: None,
+        max_instructions: 1000,
+        instructions_executed: 0,
+    };
+    let mut host = ExternalVmHost::new(&mut engine, &execution);
+
+    let a = Arc::new(ValuePoint(42)) as Arc<dyn neo_vm::stack_item::InteropInterface>;
+    let b = Arc::new(ValuePoint(42)) as Arc<dyn neo_vm::stack_item::InteropInterface>;
+    let c = Arc::new(ValuePoint(99)) as Arc<dyn neo_vm::stack_item::InteropInterface>;
+    let h_a = Arc::as_ptr(&a).cast::<()>() as usize as u64;
+    let h_b = Arc::as_ptr(&b).cast::<()>() as usize as u64;
+    let h_c = Arc::as_ptr(&c).cast::<()>() as usize as u64;
+    assert_ne!(h_a, h_b);
+    host.runtime_items
+        .insert(h_a, StackItem::InteropInterface(a));
+    host.runtime_items
+        .insert(h_b, StackItem::InteropInterface(b));
+    host.runtime_items
+        .insert(h_c, StackItem::InteropInterface(c));
+
+    let res = neo_vm::interpret_with_stack_and_syscalls(
+        &script,
+        vec![VmStackValue::Interop(h_a), VmStackValue::Interop(h_b)],
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(res.stack, vec![VmStackValue::Boolean(true)]);
+
+    let res_diff = neo_vm::interpret_with_stack_and_syscalls(
+        &script,
+        vec![VmStackValue::Interop(h_a), VmStackValue::Interop(h_c)],
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(res_diff.stack, vec![VmStackValue::Boolean(false)]);
 }
 
 /// The nesting bound the interpreter and the canonical engine share.
@@ -363,4 +443,300 @@ fn four_bridge_layers_carry_a_value_at_the_bound() {
         descend(MAX_EXTERNAL_VM_DEPTH);
         assert!(!external_vm_depth_exhausted());
     });
+}
+
+#[test]
+fn external_vm_treats_host_errors_as_fatal_and_skips_dynamic_pricing() {
+    let mut engine = contract_engine(vec![OpCode::RET as u8]);
+    engine.use_dynamic_pricing = true;
+    assert!(
+        engine.prepare_external_vm_execution().is_none(),
+        "HF_Huyao dynamic pricing must stay on canonical engine"
+    );
+
+    let mut burn_script = vec![
+        OpCode::TRY as u8,
+        9,
+        0,
+        OpCode::PUSHM1 as u8,
+        OpCode::SYSCALL as u8,
+    ];
+    burn_script.extend(neo_vm::interop_hash("System.Runtime.BurnGas").to_le_bytes());
+    burn_script.extend([
+        OpCode::ENDTRY as u8,
+        4,
+        OpCode::DROP as u8,
+        OpCode::PUSH1 as u8,
+        OpCode::ENDTRY as u8,
+        2,
+        OpCode::RET as u8,
+    ]);
+
+    let mut host_app = contract_engine(burn_script.clone());
+    let mut host = ExternalVmHost::new(
+        &mut host_app,
+        &ExternalVmExecution {
+            script: burn_script.clone(),
+            initial_stack: Vec::new(),
+            initial_ip: 0,
+            result_stack_limit: None,
+            max_instructions: 1000,
+            instructions_executed: 0,
+        },
+    );
+    assert!(host.host_errors_are_fatal());
+    assert!(
+        neo_vm::interpret_with_stack_and_syscalls(&burn_script, Vec::new(), &mut host).is_err(),
+        "BurnGas(-1) inside TRY must remain fatal under ExternalVmHost"
+    );
+}
+
+#[test]
+fn external_vm_stays_canonical_when_try_wraps_host_call_or_caller_try_stack() {
+    let mut try_syscall_script = vec![
+        OpCode::TRY as u8,
+        8,
+        0,
+        OpCode::PUSHM1 as u8,
+        OpCode::SYSCALL as u8,
+    ];
+    try_syscall_script.extend(neo_vm::interop_hash("System.Runtime.BurnGas").to_le_bytes());
+    assert!(
+        script_uses_application_engine_host(&try_syscall_script),
+        "TRY + SYSCALL must stay on canonical engine"
+    );
+
+    let try_callt_script = vec![
+        OpCode::TRY as u8,
+        6,
+        0,
+        OpCode::CALLT as u8,
+        0,
+        0,
+        OpCode::RET as u8,
+    ];
+    assert!(
+        script_uses_application_engine_host(&try_callt_script),
+        "TRY + CALLT must stay on canonical engine"
+    );
+
+    let caller_with_try = vec![
+        OpCode::TRY as u8,
+        5,
+        0,
+        OpCode::PUSH1 as u8,
+        OpCode::ENDTRY as u8,
+        2,
+        OpCode::RET as u8,
+    ];
+    let mut engine = contract_engine(caller_with_try);
+    // Enter the TRY block cleanly on the canonical engine (offset 3), then push a child context.
+    engine
+        .vm_engine
+        .engine_mut()
+        .execute_next()
+        .expect("execute TRY");
+    assert_eq!(
+        engine
+            .vm_engine
+            .engine()
+            .current_context()
+            .unwrap()
+            .try_stack_len(),
+        1
+    );
+    engine
+        .load_script(
+            vec![OpCode::PUSH1 as u8, OpCode::RET as u8],
+            CallFlags::ALL,
+            None,
+        )
+        .expect("push child frame");
+    // Even if NEO_RS_ENABLE_EXTERNAL_VM were enabled, an ancestor active TRY block must keep
+    // child execution on the canonical engine so thrown exceptions unwind cleanly.
+    assert!(
+        engine
+            .vm_engine
+            .engine()
+            .invocation_stack()
+            .iter()
+            .any(|ctx| ctx.try_stack_len() > 0)
+    );
+    assert!(engine.prepare_external_vm_execution().is_none());
+}
+
+#[test]
+fn external_vm_host_syncs_instructions_executed_across_nested_calls() {
+    let mut caller = contract_engine(vec![OpCode::RET as u8]);
+    // Push a child frame with 4 NOPs + RET so nested execution advances instructions_executed by 5.
+    let child_script = vec![
+        OpCode::NOP as u8,
+        OpCode::NOP as u8,
+        OpCode::NOP as u8,
+        OpCode::NOP as u8,
+        OpCode::RET as u8,
+    ];
+    let mut host = ExternalVmHost::new(
+        &mut caller,
+        &ExternalVmExecution {
+            script: vec![OpCode::RET as u8],
+            initial_stack: Vec::new(),
+            initial_ip: 0,
+            result_stack_limit: None,
+            max_instructions: 1000,
+            instructions_executed: 42,
+        },
+    );
+    host.engine
+        .load_script(child_script, CallFlags::ALL, None)
+        .expect("load child script");
+    host.execute_nested_to_depth(1)
+        .expect("nested execution succeeds");
+    assert_eq!(
+        host.instructions_executed, 47,
+        "instructions executed in nested canonical frame must sync back into ExternalVmHost"
+    );
+}
+
+#[test]
+fn prepare_external_vm_execution_rejects_calla_pusha_compound_host_calls_and_stack_aliases() {
+    // 1. CALLA always stays on the canonical engine.
+    let calla = contract_engine(vec![OpCode::CALLA as u8, OpCode::RET as u8]);
+    assert!(calla.prepare_external_vm_execution().is_none());
+
+    // 2. PUSHA paired with any SYSCALL stays on the canonical engine.
+    let mut pusha_sys = vec![OpCode::PUSHA as u8, 0, 0, 0, 0];
+    let mut sb = neo_vm::ScriptBuilder::new();
+    sb.emit_syscall("System.Runtime.GetNetwork")
+        .expect("syscall");
+    sb.emit_opcode(OpCode::RET);
+    pusha_sys.extend_from_slice(&sb.to_array());
+    assert!(
+        contract_engine(pusha_sys)
+            .prepare_external_vm_execution()
+            .is_none()
+    );
+
+    // 3. Non-runtime SYSCALL paired with a compound opcode stays on the canonical engine.
+    let mut sb2 = neo_vm::ScriptBuilder::new();
+    sb2.emit_opcode(OpCode::NEWARRAY0);
+    sb2.emit_syscall("System.Storage.GetContext")
+        .expect("syscall");
+    sb2.emit_opcode(OpCode::RET);
+    assert!(
+        contract_engine(sb2.to_array())
+            .prepare_external_vm_execution()
+            .is_none()
+    );
+
+    // 4. Initial stack containing a Pointer stays on the canonical engine.
+    let mut ptr_engine = contract_engine(vec![OpCode::RET as u8]);
+    let ptr_script = ptr_engine
+        .vm_engine
+        .engine()
+        .current_context()
+        .unwrap()
+        .script_arc();
+    ptr_engine
+        .push(StackItem::from_pointer(ptr_script, 0))
+        .expect("push ptr");
+    assert!(ptr_engine.prepare_external_vm_execution().is_none());
+
+    // 5. Initial stack containing aliased compound items stays on the canonical engine.
+    let mut alias_engine = contract_engine(vec![OpCode::RET as u8]);
+    let arr = StackItem::from_array(vec![StackItem::from_int(1)]);
+    alias_engine.push(arr.clone()).expect("push 1");
+    alias_engine.push(arr).expect("push 2");
+    assert!(alias_engine.prepare_external_vm_execution().is_none());
+
+    // 6. Initial stack containing a mutable compound when script has any SYSCALL/CALLT stays canonical.
+    let mut mutable_host = contract_engine(sb.to_array());
+    mutable_host
+        .push(StackItem::from_buffer(vec![1, 2, 3]))
+        .expect("push buffer");
+    assert!(mutable_host.prepare_external_vm_execution().is_none());
+}
+
+#[test]
+fn runtime_load_script_requires_strict_script_validation() {
+    let mut engine = contract_engine(vec![OpCode::RET as u8]);
+    // 1. Unreachable out-of-bounds JMP target must fail strict Script validation.
+    assert!(
+        engine
+            .runtime_load_script(
+                vec![OpCode::RET as u8, OpCode::JMP as u8, 100],
+                CallFlags::READ_ONLY,
+                Vec::new(),
+            )
+            .is_err()
+    );
+    // 2. Unreachable invalid CONVERT type (Any = 0x00) must fail strict Script validation.
+    assert!(
+        engine
+            .runtime_load_script(
+                vec![
+                    OpCode::PUSH1 as u8,
+                    OpCode::JMPIF as u8,
+                    4,
+                    OpCode::CONVERT as u8,
+                    0x00,
+                    OpCode::RET as u8,
+                ],
+                CallFlags::READ_ONLY,
+                Vec::new(),
+            )
+            .is_err()
+    );
+    // 3. Valid script passes strict Script validation and loads cleanly.
+    assert!(
+        engine
+            .runtime_load_script(
+                vec![OpCode::PUSH1 as u8, OpCode::RET as u8],
+                CallFlags::READ_ONLY,
+                Vec::new(),
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn external_vm_host_captures_whitelisted_fee_state_on_instruction_and_syscall() {
+    let script = vec![OpCode::PUSH1 as u8, OpCode::RET as u8];
+    let mut engine = contract_engine(script.clone());
+    let state_arc = engine
+        .vm_engine
+        .engine()
+        .current_context()
+        .expect("current context")
+        .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+
+    // 1. Entering a whitelisted context while `engine.whitelisted` is stale false must charge 0 GAS.
+    state_arc.lock().whitelisted = true;
+    engine.invalidate_fee_whitelist();
+    let execution = ExternalVmExecution {
+        script,
+        initial_stack: Vec::new(),
+        initial_ip: 0,
+        result_stack_limit: None,
+        max_instructions: 1000,
+        instructions_executed: 0,
+    };
+    let mut host = ExternalVmHost::new(&mut engine, &execution);
+    host.on_instruction(OpCode::PUSH1 as u8)
+        .expect("whitelisted instruction succeeds");
+    assert_eq!(
+        host.engine.fee_consumed(),
+        0,
+        "whitelisted frame must not pay opcode fee even after stale unwhitelisted state"
+    );
+
+    // 2. Leaving whitelist back to a non-whitelisted context must charge syscall fee on stale true.
+    state_arc.lock().whitelisted = false;
+    host.engine.invalidate_fee_whitelist();
+    host.charge_syscall_fee(neo_vm::interop_hash("System.Runtime.GetNetwork"))
+        .expect("syscall fee succeeds");
+    assert!(
+        host.engine.fee_consumed() > 0,
+        "non-whitelisted frame must pay syscall fee instead of leaking whitelisted=true"
+    );
 }

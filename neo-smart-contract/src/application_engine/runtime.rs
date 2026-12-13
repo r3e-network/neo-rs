@@ -66,7 +66,10 @@ impl ApplicationEngine {
             .ok_or_else(|| "No current execution context".to_string())?;
         let state_call_flags = self.get_current_call_flags().map_err(|e| e.to_string())?;
         let effective_flags = call_flags & state_call_flags & CallFlags::READ_ONLY;
-        self.load_script_with_state(script, -1, 0, move |state| {
+        // C# Neo N3 validates dynamically loaded scripts in strict mode (`new Script(script, true)`).
+        let parsed_script =
+            neo_vm::Script::new(script, true).map_err(|e| format!("Invalid script: {e}"))?;
+        self.load_parsed_script_with_state(parsed_script, -1, 0, move |state| {
             state.calling_context = Some(calling_context);
             state.call_flags = effective_flags;
             state.is_dynamic_call = true;
@@ -192,11 +195,9 @@ impl ApplicationEngine {
         let message = StdString::from_utf8(message_bytes).map_err(|_| {
             "Failed to convert byte array to string: Invalid UTF-8 sequence".to_string()
         })?;
-        let container = self
-            .script_container()
-            .ok_or_else(|| "No script container".to_string())?;
+        let container = self.script_container().cloned();
         let script_hash = self.current_script_hash().unwrap_or_else(UInt160::zero);
-        let event = LogEventArgs::new(Arc::clone(container), script_hash, message);
+        let event = LogEventArgs::new_with_optional_container(container, script_hash, message);
         self.emit_log_event(event);
         Ok(())
     }
@@ -234,7 +235,6 @@ impl ApplicationEngine {
             }
         }
         self.ensure_notification_size(&state)?;
-        self.reserve_notification_slot()?;
         let script_hash = self.current_script_hash().unwrap_or_else(UInt160::zero);
         self.send_notification(script_hash, event_name, state)
     }
@@ -271,9 +271,6 @@ impl ApplicationEngine {
         }
         validate_event_parameters(&state, &parameters)?;
         self.ensure_notification_size(&state)?;
-        self.reserve_notification_slot()?;
-        // Basilisk: notification state normalizes Buffer to ByteString (C# parity).
-        let state = coerce_notify_state_basilisk(state);
         let count = self.send_notification_counted(script_hash, event_name, state)?;
         // C# v3.11.2: Huyao prices every item visited while copying the
         // arguments, on top of the syscall's `[InteropPrice]` base.
@@ -323,22 +320,29 @@ impl ApplicationEngine {
     }
     /// Gets the signers of the current transaction (matches C# GetCurrentSigners).
     pub fn runtime_current_signers(&mut self) -> Result<(), String> {
-        let Some(container) = self.get_script_container() else {
-            return self.push_null();
-        };
-        let Some(tx) = container.as_ref().as_any().downcast_ref::<Transaction>() else {
-            return self.push_null();
-        };
         // C# v3.11.2 `RuntimeCurrentSigners`: the reference count is captured
-        // before the signers are converted and pushed, and Huyao prices every
-        // reference created in between.
+        // before conversion and push, and Huyao prices every reference created
+        // (including the single Null pushed when there is no Transaction container).
         let refs_before = self.vm_reference_count();
-        let items = tx
-            .signers()
-            .iter()
-            .map(|s| signer_to_stack_item(s).map_err(|e| e.to_string()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.push_array(items)?;
+        let tx_signers = self.get_script_container().and_then(|container| {
+            container
+                .as_ref()
+                .as_any()
+                .downcast_ref::<Transaction>()
+                .map(|tx| tx.signers().to_vec())
+        });
+        match tx_signers {
+            Some(signers) => {
+                let items = signers
+                    .iter()
+                    .map(|s| signer_to_stack_item(s).map_err(|e| e.to_string()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                self.push_array(items)?;
+            }
+            None => {
+                self.push_null()?;
+            }
+        }
         if self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let refs_delta = self.vm_reference_count() - refs_before;
             if refs_delta > 0 {
@@ -399,9 +403,9 @@ fn runtime_load_script_handler(
     _engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     let result = (|| {
-        let args = app.pop_array()?;
-        let call_flags_value = app.pop_integer()?;
         let script = app.pop_bytes()?;
+        let call_flags_value = app.pop_integer()?;
+        let args = app.pop_array()?;
         if call_flags_value < 0 || call_flags_value > u8::MAX as i64 {
             return Err("Invalid call flags value".to_string());
         }
@@ -517,9 +521,10 @@ pub(crate) fn register_runtime_interops(
         CallFlags::NONE,
         runtime_platform_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Runtime.GetTrigger",
         1 << 3,
+        op_code_prices_v1::GET_TRIGGER_PRICE,
         CallFlags::NONE,
         runtime_get_trigger_handler,
     )?;
@@ -558,21 +563,24 @@ pub(crate) fn register_runtime_interops(
         CallFlags::ALLOW_CALL,
         runtime_load_script_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Runtime.GetExecutingScriptHash",
         1 << 4,
+        op_code_prices_v1::CURRENT_SCRIPT_HASH_PRICE,
         CallFlags::NONE,
         runtime_get_executing_script_hash_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Runtime.GetCallingScriptHash",
         1 << 4,
+        op_code_prices_v1::CALLING_SCRIPT_HASH_PRICE,
         CallFlags::NONE,
         runtime_get_calling_script_hash_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Runtime.GetEntryScriptHash",
         1 << 4,
+        op_code_prices_v1::ENTRY_SCRIPT_HASH_PRICE,
         CallFlags::NONE,
         runtime_get_entry_script_hash_handler,
     )?;
@@ -597,9 +605,10 @@ pub(crate) fn register_runtime_interops(
         CallFlags::NONE,
         runtime_get_random_handler,
     )?;
-    engine.register_host_service(
+    engine.register_host_service_huyao(
         "System.Runtime.GasLeft",
         1 << 4,
+        op_code_prices_v1::GAS_LEFT_PRICE,
         CallFlags::NONE,
         runtime_gas_left_handler,
     )?;
@@ -657,6 +666,9 @@ fn validate_event_parameters(
 fn matches_parameter_type(item: &StackItem, expected: ContractParameterType) -> bool {
     use ContractParameterType::*;
     let item_type = item.stack_item_type();
+    if matches!(item_type, StackItemType::Pointer) {
+        return false;
+    }
     match expected {
         Any => true,
         Boolean => matches!(item_type, StackItemType::Boolean),
@@ -666,9 +678,7 @@ fn matches_parameter_type(item: &StackItem, expected: ContractParameterType) -> 
                 || matches!(item_type, StackItemType::ByteString | StackItemType::Buffer)
         }
         String => {
-            if matches!(item_type, StackItemType::Any) {
-                true
-            } else if matches!(item_type, StackItemType::ByteString | StackItemType::Buffer) {
+            if matches!(item_type, StackItemType::ByteString | StackItemType::Buffer) {
                 match item.as_bytes() {
                     Ok(bytes) => StdString::from_utf8(bytes).is_ok(),
                     Err(_) => false,
@@ -715,29 +725,5 @@ fn matches_parameter_type(item: &StackItem, expected: ContractParameterType) -> 
             StackItemType::Any | StackItemType::InteropInterface
         ),
         _ => false,
-    }
-}
-/// Basilisk notify-state normalization: coerces `Buffer` stack items to
-/// `ByteString` (recursing through arrays and structs), matching C# Neo's
-/// post-`HF_Basilisk` `System.Runtime.Notify` behavior.
-fn coerce_notify_state_basilisk(items: Vec<StackItem>) -> Vec<StackItem> {
-    items.into_iter().map(coerce_item_basilisk).collect()
-}
-fn coerce_item_basilisk(item: StackItem) -> StackItem {
-    match item {
-        StackItem::Buffer(b) => StackItem::ByteString(b.data()),
-        StackItem::Array(a) => StackItem::from_array(
-            a.items()
-                .into_iter()
-                .map(coerce_item_basilisk)
-                .collect::<Vec<StackItem>>(),
-        ),
-        StackItem::Struct(s) => StackItem::from_struct(
-            s.items()
-                .into_iter()
-                .map(coerce_item_basilisk)
-                .collect::<Vec<StackItem>>(),
-        ),
-        other => other,
     }
 }

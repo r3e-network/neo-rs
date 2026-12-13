@@ -355,3 +355,17 @@ fn result_fingerprint_is_stable_and_execution_sensitive() {
         preflight_observation(&other_outcome)["result_fingerprint"]
     );
 }
+
+#[test]
+fn unsigned_serialized_transaction_executes_in_sandbox() {
+    let full = transaction_bytes(&[OpCode::PUSHINT8.byte(), 0x2A, OpCode::RET.byte()]);
+    // Strip the trailing serialized witness array ([0x01, 0x00, 0x00] for 1 empty witness).
+    let unsigned = full[..full.len() - 3].to_vec();
+    assert!(Transaction::from_bytes(&unsigned).is_err());
+    assert!(Transaction::from_unsigned_bytes(&unsigned).is_ok());
+
+    let request = preflight_request(unsigned, job().budget);
+    let outcome = execute_request(&request).unwrap();
+    assert_eq!(outcome.status, ProbeOutcomeStatus::Succeeded);
+    assert_eq!(preflight_observation(&outcome)["vm_state"], "HALT");
+}

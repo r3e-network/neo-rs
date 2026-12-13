@@ -1,7 +1,8 @@
 //! The jump table that heights below `HF_Huyao` run (C# `NotHuyaoJumpTable`).
 //!
-//! Two behaviours are restored on top of the default table: the pre
-//! neo-vm-PR-606 `SETITEM` and the pre-PR-575 `ROLL`. The `ROLL` special case
+//! Pre-Huyao behaviours are restored on top of the default table: the pre
+//! neo-vm-PR-606 `SETITEM`, pre-PR-575 `ROLL`, and pointer reference-identity
+//! semantics for `CALLA`, `EQUAL`, and `NOTEQUAL`. The `ROLL` special case
 //! is consensus-visible: popping the single zero off a one-item stack faults
 //! under the v3.11.2 in-place `Roll` but halts under the old behaviour.
 
@@ -27,13 +28,13 @@ fn ops(opcodes: &[OpCode]) -> Vec<u8> {
     opcodes.iter().map(|opcode| opcode.byte()).collect()
 }
 
-/// Only `SETITEM` and `ROLL` differ between the default and the pre-Huyao
-/// tables; every other handler stays shared (C# composes the table from the
-/// default one and overrides exactly those two opcodes). Handler identity is
-/// compared as addresses, mirroring the in-crate jump-table tests, since raw
-/// function pointers do not implement meaningful equality.
+/// Only `SETITEM`, `ROLL`, `CALLA`, `EQUAL`, and `NOTEQUAL` differ between the
+/// default and pre-Huyao tables; every other handler stays shared (C# composes
+/// the table from the default one and overrides those five opcodes). Handler
+/// identity is compared as addresses, mirroring the in-crate jump-table tests,
+/// since raw function pointers do not implement meaningful equality.
 #[test]
-fn not_huyao_table_only_overrides_setitem_and_roll() {
+fn not_huyao_table_only_overrides_pre_huyao_opcodes() {
     let default_table = JumpTable::default();
     let not_huyao = JumpTable::not_huyao();
     for opcode in OpCode::ALL {
@@ -46,10 +47,12 @@ fn not_huyao_table_only_overrides_setitem_and_roll() {
             .map(|handler| handler as *const () as usize)
             .unwrap_or(0);
         match opcode {
-            OpCode::SETITEM | OpCode::ROLL => assert_ne!(
-                default_address, not_huyao_address,
-                "{opcode:?} must be overridden in the NotHuyao table"
-            ),
+            OpCode::SETITEM | OpCode::ROLL | OpCode::CALLA | OpCode::EQUAL | OpCode::NOTEQUAL => {
+                assert_ne!(
+                    default_address, not_huyao_address,
+                    "{opcode:?} must be overridden in the NotHuyao table"
+                )
+            }
             _ => assert_eq!(
                 default_address, not_huyao_address,
                 "{opcode:?} must not change"
@@ -260,4 +263,29 @@ fn setitem_out_of_range_is_catchable_below_huyao() {
         VmState::FAULT,
         "uncaught, the throw faults the engine"
     );
+}
+
+/// Pre-HF_Huyao `SetItem_Before606` casts `BigInteger` via `(byte)`, throwing
+/// `OverflowException` on `-128..=-1`, whereas post-HF_Huyao (PR #606) stores
+/// two's-complement bytes `0x80..=0xFF`.
+#[test]
+fn setitem_negative_byte_on_buffer_faults_below_huyao_and_halts_after() {
+    let script = ops(&[
+        OpCode::PUSH1,
+        OpCode::NEWBUFFER,
+        OpCode::DUP,
+        OpCode::PUSH0,
+        OpCode::PUSHM1,
+        OpCode::SETITEM,
+        OpCode::PUSH0,
+        OpCode::PICKITEM,
+        OpCode::RET,
+    ]);
+
+    let (before_state, _) = run(script.clone(), JumpTable::not_huyao());
+    assert_eq!(before_state, VmState::FAULT);
+
+    let (after_state, after_top) = run(script, JumpTable::default());
+    assert_eq!(after_state, VmState::HALT);
+    assert_eq!(after_top, Some(StackItem::from_int(255)));
 }

@@ -112,6 +112,16 @@ impl StorageItem {
         }
     }
 
+    /// Consumes the item and returns the raw value bytes without cloning when
+    /// this item owns the sole `Arc` handle.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        if !self.value.is_empty() || self.cache.is_none() {
+            return Arc::try_unwrap(self.value).unwrap_or_else(|arc| (*arc).clone());
+        }
+        self.cache.as_ref().unwrap().to_bytes()
+    }
+
     /// Sets the stored value and clears the cache.
     pub fn set_value(&mut self, value: Vec<u8>) {
         self.value = Arc::new(value);

@@ -2,7 +2,7 @@ use neo_system::{ExecutionProfileSnapshot, FastPathStatsSnapshot};
 
 /// Direct-dispatch outcome buckets. Exactly two values, so the label is bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastPathOutcome {
+pub(super) enum FastPathOutcome {
     /// Direct dispatch completed successfully.
     Halt,
     /// Direct dispatch ended in a canonical `FAULT`.
@@ -11,10 +11,10 @@ pub enum FastPathOutcome {
 
 impl FastPathOutcome {
     /// Every exported outcome, in exposition order.
-    pub const ALL: [Self; 2] = [Self::Halt, Self::Fault];
+    pub(super) const ALL: [Self; 2] = [Self::Halt, Self::Fault];
 
     /// Label value for `neo_fast_path_direct_outcomes_total`.
-    pub const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Halt => "halt",
             Self::Fault => "fault",
@@ -27,7 +27,7 @@ impl FastPathOutcome {
 /// The gate set is fixed by `DirectTransferDeclineReason`, so the `reason`
 /// label is bounded by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FastPathDeclineReason {
+pub(super) enum FastPathDeclineReason {
     /// The engine or invocation state cannot host a direct dispatch.
     EngineState,
     /// The target is not an active NeoToken/GasToken native contract.
@@ -41,11 +41,11 @@ pub enum FastPathDeclineReason {
 }
 
 /// Number of exported decline reasons. Bounded by construction.
-pub const FAST_PATH_DECLINE_REASON_COUNT: usize = 5;
+pub(super) const FAST_PATH_DECLINE_REASON_COUNT: usize = 5;
 
 impl FastPathDeclineReason {
     /// Every exported reason, in exposition order.
-    pub const ALL: [Self; FAST_PATH_DECLINE_REASON_COUNT] = [
+    pub(super) const ALL: [Self; FAST_PATH_DECLINE_REASON_COUNT] = [
         Self::EngineState,
         Self::NativeUnavailable,
         Self::ParticipantKind,
@@ -54,7 +54,7 @@ impl FastPathDeclineReason {
     ];
 
     /// Label value for `neo_fast_path_eligibility_decline_reasons_total`.
-    pub const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::EngineState => "engine_state",
             Self::NativeUnavailable => "native_unavailable",
@@ -65,7 +65,7 @@ impl FastPathDeclineReason {
     }
 
     /// Reads this reason's accumulated decline count.
-    pub fn count(self, fast_path: &FastPathStatsSnapshot) -> u64 {
+    pub(super) fn count(self, fast_path: &FastPathStatsSnapshot) -> u64 {
         match self {
             Self::EngineState => fast_path.decline_engine_state,
             Self::NativeUnavailable => fast_path.decline_native_unavailable,
@@ -78,7 +78,7 @@ impl FastPathDeclineReason {
 
 /// Read-cache inserts rejected by the admission checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RejectedInsert {
+pub(super) enum RejectedInsert {
     /// The entry alone exceeded the per-entry share of the byte budget.
     Oversized,
     /// The byte budget stayed exhausted after eviction.
@@ -87,10 +87,10 @@ pub enum RejectedInsert {
 
 impl RejectedInsert {
     /// Every exported rejection reason, in exposition order.
-    pub const ALL: [Self; 2] = [Self::Oversized, Self::Budget];
+    pub(super) const ALL: [Self; 2] = [Self::Oversized, Self::Budget];
 
     /// Label value for `neo_storage_read_cache_rejected_total`.
-    pub const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Oversized => "oversized",
             Self::Budget => "budget",
@@ -104,7 +104,7 @@ impl RejectedInsert {
 /// by construction. These timings only accumulate while persistence profiling
 /// is enabled; `neo_execution_profiling_enabled` reports whether they are live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MptStage {
+pub(crate) enum MptStage {
     /// Whole-trie update.
     Update,
     /// Trie commit into the node store.
@@ -130,11 +130,11 @@ pub enum MptStage {
 }
 
 /// Number of exported MPT stages. Bounded by construction.
-pub const MPT_STAGE_COUNT: usize = 11;
+pub(super) const MPT_STAGE_COUNT: usize = 11;
 
 impl MptStage {
     /// Every exported stage, in exposition order.
-    pub const ALL: [Self; MPT_STAGE_COUNT] = [
+    pub(crate) const ALL: [Self; MPT_STAGE_COUNT] = [
         Self::Update,
         Self::Commit,
         Self::RootHash,
@@ -149,7 +149,7 @@ impl MptStage {
     ];
 
     /// Label value for `neo_mpt_stage_seconds_total`.
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Update => "update",
             Self::Commit => "commit",
@@ -182,7 +182,7 @@ impl MptStage {
     }
 
     /// Reads this stage's accumulated wall-clock time.
-    pub fn seconds(self, profile: &ExecutionProfileSnapshot) -> f64 {
+    pub(crate) fn seconds(self, profile: &ExecutionProfileSnapshot) -> f64 {
         match self {
             Self::Update => profile.mpt_update.as_secs_f64(),
             Self::Commit => profile.mpt_commit.as_secs_f64(),
@@ -205,7 +205,7 @@ impl MptStage {
 /// `phase` label is bounded by construction. Per-contract hook timings have no
 /// production data source and are deliberately not exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeHookPhase {
+pub(crate) enum NativeHookPhase {
     /// `OnPersist` dispatch for the block.
     OnPersist,
     /// `PostPersist` dispatch for the block.
@@ -213,14 +213,14 @@ pub enum NativeHookPhase {
 }
 
 /// Number of exported native hook phases. Bounded by construction.
-pub const NATIVE_HOOK_PHASE_COUNT: usize = 2;
+pub(super) const NATIVE_HOOK_PHASE_COUNT: usize = 2;
 
 impl NativeHookPhase {
     /// Every exported phase, in exposition order.
-    pub const ALL: [Self; NATIVE_HOOK_PHASE_COUNT] = [Self::OnPersist, Self::PostPersist];
+    pub(crate) const ALL: [Self; NATIVE_HOOK_PHASE_COUNT] = [Self::OnPersist, Self::PostPersist];
 
     /// Label value for `neo_native_hook_seconds_total`.
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::OnPersist => "on_persist",
             Self::PostPersist => "post_persist",

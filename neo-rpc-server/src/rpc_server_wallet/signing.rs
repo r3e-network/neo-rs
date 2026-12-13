@@ -44,41 +44,7 @@ impl RpcServerWallet {
                 rpc_relay::map_relay_result(relay_result)?;
                 Ok(tx.to_json(server.system().settings()))
             }
-            Err(err) => {
-                // Preverify failure: surface unsigned context
-                let mut authorizer = Self::authorizer_for(
-                    server,
-                    tx.clone(),
-                    server.system().store_cache().data_cache(),
-                );
-                for signer in tx.signers() {
-                    let Some(account) = wallet.get_account(&signer.account) else {
-                        continue;
-                    };
-                    let Some(contract) = account.contract() else {
-                        continue;
-                    };
-                    // The lookup above already matched a transaction signer, so
-                    // this can only reject a wallet whose contract hash drifted
-                    // from its account hash; the context then omits the item.
-                    if let Err(error) = authorizer.register_contract(contract) {
-                        tracing::debug!(
-                            %error,
-                            "wallet context skipped a contract that is not a signer"
-                        );
-                    }
-                }
-                let mut json = authorization_json(
-                    &authorizer,
-                    server.system().settings().network,
-                    Some(TRANSACTION_TYPE_NAME),
-                );
-                // Attach reason
-                if let Some(obj) = json.as_object_mut() {
-                    obj.insert("preverifyFail".to_string(), Value::String(err.to_string()));
-                }
-                Ok(json)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -251,7 +217,53 @@ impl RpcServerWallet {
                 .authorizer
                 .register_contract(&contract)
                 .map_err(Self::authorization_failure)?;
-            if account.is_locked() || !account.has_key() {
+            if account.is_locked() {
+                continue;
+            }
+            if let Some((mut m, points)) =
+                ContractHelper::parse_multi_sig_contract(&contract.script)
+            {
+                let canonical_data = prepared
+                    .authorizer
+                    .signer_request(&signer_account)
+                    .map_err(Self::authorization_failure)?
+                    .sign_data;
+                for point_bytes in points {
+                    let redeem = ContractHelper::signature_redeem_script(&point_bytes);
+                    let key_account_hash = UInt160::from_script(&redeem);
+                    let Some(key_account) = wallet.get_account(&key_account_hash) else {
+                        continue;
+                    };
+                    if !key_account.has_key() || key_account.is_locked() {
+                        continue;
+                    }
+                    let signature = Self::produce_signature(
+                        server,
+                        wallet,
+                        prepared.transaction(),
+                        key_account_hash,
+                        &canonical_data,
+                    )?;
+                    prepared
+                        .authorizer
+                        .add_signature(
+                            &signer_account,
+                            AccountSignature::new(point_bytes, signature),
+                        )
+                        .map_err(Self::authorization_failure)?;
+                    m = m.saturating_sub(1);
+                    if m == 0
+                        || prepared
+                            .authorizer
+                            .entry(&signer_account)
+                            .is_some_and(ContractSignatureContext::is_complete)
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !account.has_key() {
                 continue;
             }
 
@@ -262,34 +274,13 @@ impl RpcServerWallet {
                 .signer_request(&signer_account)
                 .map_err(Self::authorization_failure)?
                 .sign_data;
-            let signature = if let Some(runtime) = server.signer_runtime() {
-                Self::sign_transaction_with_service(
-                    server,
-                    runtime,
-                    prepared.transaction(),
-                    signer_account,
-                    canonical_data,
-                )?
-            } else {
-                #[cfg(not(test))]
-                {
-                    return Err(internal_error(
-                        "RPC wallet signing requires the unified signer service".to_string(),
-                    ));
-                }
-                #[cfg(test)]
-                {
-                    let wallet_clone = Arc::clone(wallet);
-                    Self::await_wallet_future(async move {
-                        wallet_clone.sign(&canonical_data, &signer_account)
-                    })?
-                }
-            };
-            if signature.len() != 64 {
-                return Err(internal_error(
-                    "Invalid signature length from signer service".to_string(),
-                ));
-            }
+            let signature = Self::produce_signature(
+                server,
+                wallet,
+                prepared.transaction(),
+                signer_account,
+                &canonical_data,
+            )?;
             // Standard accounts sign with the key embedded in their verification
             // script, so a remote signer needs no local key material. Multi-sig
             // accounts must use their own key, which selects the witness slot.
@@ -329,6 +320,46 @@ impl RpcServerWallet {
             ));
         }
         Ok(WalletAuthorization::Signed(prepared.complete(witnesses)?))
+    }
+
+    fn produce_signature(
+        server: &RpcServer,
+        wallet: &Arc<dyn CoreWallet>,
+        tx: &Transaction,
+        signer_account: UInt160,
+        canonical_data: &[u8],
+    ) -> Result<Vec<u8>, RpcException> {
+        let signature = if let Some(runtime) = server.signer_runtime() {
+            Self::sign_transaction_with_service(
+                server,
+                runtime,
+                tx,
+                signer_account,
+                canonical_data.to_vec(),
+            )?
+        } else {
+            #[cfg(not(test))]
+            {
+                let _ = (wallet, canonical_data);
+                return Err(internal_error(
+                    "RPC wallet signing requires the unified signer service".to_string(),
+                ));
+            }
+            #[cfg(test)]
+            {
+                let wallet_clone = Arc::clone(wallet);
+                let data_vec = canonical_data.to_vec();
+                Self::await_wallet_future(
+                    async move { wallet_clone.sign(&data_vec, &signer_account) },
+                )?
+            }
+        };
+        if signature.len() != 64 {
+            return Err(internal_error(
+                "Invalid signature length from signer service".to_string(),
+            ));
+        }
+        Ok(signature)
     }
 
     fn sign_transaction_with_service(

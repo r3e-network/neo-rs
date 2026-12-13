@@ -6,7 +6,7 @@ use neo_system::NeoSystem;
 
 /// A block with no transactions and no witness, identified by its header
 /// fields only.
-pub fn empty_block(index: u32, prev_hash: UInt256, timestamp: u64) -> Block {
+pub(crate) fn empty_block(index: u32, prev_hash: UInt256, timestamp: u64) -> Block {
     let mut block = Block::new();
     block.header.set_index(index);
     block.header.set_prev_hash(prev_hash);
@@ -17,7 +17,7 @@ pub fn empty_block(index: u32, prev_hash: UInt256, timestamp: u64) -> Block {
 }
 
 /// The multi-thread tokio runtime every persistence benchmark enters.
-pub fn bench_runtime() -> tokio::runtime::Runtime {
+pub(crate) fn bench_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -26,7 +26,7 @@ pub fn bench_runtime() -> tokio::runtime::Runtime {
 
 /// The chain state every persistence benchmark starts from: the current ledger
 /// height, the genesis hash it extends, and the shared base timestamp.
-pub fn bench_chain_state(system: &NeoSystem) -> (u32, UInt256, u64) {
+pub(crate) fn bench_chain_state(system: &NeoSystem) -> (u32, UInt256, u64) {
     let genesis = system.genesis_block().as_ref().clone();
     (
         system.context().ledger().current_height(),

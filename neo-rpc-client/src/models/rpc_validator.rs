@@ -12,10 +12,9 @@
 use super::super::utility::parse_number_or_string_token;
 use neo_json::{JObject, JToken};
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 /// Validator information matching C# `RpcValidator`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcValidator {
     /// Validator's public key
     pub public_key: String,
@@ -27,7 +26,6 @@ pub struct RpcValidator {
     ///
     /// Older nodes omit the field; absent means `false`, so it is only
     /// rendered when set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub active: bool,
 }
 
@@ -73,6 +71,8 @@ impl RpcValidator {
         })
     }
 }
+
+wire_serde!(RpcValidator, RpcValidator::to_json, RpcValidator::from_json);
 
 #[cfg(test)]
 mod tests {

@@ -63,7 +63,7 @@ fn neofs_json_session_token_matches_csharp_format() {
  \"sessionKey\": \"{session_b64}\", \
  \"object\": {{ \"verb\": \"GET\", \"address\": {{ \"containerID\": {{ \"value\": \"{container_b64}\" }}, \
  \"objectID\": {{ \"value\": \"{object_b64}\" }} }} }} }}, \
- \"signature\": {{ \"key\": \"{key_b64}\", \"signature\": \"{sign_b64}\", \"scheme\": \"ECDSA_SHA512\" }} }}"
+ \"signature\": {{ \"key\": \"{key_b64}\", \"signature\": \"{sign_b64}\" }} }}"
     );
     assert_eq!(json, expected);
 }

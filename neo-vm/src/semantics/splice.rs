@@ -6,18 +6,28 @@ use crate::{
     MAX_ITEM_SIZE, StackValue, concat_splice_values, slice_splice_value, stack_value_span_bytes,
 };
 
-/// Concatenates two byte-oriented stack values.
-pub fn cat_values(left: &StackValue, right: &StackValue) -> Result<StackValue, String> {
-    let result = concat_splice_values(left, right)
+/// Concatenates two byte-oriented stack values, bounding total size before allocating.
+pub fn cat_values_with_limit(
+    left: &StackValue,
+    right: &StackValue,
+    max_item_size: usize,
+) -> Result<StackValue, String> {
+    let left_bytes = stack_value_span_bytes(left)
+        .ok_or_else(|| "CAT: operands must expose byte memory".to_string())?;
+    let right_bytes = stack_value_span_bytes(right)
         .ok_or_else(|| "CAT: operands must expose byte memory".to_string())?;
 
-    if let StackValue::Buffer(bytes) = &result
-        && bytes.len() > MAX_ITEM_SIZE
-    {
+    if left_bytes.len().saturating_add(right_bytes.len()) > max_item_size {
         return Err("CAT: result exceeds max item size".to_string());
     }
 
-    Ok(result)
+    concat_splice_values(left, right)
+        .ok_or_else(|| "CAT: operands must expose byte memory".to_string())
+}
+
+/// Concatenates two byte-oriented stack values.
+pub fn cat_values(left: &StackValue, right: &StackValue) -> Result<StackValue, String> {
+    cat_values_with_limit(left, right, MAX_ITEM_SIZE)
 }
 
 /// Returns a bounded slice of a byte-oriented stack value.

@@ -1,5 +1,6 @@
-// ContractTask tests are integration tests that would require tokio runtime.
-// Since neo-primitives doesn't depend on tokio, we test the basic structure instead.
+//! Integration tests for [`ContractTask`](neo_primitives::contract_task::ContractTask).
+//!
+//! Full async execution requires a Tokio runtime; these tests cover the core API surface.
 
 use neo_primitives::contract_task::ContractTask;
 use std::future::Future;

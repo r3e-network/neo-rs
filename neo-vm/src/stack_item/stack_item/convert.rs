@@ -62,17 +62,29 @@ impl TryFrom<StackItem> for StackValue {
     type Error = VmError;
 
     fn try_from(value: StackItem) -> VmResult<Self> {
-        convert_tree(value, &mut IntoRuntimeValue)
+        convert_tree(value, &mut IntoRuntimeValue { visited_nodes: 0 })
     }
 }
 
+/// Hard node-visit ceiling for [`IntoRuntimeValue`] so cyclic or exponentially
+/// shared compound graphs fail cleanly instead of exhausting memory.
+const MAX_CONVERT_NODES: usize = 65_536;
+
 /// The conversion of a stack item into a runtime value.
-struct IntoRuntimeValue;
+struct IntoRuntimeValue {
+    visited_nodes: usize,
+}
 
 impl TreeWalk<StackItem, StackValue, Compound> for IntoRuntimeValue {
     type Error = VmError;
 
     fn enter(&mut self, value: StackItem) -> VmResult<Step<StackItem, StackValue, Compound>> {
+        self.visited_nodes += 1;
+        if self.visited_nodes > MAX_CONVERT_NODES {
+            return Err(VmError::invalid_operation_msg(
+                "Compound item exceeds conversion node limit",
+            ));
+        }
         Ok(match value {
             StackItem::Null => Step::Leaf(StackValue::Null),
             StackItem::Boolean(value) => Step::Leaf(StackValue::Boolean(value)),

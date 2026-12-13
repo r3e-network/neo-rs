@@ -10,7 +10,7 @@ use tracing::warn;
 type OptionalWallet = Option<Arc<dyn Wallet>>;
 
 /// Simple wallet provider that forwards wallet changes through an mpsc channel.
-pub struct NodeWalletProvider {
+pub(crate) struct NodeWalletProvider {
     sender: mpsc::Sender<OptionalWallet>,
     receiver: Mutex<Option<mpsc::Receiver<OptionalWallet>>>,
     current: RwLock<OptionalWallet>,
@@ -18,7 +18,7 @@ pub struct NodeWalletProvider {
 
 impl NodeWalletProvider {
     /// Creates a new provider with an empty wallet.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             sender,
@@ -28,7 +28,7 @@ impl NodeWalletProvider {
     }
 
     /// Updates the current wallet and notifies subscribers.
-    pub fn set_wallet(&self, wallet: Option<Arc<dyn Wallet>>) {
+    pub(crate) fn set_wallet(&self, wallet: Option<Arc<dyn Wallet>>) {
         (*self.current.write()).clone_from(&wallet);
         let _ = self.sender.send(wallet);
     }

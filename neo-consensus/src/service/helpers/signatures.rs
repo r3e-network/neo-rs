@@ -105,15 +105,14 @@ impl ConsensusService {
     /// Broadcast this validator's Commit for the locally verified proposal.
     ///
     /// Fail-closed: without `can_sign_commit()` the node withholds rather than
-    /// signing a zero/default hash. Idempotent for the current view.
+    /// signing a zero/default hash. Sticky across all views for a height so
+    /// this validator never signs a second block at the same height.
     pub(in crate::service) fn try_broadcast_own_commit(&mut self) -> ConsensusResult<()> {
         let Some(my_index) = self.context.my_index else {
             return Ok(());
         };
 
-        if self.context.commit_view_numbers.get(&my_index).copied()
-            == Some(self.context.view_number)
-        {
+        if self.context.has_sent_commit() {
             return Ok(());
         }
 
@@ -161,7 +160,7 @@ impl ConsensusService {
         self.context.seal_commit_persistence_permit()?;
         self.broadcast(payload)?;
         self.context
-            .change_timer(current_timestamp(), self.context.expected_block_time);
+            .change_timer(current_timestamp(), self.context.effective_block_time());
         self.check_commits()?;
         Ok(())
     }

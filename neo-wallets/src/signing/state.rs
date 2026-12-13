@@ -346,13 +346,20 @@ impl SigningState {
 
     /// Verifies that a failure may be recorded for this reservation.
     pub(super) fn check_failure(&self, request_id: &str) -> SignResult<()> {
-        if self.records.contains_key(request_id) {
-            return Ok(());
+        match self.records.get(request_id) {
+            Some(record) if record.state == SigningRequestState::Pending => Ok(()),
+            Some(record) => Err(corrupt(
+                request_id,
+                &format!(
+                    "cannot fail a signing request in terminal state {:?}",
+                    record.state
+                ),
+            )),
+            None => Err(corrupt(
+                request_id,
+                "cannot fail an unreserved signing request",
+            )),
         }
-        Err(corrupt(
-            request_id,
-            "cannot fail an unreserved signing request",
-        ))
     }
 
     /// Marks a reservation failed; [`Self::check_failure`] must have run.

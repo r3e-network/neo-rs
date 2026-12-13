@@ -12,14 +12,14 @@ impl ConsensusService {
         &mut self,
         payload: &ConsensusPayload,
     ) -> ConsensusResult<()> {
-        // A validator has one commit slot per view. Commits retained from an
-        // earlier view are recovery evidence and must not block this view.
-        if self
-            .context
-            .commit_view_numbers
-            .get(&payload.validator_index)
-            .copied()
-            == Some(self.context.view_number)
+        if payload.block_index != self.context.block_index {
+            return Ok(());
+        }
+
+        // C# `CommitPayloads[idx] != null`: a validator has a single commit slot
+        // across all views for a height (either accepted or pending proposal verification).
+        if self.context.commits.contains_key(&payload.validator_index)
+            || self.pending_commits.contains_key(&payload.validator_index)
         {
             return Err(ConsensusError::AlreadyReceived(payload.validator_index));
         }
@@ -50,10 +50,6 @@ impl ConsensusService {
         self.verify_payload_signature(payload, "Commit")?;
 
         let is_current_view = payload.view_number == self.context.view_number;
-        if is_current_view {
-            // C# extends the timer after a valid current-view Commit is accepted.
-            self.context.extend_timer_by_factor(current_timestamp(), 4);
-        }
         if !is_current_view {
             // Store off-view commit as recovery evidence. The witness signature
             // has already been verified above, which proves this validator sent
@@ -80,6 +76,10 @@ impl ConsensusService {
                     invocation_script_from_signature(&payload.witness),
                 ),
             );
+            self.context
+                .pending_commit_validators
+                .insert(payload.validator_index);
+            self.context.extend_timer_by_factor(current_timestamp(), 4);
             debug!(
                 validator = payload.validator_index,
                 "Commit buffered until the proposal block hash is available"
@@ -100,8 +100,10 @@ impl ConsensusService {
             return Err(ConsensusError::signature_failed("Commit signature invalid"));
         }
 
-        // Add the commit (signature is in the payload data)
+        // Add the commit (signature is in the payload data) and extend the timer
+        // only after block-hash signature verification and commit insertion succeed.
         self.record_commit(payload)?;
+        self.context.extend_timer_by_factor(current_timestamp(), 4);
 
         self.check_commits()?;
 
@@ -124,6 +126,43 @@ impl ConsensusService {
         Ok(())
     }
 
+    /// Re-verifies commits recorded in earlier or future views whose view now matches the active view.
+    ///
+    /// Mirrors C# `ReconcilePreProposalPayloads`: once a `PrepareRequest` installs `proposed_block_hash`,
+    /// any stored commit matching `context.view_number` that fails verification against that block hash
+    /// is evicted.
+    pub(in crate::service) fn reconcile_current_view_commits(&mut self) {
+        let Some(block_hash) = self.context.proposed_block_hash else {
+            return;
+        };
+        let block_sign_data = self.block_sign_data(&block_hash);
+        let invalid: Vec<u8> = self
+            .context
+            .commits
+            .iter()
+            .filter_map(|(&validator_index, signature)| {
+                (self
+                    .context
+                    .commit_view_numbers
+                    .get(&validator_index)
+                    .copied()
+                    == Some(self.context.view_number)
+                    && !self.verify_signature(&block_sign_data, signature, validator_index))
+                .then_some(validator_index)
+            })
+            .collect();
+        for validator_index in invalid {
+            warn!(
+                validator = validator_index,
+                view = self.context.view_number,
+                "Pre-proposal commit for current view failed block-hash signature verification"
+            );
+            self.context.commits.remove(&validator_index);
+            self.context.commit_view_numbers.remove(&validator_index);
+            self.context.commit_invocations.remove(&validator_index);
+        }
+    }
+
     /// Re-verifies commits that arrived before the proposal hash was known.
     ///
     /// Called after a `PrepareRequest` installs `proposed_block_hash`. This is
@@ -135,6 +174,7 @@ impl ConsensusService {
             return Ok(());
         };
         let pending = std::mem::take(&mut self.pending_commits);
+        self.context.pending_commit_validators.clear();
         if pending.is_empty() {
             return Ok(());
         }
@@ -160,6 +200,7 @@ impl ConsensusService {
                     self.context
                         .commit_invocations
                         .insert(validator_index, invocation);
+                    self.context.extend_timer_by_factor(current_timestamp(), 4);
                 }
                 Err(ConsensusError::AlreadyReceived(_)) => {}
                 Err(error) => {
@@ -197,20 +238,26 @@ impl ConsensusService {
             return Ok(());
         };
 
-        // SECURITY: Re-verify all commit signatures against the proposed block hash.
-        // This catches off-view commits that were accepted with only witness verification
-        // but whose block-hash signatures were deferred until the block hash became known.
-        // Without this check, a malicious validator could send a forged off-view commit
-        // signature that would count toward the M-of-N threshold.
+        // SECURITY: Re-verify current-view commit signatures against the proposed
+        // block hash, leaving commits from earlier views intact as recovery
+        // evidence. Without filtering by view number, earlier-view commits fail
+        // against the current view's block hash (which depends on view_number via
+        // header/primary), falsely purging valid recovery evidence.
         let block_sign_data = self.block_sign_data(&block_hash);
 
         let mut purged_count = 0;
+        let current_view = self.context.view_number;
         let invalid_commits: Vec<u8> = self
             .context
             .commits
             .iter()
-            .filter(|&(&validator_index, signature)| {
-                !self.verify_signature(&block_sign_data, signature, validator_index)
+            .filter(|&(validator_index, signature)| {
+                self.context
+                    .commit_view_numbers
+                    .get(validator_index)
+                    .copied()
+                    == Some(current_view)
+                    && !self.verify_signature(&block_sign_data, signature, *validator_index)
             })
             .map(|(&validator_index, _)| validator_index)
             .collect();
@@ -219,9 +266,11 @@ impl ConsensusService {
             warn!(
                 block_index = self.context.block_index,
                 validator = validator_index,
-                "Purged commit with invalid block-hash signature (likely off-view with forged signature)"
+                "Purged commit with invalid block-hash signature"
             );
             self.context.commits.remove(&validator_index);
+            self.context.commit_view_numbers.remove(&validator_index);
+            self.context.commit_invocations.remove(&validator_index);
             purged_count += 1;
         }
 
@@ -234,6 +283,7 @@ impl ConsensusService {
             );
             // After purging, check if we still have enough commits
             if !self.context.has_enough_commits() {
+                self.finalization_pending = false;
                 return Ok(());
             }
         }
@@ -334,6 +384,7 @@ impl ConsensusService {
             timestamp: self.context.proposed_timestamp,
             nonce: self.context.nonce,
             primary_index: self.context.primary_index(),
+            next_consensus: self.context.next_consensus_address(),
             transaction_hashes: self.context.proposed_tx_hashes.clone(),
             signatures,
             validator_pubkeys,

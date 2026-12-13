@@ -112,10 +112,22 @@ impl ChangeViewMessage {
         ) {
             use neo_codec::serializable::helper::deserialize_array;
             let mut reader = MemoryReader::new(&data[9..]);
-            deserialize_array::<UInt256>(&mut reader, u16::MAX as usize).map_err(|_| {
-                crate::ConsensusError::invalid_proposal("ChangeView rejected hashes")
-            })?
+            let hashes =
+                deserialize_array::<UInt256>(&mut reader, u16::MAX as usize).map_err(|_| {
+                    crate::ConsensusError::invalid_proposal("ChangeView rejected hashes")
+                })?;
+            if reader.position() != data[9..].len() {
+                return Err(crate::ConsensusError::invalid_proposal(
+                    "ChangeView trailing bytes",
+                ));
+            }
+            hashes
         } else {
+            if data.len() != 9 {
+                return Err(crate::ConsensusError::invalid_proposal(
+                    "ChangeView trailing bytes",
+                ));
+            }
             Vec::new()
         };
 
@@ -222,5 +234,19 @@ mod tests {
         let data = vec![0u8; 5]; // Too short
         let result = ChangeViewMessage::deserialize(&data, 100, 0, 1);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_change_view_deserialize_rejects_trailing_bytes() {
+        let msg = ChangeViewMessage::new(100, 0, 1, 12345678, ChangeViewReason::Timeout);
+        let mut data = msg.serialize();
+        data.push(0x00);
+        assert!(ChangeViewMessage::deserialize(&data, 100, 0, 1).is_err());
+
+        let with_tx = ChangeViewMessage::new(100, 0, 1, 12345678, ChangeViewReason::TxInvalid)
+            .with_rejected_hashes(vec![UInt256::from([1u8; 32])]);
+        let mut tx_data = with_tx.serialize();
+        tx_data.push(0x00);
+        assert!(ChangeViewMessage::deserialize(&tx_data, 100, 0, 1).is_err());
     }
 }

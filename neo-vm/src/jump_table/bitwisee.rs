@@ -42,28 +42,41 @@ fn xor(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     binary_op(engine, arithmetic::bitwise_xor_values)
 }
 
-fn equal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    let (left, right) = {
-        let ctx = require_context(engine)?;
-        if ctx.evaluation_stack().len() < 2 {
-            return Err(VmError::insufficient_stack_items(
-                2,
-                ctx.evaluation_stack().len(),
-            ));
-        }
-        (ctx.pop()?, ctx.pop()?)
+#[inline]
+fn compare_equality(engine: &mut ExecutionEngine, negate: bool, pointer_ref: bool) -> VmResult<()> {
+    let limits = *engine.limits();
+    let ctx = require_context(engine)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    if stack.len() < 2 {
+        return Err(VmError::insufficient_stack_items(2, stack.len()));
+    }
+    let right = stack.pop()?;
+    let left = stack.pop()?;
+    let equal = if pointer_ref {
+        left.equals_with_limits_pointer_ref(&right, &limits)?
+    } else {
+        left.equals_with_limits(&right, &limits)?
     };
-    let result = right.equals_with_limits(&left, engine.limits())?;
-    require_context(engine)?.push(StackItem::from_bool(result))
+    stack.push(StackItem::from_bool(if negate { !equal } else { equal }))
+}
+
+fn equal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
+    compare_equality(engine, false, false)
 }
 
 fn not_equal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    let (left, right) = {
-        let ctx = require_context(engine)?;
-        (ctx.pop()?, ctx.pop()?)
-    };
-    let result = !right.equals_with_limits(&left, engine.limits())?;
-    require_context(engine)?.push(StackItem::from_bool(result))
+    compare_equality(engine, true, false)
+}
+
+pub(crate) fn equal_before_huyao(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
+    compare_equality(engine, false, true)
+}
+
+pub(crate) fn not_equal_before_huyao(
+    engine: &mut ExecutionEngine,
+    _: &Instruction,
+) -> VmResult<()> {
+    compare_equality(engine, true, true)
 }
 
 #[cfg(test)]
@@ -99,15 +112,13 @@ mod tests {
     }
 
     #[test]
-    fn and_accepts_buffer_via_byte_string_semantics() {
+    fn and_rejects_buffer_operand() {
         let mut engine = engine_with_stack(vec![
             StackItem::from_buffer(vec![0xff]),
             StackItem::from_byte_string(vec![0x00, 0x80]),
         ]);
 
-        and(&mut engine, &instruction(OpCode::AND)).expect("AND succeeds");
-
-        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(-32768));
+        assert!(and(&mut engine, &instruction(OpCode::AND)).is_err());
     }
 
     #[test]
@@ -132,5 +143,63 @@ mod tests {
         equal(&mut engine, &instruction(OpCode::EQUAL)).expect("EQUAL succeeds");
 
         assert!(!pop(&mut engine).as_bool().unwrap());
+    }
+
+    #[test]
+    fn equal_and_not_equal_before_huyao_compare_pointer_script_by_identity() {
+        use crate::stack_item::{Pointer, Struct};
+        use std::sync::Arc;
+
+        let script_a = Arc::new(Script::new_relaxed(vec![OpCode::RET.byte()]));
+        let script_b = Arc::new(Script::new_relaxed(vec![OpCode::RET.byte()]));
+        let ptr_a = StackItem::Pointer(Pointer::new(Arc::clone(&script_a), 0));
+        let ptr_b = StackItem::Pointer(Pointer::new(Arc::clone(&script_b), 0));
+
+        // Direct pointers from separate Script instances: false pre-Huyao, true post-Huyao.
+        let mut engine = engine_with_stack(vec![ptr_a.clone(), ptr_b.clone()]);
+        equal_before_huyao(&mut engine, &instruction(OpCode::EQUAL)).unwrap();
+        assert!(!pop(&mut engine).as_bool().unwrap());
+
+        let mut engine = engine_with_stack(vec![ptr_a.clone(), ptr_b.clone()]);
+        not_equal_before_huyao(&mut engine, &instruction(OpCode::NOTEQUAL)).unwrap();
+        assert!(pop(&mut engine).as_bool().unwrap());
+
+        let mut engine = engine_with_stack(vec![ptr_a.clone(), ptr_b.clone()]);
+        equal(&mut engine, &instruction(OpCode::EQUAL)).unwrap();
+        assert!(pop(&mut engine).as_bool().unwrap());
+
+        // Inside distinct Structs: false pre-Huyao, true post-Huyao.
+        let s_a = StackItem::Struct(Struct::new(vec![ptr_a]));
+        let s_b = StackItem::Struct(Struct::new(vec![ptr_b]));
+        let mut engine = engine_with_stack(vec![s_a.clone(), s_b.clone()]);
+        equal_before_huyao(&mut engine, &instruction(OpCode::EQUAL)).unwrap();
+        assert!(!pop(&mut engine).as_bool().unwrap());
+
+        let mut engine = engine_with_stack(vec![s_a, s_b]);
+        equal(&mut engine, &instruction(OpCode::EQUAL)).unwrap();
+        assert!(pop(&mut engine).as_bool().unwrap());
+    }
+
+    #[test]
+    fn bitwise_small_i64_boundaries_preserve_twos_complement_semantics() {
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
+        invert(&mut engine, &instruction(OpCode::INVERT)).unwrap();
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(!i64::MIN));
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MAX)]);
+        invert(&mut engine, &instruction(OpCode::INVERT)).unwrap();
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(!i64::MAX));
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(-5), StackItem::from_i64(3)]);
+        and(&mut engine, &instruction(OpCode::AND)).unwrap();
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(-5_i64 & 3));
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(-5), StackItem::from_i64(3)]);
+        or(&mut engine, &instruction(OpCode::OR)).unwrap();
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(-5_i64 | 3));
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(-5), StackItem::from_i64(3)]);
+        xor(&mut engine, &instruction(OpCode::XOR)).unwrap();
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(-5_i64 ^ 3));
     }
 }

@@ -47,7 +47,6 @@ impl OracleContract {
         };
         let callback = String::from_utf8(args[2].clone())
             .map_err(|_| Error::invalid_operation("Invalid callback"))?;
-        let user_data = args[3].clone();
         let gas_for_response = BigInt::from_signed_bytes_le(&args[4])
             .to_i64()
             .ok_or_else(|| Error::invalid_operation("Invalid gas amount: out of i64 range"))?;
@@ -60,7 +59,7 @@ impl OracleContract {
         {
             return Err(Error::invalid_operation("Filter too long"));
         }
-        if callback.is_empty() || callback.len() > self.config.max_callback_length {
+        if callback.len() > self.config.max_callback_length {
             return Err(Error::invalid_operation(
                 "Callback name too long".to_string(),
             ));
@@ -70,46 +69,17 @@ impl OracleContract {
                 "Callback cannot start with underscore".to_string(),
             ));
         }
-        if user_data.len() > self.config.max_user_data_length {
-            return Err(Error::invalid_operation("User data too long"));
-        }
         if gas_for_response < self.config.min_response_gas
             || gas_for_response > self.config.max_response_gas
         {
             return Err(Error::invalid_operation("Invalid gas amount"));
         }
 
-        let calling_contract = engine.get_calling_script_hash().ok_or_else(|| {
-            Error::invalid_operation("Oracle request must be invoked by a contract".to_string())
-        })?;
+        // C# OracleContract.Request parity: charge Request price + gasForResponse and mint
+        // immediately after basic parameter validation, before RequestId / IsContract /
+        // userData serialization / MAX_PENDING_PER_URL checks.
         let snapshot_arc = engine.snapshot_cache();
         let snapshot = snapshot_arc.as_ref();
-        if !ContractManagement::is_contract(snapshot, &calling_contract)? {
-            return Err(Error::invalid_operation(
-                "Oracle request must be invoked by a contract".to_string(),
-            ));
-        }
-
-        let url_hash = self.compute_url_hash(&url);
-        if self.read_id_list(snapshot, &url_hash)?.len() >= MAX_PENDING_PER_URL {
-            return Err(Error::invalid_operation(
-                "There are too many pending responses for this url".to_string(),
-            ));
-        }
-
-        let original_tx_id = engine
-            .script_container()
-            .and_then(|container| {
-                container
-                    .as_any()
-                    .downcast_ref::<neo_protocol::payloads::Transaction>()
-                    .map(neo_protocol::payloads::Transaction::hash)
-            })
-            .ok_or_else(|| {
-                Error::invalid_operation(
-                    "Oracle request requires a Transaction script container".to_string(),
-                )
-            })?;
         let price = self.get_price_value(snapshot);
         let price_u64 = price
             .to_u64()
@@ -119,7 +89,58 @@ impl OracleContract {
             .map_err(|_| Error::invalid_operation("gasForResponse cannot be converted to u64"))?;
         engine.add_runtime_fee(gas_for_response_u64)?;
         GasToken::new().mint(engine, &self.hash, &BigInt::from(gas_for_response), false)?;
+
         let id = self.next_request_id(snapshot)?;
+
+        let calling_contract = engine.get_calling_script_hash().ok_or_else(|| {
+            Error::invalid_operation("Oracle request must be invoked by a contract".to_string())
+        })?;
+        if !ContractManagement::is_contract(snapshot, &calling_contract)? {
+            return Err(Error::invalid_operation(
+                "Oracle request must be invoked by a contract".to_string(),
+            ));
+        }
+
+        let user_data = if let Some(item) = engine.native_any_arg(3) {
+            let mut limits = *engine.execution_limits();
+            limits.max_item_size = self.config.max_user_data_length as u32;
+            neo_vm::BinarySerializer::serialize(item, &limits)
+                .map_err(|e| Error::invalid_operation(format!("Invalid user data: {e}")))?
+        } else {
+            args[3].clone()
+        };
+        if user_data.len() > self.config.max_user_data_length {
+            return Err(Error::invalid_operation("User data too long"));
+        }
+
+        let container_tx = engine
+            .script_container()
+            .and_then(|container| {
+                container
+                    .as_any()
+                    .downcast_ref::<neo_protocol::payloads::Transaction>()
+            })
+            .ok_or_else(|| {
+                Error::invalid_operation(
+                    "Oracle request requires a Transaction script container".to_string(),
+                )
+            })?;
+        let mut original_tx_id = container_tx.hash();
+        for attr in container_tx.attributes() {
+            if let neo_protocol::payloads::TransactionAttribute::OracleResponse(response) = attr
+                && let Some(origin_request) = self.read_request(snapshot, response.id)?
+            {
+                original_tx_id = origin_request.original_tx_id;
+                break;
+            }
+        }
+
+        let url_hash = self.compute_url_hash(&url);
+        if self.read_id_list(snapshot, &url_hash)?.len() >= MAX_PENDING_PER_URL {
+            return Err(Error::invalid_operation(
+                "There are too many pending responses for this url".to_string(),
+            ));
+        }
 
         let request = PendingRequest {
             id,

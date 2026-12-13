@@ -17,7 +17,6 @@
 use super::{DEFAULT_PRICE, OracleContract};
 use crate::native::NativeContract;
 use neo_protocol::Hardfork;
-use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::impl_native_contract;
@@ -32,8 +31,12 @@ impl NativeContract for OracleContract {
         self.id
     }
 
-    fn supported_standards(&self, settings: &ProtocolSettings, block_height: u32) -> Vec<String> {
-        if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
+    fn supported_standards_with(
+        &self,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> Vec<String> {
+        if hf_checker(Hardfork::HfFaun, block_height) {
             vec!["NEP-30".to_string()]
         } else {
             Vec::new()

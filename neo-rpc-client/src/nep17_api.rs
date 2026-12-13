@@ -9,7 +9,9 @@
 // Redistribution and use in source and binary forms with or without
 // modifications are permitted.
 
-use super::contract_script::{build_dynamic_call_script, emit_contract_call, emit_json_argument};
+use super::contract_script::{
+    build_dynamic_call_script, build_hash160_call_script, emit_contract_call, emit_json_argument,
+};
 use super::models::{RpcContractState, RpcNep17TokenInfo, RpcNep17Transfers};
 use crate::{ContractClient, RpcClient, RpcError, RpcUtility, TransactionManagerFactory};
 use neo_cryptography::ECPoint;
@@ -25,8 +27,23 @@ use num_bigint::BigInt;
 use num_traits::cast::ToPrimitive;
 use std::sync::Arc;
 
+/// Verifies that an `invokescript` result halted cleanly without VM exceptions.
+pub(crate) fn ensure_halt_result(
+    result: &crate::models::RpcInvokeResult,
+    context: &str,
+) -> Result<(), RpcError> {
+    if result.state != neo_vm::VmState::HALT || result.exception.is_some() {
+        return Err(RpcError::invalid_response(format!(
+            "{context} script did not HALT (state={:?}, exception={:?})",
+            result.state, result.exception
+        )));
+    }
+    Ok(())
+}
+
 /// Call NEP17 methods with RPC API
 /// Matches C# `Nep17API`
+#[derive(Debug)]
 pub struct Nep17Api {
     /// Base contract client functionality
     contract_client: ContractClient,
@@ -58,14 +75,9 @@ impl Nep17Api {
         script_hash: &UInt160,
         account: &UInt160,
     ) -> Result<BigInt, RpcError> {
-        let result = self
-            .contract_client
-            .test_invoke(
-                script_hash,
-                "balanceOf",
-                vec![serde_json::json!(account.to_string())],
-            )
-            .await?;
+        let script = build_hash160_call_script(script_hash, "balanceOf", account, CallFlags::ALL)?;
+        let result = self.rpc_client.invoke_script(&script).await?;
+        ensure_halt_result(&result, "balanceOf")?;
 
         // Get the single stack item and convert to integer
         let stack_item = result.stack.first().ok_or("No result returned")?;
@@ -80,6 +92,7 @@ impl Nep17Api {
             .contract_client
             .test_invoke(script_hash, "symbol", vec![])
             .await?;
+        ensure_halt_result(&result, "symbol")?;
 
         let stack_item = result.stack.first().ok_or("No result returned")?;
 
@@ -93,6 +106,7 @@ impl Nep17Api {
             .contract_client
             .test_invoke(script_hash, "decimals", vec![])
             .await?;
+        ensure_halt_result(&result, "decimals")?;
 
         let stack_item = result.stack.first().ok_or("No result returned")?;
 
@@ -107,6 +121,7 @@ impl Nep17Api {
             .contract_client
             .test_invoke(script_hash, "totalSupply", vec![])
             .await?;
+        ensure_halt_result(&result, "totalSupply")?;
 
         let stack_item = result.stack.first().ok_or("No result returned")?;
 
@@ -296,7 +311,7 @@ impl Nep17Api {
             return Err(format!("Need at least {m} KeyPairs for signing!").into());
         }
 
-        let sender = Contract::create_multi_sig_contract(m, &public_keys).script_hash();
+        let sender = Contract::try_create_multi_sig_contract(m, &public_keys)?.script_hash();
         let script =
             self.build_transfer_script(script_hash, &sender, to, &amount, data, add_assert)?;
 
@@ -368,10 +383,12 @@ impl Nep17Api {
         } else {
             sb.emit_opcode(OpCode::PUSHNULL);
         }
-        sb.emit_push_int(amount.to_i64().ok_or("Amount too large")?);
+        sb.emit_push_bigint(amount.clone())
+            .map_err(|err| RpcError::invalid_params(err.to_string()))?;
         sb.emit_push(&to.to_array());
         sb.emit_push(&from.to_array());
         sb.emit_push_int(4);
+        sb.emit_pack();
         emit_contract_call(&mut sb, script_hash, "transfer", CallFlags::ALL)?;
         if add_assert {
             sb.emit_opcode(OpCode::ASSERT);
@@ -394,23 +411,31 @@ impl Nep17Api {
         script.extend(self.make_script(contract_hash, "totalSupply", vec![])?);
 
         let result = self.rpc_client.invoke_script(&script).await?;
+        ensure_halt_result(&result, "token info")?;
         let stack = &result.stack;
+        if stack.len() < 3 {
+            return Err(RpcError::invalid_response(format!(
+                "token info script returned {} stack items, expected 3",
+                stack.len()
+            )));
+        }
+
+        let symbol = RpcUtility::stack_value_to_string(&stack[0]).map_err(|err| {
+            RpcError::invalid_response(format!("invalid token symbol stack item: {err}"))
+        })?;
+        let decimals = RpcUtility::stack_value_to_bigint(&stack[1])
+            .ok()
+            .and_then(|i| i.to_u8())
+            .ok_or_else(|| RpcError::invalid_response("invalid token decimals stack item"))?;
+        let total_supply = RpcUtility::stack_value_to_bigint(&stack[2]).map_err(|err| {
+            RpcError::invalid_response(format!("invalid token totalSupply stack item: {err}"))
+        })?;
 
         Ok(RpcNep17TokenInfo {
             name,
-            symbol: stack
-                .first()
-                .and_then(|s| RpcUtility::stack_value_to_string(s).ok())
-                .unwrap_or_default(),
-            decimals: stack
-                .get(1)
-                .and_then(|s| RpcUtility::stack_value_to_bigint(s).ok())
-                .and_then(|i| i.to_u8())
-                .unwrap_or(0),
-            total_supply: stack
-                .get(2)
-                .and_then(|s| RpcUtility::stack_value_to_bigint(s).ok())
-                .unwrap_or_else(|| BigInt::from(0)),
+            symbol,
+            decimals,
+            total_supply,
             balance: None,
             last_updated_block: None,
         })

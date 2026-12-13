@@ -7,6 +7,7 @@ use neo_protocol::payloads::Transaction;
 use neo_storage::persistence::PersistenceDataCache;
 
 /// Represents the event data of MemoryPool.NewTransaction.
+#[derive(Debug)]
 pub struct NewTransactionEventArgs {
     /// The transaction being validated.
     pub transaction: Transaction,

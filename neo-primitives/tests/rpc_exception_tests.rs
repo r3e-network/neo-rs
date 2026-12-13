@@ -1,3 +1,5 @@
+//! Integration tests for `RpcException` envelope handling.
+
 use neo_primitives::RpcException;
 
 #[test]

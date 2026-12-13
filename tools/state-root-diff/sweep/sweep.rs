@@ -22,7 +22,7 @@ use super::reference_index::{HASH_LEN, HeightHashIndex};
 
 /// Heights to compare plus the mismatch policy.
 #[derive(Debug, Clone, Copy)]
-pub struct SweepConfig {
+pub(crate) struct SweepConfig {
     /// First height compared (inclusive).
     pub start: u32,
     /// Last height compared (inclusive).
@@ -33,7 +33,7 @@ pub struct SweepConfig {
 
 /// First differing height, with both hashes in canonical display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Mismatch {
+pub(crate) struct Mismatch {
     /// Height that differs.
     pub height: u32,
     /// Hash persisted in the local database.
@@ -45,20 +45,20 @@ pub struct Mismatch {
 impl Mismatch {
     /// Local hash as a `0x`-prefixed display string.
     #[must_use]
-    pub fn local_hex(&self) -> String {
+    pub(crate) fn local_hex(&self) -> String {
         UInt256::from(self.local).to_string()
     }
 
     /// Reference hash as a `0x`-prefixed display string.
     #[must_use]
-    pub fn reference_hex(&self) -> String {
+    pub(crate) fn reference_hex(&self) -> String {
         UInt256::from(self.reference).to_string()
     }
 }
 
 /// Per-height observation used for progress reporting.
 #[derive(Debug, Clone, Copy)]
-pub struct Observation {
+pub(crate) struct Observation {
     /// Height just processed.
     pub height: u32,
     /// Heights accounted for so far, relative to `start`.
@@ -77,7 +77,7 @@ pub struct Observation {
 
 /// Everything the JSON result and the exit code are derived from.
 #[derive(Debug, Clone, Default)]
-pub struct SweepOutcome {
+pub(crate) struct SweepOutcome {
     /// Heights present on both sides and therefore actually compared.
     pub compared: u64,
     /// Compared heights whose hashes are equal.
@@ -109,7 +109,7 @@ pub struct SweepOutcome {
 impl SweepOutcome {
     /// True only when every requested height was compared and matched.
     #[must_use]
-    pub fn is_clean(&self) -> bool {
+    pub(crate) fn is_clean(&self) -> bool {
         self.sweep_complete
             && self.mismatches == 0
             && self.decode_errors == 0
@@ -123,7 +123,7 @@ impl SweepOutcome {
 ///
 /// `observe` is called once per accounted height so callers can print windowed
 /// and cumulative rates without the sweep owning a clock.
-pub fn sweep(
+pub(crate) fn sweep(
     db: &DB,
     index: &mut HeightHashIndex,
     config: &SweepConfig,
@@ -287,7 +287,7 @@ fn account_gap(
 }
 
 /// Reads the durable local/validated cursors from an opened database.
-pub fn read_cursors(db: &DB) -> Result<(Option<u32>, Option<u32>)> {
+pub(crate) fn read_cursors(db: &DB) -> Result<(Option<u32>, Option<u32>)> {
     let local = read_cursor(db, &record_schema::local_root_cursor_key().to_array())?;
     let validated = read_cursor(db, &record_schema::validated_root_cursor_key().to_array())?;
     Ok((local, validated))

@@ -284,7 +284,8 @@ impl<'a> MemoryReader<'a> {
     /// Reads a variable-length string (C# `ReadVarString`)
     #[inline]
     pub fn read_var_string(&mut self, max: usize) -> IoResult<String> {
-        let length = self.read_var_int(max as u64)? as usize;
+        let length = usize::try_from(self.read_var_int(max as u64)?)
+            .map_err(|_| IoError::invalid_data("Var-string length overflows usize"))?;
         let data = self.read_slice(length)?;
         let text = str::from_utf8(data).map_err(|_| IoError::InvalidUtf8)?;
         Ok(text.to_string())
@@ -299,7 +300,8 @@ impl<'a> MemoryReader<'a> {
     /// Reads variable-length memory (C# `ReadVarMemory`)
     #[inline]
     pub fn read_var_memory(&mut self, max: usize) -> IoResult<&'a [u8]> {
-        let count = self.read_var_int(max as u64)? as usize;
+        let count = usize::try_from(self.read_var_int(max as u64)?)
+            .map_err(|_| IoError::invalid_data("Var-memory length overflows usize"))?;
         self.read_slice(count)
     }
 

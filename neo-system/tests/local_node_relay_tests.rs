@@ -1,3 +1,5 @@
+//! Integration tests for [`LocalNode`](neo_system::network::p2p::LocalNode) inventory and payload relay.
+
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, ActorSystem, Props};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -117,7 +119,10 @@ async fn relay_directly_announces_inventory_to_remote_nodes() {
 
     assert!(matches!(
         command,
-        RemoteNodeCommand::RelayInventory(RelayInventory::Extensible(_))
+        RemoteNodeCommand::RelayHash {
+            inventory_type: neo_p2p::p2p::InventoryType::Extensible,
+            ..
+        }
     ));
 
     system.shutdown().await.expect("shutdown");

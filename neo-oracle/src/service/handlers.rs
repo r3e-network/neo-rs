@@ -27,6 +27,21 @@ where
     /// The host node calls this once per block commit, passing its own network
     /// magic so the service can ignore commits from a foreign network.
     pub fn handle_committing(&self, system_network: u32) {
+        self.handle_committing_inner(system_network, None);
+    }
+
+    /// Committing-handler hook inspecting the caller-supplied committing `snapshot`
+    /// (matching C# `OracleService.Blockchain_Committing_Handler`, which queries
+    /// the in-progress committing `DataCache` before store commit).
+    pub fn handle_committing_with_snapshot(
+        &self,
+        system_network: u32,
+        snapshot: &dyn OracleSnapshot,
+    ) {
+        self.handle_committing_inner(system_network, Some(snapshot));
+    }
+
+    fn handle_committing_inner(&self, system_network: u32, snapshot: Option<&dyn OracleSnapshot>) {
         if system_network != self.settings.network {
             return;
         }
@@ -43,9 +58,18 @@ where
             return;
         }
 
-        let snapshot = self.snapshots.snapshot();
-        let height = snapshot.ledger_height();
-        let oracles = snapshot.designated_oracles(height).unwrap_or_default();
+        let owned_snapshot;
+        let active_snapshot = match snapshot {
+            Some(s) => s,
+            None => {
+                owned_snapshot = self.snapshots.snapshot();
+                &owned_snapshot
+            }
+        };
+        let height = active_snapshot.ledger_height();
+        let oracles = active_snapshot
+            .designated_oracles(height)
+            .unwrap_or_default();
         if oracles.is_empty() {
             self.stop();
             return;

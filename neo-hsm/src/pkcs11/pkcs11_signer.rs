@@ -6,7 +6,6 @@ use crate::signer::{
     DeviceState, HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key,
 };
 use async_trait::async_trait;
-use neo_cryptography::Hex;
 use parking_lot::Mutex;
 use std::path::Path;
 
@@ -17,7 +16,7 @@ use cryptoki::{
     session::{Session, UserType},
     types::AuthPin,
 };
-use neo_cryptography::Crypto;
+use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 
 /// Thread-safe wrapper around cryptoki's `Pkcs11` context.
 ///
@@ -60,6 +59,15 @@ pub struct Pkcs11Signer {
     /// cannot interleave with another caller's PKCS#11 calls.
     session: Mutex<Option<ThreadSafeSession>>,
     state: DeviceState,
+}
+
+impl std::fmt::Debug for Pkcs11Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkcs11Signer")
+            .field("device_info", &self.device_info)
+            .field("slot_index", &self.slot_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Pkcs11Signer {
@@ -235,7 +243,9 @@ impl Pkcs11Signer {
             return Err(HsmError::InvalidKeyFormat("EC point is empty".to_string()));
         }
 
-        let point = if der[0] == 0x04 {
+        let point = if der.len() == 65 && der[0] == 0x04 {
+            der
+        } else if der[0] == 0x04 {
             match self.decode_der_octet_string(der) {
                 Ok(Some(point)) => point,
                 Ok(None) => der,
@@ -260,7 +270,7 @@ impl Pkcs11Signer {
         let (len, offset) = match der[1] {
             len if len & 0x80 == 0 => (len as usize, 2usize),
             0x81 => {
-                if der.len() < 3 {
+                if der.len() < 3 || der[2] < 0x80 {
                     return Err(HsmError::InvalidKeyFormat(
                         "Invalid DER length for EC point".to_string(),
                     ));
@@ -274,13 +284,20 @@ impl Pkcs11Signer {
                     ));
                 }
                 let len = ((der[2] as usize) << 8) | (der[3] as usize);
+                if len < 0x100 {
+                    return Err(HsmError::InvalidKeyFormat(
+                        "Non-canonical DER length for EC point".to_string(),
+                    ));
+                }
                 (len, 4)
             }
             _ => return Ok(None),
         };
 
-        if offset + len > der.len() {
-            return Ok(None);
+        if offset.checked_add(len) != Some(der.len()) {
+            return Err(HsmError::InvalidKeyFormat(
+                "Invalid DER octet string length for EC point".to_string(),
+            ));
         }
 
         let point = &der[offset..offset + len];
@@ -304,19 +321,8 @@ impl Pkcs11Signer {
             )))
         }
     }
-}
 
-#[async_trait]
-impl HsmSigner for Pkcs11Signer {
-    fn device_info(&self) -> &HsmDeviceInfo {
-        &self.device_info
-    }
-
-    fn is_ready(&self) -> bool {
-        self.state.is_ready()
-    }
-
-    async fn unlock(&self, pin: &str) -> HsmResult<()> {
+    fn open_and_login_session(&self, pin: &str) -> HsmResult<Session> {
         let slot = self.get_slot()?;
 
         let session = self
@@ -339,14 +345,58 @@ impl HsmSigner for Pkcs11Signer {
                 }
             })?;
 
-        *self.session.lock() = Some(ThreadSafeSession(session));
+        Ok(session)
+    }
+}
+
+#[async_trait]
+impl HsmSigner for Pkcs11Signer {
+    fn device_info(&self) -> &HsmDeviceInfo {
+        &self.device_info
+    }
+
+    fn is_ready(&self) -> bool {
+        self.state.is_ready()
+    }
+
+    async fn unlock(&self, pin: &str) -> HsmResult<()> {
+        let mut guard = self.session.lock();
+        if let Some(prev) = guard.take() {
+            let _ = prev.0.logout();
+            drop(prev);
+        }
+        let session = match self.open_and_login_session(pin) {
+            Ok(session) => session,
+            Err(err) => {
+                self.state.lock();
+                return Err(err);
+            }
+        };
+
+        *guard = Some(ThreadSafeSession(session));
         self.state.activated("PKCS#11", &self.device_info);
 
         Ok(())
     }
 
+    async fn verify_pin(&self, pin: &str) -> HsmResult<()> {
+        let _guard = self.session.lock();
+        if !self.is_locked() {
+            return Err(HsmError::DeviceError(
+                "Cannot verify PKCS#11 PIN while session is already unlocked".to_string(),
+            ));
+        }
+        // Authenticate on a disposable local session while holding `self.session`
+        // so concurrent callers never observe a transient unlocked session or
+        // race between the lock check and logout.
+        let session = self.open_and_login_session(pin)?;
+        let _ = session.logout();
+        Ok(())
+    }
+
     fn lock(&self) {
-        if let Some(session) = self.session.lock().take() {
+        let mut guard = self.session.lock();
+        if let Some(session) = guard.take() {
             let _ = session.0.logout();
         }
         self.state.lock();
@@ -400,12 +450,18 @@ impl HsmSigner for Pkcs11Signer {
             let mechanism = Mechanism::Ecdsa;
 
             let digest = Crypto::sha256(data);
-            // CKM_ECDSA returns an ASN.1 DER signature; Neo uses the 64-byte r || s
-            // form.
-            let der_signature = session
+            // PKCS#11 CKM_ECDSA normally returns 64-byte raw `r || s`, while some
+            // tokens return ASN.1 DER. Validate scalars and normalize to low-S.
+            let signature = session
                 .sign(&mechanism, key_handle, &digest)
                 .map_err(|e| HsmError::SigningFailed(e.to_string()))?;
-            crate::der::signature_to_raw(&der_signature)
+            if signature.len() == 64 {
+                Secp256r1Crypto::normalize_signature(&signature)
+                    .map(|raw| raw.to_vec())
+                    .map_err(|e| HsmError::SigningFailed(e.to_string()))
+            } else {
+                crate::der::signature_to_raw(&signature)
+            }
         })
     }
 

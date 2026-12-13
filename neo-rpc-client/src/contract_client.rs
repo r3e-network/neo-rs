@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// Contract related operations through RPC API
 /// Matches C# `ContractClient`
+#[derive(Debug)]
 pub struct ContractClient {
     /// The RPC client instance
     rpc_client: Arc<RpcClient>,
@@ -33,6 +34,12 @@ impl ContractClient {
     #[must_use]
     pub const fn new(rpc_client: Arc<RpcClient>) -> Self {
         Self { rpc_client }
+    }
+
+    /// Exposes the underlying RPC client for internal API wrappers.
+    #[must_use]
+    pub(crate) fn rpc_client(&self) -> &Arc<RpcClient> {
+        &self.rpc_client
     }
 
     /// Use RPC method to test invoke operation
@@ -404,11 +411,10 @@ mod tests {
                 .expect("deploy script");
         let deploy_script_b64 = general_purpose::STANDARD.encode(&deploy_script);
 
-        let balance_args = vec![serde_json::json!(sender.to_string())];
-        let balance_script = ContractClient::build_dynamic_call_script(
+        let balance_script = crate::contract_script::build_hash160_call_script(
             &GasToken::new().hash(),
             "balanceOf",
-            &balance_args,
+            &sender,
             CallFlags::ALL,
         )
         .expect("balance script");

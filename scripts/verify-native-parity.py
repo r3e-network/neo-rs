@@ -61,10 +61,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-# The node targets Neo N3 v3.11.2, so that tag is the baseline. Do NOT default to
+# The node targets Neo N3 v3.11.3, so that tag is the baseline. Do NOT default to
 # master-n3: it is a moving development branch and can expose methods the release
 # does not have, which would report false "missing in Rust" diffs.
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.2")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
 
 RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
 

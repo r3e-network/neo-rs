@@ -26,13 +26,13 @@ use neo_system::{
 use std::time::Duration;
 
 /// Converts a recorded nanosecond total into milliseconds for log fields.
-pub fn nanos_to_millis(nanos: u64) -> f64 {
+pub(crate) fn nanos_to_millis(nanos: u64) -> f64 {
     nanos as f64 / 1_000_000.0
 }
 
 /// Per-run block accounting that never counts skipped archive records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImportCounters {
+pub(crate) struct ImportCounters {
     /// Blocks this run accepted into the local chain.
     pub imported_blocks: u64,
     /// Accepted blocks with zero transactions.
@@ -60,7 +60,7 @@ impl ImportCounters {
     /// Callers must only invoke this for blocks they actually persisted. Archive
     /// records skipped because the height was already present must not reach
     /// this method.
-    pub fn record_block(&mut self, transaction_count: usize) {
+    pub(crate) fn record_block(&mut self, transaction_count: usize) {
         self.imported_blocks = self.imported_blocks.saturating_add(1);
         if transaction_count == 0 {
             self.empty_blocks = self.empty_blocks.saturating_add(1);
@@ -78,7 +78,7 @@ impl ImportCounters {
     /// [`Self::record_block`] instead. Those blocks are accepted exactly like any
     /// other block, so the block and empty-block totals advance by the batch size
     /// while the batch counters record how the work was grouped.
-    pub fn record_empty_batch(&mut self, blocks: usize) {
+    pub(crate) fn record_empty_batch(&mut self, blocks: usize) {
         let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
         self.imported_blocks = self.imported_blocks.saturating_add(blocks);
         self.empty_blocks = self.empty_blocks.saturating_add(blocks);
@@ -87,7 +87,7 @@ impl ImportCounters {
     }
 
     /// Returns `self - earlier` field by field, saturating at zero.
-    pub fn delta_since(&self, earlier: Self) -> Self {
+    pub(crate) fn delta_since(&self, earlier: Self) -> Self {
         Self {
             imported_blocks: self.imported_blocks.saturating_sub(earlier.imported_blocks),
             empty_blocks: self.empty_blocks.saturating_sub(earlier.empty_blocks),
@@ -109,7 +109,7 @@ impl ImportCounters {
     /// A zero (or sub-epsilon) window yields `0.0` instead of an infinity or a
     /// NaN, so a progress emission that lands in the same clock tick as the
     /// previous one stays numerically safe.
-    pub fn blocks_per_sec(&self, elapsed: Duration) -> f64 {
+    pub(crate) fn blocks_per_sec(&self, elapsed: Duration) -> f64 {
         let secs = elapsed.as_secs_f64();
         if secs <= f64::EPSILON {
             return 0.0;
@@ -125,7 +125,7 @@ impl ImportCounters {
 /// coalesced 13 million blocks into one commit per checkpoint reports a few
 /// thousand flushes carrying every record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LogsDeltas {
+pub(crate) struct LogsDeltas {
     /// Commits that wrote at least one application-log record.
     pub flush_count: u64,
     /// Records those commits wrote.
@@ -144,7 +144,7 @@ pub struct LogsDeltas {
 /// Defined here, next to the telemetry it carries, so that the RocksDB-backed
 /// importer and the stub importer return the same type.
 #[derive(Debug, Clone, Copy)]
-pub struct ImportSummary {
+pub(crate) struct ImportSummary {
     pub declared_start: u32,
     pub declared_count: u32,
     pub imported: u64,
@@ -174,7 +174,7 @@ fn duration_delta_nanos(current: Duration, earlier: Duration) -> u64 {
 
 /// Delta of the direct-dispatch counters across one import run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FastPathDeltas {
+pub(crate) struct FastPathDeltas {
     pub direct_attempts: u64,
     pub direct_halts: u64,
     pub direct_faults: u64,
@@ -185,7 +185,7 @@ pub struct FastPathDeltas {
 
 impl FastPathDeltas {
     /// Subtracts a start snapshot from an end snapshot.
-    pub fn between(start: FastPathStatsSnapshot, end: FastPathStatsSnapshot) -> Self {
+    pub(crate) fn between(start: FastPathStatsSnapshot, end: FastPathStatsSnapshot) -> Self {
         Self {
             direct_attempts: u64_delta(end.direct_attempts, start.direct_attempts),
             direct_halts: u64_delta(end.direct_halts, start.direct_halts),
@@ -202,7 +202,7 @@ impl FastPathDeltas {
 
 /// Delta of the speculative-scheduler counters across one import run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ParallelDeltas {
+pub(crate) struct ParallelDeltas {
     pub speculative_blocks: u64,
     pub speculative_transactions: u64,
     pub conflicts: u64,
@@ -214,7 +214,10 @@ pub struct ParallelDeltas {
 
 impl ParallelDeltas {
     /// Subtracts a start snapshot from an end snapshot.
-    pub fn between(start: ParallelExecutionSnapshot, end: ParallelExecutionSnapshot) -> Self {
+    pub(crate) fn between(
+        start: ParallelExecutionSnapshot,
+        end: ParallelExecutionSnapshot,
+    ) -> Self {
         Self {
             speculative_blocks: u64_delta(end.speculative_blocks, start.speculative_blocks),
             speculative_transactions: u64_delta(
@@ -243,7 +246,7 @@ impl ParallelDeltas {
 /// and [`Self::state_label`] reports that explicitly instead of implying a
 /// measured zero cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PersistenceProfileDeltas {
+pub(crate) struct PersistenceProfileDeltas {
     /// Profiling state when the start snapshot was captured.
     pub start_enabled: bool,
     /// Profiling state when the end snapshot was captured.
@@ -297,7 +300,7 @@ pub struct PersistenceProfileDeltas {
 /// and the `store_*` stages are inside `store_commit`. Each value is a separate
 /// stage measurement and must never be summed into disjoint wall time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EmptyBlockProfileDeltas {
+pub(crate) struct EmptyBlockProfileDeltas {
     /// Transaction-free blocks persisted while profiling was enabled.
     pub blocks: u64,
     pub snapshot_open_nanos: u64,
@@ -325,7 +328,10 @@ pub struct EmptyBlockProfileDeltas {
 
 impl EmptyBlockProfileDeltas {
     /// Subtracts a start snapshot from an end snapshot.
-    pub fn between(start: &EmptyBlockProfileSnapshot, end: &EmptyBlockProfileSnapshot) -> Self {
+    pub(crate) fn between(
+        start: &EmptyBlockProfileSnapshot,
+        end: &EmptyBlockProfileSnapshot,
+    ) -> Self {
         Self {
             blocks: u64_delta(end.blocks, start.blocks),
             snapshot_open_nanos: duration_delta_nanos(end.snapshot_open, start.snapshot_open),
@@ -373,7 +379,10 @@ impl EmptyBlockProfileDeltas {
 
 impl PersistenceProfileDeltas {
     /// Subtracts a start snapshot from an end snapshot.
-    pub fn between(start: &ExecutionProfileSnapshot, end: &ExecutionProfileSnapshot) -> Self {
+    pub(crate) fn between(
+        start: &ExecutionProfileSnapshot,
+        end: &ExecutionProfileSnapshot,
+    ) -> Self {
         Self {
             start_enabled: start.enabled,
             end_enabled: end.enabled,
@@ -452,7 +461,7 @@ impl PersistenceProfileDeltas {
     }
 
     /// Label describing whether the stage deltas were actually measured.
-    pub fn state_label(&self) -> &'static str {
+    pub(crate) fn state_label(&self) -> &'static str {
         match (self.start_enabled, self.end_enabled) {
             (true, true) => "enabled",
             // Nested MPT/store sinks follow the profiling switch, so a state

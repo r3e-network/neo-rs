@@ -1,15 +1,18 @@
 //! RPC invocation sessions mirroring `Neo.Plugins.RpcServer.Session`.
 
 use parking_lot::{Mutex, MutexGuard};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use neo_native_contracts::native::ledger_contract::LedgerContract;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
+use neo_primitives::UInt160;
 use neo_primitives::Verifiable;
 use neo_protocol::payloads::Signer;
+use neo_protocol::payloads::block::Block;
+use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
@@ -25,7 +28,7 @@ use uuid::Uuid;
 use crate::diagnostic::Diagnostic;
 
 /// Trait representing an iterator stored within an RPC session.
-pub trait SessionIterator: Send {
+pub(crate) trait SessionIterator: Send {
     fn next(&mut self) -> bool;
     fn value(&self) -> StackItem;
     fn dispose(&mut self);
@@ -64,6 +67,7 @@ pub struct Session {
     diagnostic: Mutex<Option<Diagnostic>>,
     iterators: Mutex<HashMap<Uuid, IteratorEntry>>,
     iterator_lookup: Mutex<HashMap<u32, Uuid>>,
+    drained_iterators: Mutex<HashSet<u32>>,
     /// Last activity instant used for the idle timeout.
     idle_since: Mutex<Instant>,
     /// Creation instant used for the absolute lifetime cap that activity can
@@ -72,6 +76,16 @@ pub struct Session {
     /// Identity of the client that created the session (peer address or
     /// connection key), used to enforce per-client session quotas.
     client_key: Option<String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("script_len", &self.script.len())
+            .field("created_at", &self.created_at)
+            .field("client_key", &self.client_key)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -100,6 +114,7 @@ impl SessionIterator for StorageSessionIterator {
 }
 
 impl Session {
+    /// Executes `script` inside a stateful VM session and retains any resulting iterators.
     pub fn new(
         system: Arc<NeoSystem>,
         script: Vec<u8>,
@@ -110,26 +125,60 @@ impl Session {
     ) -> Result<Self, String> {
         let store_cache = system.store_cache();
         let snapshot_cache = Arc::new(store_cache.data_cache().clone());
+        let ledger = LedgerContract::new();
+        let settings = system.settings();
+        let current_index = ledger.current_index(&store_cache).unwrap_or(0);
 
-        let tx_container = signers.as_ref().map(|signer_list| {
-            let mut tx = Transaction::new();
-            tx.set_version(0);
-            tx.set_nonce(neo_primitives::random::random_u32());
-            let valid_until = LedgerContract::new()
-                .current_index(&store_cache)
-                .unwrap_or(0)
-                .saturating_add(system.max_valid_until_block_increment());
-            tx.set_valid_until_block(valid_until);
+        // C# RpcServer.GetApplicationEngine always supplies a Transaction container
+        // (even without explicit signers) and a dummy persisting block.
+        let mut tx = Transaction::new();
+        tx.set_version(0);
+        tx.set_nonce(neo_primitives::random::random_u32());
+        let valid_until = current_index.saturating_add(system.max_valid_until_block_increment());
+        tx.set_valid_until_block(valid_until);
+        tx.set_attributes(Vec::<TransactionAttribute>::new());
+        tx.set_script(script.clone());
+        if let Some(signer_list) = &signers {
             tx.set_signers(signer_list.clone());
-            tx.set_attributes(Vec::<TransactionAttribute>::new());
-            tx.set_script(script.clone());
             if let Some(ws) = &witnesses {
                 tx.set_witnesses(ws.clone());
             } else {
                 tx.set_witnesses(vec![Witness::new(); signer_list.len()]);
             }
-            Arc::new(tx) as Arc<dyn Verifiable>
-        });
+        } else {
+            tx.set_signers(vec![Signer::new(
+                UInt160::zero(),
+                neo_primitives::WitnessScope::NONE,
+            )]);
+            tx.set_witnesses(witnesses.unwrap_or_default());
+        }
+        let tx_container = Some(Arc::new(tx) as Arc<dyn Verifiable>);
+
+        let dummy_block = {
+            let mut header = Header::new();
+            header.set_nonce(0);
+            header.set_next_consensus(UInt160::zero());
+            header.set_primary_index(0);
+            header.witness = Witness::empty();
+            if let Ok(prev_hash) = ledger.current_hash(store_cache.data_cache())
+                && let Ok(Some(prev_block)) =
+                    ledger.get_trimmed_block(store_cache.data_cache(), &prev_hash)
+            {
+                header.set_index(prev_block.header.index().saturating_add(1));
+                header.set_prev_hash(prev_hash);
+                header.set_timestamp(
+                    prev_block
+                        .header
+                        .timestamp
+                        .saturating_add(u64::from(settings.milliseconds_per_block)),
+                );
+            } else {
+                header.set_index(current_index.saturating_add(1));
+            }
+            let mut block = Block::new();
+            block.header = header;
+            Some(block)
+        };
 
         let diagnostic_box = diagnostic
             .clone()
@@ -139,7 +188,7 @@ impl Session {
             TriggerType::Application,
             tx_container,
             Arc::clone(&snapshot_cache),
-            None,
+            dummy_block,
             system.settings().clone(),
             gas_limit,
             diagnostic_box,
@@ -159,36 +208,44 @@ impl Session {
             diagnostic: Mutex::new(diagnostic),
             iterators: Mutex::new(HashMap::new()),
             iterator_lookup: Mutex::new(HashMap::new()),
+            drained_iterators: Mutex::new(HashSet::new()),
             idle_since: Mutex::new(Instant::now()),
             created_at: Instant::now(),
             client_key: None,
         })
     }
 
+    /// Returns the script executed by this session.
     pub fn script(&self) -> &[u8] {
         &self.script
     }
 
+    /// Locks and returns the session's [`ApplicationEngine`].
     pub fn engine(&self) -> MutexGuard<'_, ApplicationEngine> {
         self.engine.lock()
     }
 
+    /// Locks and returns mutable access to the session's [`ApplicationEngine`].
     pub fn engine_mut(&self) -> MutexGuard<'_, ApplicationEngine> {
         self.engine()
     }
 
+    /// Returns a clone of the optional execution diagnostic attached to this session.
     pub fn diagnostic(&self) -> Option<Diagnostic> {
         self.diagnostic.lock().clone()
     }
 
+    /// Returns the snapshot cache backing this session.
     pub const fn snapshot(&self) -> &StoreCache {
         &self.snapshot
     }
 
+    /// Returns `true` if the session currently retains any registered iterators.
     pub fn has_iterators(&self) -> bool {
         !self.iterators.lock().is_empty()
     }
 
+    /// Registers a VM iterator interop handle and returns its session-scoped UUID.
     pub fn register_iterator_interface(
         &self,
         interface: &Arc<dyn VmInteropInterface>,
@@ -217,6 +274,45 @@ impl Session {
         Some(uuid)
     }
 
+    /// Drains up to `max_items` values from a VM iterator interop handle and reports whether
+    /// additional items remain (`truncated`), disposing the iterator immediately afterwards.
+    pub fn drain_iterator_interface(
+        &self,
+        interface: &Arc<dyn VmInteropInterface>,
+        max_items: usize,
+    ) -> Option<(Vec<StackItem>, bool)> {
+        let iterator_interop = interface.as_any().downcast_ref::<IteratorInterop>()?;
+        let iterator_id = iterator_interop.id();
+
+        let existing_uuid = self.iterator_lookup.lock().remove(&iterator_id);
+        let mut entry = if let Some(uuid) = existing_uuid {
+            self.iterators.lock().remove(&uuid)?
+        } else {
+            let taken = {
+                let mut engine_guard = self.engine.lock();
+                engine_guard.take_storage_iterator(iterator_id)
+            };
+            if let Some(iterator) = taken {
+                IteratorEntry {
+                    inner: Box::new(StorageSessionIterator::new(iterator)),
+                }
+            } else if self.drained_iterators.lock().contains(&iterator_id) {
+                return Some((Vec::new(), false));
+            } else {
+                return None;
+            }
+        };
+        self.drained_iterators.lock().insert(iterator_id);
+
+        let mut items = Vec::with_capacity(max_items.min(1024));
+        while items.len() < max_items && entry.next() {
+            items.push(entry.value());
+        }
+        let truncated = entry.next();
+        Some((items, truncated))
+    }
+
+    /// Advances the iterator identified by `iterator_id` up to `count` items and returns them.
     pub fn traverse_iterator(
         &self,
         iterator_id: &Uuid,
@@ -360,6 +456,39 @@ mod tests {
         assert!(
             session.is_expired(idle, max_lifetime),
             "idle refresh must not extend the absolute lifetime"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_without_signers_provides_dummy_tx_and_persisting_block() {
+        let system = test_system();
+        let ledger = neo_native_contracts::native::ledger_contract::LedgerContract::new();
+        let store_cache = system.store_cache();
+        let tip_index = ledger.current_index(&store_cache).unwrap_or(0);
+
+        let mut sb = neo_vm::ScriptBuilder::new();
+        sb.emit_syscall("System.Runtime.GetScriptContainer")
+            .unwrap();
+        sb.emit_syscall("System.Runtime.GetTime").unwrap();
+        sb.emit_opcode(OpCode::RET);
+
+        let session = Session::new(system, sb.to_array(), None, None, 100_000_000, None)
+            .expect("session with default container and dummy persisting block");
+
+        let engine = session.engine();
+        assert_eq!(engine.state(), neo_vm::VmState::HALT);
+        assert_eq!(engine.result_stack().len(), 2);
+        let dummy_time = engine.result_stack().peek(0).unwrap().as_int().unwrap();
+        assert!(dummy_time >= num_bigint::BigInt::from(0u8));
+        let container_arr = engine.result_stack().peek(1).unwrap().as_array().unwrap();
+        assert!(!container_arr.is_empty());
+        assert_eq!(
+            engine
+                .persisting_block()
+                .expect("dummy persisting block")
+                .header
+                .index(),
+            tip_index + 1
         );
     }
 }

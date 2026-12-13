@@ -1,0 +1,336 @@
+use super::account::Nep6Account;
+use super::wallet::Nep6Wallet;
+use crate::account::{Contract, StandardWalletAccount, WalletAccount};
+use crate::key_pair::KeyPair;
+use crate::wallet::{Version, Wallet, WalletError, WalletResult};
+use neo_primitives::UInt160;
+use std::sync::Arc;
+
+impl Wallet for Nep6Wallet {
+    fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("")
+    }
+
+    fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    fn version(&self) -> &Version {
+        &self.version
+    }
+
+    fn contains(&self, script_hash: &UInt160) -> bool {
+        self.accounts
+            .read()
+            .is_ok_and(|a| a.contains_key(script_hash))
+    }
+
+    fn create_account(&self, private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
+        let key_pair = KeyPair::from_private_key(private_key)?;
+        let nep2 = self
+            .stored_password()
+            .map(|pw| self.encrypt_for_storage(&key_pair, &pw))
+            .transpose()?;
+        let account = self.account_from_key(key_pair, nep2)?;
+        self.insert_account(account)
+    }
+
+    fn create_account_with_contract(
+        &self,
+        contract: Contract,
+        key_pair: Option<KeyPair>,
+    ) -> WalletResult<Arc<dyn WalletAccount>> {
+        let inner = match key_pair {
+            Some(key) => {
+                let nep2 = self
+                    .stored_password()
+                    .map(|pw| self.encrypt_for_storage(&key, &pw))
+                    .transpose()?;
+                StandardWalletAccount::new_with_key(
+                    key,
+                    Some(contract),
+                    self.protocol_settings.clone(),
+                    nep2,
+                )
+            }
+            None => StandardWalletAccount::new_watch_only(
+                contract.script_hash(),
+                Some(contract),
+                self.protocol_settings.clone(),
+            ),
+        };
+        inner.set_scrypt_parameters(self.scrypt);
+        self.insert_account(Nep6Account::new(inner, None))
+    }
+
+    fn create_account_watch_only(
+        &self,
+        script_hash: UInt160,
+    ) -> WalletResult<Arc<dyn WalletAccount>> {
+        let inner = StandardWalletAccount::new_watch_only(
+            script_hash,
+            None,
+            self.protocol_settings.clone(),
+        );
+        self.insert_account(Nep6Account::new(inner, None))
+    }
+
+    fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
+        let mut accounts = self
+            .accounts
+            .write()
+            .map_err(|_| WalletError::WalletLocked)?;
+        Ok(accounts.remove(script_hash).is_some())
+    }
+
+    fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
+        let accounts = self.accounts.read().ok()?;
+        // The handle shares its key material and the wallet unlock flag with the
+        // stored entry, so `Wallet::lock` revokes it even after it was handed
+        // out.
+        accounts
+            .get(script_hash)
+            .map(|a| Arc::new(a.clone()) as Arc<dyn WalletAccount>)
+    }
+
+    fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
+        self.accounts
+            .read()
+            .map(|a| {
+                a.values()
+                    .cloned()
+                    .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
+        let accounts = self.accounts.read().ok()?;
+        accounts
+            .values()
+            .find(|a| a.is_default())
+            .or_else(|| accounts.values().next())
+            .cloned()
+            .map(|a| Arc::new(a) as Arc<dyn WalletAccount>)
+    }
+
+    fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
+        let mut accounts = self
+            .accounts
+            .write()
+            .map_err(|_| WalletError::WalletLocked)?;
+        if !accounts.contains_key(script_hash) {
+            return Err(WalletError::AccountNotFound(*script_hash));
+        }
+        for (hash, account) in accounts.iter_mut() {
+            account.inner.set_is_default(hash == script_hash);
+        }
+        Ok(())
+    }
+
+    fn import_wif(&self, wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+        let key_pair = KeyPair::from_wif(wif)?;
+        let nep2 = self
+            .stored_password()
+            .map(|pw| self.encrypt_for_storage(&key_pair, &pw))
+            .transpose()?;
+        let account = self.account_from_key(key_pair, nep2)?;
+        self.insert_account(account)
+    }
+
+    fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+        let version = self.protocol_settings.address_version;
+        let key_pair =
+            KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)?;
+        let stored_nep2 = match self.stored_password() {
+            Some(wallet_password) if wallet_password.as_str() != password => key_pair
+                .to_nep2_with_params(&wallet_password, version, &self.scrypt)
+                .map_err(|e| WalletError::SigningFailed(e.to_string()))?,
+            Some(_) => nep2_key.to_string(),
+            None => {
+                if !self.verify_password(password)? {
+                    return Err(WalletError::InvalidPassword);
+                }
+                nep2_key.to_string()
+            }
+        };
+        let account = self.account_from_key(key_pair, Some(stored_nep2))?;
+        self.insert_account(account)
+    }
+
+    fn export(&self, path: &str, password: &str) -> WalletResult<()> {
+        // An empty password falls back to the one this wallet was opened or
+        // unlocked with. Accounts that already carry an encrypted key keep it;
+        // transient key material is encrypted here rather than written in the
+        // clear. Without any password the write is refused.
+        self.write_file(
+            path,
+            self.resolved_password(password)
+                .as_deref()
+                .map(String::as_str),
+        )
+    }
+
+    fn change_password(&self, old_password: &str, new_password: &str) -> WalletResult<bool> {
+        if !self.verify_password(old_password)? {
+            return Err(WalletError::InvalidPassword);
+        }
+        let version = self.protocol_settings.address_version;
+        let mut accounts = self
+            .accounts
+            .write()
+            .map_err(|_| WalletError::WalletLocked)?;
+
+        let mut staged = Vec::with_capacity(accounts.len());
+        for (&script_hash, account) in accounts.iter() {
+            let new_nep2 = if let Some(existing_nep2) = account.inner.nep2_key() {
+                if let Some(key) = account.inner.key_for_persistence() {
+                    key.to_nep2_with_params(new_password, version, &self.scrypt)
+                        .map_err(|e| WalletError::SigningFailed(e.to_string()))?
+                } else {
+                    let key = KeyPair::from_nep2_string_with_params(
+                        &existing_nep2,
+                        old_password,
+                        version,
+                        &account.inner.scrypt_parameters(),
+                    )?;
+                    key.to_nep2_with_params(new_password, version, &self.scrypt)
+                        .map_err(|e| WalletError::SigningFailed(e.to_string()))?
+                }
+            } else if let Some(key) = account.inner.key_for_persistence() {
+                key.to_nep2_with_params(new_password, version, &self.scrypt)
+                    .map_err(|e| WalletError::SigningFailed(e.to_string()))?
+            } else {
+                continue;
+            };
+            staged.push((script_hash, new_nep2));
+        }
+
+        for (script_hash, new_nep2) in staged {
+            if let Some(account) = accounts.get_mut(&script_hash) {
+                account.inner.set_nep2_key(Some(new_nep2));
+                account.inner.set_scrypt_parameters(self.scrypt);
+                if account.lock {
+                    account.inner.lock();
+                }
+            }
+        }
+        drop(accounts);
+        // Later writes must use the new password for accounts that only hold
+        // transient key material.
+        self.remember_password(new_password);
+        Ok(true)
+    }
+
+    fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
+        if !self.unlock_state.is_unlocked() {
+            return Err(WalletError::WalletLocked);
+        }
+        let accounts = self
+            .accounts
+            .read()
+            .map_err(|_| WalletError::WalletLocked)?;
+        let account = accounts
+            .get(script_hash)
+            .ok_or(WalletError::AccountNotFound(*script_hash))?;
+        let key = account.get_key().ok_or(WalletError::AccountLocked)?;
+        key.sign(data)
+    }
+
+    fn unlock(&self, password: &str) -> WalletResult<bool> {
+        if let Some(expected) = self.stored_password()
+            && expected.as_str() != password
+        {
+            return Ok(false);
+        }
+        let version = self.protocol_settings.address_version;
+        let mut accounts = self
+            .accounts
+            .write()
+            .map_err(|_| WalletError::WalletLocked)?;
+        // Verify across every encrypted account first: a half-applied unlock
+        // would leave the shared flag inconsistent with the key material.
+        for account in accounts.values() {
+            if account.inner.nep2_key().is_some() && !account.inner.verify_password(password)? {
+                return Ok(false);
+            }
+        }
+        for account in accounts.values_mut() {
+            if account.inner.nep2_key().is_none()
+                && let Some(key) = account.inner.key_for_persistence()
+            {
+                let nep2 = key.to_nep2_with_params(password, version, &self.scrypt)?;
+                account.inner.set_nep2_key(Some(nep2));
+                account.inner.set_scrypt_parameters(self.scrypt);
+            }
+            // An account locked in its wallet file stays locked.
+            if account.inner.nep2_key().is_some() && !account.lock {
+                let _ = account.inner.unlock(password)?;
+            }
+        }
+        drop(accounts);
+        self.unlock_state.set_unlocked(true);
+        // Keep the password: accounts added later may only hold transient key
+        // material and must be encrypted before they can be persisted.
+        self.remember_password(password);
+        Ok(true)
+    }
+
+    fn lock(&self) {
+        if let Ok(mut accounts) = self.accounts.write() {
+            for account in accounts.values_mut() {
+                account.inner.lock();
+            }
+        }
+        // Revoke secret access for handles that outlived this wallet call. They
+        // share both the key material above and this flag, so a decrypted key
+        // they still hold is unreachable from now on.
+        self.unlock_state.set_unlocked(false);
+        if let Ok(mut guard) = self.password.write() {
+            guard.0 = None;
+        }
+    }
+
+    fn verify_password(&self, password: &str) -> WalletResult<bool> {
+        if let Some(expected) = self.stored_password()
+            && expected.as_str() != password
+        {
+            return Ok(false);
+        }
+        let accounts = self
+            .accounts
+            .read()
+            .map_err(|_| WalletError::WalletLocked)?;
+        for account in accounts.values() {
+            if account.inner.nep2_key().is_some() && !account.inner.verify_password(password)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn save(&self) -> WalletResult<()> {
+        let Some(path) = self.path.clone() else {
+            return Err(WalletError::Other("wallet has no path".to_string()));
+        };
+        let password = self.stored_password();
+        if let Some(ref pw) = password {
+            let version = self.protocol_settings.address_version;
+            let mut accounts = self
+                .accounts
+                .write()
+                .map_err(|_| WalletError::WalletLocked)?;
+            for account in accounts.values_mut() {
+                if account.inner.nep2_key().is_none()
+                    && let Some(key) = account.inner.key_for_persistence()
+                {
+                    let nep2 = key.to_nep2_with_params(pw, version, &self.scrypt)?;
+                    account.inner.set_nep2_key(Some(nep2));
+                    account.inner.set_scrypt_parameters(self.scrypt);
+                }
+            }
+        }
+        self.write_file(&path, password.as_deref().map(String::as_str))
+    }
+}

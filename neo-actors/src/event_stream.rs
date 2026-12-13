@@ -2,7 +2,7 @@ use super::actor_ref::ActorRef;
 use parking_lot::RwLock;
 use std::{any::TypeId, collections::HashMap, sync::Arc};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct EventStream {
     subscribers: RwLock<HashMap<TypeId, Vec<ActorRef>>>,
 }
@@ -64,7 +64,7 @@ impl EventStream {
 }
 
 /// Clonable handle for publishing and subscribing to typed actor events.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EventStreamHandle {
     inner: Arc<EventStream>,
 }

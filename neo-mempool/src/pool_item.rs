@@ -1,11 +1,51 @@
+use neo_primitives::UInt256;
 use neo_protocol::payloads::{Transaction, TransactionAttributeType};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Lock-free, copyable sort key mirroring C# `PoolItem.CompareTo` ordering:
+/// `(high_priority asc, fee_per_byte asc, network_fee asc, hash desc)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PriorityKey {
+    pub high_priority: bool,
+    pub fee_per_byte: i64,
+    pub network_fee: i64,
+    pub hash: UInt256,
+}
+
+impl PriorityKey {
+    pub(crate) fn from_tx(tx: &Transaction) -> Self {
+        Self {
+            high_priority: tx
+                .get_attribute(TransactionAttributeType::HighPriority)
+                .is_some(),
+            fee_per_byte: tx.fee_per_byte(),
+            network_fee: tx.network_fee(),
+            hash: tx.hash(),
+        }
+    }
+}
+
+impl Ord for PriorityKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.high_priority
+            .cmp(&other.high_priority)
+            .then_with(|| self.fee_per_byte.cmp(&other.fee_per_byte))
+            .then_with(|| self.network_fee.cmp(&other.network_fee))
+            .then_with(|| other.hash.cmp(&self.hash))
+    }
+}
+
+impl PartialOrd for PriorityKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A transaction held in the memory pool, wrapping it with bookkeeping
 /// metadata. Mirrors the C# `Neo.Ledger.PoolItem`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct PoolItem {
     /// The pooled transaction.
     pub transaction: Arc<Transaction>,
@@ -13,58 +53,48 @@ pub struct PoolItem {
     pub timestamp: SystemTime,
     /// Time of the last broadcast, used to decide when to rebroadcast.
     pub last_broadcast_timestamp: SystemTime,
+    /// Cached priority key (immutable once a transaction enters the pool).
+    pub(crate) priority: PriorityKey,
+    /// Whether this transaction's state-independent witnesses already passed verification.
+    pub(crate) state_independent_verified: bool,
 }
 
 impl PoolItem {
     pub(crate) fn new(tx: Transaction) -> Self {
+        Self::new_with_verified(tx, false)
+    }
+
+    pub(crate) fn new_verified(tx: Transaction) -> Self {
+        Self::new_with_verified(tx, true)
+    }
+
+    fn new_with_verified(tx: Transaction, state_independent_verified: bool) -> Self {
         let now = SystemTime::now();
+        let priority = PriorityKey::from_tx(&tx);
         Self {
             transaction: Arc::new(tx),
             timestamp: now,
             last_broadcast_timestamp: now,
+            priority,
+            state_independent_verified,
         }
     }
 
     /// Orders this item's transaction against another by high-priority flag,
     /// fee per byte, network fee, and finally descending hash.
     pub fn compare_to_transaction(&self, other_tx: &Transaction) -> Ordering {
-        let self_high = self
-            .transaction
-            .get_attribute(TransactionAttributeType::HighPriority)
-            .is_some();
-        let other_high = other_tx
-            .get_attribute(TransactionAttributeType::HighPriority)
-            .is_some();
-        let ret = self_high.cmp(&other_high);
-        if ret != Ordering::Equal {
-            return ret;
-        }
-
-        let ret = self
-            .transaction
-            .fee_per_byte()
-            .cmp(&other_tx.fee_per_byte());
-        if ret != Ordering::Equal {
-            return ret;
-        }
-
-        let ret = self.transaction.network_fee().cmp(&other_tx.network_fee());
-        if ret != Ordering::Equal {
-            return ret;
-        }
-
-        other_tx.hash().cmp(&self.transaction.hash())
+        self.priority.cmp(&PriorityKey::from_tx(other_tx))
     }
 
     /// Orders this item against another pool item using the fee priority rules.
     pub fn compare_to(&self, other: &PoolItem) -> Ordering {
-        self.compare_to_transaction(&other.transaction)
+        self.priority.cmp(&other.priority)
     }
 }
 
 impl PartialEq for PoolItem {
     fn eq(&self, other: &Self) -> bool {
-        self.transaction.hash() == other.transaction.hash()
+        self.priority.hash == other.priority.hash
     }
 }
 

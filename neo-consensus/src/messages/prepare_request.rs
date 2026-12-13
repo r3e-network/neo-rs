@@ -101,12 +101,14 @@ impl PrepareRequestMessage {
         view_number: u8,
         validator_index: u8,
     ) -> ConsensusResult<Self> {
-        Self::read_body(
-            &mut MemoryReader::new(data),
-            block_index,
-            view_number,
-            validator_index,
-        )
+        let mut reader = MemoryReader::new(data);
+        let msg = Self::read_body(&mut reader, block_index, view_number, validator_index)?;
+        if reader.position() != data.len() {
+            return Err(crate::ConsensusError::invalid_proposal(
+                "PrepareRequest trailing bytes",
+            ));
+        }
+        Ok(msg)
     }
 
     /// Reads the message body (everything after the common header) from `reader`.
@@ -121,11 +123,6 @@ impl PrepareRequestMessage {
         let version = reader
             .read_u32()
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest version"))?;
-        if version != 0 {
-            return Err(crate::ConsensusError::invalid_proposal(
-                "PrepareRequest version must be 0",
-            ));
-        }
 
         let prev_hash = <UInt256 as Serializable>::deserialize(reader)
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest prev_hash"))?;
@@ -188,11 +185,6 @@ impl PrepareRequestMessage {
                 expected: expected_primary,
                 got: self.validator_index,
             });
-        }
-        if self.version != 0 {
-            return Err(crate::ConsensusError::invalid_proposal(
-                "PrepareRequest version must be 0",
-            ));
         }
 
         // C# enforces distinct transaction hashes.
@@ -266,5 +258,13 @@ mod tests {
 
         assert!(msg.validate(0).is_ok());
         assert!(msg.validate(1).is_err());
+    }
+
+    #[test]
+    fn test_prepare_request_deserialize_rejects_trailing_bytes() {
+        let msg = PrepareRequestMessage::new(100, 0, 0, 0, UInt256::zero(), 1000, 1, vec![]);
+        let mut data = msg.serialize();
+        data.push(0x00);
+        assert!(PrepareRequestMessage::deserialize_body(&data, 100, 0, 0).is_err());
     }
 }

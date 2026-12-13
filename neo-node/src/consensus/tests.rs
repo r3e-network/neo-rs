@@ -118,3 +118,710 @@ async fn tee_ordered_candidates_fail_closed_against_local_view() {
     runtime.shutdown().expect("runtime shutdown");
     system.shutdown().await.expect("system shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_validators_and_compute_next_consensus_respect_committee_boundary() {
+    use neo_native_contracts::native::helpers::NativeHelpers;
+
+    let settings = ProtocolSettings::testnet();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let committee_count = settings.committee_members_count();
+    assert!(committee_count > 1);
+
+    let validators = load_validators(&system);
+    assert!(!validators.is_empty());
+
+    let expected_bft = NativeHelpers::get_bft_address(&validators);
+    // Non-refresh height keeps the current validator BFT address.
+    assert_eq!(
+        compute_next_consensus(&system, 1, &validators),
+        expected_bft
+    );
+    // Refresh height computes via compute_next_block_validators_snapshot cleanly.
+    assert_eq!(
+        compute_next_consensus(&system, committee_count as u32, &validators),
+        expected_bft
+    );
+
+    system.shutdown().await.expect("system shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verification_context_rejects_duplicate_oracle_response_transaction() {
+    use neo_ledger::TransactionVerificationContext;
+    use neo_protocol::payloads::{
+        OracleResponse, OracleResponseCode, Signer, TransactionAttribute, WitnessScope,
+    };
+    use neo_protocol::witness::Witness;
+
+    let settings = ProtocolSettings::testnet();
+    let system = neo_system::NeoSystem::new(settings, None, None).expect("neo system");
+    let store_cache = system.store_cache();
+    let snapshot = store_cache.data_cache();
+
+    let mut verification_context = TransactionVerificationContext::new();
+    let signer_account = neo_primitives::UInt160::from([0x11; 20]);
+
+    let make_oracle_tx = |nonce: u32| {
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_script(vec![0x40]); // RET
+        tx.set_signers(vec![Signer::new(signer_account, WitnessScope::NONE)]);
+        tx.set_attributes(vec![TransactionAttribute::OracleResponse(
+            OracleResponse::new(77, OracleResponseCode::Success, vec![1, 2, 3]),
+        )]);
+        tx.set_witnesses(vec![Witness::new()]);
+        tx
+    };
+
+    let tx1 = make_oracle_tx(1);
+    let tx2 = make_oracle_tx(2);
+    assert!(verification_context.check_transaction(&tx1, &[], snapshot));
+    verification_context.add_transaction(&tx1);
+    assert!(
+        !verification_context.check_transaction(&tx2, &[], snapshot),
+        "duplicate OracleResponse id inside the same block must be rejected even if already verified"
+    );
+
+    system.shutdown().await.expect("system shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn consensus_extensible_screen_and_prev_timestamp_ordering() {
+    use neo_consensus::{
+        ChangeViewMessage, ChangeViewReason, ConsensusMessageType, ConsensusPayload,
+        ConsensusService,
+    };
+    use neo_primitives::UnhandledExceptionPolicy;
+    use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
+    use neo_protocol::witness::Witness;
+    use tokio::sync::mpsc;
+
+    let settings = ProtocolSettings::testnet();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
+        Some("consensus-extensible-test".to_string()),
+        None,
+        Arc::new(settings.clone()),
+    ));
+    let mut actor = ConsensusActor::new(
+        system.clone(),
+        DbftSettings {
+            recovery_logs: String::new(),
+            ignore_recovery_logs: true,
+            auto_start: false,
+            network: settings.network,
+            max_block_size: settings.max_transactions_per_block,
+            max_block_system_fee: 900_000_000_000,
+            exception_policy: UnhandledExceptionPolicy::Continue,
+        },
+        wallet,
+    );
+
+    let validators = load_validators(&system);
+    let validator_infos: Vec<neo_consensus::ValidatorInfo> = validators
+        .iter()
+        .enumerate()
+        .map(|(idx, pk)| neo_consensus::ValidatorInfo {
+            index: idx as u8,
+            public_key: pk.clone(),
+            script_hash: neo_smart_contract::Contract::create_signature_contract(pk.clone())
+                .script_hash(),
+        })
+        .collect();
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let mut service = ConsensusService::new(
+        settings.network,
+        validator_infos.clone(),
+        Some(0),
+        Vec::new(),
+        ev_tx,
+    );
+
+    // Calling set_prev_timestamp after start() preserves prev_timestamp.
+    service.start(1, 20_000, UInt256::zero(), 0).expect("start");
+    service.set_prev_timestamp(12_345);
+    assert_eq!(service.context().prev_timestamp, 12_345);
+
+    actor.validator_infos = validator_infos.clone();
+    actor.service = Some(service);
+    actor.current_block_index = Some(1);
+
+    // Build an unsigned-looking consensus ChangeView payload wrapped in ExtensiblePayload
+    // with mismatched sender; if screened before service.process_message, service state is untouched.
+    let cv = ChangeViewMessage::new(1, 0, 1, 25_000, ChangeViewReason::Timeout);
+    let cp = ConsensusPayload::new(
+        settings.network,
+        1,
+        1,
+        0,
+        ConsensusMessageType::ChangeView,
+        cv.serialize(),
+    );
+    let dummy_sig = vec![0x11; 64];
+    let mut invocation = Vec::with_capacity(2 + 64);
+    invocation.push(0x0c); // PUSHDATA1
+    invocation.push(64);
+    invocation.extend_from_slice(&dummy_sig);
+
+    let mut wrong_sender_payload = ExtensiblePayload::new();
+    wrong_sender_payload.category = "dBFT".to_string();
+    wrong_sender_payload.valid_block_start = 0;
+    wrong_sender_payload.valid_block_end = 1;
+    wrong_sender_payload.sender = validator_infos[0].script_hash; // validator_index is 1, sender is 0 -> mismatch
+    wrong_sender_payload.data = cp.to_message_bytes();
+    wrong_sender_payload.witness = Witness::new_with_scripts(invocation.clone(), Vec::new());
+    actor.on_extensible_payload(wrong_sender_payload);
+    assert!(
+        actor
+            .service
+            .as_ref()
+            .unwrap()
+            .context()
+            .change_views
+            .is_empty(),
+        "mismatched ExtensiblePayload sender must be screened out before service.process_message"
+    );
+
+    let mut bad_window_payload = ExtensiblePayload::new();
+    bad_window_payload.category = "dBFT".to_string();
+    bad_window_payload.valid_block_start = 1; // must be 0
+    bad_window_payload.valid_block_end = 1;
+    bad_window_payload.sender = validator_infos[1].script_hash;
+    bad_window_payload.data = cp.to_message_bytes();
+    bad_window_payload.witness = Witness::new_with_scripts(invocation, Vec::new());
+    actor.on_extensible_payload(bad_window_payload);
+    assert!(
+        actor
+            .service
+            .as_ref()
+            .unwrap()
+            .context()
+            .change_views
+            .is_empty(),
+        "non-zero valid_block_start must be screened out"
+    );
+
+    system.shutdown().await.expect("system shutdown");
+}
+
+#[test]
+fn hardware_wallet_account_without_exportable_keypair_can_sign_consensus() {
+    use neo_consensus::{ConsensusMessageType, ConsensusSignContext, ConsensusSigner};
+    use neo_primitives::UInt160;
+    use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+    use neo_wallets::{KeyPair, Version, WalletAccount, WalletError, WalletResult};
+
+    #[derive(Clone)]
+    struct StubBackend(KeyPair);
+    impl SigningBackend for StubBackend {
+        fn kind(&self) -> &'static str {
+            "HSM"
+        }
+        fn sign_data(&self, data: &[u8]) -> WalletResult<Vec<u8>> {
+            self.0.sign(data)
+        }
+        fn is_locked(&self) -> bool {
+            false
+        }
+        fn lock(&self) {}
+        fn unlock(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+        fn verify_password(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct StubExternalWallet {
+        version: Version,
+        accounts: AccountIndex<StubBackend>,
+        backend: StubBackend,
+        script_hash: UInt160,
+    }
+
+    impl Wallet for StubExternalWallet {
+        fn name(&self) -> &str {
+            "stub-external"
+        }
+        fn path(&self) -> Option<&str> {
+            None
+        }
+        fn version(&self) -> &Version {
+            &self.version
+        }
+        fn contains(&self, script_hash: &UInt160) -> bool {
+            *script_hash == self.script_hash
+        }
+        fn create_account(&self, _private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
+            Err(WalletError::Other("unsupported".to_string()))
+        }
+        fn create_account_with_contract(
+            &self,
+            _contract: Contract,
+            _key_pair: Option<KeyPair>,
+        ) -> WalletResult<Arc<dyn WalletAccount>> {
+            Err(WalletError::Other("unsupported".to_string()))
+        }
+        fn create_account_watch_only(
+            &self,
+            _script_hash: UInt160,
+        ) -> WalletResult<Arc<dyn WalletAccount>> {
+            Err(WalletError::Other("unsupported".to_string()))
+        }
+        fn delete_account(&self, _script_hash: &UInt160) -> WalletResult<bool> {
+            Ok(false)
+        }
+        fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
+            self.accounts.get_account(script_hash)
+        }
+        fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
+            self.accounts.get_accounts()
+        }
+        fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
+            self.accounts.get_default_account()
+        }
+        fn set_default_account(&self, _script_hash: &UInt160) -> WalletResult<()> {
+            Ok(())
+        }
+        fn import_wif(&self, _wif: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+            Err(WalletError::Other("unsupported".to_string()))
+        }
+        fn import_nep2(
+            &self,
+            _nep2_key: &str,
+            _password: &str,
+        ) -> WalletResult<Arc<dyn WalletAccount>> {
+            Err(WalletError::Other("unsupported".to_string()))
+        }
+        fn export(&self, _path: &str, _password: &str) -> WalletResult<()> {
+            Ok(())
+        }
+        fn change_password(&self, _old_password: &str, _new_password: &str) -> WalletResult<bool> {
+            Ok(false)
+        }
+        fn sign(&self, data: &[u8], script_hash: &UInt160) -> WalletResult<Vec<u8>> {
+            if *script_hash != self.script_hash {
+                return Err(WalletError::AccountNotFound(*script_hash));
+            }
+            self.backend.sign_data(data)
+        }
+        fn unlock(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+        fn lock(&self) {}
+        fn verify_password(&self, _password: &str) -> WalletResult<bool> {
+            Ok(true)
+        }
+        fn save(&self) -> WalletResult<()> {
+            Ok(())
+        }
+    }
+
+    let settings = Arc::new(ProtocolSettings::testnet());
+    let key_pair = KeyPair::generate().expect("generate key");
+    let pubkey = key_pair.get_public_key_point().expect("pubkey");
+    let contract = Contract::create_signature_contract(pubkey.clone());
+    let script_hash = contract.script_hash();
+    let backend = StubBackend(key_pair);
+    let account = ExternalKeyAccount::new(
+        backend.clone(),
+        Arc::clone(&settings),
+        Some("hw-validator".to_string()),
+        &pubkey.to_bytes(),
+        script_hash.to_array(),
+    )
+    .expect("create external key account");
+    assert!(account.has_key());
+    assert!(!account.is_locked());
+    assert!(
+        account.get_key().is_none(),
+        "hardware/TEE account must not expose raw software KeyPair"
+    );
+
+    let mut map = HashMap::new();
+    map.insert(script_hash, Arc::new(account));
+    let accounts = AccountIndex::new(map, script_hash);
+    let wallet: Arc<dyn Wallet> = Arc::new(StubExternalWallet {
+        version: Version::nep6(),
+        accounts,
+        backend,
+        script_hash,
+    });
+
+    assert_eq!(find_signing_key(&wallet, &[pubkey]), Some(0));
+
+    let signer = controller::WalletConsensusSigner::new(wallet);
+    assert!(signer.can_sign(&script_hash));
+    let ctx = ConsensusSignContext {
+        block_index: 1,
+        view_number: 0,
+        message_type: ConsensusMessageType::PrepareRequest,
+        proposal_digest: None,
+        commit_block_hash: false,
+    };
+    let sig = signer
+        .sign(b"consensus-payload", &script_hash, &ctx)
+        .expect("WalletConsensusSigner must sign via Wallet::sign without KeyPair");
+    assert_eq!(sig.len(), 64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_proposal_fires_change_view_once_with_block_rejected_by_policy_on_chain_tx() {
+    use super::recovery::apply_proposal_verdict;
+    use neo_consensus::{
+        ChangeViewReason, ConsensusEvent, ConsensusMessageType, ConsensusService,
+        ConsensusSignContext, ConsensusSigner, ProposalTransactionCheck,
+        ProposalTransactionVerdict, RejectionCause, evaluate_proposal_transaction,
+    };
+    use neo_native_contracts::native::NativeHelpers;
+    use neo_primitives::{UInt160, UnhandledExceptionPolicy};
+    use tokio::sync::mpsc;
+
+    let settings = ProtocolSettings::testnet();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let genesis_hash = system.block_hash_at(0).expect("genesis hash");
+    let genesis_block = system
+        .ledger_context()
+        .get_block(&genesis_hash)
+        .expect("genesis block");
+
+    let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
+        Some("consensus-reject-once".to_string()),
+        None,
+        Arc::new(settings.clone()),
+    ));
+    let mut actor = ConsensusActor::new(
+        system.clone(),
+        DbftSettings {
+            recovery_logs: String::new(),
+            ignore_recovery_logs: true,
+            auto_start: false,
+            network: settings.network,
+            max_block_size: settings.max_transactions_per_block,
+            max_block_system_fee: 900_000_000_000,
+            exception_policy: UnhandledExceptionPolicy::Continue,
+        },
+        wallet,
+    );
+
+    let validators = load_validators(&system);
+    let validator_infos: Vec<neo_consensus::ValidatorInfo> = validators
+        .iter()
+        .enumerate()
+        .map(|(idx, pk)| neo_consensus::ValidatorInfo {
+            index: idx as u8,
+            public_key: pk.clone(),
+            script_hash: NativeHelpers::get_bft_address(std::slice::from_ref(pk)),
+        })
+        .collect();
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let mut service = ConsensusService::new(
+        settings.network,
+        validator_infos,
+        Some(1),
+        Vec::new(),
+        ev_tx,
+    );
+    struct DummySigner;
+    impl ConsensusSigner for DummySigner {
+        fn sign(
+            &self,
+            _data: &[u8],
+            _account: &UInt160,
+            _context: &ConsensusSignContext,
+        ) -> neo_consensus::ConsensusResult<Vec<u8>> {
+            Ok(vec![0x55; 64])
+        }
+        fn can_sign(&self, _account: &UInt160) -> bool {
+            true
+        }
+    }
+    service.set_signer(Some(Arc::new(DummySigner)));
+    service
+        .start(
+            1,
+            genesis_block.header.timestamp() + 15_000,
+            genesis_hash,
+            0,
+        )
+        .expect("start");
+
+    // Seed an on-chain/invalid proposal scenario directly through apply_proposal_verdict + guard:
+    let bad_hash = UInt256::from([0xAB; 32]);
+    let mut on_chain_check = ProposalTransactionCheck::verified(10);
+    on_chain_check.already_on_chain = true;
+    let verdict = evaluate_proposal_transaction(
+        &on_chain_check,
+        &neo_consensus::ProposalLimits::new(512, 1024 * 1024, 900_000_000_000),
+    );
+    assert_eq!(
+        verdict,
+        ProposalTransactionVerdict::Reject {
+            reason: ChangeViewReason::BlockRejectedByPolicy,
+            cause: RejectionCause::AlreadyOnChain,
+        }
+    );
+
+    // Calling apply_proposal_verdict for AlreadyOnChain emits BlockRejectedByPolicy
+    // and does NOT record `bad_hash` in `rejected_hashes`.
+    assert!(apply_proposal_verdict(
+        &mut service,
+        &bad_hash,
+        verdict,
+        100
+    ));
+    assert!(
+        service.context().rejected_tx_validators.is_empty(),
+        "AlreadyOnChain must not pollute rejected_tx_validators"
+    );
+    let mut cv_count = 0usize;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(payload) = ev
+            && payload.message_type == ConsensusMessageType::ChangeView
+        {
+            cv_count += 1;
+        }
+    }
+    assert_eq!(cv_count, 1);
+
+    // Simulate prepare_request received with an oversized empty limit or repeated try_prepare_response:
+    // once `proposal_rejected` is set, repeated `try_prepare_response` calls are no-ops until reset.
+    actor.service = Some(service);
+    actor.my_index = Some(1);
+    actor.proposal_rejected = true;
+    // Mark prepare_request_received = true, transactions_available = false on service context.
+    // Even if `try_prepare_response` runs repeatedly, no additional ChangeView is emitted.
+    actor.try_prepare_response(200);
+    actor.try_prepare_response(300);
+    let mut extra_cv = 0usize;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(payload) = ev
+            && payload.message_type == ConsensusMessageType::ChangeView
+        {
+            extra_cv += 1;
+        }
+    }
+    assert_eq!(extra_cv, 0);
+
+    actor.reset_round_state();
+    assert!(!actor.proposal_rejected);
+}
+
+#[test]
+fn backup_proposal_conflict_check_detects_later_or_missing_proposed_hash() {
+    use neo_protocol::payloads::{
+        Signer, Transaction, conflicts::Conflicts, transaction_attribute::TransactionAttribute,
+    };
+
+    let target_tx = Transaction::new();
+    let target_hash = target_tx.hash();
+
+    let mut conflicting_tx = Transaction::new();
+    conflicting_tx.set_attributes(vec![TransactionAttribute::Conflicts(Conflicts {
+        hash: target_hash,
+    })]);
+    let signer = Signer::new(
+        neo_primitives::UInt160::from([0x11; 20]),
+        neo_primitives::WitnessScope::CALLED_BY_ENTRY,
+    );
+    conflicting_tx.set_signers(vec![signer]);
+
+    // When `proposed_hashes` is `[conflicting_tx, target_tx]` and `target_tx` has not been
+    // added to `existing` yet (either later in the batch or missing from mempool),
+    // `conflicts_with_context` must still detect the conflict against `proposed_hashes`.
+    let proposed_hashes: std::collections::HashSet<neo_primitives::UInt256> =
+        [conflicting_tx.hash(), target_hash].into_iter().collect();
+    assert!(
+        super::policy::conflicts_with_context(
+            &conflicting_tx,
+            &proposed_hashes,
+            &std::collections::HashMap::new()
+        ),
+        "conflict against a later or missing proposed hash must be detected"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
+    use neo_consensus::ConsensusEvent;
+    use neo_consensus::messages::PrepareRequestMessage;
+    use neo_p2p::p2p::ProtocolMessage;
+    use neo_p2p::p2p::local_node::BroadcastEvent;
+    use neo_p2p::p2p::messages::NetworkMessage;
+    use neo_p2p::p2p::payloads::InventoryType;
+    use neo_primitives::UnhandledExceptionPolicy;
+
+    let settings = ProtocolSettings::testnet();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let local_node = system
+        .local_node_handle()
+        .local_node_state()
+        .await
+        .expect("local node state");
+    let mut ln_cfg = local_node.config();
+    ln_cfg.broadcast_history_limit = 64;
+    local_node.apply_channels_config(&ln_cfg);
+
+    let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
+        Some("consensus-inv-broadcast".to_string()),
+        None,
+        Arc::new(settings.clone()),
+    ));
+    let mut actor = ConsensusActor::new(
+        system.clone(),
+        DbftSettings {
+            recovery_logs: String::new(),
+            ignore_recovery_logs: true,
+            auto_start: false,
+            network: settings.network,
+            max_block_size: settings.max_transactions_per_block,
+            max_block_system_fee: 2_000_000_000,
+            exception_policy: UnhandledExceptionPolicy::Continue,
+        },
+        wallet,
+    );
+
+    let validators = load_validators(&system);
+    let proposed_tx = UInt256::from([0x7E; 32]);
+    actor.validators = validators;
+    actor.my_index = Some(0);
+
+    let msg =
+        PrepareRequestMessage::new(1, 0, 0, 0, UInt256::zero(), 15_000, 99, vec![proposed_tx]);
+    let payload = neo_consensus::ConsensusPayload {
+        network: settings.network,
+        block_index: 1,
+        validator_index: 0,
+        view_number: 0,
+        message_type: ConsensusMessageType::PrepareRequest,
+        data: msg.serialize(),
+        witness: vec![0x42; 64],
+        commit_persistence: None,
+    };
+
+    actor.broadcast_consensus_message(payload).await;
+
+    let history = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let items = local_node.broadcast_history();
+            if items.len() >= 2 {
+                break items;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("LocalNode must record Extensible + Inv(TX) broadcasts");
+
+    let has_tx_inv = history.iter().any(|event| {
+        let BroadcastEvent::Direct(raw) = event else {
+            return false;
+        };
+        matches!(
+            NetworkMessage::from_bytes_with_handshake(raw, true),
+            Ok(NetworkMessage {
+                payload: ProtocolMessage::Inv(inv),
+                ..
+            }) if inv.inventory_type == InventoryType::Transaction
+                && inv.hashes == vec![proposed_tx]
+        )
+    });
+    assert!(
+        has_tx_inv,
+        "PrepareRequest broadcast must announce proposed transaction hashes via Inv(Transaction)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_active_round() {
+    use neo_consensus::ConsensusEvent;
+    use neo_primitives::UnhandledExceptionPolicy;
+    let settings = ProtocolSettings::default();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let wallet: Arc<dyn Wallet> = Arc::new(Nep6Wallet::create(
+        Some("consensus-event-fence".to_string()),
+        None,
+        Arc::new(settings.clone()),
+    ));
+    let mut actor = ConsensusActor::new(
+        system,
+        DbftSettings {
+            recovery_logs: String::new(),
+            ignore_recovery_logs: true,
+            auto_start: false,
+            network: settings.network,
+            max_block_size: settings.max_transactions_per_block,
+            max_block_system_fee: 2_000_000_000,
+            exception_policy: UnhandledExceptionPolicy::Continue,
+        },
+        wallet,
+    );
+
+    actor.current_block_index = Some(10);
+    actor.current_view = 2;
+    actor.proposal_rejected = true;
+    actor
+        .proposal_transactions
+        .insert(UInt256::from([0x11; 32]), Transaction::new());
+
+    // Stale ViewChanged from earlier block and earlier view must be ignored.
+    actor
+        .on_service_event(ConsensusEvent::ViewChanged {
+            block_index: 9,
+            old_view: 2,
+            new_view: 3,
+        })
+        .await;
+    actor
+        .on_service_event(ConsensusEvent::ViewChanged {
+            block_index: 10,
+            old_view: 0,
+            new_view: 1,
+        })
+        .await;
+    assert_eq!(actor.current_view, 2);
+    assert!(actor.proposal_rejected);
+    assert_eq!(actor.proposal_transactions.len(), 1);
+
+    // Stale RequestTransactions from block 9 must be ignored.
+    actor
+        .on_service_event(ConsensusEvent::RequestTransactions {
+            block_index: 9,
+            max_count: 10,
+        })
+        .await;
+
+    // A newer ViewChanged for the active block advances current_view and clears round state.
+    actor
+        .on_service_event(ConsensusEvent::ViewChanged {
+            block_index: 10,
+            old_view: 2,
+            new_view: 3,
+        })
+        .await;
+    assert_eq!(actor.current_view, 3);
+    assert!(!actor.proposal_rejected);
+    assert!(actor.proposal_transactions.is_empty());
+
+    // A ChangeView payload stamped with old view 0 (target view 1) must still pass
+    // the view fence when current_view == 1, and only be dropped once current_view > 1.
+    let cv_for_view1 = neo_consensus::ConsensusPayload::new(
+        settings.network,
+        10,
+        0,
+        0,
+        neo_consensus::ConsensusMessageType::ChangeView,
+        vec![0x01, 0x02],
+    );
+    actor.current_view = 1;
+    assert!(!actor.should_drop_broadcast_message(&cv_for_view1));
+    actor
+        .on_service_event(ConsensusEvent::BroadcastMessage(cv_for_view1.clone()))
+        .await;
+    actor.current_view = 2;
+    assert!(actor.should_drop_broadcast_message(&cv_for_view1));
+    actor
+        .on_service_event(ConsensusEvent::BroadcastMessage(cv_for_view1))
+        .await;
+}

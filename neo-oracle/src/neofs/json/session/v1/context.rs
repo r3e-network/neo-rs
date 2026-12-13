@@ -1,5 +1,5 @@
 use super::super::super::super::proto::neofs_v2;
-use super::super::super::helpers::push_json_field;
+use super::super::super::helpers::{finish_json, push_json_field};
 use super::super::super::object::{neofs_json_container_id, neofs_json_object_id};
 use super::verbs::{neofs_container_session_verb_name, neofs_object_session_verb_name};
 
@@ -15,15 +15,11 @@ pub(super) fn neofs_json_object_session_context(
     }
     if let Some(target) = context.target.as_ref() {
         // C# SessionToken uses Address (single object), so serialize target as address.
-        let json = neofs_json_object_session_target(target).unwrap_or_else(|| "{ }".to_string());
+        let json = neofs_json_object_session_target(target).unwrap_or_else(|| "{}".to_string());
         push_json_field(&mut out, &mut first, "address", &json);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }
 
@@ -41,11 +37,7 @@ fn neofs_json_object_session_target(
         push_json_field(&mut out, &mut first, "objectID", &object);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }
 
@@ -61,7 +53,7 @@ fn neofs_json_object_id_array(ids: &[neofs_v2::refs::ObjectId]) -> Option<String
         if let Some(id_json) = neofs_json_object_id(id) {
             out.push_str(&id_json);
         } else {
-            out.push_str("{ }");
+            out.push_str("{}");
         }
     }
     out.push_str(" ]");
@@ -89,10 +81,6 @@ pub(super) fn neofs_json_container_session_context(
         push_json_field(&mut out, &mut first, "containerID", &container);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }

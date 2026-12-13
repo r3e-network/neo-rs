@@ -9,6 +9,7 @@ use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
 
 /// Helps construct VM scripts programmatically.
+#[derive(Debug)]
 pub struct ScriptBuilder {
     /// The script being built
     script: Vec<u8>,

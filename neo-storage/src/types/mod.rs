@@ -6,9 +6,13 @@
 //! - `SeekDirection`: Direction for storage iteration
 //! - `TrackState`: Cache tracking states for storage entries
 
+/// Seek direction for storage range scans.
 pub mod seek;
+/// Storage value wrapper with constant-flag metadata.
 pub mod storage_item;
+/// Storage key type with contract ID and suffix bytes.
 pub mod storage_key;
+/// Cache entry tracking state enum.
 pub mod track;
 
 pub use seek::SeekDirection;

@@ -41,6 +41,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroizing;
 
+/// Maximum concurrent active attestation sessions retained in memory.
+const MAX_ACTIVE_SESSIONS: usize = 1024;
+
 /// Permanent rejection codes accepted by the node client's
 /// `is_permanent_rejection_code` check (mirrored here for documentation).
 pub const PERMANENT_REJECTION_CODES: &[&str] = &[
@@ -83,10 +86,15 @@ impl SessionRecord {
 ///   identity is not scoped to the requested key or purpose,
 /// * [`SignOutcome::Ambiguous`] → 5xx, so the node classifies the dispatch as
 ///   `ResultUnknown` and recovers through the query endpoint.
+#[derive(Debug)]
 pub enum SignOutcome {
+    /// Signing succeeded; carries the authenticated response.
     Succeeded(RemoteSignResponse),
+    /// Signing was permanently rejected; carries the authenticated rejection.
     Rejected(RemoteSignRejection),
+    /// Client identity is not authorized for the requested key or purpose.
     Unauthorized(String),
+    /// Dispatch outcome is ambiguous due to a transient or pre-completion failure.
     Ambiguous(String),
 }
 
@@ -105,6 +113,24 @@ pub struct SignerService {
     journal: Mutex<Journal>,
     signatures_issued: AtomicUsize,
     attestation_sessions_issued: AtomicUsize,
+}
+
+impl std::fmt::Debug for SignerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignerService")
+            .field("config", &self.config)
+            .field("key", &self.key)
+            .field("authorization", &self.authorization)
+            .field(
+                "signatures_issued",
+                &self.signatures_issued.load(Ordering::Relaxed),
+            )
+            .field(
+                "attestation_sessions_issued",
+                &self.attestation_sessions_issued.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 mod service;

@@ -11,12 +11,20 @@ use tracing::instrument;
 const DRAIN_BATCH_SIZE: usize = 50;
 
 impl Blockchain {
+    #[cfg(test)]
     #[instrument(name = "blockchain_process_block", skip(self, block), fields(height = block.index(), hash = tracing::field::Empty))]
     pub(super) async fn on_new_block(&self, block: Arc<Block>, verify: bool) -> VerifyResult {
+        self.on_new_block_with_relay(block, verify, false).await
+    }
+
+    #[instrument(name = "blockchain_process_block", skip(self, block), fields(height = block.index(), hash = tracing::field::Empty))]
+    pub(super) async fn on_new_block_with_relay(
+        &self,
+        block: Arc<Block>,
+        verify: bool,
+        explicit_relay: bool,
+    ) -> VerifyResult {
         let span = tracing::Span::current();
-        if let Ok(hash) = Self::try_block_hash(block.as_ref()) {
-            span.record("hash", tracing::field::display(&hash));
-        }
         let Some(context) = &self.system_context else {
             // Nothing was judged: without a context the block cannot even be
             // looked at, so the peer that sent it must not be blamed.
@@ -25,7 +33,10 @@ impl Blockchain {
 
         let block_index = block.index();
         let hash = match Self::try_block_hash(block.as_ref()) {
-            Ok(hash) => hash,
+            Ok(hash) => {
+                span.record("hash", tracing::field::display(&hash));
+                hash
+            }
             Err(error) => {
                 tracing::warn!(
                     target: "neo",
@@ -110,7 +121,7 @@ impl Blockchain {
                     return VerifyResult::Invalid;
                 }
             } else {
-                let Some(mut header) = header_cache.get(block_index) else {
+                let Some(header) = header_cache.get(block_index) else {
                     return VerifyResult::Invalid;
                 };
 
@@ -150,10 +161,13 @@ impl Blockchain {
             if let Some(retained) = self.cache.try_retain(Arc::clone(&block), hash) {
                 self.cache.insert_verified(retained);
             }
-            return if self.persist_block_sequence(Arc::clone(&block)).await {
+            return if self
+                .persist_block_sequence(Arc::clone(&block), header_height, explicit_relay)
+                .await
+            {
                 VerifyResult::Succeed
             } else {
-                // Persistence failed â€” remove from block cache so the block
+                // Persistence failed — remove from block cache so the block
                 // can be retried if it arrives again (e.g. from another peer).
                 self.cache.remove_verified(&hash);
                 VerifyResult::Invalid
@@ -193,7 +207,13 @@ impl Blockchain {
         // Parked under the reservation the verified cache entry already
         // holds, so the block is charged once.
         self.cache
-            .admit_unverified(block, hash, Some(retained), self.ledger.as_ref());
+            .admit_unverified(block.clone(), hash, Some(retained), self.ledger.as_ref());
+        if !explicit_relay && block_index.saturating_add(99) >= header_height {
+            let _ = context.local_node.relay_directly(
+                RelayInventory::Block(block.to_payload_block()),
+                Some(block_index),
+            );
+        }
         VerifyResult::Succeed
     }
 
@@ -214,17 +234,59 @@ impl Blockchain {
             .admit_unverified(block, block_hash, None, self.ledger.as_ref());
     }
 
-    async fn persist_block_sequence(&self, block: Arc<Block>) -> bool {
+    fn relay_persisted_blocks_if_near_tip(
+        &self,
+        context: &NeoSystemContext,
+        persisted_blocks: &[Arc<Block>],
+        header_height: u32,
+    ) {
+        if persisted_blocks.is_empty() {
+            return;
+        }
+        let time_per_block_ms =
+            u64::try_from(context.time_per_block().as_millis()).unwrap_or(u64::MAX);
+        const DEFAULT_MILLISECONDS_PER_BLOCK: u64 = 15_000;
+        let extra_relaying_blocks = usize::try_from(
+            DEFAULT_MILLISECONDS_PER_BLOCK.saturating_sub(time_per_block_ms) / 1_000,
+        )
+        .unwrap_or(0);
+        let relay_window = 2usize.saturating_add(extra_relaying_blocks);
+        let skip = persisted_blocks.len().saturating_sub(relay_window);
+        for block in &persisted_blocks[skip..] {
+            if block.index().saturating_add(99) >= header_height
+                && let Err(error) = context.local_node.relay_directly(
+                    RelayInventory::Block(block.to_payload_block()),
+                    Some(block.index()),
+                )
+            {
+                tracing::debug!(
+                    target: "neo",
+                    index = block.index(),
+                    %error,
+                    "failed to relay near-tip persisted block"
+                );
+            }
+        }
+    }
+
+    async fn persist_block_sequence(
+        &self,
+        block: Arc<Block>,
+        header_height: u32,
+        explicit_relay: bool,
+    ) -> bool {
         let Some(context) = self.system_context.as_ref() else {
             return false;
         };
         let mut next_index = block.index().saturating_add(1);
         let mut persisted_count = 1usize; // count the first block
+        let mut persisted_blocks = Vec::new();
 
         // Process the first block. It was verified by `on_new_block` immediately
         // before this call when it was the next height.
         let first_succeeded = self.persist_block_via_system(&block);
         if first_succeeded {
+            persisted_blocks.push(Arc::clone(&block));
             self.handle_persist_completed(PersistCompleted { block })
                 .await;
         } else {
@@ -270,6 +332,7 @@ impl Blockchain {
                 if !self.cache.contains_verified(&next.hash) {
                     self.cache.insert_verified(next);
                 }
+                persisted_blocks.push(Arc::clone(&next_block));
                 self.handle_persist_completed(PersistCompleted {
                     block: Arc::clone(&next_block),
                 })
@@ -285,6 +348,12 @@ impl Blockchain {
             }
             next_index = next_index.saturating_add(1);
         }
+        let to_relay = if explicit_relay {
+            persisted_blocks.get(1..).unwrap_or(&[])
+        } else {
+            persisted_blocks.as_slice()
+        };
+        self.relay_persisted_blocks_if_near_tip(context, to_relay, header_height);
         true
     }
 
@@ -298,7 +367,12 @@ impl Blockchain {
         };
 
         let mut current_height = context.ledger().current_height();
+        let header_height = context
+            .header_cache()
+            .last()
+            .map_or(current_height, |header| header.index());
         let mut persisted = 0usize;
+        let mut persisted_blocks = Vec::new();
 
         while persisted < DRAIN_BATCH_SIZE {
             let next_index = current_height.saturating_add(1);
@@ -333,6 +407,7 @@ impl Blockchain {
 
             let succeeded = self.persist_block_via_system(&block);
             if succeeded {
+                persisted_blocks.push(Arc::clone(&block));
                 self.handle_persist_completed(PersistCompleted {
                     block: Arc::clone(&block),
                 })
@@ -352,6 +427,11 @@ impl Blockchain {
         }
 
         if persisted > 0 {
+            self.relay_persisted_blocks_if_near_tip(
+                context,
+                &persisted_blocks,
+                header_height.max(current_height),
+            );
             // Twenty lines a second while a backlog drains; the "block pipeline"
             // report carries the rate at info level.
             tracing::debug!(
@@ -385,6 +465,24 @@ impl Blockchain {
         let whitelist = self._extensible_witness_white_list.read().await;
 
         if !payload.verify(settings.as_ref(), snapshot, &whitelist) {
+            return VerifyResult::Invalid;
+        }
+
+        let current_height = neo_native_contracts::LedgerContract::new()
+            .current_index(snapshot)
+            .unwrap_or(0);
+        if current_height < payload.valid_block_start || current_height >= payload.valid_block_end {
+            return VerifyResult::Invalid;
+        }
+
+        const MAX_EXTENSIBLE_WITNESS_GAS: i64 = 6_000_000;
+        if !neo_ledger::verify_witnesses(
+            &payload,
+            settings.as_ref(),
+            snapshot,
+            MAX_EXTENSIBLE_WITNESS_GAS,
+            true,
+        ) {
             return VerifyResult::Invalid;
         }
 

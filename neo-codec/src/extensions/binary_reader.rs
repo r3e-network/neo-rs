@@ -42,7 +42,8 @@ impl<T: Read> BinaryReaderExtensions for T {
     }
 
     fn read_var_bytes(&mut self, max: usize) -> Result<Vec<u8>> {
-        let length = self.read_var_int(max as u64)? as usize;
+        let length = usize::try_from(self.read_var_int(max as u64)?)
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "Var-bytes length overflows usize"))?;
         if length > max {
             return Err(Error::new(
                 ErrorKind::InvalidData,

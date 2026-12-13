@@ -1,3 +1,5 @@
+//! Integration tests for Neo codec caching data structures.
+
 use neo_codec::{
     Cache, ECDsaCache, ECDsaCacheItem, ECPointCache, EncodablePoint, FIFOCache, HashSetCache,
     InventoryHash, IoCache, LRUCache, RelayCache,

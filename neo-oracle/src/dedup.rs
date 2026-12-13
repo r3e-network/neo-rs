@@ -15,7 +15,7 @@ pub const DEDUP_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 pub const FINISHED_CACHE_TTL: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
 /// Boundary semantics for expiry checks.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum ExpiryBoundary {
     /// Entry expires when elapsed > ttl.
     Exclusive,
@@ -34,6 +34,7 @@ impl ExpiryBoundary {
 }
 
 /// A set of entries that expire after a TTL.
+#[derive(Debug)]
 pub struct ExpiringSet<T> {
     entries: HashMap<T, SystemTime>,
     ttl: Duration,
@@ -97,12 +98,13 @@ where
     }
 }
 
-/// Deduplication state tracking in-flight and completed request URLs.
+/// Deduplication state tracking in-flight and completed request IDs.
+#[derive(Debug)]
 pub struct OracleDedupState {
-    /// Recently completed URLs with their completion timestamps.
-    pub completed: ExpiringSet<String>,
-    /// URLs currently being processed.
-    pub in_flight: HashSet<String>,
+    /// Recently completed request IDs with their completion timestamps.
+    pub completed: ExpiringSet<u64>,
+    /// Request IDs currently being processed.
+    pub in_flight: HashSet<u64>,
 }
 
 impl Default for OracleDedupState {
@@ -120,25 +122,25 @@ impl OracleDedupState {
         self.completed.prune_expired(now, ExpiryBoundary::Exclusive);
     }
 
-    /// Checks if a URL was recently completed.
-    pub fn is_recent_completed(&self, url: &str, now: SystemTime) -> bool {
-        self.completed.contains_fresh(url, now)
+    /// Checks if a request ID was recently completed.
+    pub fn is_recent_completed(&self, request_id: u64, now: SystemTime) -> bool {
+        self.completed.contains_fresh(&request_id, now)
     }
 
-    /// Marks a URL as in-flight.
-    pub fn start(&mut self, url: &str) {
-        self.in_flight.insert(url.to_string());
+    /// Marks a request ID as in-flight.
+    pub fn start(&mut self, request_id: u64) {
+        self.in_flight.insert(request_id);
     }
 
-    /// Marks a URL as completed and removes it from in-flight.
-    pub fn complete(&mut self, url: &str, timestamp: SystemTime) {
-        self.in_flight.remove(url);
-        self.completed.insert_at(url.to_string(), timestamp);
+    /// Marks a request ID as completed and removes it from in-flight.
+    pub fn complete(&mut self, request_id: u64, timestamp: SystemTime) {
+        self.in_flight.remove(&request_id);
+        self.completed.insert_at(request_id, timestamp);
     }
 
-    /// Removes a URL from the in-flight set (on error/timeout).
-    pub fn cleanup_in_flight(&mut self, url: &str) {
-        self.in_flight.remove(url);
+    /// Removes a request ID from the in-flight set (on error/timeout).
+    pub fn cleanup_in_flight(&mut self, request_id: u64) {
+        self.in_flight.remove(&request_id);
     }
 }
 
@@ -149,26 +151,28 @@ mod tests {
     #[test]
     fn dedup_state_tracks_in_flight_and_completed() {
         let mut state = OracleDedupState::default();
-        let url = "https://oracle.example/request";
+        let request_id = 42;
         let now = SystemTime::now();
 
-        state.start(url);
-        assert!(state.in_flight.contains(url));
+        state.start(request_id);
+        assert!(state.in_flight.contains(&request_id));
+        assert!(!state.in_flight.contains(&(request_id + 1)));
         assert_eq!(state.completed.len(), 0);
 
-        state.complete(url, now);
-        assert!(!state.in_flight.contains(url));
+        state.complete(request_id, now);
+        assert!(!state.in_flight.contains(&request_id));
         assert_eq!(state.completed.len(), 1);
-        assert!(state.is_recent_completed(url, now));
+        assert!(state.is_recent_completed(request_id, now));
+        assert!(!state.is_recent_completed(request_id + 1, now));
     }
 
     #[test]
     fn dedup_state_prunes_expired_entries() {
         let mut state = OracleDedupState::default();
-        let url = "https://oracle.example/expired";
+        let request_id = 77;
         let expired = SystemTime::now() - DEDUP_CACHE_TTL - Duration::from_secs(1);
 
-        state.completed.insert_at(url.to_string(), expired);
+        state.completed.insert_at(request_id, expired);
         assert_eq!(state.completed.len(), 1);
 
         state.prune_expired_completed(SystemTime::now());

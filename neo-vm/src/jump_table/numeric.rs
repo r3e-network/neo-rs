@@ -3,11 +3,11 @@
 use crate::error::{VmError, VmResult};
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{
-    JumpTable, binary_op, push_stack_value, register_jump_handlers, require_context,
+    JumpTable, binary_op, push_stack_value_to_stack, register_jump_handlers, require_context,
     semantics_error, value_from_stack_item,
 };
 use crate::semantics::{arithmetic, comparison};
-use crate::stack_item::StackItem;
+use crate::stack_item::{StackItem, VmInteger};
 use crate::{Instruction, OpCode, StackValue};
 use num_traits::ToPrimitive;
 
@@ -16,9 +16,10 @@ fn unary_numeric(
     op: fn(StackValue) -> Result<StackValue, String>,
 ) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let value = value_from_stack_item(ctx.pop()?)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let value = value_from_stack_item(stack.pop()?)?;
     let result = op(value).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
+    push_stack_value_to_stack(&mut stack, result)
 }
 
 fn ternary_numeric(
@@ -26,11 +27,12 @@ fn ternary_numeric(
     op: fn(StackValue, StackValue, StackValue) -> Result<StackValue, String>,
 ) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let third = value_from_stack_item(ctx.pop()?)?;
-    let second = value_from_stack_item(ctx.pop()?)?;
-    let first = value_from_stack_item(ctx.pop()?)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let third = value_from_stack_item(stack.pop()?)?;
+    let second = value_from_stack_item(stack.pop()?)?;
+    let first = value_from_stack_item(stack.pop()?)?;
     let result = op(first, second, third).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
+    push_stack_value_to_stack(&mut stack, result)
 }
 
 /// Registers the numeric operation handlers.
@@ -69,12 +71,10 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
     ];
 }
 
-#[inline]
 fn inc(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     unary_numeric(engine, arithmetic::inc_value)
 }
 
-#[inline]
 fn dec(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     unary_numeric(engine, arithmetic::dec_value)
 }
@@ -97,29 +97,41 @@ fn sqrt(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
 
 fn not(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let value = value_from_stack_item(ctx.pop()?)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let item = stack.pop()?;
+    let value = match &item {
+        StackItem::Buffer(_)
+        | StackItem::Pointer(_)
+        | StackItem::Array(_)
+        | StackItem::Struct(_)
+        | StackItem::Map(_)
+        | StackItem::InteropInterface(_) => StackValue::Interop(0),
+        _ => value_from_stack_item(item)?,
+    };
     let result = comparison::not_value(&value).map_err(semantics_error)?;
-    ctx.push(StackItem::from_bool(result))
+    stack.push(StackItem::from_bool(result))
 }
 
 fn nz(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let value = value_from_stack_item(ctx.pop()?)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let item = stack.pop()?;
+    if let StackItem::Integer(VmInteger::Small(v)) = &item {
+        return stack.push(StackItem::from_bool(*v != 0));
+    }
+    let value = value_from_stack_item(item)?;
     let result = comparison::nz_value(&value).map_err(semantics_error)?;
-    ctx.push(StackItem::from_bool(result))
+    stack.push(StackItem::from_bool(result))
 }
 
-#[inline]
 fn add(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     binary_op(engine, arithmetic::add_values)
 }
 
-#[inline]
 fn sub(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     binary_op(engine, arithmetic::sub_values)
 }
 
-#[inline]
 fn mul(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     binary_op(engine, arithmetic::mul_values)
 }
@@ -135,18 +147,24 @@ fn modulo(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
 fn pow(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let limits = *engine.limits();
     let ctx = require_context(engine)?;
-    let exponent_item = ctx.pop()?;
-    let base = value_from_stack_item(ctx.pop()?)?;
-    let exponent_i32 = exponent_item
-        .as_int()?
-        .to_i32()
-        .ok_or_else(|| VmError::invalid_operation_msg("Exponent too large"))?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let exponent_item = stack.pop()?;
+    let base = value_from_stack_item(stack.pop()?)?;
+    let exponent_i32 = match exponent_item.try_to_i64() {
+        Some(v) => {
+            i32::try_from(v).map_err(|_| VmError::invalid_operation_msg("Exponent too large"))?
+        }
+        None => exponent_item
+            .as_int()?
+            .to_i32()
+            .ok_or_else(|| VmError::invalid_operation_msg("Exponent too large"))?,
+    };
     limits
         .assert_shift(exponent_i32)
         .map_err(VmError::invalid_operation_msg)?;
     let exponent = value_from_stack_item(exponent_item)?;
     let result = arithmetic::pow_values(base, exponent).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
+    push_stack_value_to_stack(&mut stack, result)
 }
 
 fn shl(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
@@ -174,17 +192,26 @@ fn shift(
 ) -> VmResult<()> {
     let limits = *engine.limits();
     let ctx = require_context(engine)?;
-    let shift_item = ctx.pop()?;
-    let value = value_from_stack_item(ctx.pop()?)?;
-    let shift_i32 = shift_item
-        .as_int()?
-        .to_i32()
-        .ok_or_else(|| VmError::invalid_operation_msg(overflow_message))?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let shift_item = stack.pop()?;
+    let shift_i32 = match shift_item.try_to_i64() {
+        Some(v) => {
+            i32::try_from(v).map_err(|_| VmError::invalid_operation_msg(overflow_message))?
+        }
+        None => shift_item
+            .as_int()?
+            .to_i32()
+            .ok_or_else(|| VmError::invalid_operation_msg(overflow_message))?,
+    };
     limits
         .assert_shift(shift_i32)
         .map_err(VmError::invalid_operation_msg)?;
+    if shift_i32 == 0 && !limits.zero_shift_converts_to_integer {
+        return Ok(());
+    }
+    let value = value_from_stack_item(stack.pop()?)?;
     let result = op(value, i64::from(shift_i32)).map_err(semantics_error)?;
-    push_stack_value(ctx, result)
+    push_stack_value_to_stack(&mut stack, result)
 }
 
 fn min(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
@@ -204,21 +231,27 @@ fn within(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     ctx.push(StackItem::from_bool(result))
 }
 
+#[inline]
 fn compare_with_null(
     engine: &mut ExecutionEngine,
     null_null: bool,
     null_other: bool,
     other_null: bool,
+    small_cmp: fn(i64, i64) -> bool,
     op: fn(&StackValue, &StackValue) -> Result<bool, String>,
 ) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    if ctx.evaluation_stack().len() < 2 {
+    let mut stack = ctx.evaluation_stack_mut();
+    if stack.len() < 2 {
         return Err(VmError::insufficient_stack_items_msg(0, 0));
     }
-    let right = ctx.pop()?;
-    let left = ctx.pop()?;
+    let right = stack.pop()?;
+    let left = stack.pop()?;
 
     let result = match (&left, &right) {
+        (StackItem::Integer(VmInteger::Small(l)), StackItem::Integer(VmInteger::Small(r))) => {
+            small_cmp(*l, *r)
+        }
         (StackItem::Null, StackItem::Null) => null_null,
         (StackItem::Null, _) => null_other,
         (_, StackItem::Null) => other_null,
@@ -228,12 +261,19 @@ fn compare_with_null(
             op(&left, &right).map_err(semantics_error)?
         }
     };
-    ctx.push(StackItem::from_bool(result))
+    stack.push(StackItem::from_bool(result))
 }
 
 #[inline]
 fn lt(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    compare_with_null(engine, false, false, false, comparison::less_than_values)
+    compare_with_null(
+        engine,
+        false,
+        false,
+        false,
+        |a, b| a < b,
+        comparison::less_than_values,
+    )
 }
 
 #[inline]
@@ -243,13 +283,21 @@ fn le(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
         false,
         false,
         false,
+        |a, b| a <= b,
         comparison::less_or_equal_values,
     )
 }
 
 #[inline]
 fn gt(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    compare_with_null(engine, false, false, false, comparison::greater_than_values)
+    compare_with_null(
+        engine,
+        false,
+        false,
+        false,
+        |a, b| a > b,
+        comparison::greater_than_values,
+    )
 }
 
 #[inline]
@@ -259,42 +307,56 @@ fn ge(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
         false,
         false,
         false,
+        |a, b| a >= b,
         comparison::greater_or_equal_values,
     )
 }
 
 fn numequal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    numeric_equality(engine, true, false, comparison::num_equal_values)
+    numeric_equality(engine, |a, b| a == b, comparison::num_equal_values)
 }
 
 fn numnotequal(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    numeric_equality(engine, false, true, comparison::num_not_equal_values)
+    numeric_equality(engine, |a, b| a != b, comparison::num_not_equal_values)
 }
 
-/// Null policy of `numequal`/`numnotequal`: Null compares only against Null,
-/// with the same verdict on either side, so both non-null flags reuse
-/// `null_other` in [`compare_with_null`].
 fn numeric_equality(
     engine: &mut ExecutionEngine,
-    null_null: bool,
-    null_other: bool,
+    small_cmp: fn(i64, i64) -> bool,
     op: fn(&StackValue, &StackValue) -> Result<bool, String>,
 ) -> VmResult<()> {
-    compare_with_null(engine, null_null, null_other, null_other, op)
+    let ctx = require_context(engine)?;
+    let mut stack = ctx.evaluation_stack_mut();
+    let right = stack.pop()?;
+    let left = stack.pop()?;
+
+    let result = match (&left, &right) {
+        (StackItem::Integer(VmInteger::Small(l)), StackItem::Integer(VmInteger::Small(r))) => {
+            small_cmp(*l, *r)
+        }
+        _ => {
+            let left = value_from_stack_item(left)?;
+            let right = value_from_stack_item(right)?;
+            op(&left, &right).map_err(semantics_error)?
+        }
+    };
+    stack.push(StackItem::from_bool(result))
 }
 
 fn booland(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let right = ctx.pop()?.as_bool()?;
-    let left = ctx.pop()?.as_bool()?;
-    ctx.push(StackItem::from_bool(comparison::bool_and(left, right)))
+    let mut stack = ctx.evaluation_stack_mut();
+    let right = stack.pop()?.as_bool()?;
+    let left = stack.pop()?.as_bool()?;
+    stack.push(StackItem::from_bool(comparison::bool_and(left, right)))
 }
 
 fn boolor(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
-    let right = ctx.pop()?.as_bool()?;
-    let left = ctx.pop()?.as_bool()?;
-    ctx.push(StackItem::from_bool(comparison::bool_or(left, right)))
+    let mut stack = ctx.evaluation_stack_mut();
+    let right = stack.pop()?.as_bool()?;
+    let left = stack.pop()?.as_bool()?;
+    stack.push(StackItem::from_bool(comparison::bool_or(left, right)))
 }
 
 fn modmul(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
@@ -349,15 +411,13 @@ mod tests {
     }
 
     #[test]
-    fn add_accepts_buffer_as_byte_string_operand() {
+    fn add_rejects_buffer_operand() {
         let mut engine = engine_with_stack(vec![
             StackItem::from_buffer(vec![0x02]),
             StackItem::from_i64(3),
         ]);
 
-        add(&mut engine, &instruction(OpCode::ADD)).expect("ADD succeeds");
-
-        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(5));
+        assert!(add(&mut engine, &instruction(OpCode::ADD)).is_err());
     }
 
     #[test]
@@ -377,25 +437,26 @@ mod tests {
     }
 
     #[test]
-    fn numeric_equality_preserves_null_special_cases() {
-        assert!(run_bool(
-            StackItem::Null,
-            StackItem::Null,
-            OpCode::NUMEQUAL,
-            numequal
-        ));
-        assert!(!run_bool(
-            StackItem::Null,
-            StackItem::from_i64(0),
-            OpCode::NUMEQUAL,
-            numequal
-        ));
-        assert!(run_bool(
-            StackItem::Null,
-            StackItem::from_i64(0),
-            OpCode::NUMNOTEQUAL,
-            numnotequal
-        ));
+    fn numeric_equality_rejects_null() {
+        for (op, func) in [
+            (
+                OpCode::NUMEQUAL,
+                numequal as fn(&mut ExecutionEngine, &Instruction) -> VmResult<()>,
+            ),
+            (
+                OpCode::NUMNOTEQUAL,
+                numnotequal as fn(&mut ExecutionEngine, &Instruction) -> VmResult<()>,
+            ),
+        ] {
+            for (left, right) in [
+                (StackItem::Null, StackItem::Null),
+                (StackItem::Null, StackItem::from_i64(0)),
+                (StackItem::from_i64(0), StackItem::Null),
+            ] {
+                let mut engine = engine_with_stack(vec![left, right]);
+                assert!(func(&mut engine, &instruction(op)).is_err());
+            }
+        }
     }
 
     #[test]
@@ -416,5 +477,161 @@ mod tests {
         let mut engine = engine_with_stack(vec![StackItem::from_i64(1), StackItem::from_i64(257)]);
 
         assert!(shl(&mut engine, &instruction(OpCode::SHL)).is_err());
+    }
+
+    #[test]
+    fn small_i64_fast_paths_promote_to_bigint_on_overflow() {
+        let mut inc_engine = engine_with_stack(vec![StackItem::from_i64(i64::MAX)]);
+        inc(&mut inc_engine, &instruction(OpCode::INC)).unwrap();
+        assert_eq!(
+            pop(&mut inc_engine).as_int().unwrap(),
+            BigInt::from(i64::MAX) + 1
+        );
+
+        let mut dec_engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
+        dec(&mut dec_engine, &instruction(OpCode::DEC)).unwrap();
+        assert_eq!(
+            pop(&mut dec_engine).as_int().unwrap(),
+            BigInt::from(i64::MIN) - 1
+        );
+
+        let mut mul_engine =
+            engine_with_stack(vec![StackItem::from_i64(i64::MAX), StackItem::from_i64(2)]);
+        mul(&mut mul_engine, &instruction(OpCode::MUL)).unwrap();
+        assert_eq!(
+            pop(&mut mul_engine).as_int().unwrap(),
+            BigInt::from(i64::MAX) * 2
+        );
+
+        assert!(run_bool(
+            StackItem::from_i64(-5),
+            StackItem::from_i64(10),
+            OpCode::LT,
+            lt
+        ));
+        assert!(run_bool(
+            StackItem::from_i64(10),
+            StackItem::from_i64(10),
+            OpCode::NUMEQUAL,
+            numequal
+        ));
+    }
+
+    #[test]
+    fn not_and_buffer_coercions_match_csharp_neovm() {
+        #[derive(Debug)]
+        struct DummyInterop;
+        impl crate::stack_item::InteropInterface for DummyInterop {
+            fn interface_type(&self) -> &str {
+                "Dummy"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let mut engine = ExecutionEngine::new(None);
+        engine
+            .load_script(Script::new_relaxed(vec![OpCode::RET.byte()]), -1, 0)
+            .expect("script");
+
+        // NEWBUFFER(1) / NEWBUFFER(33) / InteropInterface: NOT yields false cleanly.
+        for item in [
+            StackItem::from_buffer(vec![0u8; 1]),
+            StackItem::from_buffer(vec![0u8; 33]),
+            StackItem::from_interface(DummyInterop),
+        ] {
+            engine.push(item).expect("push");
+            not(&mut engine, &instruction(OpCode::NOT)).expect("NOT");
+            assert_eq!(pop(&mut engine), StackItem::Boolean(false));
+        }
+
+        // ADD / NZ reject Buffer, whereas CONVERT(Buffer -> Integer) succeeds.
+        engine
+            .push(StackItem::from_buffer(vec![1]))
+            .expect("push buf");
+        engine.push(StackItem::from_i64(1)).expect("push int");
+        assert!(add(&mut engine, &instruction(OpCode::ADD)).is_err());
+
+        let mut nz_engine = engine_with_stack(vec![StackItem::from_buffer(vec![1])]);
+        assert!(nz(&mut nz_engine, &instruction(OpCode::NZ)).is_err());
+
+        let converted = StackItem::from_buffer(vec![5])
+            .convert_to(crate::StackItemType::Integer)
+            .expect("CONVERT Buffer -> Integer must succeed");
+        assert_eq!(converted.as_int().unwrap(), BigInt::from(5));
+    }
+
+    #[test]
+    fn pre_gorgon_zero_shift_does_not_require_value_operand() {
+        let mut engine = ExecutionEngine::new(None);
+        let limits = crate::ExecutionEngineLimits {
+            zero_shift_converts_to_integer: false,
+            ..crate::ExecutionEngineLimits::default()
+        };
+        engine.set_limits(limits);
+        engine
+            .load_script(Script::new_relaxed(vec![OpCode::RET.byte()]), -1, 0)
+            .expect("script");
+        engine.push(StackItem::from_i64(0)).expect("push shift");
+        shl(&mut engine, &instruction(OpCode::SHL)).expect("pre-Gorgon SHL with 0 shift");
+        assert!(
+            engine
+                .current_context()
+                .unwrap()
+                .evaluation_stack()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn small_i64_boundary_fallbacks_preserve_bigint_semantics() {
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MAX)]);
+        inc(&mut engine, &instruction(OpCode::INC)).expect("inc MAX");
+        assert_eq!(
+            pop(&mut engine).as_int().unwrap(),
+            BigInt::from(i64::MAX) + 1
+        );
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
+        dec(&mut engine, &instruction(OpCode::DEC)).expect("dec MIN");
+        assert_eq!(
+            pop(&mut engine).as_int().unwrap(),
+            BigInt::from(i64::MIN) - 1
+        );
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
+        negate(&mut engine, &instruction(OpCode::NEGATE)).expect("negate MIN");
+        assert_eq!(pop(&mut engine).as_int().unwrap(), -BigInt::from(i64::MIN));
+
+        let mut engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
+        abs(&mut engine, &instruction(OpCode::ABS)).expect("abs MIN");
+        assert_eq!(pop(&mut engine).as_int().unwrap(), -BigInt::from(i64::MIN));
+
+        let mut engine =
+            engine_with_stack(vec![StackItem::from_i64(i64::MIN), StackItem::from_i64(-1)]);
+        div(&mut engine, &instruction(OpCode::DIV)).expect("MIN / -1");
+        assert_eq!(pop(&mut engine).as_int().unwrap(), -BigInt::from(i64::MIN));
+
+        let mut engine =
+            engine_with_stack(vec![StackItem::from_i64(i64::MIN), StackItem::from_i64(-1)]);
+        modulo(&mut engine, &instruction(OpCode::MOD)).expect("MIN % -1");
+        assert_eq!(pop(&mut engine).as_int().unwrap(), BigInt::from(0));
+
+        let mut engine = engine_with_stack(vec![
+            StackItem::from_i64(5),
+            StackItem::from_i64(5),
+            StackItem::from_i64(10),
+        ]);
+        within(&mut engine, &instruction(OpCode::WITHIN)).expect("within lower");
+        assert_eq!(pop(&mut engine), StackItem::Boolean(true));
+
+        let mut engine = engine_with_stack(vec![
+            StackItem::from_i64(10),
+            StackItem::from_i64(5),
+            StackItem::from_i64(10),
+        ]);
+        within(&mut engine, &instruction(OpCode::WITHIN)).expect("within upper exclusive");
+        assert_eq!(pop(&mut engine), StackItem::Boolean(false));
     }
 }

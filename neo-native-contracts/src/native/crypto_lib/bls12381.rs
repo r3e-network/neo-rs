@@ -11,6 +11,58 @@ use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::application_engine::native_interop::{
     Bls12381Group, Bls12381Interop, Bls12381Kind,
 };
+/// BLS12-381 scalar field modulus `r` in 32-byte little-endian representation.
+const BLS12_381_SCALAR_MODULUS_LE: [u8; 32] = [
+    0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4, 0xbd, 0x53,
+    0x05, 0xd8, 0xa1, 0x09, 0x08, 0xd8, 0x39, 0x33, 0x48, 0x7d, 0x9d, 0x29, 0x53, 0xa7, 0xed, 0x73,
+];
+
+fn validate_and_negate_bls_scalar(scalar: &[u8], neg: bool) -> Result<[u8; 32]> {
+    if scalar.len() != 32 {
+        return Err(Error::native_contract(
+            "Invalid BLS12-381 scalar size".to_string(),
+        ));
+    }
+    let mut scalar_bytes = [0u8; 32];
+    scalar_bytes.copy_from_slice(scalar);
+
+    for i in (0..32).rev() {
+        match scalar_bytes[i].cmp(&BLS12_381_SCALAR_MODULUS_LE[i]) {
+            std::cmp::Ordering::Less => break,
+            std::cmp::Ordering::Greater => {
+                return Err(Error::native_contract(
+                    "Invalid BLS12-381 scalar: out of field range".to_string(),
+                ));
+            }
+            std::cmp::Ordering::Equal if i == 0 => {
+                return Err(Error::native_contract(
+                    "Invalid BLS12-381 scalar: out of field range".to_string(),
+                ));
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+
+    if !neg || scalar_bytes == [0u8; 32] {
+        return Ok(scalar_bytes);
+    }
+
+    let mut negated = [0u8; 32];
+    let mut borrow: u16 = 0;
+    for i in 0..32 {
+        let lhs = u16::from(BLS12_381_SCALAR_MODULUS_LE[i]);
+        let rhs = u16::from(scalar_bytes[i]) + borrow;
+        if lhs >= rhs {
+            negated[i] = (lhs - rhs) as u8;
+            borrow = 0;
+        } else {
+            negated[i] = (lhs + 256 - rhs) as u8;
+            borrow = 1;
+        }
+    }
+    Ok(negated)
+}
+
 impl CryptoLib {
     /// BLS12-381 point addition
     pub(super) fn bls12381_add(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
@@ -114,29 +166,22 @@ impl CryptoLib {
         // non-zero integer value (e.g. Integer(256) encoded as [0x00, 0x01]) is true.
         let neg = args.get(2).is_some_and(|arg| parse_bool_arg(arg));
 
-        if scalar.len() != 32 {
-            return Err(Error::native_contract(
-                "Invalid BLS12-381 scalar size".to_string(),
-            ));
-        }
-
-        let mut scalar_bytes = [0u8; 32];
-        scalar_bytes.copy_from_slice(scalar);
+        let scalar_bytes = validate_and_negate_bls_scalar(scalar, neg)?;
 
         let bytes = match point.kind().group() {
             Bls12381Group::G1 => {
                 let p = self.deserialize_g1(point.bytes())?;
-                let result = self.g1_mul(&p, &scalar_bytes, neg);
+                let result = self.g1_mul(&p, &scalar_bytes, false);
                 self.serialize_g1(&result)?
             }
             Bls12381Group::G2 => {
                 let p = self.deserialize_g2(point.bytes())?;
-                let result = self.g2_mul(&p, &scalar_bytes, neg);
+                let result = self.g2_mul(&p, &scalar_bytes, false);
                 self.serialize_g2(&result)?
             }
             Bls12381Group::Gt => {
                 let p = self.deserialize_gt(point.bytes())?;
-                let result = self.gt_mul(&p, &scalar_bytes, neg);
+                let result = self.gt_mul(&p, &scalar_bytes, false);
                 self.serialize_gt(&result)?
             }
         };
@@ -280,13 +325,7 @@ impl CryptoLib {
     /// i.e. only `0xC0 || 0x00…` is a valid compressed infinity. `blst` rejects that
     /// encoding outright, so it must be handled before handing the bytes to blst.
     fn is_compressed_infinity(data: &[u8]) -> bool {
-        let compression_flag_set = data[0] & 0x80 != 0;
-        let infinity_flag_set = data[0] & 0x40 != 0;
-        let sort_flag_set = data[0] & 0x20 != 0;
-        compression_flag_set
-            && infinity_flag_set
-            && !sort_flag_set
-            && data[1..].iter().all(|&b| b == 0)
+        data.first() == Some(&0xC0) && data[1..].iter().all(|&b| b == 0)
     }
 
     fn deserialize_g1(&self, data: &[u8]) -> Result<blst_p1_affine> {
@@ -487,9 +526,9 @@ impl CryptoLib {
         }
 
         if neg {
-            // SAFETY: result is a valid blst_fp12 value.
+            // SAFETY: result is a valid blst_fp12 value. C# Gt negation conjugates Fp12.
             unsafe {
-                blst::blst_fp12_inverse(&mut result, &result);
+                blst::blst_fp12_conjugate(&mut result);
             }
         }
 
@@ -566,5 +605,76 @@ impl CryptoLib {
             blst::blst_final_exp(&mut result, &result);
         }
         self.serialize_gt(&result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CryptoLib;
+
+    #[test]
+    fn bls12381_mul_validates_scalar_range_and_negates_mod_r() {
+        let crypto = CryptoLib::new();
+        // Construct canonical non-subgroup Fp12(2): real scalar 2 in FP12 (all upper components 0).
+        let mut raw = [0u8; 576];
+        raw[575] = 2;
+        let gt_interop =
+            super::Bls12381Interop::new(super::Bls12381Kind::Gt, raw.to_vec()).unwrap();
+        let gt_arg = gt_interop.to_encoded_bytes();
+
+        // Scalar == r and scalar > r must fail.
+        assert!(
+            crypto
+                .bls12381_mul(&[gt_arg.clone(), super::BLS12_381_SCALAR_MODULUS_LE.to_vec()])
+                .is_err()
+        );
+        let mut above_r = super::BLS12_381_SCALAR_MODULUS_LE;
+        above_r[0] += 1;
+        assert!(
+            crypto
+                .bls12381_mul(&[gt_arg.clone(), above_r.to_vec()])
+                .is_err()
+        );
+
+        // Negating scalar 1 yields (r - 1), matching C# `p ^ (-Scalar.One)` on non-subgroup Fp12(2).
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let mut r_minus_one = super::BLS12_381_SCALAR_MODULUS_LE;
+        r_minus_one[0] -= 1;
+        let res_neg = crypto
+            .bls12381_mul(&[gt_arg.clone(), one.to_vec(), vec![1]])
+            .unwrap();
+        let res_r_minus_1 = crypto
+            .bls12381_mul(&[gt_arg, r_minus_one.to_vec(), vec![0]])
+            .unwrap();
+        assert_eq!(res_neg, res_r_minus_1);
+    }
+
+    #[test]
+    fn bls12381_compressed_infinity_requires_zero_x_bits() {
+        let crypto = CryptoLib::new();
+        let mut g1_valid = vec![0u8; 48];
+        g1_valid[0] = 0xC0;
+        assert!(crypto.deserialize_g1(&g1_valid).is_ok());
+
+        let mut g2_valid = vec![0u8; 96];
+        g2_valid[0] = 0xC0;
+        assert!(crypto.deserialize_g2(&g2_valid).is_ok());
+
+        for bad_tag in [0xC1u8, 0xDFu8] {
+            let mut g1_bad = vec![0u8; 48];
+            g1_bad[0] = bad_tag;
+            assert!(
+                crypto.deserialize_g1(&g1_bad).is_err(),
+                "G1 malformed infinity 0x{bad_tag:02x} must fail"
+            );
+
+            let mut g2_bad = vec![0u8; 96];
+            g2_bad[0] = bad_tag;
+            assert!(
+                crypto.deserialize_g2(&g2_bad).is_err(),
+                "G2 malformed infinity 0x{bad_tag:02x} must fail"
+            );
+        }
     }
 }

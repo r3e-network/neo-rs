@@ -19,15 +19,6 @@ use neo_vm::ValidatedScript;
 use std::collections::HashSet;
 
 impl ContractManagement {
-    /// Gets the next available contract ID and increments it
-    pub(super) fn get_next_available_id(&self) -> Result<i32> {
-        let mut storage = self.storage.write();
-
-        let id = storage.next_id;
-        storage.next_id += 1;
-        Ok(id)
-    }
-
     /// Calculates contract hash using the Neo N3 algorithm (matches C# Helper.GetContractHash).
     pub(super) fn calculate_contract_hash(sender: &UInt160, checksum: u32, name: &str) -> UInt160 {
         Helper::get_contract_hash(sender, checksum, name)

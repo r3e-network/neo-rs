@@ -21,7 +21,7 @@ use crate::p2p::MessageCommand;
 use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
 use bitvec::{array::BitArray, order::Lsb0};
-use neo_actors::{ActorContext, ActorResult};
+use neo_actors::{ActorContext, ActorResult, ActorRuntimeResult};
 use neo_codec::Serializable;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -369,7 +369,7 @@ impl OutboundQueues {
     /// batch, an immediate front flushes that batch first and then leaves on its
     /// own, and the walk stops only when the queue is empty or a batch is waiting
     /// for its delay window.
-    fn next_drain_step(&mut self, now: Instant) -> DrainStep {
+    pub(super) fn next_drain_step(&mut self, now: Instant) -> DrainStep {
         loop {
             let Some(front) = self.front() else {
                 if self.pending_batch.is_empty() {
@@ -470,7 +470,7 @@ impl OutboundQueues {
 impl RemoteNode {
     /// Maximum number of messages allowed in each queue to prevent memory exhaustion.
     /// This protects against DoS attacks from malicious peers flooding messages.
-    const MAX_QUEUE_SIZE: usize = 1024;
+    pub(super) const MAX_QUEUE_SIZE: usize = 1024;
 
     /// SECURITY: Maximum memory usage per peer in bytes (8 MB).
     /// This prevents a single malicious peer from exhausting node memory.
@@ -478,8 +478,19 @@ impl RemoteNode {
 
     /// Queues a message using its command-level outbound class.
     pub(super) async fn enqueue_message(&mut self, message: NetworkMessage) -> ActorResult {
+        let _ = self.try_enqueue_message(message).await?;
+        Ok(())
+    }
+
+    /// Queues a message using its command-level outbound class, returning
+    /// `Ok(true)` if admitted and `Ok(false)` if dropped (queue full, memory
+    /// limit exceeded, or duplicate single-shot command).
+    pub(super) async fn try_enqueue_message(
+        &mut self,
+        message: NetworkMessage,
+    ) -> ActorRuntimeResult<bool> {
         let class = message.command().outbound_class();
-        self.enqueue_message_as(message, class).await
+        self.try_enqueue_message_as(message, class).await
     }
 
     /// Queues a message that must be written in its own write window.
@@ -487,15 +498,25 @@ impl RemoteNode {
     /// Request answers use this even when the command is batchable by default,
     /// because the peer is waiting on that reply.
     pub(super) async fn enqueue_immediate(&mut self, message: NetworkMessage) -> ActorResult {
-        self.enqueue_message_as(message, OutboundClass::Immediate)
+        let _ = self.try_enqueue_immediate(message).await?;
+        Ok(())
+    }
+
+    /// Queues an immediate message, returning `Ok(true)` if admitted and
+    /// `Ok(false)` if dropped.
+    pub(super) async fn try_enqueue_immediate(
+        &mut self,
+        message: NetworkMessage,
+    ) -> ActorRuntimeResult<bool> {
+        self.try_enqueue_message_as(message, OutboundClass::Immediate)
             .await
     }
 
-    async fn enqueue_message_as(
+    async fn try_enqueue_message_as(
         &mut self,
         message: NetworkMessage,
         class: OutboundClass,
-    ) -> ActorResult {
+    ) -> ActorRuntimeResult<bool> {
         let command = message.command();
 
         match self.message_queues.push_back_as(
@@ -512,7 +533,7 @@ impl RemoteNode {
                     command = ?command,
                     "message queue full, dropping message"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Err(QueuePushError::MemoryLimit) => {
                 warn!(
@@ -523,12 +544,13 @@ impl RemoteNode {
                     max_allowed = Self::MAX_MEMORY_PER_PEER,
                     "per-peer outbound queue memory quota exceeded, dropping message"
                 );
-                return Ok(());
+                return Ok(false);
             }
-            Err(QueuePushError::Duplicate) => return Ok(()),
+            Err(QueuePushError::Duplicate) => return Ok(false),
         }
 
-        self.flush_queue().await
+        self.flush_queue().await?;
+        Ok(true)
     }
 
     /// Writes everything the queue can release, in queue order.
@@ -567,10 +589,7 @@ impl RemoteNode {
         }
         self.last_sent = Instant::now();
 
-        let result = {
-            let mut connection = self.connection.lock().await;
-            connection.send_messages_batch(&taken.messages).await
-        };
+        let result = self.writer.send_messages_batch(&taken.messages).await;
 
         self.ack_ready = true;
 
@@ -616,10 +635,7 @@ impl RemoteNode {
         }
 
         let count = taken.messages.len();
-        let result = {
-            let mut connection = self.connection.lock().await;
-            connection.send_messages_batch(&taken.messages).await
-        };
+        let result = self.writer.send_messages_batch(&taken.messages).await;
 
         match result {
             Ok(()) => {

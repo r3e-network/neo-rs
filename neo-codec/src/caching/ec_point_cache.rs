@@ -10,6 +10,7 @@ pub trait EncodablePoint: Clone + Send + Sync + 'static {
 }
 
 /// FIFO cache specialised for elliptic-curve points, mirroring C# `ECPointCache` behaviour.
+#[derive(Debug)]
 pub struct ECPointCache<TPoint>
 where
     TPoint: EncodablePoint + Eq + Hash,

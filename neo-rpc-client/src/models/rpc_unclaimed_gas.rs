@@ -10,10 +10,9 @@
 // modifications are permitted.
 
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Unclaimed GAS information matching C# `RpcUnclaimedGas`
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RpcUnclaimedGas {
     /// Amount of unclaimed GAS.
     ///
@@ -56,6 +55,12 @@ impl RpcUnclaimedGas {
         Ok(Self { unclaimed, address })
     }
 }
+
+wire_serde!(
+    RpcUnclaimedGas,
+    RpcUnclaimedGas::to_json,
+    RpcUnclaimedGas::from_json
+);
 
 /// Accepts an optional sign followed by digits with at most one decimal point.
 fn is_decimal(text: &str) -> bool {
@@ -133,5 +138,18 @@ mod tests {
         let parsed = RpcUnclaimedGas::from_json(&expected).expect("parse");
         let actual = parsed.to_json();
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn serde_accepts_numeric_and_decimal_wire_forms() {
+        let wire: RpcUnclaimedGas = serde_json::from_str(
+            r#"{"unclaimed":5,"address":"NQ7cbaBqX1p5quJDQr6b1qnBZBHae3mJzA"}"#,
+        )
+        .expect("deserialize numeric");
+        assert_eq!(wire.unclaimed, "5");
+
+        let reencoded = serde_json::to_string(&wire).expect("serialize");
+        let roundtrip: RpcUnclaimedGas = serde_json::from_str(&reencoded).expect("roundtrip");
+        assert_eq!(roundtrip, wire);
     }
 }

@@ -8,16 +8,31 @@ use thiserror::Error;
 pub enum ChainError {
     /// The header does not directly follow the tip.
     #[error("header index {actual} does not follow tip index {tip}")]
-    NonConsecutiveIndex { tip: u32, actual: u32 },
+    NonConsecutiveIndex {
+        /// Current tip block index.
+        tip: u32,
+        /// Rejected header index.
+        actual: u32,
+    },
     /// The header's `prev_hash` is not the hash of the tip.
     #[error("previous hash mismatch")]
     PreviousHashMismatch,
     /// The header's timestamp is not strictly after the tip's.
     #[error("timestamp {actual} is not after the tip timestamp {tip}")]
-    NonIncreasingTimestamp { tip: u64, actual: u64 },
+    NonIncreasingTimestamp {
+        /// Current tip block timestamp in milliseconds.
+        tip: u64,
+        /// Rejected header timestamp in milliseconds.
+        actual: u64,
+    },
     /// The primary index is outside the validator count.
     #[error("primary index {actual} is not below the validator count {validators}")]
-    InvalidPrimaryIndex { actual: u8, validators: i32 },
+    InvalidPrimaryIndex {
+        /// Primary validator index from the header.
+        actual: u8,
+        /// Expected validator committee size.
+        validators: i32,
+    },
     /// The witness is not for the account that has to sign: the `next_consensus`
     /// account of a header's predecessor, or the state validators for a state root.
     #[error("witness does not belong to the signing account")]
@@ -35,8 +50,11 @@ pub enum ChainError {
     /// The state root belongs to a block below the anchor or above the tip.
     #[error("state root index {actual} is outside the verified range {lowest}..={highest}")]
     StateRootOutsideChain {
+        /// Lowest verified anchor height.
         lowest: u32,
+        /// Highest verified tip height.
         highest: u32,
+        /// Rejected state root index.
         actual: u32,
     },
     /// The state root is not signed yet, so there is nothing to verify.
@@ -62,7 +80,10 @@ pub enum ChainError {
 pub enum StateError {
     /// The proof proves a different storage key than the one requested.
     #[error("proof proves key {proven:x?}, not the requested key")]
-    KeyMismatch { proven: Vec<u8> },
+    KeyMismatch {
+        /// Storage key encoded in the state proof.
+        proven: Vec<u8>,
+    },
     /// The trie rejected the proof or the stored value is not an account.
     #[error(transparent)]
     Trie(#[from] neo_cryptography::mpt_trie::MptError),

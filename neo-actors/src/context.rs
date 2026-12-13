@@ -38,6 +38,7 @@ use std::{sync::Arc, time::Duration};
 ///     }
 /// }
 /// ```
+#[derive(Debug)]
 pub struct ActorContext {
     pub(crate) system: Arc<ActorSystemInner>,
     pub(crate) self_ref: ActorRef,
@@ -94,6 +95,7 @@ impl ActorContext {
         name: impl Into<String>,
     ) -> ActorRuntimeResult<ActorRef> {
         let name = name.into();
+        self.children.retain(|child| !child.is_closed());
         let actor = self
             .system
             .spawn_child(self.self_ref.clone(), props, Some(name))?;

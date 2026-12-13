@@ -2,9 +2,9 @@
 
 use super::{decode_block_object, index_objects, validate_config};
 use crate::config::NeoFsSyncSection;
+use neo_codec::{BinaryWriter, Serializable};
 use neo_fs::grpc::{NeoFsObject, SearchResultItem};
 use neo_fs::{ContainerId, ObjectId};
-use neo_codec::{BinaryWriter, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::block::Block;
 

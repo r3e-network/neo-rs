@@ -1,5 +1,5 @@
-// Phase-1 Module #15 - ChangeView Message Refinement Tests
-// Coq counterpart: formal/coqlib/change_view_message_refinement.v
+//! Phase-1 Module #15 - ChangeView Message Refinement Tests
+//! Coq counterpart: `formal/coqlib/change_view_message_refinement.v`.
 
 use neo_consensus::{ChangeViewMessage, ChangeViewReason};
 

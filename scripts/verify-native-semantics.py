@@ -64,10 +64,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.10.2")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
 CSHARP_DIR = "src/Neo/SmartContract/Native"
 
-RUST_NATIVE_DIR = REPO_ROOT / "neo-core" / "src" / "smart_contract" / "native"
+RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
 
 # contract -> (C# files, Rust method-table files)
 CONTRACTS: dict[str, tuple[list[str], list[str]]] = {
@@ -82,6 +82,7 @@ CONTRACTS: dict[str, tuple[list[str], list[str]]] = {
     "OracleContract": (["OracleContract.cs"], ["oracle_contract/metadata.rs"]),
     "Notary": (["Notary.cs"], ["notary/metadata.rs"]),
     "Treasury": (["Treasury.cs"], ["treasury.rs"]),
+    "TemporaryStorage": (["TemporaryStorage.cs"], ["temporary_storage.rs"]),
 }
 
 # ---------------------------------------------------------------------------
@@ -165,8 +166,11 @@ CSHARP_EXTRA_TYPE_MAP: dict[str, str] = {
 }
 
 # C# enum types which map to Integer (ToParameterType: type.IsEnum -> Integer).
+FUTURE_HARDFORKS = {"HF_Iara", "HF_Jackalope"}
+
 CSHARP_ENUM_TYPES = {
     "NamedCurveHash",
+    "FindOptions",
 }
 
 
@@ -735,6 +739,14 @@ def main() -> int:
     args = parser.parse_args()
 
     cs = extract_csharp_semantics(args.csharp_ref, args.offline)
+    cs_referenced_hardforks = {
+        hf
+        for methods in cs.values()
+        for entities in methods.values()
+        for w in [w for e in entities for w in e["windows"]]
+        for hf in (w["active_in"], w["deprecated_in"])
+        if hf is not None
+    }
     rs = extract_rust_semantics()
 
     diffs: list[dict] = []
@@ -774,11 +786,19 @@ def main() -> int:
                 fee = w["cpu_fee"] if w["cpu_fee"] is not None else 0
                 return (w["active_in"], w["deprecated_in"], fee, norm_flags(w["flags"]))
 
+            def is_unreleased_future(hf: str | None) -> bool:
+                return hf is not None and hf in FUTURE_HARDFORKS and hf not in cs_referenced_hardforks
+
             def wkey_rs(w):
-                return (w["active"], w["deprecated"], w["fee"], norm_flags(w["flags"]))
+                active = w["active"]
+                deprecated = None if is_unreleased_future(w["deprecated"]) else w["deprecated"]
+                return (active, deprecated, w["fee"], norm_flags(w["flags"]))
 
             cw = sorted((wkey_cs(w) for w in c_list), key=lambda x: (x[0] or "", x[1] or ""))
-            rw = sorted((wkey_rs(w) for w in r_list), key=lambda x: (x[0] or "", x[1] or ""))
+            rw = sorted(
+                (wkey_rs(w) for w in r_list if not is_unreleased_future(w["active"])),
+                key=lambda x: (x[0] or "", x[1] or ""),
+            )
 
             if cw != rw and collapsed_windows_equivalent(cw, rw):
                 # C# sometimes ships ONE observable method as a chain of per-version

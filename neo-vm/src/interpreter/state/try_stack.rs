@@ -1,63 +1,129 @@
-use super::{MAX_TRY_NESTING, TryFrame};
+use super::{MAX_TRY_NESTING, TryFrame, TryState};
 use alloc::string::{String, ToString};
+#[cfg(not(target_arch = "riscv32"))]
+use alloc::vec::Vec;
 
 pub(in crate::interpreter) struct TryStack {
+    #[cfg(target_arch = "riscv32")]
     frames: [core::mem::MaybeUninit<TryFrame>; MAX_TRY_NESTING],
-    pub(in crate::interpreter) len: usize,
+    #[cfg(target_arch = "riscv32")]
+    len: usize,
+    #[cfg(not(target_arch = "riscv32"))]
+    frames: Vec<TryFrame>,
 }
 
 impl TryStack {
     #[inline]
     pub(in crate::interpreter) fn new() -> Self {
-        Self {
-            // MaybeUninit slots are valid while uninitialized. Const repeat
-            // avoids assume_init on the whole array.
-            frames: [const { core::mem::MaybeUninit::uninit() }; MAX_TRY_NESTING],
-            len: 0,
+        #[cfg(target_arch = "riscv32")]
+        {
+            Self {
+                // MaybeUninit slots are valid while uninitialized. Const repeat
+                // avoids assume_init on the whole array.
+                frames: [const { core::mem::MaybeUninit::uninit() }; MAX_TRY_NESTING],
+                len: 0,
+            }
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            Self { frames: Vec::new() }
+        }
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn len(&self) -> usize {
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.len
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            self.frames.len()
         }
     }
 
     #[inline]
     pub(in crate::interpreter) fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     #[inline]
     pub(in crate::interpreter) fn push(&mut self, frame: TryFrame) -> Result<(), String> {
-        if self.len >= MAX_TRY_NESTING {
-            return Err("TRY nesting exceeds maximum depth".to_string());
+        #[cfg(target_arch = "riscv32")]
+        {
+            let depth_count = self.frames[..self.len]
+                .iter()
+                // Safety: frames[0..self.len] were initialized by push().
+                .filter(|existing| unsafe { &*existing.as_ptr() }.call_depth == frame.call_depth)
+                .count();
+            if depth_count >= MAX_TRY_NESTING || self.len >= MAX_TRY_NESTING {
+                return Err("TRY nesting exceeds maximum depth".to_string());
+            }
+            self.frames[self.len] = core::mem::MaybeUninit::new(frame);
+            self.len += 1;
+            Ok(())
         }
-        self.frames[self.len] = core::mem::MaybeUninit::new(frame);
-        self.len += 1;
-        Ok(())
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            let depth_count = self
+                .frames
+                .iter()
+                .filter(|existing| existing.call_depth == frame.call_depth)
+                .count();
+            if depth_count >= MAX_TRY_NESTING {
+                return Err("TRY nesting exceeds maximum depth".to_string());
+            }
+            self.frames.push(frame);
+            Ok(())
+        }
     }
 
     #[inline]
     pub(in crate::interpreter) fn pop(&mut self) -> Option<TryFrame> {
-        if self.len == 0 {
-            return None;
+        #[cfg(target_arch = "riscv32")]
+        {
+            if self.len == 0 {
+                return None;
+            }
+            self.len -= 1;
+            // Safety: frames[self.len] was previously initialized by push()
+            Some(unsafe { self.frames[self.len].assume_init_read() })
         }
-        self.len -= 1;
-        // Safety: frames[self.len] was previously initialized by push()
-        Some(unsafe { self.frames[self.len].assume_init_read() })
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            self.frames.pop()
+        }
     }
 
     #[inline]
     pub(in crate::interpreter) fn last_mut(&mut self) -> Option<&mut TryFrame> {
-        if self.len == 0 {
-            return None;
+        #[cfg(target_arch = "riscv32")]
+        {
+            if self.len == 0 {
+                return None;
+            }
+            // Safety: frames[self.len - 1] was previously initialized by push()
+            Some(unsafe { self.frames[self.len - 1].assume_init_mut() })
         }
-        // Safety: frames[self.len - 1] was previously initialized by push()
-        Some(unsafe { self.frames[self.len - 1].assume_init_mut() })
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            self.frames.last_mut()
+        }
     }
 
-    /// Find the last uncaught frame index (iterating in reverse)
-    pub(in crate::interpreter) fn find_uncaught_index(&self) -> Option<usize> {
-        for i in (0..self.len).rev() {
+    /// Find the topmost try frame that can handle an uncaught exception (either
+    /// an active `Try` block, or a `Catch` block with a `Finally` handler).
+    pub(in crate::interpreter) fn find_handler_index(&self) -> Option<usize> {
+        for i in (0..self.len()).rev() {
+            #[cfg(target_arch = "riscv32")]
             // Safety: frames[i] was previously initialized by push()
             let frame = unsafe { &*self.frames[i].as_ptr() };
-            if !frame.caught {
-                return Some(i);
+            #[cfg(not(target_arch = "riscv32"))]
+            let frame = &self.frames[i];
+            match frame.state {
+                TryState::Try => return Some(i),
+                TryState::Catch if frame.finally_ip.is_some() => return Some(i),
+                TryState::Catch | TryState::Finally => {}
             }
         }
         None
@@ -65,10 +131,17 @@ impl TryStack {
 
     #[inline]
     pub(in crate::interpreter) fn get_mut(&mut self, index: usize) -> Option<&mut TryFrame> {
-        if index >= self.len {
-            return None;
+        #[cfg(target_arch = "riscv32")]
+        {
+            if index >= self.len {
+                return None;
+            }
+            // Safety: frames[index] was previously initialized by push()
+            Some(unsafe { self.frames[index].assume_init_mut() })
         }
-        // Safety: frames[index] was previously initialized by push()
-        Some(unsafe { self.frames[index].assume_init_mut() })
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            self.frames.get_mut(index)
+        }
     }
 }

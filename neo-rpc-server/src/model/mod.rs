@@ -1,6 +1,10 @@
+/// Neo address parameter representation.
 pub mod address;
+/// Block index or hash parameter representation.
 pub mod block_hash_or_index;
+/// Contract ID, hash, or name parameter representation.
 pub mod contract_name_or_hash_or_id;
+/// Bundled signers and witnesses parameter representation.
 pub mod signers_and_witnesses;
 
 use crate::rpc_exception::RpcException;

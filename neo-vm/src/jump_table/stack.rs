@@ -6,10 +6,10 @@ use crate::Instruction;
 use crate::OpCode;
 use crate::error::VmError;
 use crate::error::VmResult;
-use crate::execution_context::ExecutionContext;
+use crate::evaluation_stack::EvaluationStack;
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
-use crate::stack_item::StackItem;
+use crate::stack_item::{StackItem, VmInteger};
 use num_bigint::Sign;
 use num_traits::ToPrimitive;
 
@@ -38,10 +38,10 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
 /// Implements the DUP operation.
 #[inline]
 fn dup(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Peek the top item on the stack and push a copy
-    let item = engine.peek(0)?;
-    engine.push(item)?;
-    Ok(())
+    let context = require_context(engine)?;
+    let mut stack = context.evaluation_stack_mut();
+    let item = stack.peek(0)?.clone();
+    stack.push(item)
 }
 
 /// Implements the SWAP operation.
@@ -54,37 +54,30 @@ fn swap(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
 
 /// Implements the TUCK operation.
 fn tuck(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Get the current context
     let context = require_context(engine)?;
+    let mut stack = context.evaluation_stack_mut();
 
-    if context.evaluation_stack().len() < 2 {
+    if stack.len() < 2 {
         return Err(VmError::stack_underflow_msg(0, 0));
     }
 
     // Insert a copy of the top item before the second-to-top item.
     // Stack [... a b] -> [... b a b] using one insert instead of 2 pops + 3 pushes.
-    let top_clone = context.peek(0)?.clone();
-    context.insert(2, top_clone)?;
-
-    Ok(())
+    let top_clone = stack.peek(0)?.clone();
+    stack.insert(2, top_clone)
 }
 
 /// Implements the OVER operation.
 fn over(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Get the current context
     let context = require_context(engine)?;
+    let mut stack = context.evaluation_stack_mut();
 
-    if context.evaluation_stack().len() < 2 {
+    if stack.len() < 2 {
         return Err(VmError::stack_underflow_msg(0, 0));
     }
 
-    // Peek the second item on the stack
-    let item = context.peek(1)?;
-
-    // Push a copy of the item onto the stack
-    context.push(item)?;
-
-    Ok(())
+    let item = stack.peek(1)?.clone();
+    stack.push(item)
 }
 
 /// Implements the ROT operation.
@@ -99,16 +92,13 @@ fn rot(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
 
 /// Implements the DEPTH operation.
 fn depth(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Get the current context
     let context = require_context(engine)?;
+    let mut stack = context.evaluation_stack_mut();
 
-    // Get the stack depth
-    let depth = context.evaluation_stack().len();
-
-    // Push the depth onto the stack
-    context.push(StackItem::from_int(depth))?;
-
-    Ok(())
+    let depth = stack.len();
+    let depth_item =
+        i64::try_from(depth).map_or_else(|_| StackItem::from_int(depth), StackItem::from_i64);
+    stack.push(depth_item)
 }
 
 /// Implements the DROP operation.
@@ -127,12 +117,13 @@ fn nip(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
     let r = engine.reference_count();
     {
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        if context.evaluation_stack().len() < 2 {
+        if stack.len() < 2 {
             return Err(VmError::stack_underflow_msg(0, 0));
         }
 
-        context.evaluation_stack_mut().remove(1)?;
+        stack.remove(1)?;
     }
     engine.collect_ref_delta(r - engine.reference_count());
     Ok(())
@@ -140,13 +131,19 @@ fn nip(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
 
 /// Pops the index an XDROP or PICK operand names. The stack has to hold an
 /// item at that index, below the operand that named it.
-fn pop_index(context: &mut ExecutionContext) -> VmResult<usize> {
-    let n = context
-        .pop()?
-        .into_int()?
-        .to_usize()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
-    if context.evaluation_stack().len() <= n {
+#[inline]
+fn pop_index(stack: &mut EvaluationStack) -> VmResult<usize> {
+    let item = stack.pop()?;
+    let n = match item.try_to_i64() {
+        Some(v) => {
+            usize::try_from(v).map_err(|_| VmError::invalid_operation_msg("Invalid index"))?
+        }
+        None => item
+            .into_int()?
+            .to_usize()
+            .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?,
+    };
+    if stack.len() <= n {
         return Err(VmError::stack_underflow_msg(0, 0));
     }
     Ok(n)
@@ -159,8 +156,9 @@ fn xdrop(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
     let r = engine.reference_count();
     let n = {
         let context = require_context(engine)?;
-        let n = pop_index(context)?;
-        context.evaluation_stack_mut().remove(n)?;
+        let mut stack = context.evaluation_stack_mut();
+        let n = pop_index(&mut stack)?;
+        stack.remove(n)?;
         n
     };
     engine.collect_ref_delta(r - engine.reference_count());
@@ -175,8 +173,9 @@ fn clear(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
     let r = engine.reference_count();
     let length = {
         let context = require_context(engine)?;
-        let length = context.evaluation_stack().len() as i64;
-        context.evaluation_stack_mut().clear();
+        let mut stack = context.evaluation_stack_mut();
+        let length = stack.len() as i64;
+        stack.clear();
         length
     };
     engine.collect_ref_delta(r - engine.reference_count());
@@ -187,37 +186,42 @@ fn clear(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<(
 /// Implements the PICK operation.
 fn pick(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     let context = require_context(engine)?;
-    let n = pop_index(context)?;
-
-    // Peek the item at the specified index
-    let item = context.peek(n)?;
-
-    // Push a copy of the item onto the stack
-    context.push(item)?;
-
-    Ok(())
+    let mut stack = context.evaluation_stack_mut();
+    let n = pop_index(&mut stack)?;
+    let item = stack.peek(n)?.clone();
+    stack.push(item)
 }
 
 /// Implements the ROLL operation.
 fn roll(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2: `EvaluationStack.Roll(n)` moves the item in place without
     // popping and pushing; out-of-bounds faults come from Roll itself.
-    let context = require_context(engine)?;
-
-    let n = context.pop()?.into_int()?;
-
-    if n.sign() == Sign::Minus {
-        let len = context.evaluation_stack().len();
-        return Err(VmError::invalid_operation_msg(format!(
-            "Out of stack bounds: {n}/{len}"
-        )));
-    }
-
-    let n = n
-        .to_usize()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?;
-
-    context.evaluation_stack_mut().roll(n)?;
+    let n = {
+        let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
+        let item = stack.pop()?;
+        let n = if let Some(v) = item.try_to_i64() {
+            if v < 0 {
+                let len = stack.len();
+                return Err(VmError::invalid_operation_msg(format!(
+                    "Out of stack bounds: {v}/{len}"
+                )));
+            }
+            usize::try_from(v).map_err(|_| VmError::invalid_operation_msg("Invalid index"))?
+        } else {
+            let n = item.into_int()?;
+            if n.sign() == Sign::Minus {
+                let len = stack.len();
+                return Err(VmError::invalid_operation_msg(format!(
+                    "Out of stack bounds: {n}/{len}"
+                )));
+            }
+            n.to_usize()
+                .ok_or_else(|| VmError::invalid_operation_msg("Invalid index"))?
+        };
+        stack.roll(n)?;
+        n
+    };
     engine.collect_op_length(n as i64);
     Ok(())
 }
@@ -236,9 +240,16 @@ pub(crate) fn roll_before_575(
 ) -> VmResult<()> {
     let is_single_zero = {
         let context = require_context(engine)?;
-
-        context.evaluation_stack().len() == 1
-            && context.peek(0)?.as_integer()?.sign() == Sign::NoSign
+        let stack = context.evaluation_stack();
+        if stack.len() == 1 {
+            let item = stack.peek(0)?;
+            match item {
+                StackItem::Integer(VmInteger::Small(v)) => *v == 0,
+                _ => item.as_integer()?.sign() == Sign::NoSign,
+            }
+        } else {
+            false
+        }
     };
     if is_single_zero {
         engine.pop()?;
@@ -271,23 +282,30 @@ fn reverse4(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResul
 
 /// Implements the REVERSEN operation.
 fn reversen(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
-    // Get the current context
-    let context = require_context(engine)?;
-
-    // Pop the count from the stack
-    let n = context.pop()?.into_int()?;
-
-    if n.sign() == Sign::Minus {
-        return Err(VmError::invalid_operation_msg(format!(
-            "Reverse count out of range: {n}"
-        )));
-    }
-
-    let n = n
-        .to_usize()
-        .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?;
-
-    context.evaluation_stack_mut().reverse(n)?;
+    let n = {
+        let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
+        let item = stack.pop()?;
+        let n = if let Some(v) = item.try_to_i64() {
+            if v < 0 {
+                return Err(VmError::invalid_operation_msg(format!(
+                    "Reverse count out of range: {v}"
+                )));
+            }
+            usize::try_from(v).map_err(|_| VmError::invalid_operation_msg("Invalid count"))?
+        } else {
+            let n = item.into_int()?;
+            if n.sign() == Sign::Minus {
+                return Err(VmError::invalid_operation_msg(format!(
+                    "Reverse count out of range: {n}"
+                )));
+            }
+            n.to_usize()
+                .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?
+        };
+        stack.reverse(n)?;
+        n
+    };
     engine.collect_op_length(n as i64);
 
     Ok(())

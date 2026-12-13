@@ -3,7 +3,7 @@ use super::*;
 use super::evidence::{ExecutionRepetition, ValidationFailure};
 use crate::admission::SenderBurstDetector;
 #[doc(hidden)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct WorkerState {
     pub task: Option<JoinHandle<()>>,
     pub sampler: Option<JoinHandle<()>>,
@@ -37,7 +37,7 @@ pub struct RuntimeInner {
     pub probe_submission_failures: AtomicU64,
     pub probe_submission_skips: AtomicU64,
     pub audit_append_failures: AtomicU64,
-    pub probe_submission_log: Mutex<Vec<ProbeJob>>,
+    pub probe_submission_log: Mutex<VecDeque<ProbeJob>>,
     pub received_events: Arc<AtomicU64>,
     pub analyzed_events: Arc<AtomicU64>,
     pub sampling_ticks: AtomicU64,
@@ -57,7 +57,21 @@ pub struct RuntimeInner {
     pub model_provider_configured: bool,
 }
 
+impl std::fmt::Debug for RuntimeInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeInner")
+            .field("config", &self.config)
+            .field("host", &self.host)
+            .field("evidence_ingress", &self.evidence_ingress)
+            .field("worker_generation", &self.worker_generation)
+            .field("action_store", &self.action_store)
+            .field("model_provider_configured", &self.model_provider_configured)
+            .finish_non_exhaustive()
+    }
+}
+
 #[doc(hidden)]
+#[derive(Debug)]
 pub enum NodeModelProvider {
     Unavailable,
     OpenAiCompatible(OpenAiCompatibleProvider),
@@ -130,6 +144,7 @@ pub enum WorkerEvent {
     Closed,
 }
 impl AiAgentRuntime {
+    /// Creates and initializes a diagnostics runtime backed by `host` and `section` configuration.
     pub fn new_with_host(section: &DiagnosticsSection, host: RuntimeHost) -> anyhow::Result<Self> {
         let config = RuntimeConfig::from(section);
         if config.enabled && config.evidence_queue_capacity == 0 {
@@ -232,7 +247,7 @@ impl AiAgentRuntime {
                 probe_submission_failures: AtomicU64::new(0),
                 probe_submission_skips: AtomicU64::new(0),
                 audit_append_failures: AtomicU64::new(0),
-                probe_submission_log: Mutex::new(Vec::new()),
+                probe_submission_log: Mutex::new(VecDeque::new()),
                 received_events: Arc::new(AtomicU64::new(0)),
                 analyzed_events: Arc::new(AtomicU64::new(0)),
                 sampling_ticks: AtomicU64::new(0),
@@ -317,13 +332,17 @@ impl AiAgentRuntime {
         )
     }
 
+    /// Configures bounded mempool quarantine policy parameters on the attached [`MempoolHost`].
     pub fn configure_mempool(&self, section: &DiagnosticsSection) -> anyhow::Result<()> {
         self.inner
             .host
             .mempool
             .configure(
                 QuarantineConfig {
-                    automatic_enabled: section.enabled && section.allow_transaction_quarantine,
+                    automatic_enabled: section.enabled
+                        && !section.kill_switch
+                        && !section.observe_only
+                        && section.allow_transaction_quarantine,
                     max_entries: section.quarantine_max_entries,
                     max_ttl_ms: section.quarantine_ttl_ms,
                     selection_scan_budget: section.proposal_scan_budget,
@@ -333,6 +352,7 @@ impl AiAgentRuntime {
             .map_err(|error| anyhow::anyhow!(error))
     }
 
+    /// Builds an observation [`EvidenceRecord`] from `fields` and submits it without blocking.
     pub fn try_export(
         &self,
         kind: EvidenceKind,

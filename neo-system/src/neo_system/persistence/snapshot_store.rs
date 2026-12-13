@@ -52,7 +52,7 @@ impl SnapshotStore for SystemSnapshotStore {
         if let Some(batch) = &self.empty_block_batch {
             return Ok(Box::new(SystemStoreTransaction {
                 transaction: None,
-                base_snapshot: Arc::clone(&batch.base_snapshot),
+                base_snapshot: batch.open_logical_snapshot(),
                 empty_block_batch: Some(Arc::clone(batch)),
             }));
         }

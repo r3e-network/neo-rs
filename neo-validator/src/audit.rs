@@ -8,12 +8,14 @@ use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone)]
+/// Thread-safe, append-only JSONL audit log for validator security and verification events.
+#[derive(Debug, Clone)]
 pub struct AuditLog {
     journal: Arc<Mutex<JsonlJournal>>,
 }
 
 impl AuditLog {
+    /// Opens or creates an append-only audit journal at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let journal = JsonlJournal::create(path)
             .with_context(|| format!("failed to open audit log {}", path.display()))?;
@@ -22,6 +24,7 @@ impl AuditLog {
         })
     }
 
+    /// Appends a timestamped `record` tagged with `action` to the audit journal.
     pub fn append<T: Serialize>(&self, action: &str, record: &T) -> Result<()> {
         #[derive(Serialize)]
         struct Envelope<'a, T> {

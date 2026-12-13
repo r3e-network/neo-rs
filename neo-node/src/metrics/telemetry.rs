@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Simple telemetry collector for node metrics
-pub struct Telemetry {
+pub(crate) struct Telemetry {
     name: String,
     version: String,
     block_height: AtomicU32,
@@ -16,7 +16,7 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    pub fn new(name: &str, version: &str) -> Self {
+    pub(crate) fn new(name: &str, version: &str) -> Self {
         Self {
             name: name.to_string(),
             version: version.to_string(),
@@ -32,32 +32,32 @@ impl Telemetry {
         }
     }
 
-    pub fn update_heights(&self, block: u32, header: u32, verified: u32) {
+    pub(crate) fn update_heights(&self, block: u32, header: u32, verified: u32) {
         self.block_height.store(block, Ordering::Relaxed);
         self.header_height.store(header, Ordering::Relaxed);
         self.verified_height.store(verified, Ordering::Relaxed);
     }
 
-    pub fn update_mempool(&self, verified: usize, unverified: usize) {
+    pub(crate) fn update_mempool(&self, verified: usize, unverified: usize) {
         self.mempool_verified.store(verified, Ordering::Relaxed);
         self.mempool_unverified.store(unverified, Ordering::Relaxed);
     }
 
-    pub fn update_connections(&self, count: usize) {
+    pub(crate) fn update_connections(&self, count: usize) {
         self.connection_count.store(count, Ordering::Relaxed);
     }
 
-    pub fn update_timeouts(&self, count: u64) {
+    pub(crate) fn update_timeouts(&self, count: u64) {
         self.timeout_count.store(count, Ordering::Relaxed);
     }
 
-    pub fn update_storage(&self, free_bytes: u64, total_bytes: u64) {
+    pub(crate) fn update_storage(&self, free_bytes: u64, total_bytes: u64) {
         self.storage_free_bytes.store(free_bytes, Ordering::Relaxed);
         self.storage_total_bytes
             .store(total_bytes, Ordering::Relaxed);
     }
 
-    pub fn export_prometheus(&self) -> String {
+    pub(crate) fn export_prometheus(&self) -> String {
         let block = self.block_height.load(Ordering::Relaxed);
         let header = self.header_height.load(Ordering::Relaxed);
         let verified = self.verified_height.load(Ordering::Relaxed);

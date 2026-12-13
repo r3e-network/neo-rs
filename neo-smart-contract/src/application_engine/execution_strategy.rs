@@ -173,12 +173,19 @@ pub trait CanonicalVerificationSource {
 /// deliberately ignores host-side bookkeeping such as profiler counters.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExecutionFingerprint {
+    /// Final VM execution state (`HALT` or `FAULT`).
     pub state: VmState,
+    /// Total GAS fee consumed by the execution (in femtoGAS).
     pub fee_consumed: i64,
+    /// Fault exception message if execution faulted.
     pub exception: Option<String>,
+    /// Evaluation stack items remaining at completion.
     pub result_stack: Vec<StackItem>,
+    /// Contract notifications emitted as `(script_hash, event_name, state)`.
     pub notifications: Vec<(UInt160, String, Vec<StackItem>)>,
+    /// Application log messages emitted as `(script_hash, message)`.
     pub logs: Vec<(UInt160, String)>,
+    /// Tracked storage mutations sorted by key as `(key, track_state, value)`.
     pub storage: Vec<(Vec<u8>, u8, Vec<u8>)>,
 }
 
@@ -243,6 +250,18 @@ pub struct ExecutionRequest<'a> {
     pub canonical_source: Option<&'a dyn CanonicalVerificationSource>,
     /// Counter sink for direct-dispatch attempts.
     pub observer: Option<&'a dyn ExecutionStrategyObserver>,
+}
+
+impl std::fmt::Debug for ExecutionRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionRequest")
+            .field("mode", &self.mode)
+            .field("transfer", &self.transfer)
+            .field("script_len", &self.script.map(<[u8]>::len))
+            .field("has_canonical_source", &self.canonical_source.is_some())
+            .field("has_observer", &self.observer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> ExecutionRequest<'a> {

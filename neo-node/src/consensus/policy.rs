@@ -1,7 +1,7 @@
 use super::*;
 
-use neo_consensus::{ProposalLimits, ProposalPolicy};
 use neo_codec::Serializable;
+use neo_consensus::{ProposalLimits, ProposalPolicy};
 use neo_native_contracts::native::LedgerContract;
 use neo_native_contracts::native::ledger_contract::HashOrIndex;
 use neo_protocol::payloads::{Header, TransactionAttribute, Witness};
@@ -69,11 +69,15 @@ fn estimate_header_size(validators: &[neo_cryptography::ECPoint], m: usize) -> u
 
 pub(super) fn conflicts_with_context(
     tx: &Transaction,
+    proposed_hashes: &std::collections::HashSet<UInt256>,
     existing: &HashMap<UInt256, Transaction>,
 ) -> bool {
     let new_conflicts = conflict_hashes(tx);
-    if new_conflicts.iter().any(|hash| existing.contains_key(hash)) {
-        warn!(target: "neo", tx_hash = %tx.hash(), "transaction conflicts with existing set");
+    if new_conflicts
+        .iter()
+        .any(|hash| proposed_hashes.contains(hash))
+    {
+        warn!(target: "neo", tx_hash = %tx.hash(), "transaction conflicts with proposed set");
         return true;
     }
 

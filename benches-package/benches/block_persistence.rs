@@ -8,7 +8,7 @@
 mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_native_contracts::native::NativeHelpers;
 use neo_primitives::UInt160;
 use neo_primitives::WitnessScope;
@@ -42,7 +42,7 @@ fn bench_persist_empty_block(c: &mut Criterion) {
         b.iter(|| {
             height = height.saturating_add(1);
             timestamp = timestamp.saturating_add(15_000);
-            let mut block = empty_block(height, prev_hash, timestamp);
+            let block = empty_block(height, prev_hash, timestamp);
             prev_hash = block.hash();
             // `NeoSystem::persist_block` consumes the execution representation.
             let block = ExecutionBlock::from(&block);
@@ -118,7 +118,7 @@ fn bench_persist_consecutive_empty_blocks(c: &mut Criterion) {
             for _ in 0..32 {
                 height = height.saturating_add(1);
                 timestamp = timestamp.saturating_add(15_000);
-                let mut block = empty_block(height, prev_hash, timestamp);
+                let block = empty_block(height, prev_hash, timestamp);
                 prev_hash = block.hash();
                 system
                     .persist_block(ExecutionBlock::from(&block))
@@ -129,11 +129,11 @@ fn bench_persist_consecutive_empty_blocks(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_persist_empty_block,
-    bench_persist_consecutive_empty_blocks,
-    bench_persist_one_ret_transaction,
-    bench_persist_ten_ret_transactions
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_persist_empty_block(&mut criterion);
+    bench_persist_consecutive_empty_blocks(&mut criterion);
+    bench_persist_one_ret_transaction(&mut criterion);
+    bench_persist_ten_ret_transactions(&mut criterion);
+    criterion.final_summary();
+}

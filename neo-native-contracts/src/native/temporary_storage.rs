@@ -18,17 +18,22 @@
 use super::method_macros::neo_native_methods;
 use super::{ContractManagement, NativeContract, NativeMethod, PolicyContract};
 use neo_primitives::UInt160;
+use neo_primitives::constants::{MAX_STORAGE_KEY_SIZE, MAX_STORAGE_VALUE_SIZE};
 use neo_primitives::find_options::FindOptions;
 use neo_protocol::Hardfork;
-use neo_smart_contract::application_engine::ApplicationEngine;
+use neo_smart_contract::application_engine::{ApplicationEngine, NativeStackItemOverride};
 use neo_smart_contract::error::{CoreError as Error, CoreResult};
 use neo_smart_contract::impl_native_contract;
 use neo_smart_contract::iterators::storage_iterator::StorageIterator;
 use neo_storage::StorageItem;
 use neo_storage::StorageKey;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
+use neo_vm::StackItem;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
+
+#[cfg(test)]
+mod tests;
 
 /// `Prefix_Record`: key-value pair storage.
 const PREFIX_RECORD: u8 = 0x01;
@@ -38,6 +43,7 @@ const PREFIX_VALID_TILL: u8 = 0x02;
 const MAX_CLEANUP_BATCH_SIZE: usize = 10_000;
 
 /// The TemporaryStorage native contract.
+#[derive(Debug)]
 pub struct TemporaryStorage {
     id: i32,
     hash: UInt160,
@@ -67,15 +73,15 @@ impl TemporaryStorage {
     /// Declares the TemporaryStorage method table in C# declaration order.
     fn native_methods() -> Vec<NativeMethod> {
         neo_native_methods![
-            unsafe "put", fee = 1 << 15, flags = [STATES], params = [ByteArray, ByteArray, Integer], returns = Void, names = ["key", "value", "validTill"];
+            unsafe "put", fee = 1 << 15, flags = [WRITE_STATES], params = [ByteArray, ByteArray, Integer], returns = Void, names = ["key", "value", "validTill"];
             safe "get", fee = 1 << 15, flags = [READ_STATES], params = [ByteArray], returns = ByteArray, nullable = true, names = ["key"];
             safe "get", fee = 1 << 15, flags = [READ_STATES], params = [Hash160, ByteArray], returns = ByteArray, nullable = true, names = ["hash", "key"];
             safe "getExpiration", fee = 1 << 15, flags = [READ_STATES], params = [ByteArray], returns = Integer, names = ["key"];
             safe "getExpiration", fee = 1 << 15, flags = [READ_STATES], params = [Hash160, ByteArray], returns = Integer, names = ["hash", "key"];
-            unsafe "delete", fee = 1 << 15, flags = [STATES], params = [ByteArray], returns = Void, names = ["key"];
+            unsafe "delete", fee = 1 << 15, flags = [WRITE_STATES], params = [ByteArray], returns = Void, names = ["key"];
             safe "find", fee = 1 << 15, flags = [READ_STATES], params = [ByteArray, Integer], returns = InteropInterface, names = ["prefix", "options"];
             safe "find", fee = 1 << 15, flags = [READ_STATES], params = [Hash160, ByteArray, Integer], returns = InteropInterface, names = ["hash", "prefix", "options"];
-            unsafe "renew", fee = 1 << 15, flags = [STATES], params = [ByteArray, Integer], returns = Void, names = ["key", "validTill"];
+            unsafe "renew", fee = 1 << 15, flags = [WRITE_STATES], params = [ByteArray, Integer], returns = Void, names = ["key", "validTill"];
         ]
     }
 
@@ -110,6 +116,18 @@ impl TemporaryStorage {
     fn put(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
         let key = &args[0];
         let value = &args[1];
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            )));
+        }
+        if value.len() > MAX_STORAGE_VALUE_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Value length exceeds MAX_STORAGE_VALUE_SIZE ({} > {MAX_STORAGE_VALUE_SIZE})",
+                value.len()
+            )));
+        }
         let valid_till = decode_u64(&args[2], "validTill")?;
 
         let timestamp = persisting_timestamp(engine)?;
@@ -120,6 +138,9 @@ impl TemporaryStorage {
         let context = engine.get_native_storage_context(&self.hash)?;
 
         let old = engine.get_storage_item(&context, &record);
+        let traceable_old = old
+            .as_deref()
+            .filter(|old_value| traceable_valid_till(old_value, timestamp).is_some());
         let (old_lifetime, old_valid_till) = match old.as_deref() {
             Some(old_value) => match traceable_valid_till(old_value, timestamp) {
                 Some(stored) => (saturating_sub(valid_till.min(stored), timestamp), stored),
@@ -131,7 +152,7 @@ impl TemporaryStorage {
 
         let price = self.calculate_storage_price(
             engine,
-            old.as_deref(),
+            traceable_old,
             &record,
             value,
             old_lifetime,
@@ -157,8 +178,23 @@ impl TemporaryStorage {
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
         let key = &args[0];
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            )));
+        }
         let (value, _) = self.get_internal(engine, hash, key)?;
-        Ok(value.unwrap_or_default())
+        match value {
+            Some(bytes) if bytes.is_empty() => {
+                engine.set_state(NativeStackItemOverride(StackItem::from_byte_string(
+                    Vec::new(),
+                )));
+                Ok(Vec::new())
+            }
+            Some(bytes) => Ok(bytes),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// `getExpiration(key)` / `getExpiration(hash, key)`.
@@ -169,6 +205,12 @@ impl TemporaryStorage {
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
         let key = &args[0];
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            )));
+        }
         let (_, valid_till) = self.get_internal(engine, hash, key)?;
         Ok(encode_u64(valid_till))
     }
@@ -199,6 +241,12 @@ impl TemporaryStorage {
     /// `delete(key)`.
     fn delete(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
         let key = &args[0];
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            )));
+        }
         let contract_id = calling_contract_id(engine)?;
         let record = record_suffix(contract_id, key);
         let context = engine.get_native_storage_context(&self.hash)?;
@@ -220,8 +268,17 @@ impl TemporaryStorage {
         prefix: &[u8],
         options_bytes: &[u8],
     ) -> CoreResult<Vec<u8>> {
+        if prefix.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Prefix length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                prefix.len()
+            )));
+        }
         let options_bits = decode_u64(options_bytes, "options")?;
-        let options = FindOptions::from_bits(options_bits as u8).ok_or_else(|| {
+        let options_byte = u8::try_from(options_bits).map_err(|_| {
+            Error::invalid_operation(format!("Invalid FindOptions value: {options_bits}"))
+        })?;
+        let options = FindOptions::from_bits(options_byte).ok_or_else(|| {
             Error::invalid_operation(format!("Invalid FindOptions value: {options_bits}"))
         })?;
         options
@@ -232,7 +289,13 @@ impl TemporaryStorage {
             Some(hash) => contract_id_of(engine, hash)?,
             None => calling_contract_id(engine)?,
         };
-        let timestamp = persisting_timestamp(engine)?;
+        // C# TemporaryStorage.Find passes `StorageIterator` lazily and only accesses
+        // `PersistingBlock.Timestamp` inside `IsTraceable` during `Iterator.Next()`.
+        // `TriggerType.Verification` (`persisting_block == None`) therefore succeeds
+        // on `find()` itself and only faults if an entry is actually observed.
+        let timestamp = engine
+            .persisting_block()
+            .map(|block| block.header.timestamp());
 
         let mut search = Vec::with_capacity(1 + 4 + prefix.len());
         search.push(PREFIX_RECORD);
@@ -244,31 +307,31 @@ impl TemporaryStorage {
         } else {
             SeekDirection::Forward
         };
-        let entries: Vec<(StorageKey, StorageItem)> = engine
-            .snapshot_cache()
-            .find(Some(&StorageKey::new(self.id, search)), direction)
-            .collect();
-
-        let mut filtered = Vec::with_capacity(entries.len());
-        for (key, item) in entries {
-            let value = item.value_bytes();
-            if traceable_valid_till(&value, timestamp).is_none() {
-                continue;
-            }
-            // C# rewrites the key to the caller-visible form: drop the
-            // `Prefix_Record || contractId` header so `prefix_length` strips the
-            // user prefix only.
-            let suffix = key.suffix().to_vec();
-            if suffix.len() < 5 {
-                continue;
-            }
-            filtered.push((
-                StorageKey::new(self.id, suffix[5..].to_vec()),
-                StorageItem::from_bytes(value[8..].to_vec()),
-            ));
-        }
-
-        let iterator = StorageIterator::new(filtered, prefix.len(), options);
+        let storage_id = self.id;
+        let iterator = StorageIterator::new_lazy_mapped(
+            engine.snapshot_cache(),
+            storage_id,
+            search,
+            prefix.len(),
+            direction,
+            options,
+            move |key, item| {
+                let timestamp = timestamp
+                    .ok_or_else(|| "TemporaryStorage requires a persisting block".to_string())?;
+                let value = item.value_bytes();
+                let Some(_) = traceable_valid_till(&value, timestamp) else {
+                    return Ok(None);
+                };
+                let suffix = key.suffix();
+                if suffix.len() < 5 {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    StorageKey::new(storage_id, suffix[5..].to_vec()),
+                    StorageItem::from_bytes(value[8..].to_vec()),
+                )))
+            },
+        );
         let iterator_id = engine
             .store_storage_iterator(iterator)
             .map_err(Error::invalid_operation)?;
@@ -278,6 +341,12 @@ impl TemporaryStorage {
     /// `renew(key, validTill)`.
     fn renew(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
         let key = &args[0];
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            )));
+        }
         let valid_till = decode_u64(&args[1], "validTill")?;
 
         let timestamp = persisting_timestamp(engine)?;
@@ -395,7 +464,7 @@ impl NativeContract for TemporaryStorage {
     /// `PostPersist` removes records whose `validTill` has passed.
     ///
     /// Entries are visited in `validTill` order, so the sweep stops at the first
-    /// record that is still alive; at most [`MAX_CLEANUP_BATCH_SIZE`] records are
+    /// record that is still alive; at most `MAX_CLEANUP_BATCH_SIZE` records are
     /// removed per block.
     fn post_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         let Some(block) = engine.persisting_block() else {
@@ -403,10 +472,13 @@ impl NativeContract for TemporaryStorage {
         };
         let timestamp = block.header.timestamp();
         let context = engine.get_native_storage_context(&self.hash)?;
-        let expired = engine.find_storage_entries_with_prefix(&self.hash, &[PREFIX_VALID_TILL]);
+        let prefix_key = StorageKey::new(context.id, vec![PREFIX_VALID_TILL]);
 
-        let mut count = 0usize;
-        for (key, _) in expired {
+        let mut expired_suffixes = Vec::new();
+        for (key, _) in engine
+            .snapshot_cache()
+            .find(Some(&prefix_key), SeekDirection::Forward)
+        {
             let suffix = key.suffix().to_vec();
             if suffix.len() < 9 {
                 continue;
@@ -419,17 +491,18 @@ impl NativeContract for TemporaryStorage {
             if valid_till >= timestamp {
                 break;
             }
+            expired_suffixes.push(suffix);
+            if expired_suffixes.len() >= MAX_CLEANUP_BATCH_SIZE {
+                break;
+            }
+        }
 
+        for suffix in expired_suffixes {
             engine.delete_storage_item(&context, &suffix)?;
             let mut record = Vec::with_capacity(1 + suffix.len() - 9);
             record.push(PREFIX_RECORD);
             record.extend_from_slice(&suffix[9..]);
             engine.delete_storage_item(&context, &record)?;
-
-            count += 1;
-            if count >= MAX_CLEANUP_BATCH_SIZE {
-                break;
-            }
         }
         Ok(())
     }
@@ -583,48 +656,4 @@ fn decode_u64(payload: &[u8], name: &str) -> CoreResult<u64> {
 /// Encodes a `ulong` as a signed little-endian integer payload.
 fn encode_u64(value: u64) -> Vec<u8> {
     BigInt::from(value).to_signed_bytes_le()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chargable_size_matches_csharp_rules() {
-        // New record: key + value.
-        assert_eq!(chargable_size(&[0x01, 0, 0, 0, 0, b'k'], 10, None), 16);
-        // Shrinking: (value - 1) / 4 + 1.
-        assert_eq!(chargable_size(&[1, 2], 4, Some(100)), 1);
-        assert_eq!(chargable_size(&[1, 2], 5, Some(100)), 2);
-        // Empty value.
-        assert_eq!(chargable_size(&[1, 2], 0, Some(100)), 0);
-        // Growing from an empty record.
-        assert_eq!(chargable_size(&[1, 2], 7, Some(0)), 7);
-        // Growing: (charged - 1) / 4 + 1 + growth.
-        assert_eq!(chargable_size(&[1, 2], 13, Some(5)), 2 + 8);
-    }
-
-    #[test]
-    fn record_and_valid_till_suffixes_share_contract_and_key() {
-        let record = record_suffix(-12, b"abc");
-        assert_eq!(&record[..5], &[PREFIX_RECORD, 0xf4, 0xff, 0xff, 0xff]);
-        assert_eq!(&record[5..], b"abc");
-
-        let valid_till = valid_till_suffix(0x0102_0304_0506_0708, &record[1..]);
-        assert_eq!(valid_till[0], PREFIX_VALID_TILL);
-        assert_eq!(
-            &valid_till[1..9],
-            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
-        );
-        assert_eq!(&valid_till[9..], &record[1..]);
-    }
-
-    #[test]
-    fn expired_records_are_not_traceable() {
-        let mut record = 1_000u64.to_be_bytes().to_vec();
-        record.extend_from_slice(b"value");
-        assert_eq!(traceable_valid_till(&record, 1_000), Some(1_000));
-        assert_eq!(traceable_valid_till(&record, 1_001), None);
-        assert_eq!(traceable_valid_till(&record, 999), Some(1_000));
-    }
 }

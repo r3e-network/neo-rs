@@ -10,7 +10,7 @@
 
 /// Hardfork activation heights in a protocol configuration.
 #[derive(Debug, Clone, Default)]
-pub struct HardforkHeights {
+pub(crate) struct HardforkHeights {
     pub hf_aspidochelone: Option<u32>,
     pub hf_basilisk: Option<u32>,
     pub hf_cockatrice: Option<u32>,
@@ -28,7 +28,7 @@ pub struct HardforkHeights {
 /// and converted by `ProtocolSettings::from_config`. It is not part of the
 /// crate's public API; `config` is a private module.
 #[derive(Debug, Clone)]
-pub struct ProtocolConfigData {
+pub(crate) struct ProtocolConfigData {
     pub network: u32,
     pub address_version: u8,
     pub standby_validators: Vec<String>,
@@ -45,7 +45,7 @@ pub struct ProtocolConfigData {
 
 impl ProtocolConfigData {
     /// Returns the embedded MainNet configuration.
-    pub fn mainnet() -> Self {
+    pub(crate) fn mainnet() -> Self {
         Self {
             network: 860833102,
             address_version: 53,
@@ -101,7 +101,7 @@ impl ProtocolConfigData {
 
     /// Returns the embedded TestNet configuration from neo-cli v3.11.3 (the
     /// version the T5 seeds run), including the Huyao activation height.
-    pub fn testnet() -> Self {
+    pub(crate) fn testnet() -> Self {
         Self {
             network: 894710606,
             address_version: 53,
@@ -157,7 +157,7 @@ impl ProtocolConfigData {
 
     /// Creates a private network configuration for testing.
     #[cfg(test)]
-    pub fn private(network: u32) -> Self {
+    pub(crate) fn private(network: u32) -> Self {
         Self {
             network,
             address_version: 53,

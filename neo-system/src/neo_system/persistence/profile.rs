@@ -7,36 +7,67 @@ use super::*;
 /// serialization, and node-I/O timers also overlap as documented by `MptProfile`.
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionProfileSnapshot {
+    /// Whether execution profiling is currently enabled.
     pub enabled: bool,
+    /// Total number of blocks persisted while profiling was enabled.
     pub blocks: u64,
+    /// Total number of transaction executions profiled.
     pub transaction_executions: u64,
+    /// Elapsed time spent opening persistence snapshots.
     pub snapshot_open: Duration,
+    /// Elapsed time spent computing transaction hashes during persistence.
     pub transaction_hash: Duration,
+    /// Elapsed time spent executing native `OnPersist` hooks.
     pub on_persist: Duration,
+    /// Elapsed time spent in the block transaction execution loop.
     pub transaction_loop: Duration,
+    /// Elapsed time spent executing transaction scripts in the VM (nested in `transaction_loop`).
     pub transaction_vm: Duration,
+    /// Elapsed time spent executing native `PostPersist` hooks.
     pub post_persist: Duration,
+    /// Elapsed time spent running commit participants' pre-commit hooks.
     pub participant_precommit: Duration,
+    /// Elapsed time spent committing storage snapshots to the backing store.
     pub store_commit: Duration,
+    /// Elapsed time spent updating runtime caches after persistence.
     pub runtime_update: Duration,
+    /// Elapsed time spent running post-commit callbacks and events.
     pub post_commit: Duration,
+    /// Elapsed time spent extracting tracked state changes (nested in `participant_precommit`).
     pub state_change_extraction: Duration,
+    /// Elapsed time spent updating and committing the MPT state trie (nested in `participant_precommit`).
     pub mpt: Duration,
+    /// Elapsed time spent opening the store writer snapshot (nested in `store_commit`).
     pub store_writer_snapshot_open: Duration,
+    /// Elapsed time spent applying tracked cache changes to the writer snapshot (nested in `store_commit`).
     pub store_change_application: Duration,
+    /// Elapsed time spent building the backend write batch (nested in `store_commit`).
     pub store_write_batch_build: Duration,
+    /// Elapsed time spent writing the batch to the database (nested in `store_commit`).
     pub store_database_write: Duration,
+    /// Elapsed time spent invalidating read caches after a store write (nested in `store_commit`).
     pub store_cache_invalidation: Duration,
+    /// Elapsed time spent applying key-value updates to the MPT trie.
     pub mpt_update: Duration,
+    /// Elapsed time spent committing dirty MPT trie nodes.
     pub mpt_commit: Duration,
+    /// Elapsed time spent computing the MPT state root hash.
     pub mpt_root_hash: Duration,
+    /// Elapsed time spent hashing MPT trie nodes.
     pub mpt_hash: Duration,
+    /// Elapsed time spent serializing MPT trie nodes.
     pub mpt_serialization: Duration,
+    /// Elapsed time spent in SHA-256 hashing inside the MPT trie.
     pub mpt_hash256: Duration,
+    /// Elapsed time spent looking up or updating the MPT node cache.
     pub mpt_node_cache: Duration,
+    /// Elapsed time spent reading MPT nodes from backing storage.
     pub mpt_node_read: Duration,
+    /// Elapsed time spent deserializing MPT nodes loaded from storage.
     pub mpt_node_deserialize: Duration,
+    /// Elapsed time spent encoding MPT nodes before persistence.
     pub mpt_node_encode: Duration,
+    /// Elapsed time spent writing encoded MPT nodes to storage.
     pub mpt_node_write: Duration,
     /// The same wall-clock stages restricted to blocks with zero transactions.
     /// Subtract these from the aggregate to obtain the non-empty-block cost.
@@ -51,29 +82,52 @@ pub struct ExecutionProfileSnapshot {
     pub external_instructions: u64,
 }
 
+/// Subset of persistence stage timings restricted to blocks containing zero transactions.
 #[derive(Clone, Debug, Default)]
 pub struct EmptyBlockProfileSnapshot {
+    /// Number of empty blocks persisted while profiling was enabled.
     pub blocks: u64,
+    /// Elapsed time spent opening persistence snapshots for empty blocks.
     pub snapshot_open: Duration,
+    /// Elapsed time spent executing native `OnPersist` hooks for empty blocks.
     pub on_persist: Duration,
+    /// Elapsed time spent in the transaction loop for empty blocks.
     pub transaction_loop: Duration,
+    /// Elapsed time spent executing native `PostPersist` hooks for empty blocks.
     pub post_persist: Duration,
+    /// Elapsed time spent running commit participants' pre-commit hooks for empty blocks.
     pub participant_precommit: Duration,
+    /// Elapsed time spent extracting tracked state changes for empty blocks.
     pub state_change_extraction: Duration,
+    /// Elapsed time spent updating and committing the MPT state trie for empty blocks.
     pub mpt: Duration,
+    /// Elapsed time spent applying updates to the MPT trie for empty blocks.
     pub mpt_update: Duration,
+    /// Elapsed time spent committing dirty MPT trie nodes for empty blocks.
     pub mpt_commit: Duration,
+    /// Elapsed time spent hashing MPT trie nodes for empty blocks.
     pub mpt_hash: Duration,
+    /// Elapsed time spent serializing MPT trie nodes for empty blocks.
     pub mpt_serialization: Duration,
+    /// Elapsed time spent in SHA-256 hashing inside the MPT trie for empty blocks.
     pub mpt_hash256: Duration,
+    /// Elapsed time spent accessing the MPT node cache for empty blocks.
     pub mpt_node_cache: Duration,
+    /// Elapsed time spent reading MPT nodes from storage for empty blocks.
     pub mpt_node_read: Duration,
+    /// Elapsed time spent deserializing MPT nodes for empty blocks.
     pub mpt_node_deserialize: Duration,
+    /// Elapsed time spent encoding MPT nodes for empty blocks.
     pub mpt_node_encode: Duration,
+    /// Elapsed time spent writing MPT nodes to storage for empty blocks.
     pub mpt_node_write: Duration,
+    /// Elapsed time spent committing snapshots to the backing store for empty blocks.
     pub store_commit: Duration,
+    /// Elapsed time spent writing batches to the database for empty blocks.
     pub store_database_write: Duration,
+    /// Elapsed time spent updating runtime caches for empty blocks.
     pub runtime_update: Duration,
+    /// Elapsed time spent running post-commit callbacks for empty blocks.
     pub post_commit: Duration,
 }
 

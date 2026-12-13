@@ -46,13 +46,16 @@ fn convert(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<
     let r2 = engine.reference_count();
     let from_type = item.stack_item_type();
 
-    // Null remains Null for every target type in the reference VM, and `Any`
-    // and same-type conversions are identities (ConvertTo returns the item
-    // itself), so the popped item is pushed back unchanged.
-    let result = if matches!(item, StackItem::Null)
-        || item_type == StackItemType::Any
-        || from_type == item_type
-    {
+    // In C# NeoVM, converting any stack item (including Null) to `StackItemType::Any` faults.
+    if item_type == StackItemType::Any {
+        return Err(VmError::invalid_type_simple(format!(
+            "Cannot convert {:?} to Any",
+            from_type
+        )));
+    }
+
+    // Null remains Null for every other target type, and same-type conversions are identities.
+    let result = if matches!(item, StackItem::Null) || from_type == item_type {
         item
     } else {
         match (item, item_type) {
@@ -267,5 +270,7 @@ mod tests {
 
         let mut engine = engine_with_stack(Vec::new());
         assert!(convert(&mut engine, &conversion(StackItemType::Boolean)).is_err());
+        assert!(converted(StackItem::from_i64(1), StackItemType::Any).is_err());
+        assert!(converted(StackItem::Null, StackItemType::Any).is_err());
     }
 }

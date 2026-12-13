@@ -72,7 +72,7 @@ macro_rules! impl_witness_condition_builder_methods {
 }
 
 /// Builder for witness conditions.
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[must_use]
 pub struct WitnessConditionBuilder {
     condition: Option<WitnessCondition>,
@@ -112,6 +112,7 @@ impl WitnessConditionBuilder {
 }
 
 /// Builder for witness rules.
+#[derive(Debug)]
 #[must_use]
 pub struct WitnessRuleBuilder {
     action: WitnessRuleAction,
@@ -153,7 +154,7 @@ impl WitnessRuleBuilder {
 macro_rules! composite_condition_builder {
     ($(#[$doc:meta])* $name:ident, $variant:ident) => {
         $(#[$doc])*
-        #[derive(Default)]
+        #[derive(Debug, Default)]
         #[must_use]
         pub struct $name {
             conditions: Vec<WitnessCondition>,

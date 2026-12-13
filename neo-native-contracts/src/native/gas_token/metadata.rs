@@ -8,7 +8,7 @@
 use super::GasToken;
 use crate::native::metadata_macros::event_descriptor;
 use crate::native::{FungibleToken, NativeMethod};
-use neo_protocol::ProtocolSettings;
+use neo_protocol::Hardfork;
 use neo_smart_contract::manifest::ContractEventDescriptor;
 
 impl GasToken {
@@ -21,7 +21,7 @@ impl GasToken {
     }
 
     pub(super) fn event_descriptors(
-        _settings: &ProtocolSettings,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
         _block_height: u32,
     ) -> Vec<ContractEventDescriptor> {
         vec![event_descriptor!(

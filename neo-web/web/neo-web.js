@@ -391,7 +391,11 @@ export class LightClient {
 
   /** Installs the signature of `key` (a WIF or a `0x…` private key). */
   signTransfer(transaction, key) {
-    return this.neoWeb.request("transfer_sign", { transaction, ...signingKey(key) });
+    return this.neoWeb.request("transfer_sign", {
+      transaction,
+      ...signingKey(key),
+      network: this.network,
+    });
   }
 
   /**

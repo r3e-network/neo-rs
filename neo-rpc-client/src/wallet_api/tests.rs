@@ -1,5 +1,7 @@
 use super::*;
-use crate::contract_script::{build_dynamic_call_script, emit_json_argument};
+use crate::contract_script::{
+    build_dynamic_call_script, build_hash160_call_script, emit_contract_call, emit_json_argument,
+};
 use crate::test_helpers::{
     invoke_response_integer, localhost_binding_permitted, mock_block_count,
     mock_calculate_network_fee, mock_invokescript, mock_invokescript_any, rpc_response,
@@ -12,7 +14,6 @@ use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
-use num_traits::cast::ToPrimitive;
 use reqwest::Url;
 use std::fs;
 use std::path::PathBuf;
@@ -78,10 +79,11 @@ fn build_transfer_script(
     } else {
         sb.emit_opcode(OpCode::PUSHNULL);
     }
-    sb.emit_push_int(amount.to_i64().expect("amount"));
+    sb.emit_push_bigint(amount.clone()).expect("amount");
     sb.emit_push(&to.to_array());
     sb.emit_push(&from.to_array());
     sb.emit_push_int(4);
+    sb.emit_pack();
     sb.emit_push_int(CallFlags::ALL.bits() as i64);
     sb.emit_push(b"transfer");
     sb.emit_push(&script_hash.to_array());
@@ -119,12 +121,13 @@ async fn wallet_api_get_unclaimed_gas_uses_block_count() {
     let address = WalletHelper::to_address(&account, settings.address_version);
     let block_count = 100u32;
 
-    let args = vec![
-        serde_json::json!(account.to_string()),
-        serde_json::json!(block_count - 1),
-    ];
-    let script = build_dynamic_call_script(&neo_hash(), "unclaimedGas", &args, CallFlags::ALL)
-        .expect("script");
+    let mut sb = ScriptBuilder::new();
+    sb.emit_push_int(i64::from(block_count));
+    sb.emit_push(&account.to_array());
+    sb.emit_push_int(2);
+    sb.emit_pack();
+    emit_contract_call(&mut sb, &neo_hash(), "unclaimedGas", CallFlags::ALL).expect("script");
+    let script = sb.to_array();
     let script_b64 = general_purpose::STANDARD.encode(&script);
 
     let mut server = Server::new_async().await;
@@ -160,9 +163,8 @@ async fn wallet_api_get_token_balance_reads_integer() {
     let address = WalletHelper::to_address(&account, settings.address_version);
     let token_hash = UInt160::from_bytes(&[0x11u8; 20]).expect("token hash");
 
-    let args = vec![serde_json::json!(account.to_string())];
-    let script =
-        build_dynamic_call_script(&token_hash, "balanceOf", &args, CallFlags::ALL).expect("script");
+    let script = build_hash160_call_script(&token_hash, "balanceOf", &account, CallFlags::ALL)
+        .expect("script");
     let script_b64 = general_purpose::STANDARD.encode(&script);
 
     let mut server = Server::new_async().await;
@@ -192,11 +194,10 @@ async fn wallet_api_get_neo_and_gas_balances() {
     let settings = ProtocolSettings::default_settings();
     let address = WalletHelper::to_address(&account, settings.address_version);
 
-    let args = vec![serde_json::json!(account.to_string())];
-    let neo_script =
-        build_dynamic_call_script(&neo_hash(), "balanceOf", &args, CallFlags::ALL).expect("script");
-    let gas_script =
-        build_dynamic_call_script(&gas_hash(), "balanceOf", &args, CallFlags::ALL).expect("script");
+    let neo_script = build_hash160_call_script(&neo_hash(), "balanceOf", &account, CallFlags::ALL)
+        .expect("script");
+    let gas_script = build_hash160_call_script(&gas_hash(), "balanceOf", &account, CallFlags::ALL)
+        .expect("script");
     let neo_script_b64 = general_purpose::STANDARD.encode(neo_script);
     let gas_script_b64 = general_purpose::STANDARD.encode(gas_script);
 
@@ -237,18 +238,23 @@ async fn wallet_api_get_account_state_combines_balances() {
     let address = WalletHelper::to_address(&account, settings.address_version);
     let block_count = 77u32;
 
-    let args = vec![serde_json::json!(account.to_string())];
-    let neo_script =
-        build_dynamic_call_script(&neo_hash(), "balanceOf", &args, CallFlags::ALL).expect("script");
-    let gas_script =
-        build_dynamic_call_script(&gas_hash(), "balanceOf", &args, CallFlags::ALL).expect("script");
-    let unclaimed_args = vec![
-        serde_json::json!(account.to_string()),
-        serde_json::json!(block_count - 1),
-    ];
-    let unclaimed_script =
-        build_dynamic_call_script(&neo_hash(), "unclaimedGas", &unclaimed_args, CallFlags::ALL)
-            .expect("script");
+    let neo_script = build_hash160_call_script(&neo_hash(), "balanceOf", &account, CallFlags::ALL)
+        .expect("script");
+    let gas_script = build_hash160_call_script(&gas_hash(), "balanceOf", &account, CallFlags::ALL)
+        .expect("script");
+    let mut unclaimed_sb = ScriptBuilder::new();
+    unclaimed_sb.emit_push_int(i64::from(block_count));
+    unclaimed_sb.emit_push(&account.to_array());
+    unclaimed_sb.emit_push_int(2);
+    unclaimed_sb.emit_pack();
+    emit_contract_call(
+        &mut unclaimed_sb,
+        &neo_hash(),
+        "unclaimedGas",
+        CallFlags::ALL,
+    )
+    .expect("script");
+    let unclaimed_script = unclaimed_sb.to_array();
 
     let neo_script_b64 = general_purpose::STANDARD.encode(neo_script);
     let gas_script_b64 = general_purpose::STANDARD.encode(gas_script);
@@ -418,9 +424,8 @@ async fn wallet_api_transfer_decimal_from_key_converts_amount() {
         build_transfer_script(&token_hash, &sender, &to_hash, &amount_integer, None, true);
     let transfer_script_b64 = general_purpose::STANDARD.encode(&transfer_script);
 
-    let balance_args = vec![serde_json::json!(sender.to_string())];
     let balance_script =
-        build_dynamic_call_script(&token_hash, "balanceOf", &balance_args, CallFlags::ALL)
+        build_hash160_call_script(&token_hash, "balanceOf", &sender, CallFlags::ALL)
             .expect("script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
 
@@ -569,9 +574,8 @@ async fn wallet_api_transfer_multi_sig_with_empty_string_data() {
     );
     let script_b64 = general_purpose::STANDARD.encode(&script);
 
-    let balance_args = vec![serde_json::json!(sender.to_string())];
     let balance_script =
-        build_dynamic_call_script(&gas_hash(), "balanceOf", &balance_args, CallFlags::ALL)
+        build_hash160_call_script(&gas_hash(), "balanceOf", &sender, CallFlags::ALL)
             .expect("script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
 
@@ -706,4 +710,50 @@ async fn wallet_api_wait_transaction_times_out() {
         err.to_string().contains("Timeout"),
         "expected timeout error, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn wallet_api_unclaimed_gas_rejects_faulted_invoke_result() {
+    if !localhost_binding_permitted() {
+        return;
+    }
+
+    let mut server = Server::new_async().await;
+    let _m_height = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""method"\s*:\s*"getblockcount""#.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"jsonrpc":"2.0","id":1,"result":100}"#)
+        .expect(1)
+        .create();
+    let _m_invoke = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""method"\s*:\s*"invokescript""#.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "script": "",
+                    "state": "FAULT",
+                    "gasconsumed": "100",
+                    "exception": "boom",
+                    "stack": [{"type": "Integer", "value": "123"}]
+                }
+            }"#,
+        )
+        .expect(1)
+        .create();
+
+    let url = Url::parse(&server.url()).expect("server url");
+    let client = RpcClient::builder(url).build().expect("client");
+    let api = WalletApi::new(Arc::new(client));
+    let err = api
+        .get_unclaimed_gas_from_hash(&UInt160::zero())
+        .await
+        .expect_err("FAULT unclaimedGas must fail");
+    assert!(matches!(err, RpcError::InvalidResponse { .. }));
 }

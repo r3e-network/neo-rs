@@ -6,6 +6,7 @@ use neo_primitives::base58_check::{self, Base58CheckDecodeError};
 use neo_primitives::hex::FromHexError;
 
 /// Base58 encoding/decoding utilities.
+#[derive(Debug, Clone, Copy)]
 pub struct Base58;
 
 impl Base58 {
@@ -49,6 +50,7 @@ fn map_base58_check_decode_error(error: Base58CheckDecodeError) -> CryptoError {
 }
 
 /// Base64 encoding/decoding utilities.
+#[derive(Debug, Clone, Copy)]
 pub struct Base64;
 
 impl Base64 {
@@ -107,14 +109,48 @@ impl Base64 {
         general_purpose::URL_SAFE_NO_PAD.encode(data)
     }
 
-    /// Decodes URL-safe Base64 without padding, ignoring ASCII/Unicode whitespace.
+    /// Decodes URL-safe Base64 matching C# `Microsoft.IdentityModel.Tokens.Base64UrlEncoder.DecodeBytes`:
+    /// strips ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`), requires standard padded syntax
+    /// when `'+'` or `'/'` appears, otherwise translates `-`/`_` and appends `=`/`==` padding,
+    /// and rejects mixed alphabets, invalid padding, non-canonical trailing bits, and `len % 4 == 1`.
     pub fn url_decode_no_pad_lenient(s: &str) -> CryptoResult<Vec<u8>> {
         use crate::encoding_utils::map_encoding_error;
-        let normalized = strip_whitespace(s);
-        general_purpose::URL_SAFE_NO_PAD
-            .decode(normalized.as_bytes())
+        if s.contains('+') || s.contains('/') {
+            return general_purpose::STANDARD
+                .decode(s.as_bytes())
+                .map_err(|e| map_encoding_error(e, "Base64Url decode error"));
+        }
+        let normalized = strip_ascii_whitespace(s);
+
+        let mut translated = String::with_capacity(normalized.len() + 2);
+        for ch in normalized.chars() {
+            match ch {
+                '-' => translated.push('+'),
+                '_' => translated.push('/'),
+                _ => translated.push(ch),
+            }
+        }
+        match translated.len() % 4 {
+            0 => {}
+            2 => translated.push_str("=="),
+            3 => translated.push('='),
+            _ => {
+                return Err(CryptoError::encoding_error(
+                    "Base64Url decode error: invalid length",
+                ));
+            }
+        }
+        general_purpose::STANDARD
+            .decode(translated.as_bytes())
             .map_err(|e| map_encoding_error(e, "Base64Url decode error"))
     }
+}
+
+fn strip_ascii_whitespace(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .collect()
 }
 
 fn strip_whitespace(input: &str) -> String {
@@ -126,6 +162,7 @@ fn strip_whitespace(input: &str) -> String {
 /// The workspace's single hex facade; every protocol, RPC and storage layer
 /// routes through it. The codec itself lives in `neo_primitives::hex` so the
 /// crates `neo-cryptography` builds on can use it too.
+#[derive(Debug, Clone, Copy)]
 pub struct Hex;
 
 impl Hex {
@@ -271,5 +308,37 @@ mod tests {
     fn base64_rejects_invalid_input() {
         assert!(Base64::decode_lenient("@@@").is_err());
         assert!(Base64::url_decode_no_pad_lenient("@@@").is_err());
+    }
+
+    #[test]
+    fn base64_url_decode_matches_csharp_base64url_encoder_rules() {
+        assert_eq!(
+            Base64::url_decode_no_pad_lenient("_-8").unwrap(),
+            vec![0xff, 0xef]
+        );
+        assert_eq!(
+            Base64::url_decode_no_pad_lenient("_-8=").unwrap(),
+            vec![0xff, 0xef]
+        );
+        assert_eq!(
+            Base64::url_decode_no_pad_lenient("+/8=").unwrap(),
+            vec![0xfb, 0xff]
+        );
+        assert_eq!(
+            Base64::url_decode_no_pad_lenient("SGVsbG8=").unwrap(),
+            b"Hello"
+        );
+        // Unpadded standard base64 with '+' or '/' is rejected; mixed alphabet and NBSP rejected.
+        assert!(Base64::url_decode_no_pad_lenient("+/8").is_err());
+        assert!(Base64::url_decode_no_pad_lenient("+_8").is_err());
+        assert!(Base64::url_decode_no_pad_lenient("SGVs\u{00A0}bG8").is_err());
+        assert!(Base64::url_decode_no_pad_lenient("AB==").is_err());
+        // Whitespace alongside '+' or '/' is rejected by C# Base64UrlEncoder.DecodeBytes.
+        for whitespace_with_standard in ["+/8= ", " +/8=", "+/ 8=", "A+B=\n", "A/B=\r"] {
+            assert!(
+                Base64::url_decode_no_pad_lenient(whitespace_with_standard).is_err(),
+                "must reject standard base64 with whitespace: {whitespace_with_standard:?}"
+            );
+        }
     }
 }

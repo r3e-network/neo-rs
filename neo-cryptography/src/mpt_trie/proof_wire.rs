@@ -33,10 +33,10 @@ pub const MAX_PROOF_KEY_BYTES: usize = MAX_KEY_LENGTH / 2;
 const BRANCH_NODE_BYTES: usize = 1 + BRANCH_CHILD_COUNT * (1 + UINT256_SIZE);
 
 /// Largest serialized proof node. The widest one is a leaf: a type byte plus a
-/// `VarBytes` value (a three-byte length prefix and up to [`MAX_VALUE_LENGTH`]
-/// bytes).
+/// `VarBytes` value (a five-byte length prefix `0xFE` + `u32` and up to
+/// [`MAX_VALUE_LENGTH`] bytes).
 pub const MAX_PROOF_NODE_BYTES: usize = {
-    let leaf = 1 + 3 + MAX_VALUE_LENGTH;
+    let leaf = 1 + 5 + MAX_VALUE_LENGTH;
     assert!(
         leaf >= BRANCH_NODE_BYTES,
         "a leaf must be the widest serialized proof node"
@@ -353,5 +353,86 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn verify_proof_rejects_deep_hash_chain_and_inline_nested_wire_nodes_without_stack_overflow() {
+        use crate::Crypto;
+        use crate::mpt_trie::node::BRANCH_VALUE_INDEX;
+        use neo_codec::{MemoryReader, Serializable};
+
+        // 1. Direct HashNode->HashNode indirection must return Err cleanly.
+        let leaf = Node::new_leaf(b"v".to_vec())
+            .to_array_without_reference()
+            .expect("leaf");
+        let leaf_hash = UInt256::from_bytes(&Crypto::hash256(&leaf)).unwrap();
+        let hash_node_bytes = {
+            let mut buf = vec![0x03];
+            buf.extend_from_slice(leaf_hash.as_ref());
+            buf
+        };
+        let hash_node_hash = UInt256::from_bytes(&Crypto::hash256(&hash_node_bytes)).unwrap();
+        let mut hash_set = std::collections::HashSet::new();
+        hash_set.insert(leaf);
+        hash_set.insert(hash_node_bytes);
+        assert!(crate::mpt_trie::verify_proof(hash_node_hash, &[0x01], &hash_set).is_err());
+
+        // 2. Branch node serialized child validation test.
+        let mut branch_bytes = vec![0x00]; // BranchNode
+        for i in 0..BRANCH_CHILD_COUNT {
+            if i == BRANCH_VALUE_INDEX {
+                branch_bytes.push(0x03);
+                branch_bytes.extend_from_slice(leaf_hash.as_ref());
+            } else {
+                branch_bytes.push(0x04); // Empty
+            }
+        }
+        branch_bytes.push(0x01);
+        let mut branch_reader = MemoryReader::new(&branch_bytes);
+        assert!(<Node as Serializable>::deserialize(&mut branch_reader).is_ok());
+
+        // 3. A deeply nested inline ExtensionNode wire payload (151 nested extensions)
+        // must be rejected on deserialization without blowing the stack or creating deep Drop trees.
+        let mut deep_inline = vec![0x04]; // Empty child
+        for _ in 0..151 {
+            let mut wrapped = vec![0x01, 0x01, 0x00]; // ExtensionNode, key len=1, key=[0x00]
+            wrapped.extend_from_slice(&deep_inline);
+            wrapped.push(0x01); // reference
+            deep_inline = wrapped;
+        }
+        let mut deep_reader = MemoryReader::new(&deep_inline);
+        assert!(<Node as Serializable>::deserialize(&mut deep_reader).is_err());
+        let deep_root = UInt256::from_bytes(&Crypto::hash256(&deep_inline)).unwrap();
+        let mut proof_nodes = std::collections::HashSet::new();
+        proof_nodes.insert(deep_inline);
+        assert!(crate::mpt_trie::verify_proof(deep_root, &[0x00; 80], &proof_nodes).is_err());
+
+        // 4. Chain of 300 BranchNodes linked in store exceeding traversal budget must return Err cleanly.
+        let store = Arc::new(MemStore::default());
+        let mut h = leaf_hash;
+        for _ in 0..300 {
+            let mut branch = vec![0x00];
+            branch.extend([0x04u8; 16]); // Empty children 0..15
+            branch.push(0x03); // HashNode at value slot (child 16)
+            branch.extend_from_slice(h.as_ref());
+            h = UInt256::from_bytes(&Crypto::hash256(&branch)).unwrap();
+            let mut stored = branch;
+            stored.push(1);
+            let mut key = vec![0xf0];
+            key.extend_from_slice(h.as_ref());
+            store.put(key, stored).unwrap();
+        }
+        let mut trie = Trie::new(store, Some(h), false);
+        assert!(trie.get(&[]).is_err());
+
+        // 5. Leaf node carrying MAX_VALUE_LENGTH bytes uses 1 + 5 + MAX_VALUE_LENGTH bytes.
+        let encoded_leaf = Node::new_leaf(vec![0xAB; MAX_VALUE_LENGTH])
+            .to_array_without_reference()
+            .unwrap();
+        assert_eq!(encoded_leaf.len(), MAX_PROOF_NODE_BYTES);
+        let proof = StateProof::new(vec![0x01, 0x02], vec![encoded_leaf]).unwrap();
+        let encoded_proof = proof.encode();
+        let decoded_proof = StateProof::decode(&encoded_proof).unwrap();
+        assert_eq!(decoded_proof, proof);
     }
 }

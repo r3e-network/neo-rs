@@ -80,7 +80,8 @@ pub use ports::{
 pub use request::OracleRequest;
 pub use response_tx::{HEADER_SIZE, create_response_tx};
 pub use security::{
-    is_internal_ip, is_localhost_name, validate_url_for_ssrf, validated_external_addresses,
+    ValidatedHostAddresses, is_internal_ip, is_localhost_name, validate_url_for_ssrf,
+    validated_external_addresses,
 };
 pub use service::{MAX_PENDING_QUEUE_SIZE, MAX_TASK_PENDING_TIME, OracleService, OracleStatus};
 pub use settings::{

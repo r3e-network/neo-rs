@@ -15,19 +15,33 @@ use std::time::Duration;
 /// Outcome and timing for a single RPC call.
 #[derive(Debug, Clone)]
 pub struct RpcRequestOutcome {
+    /// JSON-RPC method name that was invoked.
     pub method: String,
+    /// Total round-trip duration for the RPC call.
     pub elapsed: Duration,
+    /// Whether the RPC call succeeded without transport or JSON-RPC errors.
     pub success: bool,
+    /// Configured request timeout applied to the call.
     pub timeout: Duration,
+    /// Optional JSON-RPC error code returned by the server.
     pub error_code: Option<i32>,
 }
 
 /// Hooks that can be used to observe RPC requests for logging/metrics.
 type RpcObserverFn = dyn Fn(&RpcRequestOutcome) + Send + Sync;
 
+/// Observer hooks attached to an [`RpcClient`](crate::RpcClient) for request telemetry.
 #[derive(Clone, Default)]
 pub struct RpcClientHooks {
     observer: Option<Arc<RpcObserverFn>>,
+}
+
+impl std::fmt::Debug for RpcClientHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcClientHooks")
+            .field("has_observer", &self.observer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RpcClientHooks {

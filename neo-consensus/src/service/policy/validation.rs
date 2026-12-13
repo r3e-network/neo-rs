@@ -110,14 +110,17 @@ pub fn evaluate_proposal_transaction(
     limits: &ProposalLimits,
 ) -> ProposalTransactionVerdict {
     if check.already_on_chain {
-        return reject(ChangeViewReason::TxInvalid, RejectionCause::AlreadyOnChain);
+        return reject(
+            ChangeViewReason::BlockRejectedByPolicy,
+            RejectionCause::AlreadyOnChain,
+        );
     }
     if check.conflicts_with_ledger {
         return reject(ChangeViewReason::TxInvalid, RejectionCause::LedgerConflict);
     }
     if check.system_fee > limits.max_block_system_fee {
         return reject(
-            ChangeViewReason::TxInvalid,
+            ChangeViewReason::TxRejectedByPolicy,
             RejectionCause::SystemFeeExceeded,
         );
     }
@@ -287,13 +290,13 @@ mod tests {
     }
 
     #[test]
-    fn on_chain_transaction_is_invalid() {
+    fn on_chain_transaction_rejects_block_by_policy() {
         let mut check = ProposalTransactionCheck::verified(10);
         check.already_on_chain = true;
         assert_eq!(
             evaluate_proposal_transaction(&check, &limits()),
             ProposalTransactionVerdict::Reject {
-                reason: ChangeViewReason::TxInvalid,
+                reason: ChangeViewReason::BlockRejectedByPolicy,
                 cause: RejectionCause::AlreadyOnChain,
             }
         );
@@ -302,11 +305,11 @@ mod tests {
     #[test]
     fn fee_cap_wins_over_verification_outcome() {
         let mut check = ProposalTransactionCheck::verified(1_001);
-        check.verification = VerificationOutcome::RejectedByPolicy;
+        check.verification = VerificationOutcome::Invalid;
         assert_eq!(
             evaluate_proposal_transaction(&check, &limits()),
             ProposalTransactionVerdict::Reject {
-                reason: ChangeViewReason::TxInvalid,
+                reason: ChangeViewReason::TxRejectedByPolicy,
                 cause: RejectionCause::SystemFeeExceeded,
             }
         );

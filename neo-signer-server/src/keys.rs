@@ -23,6 +23,14 @@ pub struct SealedSigningKey {
     sealed: SealedKey,
 }
 
+impl std::fmt::Debug for SealedSigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedSigningKey")
+            .field("public_key_len", &self.sealed.public_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SealedSigningKey {
     /// Loads the sealed key from `key_path`, or generates and seals a fresh
     /// P-256 key on first boot.

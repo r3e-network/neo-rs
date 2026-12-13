@@ -11,11 +11,21 @@ impl ConsensusService {
         msg_type: ConsensusMessageType,
         data: Vec<u8>,
     ) -> ConsensusResult<ConsensusPayload> {
+        self.create_payload_for_view(self.context.view_number, msg_type, data)
+    }
+
+    /// Creates a consensus payload stamped with an explicit `view_number`.
+    pub(in crate::service) fn create_payload_for_view(
+        &self,
+        view_number: u8,
+        msg_type: ConsensusMessageType,
+        data: Vec<u8>,
+    ) -> ConsensusResult<ConsensusPayload> {
         let mut payload = ConsensusPayload::new(
             self.network,
             self.context.block_index,
             self.my_index()?,
-            self.context.view_number,
+            view_number,
             msg_type,
             data,
         );
@@ -27,7 +37,7 @@ impl ConsensusService {
         let sign_data = self.dbft_sign_data(&payload)?;
         let sign_context = ConsensusSignContext {
             block_index: self.context.block_index,
-            view_number: self.context.view_number,
+            view_number,
             message_type: msg_type,
             proposal_digest: self.context.proposed_block_hash,
             commit_block_hash: false,

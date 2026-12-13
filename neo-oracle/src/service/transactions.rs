@@ -9,9 +9,9 @@
 //! service stays free of ApplicationEngine and native-contract coupling.
 
 use super::{
-    MAX_PENDING_QUEUE_SIZE, MAX_TASK_PENDING_TIME, OracleService, OracleServiceError, OracleSigner,
-    OracleSnapshot, OracleTask, OracleWallet, ResponseTxBuilder, SIGNATURE_SEND_TIMEOUT,
-    SignatureVerifier, SnapshotFactory, TxRelay,
+    MAX_PENDING_QUEUE_SIZE, OracleService, OracleServiceError, OracleSigner, OracleSnapshot,
+    OracleTask, OracleWallet, ResponseTxBuilder, SIGNATURE_SEND_TIMEOUT, SignatureVerifier,
+    SnapshotFactory, TxRelay,
 };
 
 use neo_cryptography::Base64;
@@ -86,11 +86,9 @@ where
                 return Err(OracleServiceError::RequestTransactionNotFound);
             }
 
-            // Validate URL before adding to queue
-            if !self.settings.is_url_allowed(&request.url) {
-                return Err(OracleServiceError::UrlBlocked);
-            }
-
+            // Do not reject disallowed/malformed URLs here: designated oracles
+            // still co-sign and relay `OracleResponseCode::Forbidden`/`Error`
+            // transactions so on-chain requests settle cleanly instead of stalling.
             e.insert(OracleTask {
                 tx: None,
                 backup_tx: None,
@@ -103,7 +101,7 @@ where
 
         // Check if task has been pending for too long
         if let Ok(elapsed) = SystemTime::now().duration_since(task.timestamp)
-            && elapsed > MAX_TASK_PENDING_TIME
+            && elapsed > self.settings.max_task_timeout
         {
             return Err(OracleServiceError::Processing(
                 "Task has been pending for too long".to_string(),
@@ -111,13 +109,6 @@ where
         }
 
         if let Some(tx) = response_tx {
-            // Validate transaction before storing
-            if tx.valid_until_block() <= snapshot.ledger_height() {
-                return Err(OracleServiceError::Processing(
-                    "Transaction has expired".to_string(),
-                ));
-            }
-
             task.tx = Some(tx.clone());
             let data = get_sign_data_vec(&tx, self.settings.network)
                 .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
@@ -160,13 +151,13 @@ where
             )));
         }
 
-        let tx_ready = self.check_tx_sign(snapshot, tx, &task.signs);
-        let backup_ready = self.check_tx_sign(snapshot, backup_tx, &task.backup_signs);
-        if tx_ready || backup_ready {
-            // Match C# plugin behavior: finished cache entries are cleared on the next timer sweep.
+        if self.check_tx_sign(snapshot, tx, &task.signs)
+            || self.check_tx_sign(snapshot, backup_tx, &task.backup_signs)
+        {
+            // Match C# plugin behavior: finished cache records completion timestamp.
             self.finished_cache
                 .lock()
-                .insert_at(request_id, SystemTime::UNIX_EPOCH);
+                .insert_at(request_id, SystemTime::now());
             queue.remove(&request_id);
         }
 
@@ -196,19 +187,19 @@ where
         }
 
         let needed_threshold = required_signatures(oracle_nodes.len());
-        if signs.len() < needed_threshold {
+        let valid_signs: Vec<&Vec<u8>> = signs
+            .iter()
+            .filter(|(pubkey, _)| oracle_nodes.contains(pubkey))
+            .map(|(_, sign)| sign)
+            .collect();
+        if valid_signs.len() < needed_threshold {
             return false;
         }
 
         let contract = Contract::create_multi_sig_contract(needed_threshold, &oracle_nodes);
         let mut builder = ScriptBuilder::new();
-        let mut remaining = needed_threshold;
-        for sign in signs.values() {
+        for sign in valid_signs.into_iter().take(needed_threshold) {
             builder.emit_push(sign.as_slice());
-            remaining -= 1;
-            if remaining == 0 {
-                break;
-            }
         }
         let invocation_script = builder.to_array();
 

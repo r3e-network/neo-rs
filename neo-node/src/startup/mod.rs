@@ -19,8 +19,12 @@ mod tasks;
 // profile validator, and the profile tests exercise the validator; re-export
 // them instead of widening the modules. The AI diagnostics host takes the task
 // registry as well, so that re-export is not tied to the admin feature.
-#[cfg(any(feature = "admin", test))]
+#[cfg(test)]
 pub(crate) use config::validate_node_config;
+#[cfg(any(feature = "admin", test))]
+pub(crate) use config::validate_node_config_with_wallet;
+#[cfg(feature = "admin")]
+pub(crate) use run::cli_supplies_wallet;
 pub(crate) use tasks::BackgroundTasks;
 
 // The storage backup (outside this module) carries the storage marker files

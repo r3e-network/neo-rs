@@ -184,17 +184,51 @@ impl EvidenceSink for SystemEvidenceSink {
 }
 
 #[derive(Default)]
+struct RecorderState {
+    executions: Vec<ApplicationExecuted>,
+    cached_snapshot: Option<Arc<[ApplicationExecuted]>>,
+}
+
 struct ExecutionRecorder {
-    executions: Mutex<Vec<ApplicationExecuted>>,
+    state: Mutex<RecorderState>,
     event_stream: Mutex<Option<EventStreamHandle>>,
+    materialize_executed: std::sync::atomic::AtomicBool,
+}
+
+impl Default for ExecutionRecorder {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(RecorderState::default()),
+            event_stream: Mutex::new(None),
+            materialize_executed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
 }
 
 impl ExecutionRecorder {
     fn with_event_stream(event_stream: EventStreamHandle) -> Self {
         Self {
-            executions: Mutex::new(Vec::new()),
+            state: Mutex::new(RecorderState::default()),
             event_stream: Mutex::new(Some(event_stream)),
+            materialize_executed: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    fn set_materialize_executed(&self, enabled: bool) {
+        self.materialize_executed
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn should_materialize_executed(&self) -> bool {
+        self.materialize_executed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn has_event_subscribers(&self) -> bool {
+        self.event_stream
+            .lock()
+            .as_ref()
+            .is_some_and(|stream| stream.subscriber_count::<ApplicationExecuted>() > 0)
     }
 
     /// Projects the receipt the canonical serial loop would report for `engine`.
@@ -203,16 +237,12 @@ impl ExecutionRecorder {
     /// publishes an observation, so a speculative run can ask for the receipt
     /// before its commit order is known.
     fn receipt(engine: &mut ApplicationEngine) -> ExecutionReceipt {
-        let transaction_hash = engine
-            .script_container()
-            .and_then(|container| {
-                container
-                    .as_any()
-                    .downcast_ref::<neo_protocol::payloads::Transaction>()
-                    .cloned()
-            })
-            .as_ref()
-            .map(neo_protocol::payloads::Transaction::hash);
+        let transaction_hash = engine.script_container().and_then(|container| {
+            container
+                .as_any()
+                .downcast_ref::<neo_protocol::payloads::Transaction>()
+                .map(neo_protocol::payloads::Transaction::hash)
+        });
         ExecutionReceipt {
             trigger: engine.trigger(),
             transaction_hash,
@@ -254,25 +284,49 @@ impl ExecutionRecorder {
 
     /// Releases one observation record to the event stream and the block snapshot.
     fn publish(&self, executed: ApplicationExecuted) {
-        if let Some(event_stream) = self.event_stream.lock().as_ref() {
+        if let Some(event_stream) = self.event_stream.lock().as_ref()
+            && event_stream.subscriber_count::<ApplicationExecuted>() > 0
+        {
             event_stream.publish(executed.clone());
         }
-        self.executions.lock().push(executed);
+        let mut state = self.state.lock();
+        state.executions.push(executed);
+        state.cached_snapshot = None;
     }
 
     fn capture(&self, engine: &mut ApplicationEngine) -> ExecutionReceipt {
+        if !self.should_materialize_executed() {
+            let receipt = Self::receipt(engine);
+            if let Some(hash) = receipt.transaction_hash {
+                let state = engine.state();
+                engine.record_transaction_vm_state(&hash, state);
+            }
+            return receipt;
+        }
         let (executed, receipt) = self.project(engine);
         self.publish(executed);
         receipt
     }
 
-    fn snapshot(&self) -> Vec<ApplicationExecuted> {
-        self.executions.lock().clone()
+    fn snapshot_shared(&self) -> Arc<[ApplicationExecuted]> {
+        let mut state = self.state.lock();
+        if let Some(cached) = &state.cached_snapshot {
+            return Arc::clone(cached);
+        }
+        let shared = Arc::<[ApplicationExecuted]>::from(state.executions.as_slice());
+        state.cached_snapshot = Some(Arc::clone(&shared));
+        shared
+    }
+
+    fn take_executions(&self) -> Vec<ApplicationExecuted> {
+        let mut state = self.state.lock();
+        state.cached_snapshot = None;
+        std::mem::take(&mut state.executions)
     }
 }
 
 struct SystemEngineFactory {
-    settings: neo_protocol::ProtocolSettings,
+    settings: Arc<neo_protocol::ProtocolSettings>,
     native_services: EngineNativeServices,
     native_method_cache: NativeCacheHandle,
     recorder: Arc<ExecutionRecorder>,
@@ -292,10 +346,16 @@ impl SystemEngineFactory {
     }
 
     fn engine_port(&self, mut engine: ApplicationEngine) -> SystemEnginePort {
-        engine.set_profiler(Some(Arc::clone(&self.stats)
-            as Arc<
-                dyn neo_smart_contract::application_engine::ApplicationEngineProfiler,
-            >));
+        if self
+            .stats
+            .profiling_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            engine.set_profiler(Some(Arc::clone(&self.stats)
+                as Arc<
+                    dyn neo_smart_contract::application_engine::ApplicationEngineProfiler,
+                >));
+        }
         SystemEnginePort {
             engine,
             recorder: Arc::clone(&self.recorder),
@@ -321,7 +381,7 @@ impl EngineFactory for SystemEngineFactory {
             None,
             snapshot,
             Some(self.payload_block(&block)),
-            self.settings.clone(),
+            Arc::clone(&self.settings),
             TEST_MODE_GAS,
             None,
             self.native_services.clone(),
@@ -352,7 +412,7 @@ impl EngineFactory for SystemEngineFactory {
                     system_fee,
                     seeded: seeded.clone(),
                     cache: Arc::clone(cache),
-                    settings: self.settings.clone(),
+                    settings: Arc::clone(&self.settings),
                     native_services: self.native_services.clone(),
                 });
         let engine = ApplicationEngine::new_with_preloaded_native_shared(
@@ -360,7 +420,7 @@ impl EngineFactory for SystemEngineFactory {
             Some(container),
             snapshot,
             Some(payload_block),
-            self.settings.clone(),
+            Arc::clone(&self.settings),
             system_fee,
             seeded.clone(),
             Arc::clone(cache),
@@ -385,7 +445,7 @@ impl EngineFactory for SystemEngineFactory {
             None,
             snapshot,
             Some(self.payload_block(&block)),
-            self.settings.clone(),
+            Arc::clone(&self.settings),
             TEST_MODE_GAS,
             seeded.clone(),
             Arc::clone(cache),
@@ -405,7 +465,7 @@ struct VerificationContext {
     system_fee: i64,
     seeded: SeededNativeContracts,
     cache: NativeCacheHandle,
-    settings: neo_protocol::ProtocolSettings,
+    settings: Arc<neo_protocol::ProtocolSettings>,
     native_services: EngineNativeServices,
 }
 
@@ -417,7 +477,7 @@ impl CanonicalVerificationSource for VerificationContext {
             Some(Arc::clone(&self.container)),
             isolated,
             Some(Arc::clone(&self.payload_block)),
-            self.settings.clone(),
+            Arc::clone(&self.settings),
             self.system_fee,
             self.seeded.clone(),
             Arc::clone(&self.cache),
@@ -574,6 +634,11 @@ impl ApplicationEnginePort for SystemEnginePort {
         SystemEnginePort::take_transaction_states(self)
     }
 
+    fn is_huyao_enabled(&self) -> bool {
+        self.engine
+            .is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
+    }
+
     fn fee_consumed(&self) -> i64 {
         self.engine.fee_consumed()
     }
@@ -594,12 +659,29 @@ impl ApplicationEnginePort for SystemEnginePort {
         self.engine.enable_rw_set_tracking_at_generation(generation);
     }
 
+    fn enable_rw_set_tracking_conflict_only(&mut self, generation: u64) {
+        self.engine.enable_rw_set_tracking_conflict_only(generation);
+    }
+
+    fn record_policy_init_reads(&self) {
+        self.engine.record_policy_init_reads();
+    }
+
     fn capture_speculative(&mut self, detailed: bool) -> Option<SpeculativeExecution> {
         let rw_set = self.engine.take_rw_set()?;
         let receipt = if detailed {
-            let (executed, receipt) = self.recorder.project(&mut self.engine);
-            self.pending_capture = Some(executed);
-            receipt
+            if self.recorder.should_materialize_executed() {
+                let (executed, receipt) = self.recorder.project(&mut self.engine);
+                self.pending_capture = Some(executed);
+                receipt
+            } else {
+                let receipt = ExecutionRecorder::receipt(&mut self.engine);
+                if let Some(hash) = receipt.transaction_hash {
+                    let state = self.engine.state();
+                    self.engine.record_transaction_vm_state(&hash, state);
+                }
+                receipt
+            }
         } else {
             ExecutionRecorder::receipt(&mut self.engine)
         };

@@ -88,18 +88,11 @@ impl JObject {
 
 impl fmt::Display for JObject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("{")?;
-        for (index, (key, value)) in self.properties.iter().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "\"{key}\":")?;
-            match value {
-                Some(token) => write!(f, "{token}")?,
-                None => f.write_str("null")?,
-            }
-        }
-        f.write_str("}")
+        let mut buf = Vec::new();
+        crate::j_token::write_csharp_json_object(self, &mut buf, false, 0)
+            .map_err(|_| fmt::Error)?;
+        let text = String::from_utf8(buf).map_err(|_| fmt::Error)?;
+        f.write_str(&text)
     }
 }
 
@@ -116,5 +109,32 @@ impl FromIterator<(String, Option<JToken>)> for JObject {
             dict.insert(key, value);
         }
         Self::from_properties(dict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::j_token::JToken;
+
+    #[test]
+    fn display_escapes_keys_json_path_single_quotes_and_f64_boundary() {
+        let mut obj = JObject::new();
+        obj.properties_mut()
+            .insert("a\"b\\c".to_string(), Some(JToken::Number(42.0)));
+        assert_eq!(obj.to_string(), r#"{"a\u0022b\\c":42}"#);
+
+        let mut inner = JObject::new();
+        inner
+            .properties_mut()
+            .insert("k".to_string(), Some(JToken::String("ok".to_string())));
+        let root = JToken::Object(inner);
+        let tokens = crate::j_path_token::JPathToken::parse("$['k']").expect("parse");
+        let found = crate::j_path_token::JPathToken::evaluate(&tokens, &root).expect("eval");
+        assert_eq!(found.len(), 1);
+
+        let boundary = serde_json::to_string(&JToken::Number(9_223_372_036_854_775_808.0))
+            .expect("serialize 2^63");
+        assert_ne!(boundary, "9223372036854775807");
     }
 }

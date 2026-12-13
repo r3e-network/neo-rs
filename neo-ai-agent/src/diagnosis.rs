@@ -6,26 +6,38 @@ use thiserror::Error;
 use crate::evidence::{EVIDENCE_SCHEMA_VERSION, EvidenceBundle, EvidenceError, EvidenceKind};
 use crate::stall::StallLevel;
 
-pub const DIAGNOSIS_SCHEMA_VERSION: u16 = 1;
+pub(crate) const DIAGNOSIS_SCHEMA_VERSION: u16 = 1;
 
+/// Fixed advisory actions a model diagnosis is permitted to recommend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionId {
+    /// Continue passive observation without operator intervention.
     ObserveOnly,
+    /// Alert an operator to inspect the stall condition.
     AlertOperator,
+    /// Capture an additional consensus diagnostic snapshot.
     CaptureConsensusSnapshot,
+    /// Request manual validator review for higher-severity stalls.
     RequestValidatorReview,
+    /// Recommend entering safe maintenance mode for severe stalls.
     EnterSafeMaintenance,
 }
 
+/// Policy gating minimum stall severity and evidence required for an [`ActionId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionPolicy {
+    /// Advisory action identifier governed by this policy entry.
     pub id: ActionId,
+    /// Minimum deterministic stall level required before recommending this action.
     pub minimum_level: StallLevel,
+    /// Evidence kind that must be cited to justify this action.
     pub required_evidence: EvidenceKind,
+    /// Whether human operator approval is required before acting on the recommendation.
     pub requires_human_approval: bool,
 }
 
+/// Fixed catalog of allowed advisory actions and their validation policies.
 pub const ACTION_CATALOG: [ActionPolicy; 5] = [
     ActionPolicy {
         id: ActionId::ObserveOnly,
@@ -59,38 +71,54 @@ pub const ACTION_CATALOG: [ActionPolicy; 5] = [
     },
 ];
 
+/// Single advisory action recommended by a validated [`Diagnosis`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionRecommendation {
+    /// Action identifier selected from [`ACTION_CATALOG`].
     pub action: ActionId,
+    /// Explanation supporting why the action is recommended.
     pub rationale: String,
+    /// Evidence item identifiers cited to justify this action.
     pub evidence_refs: Vec<String>,
 }
 
+/// Structured advisory diagnosis returned by a model provider and validated locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Diagnosis {
+    /// Diagnosis payload schema version.
     pub schema_version: u16,
+    /// Schema version of the evidence bundle referenced by this diagnosis.
     pub evidence_schema_version: u16,
+    /// Chain height observed when the diagnosis was produced.
     pub observed_height: u32,
+    /// Concise summary of the stall condition.
     pub summary: String,
+    /// Assessed root cause of the stall.
     pub root_cause: String,
+    /// Model confidence expressed in basis points (`0..=10_000`).
     pub confidence_bps: u16,
+    /// Distinct identifiers of evidence items cited by this diagnosis.
     pub evidence_refs: Vec<String>,
+    /// Advisory action recommendations bounded by [`ACTION_CATALOG`].
     pub actions: Vec<ActionRecommendation>,
 }
 
+/// Deterministic validator enforcing schema, freshness, evidence, and catalog bounds on [`Diagnosis`].
 #[derive(Debug, Clone, Copy)]
 pub struct DiagnosisValidator {
     max_height_age: u32,
 }
 
 impl DiagnosisValidator {
+    /// Creates a validator rejecting evidence or diagnoses older than `max_height_age` blocks.
     #[must_use]
     pub const fn new(max_height_age: u32) -> Self {
         Self { max_height_age }
     }
 
+    /// Parses a bare JSON model response and validates it against `evidence`, `level`, and `current_height`.
     pub fn parse_and_validate(
         &self,
         raw: &str,
@@ -107,6 +135,7 @@ impl DiagnosisValidator {
         Ok(diagnosis)
     }
 
+    /// Validates a parsed [`Diagnosis`] against supplied evidence, stall level, and height bounds.
     pub fn validate(
         &self,
         diagnosis: &Diagnosis,
@@ -202,35 +231,55 @@ fn unique_references(references: &[String]) -> Result<BTreeSet<String>, Diagnosi
     Ok(unique)
 }
 
+/// Errors returned when parsing or validating a model [`Diagnosis`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DiagnosisError {
+    /// Model output was wrapped in Markdown fences or non-JSON framing.
     #[error("model output must be a bare JSON object")]
     NonJsonEnvelope,
+    /// Model output could not be deserialized as strict JSON.
     #[error("model output is not valid strict JSON: {0}")]
     InvalidJson(String),
+    /// Diagnosis or evidence schema version is unsupported.
     #[error("diagnostic schema version is unsupported")]
     UnsupportedVersion,
+    /// Textual fields or confidence bounds failed validation.
     #[error("diagnostic content is empty, oversized, or out of range")]
     InvalidContent,
+    /// Diagnosis cited no evidence items.
     #[error("diagnosis must reference evidence")]
     MissingEvidence,
+    /// Evidence reference list contained empty or duplicate identifiers.
     #[error("invalid or duplicate evidence references")]
     InvalidEvidenceReferences,
+    /// Diagnosis or action cited an evidence identifier absent from the bundle.
     #[error("diagnosis references unknown evidence: {0}")]
     UnknownEvidence(String),
+    /// Referenced evidence item is outside the permitted height window.
     #[error("diagnosis references stale evidence: {0}")]
     StaleEvidence(String),
+    /// Diagnosis observed height is ahead of or too far behind `current_height`.
     #[error("diagnosis height {observed} is stale or ahead of current height {current}")]
-    StaleHeight { observed: u32, current: u32 },
+    StaleHeight {
+        /// Height claimed in the diagnosis.
+        observed: u32,
+        /// Current local chain height.
+        current: u32,
+    },
+    /// Action identifier was not found in [`ACTION_CATALOG`].
     #[error("model selected an action outside the catalog")]
     UnknownAction,
+    /// Same action appeared more than once in a diagnosis.
     #[error("action is duplicated: {0:?}")]
     DuplicateAction(ActionId),
+    /// Recommended action requires a higher stall level than observed.
     #[error("action is not allowed for the detected stall level: {0:?}")]
     ActionNotAllowed(ActionId),
+    /// Recommended action lacked an evidence item of its required kind.
     #[error("action lacks evidence of its required kind: {0:?}")]
     MissingActionEvidence(ActionId),
+    /// Underlying evidence bundle failed validation.
     #[error(transparent)]
     Evidence(#[from] EvidenceError),
 }

@@ -7,7 +7,7 @@ use super::runtime_types::{
     StackValue, compound_id, propagate_aliases_from_sources, propagate_update,
 };
 pub(super) use call_stack::CallStack;
-pub(super) use try_frame::TryFrame;
+pub(super) use try_frame::{TryFrame, TryState};
 pub(super) use try_stack::TryStack;
 
 use alloc::{string::String, vec::Vec};
@@ -60,11 +60,13 @@ pub(super) fn propagate_active_aliases_into_saved_frame(
     consumed_mutations: &[StackValue],
 ) -> Result<(), String> {
     for targets in [saved_locals, saved_args] {
+        // Replay closed-over mutations first in chronological last-write order,
+        // then overwrite with any still-live containers in the callee state.
+        propagate_aliases_from_sources(targets, consumed_mutations)?;
         propagate_aliases_from_sources(targets, stack)?;
         propagate_aliases_from_sources(targets, locals)?;
         propagate_aliases_from_sources(targets, args)?;
         propagate_aliases_from_sources(targets, static_fields)?;
-        propagate_aliases_from_sources(targets, consumed_mutations)?;
     }
     Ok(())
 }
@@ -77,14 +79,13 @@ pub(super) fn remember_consumed_mutation(
         return;
     };
 
-    if let Some(existing) = consumed_mutations
-        .iter_mut()
-        .find(|value| compound_id(value) == Some(id))
+    if let Some(pos) = consumed_mutations
+        .iter()
+        .position(|value| compound_id(value) == Some(id))
     {
-        *existing = updated.clone();
-    } else {
-        consumed_mutations.push(updated.clone());
+        consumed_mutations.remove(pos);
     }
+    consumed_mutations.push(updated.clone());
 }
 
 /// Records `updated` as the new content of its collection and rewrites every
@@ -119,4 +120,7 @@ pub(super) fn reset_consumed_mutations(consumed_mutations: &mut Vec<StackValue>)
 /// PolkaVM bump allocator corruption during host_call round-trips.
 pub(super) const MAX_STACK_SIZE: usize = 2048;
 pub(super) const MAX_TRY_NESTING: usize = 16;
+#[cfg(target_arch = "riscv32")]
 pub(super) const MAX_CALL_DEPTH: usize = 64;
+#[cfg(not(target_arch = "riscv32"))]
+pub(super) const MAX_CALL_DEPTH: usize = 1023;

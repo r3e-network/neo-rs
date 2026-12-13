@@ -88,7 +88,6 @@ impl NativeContract for ContractManagement {
                 Ok(result.unwrap_or_default())
             }
             "deploy" => {
-                self.hydrate_from_engine(engine)?;
                 if args.len() != 2 && args.len() != 3 {
                     return Err(Error::invalid_argument(
                         "deploy requires 2 or 3 arguments".to_string(),
@@ -112,20 +111,31 @@ impl NativeContract for ContractManagement {
                 Ok(bytes)
             }
             "update" => {
-                self.hydrate_from_engine(engine)?;
                 if args.len() != 2 && args.len() != 3 {
                     return Err(Error::invalid_argument(
                         "update requires 2 or 3 arguments".to_string(),
                     ));
                 }
 
-                let nef_bytes = if args[0].is_empty() {
+                // Native callers distinguish `Null` (omit/preserve) from empty
+                // `ByteString("")` (explicit invalid zero-length payload) via
+                // `NativeArgNullMask`; direct Rust calls without the mask fall back
+                // to emptiness checks.
+                let null_mask = engine
+                    .get_state::<neo_smart_contract::application_engine_contract::NativeArgNullMask>()
+                    .map(|mask| mask.0);
+                let nef_is_null =
+                    null_mask.map_or_else(|| args[0].is_empty(), |mask| (mask & (1 << 0)) != 0);
+                let manifest_is_null =
+                    null_mask.map_or_else(|| args[1].is_empty(), |mask| (mask & (1 << 1)) != 0);
+
+                let nef_bytes = if nef_is_null {
                     None
                 } else {
                     Some(args[0].clone())
                 };
 
-                let manifest_bytes = if args[1].is_empty() {
+                let manifest_bytes = if manifest_is_null {
                     None
                 } else {
                     Some(args[1].clone())
@@ -141,7 +151,6 @@ impl NativeContract for ContractManagement {
                 Ok(vec![])
             }
             "destroy" => {
-                self.hydrate_from_engine(engine)?;
                 if !args.is_empty() {
                     return Err(Error::invalid_argument(
                         "destroy requires no arguments".to_string(),
@@ -161,7 +170,6 @@ impl NativeContract for ContractManagement {
                 Ok(BigInt::from(fee).to_signed_bytes_le())
             }
             "setMinimumDeploymentFee" => {
-                self.hydrate_from_engine(engine)?;
                 if args.len() != 1 {
                     return Err(Error::invalid_argument(
                         "setMinimumDeploymentFee requires 1 argument".to_string(),
@@ -236,7 +244,6 @@ impl NativeContract for ContractManagement {
             .persisting_block()
             .ok_or_else(|| Error::native_contract("No persisting block available"))?;
         let block_height = persisting_block.header.index();
-        let settings = engine.protocol_settings().clone();
 
         let context = engine.get_native_storage_context(&self.hash)?;
         let native_contracts = engine.native_contracts();
@@ -244,49 +251,30 @@ impl NativeContract for ContractManagement {
 
         for contract in native_contracts {
             let contract_hash = contract.hash();
-            let (should_initialize, _hardforks_now) =
-                contract.is_initialize_block(&settings, block_height);
+            let (should_initialize, _hardforks_now) = contract.is_initialize_block_with(
+                &|hf| engine.hardfork_activation_height(hf),
+                block_height,
+            );
             if !should_initialize {
                 continue;
             }
 
-            let Some(mut contract_state) = contract.contract_state(&settings, block_height) else {
+            let Some(mut contract_state) = contract
+                .contract_state_with(&|hf, h| engine.is_hardfork_enabled_at(hf, h), block_height)
+            else {
                 continue;
             };
 
-            let existing_state = match Self::get_contract_from_snapshot(
-                engine.snapshot_cache().as_ref(),
-                &contract_hash,
-            )? {
-                Some(state) => Some(state),
-                None => self.storage.read().contracts.get(&contract_hash).cloned(),
-            };
+            let existing_state =
+                Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &contract_hash)?;
 
             let is_new = existing_state.is_none();
             if let Some(existing) = existing_state {
                 contract_state.update_counter = existing.update_counter.saturating_add(1);
             }
 
-            {
-                let mut storage = self.storage.write();
-                if is_new {
-                    storage
-                        .contracts
-                        .insert(contract_hash, contract_state.clone());
-                    storage
-                        .contract_ids
-                        .insert(contract_state.id, contract_hash);
-                    storage.contract_count = storage.contract_count.saturating_add(1);
-                    _contract_count_changed = true;
-                } else {
-                    storage
-                        .contracts
-                        .insert(contract_hash, contract_state.clone());
-                    storage
-                        .contract_ids
-                        .entry(contract_state.id)
-                        .or_insert(contract_hash);
-                }
+            if is_new {
+                _contract_count_changed = true;
             }
 
             let contract_bytes = Self::serialize_contract_state(&contract_state)?;
@@ -322,13 +310,8 @@ impl NativeContract for ContractManagement {
             )?;
         }
 
-        let (min_fee_bytes, next_id_bytes) = {
-            let storage = self.storage.read();
-            (
-                Self::encode_storage_i64(storage.minimum_deployment_fee),
-                Self::encode_storage_i32(storage.next_id),
-            )
-        };
+        let min_fee_bytes = Self::encode_storage_i64(DEFAULT_MINIMUM_DEPLOYMENT_FEE);
+        let next_id_bytes = Self::encode_storage_i32(1);
 
         if engine
             .get_storage_item(&context, &Self::minimum_deployment_fee_key())

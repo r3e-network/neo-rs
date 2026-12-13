@@ -13,10 +13,12 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use neo_primitives::UInt256;
-use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +30,9 @@ type Reply = Full<Bytes>;
 
 /// Deadline for a request head; a connection that sends nothing is dropped.
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Deadline for reading a request body after its headers arrive.
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Connections one listener serves at once; one over the cap is closed
 /// without being read, as in the admin console.
@@ -113,7 +118,8 @@ async fn bind(listen: SocketAddr) -> Result<tokio::net::TcpListener> {
         .with_context(|| format!("failed to bind {listen}"))
 }
 
-#[derive(Clone)]
+/// Fail-closed JSON-RPC reverse proxy that forwards allowed read methods only when healthy.
+#[derive(Debug, Clone)]
 pub struct ProxyGateway {
     node: Arc<HttpNode>,
     gates: GateRegistry,
@@ -123,6 +129,7 @@ pub struct ProxyGateway {
 }
 
 impl ProxyGateway {
+    /// Creates a new [`ProxyGateway`] for `node` gated by `gates` and `allowed_methods`.
     pub fn new(
         node: Arc<HttpNode>,
         gates: GateRegistry,
@@ -139,6 +146,7 @@ impl ProxyGateway {
         }
     }
 
+    /// Binds `listen` and serves HTTP/1 JSON-RPC proxy requests until failure.
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
         serve_http1(
             bind(listen).await?,
@@ -177,38 +185,124 @@ impl ProxyGateway {
             Ok(bytes) => bytes,
             Err(error) => {
                 return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
+                    error.status_code(),
                     Value::Null,
                     -32600,
                     &error.to_string(),
                 );
             }
         };
-        let request_json: Value = match serde_json::from_slice(&bytes) {
+        #[derive(Debug, Clone, Serialize)]
+        struct CanonicalRpcRequest {
+            jsonrpc: String,
+            id: Value,
+            method: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            params: Option<Value>,
+        }
+
+        impl<'de> Deserialize<'de> for CanonicalRpcRequest {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct RpcObjectVisitor;
+
+                impl<'de> Visitor<'de> for RpcObjectVisitor {
+                    type Value = CanonicalRpcRequest;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str(
+                            "a JSON-RPC 2.0 request object without duplicate or unknown keys",
+                        )
+                    }
+
+                    fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                    where
+                        M: MapAccess<'de>,
+                    {
+                        let mut jsonrpc: Option<String> = None;
+                        let mut id: Option<Value> = None;
+                        let mut method: Option<String> = None;
+                        let mut params: Option<Value> = None;
+
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                "jsonrpc" => {
+                                    if jsonrpc.is_some() {
+                                        return Err(de::Error::duplicate_field("jsonrpc"));
+                                    }
+                                    jsonrpc = Some(map.next_value()?);
+                                }
+                                "id" => {
+                                    if id.is_some() {
+                                        return Err(de::Error::duplicate_field("id"));
+                                    }
+                                    id = Some(map.next_value()?);
+                                }
+                                "method" => {
+                                    if method.is_some() {
+                                        return Err(de::Error::duplicate_field("method"));
+                                    }
+                                    method = Some(map.next_value()?);
+                                }
+                                "params" => {
+                                    if params.is_some() {
+                                        return Err(de::Error::duplicate_field("params"));
+                                    }
+                                    params = Some(map.next_value()?);
+                                }
+                                unknown => {
+                                    return Err(de::Error::unknown_field(
+                                        unknown,
+                                        &["jsonrpc", "id", "method", "params"],
+                                    ));
+                                }
+                            }
+                        }
+
+                        let jsonrpc = jsonrpc.ok_or_else(|| de::Error::missing_field("jsonrpc"))?;
+                        let id = id.ok_or_else(|| de::Error::missing_field("id"))?;
+                        let method = method.ok_or_else(|| de::Error::missing_field("method"))?;
+                        Ok(CanonicalRpcRequest {
+                            jsonrpc,
+                            id,
+                            method,
+                            params,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(RpcObjectVisitor)
+            }
+        }
+
+        // Parse strictly via Visitor to reject duplicate, unknown, or case-variant keys,
+        // then re-serialize canonically before forwarding upstream.
+        let request: CanonicalRpcRequest = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
-            Err(_) => {
+            Err(err) => {
+                // Distinguish syntactically invalid JSON vs invalid JSON-RPC request shape.
+                if serde_json::from_slice::<Value>(&bytes).is_err() {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        Value::Null,
+                        -32700,
+                        "invalid JSON",
+                    );
+                }
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     Value::Null,
-                    -32700,
-                    "invalid JSON",
+                    -32600,
+                    &format!("invalid JSON-RPC request: {err}"),
                 );
             }
         };
-        let Some(object) = request_json.as_object() else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                Value::Null,
-                -32600,
-                "single JSON-RPC object required",
-            );
-        };
-        let id = object.get("id").cloned().unwrap_or(Value::Null);
-        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || !object.contains_key("id")
-            || object.get("method").and_then(Value::as_str).is_none()
+        let id = request.id.clone();
+        if request.jsonrpc != "2.0"
             || !matches!(
-                object.get("params"),
+                request.params,
                 None | Some(Value::Array(_) | Value::Object(_))
             )
         {
@@ -219,11 +313,7 @@ impl ProxyGateway {
                 "invalid JSON-RPC request",
             );
         }
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !self.allowed_methods.contains(method) {
+        if !self.allowed_methods.contains(&request.method) {
             return error_response(
                 StatusCode::FORBIDDEN,
                 id,
@@ -231,6 +321,14 @@ impl ProxyGateway {
                 "method is not allowed by validator policy",
             );
         }
+        let Ok(canonical_bytes) = serde_json::to_vec(&request) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                id,
+                -32600,
+                "failed to serialize canonical JSON-RPC request",
+            );
+        };
         let permit = match self.gates.proxy_permit(self.node.kind()) {
             Ok(permit) => permit,
             Err(error) => return unavailable(id, &error.to_string()),
@@ -241,7 +339,7 @@ impl ProxyGateway {
         if !self.gates.permit_is_current(self.node.kind(), permit) {
             return unavailable(id, "validation state changed before forwarding");
         }
-        let response_bytes = match self.node.send_raw(&bytes).await {
+        let response_bytes = match self.node.send_raw(&canonical_bytes).await {
             Ok(bytes) => bytes,
             Err(error) => return unavailable(id, &error.to_string()),
         };
@@ -280,6 +378,7 @@ impl ProxyGateway {
     }
 }
 
+/// Capability-scoped HTTP/1 administrative API for validator status and incident recovery.
 #[derive(Clone)]
 pub struct AdminApi {
     gates: GateRegistry,
@@ -290,7 +389,20 @@ pub struct AdminApi {
     max_request_bytes: usize,
 }
 
+impl std::fmt::Debug for AdminApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminApi")
+            .field("gates", &self.gates)
+            .field("audit", &self.audit)
+            .field("read_token", &self.read_token)
+            .field("admin_token", &self.admin_token)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AdminApi {
+    /// Creates a new [`AdminApi`] bound to the validator gates, executor, audit log, and token digests.
     pub fn new(
         gates: GateRegistry,
         executor: Arc<dyn BlockExecutor>,
@@ -309,6 +421,7 @@ impl AdminApi {
         }
     }
 
+    /// Binds `listen` and serves HTTP/1 administrative API requests until failure.
     pub async fn serve(self, listen: SocketAddr) -> Result<()> {
         serve_http1(
             bind(listen).await?,
@@ -361,7 +474,7 @@ impl AdminApi {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return error_response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
+                            error.status_code(),
                             Value::Null,
                             -32600,
                             &error.to_string(),
@@ -399,22 +512,32 @@ impl AdminApi {
                     Ok(height) => height,
                     Err(error) => return unavailable(Value::Null, &error.to_string()),
                 };
+                if let Err(error) = self.gates.validate_resume(
+                    &resume.incident_id,
+                    resume.height,
+                    &hash,
+                    local_height,
+                ) {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        Value::Null,
+                        -32051,
+                        &error.to_string(),
+                    );
+                }
+                let record = json!({
+                    "incident_id": resume.incident_id,
+                    "height": resume.height,
+                    "block_hash": resume.block_hash,
+                });
+                if let Err(error) = self.audit.append("manual_recovery", &record) {
+                    return unavailable(Value::Null, &format!("recovery audit failed: {error}"));
+                }
                 match self
                     .gates
                     .resume(&resume.incident_id, resume.height, &hash, local_height)
                 {
                     Ok(()) => {
-                        let record = json!({
-                            "incident_id": resume.incident_id,
-                            "height": resume.height,
-                            "block_hash": resume.block_hash,
-                        });
-                        if let Err(error) = self.audit.append("manual_recovery", &record) {
-                            return unavailable(
-                                Value::Null,
-                                &format!("recovery audit failed: {error}"),
-                            );
-                        }
                         json_response(StatusCode::OK, json!({"resumed":true, "phase":"verifying"}))
                     }
                     Err(error) => error_response(
@@ -439,11 +562,54 @@ struct ResumeRequest {
     confirmation: String,
 }
 
-/// Receives the whole body, or fails once `limit` bytes have been passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodyReadError {
+    TooLarge,
+    Timeout,
+    ReadFailed(String),
+}
+
+impl BodyReadError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
+            Self::ReadFailed(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("request body exceeds configured limit"),
+            Self::Timeout => f.write_str("timed out reading request body"),
+            Self::ReadFailed(err) => write!(f, "failed to read request body: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for BodyReadError {}
+
+/// Receives the whole body within [`BODY_READ_TIMEOUT`], or fails once `limit`
+/// bytes have been passed.
+async fn read_bounded<B>(body: B, limit: usize) -> std::result::Result<Vec<u8>, BodyReadError>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    read_bounded_with_timeout(body, limit, BODY_READ_TIMEOUT).await
+}
+
+/// Receives the whole body within `timeout`, or fails once `limit` bytes have been passed.
 ///
 /// `Content-Length` is checked before the first byte is read; the running
 /// count stops a chunked body that declares no length.
-async fn read_bounded<B>(mut body: B, limit: usize) -> Result<Vec<u8>>
+async fn read_bounded_with_timeout<B>(
+    mut body: B,
+    limit: usize,
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<u8>, BodyReadError>
 where
     B: http_body::Body<Data = Bytes> + Unpin,
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -453,20 +619,25 @@ where
         .upper()
         .is_some_and(|size| size > limit as u64)
     {
-        anyhow::bail!("request body exceeds configured limit");
+        return Err(BodyReadError::TooLarge);
     }
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(data) = frame?.into_data() else {
-            // Trailers carry no request bytes.
-            continue;
-        };
-        if bytes.len().saturating_add(data.len()) > limit {
-            anyhow::bail!("request body exceeds configured limit");
+    tokio::time::timeout(timeout, async move {
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| BodyReadError::ReadFailed(e.to_string()))?;
+            let Ok(data) = frame.into_data() else {
+                // Trailers carry no request bytes.
+                continue;
+            };
+            if bytes.len().saturating_add(data.len()) > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            bytes.extend_from_slice(&data);
         }
-        bytes.extend_from_slice(&data);
-    }
-    Ok(bytes)
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| BodyReadError::Timeout)?
 }
 
 fn bearer_authorized(headers: &hyper::HeaderMap, expected: Option<&TokenDigest>) -> bool {

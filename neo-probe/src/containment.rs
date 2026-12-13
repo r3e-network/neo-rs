@@ -178,6 +178,7 @@ impl ProbeContainmentCapabilityProvider for NativeProbeContainment {
 
 /// Fixed capability provider used to inject independently trusted evidence.
 #[cfg(test)]
+#[derive(Debug)]
 pub struct FixedProbeContainment(pub ProbeContainmentCapability);
 
 #[cfg(test)]

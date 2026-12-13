@@ -122,23 +122,32 @@ pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, keepalive: Option<Duration
 }
 
 /// Binds the RPC listener on `address`; `label` (`"RPC"` / `"RPC TLS"`) names
-/// the server in the error logs. Returns `None` after logging a failure.
-pub(crate) fn bind_listener(address: SocketAddr, label: &str) -> Option<(TcpListener, SocketAddr)> {
-    let std_listener = std::net::TcpListener::bind(address)
-        .map_err(|err| error!("error binding {label} server to {address}: {err}"))
-        .ok()?;
-    let bound_addr = std_listener
-        .local_addr()
-        .map_err(|err| error!("error getting {label} bound address: {err}"))
-        .ok()?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|err| error!("error configuring {label} listener: {err}"))
-        .ok()?;
-    let listener = TcpListener::from_std(std_listener)
-        .map_err(|err| error!("error initializing {label} listener: {err}"))
-        .ok()?;
-    Some((listener, bound_addr))
+/// the server in error logs and returned error messages.
+pub(crate) fn bind_listener(
+    address: SocketAddr,
+    label: &str,
+) -> Result<(TcpListener, SocketAddr), String> {
+    let std_listener = std::net::TcpListener::bind(address).map_err(|err| {
+        let msg = format!("error binding {label} server to {address}: {err}");
+        error!("{msg}");
+        msg
+    })?;
+    let bound_addr = std_listener.local_addr().map_err(|err| {
+        let msg = format!("error getting {label} bound address: {err}");
+        error!("{msg}");
+        msg
+    })?;
+    std_listener.set_nonblocking(true).map_err(|err| {
+        let msg = format!("error configuring {label} listener: {err}");
+        error!("{msg}");
+        msg
+    })?;
+    let listener = TcpListener::from_std(std_listener).map_err(|err| {
+        let msg = format!("error initializing {label} listener: {err}");
+        error!("{msg}");
+        msg
+    })?;
+    Ok((listener, bound_addr))
 }
 
 /// Applies the keepalive setting and takes one connection slot. Returns `None`

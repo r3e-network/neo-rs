@@ -108,7 +108,9 @@ pub(super) fn apply_proposal_verdict(
         return false;
     };
     log_proposal_rejection(hash, cause);
-    service.record_rejected_transaction(*hash);
+    if cause != RejectionCause::AlreadyOnChain {
+        service.record_rejected_transaction(*hash);
+    }
     let _ = service.request_change_view(reason, now);
     true
 }

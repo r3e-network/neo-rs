@@ -1,3 +1,5 @@
+//! Integration tests for `ContractBasicMethod` constants.
+
 use neo_primitives::contract_basic_method::ContractBasicMethod;
 
 #[test]

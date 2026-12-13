@@ -26,82 +26,45 @@ impl StackItem {
         let mut budget = LimitBudget {
             remaining_stack: u64::from(limits.max_stack_size),
             remaining_comparable: i64::from(limits.max_comparable_size),
-            visited: std::collections::HashSet::new(),
         };
-        self.equals_with_budget(other, &mut budget)
+        self.equals_with_budget_inner::<false>(other, &mut budget)
     }
 
-    /// Walks the pair on an explicit step stack.
+    /// Pre-`HF_Huyao` equality check: identical to [`Self::equals_with_limits`]
+    /// except that [`StackItem::Pointer`] compares script identity by `Arc::ptr_eq`.
+    pub fn equals_with_limits_pointer_ref(
+        &self,
+        other: &Self,
+        limits: &ExecutionEngineLimits,
+    ) -> VmResult<bool> {
+        let mut budget = LimitBudget {
+            remaining_stack: u64::from(limits.max_stack_size),
+            remaining_comparable: i64::from(limits.max_comparable_size),
+        };
+        self.equals_with_budget_inner::<true>(other, &mut budget)
+    }
+
+    /// Walks the pair in depth-first order using an explicit LIFO stack.
     ///
-    /// C# `Struct.Equals(StackItem other, ExecutionLimits limits)` keeps a
-    /// `Queue<StackItem>`, spends one `MaxStackSize` unit per compared sub item
-    /// and one `MaxComparableSize` unit per non-`ByteString` sub item. The walk
-    /// below spends the budget at exactly the same points, so a struct nested
-    /// as deep as `MaxStackSize` compares without adding one native frame per
-    /// level.
-    fn equals_with_budget(&self, other: &Self, budget: &mut LimitBudget) -> VmResult<bool> {
-        /// One unit of work, consumed in LIFO order.
-        enum Step {
-            /// Compare the two items.
-            Compare(StackItem, StackItem),
-            /// Spend the per-sub-item budget of a pair of struct elements.
-            Account(StackItem, StackItem),
-            /// Leave a struct pair that was being compared.
-            Leave(usize, usize),
-        }
-
-        /// Outcome of one comparison, before the stack is updated.
-        enum Outcome {
-            Equal,
-            NotEqual,
-            Error(VmError),
-            Struct {
-                left: Box<StructItem>,
-                right: Box<StructItem>,
-                key: (usize, usize),
-            },
-        }
-
-        /// Releases every struct pair that is still being compared.
-        fn unwind(steps: &mut [Step], budget: &mut LimitBudget) {
-            for step in steps.iter() {
-                if let Step::Leave(a_id, b_id) = step {
-                    budget.visited.remove(&(*a_id, *b_id));
-                }
-            }
-        }
-
-        /// The element-wise comparison of a struct pair for every item kind
-        /// that is not descended into.
-        fn inline_compare(left: &StackItem, right: &StackItem) -> bool {
-            match (left, right) {
-                (StackItem::Buffer(a), StackItem::Buffer(b)) => a.id() == b.id(),
-                (StackItem::Array(a), StackItem::Array(b)) => a.id() == b.id(),
-                (StackItem::Map(a), StackItem::Map(b)) => a.id() == b.id(),
-                (StackItem::Boolean(a), StackItem::Boolean(b)) => a == b,
-                (StackItem::Integer(a), StackItem::Integer(b)) => a.to_bigint() == b.to_bigint(),
-                (StackItem::Pointer(a), StackItem::Pointer(b)) => a == b,
-                (StackItem::InteropInterface(a), StackItem::InteropInterface(b)) => {
-                    Arc::ptr_eq(a, b)
-                }
-                _ => false,
-            }
-        }
-
+    /// Matches C# `Struct.Equals(StackItem? other, ExecutionEngineLimits limits)`:
+    /// pushes the root pair onto a LIFO stack, pops one pair per iteration,
+    /// decrements `MaxStackSize` and (for non-`ByteString` left items)
+    /// `MaxComparableSize` at pop time, and pushes children in forward order so
+    /// the last element is popped first.
+    fn equals_with_budget_inner<const POINTER_REF_EQ: bool>(
+        &self,
+        other: &Self,
+        budget: &mut LimitBudget,
+    ) -> VmResult<bool> {
         fn compare_byte_strings(a: &[u8], b: &[u8], remaining: &mut i64) -> VmResult<bool> {
-            if *remaining == 0 {
-                return Err(VmError::invalid_operation_msg(
-                    "The operand exceeds the maximum comparable size",
-                ));
-            }
-            if a.len() as i64 > *remaining {
+            if *remaining == 0 || (a.len() as i64) > *remaining {
                 return Err(VmError::invalid_operation_msg(format!(
                     "The operand exceeds the maximum comparable size, {}/{}",
                     a.len(),
                     *remaining
                 )));
             }
-            if b.len() as i64 > *remaining {
+            if (b.len() as i64) > *remaining {
                 return Err(VmError::invalid_operation_msg(format!(
                     "The operand exceeds the maximum comparable size, {}/{}",
                     b.len(),
@@ -113,154 +76,112 @@ impl StackItem {
             Ok(a == b)
         }
 
-        let mut steps = vec![Step::Compare(self.clone(), other.clone())];
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Leave(a_id, b_id) => {
-                    budget.visited.remove(&(a_id, b_id));
+        // Fast path: avoid heap allocations for all non-Struct pairs.
+        match (self, other) {
+            (Self::Null, Self::Null) => return Ok(true),
+            (Self::Boolean(a), Self::Boolean(b)) => return Ok(a == b),
+            (Self::Integer(a), Self::Integer(b)) => return Ok(a == b),
+            (Self::ByteString(a), Self::ByteString(b)) => {
+                return compare_byte_strings(a, b, &mut budget.remaining_comparable);
+            }
+            (Self::Pointer(a), Self::Pointer(b)) => {
+                return Ok(if POINTER_REF_EQ {
+                    a.ptr_eq_script(b)
+                } else {
+                    a == b
+                });
+            }
+            (Self::Buffer(a), Self::Buffer(b)) => return Ok(a.id() == b.id()),
+            (Self::Array(a), Self::Array(b)) => return Ok(a.id() == b.id()),
+            (Self::Map(a), Self::Map(b)) => return Ok(a.id() == b.id()),
+            (Self::InteropInterface(a), Self::InteropInterface(b)) => {
+                return Ok(Arc::ptr_eq(a, b) || a.value_equals(b.as_ref()).unwrap_or(false));
+            }
+            (Self::ByteString(a), _) => {
+                if budget.remaining_comparable == 0
+                    || (a.len() as i64) > budget.remaining_comparable
+                {
+                    return Err(VmError::invalid_operation_msg(format!(
+                        "The operand exceeds the maximum comparable size, {}/{}",
+                        a.len(),
+                        budget.remaining_comparable
+                    )));
                 }
-                Step::Account(left, right) => {
-                    if budget.remaining_stack == 0 {
-                        unwind(&mut steps, budget);
-                        return Err(VmError::invalid_operation_msg(
-                            "Too many struct items to compare in struct comparison",
-                        ));
+                return Ok(false);
+            }
+            (Self::Struct(_), Self::Struct(_)) => {}
+            _ => return Ok(false),
+        }
+
+        let mut stack = vec![(self.clone(), other.clone())];
+
+        while let Some((left, right)) = stack.pop() {
+            if budget.remaining_stack == 0 {
+                return Err(VmError::invalid_operation_msg(
+                    "Too many struct items to compare in struct comparison",
+                ));
+            }
+            budget.remaining_stack -= 1;
+
+            if let Self::ByteString(a) = left {
+                match right {
+                    Self::ByteString(b) => {
+                        if !compare_byte_strings(&a, &b, &mut budget.remaining_comparable)? {
+                            return Ok(false);
+                        }
                     }
-                    budget.remaining_stack -= 1;
-                    if matches!(left, StackItem::ByteString(_)) {
-                        // Byte strings spend the comparable budget inside
-                        // their own comparison.
-                        steps.push(Step::Compare(left, right));
-                        continue;
-                    }
-                    if budget.remaining_comparable == 0 {
-                        unwind(&mut steps, budget);
-                        return Err(VmError::invalid_operation_msg(
-                            "The operand exceeds the maximum comparable size in struct comparison",
-                        ));
-                    }
-                    budget.remaining_comparable -= 1;
-                    if matches!(left, StackItem::Struct(_)) {
-                        steps.push(Step::Compare(left, right));
-                    } else if !inline_compare(&left, &right) {
-                        unwind(&mut steps, budget);
+                    _ => {
+                        if budget.remaining_comparable == 0
+                            || (a.len() as i64) > budget.remaining_comparable
+                        {
+                            return Err(VmError::invalid_operation_msg(format!(
+                                "The operand exceeds the maximum comparable size, {}/{}",
+                                a.len(),
+                                budget.remaining_comparable
+                            )));
+                        }
                         return Ok(false);
                     }
                 }
-                Step::Compare(left, right) => {
-                    let outcome = match (&left, &right) {
-                        (Self::Null, Self::Null) => Outcome::Equal,
-                        (Self::Null, _) | (_, Self::Null) => Outcome::NotEqual,
-                        (Self::Buffer(a), Self::Buffer(b)) => {
-                            if a.id() == b.id() {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::Array(a), Self::Array(b)) => {
-                            if a.id() == b.id() {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::Map(a), Self::Map(b)) => {
-                            if a.id() == b.id() {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::Struct(a), Self::Struct(b)) => {
-                            if a.id() == b.id() {
-                                Outcome::Equal
-                            } else {
-                                let key = (a.id(), b.id());
-                                if budget.visited.insert(key) {
-                                    Outcome::Struct {
-                                        left: Box::new(a.clone()),
-                                        right: Box::new(b.clone()),
-                                        key,
-                                    }
-                                } else {
-                                    // C# uses ReferenceEquals(a, b) to
-                                    // short-circuit cycles inside structs; if
-                                    // the same pair is re-entered treat it as
-                                    // equal.
-                                    Outcome::Equal
-                                }
-                            }
-                        }
-                        (Self::Boolean(a), Self::Boolean(b)) => {
-                            if a == b {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::Integer(a), Self::Integer(b)) => {
-                            if a.to_bigint() == b.to_bigint() {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::ByteString(a), Self::ByteString(b)) => {
-                            match compare_byte_strings(a, b, &mut budget.remaining_comparable) {
-                                Ok(true) => Outcome::Equal,
-                                Ok(false) => Outcome::NotEqual,
-                                Err(error) => Outcome::Error(error),
-                            }
-                        }
-                        (Self::Pointer(a), Self::Pointer(b)) => {
-                            if a == b {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        (Self::InteropInterface(a), Self::InteropInterface(b)) => {
-                            if Arc::ptr_eq(a, b) {
-                                Outcome::Equal
-                            } else {
-                                Outcome::NotEqual
-                            }
-                        }
-                        _ => Outcome::NotEqual,
-                    };
+                continue;
+            }
 
-                    match outcome {
-                        Outcome::Equal => {}
-                        Outcome::NotEqual => {
-                            unwind(&mut steps, budget);
-                            return Ok(false);
-                        }
-                        Outcome::Error(error) => {
-                            unwind(&mut steps, budget);
-                            return Err(error);
-                        }
-                        Outcome::Struct { left, right, key } => {
-                            // The pair stays visited until all elements are
-                            // compared; `unwind` releases it on an early
-                            // return, exactly like the recursive form.
-                            steps.push(Step::Leave(key.0, key.1));
-                            let left_items = left.items();
-                            let right_items = right.items();
-                            if left_items.len() != right_items.len() {
-                                unwind(&mut steps, budget);
-                                return Ok(false);
-                            }
-                            let mut children = Vec::with_capacity(left_items.len());
-                            for (left, right) in left_items.into_iter().zip(right_items) {
-                                // `Account` spends the budget and then requests the
-                                // comparison of the pair itself.
-                                children.push(Step::Account(left, right));
-                            }
-                            steps.extend(children.into_iter().rev());
-                        }
+            if budget.remaining_comparable == 0 {
+                return Err(VmError::invalid_operation_msg(
+                    "The operand exceeds the maximum comparable size in struct comparison",
+                ));
+            }
+            budget.remaining_comparable -= 1;
+
+            match (left, right) {
+                (Self::Null, Self::Null) => {}
+                (Self::Boolean(a), Self::Boolean(b)) if a == b => {}
+                (Self::Integer(a), Self::Integer(b)) if a == b => {}
+                (Self::Pointer(a), Self::Pointer(b))
+                    if if POINTER_REF_EQ {
+                        a.ptr_eq_script(&b)
+                    } else {
+                        a == b
+                    } => {}
+                (Self::Buffer(a), Self::Buffer(b)) if a.id() == b.id() => {}
+                (Self::Array(a), Self::Array(b)) if a.id() == b.id() => {}
+                (Self::Map(a), Self::Map(b)) if a.id() == b.id() => {}
+                (Self::InteropInterface(a), Self::InteropInterface(b))
+                    if Arc::ptr_eq(&a, &b) || a.value_equals(b.as_ref()).unwrap_or(false) => {}
+                (Self::Struct(a), Self::Struct(b)) => {
+                    if a.id() == b.id() {
+                        continue;
+                    }
+                    let left_items = a.items();
+                    let right_items = b.items();
+                    if left_items.len() != right_items.len() {
+                        return Ok(false);
+                    }
+                    for (left_child, right_child) in left_items.into_iter().zip(right_items) {
+                        stack.push((left_child, right_child));
                     }
                 }
+                _ => return Ok(false),
             }
         }
         Ok(true)
@@ -414,9 +335,7 @@ impl StackItem {
                 (StackItem::Buffer(a), StackItem::Buffer(b)) => decided(a.id() == b.id()),
                 (StackItem::Buffer(_), _) | (_, StackItem::Buffer(_)) => decided(false),
                 (StackItem::Boolean(a), StackItem::Boolean(b)) => decided(a == b),
-                (StackItem::Integer(a), StackItem::Integer(b)) => {
-                    decided(a.to_bigint() == b.to_bigint())
-                }
+                (StackItem::Integer(a), StackItem::Integer(b)) => decided(a == b),
                 (StackItem::ByteString(a), StackItem::ByteString(b)) => decided(a == b),
                 (a, b)
                     if matches!(
@@ -431,7 +350,7 @@ impl StackItem {
                 }
                 (StackItem::Pointer(a), StackItem::Pointer(b)) => decided(a == b),
                 (StackItem::InteropInterface(a), StackItem::InteropInterface(b)) => {
-                    decided(Arc::ptr_eq(a, b))
+                    decided(Arc::ptr_eq(a, b) || a.value_equals(b.as_ref()).unwrap_or(false))
                 }
                 (StackItem::Array(a), StackItem::Array(b)) => sequence(a.items(), b.items(), key),
                 (StackItem::Struct(a), StackItem::Struct(b)) => sequence(a.items(), b.items(), key),

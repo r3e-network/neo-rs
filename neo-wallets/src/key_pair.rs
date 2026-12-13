@@ -12,7 +12,9 @@
 use crate::helper::Helper;
 use crate::nep2::{self, PRIVATE_KEY_SIZE, ScryptParameters};
 use crate::wallet::{WalletError, WalletResult};
-use neo_cryptography::{Choice, ConstantTimeEq, ECC, ECCurve, ECDsa, ECPoint, Hex, Secp256r1Crypto};
+use neo_cryptography::{
+    Choice, ConstantTimeEq, ECC, ECCurve, ECDsa, ECPoint, Hex, Secp256r1Crypto,
+};
 use neo_primitives::UInt160;
 use neo_primitives::base58_check;
 use std::fmt;
@@ -88,7 +90,7 @@ impl KeyPair {
             ));
         }
 
-        let mut key_bytes = [0u8; PRIVATE_KEY_SIZE];
+        let mut key_bytes = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
         key_bytes.copy_from_slice(private_key);
 
         let public_point = ECC::generate_public_key(&key_bytes, ECCurve::secp256r1())
@@ -98,7 +100,7 @@ impl KeyPair {
             .map_err(|e| WalletError::Crypto(format!("Failed to compress public key: {e}")))?;
 
         Ok(Self {
-            private_key: key_bytes,
+            private_key: *key_bytes,
             public_key,
             compressed_public_key,
         })
@@ -111,7 +113,7 @@ impl KeyPair {
     /// Returns [`WalletError::InvalidWif`] for malformed WIF input.
     pub fn from_wif(wif: &str) -> WalletResult<Self> {
         let private_key = Self::decode_wif(wif)?;
-        Self::from_private_key(&private_key)
+        Self::from_private_key(&*private_key)
     }
 
     /// Creates a key pair from a NEP-2 encrypted key (UTF-8 bytes).
@@ -161,9 +163,13 @@ impl KeyPair {
         address_version: u8,
         params: &ScryptParameters,
     ) -> WalletResult<Self> {
-        let private_key =
-            nep2::decrypt_from_string(encrypted_key, password, address_version, params)?;
-        Self::from_private_key(&private_key)
+        let private_key = Zeroizing::new(nep2::decrypt_from_string(
+            encrypted_key,
+            password,
+            address_version,
+            params,
+        )?);
+        Self::from_private_key(private_key.as_ref())
     }
 
     /// Gets the private key.
@@ -259,9 +265,11 @@ impl KeyPair {
     }
 
     /// Decodes a WIF string to a private key.
-    fn decode_wif(wif: &str) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
-        let data = base58_check::decode_check(wif)
-            .map_err(|_| WalletError::InvalidWif("invalid WIF format".to_string()))?;
+    fn decode_wif(wif: &str) -> WalletResult<Zeroizing<[u8; PRIVATE_KEY_SIZE]>> {
+        let data = Zeroizing::new(
+            base58_check::decode_check(wif)
+                .map_err(|_| WalletError::InvalidWif("invalid WIF format".to_string()))?,
+        );
 
         if data.len() != WIF_DECODED_SIZE {
             return Err(WalletError::InvalidWif("invalid WIF length".to_string()));
@@ -277,14 +285,14 @@ impl KeyPair {
             ));
         }
 
-        let mut private_key = [0u8; PRIVATE_KEY_SIZE];
+        let mut private_key = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
         private_key.copy_from_slice(&data[1..33]);
         Ok(private_key)
     }
 
     /// Encodes a private key to WIF format.
     fn encode_wif(private_key: &[u8; PRIVATE_KEY_SIZE]) -> String {
-        let mut data = Vec::with_capacity(WIF_DECODED_SIZE);
+        let mut data = Zeroizing::new(Vec::with_capacity(WIF_DECODED_SIZE));
         data.push(WIF_VERSION);
         data.extend_from_slice(private_key);
         data.push(WIF_COMPRESSED_FLAG);

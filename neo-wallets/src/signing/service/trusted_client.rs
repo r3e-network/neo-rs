@@ -48,6 +48,17 @@ pub struct TrustedSignerClient {
     deadlines: SigningDeadlineRegistry,
 }
 
+impl std::fmt::Debug for TrustedSignerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedSignerClient")
+            .field("default_provider", &self.default_provider)
+            .field("policy_version", &self.policy_version)
+            .field("request_timeout", &self.request_timeout)
+            .field("context", &self.context)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TrustedSignerClient {
     /// Creates a client with an immutable authenticated service identity.
     pub fn new(

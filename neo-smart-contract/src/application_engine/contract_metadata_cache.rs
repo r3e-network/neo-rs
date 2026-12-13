@@ -56,7 +56,7 @@ impl ContractMetadataKey {
 
 /// Observation-only counters for the contract metadata cache.
 #[derive(Debug, Default)]
-pub struct ContractMetadataCacheStats {
+pub(super) struct ContractMetadataCacheStats {
     counters: CacheCounters,
     invalidations: AtomicU64,
 }
@@ -86,6 +86,7 @@ impl ContractMetadataCacheStatsSnapshot {
 }
 
 /// Bounded concurrent map of deserialized contract records.
+#[derive(Debug)]
 pub struct ContractMetadataCache {
     entries: DashMap<ContractMetadataKey, Arc<ContractState>>,
     stats: ContractMetadataCacheStats,
@@ -234,6 +235,13 @@ pub(crate) fn contract_metadata_cache() -> &'static ContractMetadataCache {
 /// not allocate the shared cache while invalidating it.
 pub(crate) fn initialized_contract_metadata_cache() -> Option<&'static ContractMetadataCache> {
     METADATA_CACHE.get()
+}
+
+/// Clears all entries from the process-wide contract metadata cache if initialized.
+pub fn invalidate_global_contract_metadata_cache() {
+    if let Some(cache) = initialized_contract_metadata_cache() {
+        cache.clear();
+    }
 }
 
 /// Returns a snapshot of the process-wide metadata cache telemetry.

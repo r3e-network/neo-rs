@@ -28,46 +28,74 @@ const PROBE_RATE_WINDOW_MS: u64 = 60_000;
 const PROBE_GLOBAL_RATE_LIMIT: usize = 6;
 const PROBE_TRANSACTION_COOLDOWN_MS: u64 = 60_000;
 
+/// Reason why a probe run produced an uncertain verdict instead of a verified result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeUncertainReason {
+    /// The submission or controller was cancelled before completion.
     Cancelled,
+    /// The controller shut down before the job could complete.
     ControllerClosed,
+    /// The worker replay or overall suite exceeded its timeout deadline.
     DeadlineExceeded,
+    /// Launching the restricted worker subprocess failed.
     SpawnFailed,
+    /// Reading from or writing to the worker subprocess pipes failed.
     ProcessIo,
+    /// The worker subprocess exited unsuccessfully.
     ProcessFailed,
+    /// The worker subprocess hit an out-of-memory condition.
     OutOfMemory,
+    /// Encoding a request frame or decoding a worker outcome frame failed.
     Protocol,
+    /// The local diagnostics identity or cryptographic binding did not match.
     BindingMismatch,
+    /// Two deterministic replay runs produced differing outcomes.
     ReplayMismatch,
+    /// The worker returned a non-succeeded probe outcome status.
     WorkerRejected,
+    /// The chain context became stale before execution started.
     ContextChanged,
+    /// Recording action state in the durable action store failed.
     ActionStore,
 }
 
+/// Final outcome produced by the probe controller for a submitted job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProbeVerdict {
+    /// Double replay succeeded and produced a validated probe result.
     Completed(ProbeResult),
+    /// Execution could not produce a trusted deterministic result.
     Uncertain(ProbeUncertainReason),
 }
 
+/// Result emitted for a completed or aborted probe submission.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeControllerResult {
+    /// Identifier of the probe operation.
     pub operation_id: OperationId,
+    /// Identifier of the specific probe run.
     pub run_id: RunId,
+    /// Final controller verdict for the run.
     pub verdict: ProbeVerdict,
 }
 
+/// Errors returned when submitting a probe request to [`ProbeController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeSubmitError {
+    /// The controller's bounded work queue is full.
     Full,
+    /// The controller has shut down or its admission lock was poisoned.
     Closed,
+    /// The request envelope failed pre-admission validation.
     Invalid,
+    /// The global admission rate limit was exceeded.
     GlobalRateLimited,
+    /// The same transaction is still within its per-transaction cooldown window.
     TransactionCooldown,
 }
 
+/// Handle to an admitted probe job that can be cancelled or awaited.
 #[derive(Debug)]
 pub struct ProbeSubmission {
     operation_id: OperationId,
@@ -77,10 +105,12 @@ pub struct ProbeSubmission {
 }
 
 impl ProbeSubmission {
+    /// Signals cancellation for this submitted probe job.
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
 
+    /// Awaits the controller verdict for this submission, returning an uncertain result if dropped or closed.
     pub async fn wait(mut self) -> ProbeControllerResult {
         let fallback = || ProbeControllerResult {
             operation_id: self.operation_id.clone(),
@@ -113,6 +143,7 @@ struct ControllerInner {
     completions: Mutex<Option<mpsc::Receiver<ProbeControllerResult>>>,
     shutdown: CancellationToken,
     admission: Mutex<ProbeAdmissionState>,
+    frame_limit_bytes: usize,
 }
 
 impl Drop for ControllerInner {
@@ -121,12 +152,14 @@ impl Drop for ControllerInner {
     }
 }
 
+/// Bounded, rate-limited controller that executes deterministic double-replay probes.
 #[derive(Debug, Clone)]
 pub struct ProbeController {
     inner: Arc<ControllerInner>,
 }
 
 impl ProbeController {
+    /// Validates containment capabilities and starts the background probe controller loop.
     pub fn start(
         config: ProbeControllerConfig,
         action_log: Arc<DurableActionStore>,
@@ -152,6 +185,7 @@ impl ProbeController {
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
         let (completion_sender, completion_receiver) = mpsc::channel(config.queue_capacity);
         let shutdown = CancellationToken::new();
+        let frame_limit_bytes = config.frame_limit_bytes;
         tokio::spawn(worker_loop(
             receiver,
             config,
@@ -167,15 +201,23 @@ impl ProbeController {
                 completions: Mutex::new(Some(completion_receiver)),
                 shutdown,
                 admission: Mutex::new(ProbeAdmissionState::default()),
+                frame_limit_bytes,
             }),
         })
     }
 
+    /// Validates, rate-limits, and enqueues a probe request frame without blocking.
     pub fn try_submit(
         &self,
         request: ProbeRequestFrame,
     ) -> Result<ProbeSubmission, ProbeSubmitError> {
-        validate_request_envelope(&request).map_err(|()| ProbeSubmitError::Invalid)?;
+        validate_request_envelope(&request, self.inner.frame_limit_bytes)
+            .map_err(|()| ProbeSubmitError::Invalid)?;
+        let permit = match self.inner.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => return Err(ProbeSubmitError::Full),
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(ProbeSubmitError::Closed),
+        };
         match self
             .inner
             .admission
@@ -200,16 +242,13 @@ impl ProbeController {
             cancellation: cancellation.clone(),
             result,
         };
-        match self.inner.sender.try_send(item) {
-            Ok(()) => Ok(ProbeSubmission {
-                operation_id,
-                run_id,
-                cancellation,
-                receiver: Some(receiver),
-            }),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(ProbeSubmitError::Full),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(ProbeSubmitError::Closed),
-        }
+        permit.send(item);
+        Ok(ProbeSubmission {
+            operation_id,
+            run_id,
+            cancellation,
+            receiver: Some(receiver),
+        })
     }
 
     /// Hands the bounded completion stream to exactly one runtime consumer.

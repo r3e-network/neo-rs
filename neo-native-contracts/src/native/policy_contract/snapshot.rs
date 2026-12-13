@@ -90,10 +90,21 @@ impl PolicyContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        Ok(
-            self.get_exec_fee_factor_snapshot(snapshot, settings, block_height)? as i64
-                * neo_smart_contract::application_engine::FEE_FACTOR,
-        )
+        let fee_factor = neo_smart_contract::application_engine::FEE_FACTOR;
+        let key = Self::exec_fee_factor_key();
+        match snapshot.try_get(&key) {
+            Some(item) => {
+                let value = BigInt::from_signed_bytes_le(&item.value_bytes())
+                    .to_u32()
+                    .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))?;
+                if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
+                    Ok(i64::from(value))
+                } else {
+                    Ok(i64::from(value) * fee_factor)
+                }
+            }
+            None => Ok(i64::from(Self::DEFAULT_EXEC_FEE_FACTOR) * fee_factor),
+        }
     }
 
     /// Reads the attribute fee for the given attribute type from the snapshot.
@@ -246,5 +257,31 @@ impl PolicyContract {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_storage::persistence::PersistenceDataCache;
+    use std::collections::HashMap;
+
+    #[test]
+    fn get_exec_fee_factor_with_decimals_preserves_post_faun_pico_values() {
+        let mut settings = ProtocolSettings::default_settings();
+        settings.hardforks = HashMap::from([(Hardfork::HfFaun, 10)]);
+        let policy = PolicyContract::new();
+
+        for (stored, expected) in [(5_000u32, 5_000i64), (15_000u32, 15_000i64)] {
+            let cache = PersistenceDataCache::new(false);
+            cache.add(
+                PolicyContract::exec_fee_factor_key(),
+                StorageItem::from_bytes(BigInt::from(stored).to_signed_bytes_le()),
+            );
+            let decimals = policy
+                .get_exec_fee_factor_with_decimals_snapshot(&cache, &settings, 10)
+                .expect("post-Faun exec fee factor with decimals");
+            assert_eq!(decimals, expected);
+        }
     }
 }

@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Adapter exposing a [`TeeWallet`](EnclaveWallet) through [`neo_wallets::Wallet`].
+#[derive(Debug)]
 pub struct TeeWalletAdapter {
     name: String,
     wallet_path: PathBuf,
@@ -22,6 +24,7 @@ pub struct TeeWalletAdapter {
 }
 
 impl TeeWalletAdapter {
+    /// Opens or initializes an enclave wallet bound to `runtime` and wraps it as a node wallet.
     pub fn from_runtime(
         runtime: Arc<TeeRuntime>,
         settings: Arc<ProtocolSettings>,
@@ -150,13 +153,13 @@ impl Wallet for TeeWalletAdapter {
             ));
         };
 
-        let account = self.create_account(key_pair.private_key())?;
-        if account.script_hash() != contract.script_hash() {
+        if key_pair.get_script_hash() != contract.script_hash() {
             return Err(WalletError::Other(
                 "Provided contract does not match imported private key".to_string(),
             ));
         }
-        Ok(account)
+
+        self.create_account(key_pair.private_key())
     }
 
     fn create_account_watch_only(
@@ -456,5 +459,28 @@ mod tests {
             )
             .expect("verify tx signature")
         );
+    }
+
+    #[test]
+    fn create_account_with_contract_rejects_mismatch_before_modifying_wallet() {
+        let temp = tempdir().expect("temp dir");
+        let runtime = Arc::new(
+            TeeRuntime::new(temp.path().join("tee-runtime"), "batched", 1000).expect("tee runtime"),
+        );
+        let settings = Arc::new(ProtocolSettings::default());
+        let wallet_path = temp.path().join("wallet");
+        let wallet = TeeWalletAdapter::from_runtime(runtime, settings, &wallet_path)
+            .expect("tee wallet adapter");
+
+        let before = wallet.get_accounts().len();
+        let key_pair = KeyPair::generate().expect("key pair");
+        let mismatch = Contract::create_with_hash(UInt160::from([0xAA; 20]), Vec::new());
+
+        assert!(
+            wallet
+                .create_account_with_contract(mismatch, Some(key_pair))
+                .is_err()
+        );
+        assert_eq!(wallet.get_accounts().len(), before);
     }
 }

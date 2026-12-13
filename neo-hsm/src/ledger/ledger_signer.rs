@@ -33,6 +33,16 @@ pub struct LedgerSigner {
     state: DeviceState,
 }
 
+impl std::fmt::Debug for LedgerSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LedgerSigner")
+            .field("device_info", &self.device_info)
+            .field("device_index", &self.device_index)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LedgerSigner {
     /// Creates a Ledger signer with an explicit device timeout.
     pub fn new_with_timeout(device_index: u32, timeout_ms: u64) -> HsmResult<Self> {
@@ -109,8 +119,10 @@ impl LedgerSigner {
         const TAG: u8 = 0x05;
         /// Payload capacity of the first frame (7-byte header + payload).
         const FIRST_FRAME_PAYLOAD: usize = 57;
-        /// Payload capacity of continuation frames (5-byte header).
-        const CONT_FRAME_PAYLOAD: usize = 64;
+        /// Payload capacity of continuation frames (64-byte HID payload minus 5-byte header).
+        const CONT_FRAME_PAYLOAD: usize = 59;
+        /// Maximum accepted APDU response payload size.
+        const MAX_APDU_RESPONSE_LEN: usize = 4096;
 
         if data.len() > u8::MAX as usize {
             return Err(HsmError::DeviceError(format!(
@@ -175,21 +187,25 @@ impl LedgerSigner {
             let read_len = device
                 .read_timeout(&mut buf, self.timeout_ms)
                 .map_err(|e| HsmError::DeviceError(format!("Read failed: {e}")))?;
+            if read_len == 0 {
+                return Err(HsmError::DeviceError(
+                    "Timed out reading Ledger HID response".to_string(),
+                ));
+            }
+            let raw_frame = &buf[..read_len.min(buf.len())];
 
             // Platform-dependent layouts: some hidapi backends deliver the
             // report-id slot, others start directly with the channel bytes.
-            let (header_start, read_len) = if buf[0] == CHANNEL[0] && buf[1] == CHANNEL[1] {
-                (0usize, read_len)
-            } else if buf[1] == CHANNEL[0] && buf[2] == CHANNEL[1] {
-                (1usize, read_len)
+            let header_start = if raw_frame.get(0..2) == Some(&CHANNEL[..]) {
+                0usize
+            } else if raw_frame.get(1..3) == Some(&CHANNEL[..]) {
+                1usize
             } else {
                 return Err(HsmError::DeviceError(
                     "Invalid response framing".to_string(),
                 ));
             };
-            let frame = buf
-                .get(header_start..read_len.min(buf.len()))
-                .ok_or_else(|| HsmError::DeviceError("Invalid response framing".to_string()))?;
+            let frame = &raw_frame[header_start..];
             if frame.len() < 5 || frame[2] != TAG {
                 return Err(HsmError::DeviceError(
                     "Invalid response framing".to_string(),
@@ -207,6 +223,11 @@ impl LedgerSigner {
                     return Err(HsmError::DeviceError("Invalid response length".to_string()));
                 }
                 let total = ((frame[5] as usize) << 8) | frame[6] as usize;
+                if total > MAX_APDU_RESPONSE_LEN {
+                    return Err(HsmError::DeviceError(format!(
+                        "Response payload length {total} exceeds maximum {MAX_APDU_RESPONSE_LEN}"
+                    )));
+                }
                 expected_len = Some(total);
                 7
             } else {
@@ -219,9 +240,16 @@ impl LedgerSigner {
                 if chunk.len() > remaining {
                     chunk = &chunk[..remaining];
                 }
+                if chunk.is_empty() && remaining > 0 {
+                    return Err(HsmError::DeviceError(
+                        "Empty Ledger HID continuation chunk".to_string(),
+                    ));
+                }
             }
             payload.extend_from_slice(chunk);
-            expected_sequence = expected_sequence.wrapping_add(1);
+            expected_sequence = expected_sequence.checked_add(1).ok_or_else(|| {
+                HsmError::DeviceError("Ledger response sequence overflow".to_string())
+            })?;
 
             if expected_len.is_none_or(|total| payload.len() >= total) {
                 break;
@@ -317,6 +345,12 @@ impl HsmSigner for LedgerSigner {
         Ok(())
     }
 
+    async fn verify_pin(&self, _pin: &str) -> HsmResult<()> {
+        Err(HsmError::LedgerError(
+            "Ledger PIN verification must be performed on the physical device".to_string(),
+        ))
+    }
+
     fn lock(&self) {
         self.state.lock();
     }
@@ -378,5 +412,37 @@ impl HsmSigner for LedgerSigner {
             Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ledger_verify_pin_fails_closed() {
+        let Ok(hid_api) = HidApi::new() else {
+            return;
+        };
+        let signer = LedgerSigner {
+            device_info: HsmDeviceInfo {
+                device_type: HsmDeviceType::Ledger,
+                manufacturer: "Ledger".to_string(),
+                model: "Nano".to_string(),
+                serial_number: None,
+                firmware_version: None,
+                is_connected: true,
+                requires_pin: true,
+            },
+            hid_api,
+            device_index: 0,
+            timeout_ms: 1_000,
+            state: DeviceState::new(),
+        };
+        let err = signer
+            .verify_pin("1234")
+            .await
+            .expect_err("Ledger verify_pin must fail closed");
+        assert!(matches!(err, HsmError::LedgerError(_)));
     }
 }

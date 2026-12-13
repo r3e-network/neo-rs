@@ -1,5 +1,5 @@
 use super::super::helpers::{
-    base64_from_base58, header_str, json_string, json_u64_string, push_json_field,
+    base64_from_base58, finish_json, header_str, json_string, json_u64_string, push_json_field,
 };
 use super::attributes::{build_neofs_attribute_json, build_neofs_attribute_list};
 
@@ -18,11 +18,7 @@ pub(crate) fn build_neofs_header_payload(headers: &reqwest::header::HeaderMap) -
         push_json_field(&mut payload, &mut first, "header", &header_payload);
     }
 
-    if first {
-        payload.push('}');
-    } else {
-        payload.push_str(" }");
-    }
+    finish_json(&mut payload, first);
     payload
 }
 
@@ -46,6 +42,7 @@ fn build_neofs_header_proto(headers: &reqwest::header::HeaderMap) -> Option<Stri
 
     if let Some(length) =
         header_str(headers, "Content-Length").and_then(|value| value.parse::<u64>().ok())
+        && length != 0
     {
         push_json_field(
             &mut header,
@@ -60,10 +57,6 @@ fn build_neofs_header_proto(headers: &reqwest::header::HeaderMap) -> Option<Stri
         push_json_field(&mut header, &mut first, "attributes", &attrs_json);
     }
 
-    if first {
-        header.push('}');
-    } else {
-        header.push_str(" }");
-    }
+    finish_json(&mut header, first);
     Some(header)
 }

@@ -5,21 +5,26 @@
 //! Represents the manifest of a smart contract which declares the features
 //! and permissions it will use when deployed.
 
+mod json;
+#[cfg(test)]
+mod tests;
+mod validation;
+
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
 use crate::manifest::{
     ContractAbi, ContractGroup, ContractPermission, ContractPermissionDescriptor, WildCardContainer,
 };
+use json::parse_extra_bytes;
 use neo_codec::serializable::helper::{get_var_size, get_var_size_str};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
-use neo_primitives::UInt160;
 use neo_primitives::constants::{MAX_SCRIPT_LENGTH, MAX_SCRIPT_SIZE};
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{self, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// Maximum length of a contract manifest in bytes.
@@ -151,9 +156,9 @@ impl ContractManifest {
         }
 
         match &self.trusts {
-            WildCardContainer::Wildcard => size += get_var_size(0),
+            WildCardContainer::Wildcard => size += 1,
             WildCardContainer::List(trusts) => {
-                size += get_var_size(trusts.len() as u64);
+                size += 1 + get_var_size(trusts.len() as u64);
                 for trust in trusts {
                     let trust_json = serde_json::to_string(trust).unwrap_or_default();
                     size += get_var_size_str(&trust_json);
@@ -169,152 +174,6 @@ impl ContractManifest {
         size += get_var_size_str(&extra_json);
 
         size
-    }
-
-    /// Converts the manifest to JSON.
-    pub fn to_json(&self) -> Result<Value> {
-        serde_json::to_value(self).map_err(|e| Error::serialization(e.to_string()))
-    }
-
-    /// Creates a manifest from a JSON string.
-    pub fn from_json_str(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|e| Error::serialization(e.to_string()))
-    }
-
-    /// Alias to maintain backwards compatibility with older code paths.
-    pub fn from_json(json: &str) -> Result<Self> {
-        Self::from_json_str(json)
-    }
-
-    /// Parses a contract manifest from JSON.
-    /// This is an alias for `from_json_str` to match C# `ContractManifest.Parse` exactly.
-    pub fn parse(json: &str) -> Result<Self> {
-        Self::from_json_str(json)
-    }
-
-    /// Validates the manifest.
-    pub fn validate(&self) -> Result<()> {
-        self.validate_impl()
-    }
-
-    /// Validates the manifest with the permission-descriptor duplicate rule
-    /// used before `HF_Huyao`.
-    ///
-    /// C# v3.11.2 parses deploy/update manifests with
-    /// `LegacyContractPermissionDescriptorComparer` until `HF_Huyao` is
-    /// active. Its `Equals` treats any two descriptors with the same
-    /// wildcard-ness as equal, but C# only calls it for entries whose
-    /// `GetHashCode` already matches (the duplicates are collected with
-    /// `ToDictionary`). Two wildcards share one hash code, while two
-    /// different concrete descriptors only meet through a 32-bit hash
-    /// collision, so before `HF_Huyao` the duplicate rule is value equality
-    /// as well. Comparing every pair with the wildcard test rejects every
-    /// manifest that lists two concrete contracts, including mainnet's first
-    /// deployment (tx `0x931d69ae...198fbc`), and makes the node state
-    /// diverge from the chain. The deploy rule is consensus-visible.
-    pub fn validate_with_legacy_permission_descriptors(&self) -> Result<()> {
-        self.validate_impl()
-    }
-
-    fn validate_impl(&self) -> Result<()> {
-        // Validate name
-        if self.name.is_empty() {
-            return Err(Error::invalid_data("Contract name cannot be empty"));
-        }
-
-        if !self.features.is_empty() {
-            return Err(Error::invalid_data("Features field must be empty"));
-        }
-
-        let mut seen_standards = HashSet::new();
-        for standard in &self.supported_standards {
-            if standard.is_empty() {
-                return Err(Error::invalid_data(
-                    "Supported standards cannot include empty strings",
-                ));
-            }
-            if !seen_standards.insert(standard) {
-                return Err(Error::invalid_data("Supported standards must be unique"));
-            }
-        }
-
-        // Validate manifest size
-        if self.size() > MAX_MANIFEST_LENGTH {
-            return Err(Error::invalid_data(
-                "Manifest exceeds maximum allowed length",
-            ));
-        }
-
-        // Validate groups
-        let mut group_keys = Vec::new();
-        for group in &self.groups {
-            group.validate()?;
-            if group_keys.iter().any(|key| key == &group.pub_key) {
-                return Err(Error::invalid_data(
-                    "Duplicate group public key in manifest",
-                ));
-            }
-            group_keys.push(group.pub_key.clone());
-        }
-
-        // Validate permissions. Neo N3 allows empty permissions arrays, which
-        // means the contract is not allowed to call any external methods.
-        let mut permission_contracts = Vec::new();
-        for permission in &self.permissions {
-            permission.validate()?;
-            if permission_contracts
-                .iter()
-                .any(|contract| contract == &permission.contract)
-            {
-                return Err(Error::invalid_data(
-                    "Duplicate permission contract in manifest",
-                ));
-            }
-            permission_contracts.push(permission.contract.clone());
-        }
-
-        if let WildCardContainer::List(trusts) = &self.trusts {
-            let mut seen_trusts = Vec::new();
-            for trust in trusts {
-                if seen_trusts.iter().any(|existing| existing == trust) {
-                    return Err(Error::invalid_data("Duplicate trust entry in manifest"));
-                }
-                seen_trusts.push(trust.clone());
-                if let ContractPermissionDescriptor::Group(pub_key) = trust
-                    && !pub_key.is_valid()
-                {
-                    return Err(Error::invalid_data("Invalid group public key in trusts"));
-                }
-            }
-        }
-
-        // Validate ABI
-        self.abi.validate().map_err(Error::invalid_data)?;
-
-        Ok(())
-    }
-
-    /// Checks if the contract can call another contract.
-    pub fn can_call(
-        &self,
-        target_manifest: &ContractManifest,
-        target_hash: &UInt160,
-        target_method: &str,
-    ) -> bool {
-        match &self.trusts {
-            WildCardContainer::Wildcard => return true,
-            WildCardContainer::List(trusts) => {
-                if trusts.iter().any(|descriptor| {
-                    descriptor.matches_contract(target_hash, &target_manifest.groups)
-                }) {
-                    return true;
-                }
-            }
-        }
-
-        self.permissions
-            .iter()
-            .any(|permission| permission.is_allowed(target_manifest, target_hash, target_method))
     }
 
     /// Gets a method from the ABI by name.
@@ -360,8 +219,9 @@ impl ContractManifest {
         }
 
         match &self.trusts {
-            WildCardContainer::Wildcard => writer.write_var_int(0)?,
+            WildCardContainer::Wildcard => writer.write_bool(true)?,
             WildCardContainer::List(trusts) => {
+                writer.write_bool(false)?;
                 writer.write_var_int(trusts.len() as u64)?;
                 for trust in trusts {
                     let trust_json = serde_json::to_string(trust).map_err(map_json_error)?;
@@ -419,10 +279,11 @@ impl ContractManifest {
         }
 
         // Deserialize trusts
-        let trusts_count = reader.read_var_int(256)? as usize;
-        let trusts = if trusts_count == 0 {
+        let is_wildcard = reader.read_bool()?;
+        let trusts = if is_wildcard {
             WildCardContainer::create_wildcard()
         } else {
+            let trusts_count = reader.read_var_int(256)? as usize;
             let mut entries = Vec::with_capacity(trusts_count);
             for _ in 0..trusts_count {
                 let trust_json = reader.read_var_string(MAX_SCRIPT_SIZE)?;
@@ -689,236 +550,5 @@ impl Default for ContractManifest {
             trusts: WildCardContainer::Wildcard,
             extra: None,
         }
-    }
-}
-
-fn parse_extra_bytes(bytes: &[u8]) -> Option<Value> {
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let text = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("ContractManifest extra must be UTF-8: {e}");
-            return None;
-        }
-    };
-
-    if text == "null" {
-        None
-    } else {
-        match serde_json::from_str(text) {
-            Ok(value) => Some(value),
-            Err(e) => {
-                tracing::error!("Invalid JSON in manifest extra: {e}");
-                None
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod manifest_permission_duplicate_tests {
-    use super::*;
-    use crate::ContractMethodDescriptor;
-    use neo_primitives::ContractParameterType;
-
-    fn hash(seed: u8) -> UInt160 {
-        UInt160::from_bytes(&[seed; 20]).expect("hash")
-    }
-
-    fn for_contract(seed: u8, method: &str) -> ContractPermission {
-        ContractPermission::for_contract(
-            hash(seed),
-            WildCardContainer::create(vec![method.to_string()]),
-        )
-    }
-
-    fn trusted(seed: u8) -> ContractPermissionDescriptor {
-        ContractPermissionDescriptor::create_hash(hash(seed))
-    }
-
-    fn sample(name: &str) -> ContractManifest {
-        let mut manifest = ContractManifest::new(name.to_string());
-        manifest.abi.methods = vec![
-            ContractMethodDescriptor::new(
-                "get".to_string(),
-                Vec::new(),
-                ContractParameterType::Void,
-                0,
-                false,
-            )
-            .expect("method descriptor"),
-        ];
-        manifest
-    }
-
-    fn both_modes() -> [fn(&ContractManifest) -> Result<()>; 2] {
-        [
-            ContractManifest::validate,
-            ContractManifest::validate_with_legacy_permission_descriptors,
-        ]
-    }
-
-    /// Mainnet's first contract deployment (tx 0x931d69ae...198fbc) lists
-    /// several concrete contracts. Rejecting it made the node state diverge
-    /// from the chain and broke the fast sync at block 238,720.
-    #[test]
-    fn several_concrete_contracts_are_not_duplicates() {
-        let mut manifest = sample("CommitteeInfoContract");
-        manifest.permissions = (1..=4u8).map(|seed| for_contract(seed, "update")).collect();
-        manifest.trusts = WildCardContainer::create(vec![trusted(5), trusted(6)]);
-
-        for validate in both_modes() {
-            validate(&manifest).expect("distinct contracts and trusts are not duplicates");
-        }
-    }
-
-    #[test]
-    fn repeated_descriptor_is_rejected_in_both_modes() {
-        let repeated_permission = [for_contract(1, "update"), for_contract(1, "update")];
-        let wildcard = ContractPermission::default_wildcard();
-
-        for validate in both_modes() {
-            let mut manifest = sample("sample");
-            manifest.permissions = repeated_permission.to_vec();
-            assert!(validate(&manifest).is_err(), "repeated contract");
-
-            manifest.permissions = vec![wildcard.clone(), wildcard.clone()];
-            assert!(validate(&manifest).is_err(), "repeated wildcard");
-
-            manifest.trusts = WildCardContainer::create(vec![trusted(1), trusted(1)]);
-            assert!(validate(&manifest).is_err(), "repeated trust");
-
-            manifest.permissions = vec![wildcard.clone(), for_contract(1, "update")];
-            manifest.trusts =
-                WildCardContainer::create(vec![ContractPermissionDescriptor::Wildcard, trusted(1)]);
-            validate(&manifest).expect("wildcard and concrete descriptor differ");
-        }
-    }
-}
-
-#[cfg(test)]
-mod manifest_extra_escape_tests {
-    use super::*;
-    use neo_vm::Interoperable;
-    use neo_vm::StackValue;
-
-    /// Bug #10 regression — manifest `extra` JSON must use C# JavaScriptEncoder.Default
-    /// escape semantics. serde_json's minimal RFC-8259 escape set produces wrong bytes
-    /// for `&`, `<`, `>`, `'`, `+`, `` ` ``, and all non-ASCII. Block 1,208,916 deploy
-    /// of "Three Orange Hearts" NEP-11 had `&` in the description; serde_json kept it
-    /// literal, C# escaped it to `&`, state roots diverged from that block onward.
-    #[test]
-    fn extra_with_ampersand_uses_csharp_escape() {
-        let m = ContractManifest {
-            extra: Some(serde_json::json!({
-                "description": "NEO, GAS, & FLM on Neo N3"
-            })),
-            ..Default::default()
-        };
-        let stack = m.to_stack_item().expect("to_stack_item");
-        let StackItem::Struct(s) = stack else {
-            panic!("expected Struct")
-        };
-        let items = s.items();
-        // extra is the last (8th) field per to_stack_item layout.
-        let extra_item = &items[7];
-        let extra_bytes = extra_item.as_bytes().expect("extra bytes");
-        let extra_str = std::str::from_utf8(&extra_bytes).expect("utf-8");
-        // Output must contain the escape sequence (6 ASCII chars: \, u, 0, 0, 2, 6)
-        // and must NOT contain a literal `&`.
-        assert!(
-            extra_str.contains("\\u0026"),
-            "expected `&` to be escaped as `\\u0026`, got: {extra_str}"
-        );
-        assert!(
-            !extra_str.contains('&'),
-            "raw `&` must NOT appear in C#-compatible output, got: {extra_str}"
-        );
-    }
-
-    #[test]
-    fn contract_manifest_projects_to_stack_value() {
-        let mut manifest = ContractManifest::new("sample".to_string());
-        manifest.supported_standards = vec!["NEP-17".to_string()];
-        manifest.features.insert(
-            "feature".to_string(),
-            serde_json::json!({
-                "description": "GAS & NEO"
-            }),
-        );
-        manifest.extra = Some(serde_json::json!({
-            "description": "NEO, GAS, & FLM on Neo N3"
-        }));
-
-        let value = manifest.to_stack_value();
-        let StackValue::Struct(items) = value else {
-            panic!("expected manifest Struct")
-        };
-
-        assert_eq!(items[0], StackValue::ByteString(b"sample".to_vec()));
-        assert_eq!(items[1], StackValue::Array(Vec::new()));
-        let StackValue::Map(features) = &items[2] else {
-            panic!("expected features map")
-        };
-        assert_eq!(features.len(), 1);
-        assert_eq!(features[0].0, StackValue::ByteString(b"feature".to_vec()));
-        let StackValue::ByteString(feature_bytes) = &features[0].1 else {
-            panic!("expected feature ByteString")
-        };
-        let feature = std::str::from_utf8(feature_bytes).expect("feature utf8");
-        assert!(
-            feature.contains("\\u0026"),
-            "feature values should use C# JSON escapes"
-        );
-        assert_eq!(
-            items[3],
-            StackValue::Array(vec![StackValue::ByteString(b"NEP-17".to_vec())])
-        );
-        assert_eq!(items[4], manifest.abi.to_stack_value());
-        assert_eq!(
-            items[5],
-            StackValue::Array(vec![manifest.permissions[0].to_stack_value()])
-        );
-        assert_eq!(items[6], StackValue::Null);
-        let StackValue::ByteString(extra_bytes) = &items[7] else {
-            panic!("expected extra ByteString")
-        };
-        let extra = std::str::from_utf8(extra_bytes).expect("extra utf8");
-        assert!(
-            extra.contains("\\u0026"),
-            "extra should use C# JSON escapes"
-        );
-    }
-
-    #[test]
-    fn contract_manifest_reads_stack_value() {
-        let mut source = ContractManifest::new("sample".to_string());
-        source.supported_standards = vec!["NEP-17".to_string()];
-        source.extra = Some(serde_json::json!({"description": "ok"}));
-
-        let mut decoded = ContractManifest::default();
-        decoded
-            .from_stack_value(source.to_stack_value())
-            .expect("manifest from stack value");
-
-        assert_eq!(decoded.name, source.name);
-        assert_eq!(decoded.supported_standards, source.supported_standards);
-        assert_eq!(decoded.abi, source.abi);
-        assert_eq!(decoded.permissions, source.permissions);
-        assert_eq!(decoded.trusts, source.trusts);
-        assert_eq!(decoded.extra, source.extra);
-    }
-
-    #[test]
-    fn contract_manifest_stack_item_projection_matches_stack_value_projection() {
-        let mut manifest = ContractManifest::new("sample".to_string());
-        manifest.supported_standards = vec!["NEP-17".to_string()];
-
-        let expected = StackItem::try_from(manifest.to_stack_value()).unwrap();
-
-        assert_eq!(manifest.to_stack_item().unwrap(), expected);
     }
 }

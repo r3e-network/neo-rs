@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub type SubscriptionId = u64;
 
 /// Allocates WebSocket subscription identifiers.
+#[derive(Debug)]
 pub struct SubscriptionManager {
     /// Next subscription ID to assign
     next_id: AtomicU64,

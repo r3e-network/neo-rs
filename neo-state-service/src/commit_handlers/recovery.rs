@@ -2,7 +2,7 @@ use super::*;
 impl StateServiceCommitHandlers {
     /// Returns the root hash of the most recently persisted state trie.
     pub fn current_root_hash(&self) -> Option<UInt256> {
-        *self.current_root.lock().unwrap()
+        *self.current_root.lock()
     }
 
     /// Returns the persisted state-root record for `index`, if any.
@@ -21,7 +21,7 @@ impl StateServiceCommitHandlers {
     /// trie nodes persisted by earlier runs live in the store. Recovery adopts
     /// **only the locally committed root**:
     ///
-    /// 1. the durable local cursor ([`PREFIX_LOCAL_ROOT_INDEX`]) names the last
+    /// 1. the durable local cursor (`PREFIX_LOCAL_ROOT_INDEX`) names the last
     ///    height whose block this node actually committed, so an unsigned root
     ///    that arrived from the network for a block that does not exist locally
     ///    can never be adopted (S-1);
@@ -59,11 +59,11 @@ impl StateServiceCommitHandlers {
 
         self.ensure_root_node_is_durable(&root.root_hash, index)?;
 
-        *self.current_root.lock().unwrap() = Some(root.root_hash);
+        *self.current_root.lock() = Some(root.root_hash);
         // Recovery deliberately starts from a HashNode. Only a root whose nodes
         // are known durable may become a warm baseline.
-        *self.current_root_node.lock().unwrap() = None;
-        *self.pending_root_node.lock().unwrap() = None;
+        *self.current_root_node.lock() = None;
+        *self.pending_root_node.lock() = None;
         debug!(
             target: "neo::state_service",
             index,
@@ -167,9 +167,9 @@ impl StateServiceCommitHandlers {
 
         // Discard every representation of the speculative block. The committed
         // hash and warm root remain untouched and still describe durable state.
-        *self.pending_state_root.lock().unwrap() = None;
-        *self.pending_root_node.lock().unwrap() = None;
-        *self.pending_changes.lock().unwrap() = None;
+        *self.pending_state_root.lock() = None;
+        *self.pending_root_node.lock() = None;
+        *self.pending_changes.lock() = None;
 
         Ok(())
     }
@@ -184,10 +184,10 @@ impl StateServiceCommitHandlers {
         index: u32,
     ) -> Result<Option<StateRoot>, StateServiceError> {
         let state_root = {
-            let mut pending = self.pending_state_root.lock().unwrap();
+            let mut pending = self.pending_state_root.lock();
             pending.take()
         };
-        let root_node = self.pending_root_node.lock().unwrap().take();
+        let root_node = self.pending_root_node.lock().take();
 
         let Some(state_root) = state_root else {
             return Ok(None);
@@ -203,8 +203,26 @@ impl StateServiceCommitHandlers {
             return Ok(None);
         }
 
-        *self.current_root.lock().unwrap() = Some(state_root.root_hash);
-        *self.current_root_node.lock().unwrap() = root_node;
+        let active_cache = self.active_node_cache();
+        let root_node = root_node.map(|mut node| {
+            // Keep warm-root memory bounded on long syncs by periodically collapsing
+            // deep cold subtrees into HashNodes while seeding GlobalNodeCache so
+            // subsequent blocks still serve lower subtrees from RAM without disk reads.
+            if index & 63 == 0
+                && node.exceeds_resolved_nodes(super::trie_stores::STATE_ROOT_NODE_CACHE_CAPACITY)
+            {
+                if let Some(ref cache) = active_cache {
+                    node.dehydrate_beyond_depth_with_visitor(4, &mut |hash, collapsed| {
+                        cache.put(hash, Arc::new(collapsed.to_cached_node(hash)));
+                    });
+                } else {
+                    node.dehydrate_beyond_depth(4);
+                }
+            }
+            node
+        });
+        *self.current_root.lock() = Some(state_root.root_hash);
+        *self.current_root_node.lock() = root_node;
 
         debug!(
             target: "neo::state_service",
@@ -233,7 +251,6 @@ impl StateServiceCommitHandlers {
         let state_root = self
             .pending_state_root
             .lock()
-            .unwrap()
             .as_ref()
             .cloned()
             .ok_or_else(|| StateServiceError::new("missing pending local state root"))?;

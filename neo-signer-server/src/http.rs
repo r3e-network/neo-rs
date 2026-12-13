@@ -57,6 +57,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 type Reply = Full<Bytes>;
 
 /// Handle to a running signer server.
+#[derive(Debug)]
 pub struct SignerServerHandle {
     local_addr: SocketAddr,
     service: Arc<SignerService>,

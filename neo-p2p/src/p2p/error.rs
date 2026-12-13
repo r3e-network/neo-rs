@@ -203,6 +203,9 @@ impl From<neo_primitives::NetworkError> for P2PError {
                 operation: "network operation".to_string(),
             },
             neo_primitives::NetworkError::Other(msg) => Self::Other { message: msg },
+            _ => Self::Other {
+                message: "unknown network error".to_string(),
+            },
         }
     }
 }

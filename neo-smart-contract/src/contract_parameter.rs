@@ -4,7 +4,7 @@
 
 use neo_cryptography::Base64;
 use neo_cryptography::{ECCurve, ECPoint, Hex};
-use neo_primitives::{UInt160, UInt256};
+use neo_primitives::{ContractParameterType, UInt160, UInt256};
 use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
@@ -38,6 +38,8 @@ pub enum ContractParameterValue {
     Array(Vec<ContractParameter>),
     /// Map of key-value parameter pairs
     Map(Vec<(ContractParameter, ContractParameter)>),
+    /// Typed null parameter (a non-Any/Void/InteropInterface type whose JSON `"value"` is absent or null)
+    Null(ContractParameterType),
     /// Void/null type
     Void,
     /// Interop interface (cannot be serialized, only used internally)
@@ -107,17 +109,58 @@ impl ContractParameter {
         let type_str = json["type"]
             .as_str()
             .ok_or_else(|| "Missing 'type' field".to_string())?;
+        let param_type = match type_str {
+            "Any" => ContractParameterType::Any,
+            "Boolean" => ContractParameterType::Boolean,
+            "Integer" => ContractParameterType::Integer,
+            "ByteArray" => ContractParameterType::ByteArray,
+            "String" => ContractParameterType::String,
+            "Hash160" => ContractParameterType::Hash160,
+            "Hash256" => ContractParameterType::Hash256,
+            "PublicKey" => ContractParameterType::PublicKey,
+            "Signature" => ContractParameterType::Signature,
+            "Array" => ContractParameterType::Array,
+            "Map" => ContractParameterType::Map,
+            "InteropInterface" => ContractParameterType::InteropInterface,
+            "Void" => ContractParameterType::Void,
+            _ => return Err(format!("Unknown contract parameter type: {type_str}")),
+        };
 
         let value_json = &json["value"];
 
-        let value = match type_str {
-            "Boolean" => {
+        match param_type {
+            ContractParameterType::Any => {
+                if !value_json.is_null() {
+                    return Err("Type 'Any' cannot have a non-null value".to_string());
+                }
+                return Ok(Self::new(ContractParameterValue::Any));
+            }
+            ContractParameterType::Void => {
+                if !value_json.is_null() {
+                    return Err("Type 'Void' cannot have a non-null value".to_string());
+                }
+                return Ok(Self::new(ContractParameterValue::Void));
+            }
+            ContractParameterType::InteropInterface => {
+                if !value_json.is_null() {
+                    return Err("Type 'InteropInterface' cannot have a non-null value".to_string());
+                }
+                return Ok(Self::new(ContractParameterValue::InteropInterface));
+            }
+            other if value_json.is_null() => {
+                return Ok(Self::new(ContractParameterValue::Null(other)));
+            }
+            _ => {}
+        }
+
+        let value = match param_type {
+            ContractParameterType::Boolean => {
                 let v = value_json
                     .as_bool()
                     .ok_or_else(|| "Invalid boolean value".to_string())?;
                 ContractParameterValue::Boolean(v)
             }
-            "Integer" => {
+            ContractParameterType::Integer => {
                 // C#: BigInteger.Parse(value.AsString()) - a decimal string or a
                 // JSON number, of any magnitude.
                 let text = match value_json {
@@ -129,11 +172,11 @@ impl ContractParameter {
                     .ok_or_else(|| format!("Invalid integer value: {text}"))?;
                 ContractParameterValue::Integer(v)
             }
-            "ByteArray" => {
+            ContractParameterType::ByteArray => {
                 let bytes = decode_base64_value(value_json, "byte array")?;
                 ContractParameterValue::ByteArray(bytes)
             }
-            "String" => {
+            ContractParameterType::String => {
                 let v = value_json
                     .as_str()
                     .ok_or_else(|| "Invalid string value".to_string())?
@@ -142,7 +185,7 @@ impl ContractParameter {
             }
             // The JSON text is the big-endian display form; `parse` reverses it
             // into the little-endian bytes the contract receives.
-            "Hash160" => {
+            ContractParameterType::Hash160 => {
                 let hash = value_json
                     .as_str()
                     .and_then(|text| UInt160::parse(text).ok())
@@ -151,7 +194,7 @@ impl ContractParameter {
                     })?;
                 ContractParameterValue::Hash160(hash)
             }
-            "Hash256" => {
+            ContractParameterType::Hash256 => {
                 let hash = value_json
                     .as_str()
                     .and_then(|text| UInt256::parse(text).ok())
@@ -162,7 +205,7 @@ impl ContractParameter {
             }
             // C#: ECPoint.Parse(value, Secp256r1) reads a compressed or an
             // uncompressed point; the contract receives its compressed form.
-            "PublicKey" => {
+            ContractParameterType::PublicKey => {
                 let hex_str = value_json
                     .as_str()
                     .ok_or_else(|| "Invalid PublicKey, expected hex string".to_string())?;
@@ -182,18 +225,18 @@ impl ContractParameter {
                     .map_err(|error| format!("Invalid PublicKey: {error}"))?;
                 ContractParameterValue::PublicKey(point.to_bytes())
             }
-            "Signature" => {
+            ContractParameterType::Signature => {
                 let bytes = decode_base64_value(value_json, "signature")?;
                 ContractParameterValue::Signature(bytes)
             }
-            "Array" => {
+            ContractParameterType::Array => {
                 let arr = value_json
                     .as_array()
                     .ok_or_else(|| "Invalid Array, expected JSON array".to_string())?;
                 let params: Result<Vec<_>, _> = arr.iter().map(Self::from_json).collect();
                 ContractParameterValue::Array(params?)
             }
-            "Map" => {
+            ContractParameterType::Map => {
                 let arr = value_json.as_array().ok_or_else(|| {
                     "Invalid Map, expected JSON array of {key, value} entries".to_string()
                 })?;
@@ -207,10 +250,9 @@ impl ContractParameter {
                     .collect();
                 ContractParameterValue::Map(pairs?)
             }
-            "Void" => ContractParameterValue::Void,
-            "Any" => ContractParameterValue::Any,
-            "InteropInterface" => ContractParameterValue::InteropInterface,
-            _ => return Err(format!("Unknown contract parameter type: {type_str}")),
+            ContractParameterType::Void
+            | ContractParameterType::Any
+            | ContractParameterType::InteropInterface => unreachable!("handled above"),
         };
 
         Ok(Self::new(value))
@@ -261,6 +303,9 @@ impl ContractParameter {
                     .iter()
                     .map(|(k, val)| serde_json::json!({"key": k.to_json(), "value": val.to_json()}))
                     .collect::<Vec<_>>()
+            }),
+            ContractParameterValue::Null(param_type) => serde_json::json!({
+                "type": param_type.as_str()
             }),
             ContractParameterValue::Void => serde_json::json!({
                 "type": "Void"
@@ -542,5 +587,48 @@ mod tests {
             serde_json::to_value(ContractParameter::void()).unwrap(),
             serde_json::json!({"type": "Void"})
         );
+    }
+
+    #[test]
+    fn nullable_typed_params_and_strict_non_valued_types() {
+        for type_name in [
+            "Boolean",
+            "Integer",
+            "ByteArray",
+            "String",
+            "Hash160",
+            "Hash256",
+            "PublicKey",
+            "Signature",
+            "Array",
+            "Map",
+        ] {
+            let omitted = serde_json::json!({"type": type_name});
+            let explicit_null = serde_json::json!({"type": type_name, "value": null});
+            let p1 = ContractParameter::from_json(&omitted)
+                .expect("omitted value must parse as typed null");
+            let p2 = ContractParameter::from_json(&explicit_null)
+                .expect("null value must parse as typed null");
+            assert_eq!(p1, p2);
+            assert!(matches!(p1.value, ContractParameterValue::Null(_)));
+            assert_eq!(p1.to_json(), omitted);
+        }
+
+        for empty_type in ["Any", "Void", "InteropInterface"] {
+            assert!(ContractParameter::from_json(&serde_json::json!({"type": empty_type})).is_ok());
+            assert!(
+                ContractParameter::from_json(
+                    &serde_json::json!({"type": empty_type, "value": null})
+                )
+                .is_ok()
+            );
+            assert!(
+                ContractParameter::from_json(
+                    &serde_json::json!({"type": empty_type, "value": "unexpected"})
+                )
+                .is_err(),
+                "{empty_type} with non-null value must fail"
+            );
+        }
     }
 }

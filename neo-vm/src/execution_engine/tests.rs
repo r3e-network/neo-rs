@@ -368,4 +368,548 @@ mod execution_engine_tests {
         assert_eq!(engine.state(), VMState::FAULT);
         assert_eq!(engine.uncaught_exception(), Some(&exception));
     }
+
+    #[test]
+    fn eager_dispatch_loop_matches_lazy_and_step_execution_across_calls() {
+        // Main script: PUSH2, CALL(+4 -> 6), ADD, (implicit RET at end)
+        // Target offset 6: PUSH3, PUSH4, MUL, RET
+        let script_bytes = vec![
+            OpCode::PUSH2.byte(),
+            OpCode::CALL.byte(),
+            4,
+            OpCode::ADD.byte(),
+            OpCode::RET.byte(),
+            OpCode::NOP.byte(),
+            OpCode::PUSH3.byte(),
+            OpCode::PUSH4.byte(),
+            OpCode::MUL.byte(),
+            // Deliberately omit explicit RET at end to also exercise implicit RET.
+        ];
+
+        let mut eager_engine = ExecutionEngine::new(None);
+        eager_engine
+            .load_script(Script::new(script_bytes.clone(), false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(eager_engine.execute(), VMState::HALT);
+
+        let mut lazy_engine = ExecutionEngine::new(None);
+        lazy_engine
+            .load_script(Script::new_relaxed(script_bytes.clone()), -1, 0)
+            .unwrap();
+        assert_eq!(lazy_engine.execute(), VMState::HALT);
+
+        let mut step_engine = ExecutionEngine::new(None);
+        step_engine
+            .load_script(Script::new(script_bytes, false).unwrap(), -1, 0)
+            .unwrap();
+        while step_engine.state() != VMState::HALT && step_engine.state() != VMState::FAULT {
+            if let Err(err) = step_engine.execute_next() {
+                step_engine.on_fault(err);
+            }
+        }
+
+        let eager_top = eager_engine
+            .result_stack()
+            .peek(0)
+            .unwrap()
+            .as_integer()
+            .unwrap();
+        let lazy_top = lazy_engine
+            .result_stack()
+            .peek(0)
+            .unwrap()
+            .as_integer()
+            .unwrap();
+        let step_top = step_engine
+            .result_stack()
+            .peek(0)
+            .unwrap()
+            .as_integer()
+            .unwrap();
+        assert_eq!(eager_top, 14.into());
+        assert_eq!(eager_top, lazy_top);
+        assert_eq!(eager_top, step_top);
+        assert_eq!(
+            eager_engine.instructions_executed,
+            step_engine.instructions_executed
+        );
+
+        // Also exercise implicit RET when control reaches the end of the script without RET.
+        let implicit_script = vec![
+            OpCode::PUSH2.byte(),
+            OpCode::PUSH3.byte(),
+            OpCode::ADD.byte(),
+        ];
+        let mut implicit_eager = ExecutionEngine::new(None);
+        implicit_eager
+            .load_script(Script::new(implicit_script.clone(), false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(implicit_eager.execute(), VMState::HALT);
+        assert_eq!(
+            implicit_eager
+                .result_stack()
+                .peek(0)
+                .unwrap()
+                .as_integer()
+                .unwrap(),
+            5.into()
+        );
+    }
+
+    #[test]
+    fn needs_post_execute_false_skips_host_hook_while_refresh_re_enables_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingHost {
+            needs_post: Arc<AtomicBool>,
+            pre_calls: usize,
+            post_calls: Arc<AtomicUsize>,
+        }
+
+        impl InteropHost for CountingHost {
+            fn invoke_syscall(
+                &mut self,
+                _engine: &mut ExecutionEngine,
+                _hash: u32,
+            ) -> VmResult<()> {
+                Ok(())
+            }
+
+            fn pre_execute_instruction(
+                &mut self,
+                _engine: &mut ExecutionEngine,
+                _instruction: &crate::Instruction,
+            ) -> VmResult<()> {
+                self.pre_calls += 1;
+                Ok(())
+            }
+
+            fn needs_post_execute(&self) -> bool {
+                self.needs_post.load(Ordering::Relaxed)
+            }
+
+            fn post_execute_instruction(
+                &mut self,
+                _engine: &mut ExecutionEngine,
+                _instruction: Option<&crate::Instruction>,
+                _run_stats: &crate::run_stats::RunStats,
+            ) -> VmResult<()> {
+                self.post_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let needs_post = Arc::new(AtomicBool::new(false));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let mut host = CountingHost {
+            needs_post: Arc::clone(&needs_post),
+            pre_calls: 0,
+            post_calls: Arc::clone(&post_calls),
+        };
+        let host_ptr: *mut dyn InteropHost = &mut host;
+
+        let script_bytes = vec![
+            OpCode::PUSH1.byte(),
+            OpCode::PUSH2.byte(),
+            OpCode::ADD.byte(),
+            OpCode::RET.byte(),
+        ];
+        let mut engine = ExecutionEngine::new(None);
+        // SAFETY: `host` lives for the entire scope of this test and is not aliased.
+        unsafe { engine.set_interop_host(host_ptr) };
+        engine
+            .load_script(Script::new(script_bytes, false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
+        assert_eq!(host.pre_calls, 4);
+        assert_eq!(post_calls.load(Ordering::Relaxed), 0);
+
+        // Re-enabling dynamic post hook and calling `refresh_host_flags` restores post callbacks.
+        needs_post.store(true, Ordering::Relaxed);
+        let second_script = vec![OpCode::PUSH4.byte(), OpCode::RET.byte()];
+        let mut engine2 = ExecutionEngine::new(None);
+        unsafe { engine2.set_interop_host(host_ptr) };
+        engine2.refresh_host_flags();
+        engine2
+            .load_script(Script::new(second_script, false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(engine2.execute(), VMState::HALT);
+        assert_eq!(post_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn execute_until_invocation_stack_depth_stops_at_caller_frame_and_records_faults() {
+        let caller = Script::new(vec![OpCode::PUSH1.byte(), OpCode::RET.byte()], false).unwrap();
+        let callee = Script::new(
+            vec![
+                OpCode::PUSH2.byte(),
+                OpCode::PUSH3.byte(),
+                OpCode::ADD.byte(),
+                OpCode::RET.byte(),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(caller, -1, 0).unwrap();
+        engine.load_script(callee, 1, 0).unwrap();
+
+        let state = engine.execute_until_invocation_stack_depth(1);
+        assert_ne!(state, VMState::FAULT);
+        assert_eq!(engine.invocation_stack().len(), 1);
+        assert_eq!(
+            engine
+                .current_context()
+                .unwrap()
+                .evaluation_stack()
+                .peek(0)
+                .unwrap()
+                .as_integer()
+                .unwrap(),
+            5.into()
+        );
+
+        let abort_callee = Script::new(vec![OpCode::ABORT.byte()], false).unwrap();
+        engine.load_script(abort_callee, 0, 0).unwrap();
+        assert_eq!(
+            engine.execute_until_invocation_stack_depth(1),
+            VMState::FAULT
+        );
+        assert!(engine.uncaught_exception().is_some());
+    }
+
+    #[test]
+    fn struct_equality_handles_null_fields_and_exhausts_on_distinct_cycles() {
+        let a = StackItem::from_struct(vec![StackItem::null(), StackItem::from_i64(7)]);
+        let b = StackItem::from_struct(vec![StackItem::null(), StackItem::from_i64(7)]);
+        let limits = ExecutionEngineLimits::default();
+        assert_eq!(a.equals_with_limits(&b, &limits), Ok(true));
+
+        let c1 = crate::stack_item::Struct::new(vec![StackItem::null()]);
+        c1.set(0, StackItem::Struct(c1.clone())).expect("set self");
+        let c2 = crate::stack_item::Struct::new(vec![StackItem::null()]);
+        c2.set(0, StackItem::Struct(c2.clone())).expect("set self");
+        assert!(
+            StackItem::Struct(c1)
+                .equals_with_limits(&StackItem::Struct(c2), &limits)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn struct_equality_dfs_short_circuit_and_root_budget_match_csharp() {
+        let limits = ExecutionEngineLimits::default();
+        let big = StackItem::from_byte_string(vec![0xAA; limits.max_comparable_size as usize + 1]);
+
+        // LIFO DFS compares the last element first, so trailing 1 != 2 short-circuits before big.
+        let s1 = StackItem::from_struct(vec![big.clone(), StackItem::from_i64(1)]);
+        let s2 = StackItem::from_struct(vec![big.clone(), StackItem::from_i64(2)]);
+        assert_eq!(s1.equals_with_limits(&s2, &limits), Ok(false));
+
+        // Reversed order compares big first and faults on MaxComparableSize.
+        let r1 = StackItem::from_struct(vec![StackItem::from_i64(1), big.clone()]);
+        let r2 = StackItem::from_struct(vec![StackItem::from_i64(2), big]);
+        assert!(r1.equals_with_limits(&r2, &limits).is_err());
+
+        // Root Struct consumes 1 unit of MaxStackSize.
+        let tight = ExecutionEngineLimits {
+            max_stack_size: 2,
+            ..ExecutionEngineLimits::default()
+        };
+        let one_a = StackItem::from_struct(vec![StackItem::from_i64(1)]);
+        let one_b = StackItem::from_struct(vec![StackItem::from_i64(1)]);
+        assert_eq!(one_a.equals_with_limits(&one_b, &tight), Ok(true));
+
+        let two_a = StackItem::from_struct(vec![StackItem::from_i64(1), StackItem::from_i64(2)]);
+        let two_b = StackItem::from_struct(vec![StackItem::from_i64(1), StackItem::from_i64(2)]);
+        assert!(two_a.equals_with_limits(&two_b, &tight).is_err());
+
+        // Top-level ByteString vs non-ByteString: left ByteString enforces MaxComparableSize,
+        // right ByteString does not because C# calls x1.Equals(x2) (ByteString.Equals vs StackItem.Equals).
+        let big_top = StackItem::from_byte_string(vec![1u8; 32]);
+        let tight_cmp = ExecutionEngineLimits {
+            max_comparable_size: 16,
+            ..ExecutionEngineLimits::default()
+        };
+        assert!(
+            big_top
+                .equals_with_limits(&StackItem::from_i64(0), &tight_cmp)
+                .is_err()
+        );
+        assert_eq!(
+            StackItem::from_i64(0).equals_with_limits(&big_top, &tight_cmp),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn pickitem_missing_key_formats_bytestring_and_boolean_like_csharp() {
+        let run_pick = |push_key: &[u8]| -> Vec<u8> {
+            let mut bytes = vec![OpCode::TRY.byte(), 0, 0];
+            let try_pos = 0usize;
+            let body_start = bytes.len();
+            bytes.push(OpCode::NEWMAP.byte());
+            bytes.extend_from_slice(push_key);
+            bytes.push(OpCode::PICKITEM.byte());
+            let endtry_pos = bytes.len();
+            bytes.extend_from_slice(&[OpCode::ENDTRY.byte(), 0]);
+            let catch_pos = bytes.len();
+            bytes.extend_from_slice(&[OpCode::ENDTRY.byte(), 2]);
+            let ret_pos = bytes.len();
+            bytes.push(OpCode::RET.byte());
+
+            bytes[try_pos + 1] = (catch_pos - try_pos) as u8;
+            bytes[endtry_pos + 1] = (ret_pos - endtry_pos) as u8;
+            let _ = body_start;
+
+            let mut engine = ExecutionEngine::new(None);
+            engine
+                .load_script(Script::new_relaxed(bytes), -1, 0)
+                .unwrap();
+            assert_eq!(engine.execute(), VMState::HALT);
+            engine.result_stack().peek(0).unwrap().as_bytes().unwrap()
+        };
+
+        // PUSHDATA1 3 "foo"
+        assert_eq!(
+            run_pick(&[OpCode::PUSHDATA1.byte(), 3, b'f', b'o', b'o']),
+            br#"Key "foo" not found in Map."#
+        );
+        // PUSHDATA1 2 [0xff, 0xfe] -> invalid UTF-8 uses Base64
+        assert_eq!(
+            run_pick(&[OpCode::PUSHDATA1.byte(), 2, 0xff, 0xfe]),
+            br#"Key "Base64: //4=" not found in Map."#
+        );
+        // PUSHT (Boolean true) -> True
+        assert_eq!(
+            run_pick(&[OpCode::PUSHT.byte()]),
+            b"Key True not found in Map."
+        );
+    }
+
+    #[test]
+    fn throw_and_endfinally_collect_positive_push_ref_delta_on_catch() {
+        // Outer TRY (catch -> ip 10) wraps an inner TRY (finally -> ip 9)
+        // throwing a 3-element compound array. Pushing the caught array onto
+        // the catch stack produces a positive push_delta (+1) in both THROW
+        // (if directly catching) and ENDFINALLY (re-throwing into outer catch).
+        let mut engine = ExecutionEngine::new(None);
+        let script = Script::new_relaxed(vec![
+            OpCode::TRY.byte(),
+            10, // outer catch -> ip 10
+            0,
+            OpCode::TRY.byte(),
+            0,
+            6, // inner finally -> ip 3 + 6 = 9
+            OpCode::PUSH3.byte(),
+            OpCode::NEWARRAY.byte(),
+            OpCode::THROW.byte(),
+            OpCode::ENDFINALLY.byte(),
+            OpCode::DROP.byte(),
+            OpCode::PUSH1.byte(),
+            OpCode::RET.byte(),
+        ]);
+        engine.load_script(script, -1, 0).expect("load script");
+
+        // Step to THROW (ip 8): enters inner finally (no push, same frame unload = 0).
+        while engine
+            .current_context()
+            .and_then(|ctx| ctx.current_instruction().ok().map(|i| i.opcode()))
+            != Some(OpCode::THROW)
+        {
+            assert_ne!(engine.step_next(), VMState::FAULT);
+        }
+        let r1 = engine.reference_count();
+        assert_ne!(engine.step_next(), VMState::FAULT); // execute THROW
+        assert_eq!(
+            engine.run_stats().refs_delta() as i64,
+            r1 - engine.reference_count()
+        );
+
+        // Next instruction is ENDFINALLY -> enters outer catch and pushes the 3-element array
+        // (1 array + 3 Null children = 4 stack references added to reference counter).
+        let before = engine.reference_count();
+        assert_ne!(engine.step_next(), VMState::FAULT); // execute ENDFINALLY
+        assert_eq!(
+            engine.run_stats().refs_delta() as i64,
+            engine.reference_count() - before
+        );
+        assert_eq!(
+            engine.run_stats().refs_delta(),
+            4,
+            "ENDFINALLY catching exception in same frame must report positive +4 push delta"
+        );
+
+        // Direct THROW into CATCH in a fresh engine must also include positive push delta.
+        let mut direct = ExecutionEngine::new(None);
+        let direct_script = Script::new_relaxed(vec![
+            OpCode::TRY.byte(),
+            6, // catch -> ip 6
+            0,
+            OpCode::PUSH3.byte(),
+            OpCode::NEWARRAY.byte(),
+            OpCode::THROW.byte(),
+            OpCode::DROP.byte(),
+            OpCode::PUSH1.byte(),
+            OpCode::RET.byte(),
+        ]);
+        direct
+            .load_script(direct_script, -1, 0)
+            .expect("load script");
+        while direct
+            .current_context()
+            .and_then(|ctx| ctx.current_instruction().ok().map(|i| i.opcode()))
+            != Some(OpCode::THROW)
+        {
+            assert_ne!(direct.step_next(), VMState::FAULT);
+        }
+        assert_ne!(direct.step_next(), VMState::FAULT); // execute THROW
+        // Popping the 3-element array removes 4 refs (r1 - r2 = 4) and re-pushing it
+        // onto the catch stack adds 4 refs (push_delta = 4), matching C# (r1 - r2) + push_delta = 8.
+        assert_eq!(direct.run_stats().refs_delta(), 8);
+    }
+
+    #[test]
+    fn endfinally_rethrow_completes_catch_and_halts() {
+        // Inner TRY pushes a 14-element array and THROWs it while unwinding
+        // through an empty FINALLY block (`ENDFINALLY`) into an outer CATCH.
+        let mut engine = ExecutionEngine::new(None);
+        let script = Script::new_relaxed(vec![
+            OpCode::TRY.byte(),
+            10, // outer catch -> ip 10
+            0,
+            OpCode::TRY.byte(),
+            0,
+            6, // inner finally -> ip 3 + 6 = 9
+            OpCode::PUSH14.byte(),
+            OpCode::NEWARRAY.byte(),
+            OpCode::THROW.byte(),
+            OpCode::ENDFINALLY.byte(),
+            OpCode::DROP.byte(),
+            OpCode::PUSH1.byte(),
+            OpCode::RET.byte(),
+        ]);
+        engine.load_script(script, -1, 0).expect("load script");
+        assert_eq!(engine.execute(), VMState::HALT);
+        assert_eq!(
+            engine.result_stack().peek(0).unwrap().as_integer().unwrap(),
+            1.into()
+        );
+    }
+
+    #[test]
+    fn execute_until_invocation_stack_depth_preserves_unhandled_vm_exception() {
+        let caller = Script::new(vec![OpCode::PUSH1.byte(), OpCode::RET.byte()], false).unwrap();
+        let callee = Script::new(vec![OpCode::PUSH7.byte(), OpCode::THROW.byte()], false).unwrap();
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(caller, -1, 0).unwrap();
+        engine.load_script(callee, 0, 0).unwrap();
+
+        assert_eq!(
+            engine.execute_until_invocation_stack_depth(1),
+            VMState::FAULT
+        );
+        assert!(engine.has_unhandled_vm_exception());
+        assert_eq!(
+            engine.uncaught_exception().unwrap().as_integer().unwrap(),
+            7.into()
+        );
+    }
+
+    #[test]
+    fn uncaught_throw_preserves_invocation_stack_frames() {
+        let caller = Script::new(vec![OpCode::RET.byte()], false).unwrap();
+        let callee = Script::new(vec![OpCode::PUSH7.byte(), OpCode::THROW.byte()], false).unwrap();
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(caller, -1, 0).unwrap();
+        engine.load_script(callee, 0, 0).unwrap();
+
+        assert_eq!(engine.execute(), VMState::FAULT);
+        // C# JumpTable.ExecuteThrow throws VMUnhandledException without unloading frames.
+        assert_eq!(engine.invocation_stack().len(), 2);
+        assert_eq!(
+            engine.uncaught_exception().unwrap().as_integer().unwrap(),
+            7.into()
+        );
+    }
+
+    #[test]
+    fn cyclic_compound_operands_fault_without_hanging_on_numeric_or_splice_ops() {
+        for trailing in [
+            vec![OpCode::INC.byte()],
+            vec![
+                OpCode::PUSH0.byte(),
+                OpCode::PUSH0.byte(),
+                OpCode::SUBSTR.byte(),
+            ],
+            vec![OpCode::DUP.byte(), OpCode::CAT.byte()],
+        ] {
+            let mut bytecode = vec![
+                OpCode::NEWARRAY0.byte(),
+                OpCode::DUP.byte(),
+                OpCode::DUP.byte(),
+                OpCode::APPEND.byte(),
+            ];
+            bytecode.extend(trailing);
+            let script = Script::new(bytecode, false).unwrap();
+            let mut engine = ExecutionEngine::new(None);
+            engine.load_script(script, -1, 0).unwrap();
+            assert_eq!(engine.execute(), VMState::FAULT);
+        }
+
+        let arr = crate::stack_item::Array::new(Vec::new());
+        arr.push(StackItem::Array(arr.clone())).unwrap();
+        assert!(crate::StackValue::try_from(StackItem::Array(arr)).is_err());
+    }
+
+    #[test]
+    fn set_item_buffer_negative_byte_honors_pre_gorgon_vs_gorgon_before_huyao() {
+        // NEWBUFFER(1), DUP, PUSH0, PUSHM1, SETITEM, RET
+        let bytecode = vec![
+            OpCode::PUSH1.byte(),
+            OpCode::NEWBUFFER.byte(),
+            OpCode::DUP.byte(),
+            OpCode::PUSH0.byte(),
+            OpCode::PUSHM1.byte(),
+            OpCode::SETITEM.byte(),
+            OpCode::RET.byte(),
+        ];
+
+        // < HF_Gorgon: signed bytes (-128..=-1) are accepted via unchecked (byte)(int)b.
+        let mut pre_gorgon_limits = ExecutionEngineLimits::DEFAULT;
+        pre_gorgon_limits.pre_gorgon_collection_semantics = true;
+        let mut pre_gorgon = ExecutionEngine::new_with_limits(
+            Some(crate::JumpTable::not_huyao()),
+            ReferenceCounter::new(),
+            pre_gorgon_limits,
+        );
+        pre_gorgon
+            .load_script(Script::new(bytecode.clone(), false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(pre_gorgon.execute(), VMState::HALT);
+        assert_eq!(
+            pre_gorgon
+                .result_stack()
+                .peek(0)
+                .unwrap()
+                .as_bytes()
+                .unwrap(),
+            vec![0xFF]
+        );
+
+        // [HF_Gorgon, HF_Huyao): unsigned byte conversion rejects negative values.
+        let mut gorgon_limits = ExecutionEngineLimits::DEFAULT;
+        gorgon_limits.pre_gorgon_collection_semantics = false;
+        let mut gorgon = ExecutionEngine::new_with_limits(
+            Some(crate::JumpTable::not_huyao()),
+            ReferenceCounter::new(),
+            gorgon_limits,
+        );
+        gorgon
+            .load_script(Script::new(bytecode, false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(gorgon.execute(), VMState::FAULT);
+    }
 }

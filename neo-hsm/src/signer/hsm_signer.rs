@@ -5,6 +5,7 @@ use crate::error::{HsmError, HsmResult};
 use async_trait::async_trait;
 use neo_cryptography::{Base58, Crypto};
 use neo_smart_contract::helper::Helper as ContractHelper;
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
 pub(crate) use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +68,13 @@ impl HsmKeyInfo {
 ///
 /// A device starts locked and unusable; only a successful
 /// [`HsmSigner::unlock`] makes it ready, and [`HsmSigner::lock`] reverses that.
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
 pub(crate) struct DeviceState {
     is_ready: RwLock<bool>,
     is_locked: RwLock<bool>,
 }
 
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
 impl DeviceState {
     pub(crate) fn new() -> Self {
         Self {
@@ -123,6 +126,21 @@ pub trait HsmSigner: Send + Sync {
     /// Unlock the HSM with PIN (if required)
     async fn unlock(&self, pin: &str) -> HsmResult<()>;
 
+    /// Verify `pin` against the HSM without altering an already-unlocked session.
+    ///
+    /// When locked, unlocks and re-locks the device so a failed or probing check
+    /// never leaves it unlocked. When already unlocked, implementations that validate
+    /// credentials without disturbing the active session may do so; otherwise they
+    /// should fail closed rather than blindly returning `Ok(())`.
+    async fn verify_pin(&self, pin: &str) -> HsmResult<()> {
+        let was_locked = self.is_locked();
+        let result = self.unlock(pin).await;
+        if was_locked {
+            self.lock();
+        }
+        result
+    }
+
     /// Lock the HSM
     fn lock(&self);
 
@@ -156,6 +174,7 @@ pub trait HsmSigner: Send + Sync {
     }
 }
 
+/// Derives the Neo 20-byte standard signature contract script hash from `public_key`.
 pub fn script_hash_from_public_key(public_key: &[u8]) -> HsmResult<[u8; 20]> {
     let script = signature_redeem_script(public_key)?;
     Ok(Crypto::hash160(&script))
@@ -173,32 +192,31 @@ fn signature_redeem_script(public_key: &[u8]) -> HsmResult<Vec<u8>> {
     Ok(ContractHelper::signature_redeem_script(&compressed))
 }
 
+/// Normalizes a secp256r1 public key (33-byte compressed or 64/65-byte uncompressed) into compressed 33-byte form.
 pub fn normalize_public_key(public_key: &[u8]) -> HsmResult<Vec<u8>> {
-    match public_key.len() {
-        33 if public_key[0] == 0x02 || public_key[0] == 0x03 => Ok(public_key.to_vec()),
-        65 if public_key[0] == 0x04 => Ok(compress_uncompressed_key(&public_key[1..])?),
-        64 => Ok(compress_uncompressed_key(public_key)?),
-        _ => Err(HsmError::InvalidKeyFormat(
-            "Unsupported public key format".to_string(),
-        )),
+    let point = match public_key.len() {
+        33 if public_key[0] == 0x02 || public_key[0] == 0x03 => {
+            neo_cryptography::ECPoint::decode_secp256r1(public_key)
+        }
+        65 if public_key[0] == 0x04 => neo_cryptography::ECPoint::decode_secp256r1(public_key),
+        64 => {
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..].copy_from_slice(public_key);
+            neo_cryptography::ECPoint::decode_secp256r1(&uncompressed)
+        }
+        _ => {
+            return Err(HsmError::InvalidKeyFormat(
+                "Unsupported public key format".to_string(),
+            ));
+        }
     }
-}
-
-fn compress_uncompressed_key(uncompressed_xy: &[u8]) -> HsmResult<Vec<u8>> {
-    if uncompressed_xy.len() != 64 {
-        return Err(HsmError::InvalidKeyFormat(
-            "Uncompressed public key must be 64 bytes of X||Y".to_string(),
-        ));
-    }
-
-    let x = &uncompressed_xy[..32];
-    let y = &uncompressed_xy[32..];
-    let y_last = y[31];
-    let prefix = if y_last.is_multiple_of(2) { 0x02 } else { 0x03 };
-    let mut compressed = Vec::with_capacity(33);
-    compressed.push(prefix);
-    compressed.extend_from_slice(x);
-    Ok(compressed)
+    .map_err(|_| {
+        HsmError::InvalidKeyFormat("Public key is not a valid secp256r1 curve point".to_string())
+    })?;
+    point.encode_compressed().map_err(|_| {
+        HsmError::InvalidKeyFormat("Public key is not a valid secp256r1 curve point".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -216,6 +234,27 @@ mod tests {
         let script_hash = script_hash_from_public_key(&public_key).expect("script hash");
         assert_eq!(Hex::encode(script_hash), SAMPLE_SCRIPT_HASH);
         assert_ne!(script_hash, Crypto::hash160(&public_key));
+    }
+
+    #[test]
+    fn normalize_public_key_validates_full_xy_coordinates() {
+        let compressed = Secp256r1Crypto::derive_public_key(&SAMPLE_PRIVATE_KEY).expect("pubkey");
+        let uncompressed = neo_cryptography::ECPoint::decode_secp256r1(&compressed)
+            .expect("decode")
+            .encode_point(false)
+            .expect("uncompressed");
+
+        assert_eq!(normalize_public_key(&uncompressed).unwrap(), compressed);
+        assert_eq!(
+            normalize_public_key(&uncompressed[1..]).unwrap(),
+            compressed
+        );
+
+        // Corrupt Y while keeping Y's parity bit identical: must be rejected.
+        let mut bogus_y_65 = uncompressed.clone();
+        bogus_y_65[33] ^= 0x01;
+        assert!(normalize_public_key(&bogus_y_65).is_err());
+        assert!(normalize_public_key(&bogus_y_65[1..]).is_err());
     }
 
     #[test]

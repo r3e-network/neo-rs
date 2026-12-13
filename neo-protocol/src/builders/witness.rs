@@ -15,7 +15,7 @@ use crate::payloads::Witness;
 use neo_codec::{IoError, IoResult};
 
 /// Builder for `Witness` instances.
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[must_use]
 pub struct WitnessBuilder {
     invocation: Vec<u8>,

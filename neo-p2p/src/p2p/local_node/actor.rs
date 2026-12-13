@@ -8,7 +8,10 @@ use crate::p2p::validate_peer_endpoint;
 use std::future::Future;
 use tokio::time::timeout;
 
+mod network;
+
 /// Actor responsible for orchestrating peer management, mirroring C# `LocalNode` behaviour.
+#[derive(Debug)]
 pub struct LocalNodeActor {
     pub(super) state: Arc<LocalNode>,
     pub(super) peer: PeerState,
@@ -19,6 +22,8 @@ pub struct LocalNodeActor {
     pub(super) task_cancellation: CancellationToken,
     /// Connect requests received before Configure; replayed once Configure arrives.
     pub(super) deferred_connects: Vec<(SocketAddr, bool)>,
+    /// Last time expired/idle reputation entries were pruned.
+    pub(super) last_reputation_cleanup: std::time::Instant,
 }
 
 impl LocalNodeActor {
@@ -32,6 +37,7 @@ impl LocalNodeActor {
             spawned_tasks: TaskTracker::new(),
             task_cancellation: CancellationToken::new(),
             deferred_connects: Vec::new(),
+            last_reputation_cleanup: std::time::Instant::now(),
         }
     }
 
@@ -43,6 +49,8 @@ impl LocalNodeActor {
         match command {
             PeerCommand::Configure { config } => {
                 self.peer.configure(config, ctx);
+                #[cfg(feature = "upnp")]
+                self.start_upnp(ctx);
                 self.state.apply_channels_config(self.peer.config());
                 self.start_listener(ctx);
                 // Process any connect requests that arrived before Configure.
@@ -115,7 +123,9 @@ impl LocalNodeActor {
                     self.state.release_inbound_slot(&actor.path().to_string());
                 }
 
-                let allowed = self.state.allow_new_connection(&snapshot, &version);
+                let allowed = self
+                    .state
+                    .allow_new_connection_with_trust(&snapshot, &version, is_trusted);
                 if allowed {
                     let registered =
                         self.peer
@@ -144,16 +154,6 @@ impl LocalNodeActor {
                         snapshot.services,
                         snapshot.last_block_index,
                     );
-
-                    // SECURITY: Bank handshake credit before any fault can be
-                    // attributed; the score still decays and is capped.
-                    let tracker = self.state.reputation_tracker();
-                    let ip = snapshot.remote_address.ip();
-                    self.spawn_background(async move {
-                        tracker
-                            .record_contribution(ip, PeerContribution::HandshakeSuccess)
-                            .await;
-                    });
 
                     let _ = reply.send(true);
                 } else {
@@ -256,18 +256,46 @@ impl LocalNodeActor {
                 let _ = reply.send(self.state.clone());
             }
             LocalNodeCommand::RelayDirectly {
-                inventory,
+                mut inventory,
                 block_index,
             } => {
                 self.state.record_relay(&inventory);
-                self.send_inventory_to_peers(&inventory, block_index, true);
+                self.send_inventory_to_peers(&mut inventory, block_index, true);
             }
             LocalNodeCommand::SendDirectly {
-                inventory,
+                mut inventory,
                 block_index,
             } => {
                 self.state.record_send(&inventory);
-                self.send_inventory_to_peers(&inventory, block_index, false);
+                self.send_inventory_to_peers(&mut inventory, block_index, false);
+            }
+            LocalNodeCommand::BroadcastInv {
+                inventory_type,
+                hashes,
+            } => {
+                for group in crate::p2p::payloads::inv_payload::InvPayload::create_group(
+                    inventory_type,
+                    hashes,
+                ) {
+                    let message = crate::p2p::messages::NetworkMessage::new(
+                        crate::p2p::ProtocolMessage::Inv(group),
+                    );
+                    if let Ok(bytes) = message.to_bytes(false) {
+                        self.state.record_direct_bytes(bytes);
+                    }
+                    for entry in self.state.remote_entries() {
+                        if let Err(error) =
+                            entry.actor.tell(RemoteNodeCommand::Send(message.clone()))
+                        {
+                            warn!(
+                                target: "neo",
+                                remote = %entry.snapshot.remote_address,
+                                %error,
+                                "failed to broadcast inv to peer"
+                            );
+                        }
+                    }
+                }
             }
             LocalNodeCommand::UnconnectedCount { reply } => {
                 let count = self.peer.unconnected_count();
@@ -362,13 +390,29 @@ impl LocalNodeActor {
                 }
                 self.release_pending(endpoint, false);
             }
+            #[cfg(feature = "upnp")]
+            LocalNodeCommand::UpnpExternalAddress { address } => {
+                self.peer.add_local_address(address);
+            }
         }
         Ok(())
     }
 
     pub(super) async fn handle_peer_timer(&mut self, ctx: &mut ActorContext) -> ActorResult {
+        const REPUTATION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
         // Expired terms are dead weight; dropping them here bounds the list.
         self.state.cleanup_expired_bans();
+
+        if self.last_reputation_cleanup.elapsed() >= REPUTATION_CLEANUP_INTERVAL {
+            self.last_reputation_cleanup = std::time::Instant::now();
+            let tracker = self.state.reputation_tracker();
+            self.spawn_background(async move {
+                tracker
+                    .cleanup_old_entries(crate::p2p::peer_policy::REPUTATION_ENTRY_MAX_AGE)
+                    .await;
+            });
+        }
 
         let deficit = self.peer.connection_deficit();
         if deficit == 0 {
@@ -564,22 +608,68 @@ impl LocalNodeActor {
 
     fn send_inventory_to_peers(
         &self,
-        inventory: &RelayInventory,
+        inventory: &mut RelayInventory,
         block_index: Option<u32>,
         restrict_block_height: bool,
     ) {
-        for entry in self.state.remote_entries() {
-            // For blocks, optionally skip peers that already have this block height.
-            if restrict_block_height && let RelayInventory::Block(block) = inventory {
-                let target_index = block_index.unwrap_or(block.index());
-                if entry.snapshot.last_block_index >= target_index {
-                    continue;
+        let block_height = if restrict_block_height && let RelayInventory::Block(block) = inventory
+        {
+            Some(block_index.unwrap_or_else(|| block.index()))
+        } else {
+            None
+        };
+
+        let relay_target = if restrict_block_height {
+            let inventory_type = inventory.inventory_type();
+            let tx_accounts: Option<Arc<[neo_primitives::UInt160]>> =
+                if let RelayInventory::Transaction(tx) = inventory {
+                    Some(
+                        tx.signers()
+                            .iter()
+                            .map(|signer| signer.account)
+                            .collect::<Vec<_>>()
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+            let hash = match inventory {
+                RelayInventory::Block(block) => block.try_hash(),
+                RelayInventory::Transaction(tx) => tx.try_hash(),
+                RelayInventory::Extensible(ext) => ext.try_hash(),
+            };
+            match hash {
+                Ok(hash) => Some((inventory_type, hash, tx_accounts)),
+                Err(error) => {
+                    warn!(
+                        target: "neo",
+                        ?inventory_type,
+                        %error,
+                        "inventory hash computation failed, dropping relay"
+                    );
+                    return;
                 }
             }
+        } else {
+            None
+        };
 
-            let command = if restrict_block_height {
-                // Relay: send INV announcement so the peer can request via GETDATA.
-                RemoteNodeCommand::RelayInventory(inventory.clone())
+        for entry in self.state.remote_entries() {
+            // For blocks, optionally skip peers that already have this block height.
+            if let Some(target_index) = block_height
+                && entry.snapshot.last_block_index >= target_index
+            {
+                continue;
+            }
+
+            let command = if let Some((inventory_type, hash, ref tx_accounts)) = relay_target {
+                // Relay: send INV announcement carrying only (inventory_type, hash) so the
+                // payload is never cloned per peer and the hash is computed once.
+                RemoteNodeCommand::RelayHash {
+                    inventory_type,
+                    hash,
+                    tx_accounts: tx_accounts.clone(),
+                }
             } else {
                 // Direct send: push the full payload immediately.
                 RemoteNodeCommand::SendInventory {
@@ -597,289 +687,7 @@ impl LocalNodeActor {
             }
         }
     }
-
-    async fn spawn_remote(
-        &mut self,
-        ctx: &mut ActorContext,
-        stream: TcpStream,
-        remote: SocketAddr,
-        local: SocketAddr,
-        is_trusted: bool,
-        inbound: bool,
-    ) -> ActorResult {
-        let config = self.peer.config().clone();
-        let actor_name = format!("remote-{:016x}", neo_primitives::random::random_u64());
-
-        let version_payload = self.state.version_payload();
-        let settings = self.state.settings();
-        let Some(system_context) = self.state.system_context() else {
-            warn!(target: "neo", "system context missing when spawning remote node");
-            return Ok(());
-        };
-
-        // SECURITY: Reserve a connection slot *before* the frame buffers, reader
-        // task, and remote node actor are created. Connections that withhold the
-        // `version` message previously consumed all of those resources without
-        // counting against `max_connections` / `max_connections_per_address`.
-        if inbound && let Err(reason) = self.state.try_reserve_inbound_slot(&actor_name, remote) {
-            debug!(
-                target: "neo",
-                endpoint = %remote,
-                reason = %reason,
-                "inbound connection rejected: no connection slot available"
-            );
-            return Ok(());
-        }
-
-        let connection = Arc::new(Mutex::new(
-            crate::p2p::PeerConnection::from_channels_config(stream, remote, inbound, &config),
-        ));
-
-        let props = RemoteNode::props(
-            Arc::clone(&system_context),
-            Arc::clone(&self.state),
-            Arc::clone(&connection),
-            remote,
-            local,
-            version_payload,
-            settings,
-            config,
-            is_trusted,
-            inbound,
-        );
-
-        match ctx.actor_of(props, actor_name.clone()) {
-            Ok(actor) => {
-                if inbound {
-                    // Re-key the reservation onto the actor path so every
-                    // teardown path can find and release it.
-                    let path_key = actor.path().to_string();
-                    self.state.rename_inbound_slot(&actor_name, &path_key);
-                    // The slot must never outlive the connection: watch the actor
-                    // even before registration so handshake timeouts, disconnects
-                    // and protocol errors all release it via `handle_terminated`.
-                    if let Err(err) = ctx.watch(&actor) {
-                        warn!(
-                            target: "neo",
-                            endpoint = %remote,
-                            error = %err,
-                            "failed to watch inbound remote node; dropping connection"
-                        );
-                        self.state.release_inbound_slot(&path_key);
-                        if let Err(stop_err) = ctx.stop(&actor) {
-                            warn!(
-                                target: "neo",
-                                endpoint = %remote,
-                                error = %stop_err,
-                                "failed to stop untracked inbound remote node"
-                            );
-                        }
-                        return Ok(());
-                    }
-                }
-                if let Err(err) = actor.tell(RemoteNodeCommand::StartProtocol) {
-                    warn!(target: "neo", endpoint = %remote, error = %err, "failed to start protocol");
-                    if inbound {
-                        self.state.release_inbound_slot(&actor.path().to_string());
-                    }
-                    if !inbound {
-                        self.release_pending(remote, true);
-                    }
-                }
-                Ok(())
-            }
-            Err(err) => {
-                warn!(target: "neo", endpoint = %remote, error = %err, "failed to spawn remote node actor");
-                if inbound {
-                    self.state.release_inbound_slot(&actor_name);
-                }
-                if !inbound {
-                    self.release_pending(remote, true);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn need_more_peers(&mut self, _ctx: &mut ActorContext, count: usize) -> ActorResult {
-        if count == 0 {
-            return Ok(());
-        }
-
-        // Respect the caller-supplied count instead of silently overriding it
-        // with MAX_COUNT_FROM_SEED_LIST, which made the `count` parameter
-        // misleading. The sole call site already passes MAX_COUNT_FROM_SEED_LIST.
-        let requested = count;
-
-        if self.peer.connected_count() > 0 {
-            // When we already have connected peers, rely on GetAddr only.
-            trace!(target: "neo", requested, "requesting additional peers from network");
-            let message = NetworkMessage::new(ProtocolMessage::GetAddr);
-            for entry in self.state.remote_entries() {
-                if let Err(error) = entry.actor.tell(RemoteNodeCommand::Send(message.clone())) {
-                    warn!(
-                        target: "neo",
-                        remote = %entry.snapshot.remote_address,
-                        %error,
-                        "failed to request peers from remote node"
-                    );
-                }
-            }
-            return Ok(());
-        }
-
-        // No connected peers -- fall back to seed list.
-        let seeds = self.resolve_seed_endpoints().await;
-        if seeds.is_empty() {
-            warn!(target: "neo", "no seeds available to satisfy peer request");
-            return Ok(());
-        }
-
-        let mut rng = thread_rng();
-        let selection: Vec<_> = seeds
-            .iter()
-            .copied()
-            .choose_multiple(&mut rng, requested.min(seeds.len()));
-
-        if selection.is_empty() {
-            return Ok(());
-        }
-
-        self.peer.add_unconnected_peers(selection);
-        Ok(())
-    }
-
-    async fn resolve_seed_endpoints(&self) -> Vec<SocketAddr> {
-        let mut endpoints = Vec::with_capacity(self.state.seed_list().len() * 2);
-        for entry in self.state.seed_list() {
-            let seed = entry.trim();
-            if seed.is_empty() {
-                continue;
-            }
-
-            match lookup_host(seed).await {
-                Ok(iter) => {
-                    for addr in iter {
-                        endpoints.push(addr);
-                    }
-                }
-                Err(error) => {
-                    warn!(target: "neo", seed = %entry, error = %error, "failed to resolve seed");
-                }
-            }
-        }
-        endpoints
-    }
-
-    fn requeue_endpoint(&mut self, endpoint: SocketAddr) {
-        self.peer.add_unconnected_peers([endpoint]);
-    }
-
-    fn start_listener(&mut self, ctx: &ActorContext) {
-        if let Some(cancel) = self.listener_cancellation.take() {
-            cancel.cancel();
-        }
-
-        let Some(endpoint) = self.peer.config().tcp else {
-            return;
-        };
-
-        // Bind synchronously to detect errors early and avoid silent listener failures.
-        let std_listener = match StdTcpListener::bind(endpoint) {
-            Ok(listener) => listener,
-            Err(error) => {
-                error!(target: "neo", endpoint = %endpoint, %error, "failed to bind TCP listener; local node will stop");
-                if let Err(err) = ctx.stop_self() {
-                    warn!(target: "neo", error = %err, "failed to stop local node after bind error");
-                }
-                return;
-            }
-        };
-        std_listener.set_nonblocking(true).unwrap_or_else(
-            |err| warn!(target: "neo", error = %err, "failed to set listener non-blocking"),
-        );
-
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(err) => {
-                error!(target: "neo", %err, "failed to convert std listener to tokio; local node will stop");
-                if let Err(e) = ctx.stop_self() {
-                    warn!(target: "neo", error = %e, "failed to stop local node after listener conversion error");
-                }
-                return;
-            }
-        };
-        let actor_ref = ctx.self_ref();
-        let listener_cancellation = self.task_cancellation.child_token();
-        self.listener_cancellation = Some(listener_cancellation.clone());
-        self.spawn_background(async move {
-            loop {
-                tokio::select! {
-                    () = listener_cancellation.cancelled() => break,
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, remote)) => {
-                                let local = stream.local_addr().unwrap_or(endpoint);
-                                if let Err(err) = stream.set_nodelay(true) {
-                                    warn!(target: "neo", endpoint = %remote, error = %err, "failed to enable TCP_NODELAY for inbound connection");
-                                }
-                                if let Err(err) = actor_ref.tell(LocalNodeCommand::InboundTcpAccepted {
-                                    stream,
-                                    remote,
-                                    local,
-                                }) {
-                                    warn!(target: "neo", error = %err, "failed to enqueue inbound connection");
-                                }
-                            }
-                            Err(error) => {
-                                warn!(target: "neo", error = %error, "failed to accept inbound connection");
-                                tokio::select! {
-                                    () = listener_cancellation.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_millis(200)) => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn resolve_seed_endpoints_delegates_to_standard_socket_parser() {
-        let settings = Arc::new(ProtocolSettings::default());
-        let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
-        node.set_seed_list([
-            " [::1]:20333 ".to_string(),
-            "127.0.0.1".to_string(),
-            String::new(),
-            "  ".to_string(),
-        ]);
-
-        let actor = LocalNodeActor::new(node);
-        let endpoints = actor.resolve_seed_endpoints().await;
-
-        assert_eq!(endpoints, vec!["[::1]:20333".parse().unwrap()]);
-    }
-
-    #[tokio::test]
-    async fn stop_background_tasks_cancels_tracked_background_tasks() {
-        let settings = Arc::new(ProtocolSettings::default());
-        let node = Arc::new(LocalNode::new(settings, 10333, "/agent".to_string()));
-        let mut actor = LocalNodeActor::new(node);
-
-        actor.spawn_background(async {
-            std::future::pending::<()>().await;
-        });
-
-        tokio::time::timeout(Duration::from_millis(200), actor.stop_background_tasks())
-            .await
-            .expect("tracked background task did not stop promptly");
-        assert!(actor.task_cancellation.is_cancelled());
-    }
-}
+mod tests;

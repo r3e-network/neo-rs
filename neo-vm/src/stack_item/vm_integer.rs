@@ -16,8 +16,8 @@ use num_traits::{ToPrimitive, Zero};
 pub enum VmInteger {
     /// A small integer stored inline as `i64`.
     Small(i64),
-    /// A large integer stored on the heap.
-    Large(BigInt),
+    /// A large integer stored on the heap (boxed to keep `VmInteger` and `StackItem` compact).
+    Large(Box<BigInt>),
 }
 
 impl VmInteger {
@@ -26,7 +26,7 @@ impl VmInteger {
     pub fn from_bigint(value: BigInt) -> Self {
         match value.to_i64() {
             Some(small) => Self::Small(small),
-            None => Self::Large(value),
+            None => Self::Large(Box::new(value)),
         }
     }
 
@@ -35,7 +35,7 @@ impl VmInteger {
     pub fn to_bigint(&self) -> BigInt {
         match self {
             Self::Small(v) => BigInt::from(*v),
-            Self::Large(v) => v.clone(),
+            Self::Large(v) => (**v).clone(),
         }
     }
 
@@ -44,7 +44,7 @@ impl VmInteger {
     pub fn into_bigint(self) -> BigInt {
         match self {
             Self::Small(v) => BigInt::from(v),
-            Self::Large(v) => v,
+            Self::Large(v) => *v,
         }
     }
 
@@ -62,7 +62,7 @@ impl VmInteger {
     pub fn is_one(&self) -> bool {
         match self {
             Self::Small(v) => *v == 1,
-            Self::Large(v) => v == &BigInt::from(1),
+            Self::Large(v) => v.to_i64() == Some(1),
         }
     }
 
@@ -86,7 +86,23 @@ impl VmInteger {
 
     /// Returns the minimal little-endian two's-complement byte representation.
     pub fn to_signed_bytes_le(&self) -> Vec<u8> {
-        self.to_bigint().to_signed_bytes_le()
+        match self {
+            Self::Small(v) => {
+                let le = v.to_le_bytes();
+                let mut len = le.len();
+                if *v >= 0 {
+                    while len > 1 && le[len - 1] == 0 && (le[len - 2] & 0x80) == 0 {
+                        len -= 1;
+                    }
+                } else {
+                    while len > 1 && le[len - 1] == 0xFF && (le[len - 2] & 0x80) != 0 {
+                        len -= 1;
+                    }
+                }
+                le[..len].to_vec()
+            }
+            Self::Large(v) => v.to_signed_bytes_le(),
+        }
     }
 
     /// Returns this integer as an `i64` when it fits, otherwise `None`.
@@ -121,7 +137,10 @@ impl PartialEq for VmInteger {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a == b,
-            _ => self.to_bigint() == other.to_bigint(),
+            (Self::Large(a), Self::Large(b)) => a == b,
+            (Self::Small(a), Self::Large(b)) | (Self::Large(b), Self::Small(a)) => {
+                b.to_i64() == Some(*a)
+            }
         }
     }
 }
@@ -136,14 +155,31 @@ impl Ord for VmInteger {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a.cmp(b),
-            _ => self.to_bigint().cmp(&other.to_bigint()),
+            (Self::Large(a), Self::Large(b)) => a.cmp(b),
+            (Self::Small(a), Self::Large(b)) => match b.to_i64() {
+                Some(bv) => a.cmp(&bv),
+                None => match b.sign() {
+                    num_bigint::Sign::Minus => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Less,
+                },
+            },
+            (Self::Large(a), Self::Small(b)) => match a.to_i64() {
+                Some(av) => av.cmp(b),
+                None => match a.sign() {
+                    num_bigint::Sign::Minus => std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Greater,
+                },
+            },
         }
     }
 }
 
 impl PartialEq<BigInt> for VmInteger {
     fn eq(&self, other: &BigInt) -> bool {
-        self.to_bigint() == *other
+        match self {
+            Self::Small(a) => other.to_i64() == Some(*a),
+            Self::Large(a) => **a == *other,
+        }
     }
 }
 
@@ -192,7 +228,7 @@ impl From<u64> for VmInteger {
         if let Ok(small) = i64::try_from(v) {
             Self::Small(small)
         } else {
-            Self::Large(BigInt::from(v))
+            Self::Large(Box::new(BigInt::from(v)))
         }
     }
 }
@@ -201,7 +237,73 @@ impl From<i128> for VmInteger {
         if let Ok(small) = i64::try_from(v) {
             Self::Small(small)
         } else {
-            Self::Large(BigInt::from(v))
+            Self::Large(Box::new(BigInt::from(v)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StackItem;
+
+    #[test]
+    fn boxed_large_keeps_vm_integer_and_stack_item_compact() {
+        let int_size = std::mem::size_of::<VmInteger>();
+        let item_size = std::mem::size_of::<StackItem>();
+        assert!(int_size <= 16, "VmInteger size={int_size}");
+        assert!(item_size <= 32, "StackItem size={item_size}");
+    }
+
+    #[test]
+    fn small_to_signed_bytes_le_matches_bigint_across_boundaries() {
+        let samples = [
+            0i64,
+            1,
+            -1,
+            127,
+            128,
+            -128,
+            -129,
+            255,
+            256,
+            -256,
+            32_767,
+            32_768,
+            -32_768,
+            -32_769,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+            i64::MIN,
+            i64::MAX,
+        ];
+        for sample in samples {
+            let vm_int = VmInteger::Small(sample);
+            assert_eq!(
+                vm_int.to_signed_bytes_le(),
+                BigInt::from(sample).to_signed_bytes_le(),
+                "mismatch for sample {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_small_and_large_comparisons_avoid_allocation_and_stay_exact() {
+        let neg_huge = VmInteger::from_bigint(BigInt::from(i64::MIN) - 1);
+        let pos_huge = VmInteger::from_bigint(BigInt::from(i64::MAX) + 1);
+        let min_small = VmInteger::Small(i64::MIN);
+        let max_small = VmInteger::Small(i64::MAX);
+        let one_small = VmInteger::Small(1);
+
+        assert!(neg_huge < min_small);
+        assert!(min_small < max_small);
+        assert!(max_small < pos_huge);
+        assert!(pos_huge > one_small);
+        assert!(neg_huge != min_small);
+        assert!(pos_huge != max_small);
+        assert!(one_small.is_one());
+        assert!(!pos_huge.is_one());
+        assert_eq!(one_small, BigInt::from(1));
+        assert_eq!(pos_huge, BigInt::from(i64::MAX) + 1);
     }
 }

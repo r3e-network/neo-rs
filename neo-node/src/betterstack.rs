@@ -46,7 +46,7 @@ const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// surface exists for the console and its tests only.
 #[cfg_attr(not(feature = "admin"), allow(dead_code))]
 #[derive(Debug)]
-pub struct BetterStackStatus {
+pub(crate) struct BetterStackStatus {
     enabled: bool,
     sent_lines: AtomicU64,
     dropped_lines: AtomicU64,
@@ -71,7 +71,7 @@ impl BetterStackStatus {
 
     /// Console-ready snapshot of the forwarding health.
     #[cfg_attr(not(feature = "admin"), allow(dead_code))]
-    pub fn report(&self) -> BetterStackStatusReport {
+    pub(crate) fn report(&self) -> BetterStackStatusReport {
         BetterStackStatusReport {
             enabled: self.enabled,
             sent_lines: self.sent_lines.load(Ordering::Relaxed),
@@ -79,7 +79,7 @@ impl BetterStackStatus {
             send_errors: self.send_errors.load(Ordering::Relaxed),
             batches: self.batches.load(Ordering::Relaxed),
             last_success_unix_ms: self.last_success_unix_ms.load(Ordering::Relaxed),
-            last_error: self.last_error.lock().ok().and_then(|mut slot| slot.take()),
+            last_error: self.last_error.lock().ok().and_then(|slot| slot.clone()),
         }
     }
 
@@ -106,7 +106,7 @@ impl BetterStackStatus {
 /// Serializable forwarding health snapshot for the admin console.
 #[cfg_attr(not(feature = "admin"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
-pub struct BetterStackStatusReport {
+pub(crate) struct BetterStackStatusReport {
     pub enabled: bool,
     pub sent_lines: u64,
     pub dropped_lines: u64,
@@ -118,7 +118,7 @@ pub struct BetterStackStatusReport {
 
 /// Cloneable handle the tracing layer writes completed lines through.
 #[derive(Clone, Debug)]
-pub struct BetterStackWriter {
+pub(crate) struct BetterStackWriter {
     forward: Option<Arc<ForwardInner>>,
 }
 
@@ -141,7 +141,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BetterStackWriter {
 
 /// Per-event writer: splits the formatted event stream into complete lines
 /// and enqueues each one. A full queue drops the line and counts it.
-pub struct ForwardingLineWriter {
+pub(crate) struct ForwardingLineWriter {
     forward: Option<Arc<ForwardInner>>,
     buf: String,
 }

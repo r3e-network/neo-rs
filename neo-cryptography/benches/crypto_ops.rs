@@ -3,7 +3,7 @@
 //! Benchmarks for signature verification, hash operations, and other
 //! cryptographic primitives used in the Neo blockchain.
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box};
 use neo_cryptography::{Crypto, Ed25519Crypto, Secp256k1Crypto, Secp256r1Crypto};
 use rand::{RngCore, rngs::OsRng};
 
@@ -329,22 +329,22 @@ fn bench_base58(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_sha256,
-    bench_sha512,
-    bench_ripemd160,
-    bench_hash160,
-    bench_hash256,
-    bench_keccak256,
-    bench_blake2b,
-    bench_secp256r1_sign,
-    bench_secp256r1_verify,
-    bench_secp256k1_sign,
-    bench_secp256k1_verify,
-    bench_ed25519_sign,
-    bench_ed25519_verify,
-    bench_key_generation,
-    bench_base58
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_sha256(&mut criterion);
+    bench_sha512(&mut criterion);
+    bench_ripemd160(&mut criterion);
+    bench_hash160(&mut criterion);
+    bench_hash256(&mut criterion);
+    bench_keccak256(&mut criterion);
+    bench_blake2b(&mut criterion);
+    bench_secp256r1_sign(&mut criterion);
+    bench_secp256r1_verify(&mut criterion);
+    bench_secp256k1_sign(&mut criterion);
+    bench_secp256k1_verify(&mut criterion);
+    bench_ed25519_sign(&mut criterion);
+    bench_ed25519_verify(&mut criterion);
+    bench_key_generation(&mut criterion);
+    bench_base58(&mut criterion);
+    criterion.final_summary();
+}

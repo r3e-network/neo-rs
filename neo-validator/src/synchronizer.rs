@@ -12,10 +12,14 @@ use neo_protocol::payloads::Block;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Outcome of a single [`Synchronizer::run_once`] polling iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopOutcome {
+    /// Upstreams are unavailable or already matched the local verified tip.
     Waiting,
+    /// Verified one or more new blocks up to the contained height.
     Verified(u32),
+    /// Validator is currently quarantined due to a prior incident.
     Quarantined,
 }
 
@@ -30,6 +34,7 @@ impl std::fmt::Display for RecordedIncidentError {
 
 impl std::error::Error for RecordedIncidentError {}
 
+/// Coordinates lockstep block and state-root verification across `neo-cli`, `neo-go`, and `neo-rs`.
 pub struct Synchronizer {
     neo_cli: Arc<dyn NodeRpc>,
     neo_go: Arc<dyn NodeRpc>,
@@ -41,7 +46,20 @@ pub struct Synchronizer {
     max_catch_up_blocks: u32,
 }
 
+impl std::fmt::Debug for Synchronizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Synchronizer")
+            .field("gates", &self.gates)
+            .field("audit", &self.audit)
+            .field("settings", &self.settings)
+            .field("poll_interval", &self.poll_interval)
+            .field("max_catch_up_blocks", &self.max_catch_up_blocks)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Synchronizer {
+    /// Constructs a [`Synchronizer`] from upstream clients, executor, gates, audit log, and settings.
     pub fn new(
         neo_cli: Arc<dyn NodeRpc>,
         neo_go: Arc<dyn NodeRpc>,
@@ -64,6 +82,7 @@ impl Synchronizer {
         }
     }
 
+    /// Validates upstream protocol identities and reconciles any existing local checkpoint.
     pub async fn initialize(&self) -> Result<()> {
         for node in [&self.neo_cli, &self.neo_go] {
             let identity = node
@@ -128,16 +147,20 @@ impl Synchronizer {
         }
     }
 
+    /// Executes one verification pass against both upstreams, catching up bounded blocks.
     pub async fn run_once(&self) -> Result<LoopOutcome> {
+        let status = self.gates.status();
         if matches!(
-            self.gates.status().phase,
+            status.phase,
             ValidationPhase::Mismatch
                 | ValidationPhase::CapabilityError
                 | ValidationPhase::ExecutorError
         ) {
             return Ok(LoopOutcome::Quarantined);
         }
-        self.gates.begin_verifying();
+        if status.phase == ValidationPhase::NotReady {
+            self.gates.begin_verifying();
+        }
         let cli_count = match self.neo_cli.block_count().await {
             Ok(count) => {
                 self.gates.mark_upstream(NodeKind::NeoCli, true, None);
@@ -176,16 +199,35 @@ impl Synchronizer {
                 "validator storage is ahead of the common upstream chain",
             )?;
         }
-        let next = local_height.map_or(0, |height| height + 1);
+        let Some(next) = local_height.map_or(Some(0), |height| height.checked_add(1)) else {
+            let point = self
+                .executor
+                .checkpoint()?
+                .ok_or_else(|| anyhow::anyhow!("caught-up validator has no checkpoint"))?;
+            let current = self.gates.status();
+            if current.phase != ValidationPhase::Healthy
+                || current.verified.as_ref() != Some(&point)
+            {
+                self.gates.mark_verified(point);
+            }
+            return Ok(LoopOutcome::Waiting);
+        };
         if next > common_tip {
             let point = self
                 .executor
                 .checkpoint()?
                 .ok_or_else(|| anyhow::anyhow!("caught-up validator has no checkpoint"))?;
-            self.gates.mark_verified(point);
+            let current = self.gates.status();
+            if current.phase != ValidationPhase::Healthy
+                || current.verified.as_ref() != Some(&point)
+            {
+                self.gates.mark_verified(point);
+            }
             return Ok(LoopOutcome::Waiting);
         }
-        let target = common_tip.min(next + self.max_catch_up_blocks - 1);
+        self.gates.begin_verifying();
+        let target =
+            common_tip.min(next.saturating_add(self.max_catch_up_blocks.saturating_sub(1)));
         for height in next..=target {
             if !self.verify_height(height).await? {
                 return Ok(LoopOutcome::Waiting);
@@ -216,7 +258,7 @@ impl Synchronizer {
                 unreachable!()
             }
         };
-        let (mut block, remote_root, remote_receipts) = match compare_remote(height, &cli, &go) {
+        let (block, remote_root, remote_receipts) = match compare_remote(height, &cli, &go) {
             Ok(value) => value,
             Err(error) => {
                 self.fail(

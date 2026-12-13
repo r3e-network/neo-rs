@@ -20,7 +20,8 @@
 use neo_primitives::UInt256;
 
 /// Largest run the persistence layer accepts for one empty-block write-back.
-pub const MAX_EMPTY_BATCH_SIZE: usize = neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS;
+pub(crate) const MAX_EMPTY_BATCH_SIZE: usize =
+    neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS;
 
 /// Numbers that decide when decoded transaction-free blocks are persisted.
 ///
@@ -28,7 +29,7 @@ pub const MAX_EMPTY_BATCH_SIZE: usize = neo_system::NeoSystem::MAX_EMPTY_BLOCK_W
 /// keeps the historical one-block-per-call path, and only a cap of two or more
 /// enables coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImportDrainPolicy {
+pub(crate) struct ImportDrainPolicy {
     /// Blocks per empty-block write-back batch; `0` or `1` disables batching.
     pub empty_batch_cap: usize,
     /// Checkpoint interval in accepted blocks. A boundary is never crossed.
@@ -41,7 +42,7 @@ pub struct ImportDrainPolicy {
 
 impl ImportDrainPolicy {
     /// Builds a policy from already parsed configuration values.
-    pub fn new(
+    pub(crate) fn new(
         empty_batch_cap: usize,
         flush_interval: u64,
         progress_interval: u64,
@@ -60,7 +61,7 @@ impl ImportDrainPolicy {
     /// A cap of one describes a batch of one block, which must take the
     /// single-block path, so it is reported as disabled rather than as a
     /// degenerate batch.
-    pub fn batching_enabled(&self) -> bool {
+    pub(crate) fn batching_enabled(&self) -> bool {
         self.empty_batch_cap >= 2
     }
 }
@@ -80,7 +81,7 @@ impl Default for ImportDrainPolicy {
 ///
 /// Returns the usable size and whether the configured value was reduced, so the
 /// importer can report a silently narrowed batch instead of ignoring it.
-pub fn clamp_empty_batch_size(configured: usize) -> (usize, bool) {
+pub(crate) fn clamp_empty_batch_size(configured: usize) -> (usize, bool) {
     if configured > MAX_EMPTY_BATCH_SIZE {
         (MAX_EMPTY_BATCH_SIZE, true)
     } else {
@@ -90,7 +91,7 @@ pub fn clamp_empty_batch_size(configured: usize) -> (usize, bool) {
 
 /// Why a decoded run of transaction-free blocks is being persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrainTrigger {
+pub(crate) enum DrainTrigger {
     /// Multi-block write-back is off, so each decoded block is persisted alone.
     BatchingDisabled,
     /// The configured batch cap was reached.
@@ -111,7 +112,7 @@ pub enum DrainTrigger {
 
 impl DrainTrigger {
     /// Stable low-cardinality label for logs.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::BatchingDisabled => "batching-disabled",
             Self::BatchCap => "batch-cap",
@@ -139,7 +140,7 @@ fn on_boundary(count: u64, interval: u64) -> bool {
 /// blocks already accepted by this run, and `last_pending_height` is the height
 /// of the newest decoded block. The function is pure: it never reads clocks, so
 /// the caller decides the heartbeat and every boundary is testable.
-pub fn empty_run_drain_trigger(
+pub(crate) fn empty_run_drain_trigger(
     pending_len: usize,
     imported: u64,
     last_pending_height: u32,
@@ -172,7 +173,7 @@ pub fn empty_run_drain_trigger(
 
 /// Chain-shape metadata for one decoded archive record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockMeta {
+pub(crate) struct BlockMeta {
     /// Height the record claims.
     pub index: u32,
     /// Hash of this block, computed while the payload was still owned here.
@@ -189,7 +190,7 @@ pub struct BlockMeta {
 /// block names a tip this process cannot read back, so only the links inside the
 /// run are checked and the header validator remains responsible for the first
 /// block, exactly as it is on the single-block path.
-pub fn validate_contiguous_run(
+pub(crate) fn validate_contiguous_run(
     parent: Option<UInt256>,
     blocks: &[BlockMeta],
 ) -> Result<(), String> {
@@ -231,7 +232,10 @@ pub fn validate_contiguous_run(
 }
 
 /// Rejects a run that is not a contiguous chain of transaction-free blocks.
-pub fn validate_empty_run(parent: Option<UInt256>, blocks: &[BlockMeta]) -> Result<(), String> {
+pub(crate) fn validate_empty_run(
+    parent: Option<UInt256>,
+    blocks: &[BlockMeta],
+) -> Result<(), String> {
     if let Some(bearing) = blocks.iter().find(|block| block.transaction_count != 0) {
         return Err(format!(
             "empty-block run rejected block {} with {} transactions",

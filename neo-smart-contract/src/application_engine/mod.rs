@@ -99,9 +99,11 @@ use crate::helper::Helper;
 use crate::iterators::StorageIterator;
 use crate::iterators::iterator::StorageIterator as _;
 use crate::manifest::ContractMethodDescriptor;
+use contract::NativeArgNullMask;
+pub use contract::{NativeAnyArgs, NativeStackItemOverride};
 pub use contract_metadata_cache::{
     CONTRACT_METADATA_CACHE_CAPACITY, ContractMetadataCache, ContractMetadataCacheStatsSnapshot,
-    ContractMetadataKey, contract_metadata_cache_stats,
+    ContractMetadataKey, contract_metadata_cache_stats, invalidate_global_contract_metadata_cache,
 };
 pub use contract_script_cache::{
     CONTRACT_SCRIPT_CACHE_CAPACITY, CONTRACT_SCRIPT_CACHE_MAX_BYTES,
@@ -157,6 +159,7 @@ use std::time::Duration;
 /// Opt-in wall-clock observation for host syscalls. Implementations must not
 /// mutate execution state; nested calls are included in their caller's elapsed time.
 pub trait ApplicationEngineProfiler: Send + Sync {
+    /// Records the elapsed wall-clock duration of a host syscall identified by `hash`.
     fn record_syscall(&self, hash: u32, elapsed: Duration);
 
     /// Counts executed opcodes without adding clock reads or allocation to the
@@ -229,6 +232,51 @@ fn interop_service_error(service: &str, error: String) -> VmError {
 fn interop_service_result(service: &str, result: StdResult<()>) -> VmResult<()> {
     result.map_err(|error| interop_service_error(service, error))
 }
+/// Pre-hashed 32-bit syscall IDs already carry cryptographic SHA-256 entropy.
+/// Spreading the `u32` via a single Fibonacci multiplication populates both low
+/// bucket bits and SwissTable top-7-bit control tags without SipHash overhead
+/// on every VM `SYSCALL` dispatch.
+#[derive(Clone, Copy, Default)]
+struct SyscallHashBuilder;
+
+#[derive(Default)]
+struct SyscallHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for SyscallHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = self
+                .hash
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.hash = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::BuildHasher for SyscallHashBuilder {
+    type Hasher = SyscallHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SyscallHasher::default()
+    }
+}
+
+type InteropHandlerMap = HashMap<u32, HostInteropHandler, SyscallHashBuilder>;
+
 struct VmEngineHost {
     engine: ExecutionEngine,
 }
@@ -258,7 +306,17 @@ struct PendingNativeCall {
     calling_script_hash: UInt160,
     contract_hash: UInt160,
     method: String,
+    has_return_value: bool,
     args: Vec<StackItem>,
+}
+/// Deferred argument cleanup and return-value push for a native contract call
+/// that loaded one or more VM callbacks (C# `NativeContract.Invoke` pops args
+/// and pushes the return value after `await task` resolves).
+#[derive(Clone, Debug)]
+struct PendingNativeCompletion {
+    native_frame_depth: usize,
+    arg_count: usize,
+    return_item: Option<StackItem>,
 }
 /// The Neo N3 application engine: executes smart contracts on the VM,
 /// charging GAS for syscalls and collecting notifications and logs.
@@ -266,11 +324,11 @@ pub struct ApplicationEngine {
     trigger: TriggerType,
     script_container: Option<Arc<dyn Verifiable>>,
     persisting_block: Option<Arc<Block>>,
-    protocol_settings: ProtocolSettings,
+    protocol_settings: Arc<ProtocolSettings>,
     gas_limit: i64,
-    gas_consumed: i64,
-    fee_amount: i64,
-    fee_consumed: i64,
+    gas_consumed: i128,
+    fee_amount: i128,
+    fee_consumed: i128,
     exec_fee_factor: u32,
     /// Per-opcode dynamic price calculators used since `HF_Huyao`
     /// (C# `ApplicationEngine.DynamicPriceTable`).
@@ -292,7 +350,7 @@ pub struct ApplicationEngine {
     storage_price: u32,
     call_flags: CallFlags,
     vm_engine: VmEngineHost,
-    interop_handlers: Arc<HashMap<u32, HostInteropHandler>>,
+    interop_handlers: Arc<InteropHandlerMap>,
     snapshot_cache: Arc<PersistenceDataCache>,
     original_snapshot_cache: Arc<PersistenceDataCache>,
     notifications: Vec<NotifyEventArgs>,
@@ -321,13 +379,17 @@ pub struct ApplicationEngine {
     /// Faun native-fee decisions for this transaction, including negative results.
     /// The outer key avoids allocating a method string on every cache hit.
     native_fee_whitelist: HashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
+    /// Per-transaction blocked-account decisions populated once policy state mutates.
+    native_blocked_accounts: HashMap<UInt160, bool>,
     /// Once contract or policy state changes, this engine must not publish
     /// speculative contract metadata or fee decisions into the block-wide cache.
     native_fee_cache_dirty: bool,
-    /// Per-transaction parsed script templates. Cloning a template creates a new
-    /// Script identity while sharing its immutable bytes and instruction table.
-    /// The process-wide content cache populated on a miss lives in `contracts`.
-    parsed_contract_scripts: HashMap<UInt160, (std::sync::Weak<ContractState>, Script)>,
+    /// Per-transaction parsed script cache preserving `Arc<Script>` reference
+    /// identity per `(contract_hash, caller_context_scope)`: pre-`HF_Huyao`,
+    /// calls from the same caller context share one `Arc<Script>` while nested
+    /// calls receive distinct `Arc<Script>` wrappers (matching C# `ClonedCache`
+    /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
+    parsed_contract_scripts: HashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
     storage_iterators: HashMap<u32, StorageIterator>,
     next_iterator_id: u32,
     current_script_hash: Option<UInt160>,
@@ -338,6 +400,11 @@ pub struct ApplicationEngine {
     entry_script_hash: Option<UInt160>,
     invocation_counter: HashMap<UInt160, u32>,
     pending_native_calls: Vec<PendingNativeCall>,
+    /// Native call completions deferred until all queued callbacks return to `native_frame_depth`.
+    pending_native_completions: Vec<PendingNativeCompletion>,
+    /// Stack depths (caller depth after pop) of active `CallFromNativeContract*` frames
+    /// (mirrors C# `ApplicationEngine.contractTasks` keyed by loaded context).
+    native_callback_depths: Vec<usize>,
     nonce_data: [u8; 16],
     random_times: u32,
     diagnostic: Option<Box<dyn Diagnostic>>,
@@ -347,6 +414,9 @@ pub struct ApplicationEngine {
     /// never reaches it, so a random contract cannot forge the node-halt
     /// signal the ledger derives from this field.
     unknown_hardfork_fault: Option<String>,
+    native_arg_null_mask: Option<contract::NativeArgNullMask>,
+    native_any_args: Option<contract::NativeAnyArgs>,
+    native_stack_item_override: Option<contract::NativeStackItemOverride>,
     states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     event_observer: Option<Arc<dyn EngineEventObserver>>,
     profiler: Option<Arc<dyn ApplicationEngineProfiler>>,
@@ -356,12 +426,40 @@ pub struct ApplicationEngine {
     /// performs no allocation and no bookkeeping at all. The mutex is only
     /// needed because read-only storage paths must record too; it is never
     /// contended, since one engine is owned by one execution thread.
-    rw_set_tracker: Mutex<Option<RwSetTracker>>,
+    rw_set_tracker: Arc<Mutex<Option<RwSetTracker>>>,
     /// Lock-free gate every recording site checks before touching
     /// `rw_set_tracker`, so the disabled path costs one relaxed load and never
     /// enters the mutex. It mirrors `rw_set_tracker.is_some()`, is only written
     /// by the engine's owning thread, and is therefore `Relaxed`.
     rw_set_tracking: AtomicBool,
+}
+
+impl std::fmt::Debug for ApplicationEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplicationEngine")
+            .field("trigger", &self.trigger)
+            .field("gas_limit", &self.gas_limit)
+            .field("gas_consumed", &self.gas_consumed)
+            .field("fee_amount", &self.fee_amount)
+            .field("fee_consumed", &self.fee_consumed)
+            .field("exec_fee_factor", &self.exec_fee_factor)
+            .field("storage_price", &self.storage_price)
+            .field("call_flags", &self.call_flags)
+            .field("use_dynamic_pricing", &self.use_dynamic_pricing)
+            .field("whitelisted", &self.whitelisted)
+            .field("current_script_hash", &self.current_script_hash)
+            .field("calling_script_hash", &self.calling_script_hash)
+            .field("entry_script_hash", &self.entry_script_hash)
+            .field("contracts_loaded", &self.contracts.len())
+            .field("notifications_count", &self.notifications.len())
+            .field("logs_count", &self.logs.len())
+            .field("fault_exception", &self.fault_exception)
+            .field(
+                "rw_set_tracking",
+                &self.rw_set_tracking.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 mod contract_metadata_cache;
 mod contract_script_cache;

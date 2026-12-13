@@ -1,5 +1,4 @@
 use super::*;
-use crate::contract_script::build_dynamic_call_script;
 use crate::test_helpers::{
     invoke_response_empty, invoke_response_integer, localhost_binding_permitted, mock_block_count,
     mock_calculate_network_fee, mock_invokescript,
@@ -246,9 +245,8 @@ async fn token_info_with_balance_fetches_balance() {
 
     let account =
         WalletHelper::to_script_hash(&address, settings.address_version).expect("account");
-    let balance_args = vec![serde_json::json!(account.to_string())];
     let balance_script =
-        build_dynamic_call_script(&script_hash, "balanceOf", &balance_args, CallFlags::ALL)
+        build_hash160_call_script(&script_hash, "balanceOf", &account, CallFlags::ALL)
             .expect("balance script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
     mock_invokescript(&mut server, &balance_script_b64, invoke_balance_response);
@@ -398,14 +396,9 @@ async fn create_transfer_tx_with_from_builds_transaction() {
     let transfer_script_b64 = general_purpose::STANDARD.encode(&transfer_script);
     mock_invokescript(&mut server, &transfer_script_b64, &invoke_response_empty(0));
 
-    let balance_args = vec![serde_json::json!(from.to_string())];
-    let balance_script = build_dynamic_call_script(
-        &GasToken::new().hash(),
-        "balanceOf",
-        &balance_args,
-        CallFlags::ALL,
-    )
-    .expect("balance script");
+    let balance_script =
+        build_hash160_call_script(&GasToken::new().hash(), "balanceOf", &from, CallFlags::ALL)
+            .expect("balance script");
     let balance_script_b64 = general_purpose::STANDARD.encode(balance_script);
     mock_invokescript(
         &mut server,
@@ -469,11 +462,10 @@ async fn create_transfer_tx_multi_sig_builds_transaction() {
     let transfer_script_b64 = general_purpose::STANDARD.encode(&transfer_script);
     mock_invokescript(&mut server, &transfer_script_b64, &invoke_response_empty(0));
 
-    let balance_args = vec![serde_json::json!(sender.to_string())];
-    let balance_script = build_dynamic_call_script(
+    let balance_script = build_hash160_call_script(
         &GasToken::new().hash(),
         "balanceOf",
-        &balance_args,
+        &sender,
         CallFlags::ALL,
     )
     .expect("balance script");
@@ -556,6 +548,7 @@ fn transfer_script_includes_call_flags_and_assert() {
     expected.emit_push(&to.to_array());
     expected.emit_push(&from.to_array());
     expected.emit_push_int(4);
+    expected.emit_pack();
     expected.emit_push_int(CallFlags::ALL.bits() as i64);
     expected.emit_push(b"transfer");
     expected.emit_push(&script_hash.to_array());
@@ -594,6 +587,7 @@ fn transfer_script_encodes_empty_string_data() {
     expected.emit_push(&to.to_array());
     expected.emit_push(&from.to_array());
     expected.emit_push_int(4);
+    expected.emit_pack();
     expected.emit_push_int(CallFlags::ALL.bits() as i64);
     expected.emit_push(b"transfer");
     expected.emit_push(&script_hash.to_array());
@@ -625,6 +619,7 @@ fn transfer_script_skips_assert_when_disabled() {
     expected.emit_push(&to.to_array());
     expected.emit_push(&from.to_array());
     expected.emit_push_int(4);
+    expected.emit_pack();
     expected.emit_push_int(CallFlags::ALL.bits() as i64);
     expected.emit_push(b"transfer");
     expected.emit_push(&script_hash.to_array());
@@ -656,4 +651,150 @@ fn make_script_includes_call_flags() {
         .expect("syscall");
 
     assert_eq!(script, expected.to_array());
+}
+
+#[tokio::test]
+async fn create_transfer_tx_multi_sig_rejects_invalid_quorum_without_panic() {
+    let url = Url::parse("http://localhost").expect("url");
+    let client = RpcClient::builder(url).build().expect("build client");
+    let api = Nep17Api::new(Arc::new(client));
+
+    let err = api
+        .create_transfer_tx_multi_sig_with_assert(
+            &UInt160::zero(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            &UInt160::zero(),
+            BigInt::from(1u8),
+            None,
+            false,
+        )
+        .await
+        .expect_err("invalid quorum must return Err rather than panic");
+    assert!(matches!(err, RpcError::Core(_)));
+
+    let mut mgr = crate::TransactionManager::new(
+        neo_protocol::payloads::Transaction::new(),
+        api.rpc_client.clone(),
+    );
+    let key = neo_wallets::KeyPair::generate().expect("keypair");
+    let err = mgr
+        .add_multi_sig(&key, 0, Vec::new())
+        .expect_err("add_multi_sig must return Err cleanly");
+    assert!(matches!(err, RpcError::Core(_)));
+    let err2 = mgr
+        .add_multi_sig_with_keys(vec![key], 2, Vec::new())
+        .expect_err("add_multi_sig_with_keys must return Err cleanly");
+    assert!(matches!(err2, RpcError::Core(_)));
+}
+
+#[tokio::test]
+async fn token_info_from_state_rejects_fault_and_truncated_stack() {
+    use crate::models::RpcContractState;
+    use neo_smart_contract::contract_state::ContractState;
+
+    if !localhost_binding_permitted() {
+        return;
+    }
+
+    let mut server = Server::new_async().await;
+    let mut contract_state = ContractState::default();
+    contract_state.manifest.name = "BadToken".to_string();
+    let state = RpcContractState { contract_state };
+
+    // 1. FAULT state must return InvalidResponse rather than synthesizing empty symbol / 0 decimals.
+    let _fault_mock = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""method"\s*:\s*"invokescript""#.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "script": "",
+                    "state": "FAULT",
+                    "gasconsumed": "100",
+                    "exception": "boom",
+                    "stack": []
+                }
+            }"#,
+        )
+        .expect(1)
+        .create();
+    let url = Url::parse(&server.url()).expect("url");
+    let client = RpcClient::builder(url).build().expect("client");
+    let api = Nep17Api::new(Arc::new(client));
+    let err = api
+        .token_info_from_state(state.clone())
+        .await
+        .expect_err("FAULT must fail");
+    assert!(matches!(err, RpcError::InvalidResponse { .. }));
+
+    // 2. HALT with fewer than 3 stack items must return InvalidResponse.
+    let _short_mock = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""method"\s*:\s*"invokescript""#.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "script": "",
+                    "state": "HALT",
+                    "gasconsumed": "100",
+                    "exception": null,
+                    "stack": [{"type": "ByteString", "value": "TkVP"}]
+                }
+            }"#,
+        )
+        .expect(1)
+        .create();
+    let err = api
+        .token_info_from_state(state)
+        .await
+        .expect_err("truncated stack must fail");
+    assert!(matches!(err, RpcError::InvalidResponse { .. }));
+}
+
+#[tokio::test]
+async fn nep17_api_balance_of_rejects_faulted_invoke_result() {
+    if !localhost_binding_permitted() {
+        return;
+    }
+
+    let mut server = Server::new_async().await;
+    let _fault_mock = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""method"\s*:\s*"invokescript""#.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "script": "",
+                    "state": "FAULT",
+                    "gasconsumed": "100",
+                    "exception": "boom",
+                    "stack": [{"type": "Integer", "value": "999"}]
+                }
+            }"#,
+        )
+        .expect(1)
+        .create();
+
+    let url = Url::parse(&server.url()).expect("url");
+    let client = RpcClient::builder(url).build().expect("client");
+    let api = Nep17Api::new(Arc::new(client));
+    let err = api
+        .balance_of(&UInt160::zero(), &UInt160::zero())
+        .await
+        .expect_err("FAULT balance_of must fail");
+    assert!(matches!(err, RpcError::InvalidResponse { .. }));
 }

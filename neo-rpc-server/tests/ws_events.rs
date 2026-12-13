@@ -1,4 +1,6 @@
-use neo_primitives::UInt256;
+//! Integration tests for WebSocket event wire formatting and notification serialization.
+
+use neo_primitives::{UInt160, UInt256};
 use neo_rpc_server::{WsEvent, WsEventType, WsNotification};
 use serde_json::json;
 
@@ -56,10 +58,13 @@ fn websocket_notification_keeps_neo_notification_field_names() {
 
 #[test]
 fn websocket_event_constructors_prefix_hashes() {
-    let hash = UInt256::from_bytes(&[0xabu8; 32]).expect("hash");
-    let other_hash = UInt256::from_bytes(&[0xcdu8; 32]).expect("other hash");
-    let expected = format!("0x{}", "ab".repeat(32));
-    let other_expected = format!("0x{}", "cd".repeat(32));
+    let raw_a: Vec<u8> = (0u8..32).collect();
+    let raw_b: Vec<u8> = (32u8..64).collect();
+    let hash = UInt256::from_bytes(&raw_a).expect("hash");
+    let other_hash = UInt256::from_bytes(&raw_b).expect("other hash");
+    let expected = hash.to_string();
+    let other_expected = other_hash.to_string();
+    assert!(expected.starts_with("0x1f1e1d1c"));
 
     let block = WsEvent::block_added(&hash, 7);
     assert_eq!(
@@ -79,9 +84,15 @@ fn websocket_event_constructors_prefix_hashes() {
         json!({ "hashes": [expected, other_expected], "reason": "expired" })
     );
 
-    let notification = WsEvent::notification(&hash, "Transfer", json!([]));
+    let contract_raw: Vec<u8> = (0u8..20).collect();
+    let contract = UInt160::from_bytes(&contract_raw).expect("contract");
+    let expected_contract = contract.to_string();
+    assert!(expected_contract.starts_with("0x"));
+    assert_eq!(expected_contract.len(), 42);
+
+    let notification = WsEvent::notification(&contract, "Transfer", json!([]));
     assert_eq!(
         WsNotification::from_event(&notification).params,
-        json!({ "contract": expected, "eventname": "Transfer", "state": [] })
+        json!({ "contract": expected_contract, "eventname": "Transfer", "state": [] })
     );
 }

@@ -18,10 +18,9 @@ use neo_json::{JObject, JToken};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 /// NEP11 transfers for an address matching C# `RpcNep11Transfers`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep11Transfers {
     /// User script hash.
     pub user_script_hash: UInt160,
@@ -58,7 +57,7 @@ impl RpcNep11Transfers {
 }
 
 /// Individual NEP11 transfer entry matching C# `RpcNep11Transfer`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep11Transfer {
     /// Token id as raw bytes.
     pub token_id: Vec<u8>,
@@ -126,6 +125,20 @@ impl RpcNep11Transfer {
         })
     }
 }
+
+wire_serde!(
+    RpcNep11Transfers,
+    RpcNep11Transfers::to_json,
+    RpcNep11Transfers::from_json,
+    render ProtocolSettings::default_settings()
+);
+
+wire_serde!(
+    RpcNep11Transfer,
+    RpcNep11Transfer::to_json,
+    RpcNep11Transfer::from_json,
+    render ProtocolSettings::default_settings()
+);
 
 #[cfg(test)]
 mod tests {
@@ -206,5 +219,11 @@ mod tests {
                 UInt256::zero()
             )
         );
+        let wire = JToken::Object(entry.to_json(&ProtocolSettings::default_settings()));
+        let via_serde = serde_json::to_value(&entry).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        let decoded: RpcNep11Transfer = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(decoded.token_id, vec![1, 2, 3]);
+        assert_eq!(decoded.amount, BigInt::from(7));
     }
 }

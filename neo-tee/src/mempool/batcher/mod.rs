@@ -70,6 +70,6 @@
 //! In production deployments, maintain a registry of known contract addresses
 //! to further improve classification accuracy.
 
-pub mod contract_batcher;
+pub(super) mod contract_batcher;
 
 pub use contract_batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};

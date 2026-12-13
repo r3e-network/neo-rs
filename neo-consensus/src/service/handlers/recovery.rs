@@ -6,7 +6,7 @@ use crate::messages::{
     ConsensusPayload, PreparationPayloadCompact, PrepareRequestMessage, PrepareResponseMessage,
     RecoveryMessage,
 };
-use crate::{ChangeViewReason, ConsensusMessageType, ConsensusResult};
+use crate::{ChangeViewReason, ConsensusError, ConsensusMessageType, ConsensusResult};
 use tracing::{debug, info};
 
 impl ConsensusService {
@@ -21,21 +21,17 @@ impl ConsensusService {
             "Received RecoveryRequest"
         );
 
+        if payload.data.len() != 8 {
+            return Err(ConsensusError::invalid_proposal(format!(
+                "RecoveryRequest payload must be 8 bytes, got {}",
+                payload.data.len()
+            )));
+        }
+
         // SECURITY: Verify the requestor's signature
         self.verify_payload_signature(payload, "RecoveryRequest")?;
 
-        if !self.should_send_recovery_response(payload.validator_index)? {
-            return Ok(());
-        }
-
-        // Build and send recovery message with current state
-        let recovery = self.build_recovery_message()?;
-
-        let payload =
-            self.create_payload(ConsensusMessageType::RecoveryMessage, recovery.serialize())?;
-        self.broadcast(payload)?;
-
-        Ok(())
+        self.maybe_send_recovery_response(payload)
     }
 
     /// Handles `RecoveryMessage` with a scoped recovery-replay guard.
@@ -99,10 +95,12 @@ impl ConsensusService {
                 return Ok(());
             }
 
-            const CANDIDATE_REASONS: [ChangeViewReason; 5] = [
+            const CANDIDATE_REASONS: [ChangeViewReason; 7] = [
                 ChangeViewReason::Timeout,
                 ChangeViewReason::ChangeAgreement,
                 ChangeViewReason::TxNotFound,
+                ChangeViewReason::TxInvalid,
+                ChangeViewReason::TxRejectedByPolicy,
                 ChangeViewReason::BlockRejectedByPolicy,
                 ChangeViewReason::BlockInvalid,
             ];
@@ -155,6 +153,7 @@ impl ConsensusService {
             }
         }
 
+        let commit_sent = self.context.has_sent_commit();
         if message_view == self.context.view_number
             && !commit_sent
             && !self.context.not_accepting_payloads_due_to_view_changing()
@@ -163,10 +162,13 @@ impl ConsensusService {
                 && let Some(ref prep_req) = recovery.prepare_request_message
             {
                 let primary_index = self.context.primary_index();
-                if let Some(primary_prep) = recovery
-                    .preparation_messages
-                    .iter()
-                    .find(|p| p.validator_index == primary_index)
+                if prep_req.block_index == payload.block_index
+                    && prep_req.view_number == message_view
+                    && prep_req.validator_index == primary_index
+                    && let Some(primary_prep) = recovery
+                        .preparation_messages
+                        .iter()
+                        .find(|p| p.validator_index == primary_index)
                     && let Some(signature) =
                         signature_from_invocation_script(&primary_prep.invocation_script)
                 {
@@ -361,40 +363,24 @@ impl ConsensusService {
             self.my_index()?,
         );
 
-        let view_number = self.context.view_number;
         let change_view_limit = self.context.m();
-        let mut change_views: Vec<ChangeViewPayloadCompact> = self
+        for (&validator_index, entry) in self
             .context
-            .change_views
+            .last_change_views
             .iter()
-            .filter_map(|(&validator_index, &(new_view, _reason))| {
-                if new_view < view_number {
-                    return None;
-                }
-                let original_view_number = new_view.saturating_sub(1);
-                let timestamp = self
-                    .context
-                    .last_change_view_timestamps
-                    .get(&validator_index)
-                    .copied()
-                    .unwrap_or(0);
-                let invocation_script = self
-                    .context
-                    .change_view_invocations
-                    .get(&validator_index)
-                    .cloned()
-                    .unwrap_or_default();
-                Some(ChangeViewPayloadCompact {
+            .take(change_view_limit)
+        {
+            if entry.invocation_script.is_empty() {
+                continue;
+            }
+            recovery
+                .change_view_messages
+                .push(ChangeViewPayloadCompact {
                     validator_index,
-                    original_view_number,
-                    timestamp,
-                    invocation_script,
-                })
-            })
-            .collect();
-        change_views.sort_by_key(|p| p.validator_index);
-        for payload in change_views.into_iter().take(change_view_limit) {
-            recovery.change_view_messages.push(payload);
+                    original_view_number: entry.original_view,
+                    timestamp: entry.timestamp,
+                    invocation_script: entry.invocation_script.clone(),
+                });
         }
 
         let primary_index = self.context.primary_index();
@@ -442,7 +428,17 @@ impl ConsensusService {
         }
 
         for (&validator_index, invocation_script) in &self.context.prepare_responses {
+            if invocation_script.is_empty() {
+                continue;
+            }
             if validator_index == primary_index && include_prepare_request {
+                continue;
+            }
+            if !include_prepare_request
+                && let Some(selected_hash) = recovery.preparation_hash
+                && self.context.prepare_response_hashes.get(&validator_index)
+                    != Some(&selected_hash)
+            {
                 continue;
             }
             recovery
@@ -453,28 +449,32 @@ impl ConsensusService {
                 });
         }
 
-        // C# includes ALL stored commits in the recovery message, not only the
-        // local node's own commit. This allows recovering peers to gather every
-        // commit signature they need to assemble the finalised block.
-        for (&validator_index, signature) in &self.context.commits {
-            let invocation_script = self
-                .context
-                .commit_invocations
-                .get(&validator_index)
-                .cloned()
-                .unwrap_or_default();
-            let commit_view = self
-                .context
-                .commit_view_numbers
-                .get(&validator_index)
-                .copied()
-                .unwrap_or(self.context.view_number);
-            recovery.commit_messages.push(CommitPayloadCompact {
-                view_number: commit_view,
-                validator_index,
-                signature: signature.clone(),
-                invocation_script,
-            });
+        // C# includes stored commits only after this node has sent its own Commit
+        // (`CommitSent`), skipping any entry without a witness invocation script.
+        if self.context.has_sent_commit() {
+            for (&validator_index, signature) in &self.context.commits {
+                let Some(invocation_script) = self
+                    .context
+                    .commit_invocations
+                    .get(&validator_index)
+                    .filter(|inv| !inv.is_empty())
+                    .cloned()
+                else {
+                    continue;
+                };
+                let commit_view = self
+                    .context
+                    .commit_view_numbers
+                    .get(&validator_index)
+                    .copied()
+                    .unwrap_or(self.context.view_number);
+                recovery.commit_messages.push(CommitPayloadCompact {
+                    view_number: commit_view,
+                    validator_index,
+                    signature: signature.clone(),
+                    invocation_script,
+                });
+            }
         }
 
         Ok(recovery)

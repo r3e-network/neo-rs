@@ -31,7 +31,7 @@ cors_enabled = false
 auth_enabled = true
 rpc_user = "neo"
 rpc_pass = "change-me-production-rpc-password"
-max_gas_invoke = 50000000
+max_gas_invoke = 50
 max_iterator_results = 100
 disabled_methods = ["openwallet"]
 

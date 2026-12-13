@@ -12,10 +12,9 @@
 use neo_json::{JArray, JObject, JToken};
 use neo_primitives::UInt256;
 use neo_protocol::witness::Witness;
-use serde::{Deserialize, Serialize};
 
 /// State root information matching C# `RpcStateRoot`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcStateRoot {
     /// Version
     pub version: u8,
@@ -80,17 +79,23 @@ impl RpcStateRoot {
             JToken::String(self.root_hash.to_string()),
         );
 
-        if let Some(witness) = &self.witness {
-            let witness_json = super::super::utility::witness_to_json(witness);
-            json.insert(
-                "witnesses".to_string(),
-                JToken::Array(JArray::from(vec![JToken::Object(witness_json)])),
-            );
-        }
+        let witnesses = match &self.witness {
+            Some(witness) => {
+                let witness_json = super::super::utility::witness_to_json(witness);
+                vec![JToken::Object(witness_json)]
+            }
+            None => Vec::new(),
+        };
+        json.insert(
+            "witnesses".to_string(),
+            JToken::Array(JArray::from(witnesses)),
+        );
 
         json
     }
 }
+
+wire_serde!(RpcStateRoot, RpcStateRoot::to_json, RpcStateRoot::from_json);
 
 #[cfg(test)]
 mod tests {
@@ -154,6 +159,12 @@ mod tests {
             witness: None,
         };
         let json = root.to_json();
+        assert_eq!(
+            json.get("witnesses")
+                .and_then(JToken::as_array)
+                .map(JArray::len),
+            Some(0)
+        );
         let parsed = RpcStateRoot::from_json(&json).expect("state root");
         assert_eq!(parsed.version, 1);
         assert_eq!(parsed.index, 10);
@@ -182,6 +193,12 @@ mod tests {
             witness: Some(witness),
         };
         let json = root.to_json();
+        assert_eq!(
+            json.get("witnesses")
+                .and_then(JToken::as_array)
+                .map(JArray::len),
+            Some(1)
+        );
         let parsed = RpcStateRoot::from_json(&json).expect("state root");
         assert!(parsed.witness.is_some());
         let parsed_witness = parsed.witness.unwrap();

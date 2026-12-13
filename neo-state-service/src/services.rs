@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// (see `super::store`). The canonical ledger service trait
 /// lives in `neo-ledger` (`neo_ledger::services::LedgerService`).
 pub trait StateStoreService: Send + Sync {
+    /// Records a newly validated state root in the store.
     fn on_new_state_root(&self, state_root: StateRoot) -> bool;
 
     /// Stages local-root progress in the block's atomic precommit snapshot.
@@ -30,8 +31,18 @@ pub trait StateStoreService: Send + Sync {
     /// Get the current local root index
     fn local_root_index(&self) -> u64;
 
+    /// Highest locally computed state-root height, or `None` if no root has been persisted yet.
+    fn local_root_index_opt(&self) -> Option<u32> {
+        Some(u32::try_from(self.local_root_index()).unwrap_or(u32::MAX))
+    }
+
     /// Get the current validated root index
     fn validated_root_index(&self) -> u64;
+
+    /// Highest quorum-validated state-root height, or `None` if none has been accepted yet.
+    fn validated_root_index_opt(&self) -> Option<u32> {
+        Some(u32::try_from(self.validated_root_index()).unwrap_or(u32::MAX))
+    }
 
     /// Set a fetcher for reference state roots
     fn set_reference_root_fetcher(

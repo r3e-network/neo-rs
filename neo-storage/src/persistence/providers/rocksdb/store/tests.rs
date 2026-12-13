@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 #[test]
 fn property_bytes_reads_the_value_not_the_parenthesised_key() {
@@ -95,8 +96,6 @@ fn store_cache_profiling_observes_commit_without_changing_data() {
     assert_eq!(
         profiler.0.lock().as_slice(),
         &[
-            StoreCommitStage::WriterSnapshotOpen,
-            StoreCommitStage::ChangeApplication,
             StoreCommitStage::WriteBatchBuild,
             StoreCommitStage::DatabaseWrite,
             StoreCommitStage::CacheInvalidation,
@@ -174,4 +173,260 @@ fn pending_writes_commit_in_ascending_key_order_without_losing_operations() {
     assert_eq!(store.try_get(&b"a".to_vec()).unwrap(), b"one");
     assert_eq!(store.try_get(&b"b".to_vec()).unwrap(), b"two");
     assert!(store.try_get(&b"c".to_vec()).is_none());
+}
+
+#[test]
+fn cloned_rocksdb_store_shares_batch_config_and_wal_gen_counters() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("shared-batch-config"),
+        ..StorageConfig::default()
+    };
+    let store =
+        RocksDbStore::open(&config, WriteBatchConfig::durable(), &None, false, false).unwrap();
+    let cloned = store.clone();
+
+    store.enable_fast_sync_mode();
+    assert!(cloned.batch_config.read().disable_wal);
+
+    store.disable_fast_sync_mode();
+    assert!(!cloned.batch_config.read().disable_wal);
+}
+
+#[test]
+fn rocksdb_find_backward_from_bounds_scan_on_store_and_snapshots() {
+    use crate::persistence::{ReadOnlyStoreGeneric, Store, WriteStore};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("bounded-reverse"),
+        ..StorageConfig::default()
+    };
+    let mut store =
+        RocksDbStore::open(&config, WriteBatchConfig::default(), &None, false, false).unwrap();
+    for i in 0u16..500 {
+        let mut key = vec![0x01];
+        key.extend_from_slice(&i.to_be_bytes());
+        store.put(key, i.to_be_bytes().to_vec()).unwrap();
+    }
+    let upper = [0x01u8, 0x00, 0x27].to_vec(); // index 39
+    let prefix = vec![0x01u8];
+
+    let store_rows: Vec<u16> = store
+        .find_backward_from(Some(&prefix), &upper)
+        .take(5)
+        .map(|(k, _)| u16::from_be_bytes([k[1], k[2]]))
+        .collect();
+    assert_eq!(store_rows, vec![39, 38, 37, 36, 35]);
+
+    // Clean snapshot bounded seek
+    let clean_snap = store.snapshot();
+    let clean_rows: Vec<u16> = clean_snap
+        .find_backward_from(Some(&prefix), &upper)
+        .take(5)
+        .map(|(k, _)| u16::from_be_bytes([k[1], k[2]]))
+        .collect();
+    assert_eq!(clean_rows, vec![39, 38, 37, 36, 35]);
+
+    // Dirty snapshot with an uncommitted delete of 38 and insert of 39's suffix
+    let mut dirty_snap = store.snapshot();
+    {
+        let dirty = Arc::get_mut(&mut dirty_snap).unwrap();
+        dirty.delete(vec![0x01, 0x00, 38]).unwrap();
+        dirty.put(vec![0x01, 0x00, 39, 0x01], vec![9]).unwrap();
+    }
+    let dirty_rows: Vec<Vec<u8>> = dirty_snap
+        .find_backward_from(Some(&prefix), &upper)
+        .take(4)
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(
+        dirty_rows,
+        vec![
+            vec![0x01, 0x00, 39, 0x01],
+            vec![0x01, 0x00, 39],
+            vec![0x01, 0x00, 37],
+            vec![0x01, 0x00, 36],
+        ]
+    );
+
+    // Inverted bounds (upper_bound_prefix < key_prefix) must return empty cleanly.
+    assert_eq!(
+        store
+            .find_backward_from(Some(&vec![0x05]), &vec![0x01])
+            .count(),
+        0
+    );
+    assert_eq!(
+        clean_snap
+            .find_backward_from(Some(&vec![0x05]), &vec![0x01])
+            .count(),
+        0
+    );
+    assert_eq!(
+        dirty_snap
+            .find_backward_from(Some(&vec![0x05]), &vec![0x01])
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn seek_limited_without_prefix_uses_serialized_byte_order_across_signed_ids() {
+    use crate::StorageKey;
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{ReadOnlyStore, SeekDirection};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("seek-signed-ids"),
+        ..StorageConfig::default()
+    };
+    let mut rocks =
+        RocksDbStore::open(&config, WriteBatchConfig::default(), &None, false, false).unwrap();
+    let mut mem = MemoryStore::new();
+
+    let entries = [
+        (StorageKey::new(10, b"pos10".to_vec()), b"v10".to_vec()),
+        (StorageKey::new(20, b"pos20".to_vec()), b"v20".to_vec()),
+        (StorageKey::new(-5, b"neg5".to_vec()), b"vn5".to_vec()),
+        (StorageKey::new(-1, b"neg1".to_vec()), b"vn1".to_vec()),
+    ];
+    for (k, v) in &entries {
+        rocks.put(k.to_array(), v.clone()).unwrap();
+        mem.put(k.to_array(), v.clone()).unwrap();
+    }
+
+    // Forward without prefix from positive contract id 10 must include negative native IDs (-5, -1)
+    // whose serialized LE bytes start with 0xFB / 0xFF (after 0x0A).
+    let start_pos = StorageKey::new(10, b"pos10".to_vec());
+    assert_eq!(
+        rocks.seek_limited(None, Some(&start_pos), SeekDirection::Forward, 10),
+        mem.seek_limited(None, Some(&start_pos), SeekDirection::Forward, 10)
+    );
+
+    // Backward without prefix from negative contract id -1 must include positive IDs (20, 10).
+    let start_neg = StorageKey::new(-1, b"neg1".to_vec());
+    assert_eq!(
+        rocks.seek_limited(None, Some(&start_neg), SeekDirection::Backward, 10),
+        mem.seek_limited(None, Some(&start_neg), SeekDirection::Backward, 10)
+    );
+}
+
+#[test]
+fn seek_limited_with_prefix_intersects_out_of_prefix_cursors_across_backends_and_snapshots() {
+    use crate::StorageKey;
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{ReadOnlyStore, SeekDirection, StoreCache};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("seek-prefix-cursor"),
+        ..StorageConfig::default()
+    };
+    let mut rocks =
+        RocksDbStore::open(&config, WriteBatchConfig::default(), &None, false, false).unwrap();
+    let mut mem = MemoryStore::new();
+
+    for (k, v) in [
+        (StorageKey::new(4, b"a".to_vec()), b"v4".to_vec()),
+        (StorageKey::new(5, b"a".to_vec()), b"v5a".to_vec()),
+        (StorageKey::new(5, b"b".to_vec()), b"v5b".to_vec()),
+        (StorageKey::new(6, b"a".to_vec()), b"v6".to_vec()),
+        (StorageKey::new(-1, b"neg".to_vec()), b"vn1".to_vec()),
+    ] {
+        rocks.put(k.to_array(), v.clone()).unwrap();
+        mem.put(k.to_array(), v).unwrap();
+    }
+
+    let rocks_snap = StoreCache::new(Arc::new(rocks.clone()));
+    let mem_snap = StoreCache::new(Arc::new(mem.clone()));
+    let prefix5 = StorageKey::new(5, Vec::new());
+    let before = StorageKey::new(4, b"z".to_vec());
+    let after_pos = StorageKey::new(6, b"a".to_vec());
+    let after_neg = StorageKey::new(-1, b"neg".to_vec());
+
+    // Forward with cursor past prefix (positive OR negative serialized-after id) must be empty.
+    for cursor in [&after_pos, &after_neg] {
+        assert!(
+            rocks
+                .seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Forward, 10)
+                .is_empty()
+        );
+        assert!(
+            mem.seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Forward, 10)
+                .is_empty()
+        );
+        assert!(
+            rocks_snap
+                .seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Forward, 10)
+                .is_empty()
+        );
+        assert!(
+            mem_snap
+                .seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Forward, 10)
+                .is_empty()
+        );
+    }
+
+    // Backward with cursor before prefix must be empty.
+    assert!(
+        rocks
+            .seek_limited(Some(&prefix5), Some(&before), SeekDirection::Backward, 10)
+            .is_empty()
+    );
+    assert!(
+        mem.seek_limited(Some(&prefix5), Some(&before), SeekDirection::Backward, 10)
+            .is_empty()
+    );
+    assert!(
+        rocks_snap
+            .seek_limited(Some(&prefix5), Some(&before), SeekDirection::Backward, 10)
+            .is_empty()
+    );
+    assert!(
+        mem_snap
+            .seek_limited(Some(&prefix5), Some(&before), SeekDirection::Backward, 10)
+            .is_empty()
+    );
+
+    // Forward from before-prefix cursor returns full prefix 5 range.
+    let expected_fwd = vec![
+        (
+            StorageKey::new(5, b"a".to_vec()),
+            StorageItem::from_bytes(b"v5a".to_vec()),
+        ),
+        (
+            StorageKey::new(5, b"b".to_vec()),
+            StorageItem::from_bytes(b"v5b".to_vec()),
+        ),
+    ];
+    assert_eq!(
+        rocks.seek_limited(Some(&prefix5), Some(&before), SeekDirection::Forward, 10),
+        expected_fwd
+    );
+    assert_eq!(
+        mem.seek_limited(Some(&prefix5), Some(&before), SeekDirection::Forward, 10),
+        expected_fwd
+    );
+
+    // Backward from past-prefix cursor returns reverse prefix 5 range.
+    let expected_bwd = vec![expected_fwd[1].clone(), expected_fwd[0].clone()];
+    for cursor in [&after_pos, &after_neg] {
+        assert_eq!(
+            rocks.seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Backward, 10),
+            expected_bwd
+        );
+        assert_eq!(
+            mem.seek_limited(Some(&prefix5), Some(cursor), SeekDirection::Backward, 10),
+            expected_bwd
+        );
+    }
+
+    // StoreCache::seek_limited without prefix respects serialized byte order for signed IDs.
+    let start_pos = StorageKey::new(5, b"b".to_vec());
+    assert_eq!(
+        rocks_snap.seek_limited(None, Some(&start_pos), SeekDirection::Forward, 10),
+        mem_snap.seek_limited(None, Some(&start_pos), SeekDirection::Forward, 10)
+    );
 }

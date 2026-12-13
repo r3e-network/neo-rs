@@ -12,6 +12,7 @@ use neo_primitives::{BigDecimal, UInt160};
 
 /// Represents an output of a transfer.
 /// Matches C# TransferOutput class exactly
+#[derive(Debug)]
 pub struct TransferOutput {
     /// The id of the asset to transfer.
     /// Matches C# AssetId field

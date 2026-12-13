@@ -99,7 +99,7 @@ pub(super) async fn hash_response_body(
 /// range fetches.
 pub(super) async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, String) {
     let Ok(response) = builder.send().await else {
-        return (OracleResponseCode::Timeout, String::new());
+        return (OracleResponseCode::Error, String::new());
     };
 
     if let Some(code) = map_neofs_status(response.status()) {

@@ -112,6 +112,9 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     if let Some(pass) = &cli.rpc_pass {
         node_config.rpc.rpc_pass = Some(Zeroizing::new(pass.clone()));
     }
+    if cli.rpc_user.is_some() || cli.rpc_pass.is_some() {
+        node_config.rpc.auth_enabled = true;
+    }
     if let Some(cert) = &cli.rpc_tls_cert {
         node_config.rpc.tls_cert_file = Some(cert.clone());
     }
@@ -149,13 +152,6 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
         let mut disabled = node_config.rpc.disabled_methods.clone();
         for &method in HARDENED_DISABLED_METHODS {
             if !disabled.iter().any(|m| m.eq_ignore_ascii_case(method)) {
-                if method == "sendrawtransaction" {
-                    tracing::warn!(
-                        "RPC hardened mode: sendrawtransaction is disabled. \
-                        Clients attempting to send transactions will receive \
-                        -600 Access denied."
-                    );
-                }
                 disabled.push(method.to_string());
             }
         }
@@ -236,6 +232,21 @@ mod tests {
         assert_eq!(node_config.rpc.cors_enabled, Some(false));
         assert!(node_config.rpc.auth_enabled);
         assert!(node_config.rpc.allow_origins.is_empty());
+    }
+
+    #[test]
+    fn rpc_credentials_flags_enable_rpc_auth() {
+        for args in [
+            vec!["neo-node", "--rpc-user", "alice"],
+            vec!["neo-node", "--rpc-pass", "s3cr3t"],
+            vec!["neo-node", "--rpc-user", "alice", "--rpc-pass", "s3cr3t"],
+        ] {
+            let cli = NodeCli::parse_from(args);
+            let mut node_config = NodeConfig::default();
+            assert!(!node_config.rpc.auth_enabled);
+            apply_cli_overrides(&cli, &mut node_config);
+            assert!(node_config.rpc.auth_enabled);
+        }
     }
 
     fn rocksdb_config() -> NodeConfig {

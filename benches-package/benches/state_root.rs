@@ -6,7 +6,7 @@
 //! in `mpt_state_root.rs`, which drives the trie with an in-memory snapshot
 //! store for a stable, replayable baseline.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_cryptography::Crypto;
 
 /// Benchmark SHA-256 hashing with various input sizes.
@@ -57,5 +57,10 @@ fn bench_hash160(c: &mut Criterion) {
 // MPT trie insert/lookup benchmarks are covered by `mpt_state_root.rs`,
 // which implements an in-memory `MptStoreSnapshot` for benchmarking.
 
-criterion_group!(benches, bench_sha256, bench_hash256, bench_hash160,);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_sha256(&mut criterion);
+    bench_hash256(&mut criterion);
+    bench_hash160(&mut criterion);
+    criterion.final_summary();
+}

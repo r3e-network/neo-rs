@@ -4,6 +4,7 @@ use super::cache::Cache;
 use std::hash::Hash;
 
 /// FIFO cache matching C# `FIFOCache`<`TKey`, `TValue`>.
+#[derive(Debug)]
 pub struct FIFOCache<TKey, TValue>
 where
     TKey: Eq + Hash + Clone,

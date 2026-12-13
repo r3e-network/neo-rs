@@ -3,6 +3,7 @@ use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
+use num_bigint::BigInt;
 
 pub(crate) fn build_dynamic_call_script(
     script_hash: &UInt160,
@@ -53,7 +54,8 @@ pub(crate) fn emit_json_argument(
                 sb.emit_push_int(value);
                 Ok(())
             } else if let Some(value) = value.as_u64() {
-                sb.emit_push_int(value as i64);
+                sb.emit_push_bigint(BigInt::from(value))
+                    .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                 Ok(())
             } else {
                 Err("Invalid number format".into())
@@ -75,6 +77,20 @@ pub(crate) fn emit_json_argument(
     }
 }
 
+pub(crate) fn build_hash160_call_script(
+    script_hash: &UInt160,
+    method: &str,
+    account: &UInt160,
+    call_flags: CallFlags,
+) -> Result<Vec<u8>, RpcError> {
+    let mut sb = ScriptBuilder::new();
+    sb.emit_push(&account.to_array());
+    sb.emit_push_int(1);
+    sb.emit_pack();
+    emit_contract_call(&mut sb, script_hash, method, call_flags)?;
+    Ok(sb.to_array())
+}
+
 pub(crate) fn emit_contract_call(
     sb: &mut ScriptBuilder,
     script_hash: &UInt160,
@@ -87,4 +103,23 @@ pub(crate) fn emit_contract_call(
     sb.emit_syscall("System.Contract.Call")
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_json_argument_pushes_u64_above_i64_max_as_positive_bigint() {
+        let large = (i64::MAX as u64) + 1;
+        let mut sb = ScriptBuilder::new();
+        emit_json_argument(&mut sb, &serde_json::json!(large)).expect("emit large u64");
+        let script = sb.to_array();
+        assert_eq!(script[0], OpCode::PUSHINT128.byte());
+        assert_eq!(
+            BigInt::from_signed_bytes_le(&script[1..17]),
+            BigInt::from(large),
+            "u64 > i64::MAX must preserve positive value instead of wrapping to negative i64"
+        );
+    }
 }

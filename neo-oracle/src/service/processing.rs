@@ -17,6 +17,25 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
+struct InFlightCleanupGuard<'a>(
+    &'a parking_lot::Mutex<crate::dedup::OracleDedupState>,
+    Option<u64>,
+);
+
+impl InFlightCleanupGuard<'_> {
+    fn disarm(&mut self) {
+        self.1 = None;
+    }
+}
+
+impl Drop for InFlightCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.1.take() {
+            self.0.lock().cleanup_in_flight(request_id);
+        }
+    }
+}
+
 impl<S, W, Sig, TB, R, V> OracleService<S, W, Sig, TB, R, V>
 where
     S: SnapshotFactory + Send + Sync + 'static,
@@ -44,10 +63,16 @@ where
                     continue;
                 }
 
+                let should_process = {
+                    let queue = self.pending_queue.lock();
+                    queue.get(&request_id).is_none_or(|task| task.tx.is_none())
+                };
+                if !should_process {
+                    continue;
+                }
+
                 // Check for duplicate requests
-                if self.settings.enable_deduplication
-                    && self.is_duplicate_request(request_id, &request.url)
-                {
+                if self.settings.enable_deduplication && self.is_duplicate_request(request_id) {
                     tracing::debug!(
                         target: "neo::oracle",
                         request_id,
@@ -57,35 +82,20 @@ where
                     continue;
                 }
 
-                // Validate URL before processing
-                if let Err(err) = self.validate_url(&request.url) {
-                    tracing::warn!(
-                        target: "neo::oracle",
-                        request_id,
-                        url = %request.url,
-                        error = %err,
-                        "URL validation failed"
-                    );
-                    // Clean up in-flight on error
-                    self.cleanup_in_flight(&request.url);
-                    continue;
-                }
-
-                let should_process = {
-                    let queue = self.pending_queue.lock();
-                    queue.get(&request_id).is_none_or(|task| task.tx.is_none())
-                };
-
-                if should_process {
-                    let url = request.url.clone();
-                    if let Err(err) = self.process_request(&snapshot, request_id, request).await {
-                        self.handle_error(&err);
-                        // Clean up in-flight on error
-                        self.cleanup_in_flight(&url);
-                    } else {
-                        // Mark as completed on success
-                        self.mark_request_completed(request_id, &url);
+                let mut in_flight_guard = self
+                    .settings
+                    .enable_deduplication
+                    .then(|| InFlightCleanupGuard(&self.dedup, Some(request_id)));
+                if let Err(err) = self.process_request(&snapshot, request_id, request).await {
+                    self.handle_error(&err);
+                    // Clean up in-flight on error immediately (also guarded on drop/abort).
+                    drop(in_flight_guard);
+                } else {
+                    // Mark as completed on success (consumes in_flight inside dedup.complete).
+                    if let Some(guard) = in_flight_guard.as_mut() {
+                        guard.disarm();
                     }
+                    self.mark_request_completed(request_id);
                 }
             }
 
@@ -240,7 +250,11 @@ where
         // Handle NeoFS protocol. Public REST objects and complete pre-provisioned
         // credentials need no private key. Automatic bearer signing and every
         // gRPC request require the real key of an unlocked designated account.
-        if url.len() >= 6 && url[..6].eq_ignore_ascii_case("neofs:") {
+        if url
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"neofs:"))
+        {
             let token = self
                 .settings
                 .neofs_bearer_token
@@ -389,32 +403,15 @@ where
             ));
         }
 
-        let (mut code, data) = self.process_url(&request.url).await;
+        let (code, data) = self.process_url(&request.url).await;
         let response_pairs = snapshot
             .get_requests_by_url(&request.url)
             .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
 
         let mut tasks = Vec::new();
         for (pending_id, pending_request) in response_pairs {
-            let mut response_code = code;
-            let mut response_result = Vec::new();
-
-            if response_code == OracleResponseCode::Success {
-                match filter_json(&data, pending_request.filter.as_deref()) {
-                    Ok(result) => response_result = result,
-                    Err(err) => {
-                        response_code = OracleResponseCode::Error;
-                        code = OracleResponseCode::Error;
-                        tracing::warn!(
-                            target: "neo::oracle",
-                            request_id,
-                            filter = ?pending_request.filter,
-                            error = %err,
-                            "oracle filter failed"
-                        );
-                    }
-                }
-            }
+            let (response_code, response_result) =
+                apply_oracle_filter(code, &data, pending_request.filter.as_deref(), request_id);
 
             // The builder reports the effective code, which may have been
             // downgraded to `ResponseTooLarge` or `InsufficientFunds`.
@@ -507,5 +504,39 @@ where
 
         tracing::debug!(target: "neo::oracle", request_id, "oracle request processed");
         Ok(())
+    }
+}
+
+pub(super) fn apply_oracle_filter(
+    code: OracleResponseCode,
+    data: &str,
+    filter: Option<&str>,
+    request_id: u64,
+) -> (OracleResponseCode, Vec<u8>) {
+    if code != OracleResponseCode::Success {
+        return (code, Vec::new());
+    }
+    match filter_json(data, filter) {
+        Ok(result) => (OracleResponseCode::Success, result),
+        Err(OracleServiceError::ResponseTooLarge(err)) => {
+            tracing::warn!(
+                target: "neo::oracle",
+                request_id,
+                filter = ?filter,
+                error = %err,
+                "oracle filter result exceeded maximum size"
+            );
+            (OracleResponseCode::ResponseTooLarge, Vec::new())
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "neo::oracle",
+                request_id,
+                filter = ?filter,
+                error = %err,
+                "oracle filter failed"
+            );
+            (OracleResponseCode::Error, Vec::new())
+        }
     }
 }

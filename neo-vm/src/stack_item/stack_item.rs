@@ -40,6 +40,12 @@ pub trait InteropInterface: fmt::Debug + Send + Sync {
 
     /// Allows downcasting to concrete types.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Optional value-equality comparison matching C# `InteropInterface.Equals`.
+    /// Return `None` to fall back to pointer/reference identity (`Arc::ptr_eq`).
+    fn value_equals(&self, _other: &dyn InteropInterface) -> Option<bool> {
+        None
+    }
 }
 
 const VM_INTEGER_MAX_SIZE: usize = 32;
@@ -94,14 +100,12 @@ pub enum StackItem {
     InteropInterface(Arc<dyn InteropInterface>),
 }
 
-/// The budget and cycle bookkeeping of [`StackItem::equals_with_limits`].
+/// The budget of [`StackItem::equals_with_limits`].
 pub(super) struct LimitBudget {
     /// Remaining `MaxStackSize` units; one is spent per compared struct sub item.
     remaining_stack: u64,
     /// Remaining `MaxComparableSize` units.
     remaining_comparable: i64,
-    /// Struct pairs (by id) that are currently being compared.
-    visited: std::collections::HashSet<(usize, usize)>,
 }
 
 impl StackItem {
@@ -221,12 +225,11 @@ impl StackItem {
         match self {
             Self::Null => Ok(false),
             Self::Boolean(b) => Ok(*b),
-            Self::Integer(i) => {
-                let value = match i.to_i64() {
-                    Some(value) => StackValue::Integer(value),
-                    None => StackValue::BigInteger(i.to_bigint().to_signed_bytes_le()),
-                };
-                Ok(crate::semantics::comparison::boolean_value(&value))
+            Self::Integer(VmInteger::Small(v)) => Ok(
+                crate::semantics::comparison::boolean_i128_value(i128::from(*v)),
+            ),
+            Self::Integer(VmInteger::Large(v)) => {
+                Ok(crate::semantics::comparison::boolean_bigint_value(v))
             }
             Self::ByteString(b) => {
                 if b.len() > VM_INTEGER_MAX_SIZE {
@@ -234,9 +237,7 @@ impl StackItem {
                         "Cannot convert ByteString to Boolean",
                     ));
                 }
-                Ok(crate::semantics::comparison::boolean_value(
-                    &StackValue::ByteString(b.clone()),
-                ))
+                Ok(crate::semantics::comparison::boolean_bytes_value(b))
             }
             Self::Buffer(_b) => Ok(true),
             Self::Array(_a) => Ok(true),
@@ -260,18 +261,17 @@ impl StackItem {
             Self::Boolean(b) => Ok(BigInt::from(i32::from(*b))),
             Self::Integer(i) => Ok(i.to_bigint()),
             Self::ByteString(b) => Self::bytestring_to_bigint(b),
-            Self::Buffer(buf) => {
-                if buf.len() > VM_INTEGER_MAX_SIZE {
-                    return Err(VmError::invalid_type_simple(
-                        "Cannot convert Buffer to Integer",
-                    ));
-                }
-                if buf.is_empty() {
-                    return Ok(BigInt::from(0));
-                }
-                buf.with_data(|data| Ok(Self::bytes_to_bigint(data)))
-            }
             _ => Err(VmError::invalid_type_simple("Cannot convert to Integer")),
+        }
+    }
+
+    /// Fast path extracting an inline `i64` for small integers and booleans without `BigInt` allocation.
+    #[inline]
+    pub fn try_to_i64(&self) -> Option<i64> {
+        match self {
+            Self::Boolean(b) => Some(i64::from(*b)),
+            Self::Integer(i) => i.to_i64(),
+            _ => None,
         }
     }
 
@@ -289,17 +289,6 @@ impl StackItem {
             Self::Boolean(b) => Ok(BigInt::from(i32::from(b))),
             Self::Integer(i) => Ok(i.into_bigint()), // PERF: MOVE — no clone for Small!
             Self::ByteString(b) => Self::bytestring_to_bigint(&b),
-            Self::Buffer(buf) => {
-                if buf.len() > VM_INTEGER_MAX_SIZE {
-                    return Err(VmError::invalid_type_simple(
-                        "Cannot convert Buffer to Integer",
-                    ));
-                }
-                if buf.is_empty() {
-                    return Ok(BigInt::from(0));
-                }
-                Ok(buf.with_data(Self::bytes_to_bigint))
-            }
             _ => Err(VmError::invalid_type_simple("Cannot convert to Integer")),
         }
     }
@@ -496,6 +485,19 @@ impl StackItem {
             }
             (Self::Null, StackItemType::Buffer) => {
                 return Ok(Self::Buffer(BufferItem::new(Vec::new())));
+            }
+            (Self::Buffer(buf), StackItemType::Integer) => {
+                if buf.len() > VM_INTEGER_MAX_SIZE {
+                    return Err(VmError::invalid_type_simple(
+                        "Cannot convert Buffer to Integer",
+                    ));
+                }
+                let integer = if buf.is_empty() {
+                    BigInt::from(0)
+                } else {
+                    buf.with_data(Self::bytes_to_bigint)
+                };
+                return Ok(Self::Integer(VmInteger::from_bigint(integer)));
             }
             _ => {}
         }

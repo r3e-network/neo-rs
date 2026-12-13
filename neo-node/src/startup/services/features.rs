@@ -164,7 +164,10 @@ fn open_feature_store(
     store_path: &Path,
     feature: &str,
 ) -> Result<Arc<dyn Store>> {
-    if let Some(parent) = store_path.parent() {
+    if let Some(parent) = store_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create {} directory {}",
@@ -304,18 +307,6 @@ pub(crate) fn maybe_enable_oracle_service(
     service.set_self_ref();
 
     add_service::<OracleService, _>(system, Arc::clone(&service), "OracleService")?;
-    system
-        .register_committing_handler(
-            Arc::clone(&service) as Arc<dyn CommittingHandler + Send + Sync>
-        )
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register OracleService committing handler")?;
-    system
-        .register_wallet_changed_handler(
-            Arc::clone(&service) as Arc<dyn WalletChangedHandler + Send + Sync>
-        )
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to register OracleService wallet handler")?;
 
     info!(
         target: "neo",

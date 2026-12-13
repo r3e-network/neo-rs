@@ -11,15 +11,12 @@ impl ApplicationEngine {
         // evaluation stack items (`rvcount = -1`) so that witness invocation
         // scripts can pass parameters to verification scripts and invocation
         // results are preserved on `ResultStack`.
-        let context = self.load_script_with_state(script, -1, 0, move |state| {
+        let _context = self.load_script_with_state(script, -1, 0, move |state| {
             state.call_flags = call_flags;
             if let Some(hash) = script_hash {
                 state.script_hash = Some(hash);
             }
         })?;
-        let script_hash = UInt160::from_bytes(&context.script_hash())
-            .map_err(|e| Error::invalid_operation(format!("Invalid script hash: {e}")))?;
-        self.increment_invocation_counter(&script_hash);
         Ok(())
     }
     /// Loads a contract method into the VM using the provided descriptor.
@@ -58,6 +55,8 @@ impl ApplicationEngine {
         Ok(())
     }
     pub(super) fn capture_fault_exception_from_vm(&mut self) {
+        // C# `ApplicationEngine.OnFault` clears all accumulated notifications.
+        self.notifications.clear();
         if self.fault_exception.is_some() {
             return;
         }
@@ -108,36 +107,40 @@ impl ApplicationEngine {
     /// or the VM halts/faults. Intended for native contract helpers that need to run
     /// a nested contract call synchronously.
     pub fn execute_until_invocation_stack_depth(&mut self, target_depth: usize) -> VMState {
-        // Keep the engine host pointer aligned with this instance across moves.
+        // Keep the engine host pointer aligned with this instance across moves,
+        // and preserve the caller frame's `whitelisted` flag across synchronous
+        // nested callback execution.
+        let saved_whitelisted = self.whitelisted;
         self.attach_host();
-        loop {
+        let state = loop {
             let state = self.vm_engine.engine().state();
             if state == VMState::HALT || state == VMState::FAULT {
                 if state == VMState::FAULT {
                     self.capture_fault_exception_from_vm();
                 }
-                return state;
+                break state;
             }
             if self.vm_engine.engine().invocation_stack().len() <= target_depth {
-                return state;
+                break state;
             }
             if let Some(state) = self.try_execute_with_external_vm() {
                 if state == VMState::FAULT {
                     self.capture_fault_exception_from_vm();
-                    return state;
+                    break state;
                 }
                 continue;
             }
-            if let Err(err) = self.vm_engine.engine_mut().execute_next() {
-                let message = err.to_string();
-                self.vm_engine.engine_mut().set_uncaught_exception(Some(
-                    StackItem::from_byte_string(message.into_bytes()),
-                ));
-                self.vm_engine.engine_mut().set_state(VMState::FAULT);
+            let state = self
+                .vm_engine
+                .engine_mut()
+                .execute_until_invocation_stack_depth(target_depth);
+            if state == VMState::FAULT {
                 self.capture_fault_exception_from_vm();
-                return VMState::FAULT;
             }
-        }
+            break state;
+        };
+        self.whitelisted = saved_whitelisted;
+        state
     }
     /// Executes the loaded scripts until the VM halts or faults.
     pub fn execute(&mut self) -> Result<()> {
@@ -152,11 +155,7 @@ impl ApplicationEngine {
     }
     /// Adds gas to the consumed amount
     pub fn add_gas(&mut self, amount: i64) -> Result<()> {
-        self.gas_consumed = self.gas_consumed.saturating_add(amount);
-        if self.gas_consumed > self.gas_limit {
-            return Err(Error::invalid_operation("Gas limit exceeded"));
-        }
-        Ok(())
+        self.add_fee_datoshi(amount)
     }
     /// Emit a notification event.
     ///
@@ -206,11 +205,8 @@ impl ApplicationEngine {
         // This checks if the transaction signers include the committee multi-sig
         self.check_witness_hash(&committee_address)
     }
-    /// Clear all storage for a contract
-    pub fn clear_contract_storage(&mut self, contract_hash: &UInt160) -> Result<()> {
-        let Some(contract_id) = self.get_contract_id_by_hash(contract_hash) else {
-            return Ok(());
-        };
+    /// Clears all storage items belonging to `contract_id`.
+    pub fn clear_contract_storage_by_id(&mut self, contract_id: i32) -> Result<()> {
         let search_prefix = StorageKey::new(contract_id, Vec::new());
         let keys: Vec<_> = self
             .snapshot_cache
@@ -225,6 +221,13 @@ impl ApplicationEngine {
             self.snapshot_cache.delete(&key);
         }
         Ok(())
+    }
+    /// Clear all storage for a contract
+    pub fn clear_contract_storage(&mut self, contract_hash: &UInt160) -> Result<()> {
+        let Some(contract_id) = self.get_contract_id_by_hash(contract_hash) else {
+            return Ok(());
+        };
+        self.clear_contract_storage_by_id(contract_id)
     }
     /// Gets the storage context for the current contract (matches C# GetStorageContext exactly).
     pub fn get_storage_context(&self) -> Result<StorageContext> {
@@ -271,24 +274,19 @@ impl ApplicationEngine {
         options: FindOptions,
     ) -> Result<StorageIterator, String> {
         self.validate_find_options(options)?;
-        let search_key = StorageKey::new(context.id, prefix.to_vec());
         let direction = if options.contains(FindOptions::Backwards) {
             SeekDirection::Backward
         } else {
             SeekDirection::Forward
         };
-        let entries = self
-            .snapshot_cache
-            .find(Some(&search_key), direction)
-            .collect::<Vec<_>>();
-        // A scan depends both on the entries it returned and on the range
-        // itself: a key created inside the prefix afterwards still invalidates
-        // the result.
-        self.record_rw_prefix_read(context.id, prefix);
-        for (key, _) in &entries {
-            self.record_rw_storage_read_key(key);
-        }
-        Ok(StorageIterator::new(entries, prefix.len(), options))
+        Ok(StorageIterator::new_lazy(
+            Arc::clone(&self.snapshot_cache),
+            context.id,
+            prefix.to_vec(),
+            None,
+            direction,
+            options,
+        ))
     }
     /// Finds storage entries with a prefix, starting at `prefix + start`
     /// inclusive (matches C# v3.11.2 `FindWithStart`, active since `HF_Huyao`).
@@ -305,29 +303,20 @@ impl ApplicationEngine {
         options: FindOptions,
     ) -> Result<StorageIterator, String> {
         self.validate_find_options(options)?;
-        let search_key = StorageKey::new(context.id, prefix.to_vec());
         let start_suffix = [prefix, start].concat();
         let direction = if options.contains(FindOptions::Backwards) {
             SeekDirection::Backward
         } else {
             SeekDirection::Forward
         };
-        let entries = self
-            .snapshot_cache
-            .find(Some(&search_key), direction)
-            .filter(|(key, _)| match direction {
-                SeekDirection::Forward => key.suffix() >= start_suffix.as_slice(),
-                SeekDirection::Backward => key.suffix() <= start_suffix.as_slice(),
-            })
-            .collect::<Vec<_>>();
-        // A scan depends both on the entries it returned and on the range
-        // itself: a key created inside the prefix afterwards still invalidates
-        // the result.
-        self.record_rw_prefix_read(context.id, prefix);
-        for (key, _) in &entries {
-            self.record_rw_storage_read_key(key);
-        }
-        Ok(StorageIterator::new(entries, prefix.len(), options))
+        Ok(StorageIterator::new_lazy(
+            Arc::clone(&self.snapshot_cache),
+            context.id,
+            prefix.to_vec(),
+            Some(start_suffix),
+            direction,
+            options,
+        ))
     }
     /// Gets the storage price from the policy contract (matches C# StoragePrice property).
     pub(super) fn get_storage_price(&mut self) -> usize {
@@ -335,9 +324,9 @@ impl ApplicationEngine {
     }
     /// Returns remaining gas in datoshi (matches C# `GasLeft`).
     pub(crate) fn gas_left(&self) -> i64 {
-        self.fee_amount
-            .saturating_sub(self.fee_consumed)
-            .saturating_div(FEE_FACTOR)
+        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        (self.fee_amount.saturating_sub(self.fee_consumed) / scale)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
     pub(crate) fn nonce_bytes(&self) -> &[u8; 16] {
         &self.nonce_data

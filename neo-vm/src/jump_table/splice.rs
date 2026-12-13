@@ -4,11 +4,24 @@
 
 use crate::error::VmError;
 use crate::error::VmResult;
+use crate::evaluation_stack::EvaluationStack;
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
 use crate::stack_item::StackItem;
 use crate::{Instruction, OpCode, semantics::splice as splice_rules};
 use num_traits::ToPrimitive;
+
+#[inline]
+fn pop_i64(stack: &mut EvaluationStack, err_msg: &'static str) -> VmResult<i64> {
+    let item = stack.pop()?;
+    match item.try_to_i64() {
+        Some(v) => Ok(v),
+        None => item
+            .into_int()?
+            .to_i64()
+            .ok_or_else(|| VmError::invalid_operation_msg(err_msg)),
+    }
+}
 
 /// Registers the splice operation handlers.
 pub fn register_handlers(jump_table: &mut JumpTable) {
@@ -25,25 +38,17 @@ pub fn register_handlers(jump_table: &mut JumpTable) {
 
 /// Implements the NEWBUFFER operation.
 fn new_buffer(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    let max_item_size = engine.limits().max_item_size as usize;
     // v3.11.2 NewBuffer collects the buffer length it pushed.
     let length = {
-        // Get the current context
         let context = require_context(engine)?;
-
-        // Pop the size from the stack
-        let size = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid buffer size"))?;
-
+        let mut stack = context.evaluation_stack_mut();
+        let size = pop_i64(&mut stack, "Invalid buffer size")?;
         let buffer = StackItem::try_from(
-            crate::semantics::collections::new_buffer(size)
+            crate::semantics::collections::new_buffer_with_limit(size, max_item_size)
                 .map_err(VmError::invalid_operation_msg)?,
         )?;
-
-        // Push the buffer onto the stack
-        context.push(buffer)?;
+        stack.push(buffer)?;
         size
     };
     engine.collect_op_length(length);
@@ -54,34 +59,20 @@ fn new_buffer(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmRes
 fn memcpy(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2 Memcpy collects the byte count it copied.
     let count = {
-        // Get the current context
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        // Pop the values from the stack
         // Pop order matches C#: count, src_index, src, dst_index, dst
-        let count = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?;
-        let src_offset = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid source offset"))?;
-        let src = context.pop()?;
-        let dst_offset = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid destination offset"))?;
-        let dst = context.pop()?;
+        let count = pop_i64(&mut stack, "Invalid count")?;
+        let src_offset = pop_i64(&mut stack, "Invalid source offset")?;
+        let src = stack.pop()?;
+        let dst_offset = pop_i64(&mut stack, "Invalid destination offset")?;
+        let dst = stack.pop()?;
 
-        let src_value = crate::StackValue::try_from(src).map_err(|_| {
+        let src_value = super::span_value_from_stack_item(src).map_err(|_| {
             VmError::invalid_type_simple("Expected ByteString or Buffer for source")
         })?;
 
-        // Get the destination data
         match dst {
             StackItem::Buffer(buffer) => {
                 buffer
@@ -114,23 +105,20 @@ fn cat(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
     // v3.11.2 Cat collects the concatenated length (x1.Length + x2.Length).
     let length = {
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        let x2 = crate::StackValue::try_from(context.pop()?)
+        let x2 = super::span_value_from_stack_item(stack.pop()?)
             .map_err(|_| VmError::invalid_type_simple("Expected GetSpan-compatible CAT operand"))?;
-        let x1 = crate::StackValue::try_from(context.pop()?)
+        let x1 = super::span_value_from_stack_item(stack.pop()?)
             .map_err(|_| VmError::invalid_type_simple("Expected GetSpan-compatible CAT operand"))?;
 
-        let result = splice_rules::cat_values(&x1, &x2).map_err(VmError::invalid_operation_msg)?;
+        let result = splice_rules::cat_values_with_limit(&x1, &x2, max_item_size)
+            .map_err(VmError::invalid_operation_msg)?;
         let result_len = match &result {
             crate::StackValue::Buffer(bytes) => bytes.len(),
             _ => 0,
         };
-        if result_len > max_item_size {
-            return Err(VmError::invalid_operation_msg(format!(
-                "MaxItemSize exceed: {result_len}/{max_item_size}"
-            )));
-        }
-        context.push(StackItem::try_from(result)?)?;
+        stack.push(StackItem::try_from(result)?)?;
         result_len
     };
     engine.collect_op_length(length as i64);
@@ -141,27 +129,18 @@ fn cat(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()>
 fn substr(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2 SubStr collects the byte count it pushed.
     let count = {
-        // Get the current context
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        // Pop the values from the stack
-        let count = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?;
-        let offset = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid offset"))?;
-        let value = context.pop()?;
-        let value = crate::StackValue::try_from(value).map_err(|_| {
+        let count = pop_i64(&mut stack, "Invalid count")?;
+        let offset = pop_i64(&mut stack, "Invalid offset")?;
+        let value = stack.pop()?;
+        let value = super::span_value_from_stack_item(value).map_err(|_| {
             VmError::invalid_type_simple("Expected GetSpan-compatible SUBSTR value")
         })?;
         let substring = splice_rules::substr_value(&value, offset, count)
             .map_err(VmError::invalid_operation_msg)?;
-        context.push(StackItem::try_from(substring)?)?;
+        stack.push(StackItem::try_from(substring)?)?;
         count
     };
     engine.collect_op_length(count);
@@ -172,21 +151,16 @@ fn substr(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<
 fn left(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2 Left collects the byte count it pushed.
     let count = {
-        // Get the current context
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        // Pop the values from the stack
-        let count = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?;
-        let value = context.pop()?;
-        let value = crate::StackValue::try_from(value)
+        let count = pop_i64(&mut stack, "Invalid count")?;
+        let value = stack.pop()?;
+        let value = super::span_value_from_stack_item(value)
             .map_err(|_| VmError::invalid_type_simple("Expected GetSpan-compatible LEFT value"))?;
         let left =
             splice_rules::left_value(&value, count).map_err(VmError::invalid_operation_msg)?;
-        context.push(StackItem::try_from(left)?)?;
+        stack.push(StackItem::try_from(left)?)?;
         count
     };
     engine.collect_op_length(count);
@@ -197,23 +171,104 @@ fn left(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()
 fn right(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     // v3.11.2 Right collects the byte count it pushed.
     let count = {
-        // Get the current context
         let context = require_context(engine)?;
+        let mut stack = context.evaluation_stack_mut();
 
-        // Pop the values from the stack
-        let count = context
-            .pop()?
-            .into_int()?
-            .to_i64()
-            .ok_or_else(|| VmError::invalid_operation_msg("Invalid count"))?;
-        let value = context.pop()?;
-        let value = crate::StackValue::try_from(value)
+        let count = pop_i64(&mut stack, "Invalid count")?;
+        let value = stack.pop()?;
+        let value = super::span_value_from_stack_item(value)
             .map_err(|_| VmError::invalid_type_simple("Expected GetSpan-compatible RIGHT value"))?;
         let right =
             splice_rules::right_value(&value, count).map_err(VmError::invalid_operation_msg)?;
-        context.push(StackItem::try_from(right)?)?;
+        stack.push(StackItem::try_from(right)?)?;
         count
     };
     engine.collect_op_length(count);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExecutionEngineLimits, Script, VmState as VMState};
+
+    #[test]
+    fn custom_max_item_size_limits_newbuffer_cat_and_haskey() {
+        let limits = ExecutionEngineLimits {
+            max_item_size: 16,
+            ..ExecutionEngineLimits::default()
+        };
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_limits(limits);
+        engine
+            .load_script(
+                Script::new_relaxed(vec![OpCode::NEWBUFFER.byte(), OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        engine.push(StackItem::from_i64(16)).unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_limits(limits);
+        engine
+            .load_script(
+                Script::new_relaxed(vec![OpCode::NEWBUFFER.byte(), OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        engine.push(StackItem::from_i64(17)).unwrap();
+        assert_eq!(engine.execute(), VMState::FAULT);
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_limits(limits);
+        engine
+            .load_script(
+                Script::new_relaxed(vec![OpCode::CAT.byte(), OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        engine
+            .push(StackItem::from_byte_string(vec![1u8; 8]))
+            .unwrap();
+        engine
+            .push(StackItem::from_byte_string(vec![2u8; 9]))
+            .unwrap();
+        assert_eq!(engine.execute(), VMState::FAULT);
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_limits(limits);
+        engine
+            .load_script(
+                Script::new_relaxed(vec![OpCode::HASKEY.byte(), OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        engine
+            .push(StackItem::from_byte_string(vec![0u8; 4]))
+            .unwrap();
+        engine.push(StackItem::from_i64(16)).unwrap();
+        assert_eq!(engine.execute(), VMState::FAULT);
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_limits(limits);
+        engine
+            .load_script(
+                Script::new_relaxed(vec![OpCode::HASKEY.byte(), OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        engine
+            .push(StackItem::from_byte_string(vec![0u8; 4]))
+            .unwrap();
+        engine.push(StackItem::from_i64(15)).unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
+        assert!(!engine.result_stack().peek(0).unwrap().as_bool().unwrap());
+    }
 }

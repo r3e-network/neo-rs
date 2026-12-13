@@ -14,7 +14,7 @@ use neo_primitives::random;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Sealed data container
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,11 +81,11 @@ pub fn derive_key_hkdf(params: KeyDerivationParams) -> TeeResult<[u8; 32]> {
 
     let hkdf = Hkdf::<Sha256>::new(Some(salt), params.base_key);
 
-    let mut derived_key = [0u8; 32];
-    hkdf.expand(params.context.as_bytes(), &mut derived_key)
+    let mut derived_key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(params.context.as_bytes(), derived_key.as_mut())
         .map_err(|e| TeeError::KeyDerivationFailed(format!("HKDF expansion failed: {e}")))?;
 
-    Ok(derived_key)
+    Ok(*derived_key)
 }
 
 /// Derive a key for sealing with domain separation
@@ -140,7 +140,7 @@ pub fn seal_data_with_context(
     context: &str,
 ) -> TeeResult<SealedData> {
     // Derive context-specific key using HKDF
-    let mut derived_key = derive_sealing_key(sealing_key, context)?;
+    let derived_key = Zeroizing::new(derive_sealing_key(sealing_key, context)?);
 
     // R16: bind the replay-protection counter into the authenticated data.
     // Without this, `SealedData::counter` can be rewritten to any value
@@ -164,9 +164,6 @@ pub fn seal_data_with_context(
             },
         )
         .map_err(|e| TeeError::SealingFailed(format!("Encryption failed: {e}")))?;
-
-    // Zeroize derived key after use
-    derived_key.zeroize();
 
     Ok(SealedData {
         ciphertext,
@@ -205,7 +202,7 @@ pub fn unseal_data(
     let context = sealed.context.as_deref().unwrap_or("default");
 
     // Derive the same context-specific key used for sealing
-    let mut derived_key = derive_sealing_key(sealing_key, context)?;
+    let derived_key = Zeroizing::new(derive_sealing_key(sealing_key, context)?);
 
     // Create cipher with derived key
     let cipher = aead_cipher(&derived_key)?;
@@ -227,9 +224,6 @@ pub fn unseal_data(
         )
         .map_err(|e| TeeError::UnsealingFailed(format!("Decryption failed: {e}")))?;
 
-    // Zeroize derived key after use
-    derived_key.zeroize();
-
     Ok(plaintext)
 }
 
@@ -237,6 +231,14 @@ pub fn unseal_data(
 #[derive(Clone)]
 pub struct SecureKey {
     key: [u8; 32],
+}
+
+impl std::fmt::Debug for SecureKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureKey")
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl SecureKey {

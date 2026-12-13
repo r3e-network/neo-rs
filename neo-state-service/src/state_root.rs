@@ -3,9 +3,11 @@
 //! Restored from neo-state-service after consolidation.
 //! Matches C# Neo.Plugins.StateService.Network.StateRoot.
 
-use neo_cryptography::Crypto;
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
-use neo_native_contracts::native::{Role, role_management::RoleManagement};
+use neo_cryptography::Crypto;
+use neo_native_contracts::native::{
+    Role, ledger_contract::LedgerContract, role_management::RoleManagement,
+};
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::error::PrimitiveResult;
 use neo_primitives::{UInt256, Verifiable};
@@ -22,7 +24,7 @@ use tracing::{debug, warn};
 pub const STATE_SERVICE_CATEGORY: &str = "StateService";
 
 /// Current version of state root format.
-pub const CURRENT_VERSION: u8 = 0x00;
+pub(crate) const CURRENT_VERSION: u8 = 0x00;
 
 /// Represents a state root for block state verification.
 /// This matches the C# StateRoot class exactly.
@@ -119,6 +121,11 @@ impl StateRoot {
     /// Deserializes the unsigned portion of the state root.
     pub fn deserialize_unsigned(reader: &mut MemoryReader) -> IoResult<Self> {
         let version = reader.read_byte()?;
+        if version != CURRENT_VERSION {
+            return Err(IoError::invalid_data(format!(
+                "Unsupported StateRoot version: {version}"
+            )));
+        }
         let index = reader.read_u32()?;
         let root_hash = <UInt256 as Serializable>::deserialize(reader)?;
 
@@ -137,9 +144,22 @@ impl StateRoot {
     /// - verification script matches the expected BFT multi-sig contract
     /// - signatures satisfy the required threshold and are valid over `network || hash`
     pub fn verify(&self, settings: &ProtocolSettings, snapshot: &PersistenceDataCache) -> bool {
+        if self.version != CURRENT_VERSION {
+            return false;
+        }
         let Some(witness) = &self.witness else {
             return false;
         };
+        let current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        if self.index > current_index.saturating_add(1) {
+            debug!(
+                target: "neo",
+                index = self.index,
+                current_index,
+                "state root verification aborted: index exceeds current_index + 1"
+            );
+            return false;
+        }
 
         // Resolve the validator set at the given index (Role.StateValidator).
         let mut validators = match RoleManagement::new().get_designated_by_role_at(
@@ -207,14 +227,26 @@ impl StateRoot {
         sign_data.extend_from_slice(&settings.network.to_le_bytes());
         sign_data.extend_from_slice(&hash.to_array());
 
-        // Verify each signature against the corresponding public key.
-        for (sig, key_bytes) in signatures.iter().zip(encoded_keys.iter()) {
-            if !Crypto::verify_signature(&sign_data, sig, key_bytes) {
+        // Verify signatures monotonically across sorted committee public keys (M-of-N).
+        let m = signatures.len();
+        let n = encoded_keys.len();
+        let mut sig_index = 0usize;
+        let mut key_index = 0usize;
+        while sig_index < m && key_index < n {
+            if Crypto::verify_signature(
+                &sign_data,
+                &signatures[sig_index],
+                &encoded_keys[key_index],
+            ) {
+                sig_index += 1;
+            }
+            key_index += 1;
+            if m.saturating_sub(sig_index) > n.saturating_sub(key_index) {
                 return false;
             }
         }
 
-        true
+        sig_index == m
     }
 }
 
@@ -374,5 +406,213 @@ mod tests {
             UInt256::parse("0xdd448665446525e7bf7a087d53e8767f90e1f45094ae84dfa8d016047a72c59d")
                 .expect("hash")
         );
+    }
+
+    #[test]
+    fn verify_accepts_non_contiguous_quorum_and_rejects_wrong_order() {
+        use neo_native_contracts::{NativeContract, Role, role_management::RoleManagement};
+        use neo_smart_contract::Contract;
+        use neo_storage::persistence::PersistenceDataCache;
+        use neo_storage::types::{StorageItem, StorageKey};
+        use neo_vm::OpCode;
+
+        let mut settings = ProtocolSettings::default();
+        settings.network = 0x42_4242;
+
+        // 4 validators: M = 4 - (4 - 1) / 3 = 3, so {1, 2, 3} skips index 0.
+        let mut pairs: Vec<(neo_wallets::KeyPair, neo_cryptography::ECPoint)> = (0..4)
+            .map(|_| {
+                let kp = neo_wallets::KeyPair::generate().expect("kp");
+                let pt = kp.get_public_key_point().expect("pt");
+                (kp, pt)
+            })
+            .collect();
+        pairs.sort_by(|(_, a), (_, b)| a.cmp(b));
+        let validators: Vec<_> = pairs.iter().map(|(_, p)| p.clone()).collect();
+        let redeem = Contract::create_multi_sig_redeem_script(3, &validators);
+
+        let role_bytes = crate::test_support::serialize_role_public_keys(&validators);
+
+        let cache = PersistenceDataCache::new(false);
+        let mut current_block_payload = vec![0u8; 36];
+        current_block_payload[32..36].copy_from_slice(&4u32.to_le_bytes());
+        cache
+            .try_add(
+                StorageKey::new(
+                    LedgerContract::new().id(),
+                    vec![neo_native_contracts::native::ledger_contract::PREFIX_CURRENT_BLOCK],
+                ),
+                StorageItem::from_bytes(current_block_payload),
+            )
+            .expect("seed ledger current block");
+        let mut role_key = vec![Role::StateValidator as u8];
+        role_key.extend_from_slice(&5u32.to_be_bytes());
+        cache
+            .try_add(
+                StorageKey::new(RoleManagement::new().id(), role_key),
+                StorageItem::from_bytes(role_bytes),
+            )
+            .expect("seed validators");
+
+        let mut root = StateRoot::new_current(5, root_one());
+        let hash = StateRoot::hash(&mut root);
+        let mut sign_data = Vec::with_capacity(4 + 32);
+        sign_data.extend_from_slice(&settings.network.to_le_bytes());
+        sign_data.extend_from_slice(&hash.to_array());
+
+        let build_invocation = |indices: &[usize]| -> Vec<u8> {
+            let mut script = Vec::new();
+            for &idx in indices {
+                let sig = pairs[idx].0.sign(&sign_data).expect("sign");
+                script.push(OpCode::PUSHDATA1.byte());
+                script.push(sig.len() as u8);
+                script.extend_from_slice(&sig);
+            }
+            script
+        };
+
+        // Quorum {1, 2, 3} skips validator 0 — must verify true.
+        root.witness = Some(Witness::new_with_scripts(
+            build_invocation(&[1, 2, 3]),
+            redeem.clone(),
+        ));
+        assert!(root.verify(&settings, &cache));
+
+        // Quorum {0, 2, 3} skips validator 1 — must verify true.
+        root.witness = Some(Witness::new_with_scripts(
+            build_invocation(&[0, 2, 3]),
+            redeem.clone(),
+        ));
+        assert!(root.verify(&settings, &cache));
+
+        // Reversed signature order [3, 2, 1] violates sorted key order — must reject.
+        root.witness = Some(Witness::new_with_scripts(
+            build_invocation(&[3, 2, 1]),
+            redeem,
+        ));
+        assert!(!root.verify(&settings, &cache));
+    }
+
+    #[test]
+    fn rejects_unsupported_state_root_version_on_deserialize_and_verify() {
+        use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+        use neo_native_contracts::NativeContract;
+        use neo_storage::{StorageItem, StorageKey};
+        use neo_vm::OpCode;
+
+        let mut writer = BinaryWriter::new();
+        writer.write_u8(1).unwrap();
+        writer.write_u32(0).unwrap();
+        writer.write_serializable(&UInt256::zero()).unwrap();
+        writer.write_u8(1).unwrap();
+        writer.write_var_bytes(&[]).unwrap();
+        writer.write_var_bytes(&[]).unwrap();
+        let bytes = writer.into_bytes();
+
+        let mut reader = MemoryReader::new(&bytes);
+        assert!(<StateRoot as Serializable>::deserialize(&mut reader).is_err());
+
+        let settings = ProtocolSettings::default();
+        let kp = neo_wallets::KeyPair::generate().expect("kp");
+        let pt = kp.get_public_key_point().expect("pt");
+        let redeem = Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pt));
+        let role_bytes = crate::test_support::serialize_role_public_keys(&[pt]);
+
+        let cache = PersistenceDataCache::new(false);
+        let mut current_block_payload = vec![0u8; 36];
+        current_block_payload[32..36].copy_from_slice(&4u32.to_le_bytes());
+        cache
+            .try_add(
+                StorageKey::new(
+                    LedgerContract::new().id(),
+                    vec![neo_native_contracts::native::ledger_contract::PREFIX_CURRENT_BLOCK],
+                ),
+                StorageItem::from_bytes(current_block_payload),
+            )
+            .expect("seed ledger current block");
+        let mut role_key = vec![Role::StateValidator as u8];
+        role_key.extend_from_slice(&0u32.to_be_bytes());
+        cache
+            .try_add(
+                StorageKey::new(RoleManagement::new().id(), role_key),
+                StorageItem::from_bytes(role_bytes),
+            )
+            .expect("seed validator");
+
+        let mut bad_root = StateRoot {
+            version: 1,
+            index: 0,
+            root_hash: root_one(),
+            witness: None,
+            cached_hash: None,
+        };
+        let hash = StateRoot::hash(&mut bad_root);
+        let mut sign_data = Vec::with_capacity(4 + 32);
+        sign_data.extend_from_slice(&settings.network.to_le_bytes());
+        sign_data.extend_from_slice(&hash.to_array());
+        let sig = kp.sign(&sign_data).expect("sign");
+        let mut inv = Vec::new();
+        inv.push(OpCode::PUSHDATA1.byte());
+        inv.push(sig.len() as u8);
+        inv.extend_from_slice(&sig);
+        bad_root.witness = Some(Witness::new_with_scripts(inv, redeem));
+
+        assert!(!bad_root.verify(&settings, &cache));
+    }
+
+    #[test]
+    fn verify_rejects_future_index_beyond_current_plus_one() {
+        use neo_native_contracts::{
+            NativeContract, Role, ledger_contract::PREFIX_CURRENT_BLOCK,
+            role_management::RoleManagement,
+        };
+        use neo_smart_contract::Contract;
+        use neo_storage::persistence::PersistenceDataCache;
+        use neo_storage::types::{StorageItem, StorageKey};
+        use neo_vm::OpCode;
+
+        let mut settings = ProtocolSettings::default();
+        settings.network = 0x42_4242;
+        let kp = neo_wallets::KeyPair::generate().expect("kp");
+        let pt = kp.get_public_key_point().expect("pt");
+        let redeem = Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pt));
+        let role_bytes = crate::test_support::serialize_role_public_keys(&[pt]);
+
+        let cache = PersistenceDataCache::new(false);
+        let mut current_block_payload = vec![0u8; 36];
+        current_block_payload[32..36].copy_from_slice(&3u32.to_le_bytes());
+        cache
+            .try_add(
+                StorageKey::new(LedgerContract::new().id(), vec![PREFIX_CURRENT_BLOCK]),
+                StorageItem::from_bytes(current_block_payload),
+            )
+            .expect("seed current block");
+
+        let mut role_key_valid = vec![Role::StateValidator as u8];
+        role_key_valid.extend_from_slice(&4u32.to_be_bytes());
+        cache
+            .try_add(
+                StorageKey::new(RoleManagement::new().id(), role_key_valid),
+                StorageItem::from_bytes(role_bytes),
+            )
+            .expect("seed validator");
+
+        let sign_root = |index: u32| -> StateRoot {
+            let mut root = StateRoot::new_current(index, root_one());
+            let hash = StateRoot::hash(&mut root);
+            let mut sign_data = Vec::with_capacity(4 + 32);
+            sign_data.extend_from_slice(&settings.network.to_le_bytes());
+            sign_data.extend_from_slice(&hash.to_array());
+            let sig = kp.sign(&sign_data).expect("sign");
+            let mut inv = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+            inv.extend_from_slice(&sig);
+            root.witness = Some(Witness::new_with_scripts(inv, redeem.clone()));
+            root
+        };
+
+        // index = 4 == current_index(3) + 1 -> allowed
+        assert!(sign_root(4).verify(&settings, &cache));
+        // index = 5 > current_index(3) + 1 -> rejected even if witness is valid
+        assert!(!sign_root(5).verify(&settings, &cache));
     }
 }

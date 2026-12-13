@@ -109,10 +109,34 @@ pub struct EngineNativeServices {
     pub default_storage_price: u32,
 }
 
+impl std::fmt::Debug for EngineNativeServices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineNativeServices")
+            .field("registry", &self.registry)
+            .field("policy_hash", &self.policy_hash)
+            .field("default_exec_fee_factor", &self.default_exec_fee_factor)
+            .field("default_storage_price", &self.default_storage_price)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Ordered native interface container, without standard contract construction.
 #[derive(Clone)]
 pub struct NativeRegistry {
     contracts: IndexMap<UInt160, Arc<dyn NativeContract>>,
+}
+
+impl std::fmt::Debug for NativeRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let contracts: Vec<(UInt160, &str)> = self
+            .contracts
+            .iter()
+            .map(|(hash, contract)| (*hash, contract.name()))
+            .collect();
+        f.debug_struct("NativeRegistry")
+            .field("contracts", &contracts)
+            .finish()
+    }
 }
 
 impl NativeRegistry {
@@ -303,9 +327,9 @@ mod tests {
             &[]
         }
 
-        fn contract_state(
+        fn contract_state_with(
             &self,
-            _settings: &ProtocolSettings,
+            _hf_checker: &dyn Fn(neo_protocol::Hardfork, u32) -> bool,
             _height: u32,
         ) -> Option<ContractState> {
             self.metadata_reads.fetch_add(1, Ordering::SeqCst);

@@ -61,6 +61,25 @@ pub struct ServiceRegistry {
     services: RwLock<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
+impl std::fmt::Debug for ServiceRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceRegistry")
+            .field(
+                "named_services",
+                &self.services_by_name.try_read().map(|map| map.len()),
+            )
+            .field(
+                "typed_services",
+                &self.typed_services.try_read().map(|map| map.len()),
+            )
+            .field(
+                "total_services",
+                &self.services.try_read().map(|list| list.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl ServiceRegistry {
     /// Creates a new empty service registry.
     pub fn new() -> Self {

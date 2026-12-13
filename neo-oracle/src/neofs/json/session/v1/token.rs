@@ -1,7 +1,7 @@
 mod body;
 
 use super::super::super::super::proto::neofs_v2;
-use super::super::super::helpers::push_json_field;
+use super::super::super::helpers::{finish_json, push_json_field};
 use super::super::super::object::neofs_json_signature;
 use body::neofs_json_session_token_body;
 
@@ -16,10 +16,6 @@ pub(crate) fn neofs_json_session_token(token: &neofs_v2::session::SessionToken) 
         push_json_field(&mut out, &mut first, "signature", &signature);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }

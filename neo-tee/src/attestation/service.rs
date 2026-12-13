@@ -166,6 +166,7 @@ impl AttestationConfig {
 }
 
 /// Service for generating and verifying attestation reports
+#[derive(Debug)]
 pub struct AttestationService {
     _enclave: Arc<TeeEnclave>,
     config: AttestationConfig,

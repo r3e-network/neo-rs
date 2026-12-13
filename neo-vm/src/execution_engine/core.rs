@@ -7,6 +7,7 @@ use super::{
     ExecutionEngineLimits, InteropService, JumpTable, ReferenceCounter, RunStats, StackAllocator,
     StackAllocatorLimits, StackAllocatorStats, StackItem, VMState, VmError,
 };
+use std::borrow::Cow;
 
 impl ExecutionEngine {
     /// Creates a new execution engine with the specified jump table.
@@ -18,6 +19,44 @@ impl ExecutionEngine {
             reference_counter,
             ExecutionEngineLimits::default(),
         )
+    }
+
+    /// Creates a new execution engine with an explicit jump table and no default
+    /// `InteropService` (for hosts that immediately attach shared interops).
+    #[must_use]
+    pub fn new_without_interops(jump_table: JumpTable) -> Self {
+        Self::new_without_interops_cow(Cow::Owned(jump_table))
+    }
+
+    /// Creates a new execution engine borrowing a static jump table with no default `InteropService`.
+    #[must_use]
+    pub fn new_without_interops_static(jump_table: &'static JumpTable) -> Self {
+        Self::new_without_interops_cow(Cow::Borrowed(jump_table))
+    }
+
+    fn new_without_interops_cow(jump_table: Cow<'static, JumpTable>) -> Self {
+        let reference_counter = ReferenceCounter::new();
+        let result_stack = EvaluationStack::new(reference_counter.clone());
+        Self {
+            state: VMState::BREAK,
+            is_jumping: false,
+            jump_table,
+            limits: ExecutionEngineLimits::DEFAULT,
+            interop_service: None,
+            interop_host: None,
+            host_needs_post_execute: false,
+            call_flags: CallFlags::ALL,
+            invocation_stack: Vec::new(),
+            result_stack,
+            stack_allocator: StackAllocator::default(),
+            reference_counter,
+            run_stats: RunStats::default(),
+            uncaught_exception: None,
+            unhandled_vm_exception: false,
+            instructions_executed: 0,
+            gas_consumed: 0,
+            gas_limit: DEFAULT_GAS_LIMIT,
+        }
     }
 
     /// Creates a new execution engine with the specified reference counter and limits.
@@ -32,10 +71,12 @@ impl ExecutionEngine {
         Self {
             state: VMState::BREAK,
             is_jumping: false,
-            jump_table: jump_table.unwrap_or_else(JumpTable::default),
+            jump_table: jump_table
+                .map_or_else(|| Cow::Borrowed(JumpTable::static_default()), Cow::Owned),
             limits,
             interop_service: Some(InteropService::new()),
             interop_host: None,
+            host_needs_post_execute: false,
             call_flags: CallFlags::ALL,
             invocation_stack: Vec::new(),
             result_stack,
@@ -314,17 +355,17 @@ impl ExecutionEngine {
 
     /// Returns the jump table.
     #[must_use]
-    pub const fn jump_table(&self) -> &JumpTable {
+    pub fn jump_table(&self) -> &JumpTable {
         &self.jump_table
     }
 
     /// Returns the jump table (mutable).
     pub fn jump_table_mut(&mut self) -> &mut JumpTable {
-        &mut self.jump_table
+        self.jump_table.to_mut()
     }
 
     /// Sets the jump table.
     pub fn set_jump_table(&mut self, jump_table: JumpTable) {
-        self.jump_table = jump_table;
+        self.jump_table = Cow::Owned(jump_table);
     }
 }

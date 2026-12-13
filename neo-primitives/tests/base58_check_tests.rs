@@ -1,3 +1,5 @@
+//! Base58Check address encoding and decoding integration tests.
+
 use neo_primitives::base58_check::{
     ADDRESS_PAYLOAD_SIZE, AddressDecodeError, Base58CheckDecodeError, decode_address_payload,
     decode_check, encode_address_payload, encode_check,

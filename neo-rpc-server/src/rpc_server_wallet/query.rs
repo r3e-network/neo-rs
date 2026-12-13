@@ -9,25 +9,17 @@ impl RpcServerWallet {
         let wallet = Self::require_wallet(server)?;
         if asset == NeoToken::new().hash() {
             let token = NeoToken::new();
-            return Self::native_wallet_balance(
-                server,
-                &wallet,
-                token.decimals(),
-                |store, account| {
-                    token
-                        .balance_of_snapshot(store, account)
-                        .map_err(|err| err.to_string())
-                },
-            );
+            return Self::native_wallet_balance(server, &wallet, |store, account| {
+                token
+                    .balance_of_snapshot(store, account)
+                    .map_err(|err| err.to_string())
+            });
         }
         if asset == GasToken::new().hash() {
             let token = GasToken::new();
-            return Self::native_wallet_balance(
-                server,
-                &wallet,
-                token.decimals(),
-                |store, account| Ok(token.balance_of_snapshot(store, account)),
-            );
+            return Self::native_wallet_balance(server, &wallet, |store, account| {
+                Ok(token.balance_of_snapshot(store, account))
+            });
         }
 
         let balance = Self::calculate_nep17_balance(server, &wallet, &asset)?;
@@ -41,20 +33,19 @@ impl RpcServerWallet {
     fn native_wallet_balance(
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
-        decimals: u8,
         balance_of: impl Fn(&StoreCache, &UInt160) -> Result<BigInt, String>,
     ) -> Result<Value, RpcException> {
         let store = server.system().store_cache();
         let mut total = BigInt::zero();
         for account in wallet.get_accounts() {
-            if !account.has_key() {
+            if account.is_locked() || account.contract().is_none() {
                 continue;
             }
             let amount = balance_of(&store, &account.script_hash())
                 .map_err(|err| internal_error(err.to_string()))?;
             total += amount;
         }
-        Ok(json!({ "balance": BigDecimal::new(total, decimals).to_string() }))
+        Ok(json!({ "balance": total.to_string() }))
     }
 
     pub(super) fn get_wallet_unclaimed_gas(
@@ -103,7 +94,10 @@ impl RpcServerWallet {
                 .label()
                 .map_or(Value::Null, |label| Value::String(label.to_string())),
         );
-        map.insert("watchonly".to_string(), Value::Bool(!has_key));
+        map.insert(
+            "watchonly".to_string(),
+            Value::Bool(account.contract().is_none()),
+        );
         Value::Object(map)
     }
 
@@ -111,15 +105,15 @@ impl RpcServerWallet {
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
         asset: &UInt160,
-    ) -> Result<BigDecimal, RpcException> {
+    ) -> Result<BigInt, RpcException> {
         let accounts: Vec<UInt160> = wallet
             .get_accounts()
             .into_iter()
-            .filter(|account| account.has_key())
+            .filter(|account| !account.is_locked() && account.contract().is_some())
             .map(|account| account.script_hash())
             .collect();
         if accounts.is_empty() {
-            return Ok(Self::zero_balance());
+            return Ok(BigInt::zero());
         }
 
         let script = Self::build_balance_script(asset, &accounts)?;
@@ -130,35 +124,24 @@ impl RpcServerWallet {
             None,
             snapshot,
             None,
-            server.system().settings().clone(),
+            server.system().settings_arc(),
             server.settings().max_gas_invoke,
             None,
             neo_native_contracts::native::composition::default_native_services(),
         )
         .map_err(|err| internal_error(err.to_string()))?;
         engine
-            .load_script(script, CallFlags::READ_ONLY, Some(*asset))
+            .load_script(script, CallFlags::READ_ONLY, None)
             .map_err(|err| internal_error(err.to_string()))?;
-        engine
-            .execute()
-            .map_err(|err| internal_error(err.to_string()))?;
-        if engine.state() == VMState::FAULT {
-            return Ok(Self::zero_balance());
+        if engine.execute_allow_fault() == VMState::FAULT {
+            return Ok(BigInt::zero());
         }
-        let decimals_value = engine
-            .peek(0)
-            .map_err(internal_error)?
-            .as_int()
-            .map_err(|err| internal_error(err.to_string()))?;
-        let decimals = decimals_value
-            .to_u8()
-            .ok_or_else(|| invalid_params("invalid decimals value"))?;
         let amount_value = engine
             .peek(1)
             .map_err(internal_error)?
             .as_int()
             .map_err(|err| internal_error(err.to_string()))?;
-        Ok(BigDecimal::new(amount_value, decimals))
+        Ok(amount_value)
     }
 
     fn build_balance_script(
@@ -201,9 +184,5 @@ impl RpcServerWallet {
 
         crate::rpc_helpers::emit_contract_invocation(builder, contract, method, flags)
             .map_err(internal_error)
-    }
-
-    fn zero_balance() -> BigDecimal {
-        BigDecimal::new(BigInt::zero(), 0)
     }
 }

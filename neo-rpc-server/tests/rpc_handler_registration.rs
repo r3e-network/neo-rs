@@ -1,3 +1,5 @@
+//! Integration tests verifying JSON-RPC handler registration order and metadata.
+
 use neo_rpc_server::{RpcServerBlockchain, RpcServerWallet};
 
 #[test]
@@ -61,11 +63,19 @@ fn wallet_handler_registration_preserves_protected_metadata() {
             "sendtoaddress",
             "sendmany",
             "canceltransaction",
+            "sign",
+            "signmsg",
+            "verifymsg",
         ]
     );
-    assert!(
-        handlers
-            .iter()
-            .all(|handler| handler.descriptor().requires_auth())
-    );
+    assert!(handlers.iter().all(|handler| {
+        if matches!(
+            handler.descriptor().name.as_str(),
+            "calculatenetworkfee" | "verifymsg"
+        ) {
+            !handler.descriptor().requires_auth()
+        } else {
+            handler.descriptor().requires_auth()
+        }
+    }));
 }

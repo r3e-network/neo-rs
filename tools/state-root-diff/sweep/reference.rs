@@ -37,7 +37,7 @@ struct Row {
 
 /// Counters gathered while projecting the reference file.
 #[derive(Debug, Clone, Default)]
-pub struct ScanStats {
+pub(crate) struct ScanStats {
     /// Non-empty lines parsed.
     pub rows_read: u64,
     /// Rows written into the height index.
@@ -58,7 +58,7 @@ pub struct ScanStats {
 ///
 /// A `None` end means "index every height at or above `start`"; the caller then
 /// derives the end height from [`ScanStats::max_indexed`].
-pub fn build(
+pub(crate) fn build(
     path: &Path,
     start: u32,
     end: Option<u32>,

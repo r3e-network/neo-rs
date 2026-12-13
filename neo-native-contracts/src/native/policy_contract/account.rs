@@ -88,6 +88,13 @@ impl PolicyContract {
         }
 
         engine.delete_storage_item(&context, &key)?;
+        if engine.is_hardfork_enabled(Hardfork::HfIara) {
+            engine.emit_notification(
+                &self.hash,
+                Self::ACCOUNT_UNBLOCKED_EVENT_NAME,
+                &[account.to_bytes()],
+            )?;
+        }
         Ok(vec![1])
     }
 
@@ -130,27 +137,9 @@ impl PolicyContract {
         let context = engine.get_native_storage_context(&self.hash)?;
         let key = Self::blocked_account_suffix(account);
 
-        // C# PolicyContract.BlockAccount:
-        // If already blocked:
-        // - if HF_Faun is enabled and item.Value is empty (pre-Faun blocked), update timestamp and revoke votes.
-        // - otherwise, return false.
-        let existing = engine.get_storage_item(&context, &key);
-        if let Some(item_bytes) = existing {
-            if engine.is_hardfork_enabled(Hardfork::HfFaun) && item_bytes.is_empty() {
-                use crate::native::neo_token::NeoToken;
-                let _ = NeoToken::new().vote_internal(
-                    engine,
-                    account,
-                    None,
-                    Self::gas_recipient(engine),
-                )?;
-                let timestamp = engine
-                    .get_current_block_time()
-                    .map_err(Error::invalid_operation)?;
-                let value = Self::encode_u64(timestamp);
-                engine.put_storage_item(&context, &key, &value)?;
-                return Ok(true);
-            }
+        // C# PolicyContract.BlockAccountInternal:
+        // if (engine.SnapshotCache.Contains(key)) return false;
+        if engine.get_storage_item(&context, &key).is_some() {
             return Ok(false);
         }
 
@@ -177,6 +166,14 @@ impl PolicyContract {
         };
 
         engine.put_storage_item(&context, &key, &value)?;
+        engine.invalidate_blocked_account_cache();
+        if engine.is_hardfork_enabled(Hardfork::HfIara) {
+            engine.emit_notification(
+                &self.hash,
+                Self::ACCOUNT_BLOCKED_EVENT_NAME,
+                &[account.to_bytes()],
+            )?;
+        }
         Ok(true)
     }
 
@@ -267,7 +264,6 @@ impl PolicyContract {
             &token,
             "balanceOf",
             vec![StackItem::ByteString(account.to_bytes().clone())],
-            StackItem::from_int(0),
         )?;
 
         let balance = balance_item
@@ -291,7 +287,6 @@ impl PolicyContract {
                     StackItem::from_int(balance.clone()),
                     StackItem::Null,
                 ],
-                StackItem::from_bool(false),
             )?;
 
             let transfer_ok = transfer_item
@@ -320,26 +315,17 @@ impl PolicyContract {
     }
 }
 
-/// Calls `method` of the NEP-17 `token` on behalf of `account` and returns the
-/// value it leaves on the evaluation stack, or `fallback` if it leaves none.
+/// Calls `method` of the NEP-17 `token` on behalf of `account` requiring a return value
+/// (C# `CallFromNativeContractAsync<T>`) and returns the value left on the evaluation stack.
 fn call_nep17_method(
     engine: &mut ApplicationEngine,
     account: &UInt160,
     token: &UInt160,
     method: &str,
     args: Vec<StackItem>,
-    fallback: StackItem,
 ) -> Result<StackItem> {
     crate::native::helpers::NativeHelpers::call_contract_method(
-        engine, account, token, method, args,
+        engine, account, token, method, true, args,
     )?;
-    let has_result = engine
-        .current_evaluation_stack()
-        .map_or(0, |stack| stack.len())
-        > 0;
-    if has_result {
-        engine.pop().native_err()
-    } else {
-        Ok(fallback)
-    }
+    engine.pop().native_err()
 }

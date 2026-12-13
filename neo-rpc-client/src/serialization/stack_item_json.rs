@@ -15,6 +15,9 @@ enum SizeCheck {
     Deferred,
 }
 
+/// Maximum JSON nesting depth matching C# `Neo.Extensions.VM.StackItemExtensions.MaxToJsonDepth`.
+pub const MAX_TO_JSON_DEPTH: usize = 64;
+
 struct RenderBudget {
     remaining: isize,
     size_check: SizeCheck,
@@ -88,12 +91,14 @@ fn render_stack_item(
     enum Frame {
         List {
             identity: (usize, StackItemType),
+            child_depth: usize,
             obj: Map<String, Value>,
             source: std::vec::IntoIter<StackItem>,
             values: Vec<Value>,
         },
         Map {
             identity: (usize, StackItemType),
+            child_depth: usize,
             obj: Map<String, Value>,
             source: std::vec::IntoIter<(StackItem, StackItem)>,
             values: Vec<Value>,
@@ -102,7 +107,7 @@ fn render_stack_item(
     }
 
     enum Work {
-        Render(StackItem),
+        Render(StackItem, usize),
         Resume(Frame),
     }
 
@@ -126,6 +131,7 @@ fn render_stack_item(
     /// frame resumes the rest once that is done.
     fn open_list(
         identity: (usize, StackItemType),
+        child_depth: usize,
         obj: Map<String, Value>,
         len: usize,
         mut source: std::vec::IntoIter<StackItem>,
@@ -145,11 +151,12 @@ fn render_stack_item(
             Some(first) => {
                 work.push(Work::Resume(Frame::List {
                     identity,
+                    child_depth,
                     obj,
                     source,
                     values: Vec::new(),
                 }));
-                work.push(Work::Render(first));
+                work.push(Work::Render(first, child_depth));
             }
         }
         Ok(())
@@ -161,12 +168,22 @@ fn render_stack_item(
             .ok_or_else(|| VmError::invalid_operation_msg("Stack item rendering lost a value"))
     }
 
-    let mut work = vec![Work::Render(item.clone())];
+    let mut work = vec![Work::Render(item.clone(), 1)];
     let mut rendered: Vec<Value> = Vec::new();
 
     while let Some(task) = work.pop() {
         match task {
-            Work::Render(item) => {
+            Work::Render(item, json_depth) => {
+                if json_depth > MAX_TO_JSON_DEPTH
+                    || (matches!(
+                        item,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    ) && json_depth == MAX_TO_JSON_DEPTH)
+                {
+                    return Err(VmError::invalid_operation_msg(
+                        "Stack item JSON nesting exceeds the supported depth.",
+                    ));
+                }
                 let type_name = stack_item_type_name(&item);
                 let mut obj = Map::new();
                 obj.insert("type".to_string(), Value::String(type_name.to_string()));
@@ -202,6 +219,7 @@ fn render_stack_item(
                     StackItem::Array(array) => {
                         open_list(
                             (array.id(), StackItemType::Array),
+                            json_depth + 2,
                             obj,
                             array.len(),
                             array.iter(),
@@ -215,6 +233,7 @@ fn render_stack_item(
                     StackItem::Struct(structure) => {
                         open_list(
                             (structure.id(), StackItemType::Struct),
+                            json_depth + 2,
                             obj,
                             structure.len(),
                             structure.iter(),
@@ -233,6 +252,7 @@ fn render_stack_item(
                             ));
                         }
                         budget.subtract(2 + map.len().saturating_sub(1) as isize)?;
+                        let child_depth = json_depth + 3;
                         let mut source = map.iter();
                         match source.next() {
                             None => {
@@ -242,12 +262,13 @@ fn render_stack_item(
                                 budget.subtract(17)?;
                                 work.push(Work::Resume(Frame::Map {
                                     identity,
+                                    child_depth,
                                     obj,
                                     source,
                                     values: Vec::new(),
                                     stage: Stage::AwaitingValue(entry_value),
                                 }));
-                                work.push(Work::Render(key));
+                                work.push(Work::Render(key, child_depth));
                             }
                         }
                         continue;
@@ -265,6 +286,7 @@ fn render_stack_item(
             Work::Resume(frame) => match frame {
                 Frame::List {
                     identity,
+                    child_depth,
                     obj,
                     mut source,
                     mut values,
@@ -277,16 +299,18 @@ fn render_stack_item(
                         Some(child) => {
                             work.push(Work::Resume(Frame::List {
                                 identity,
+                                child_depth,
                                 obj,
                                 source,
                                 values,
                             }));
-                            work.push(Work::Render(child));
+                            work.push(Work::Render(child, child_depth));
                         }
                     }
                 }
                 Frame::Map {
                     identity,
+                    child_depth,
                     obj,
                     mut source,
                     mut values,
@@ -296,12 +320,13 @@ fn render_stack_item(
                         let key = pop_child(&mut rendered)?;
                         work.push(Work::Resume(Frame::Map {
                             identity,
+                            child_depth,
                             obj,
                             source,
                             values,
                             stage: Stage::AwaitingKey(key),
                         }));
-                        work.push(Work::Render(entry_value));
+                        work.push(Work::Render(entry_value, child_depth));
                     }
                     Stage::AwaitingKey(key) => {
                         let entry_value = pop_child(&mut rendered)?;
@@ -317,12 +342,13 @@ fn render_stack_item(
                                 budget.subtract(17)?;
                                 work.push(Work::Resume(Frame::Map {
                                     identity,
+                                    child_depth,
                                     obj,
                                     source,
                                     values,
                                     stage: Stage::AwaitingValue(next_value),
                                 }));
-                                work.push(Work::Render(next_key));
+                                work.push(Work::Render(next_key, child_depth));
                             }
                         }
                     }
@@ -487,5 +513,58 @@ mod tests {
         let err = stack_item_rpc_json_deferred_size_check(&StackItem::Null, Some(13)).unwrap_err();
 
         assert!(err.to_string().contains("Max size reached"));
+    }
+
+    #[test]
+    fn enforces_csharp_to_json_depth_limit_64() {
+        use neo_vm::VmOrderedDictionary;
+        // C# UT_Helper.TestToJsonDepthLimit: 32 nested arrays succeed when deepest
+        // is empty (jsonDepth reaches 1 + 31*2 = 63), then adding one array item
+        // (depth 65) fails; 31 nested arrays + leaf fits (depth 63 <= 64).
+        let root = neo_vm::stack_item::Array::new(Vec::new());
+        let mut current = root.clone();
+        for _ in 1..32 {
+            let child = neo_vm::stack_item::Array::new(Vec::new());
+            current.push(StackItem::Array(child.clone())).unwrap();
+            current = child;
+        }
+        assert!(stack_item_rpc_json(&StackItem::Array(root.clone()), None).is_ok());
+        current.push(StackItem::from_i64(1)).unwrap();
+        let err = stack_item_rpc_json(&StackItem::Array(root), None).unwrap_err();
+        assert!(err.to_string().contains("depth"), "got: {err}");
+
+        let shallower = neo_vm::stack_item::Array::new(Vec::new());
+        let mut cur_shallow = shallower.clone();
+        for _ in 1..31 {
+            let child = neo_vm::stack_item::Array::new(Vec::new());
+            cur_shallow.push(StackItem::Array(child.clone())).unwrap();
+            cur_shallow = child;
+        }
+        cur_shallow.push(StackItem::from_i64(1)).unwrap();
+        assert!(stack_item_rpc_json(&StackItem::Array(shallower), None).is_ok());
+
+        // Map increases depth by 3 per level: 21 nested maps + leaf reaches depth 64
+        // for the leaf; replacing leaf with another map at depth 64 fails.
+        let map_root = neo_vm::stack_item::Map::new(VmOrderedDictionary::new());
+        let mut cur_map = map_root.clone();
+        for _ in 1..21 {
+            let child = neo_vm::stack_item::Map::new(VmOrderedDictionary::new());
+            cur_map
+                .set(StackItem::from_i64(1), StackItem::Map(child.clone()))
+                .unwrap();
+            cur_map = child;
+        }
+        cur_map
+            .set(StackItem::from_i64(1), StackItem::from_i64(1))
+            .unwrap();
+        assert!(stack_item_rpc_json(&StackItem::Map(map_root.clone()), None).is_ok());
+        cur_map
+            .set(
+                StackItem::from_i64(1),
+                StackItem::Map(neo_vm::stack_item::Map::new(VmOrderedDictionary::new())),
+            )
+            .unwrap();
+        let map_err = stack_item_rpc_json(&StackItem::Map(map_root), None).unwrap_err();
+        assert!(map_err.to_string().contains("depth"), "got: {map_err}");
     }
 }

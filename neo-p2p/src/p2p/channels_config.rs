@@ -49,8 +49,8 @@ impl ChannelsConfig {
     pub const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: usize = 3;
     /// Default size of the known-hash cache.
     pub const DEFAULT_MAX_KNOWN_HASHES: usize = 1000;
-    /// Default number of broadcast history entries to retain.
-    pub const DEFAULT_BROADCAST_HISTORY_LIMIT: usize = 1024;
+    /// Default number of broadcast history entries to retain (0 disables retention).
+    pub const DEFAULT_BROADCAST_HISTORY_LIMIT: usize = 0;
     /// Default handshake receive timeout.
     pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
     /// Default active read timeout.

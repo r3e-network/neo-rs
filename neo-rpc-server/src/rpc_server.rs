@@ -1,17 +1,20 @@
+mod handler;
+mod sessions;
+mod signer_runtime;
+
+pub use handler::{RpcCallback, RpcHandler};
+pub(crate) use handler::{protected_rpc_handler, rpc_handler};
+pub use signer_runtime::RpcSignerRuntime;
+
 use futures::{Stream, StreamExt};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use neo_system::NeoSystem;
 use neo_wallets::Wallet;
-use neo_wallets::signing::{
-    AuthenticatedContext, FrozenSignIntent, KeyRef, SIGNING_SCHEMA_VERSION, SignPurpose,
-    SignerService, SigningKeyResolver, TrustedSignerClient,
-};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use prometheus::Counter;
 use rustls::ServerConfig;
-use serde_json::Value;
 use std::sync::LazyLock;
 use tokio::{
     sync::{Semaphore, oneshot, watch},
@@ -33,126 +36,16 @@ use super::rpc_error::RpcError;
 use super::rpc_server_privacy::EncryptedTransactionSubmitter;
 use super::rpc_server_settings::RpcServerConfig;
 use super::session::Session;
-use crate::client_identity;
-use crate::rpc_exception::RpcException;
-use crate::rpc_method_attribute::RpcMethodDescriptor;
 use crate::rpc_transport::{
     PlainConnection, RpcConnection, TlsConnection, bind_listener, log_join_error, spawn_accept_loop,
 };
 use warp::Filter;
 use warp::filters::compression;
 
-pub type RpcCallback =
-    dyn Fn(&RpcServer, &[Value]) -> Result<Value, RpcException> + Send + Sync + 'static;
-
 /// Type alias for wallet change callback to reduce complexity.
-pub type WalletChangeCallback = Arc<dyn Fn(Option<Arc<dyn Wallet>>) + Send + Sync>;
+pub(crate) type WalletChangeCallback = Arc<dyn Fn(Option<Arc<dyn Wallet>>) + Send + Sync>;
 
-/// Trusted node-local signer configuration used by protected wallet RPC methods.
-#[derive(Clone)]
-pub struct RpcSignerRuntime {
-    /// Policy-enforcing signer service.
-    pub service: Arc<dyn SignerService>,
-    /// Exact provider selected by node configuration.
-    pub default_provider: String,
-    /// Policy version bound to requests.
-    pub policy_version: String,
-    /// Maximum duration of a signing request.
-    pub request_timeout: Duration,
-    /// Configured account/purpose to immutable versioned key bindings.
-    pub key_resolver: Arc<SigningKeyResolver>,
-    /// Authenticated local integration principal.
-    pub principal: String,
-    /// Authenticated local integration tenant.
-    pub tenant: String,
-}
-
-impl RpcSignerRuntime {
-    /// Resumes the exact durable operation or creates its immutable request once.
-    pub async fn resume_or_start(
-        &self,
-        operation_id: &str,
-        frozen_intent: FrozenSignIntent,
-    ) -> neo_wallets::signing::SignResult<neo_wallets::signing::SignResponse> {
-        let client = TrustedSignerClient::new(
-            Arc::clone(&self.service),
-            self.default_provider.clone(),
-            self.policy_version.clone(),
-            self.request_timeout,
-            AuthenticatedContext {
-                schema_version: SIGNING_SCHEMA_VERSION,
-                principal: self.principal.clone(),
-                tenant: self.tenant.clone(),
-                authentication_method: "node-local-protected-rpc".to_string(),
-                scopes: std::collections::BTreeSet::from(["sign:transaction".to_string()]),
-                claims: std::collections::BTreeMap::new(),
-            },
-            Arc::clone(&self.key_resolver),
-        )?;
-        client.resume_or_start(operation_id, frozen_intent).await
-    }
-
-    /// Resolves the exact configured key and version for an account and purpose.
-    pub fn resolve_key(
-        &self,
-        account: &str,
-        purpose: &SignPurpose,
-    ) -> neo_wallets::signing::SignResult<KeyRef> {
-        self.key_resolver.resolve(account, purpose)
-    }
-}
-
-/// A single registered JSON-RPC method: its descriptor plus the callback that
-/// serves it.
-pub struct RpcHandler {
-    descriptor: RpcMethodDescriptor,
-    callback: Arc<RpcCallback>,
-}
-
-impl RpcHandler {
-    /// Binds a method descriptor to the callback that implements it.
-    pub fn new(descriptor: RpcMethodDescriptor, callback: Arc<RpcCallback>) -> Self {
-        Self {
-            descriptor,
-            callback,
-        }
-    }
-
-    #[must_use]
-    pub const fn descriptor(&self) -> &RpcMethodDescriptor {
-        &self.descriptor
-    }
-
-    #[must_use]
-    pub fn callback(&self) -> Arc<RpcCallback> {
-        Arc::clone(&self.callback)
-    }
-
-    /// Finds the handler registered for `method`, matching ASCII
-    /// case-insensitively.
-    #[must_use]
-    pub fn find<'a>(handlers: &'a [RpcHandler], method: &str) -> Option<&'a RpcHandler> {
-        handlers
-            .iter()
-            .find(|handler| handler.descriptor().name.eq_ignore_ascii_case(method))
-    }
-}
-
-pub(crate) fn rpc_handler(
-    name: &'static str,
-    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcException>,
-) -> RpcHandler {
-    RpcHandler::new(RpcMethodDescriptor::new(name), Arc::new(func))
-}
-
-pub(crate) fn protected_rpc_handler(
-    name: &'static str,
-    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcException>,
-) -> RpcHandler {
-    RpcHandler::new(RpcMethodDescriptor::new_protected(name), Arc::new(func))
-}
-
-pub static RPC_REQ_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+pub(crate) static RPC_REQ_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     let counter =
         Counter::new("neo_rpc_requests_total", "Total RPC requests").unwrap_or_else(|_| {
             Counter::new("neo_rpc_requests_total_invalid", "Invalid")
@@ -163,7 +56,7 @@ pub static RPC_REQ_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     }
     counter
 });
-pub static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
+pub(crate) static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     let counter = Counter::new("neo_rpc_errors_total", "Total RPC errors").unwrap_or_else(|_| {
         Counter::new("neo_rpc_errors_total_invalid", "Invalid")
             .expect("fallback counter creation should never fail")
@@ -211,8 +104,10 @@ where
         let mut open: JoinSet<()> = JoinSet::new();
 
         loop {
+            while open.try_join_next().is_some() {}
             let connection = tokio::select! {
                 _ = &mut shutdown_rx => break,
+                Some(_) = open.join_next(), if !open.is_empty() => continue,
                 connection = connections.next() => match connection {
                     Some(Ok(connection)) => connection,
                     Some(Err(error)) => {
@@ -264,6 +159,7 @@ where
     })
 }
 
+/// JSON-RPC and WebSocket server hosting Neo node endpoints.
 pub struct RpcServer {
     system: Arc<NeoSystem>,
     settings: RpcServerConfig,
@@ -296,7 +192,18 @@ pub struct RpcServer {
     ws_subscription_mgr: Option<Arc<super::ws::SubscriptionManager>>,
 }
 
+impl std::fmt::Debug for RpcServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcServer")
+            .field("settings", &self.settings)
+            .field("started", &self.started)
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RpcServer {
+    /// Creates an [`RpcServer`] bound to `system` with the given `settings`.
     pub fn new(system: Arc<NeoSystem>, settings: RpcServerConfig) -> Self {
         Self {
             system,
@@ -319,15 +226,18 @@ impl RpcServer {
         }
     }
 
+    /// Returns the active server configuration.
     #[must_use]
     pub const fn settings(&self) -> &RpcServerConfig {
         &self.settings
     }
 
+    /// Replaces the server configuration.
     pub fn update_settings(&mut self, settings: RpcServerConfig) {
         self.settings = settings;
     }
 
+    /// Returns the attached [`NeoSystem`] instance.
     #[must_use]
     pub fn system(&self) -> Arc<NeoSystem> {
         Arc::clone(&self.system)
@@ -370,161 +280,57 @@ impl RpcServer {
         self.local_addr
     }
 
+    /// Starts the HTTP/HTTPS RPC listener and background session cleanup task.
     pub fn start_rpc_server(
         &mut self,
         handle: Weak<RwLock<Self>>,
         tls_config: Option<Arc<ServerConfig>>,
-    ) {
+    ) -> Result<(), RpcError> {
         if self.started {
-            return;
+            return Ok(());
         }
 
         self.self_handle = Some(handle.clone());
-
-        let tls_enabled = tls_config.is_some();
 
         // Security: reject non-localhost bind with auth but without TLS — credentials
         // would be transmitted in plaintext. A TLS-terminating reverse proxy is the
         // supported alternative; the operator must set `tls_cert_path` or bind to loopback.
         let has_auth = !self.settings.rpc_user.trim().is_empty();
         let is_localhost = self.settings.bind_address.is_loopback();
-        if has_auth && !is_localhost && !tls_enabled {
-            return Err(RpcError::Configuration(
-                "RPC server is binding to a non-localhost address with authentication enabled \
-                but WITHOUT TLS encryption. Credentials would be transmitted in plaintext. \
-                Either set `tls_cert_path` in the config, bind to 127.0.0.1, or place the \
-                server behind a TLS-terminating reverse proxy."
-                    .to_string(),
+        if has_auth && !is_localhost && tls_config.is_none() {
+            return Err(RpcError::new(
+                -32603,
+                "RPC server is binding to a non-localhost address with authentication enabled but WITHOUT TLS encryption. Credentials would be transmitted in plaintext. Either set `tls_cert_path` in the config, bind to 127.0.0.1, or place the server behind a TLS-terminating reverse proxy.",
+                None,
             ));
         }
-        let disabled_methods: Arc<HashSet<String>> = Arc::new(
-            self.settings
-                .disabled_methods
-                .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect(),
-        );
+
         let auth = Arc::new(BasicAuth::from_settings(&self.settings));
         let connection_limiter = Arc::new(Semaphore::new(
             self.settings.max_concurrent_connections.max(1),
         ));
         let address = SocketAddr::new(self.settings.bind_address, self.settings.port);
-
-        let rpc_routes = build_rpc_routes(
-            handle.clone(),
-            disabled_methods,
-            auth.clone(),
-            self.settings.clone(),
-        )
-        .with(compression::gzip())
-        .map(warp::reply::Reply::into_response);
-
-        // Combine RPC routes with WebSocket route if enabled
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let routes = if let (Some(bridge), Some(subscription_mgr)) =
-            (&self.ws_bridge, &self.ws_subscription_mgr)
-        {
-            info!("WebSocket subscriptions enabled at /ws");
-            let ws_route =
-                build_ws_route(bridge.sender(), Arc::clone(subscription_mgr), auth.clone());
-            rpc_routes.or(ws_route).unify().boxed()
-        } else {
-            rpc_routes.boxed()
-        };
+        let routes = self.build_rpc_filter(handle.clone(), Arc::clone(&auth));
         // R-9: admission limit and Basic auth run on the request head, ahead
         // of the routes and therefore ahead of any body read or parse.
         let gate = Arc::new(HttpGate::new(auth, &self.settings));
-        let (task, bound_addr) = if let Some(tls_config) = tls_config {
-            if self.settings.trusted_authorities.is_empty() {
-                info!("RPC TLS enabled (client certificates optional)");
-            } else {
-                info!(
-                    "RPC TLS enabled with {} trusted authorities",
-                    self.settings.trusted_authorities.len()
-                );
-            }
-
-            let Some((listener, bound_addr)) = bind_listener(address, "RPC TLS") else {
-                return;
-            };
-
-            let tls_acceptor = TlsAcceptor::from(tls_config);
-            let keepalive = self.settings.keep_alive_timeout_duration();
-            // R12: handshakes run on detached tasks with a deadline so one
-            // stalled client (TCP connect without ClientHello) cannot block
-            // the accept loop and every other client behind it.
-            const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
-            let (conn_tx, conn_rx) =
-                futures::channel::mpsc::unbounded::<Result<TlsConnection, io::Error>>();
-            let accept_loop = spawn_accept_loop(
-                listener,
-                Arc::clone(&connection_limiter),
-                keepalive,
-                "RPC TLS",
-                move |stream, remote_addr, permit| {
-                    let tls_acceptor = tls_acceptor.clone();
-                    let conn_tx = conn_tx.clone();
-                    tokio::spawn(async move {
-                        match tokio::time::timeout(
-                            TLS_HANDSHAKE_DEADLINE,
-                            tls_acceptor.accept(stream),
-                        )
-                        .await
-                        {
-                            Ok(Ok(tls_stream)) => {
-                                let conn = TlsConnection::new(tls_stream, remote_addr, permit);
-                                // If the receiver is gone (server shutting
-                                // down) `conn` drops here, releasing the permit.
-                                let _ = conn_tx.unbounded_send(Ok(conn));
-                            }
-                            Ok(Err(err)) => {
-                                warn!("RPC TLS handshake failed for {remote_addr}: {err}");
-                            }
-                            Err(_) => {
-                                debug!("RPC TLS handshake timed out for {remote_addr}");
-                            }
-                        }
-                    });
-                },
-            );
-            let task = serve_connections(
-                conn_rx,
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (task, bound_addr) = match tls_config {
+            Some(tls_config) => self.spawn_tls_server_task(
+                address,
+                tls_config,
+                connection_limiter,
                 routes,
                 gate,
-                &self.settings,
                 shutdown_rx,
-                Some(accept_loop),
-            );
-            (task, bound_addr)
-        } else {
-            let Some((listener, bound_addr)) = bind_listener(address, "RPC") else {
-                return;
-            };
-
-            let keepalive = self.settings.keep_alive_timeout_duration();
-            let (conn_tx, conn_rx) =
-                futures::channel::mpsc::unbounded::<Result<PlainConnection, io::Error>>();
-            let accept_loop = spawn_accept_loop(
-                listener,
-                Arc::clone(&connection_limiter),
-                keepalive,
-                "RPC",
-                move |stream, remote_addr, permit| {
-                    let conn = PlainConnection::new(stream, remote_addr, permit);
-                    // If the receiver is gone (server shutting down) `conn` drops
-                    // here, releasing the permit.
-                    let _ = conn_tx.unbounded_send(Ok(conn));
-                },
-            );
-            let task = serve_connections(
-                conn_rx,
+            )?,
+            None => self.spawn_plain_server_task(
+                address,
+                connection_limiter,
                 routes,
                 gate,
-                &self.settings,
                 shutdown_rx,
-                Some(accept_loop),
-            );
-            (task, bound_addr)
+            )?,
         };
 
         info!("RPC server bound on {bound_addr}");
@@ -534,37 +340,180 @@ impl RpcServer {
         self.local_addr = Some(bound_addr);
         self.started = true;
 
-        // Background purge of expired sessions to avoid leaks when clients drop without cleanup.
-        if self.session_enabled() {
-            let interval_secs = self.settings.session_expiration_time.max(1) / 2;
-            let interval = Duration::from_secs(interval_secs.max(5));
-            let (purge_tx, mut purge_rx) = oneshot::channel();
-            let purge_handle = handle;
-            let purge_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = sleep(interval) => {
-                            if let Some(server_arc) = purge_handle.upgrade() {
-                                if let Some(server) = server_arc.try_read() {
-                                    server.purge_expired_sessions();
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        _ = &mut purge_rx => break,
-                    }
-                }
-            });
-            self.session_purge_shutdown = Some(purge_tx);
-            self.session_purge_task = Some(purge_task);
-        }
+        self.spawn_session_purge_task(handle);
         info!(
             "Starting RPC server on {}:{} (network {})",
             self.settings.bind_address, self.settings.port, self.settings.network
         );
+        Ok(())
     }
 
+    fn build_rpc_filter(
+        &self,
+        handle: Weak<RwLock<Self>>,
+        auth: Arc<Option<BasicAuth>>,
+    ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+        let disabled_methods: Arc<HashSet<String>> = Arc::new(
+            self.settings
+                .disabled_methods
+                .iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect(),
+        );
+        let rpc_routes = build_rpc_routes(
+            handle,
+            disabled_methods,
+            Arc::clone(&auth),
+            self.settings.clone(),
+        )
+        .with(compression::gzip())
+        .map(warp::reply::Reply::into_response);
+
+        // Combine RPC routes with WebSocket route if enabled
+        if let (Some(bridge), Some(subscription_mgr)) = (&self.ws_bridge, &self.ws_subscription_mgr)
+        {
+            info!("WebSocket subscriptions enabled at /ws");
+            let ws_route = build_ws_route(bridge.sender(), Arc::clone(subscription_mgr), auth);
+            rpc_routes.or(ws_route).unify().boxed()
+        } else {
+            rpc_routes.boxed()
+        }
+    }
+
+    fn spawn_tls_server_task(
+        &self,
+        address: SocketAddr,
+        tls_config: Arc<ServerConfig>,
+        connection_limiter: Arc<Semaphore>,
+        routes: warp::filters::BoxedFilter<(warp::reply::Response,)>,
+        gate: Arc<HttpGate>,
+        shutdown_rx: oneshot::Receiver<()>,
+    ) -> Result<(JoinHandle<()>, SocketAddr), RpcError> {
+        if self.settings.trusted_authorities.is_empty() {
+            info!("RPC TLS enabled (client certificates optional)");
+        } else {
+            info!(
+                "RPC TLS enabled with {} trusted authorities",
+                self.settings.trusted_authorities.len()
+            );
+        }
+
+        let (listener, bound_addr) =
+            bind_listener(address, "RPC TLS").map_err(|msg| RpcError::new(-32603, msg, None))?;
+
+        let tls_acceptor = TlsAcceptor::from(tls_config);
+        let keepalive = self.settings.keep_alive_timeout_duration();
+        // R12: handshakes run on detached tasks with a deadline so one
+        // stalled client (TCP connect without ClientHello) cannot block
+        // the accept loop and every other client behind it.
+        const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+        let (conn_tx, conn_rx) =
+            futures::channel::mpsc::unbounded::<Result<TlsConnection, io::Error>>();
+        let accept_loop = spawn_accept_loop(
+            listener,
+            connection_limiter,
+            keepalive,
+            "RPC TLS",
+            move |stream, remote_addr, permit| {
+                let tls_acceptor = tls_acceptor.clone();
+                let conn_tx = conn_tx.clone();
+                tokio::spawn(async move {
+                    match tokio::time::timeout(TLS_HANDSHAKE_DEADLINE, tls_acceptor.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(tls_stream)) => {
+                            let conn = TlsConnection::new(tls_stream, remote_addr, permit);
+                            // If the receiver is gone (server shutting
+                            // down) `conn` drops here, releasing the permit.
+                            let _ = conn_tx.unbounded_send(Ok(conn));
+                        }
+                        Ok(Err(err)) => {
+                            warn!("RPC TLS handshake failed for {remote_addr}: {err}");
+                        }
+                        Err(_) => {
+                            debug!("RPC TLS handshake timed out for {remote_addr}");
+                        }
+                    }
+                });
+            },
+        );
+        let task = serve_connections(
+            conn_rx,
+            routes,
+            gate,
+            &self.settings,
+            shutdown_rx,
+            Some(accept_loop),
+        );
+        Ok((task, bound_addr))
+    }
+
+    fn spawn_plain_server_task(
+        &self,
+        address: SocketAddr,
+        connection_limiter: Arc<Semaphore>,
+        routes: warp::filters::BoxedFilter<(warp::reply::Response,)>,
+        gate: Arc<HttpGate>,
+        shutdown_rx: oneshot::Receiver<()>,
+    ) -> Result<(JoinHandle<()>, SocketAddr), RpcError> {
+        let (listener, bound_addr) =
+            bind_listener(address, "RPC").map_err(|msg| RpcError::new(-32603, msg, None))?;
+
+        let keepalive = self.settings.keep_alive_timeout_duration();
+        let (conn_tx, conn_rx) =
+            futures::channel::mpsc::unbounded::<Result<PlainConnection, io::Error>>();
+        let accept_loop = spawn_accept_loop(
+            listener,
+            connection_limiter,
+            keepalive,
+            "RPC",
+            move |stream, remote_addr, permit| {
+                let conn = PlainConnection::new(stream, remote_addr, permit);
+                // If the receiver is gone (server shutting down) `conn` drops
+                // here, releasing the permit.
+                let _ = conn_tx.unbounded_send(Ok(conn));
+            },
+        );
+        let task = serve_connections(
+            conn_rx,
+            routes,
+            gate,
+            &self.settings,
+            shutdown_rx,
+            Some(accept_loop),
+        );
+        Ok((task, bound_addr))
+    }
+
+    fn spawn_session_purge_task(&mut self, handle: Weak<RwLock<Self>>) {
+        // Background purge of expired sessions to avoid leaks when clients drop without cleanup.
+        if !self.session_enabled() {
+            return;
+        }
+        let interval_secs = self.settings.session_expiration_time.max(1) / 2;
+        let interval = Duration::from_secs(interval_secs.max(5));
+        let (purge_tx, mut purge_rx) = oneshot::channel();
+        let purge_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = sleep(interval) => {
+                        if let Some(server_arc) = handle.upgrade() {
+                            if let Some(server) = server_arc.try_read() {
+                                server.purge_expired_sessions();
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = &mut purge_rx => break,
+                }
+            }
+        });
+        self.session_purge_shutdown = Some(purge_tx);
+        self.session_purge_task = Some(purge_task);
+    }
+
+    /// Stops the RPC listener, clears active sessions, and detaches the wallet.
     pub fn stop_rpc_server(&mut self) {
         if !self.started {
             return;
@@ -600,22 +549,26 @@ impl RpcServer {
         self.started = false;
     }
 
+    /// Registers a single JSON-RPC method handler (lookup key is lowercased).
     pub fn register_method(&mut self, handler: RpcHandler) {
         let key = handler.descriptor().name.to_ascii_lowercase();
         self.handler_lookup.write().insert(key, Arc::new(handler));
     }
 
+    /// Registers a batch of JSON-RPC method handlers.
     pub fn register_handlers(&mut self, handlers: Vec<RpcHandler>) {
         for handler in handlers {
             self.register_method(handler);
         }
     }
 
+    /// Returns `true` if the server listener is currently running.
     #[must_use]
     pub const fn is_started(&self) -> bool {
         self.started
     }
 
+    /// Stops the server and clears all registered handlers, wallet references, and sessions.
     pub fn dispose(&mut self) {
         self.stop_rpc_server();
         self.handler_lookup.write().clear();
@@ -623,6 +576,7 @@ impl RpcServer {
         self.sessions.lock().clear();
     }
 
+    /// Sets or clears the active wallet and invokes any registered change callback.
     pub fn set_wallet(&self, wallet: Option<Arc<dyn Wallet>>) {
         *self.wallet.write() = wallet;
         if let Some(callback) = &self.wallet_change_callback {
@@ -630,11 +584,13 @@ impl RpcServer {
         }
     }
 
+    /// Returns the currently attached wallet, if any.
     #[must_use]
     pub fn wallet(&self) -> Option<Arc<dyn Wallet>> {
         self.wallet.read().clone()
     }
 
+    /// Registers a callback invoked whenever [`Self::set_wallet`] updates the wallet.
     pub fn set_wallet_change_callback(&mut self, callback: Option<WalletChangeCallback>) {
         self.wallet_change_callback = callback;
     }
@@ -690,89 +646,6 @@ impl RpcServer {
         self.privacy_submitter.is_some()
     }
 
-    const fn session_expiration(&self) -> Duration {
-        Duration::from_secs(self.settings.session_expiration_time)
-    }
-
-    /// Absolute session lifetime. Never shorter than the idle timeout so a
-    /// configuration mistake cannot expire sessions before they idle out.
-    fn session_max_lifetime(&self) -> Duration {
-        let idle = self.settings.session_expiration_time.max(1);
-        let configured = self.settings.session_max_lifetime_time.max(1);
-        Duration::from_secs(configured.max(idle))
-    }
-
-    #[must_use]
-    pub const fn session_enabled(&self) -> bool {
-        self.settings.session_enabled
-    }
-
-    pub fn purge_expired_sessions(&self) {
-        if !self.session_enabled() {
-            return;
-        }
-        let expiration = self.session_expiration();
-        let max_lifetime = self.session_max_lifetime();
-        let mut guard = self.sessions.lock();
-        guard.retain(|_, session| !session.is_expired(expiration, max_lifetime));
-    }
-
-    /// Stores a session attributed to the client serving the current request.
-    pub fn store_session(&self, session: Session) -> Result<Uuid, RpcError> {
-        let client_key = client_identity::current_client_key();
-        self.store_session_for_client(session, client_key.as_deref())
-    }
-
-    /// Stores a session for an explicit client identity.
-    ///
-    /// Enforces both the global session pool limit and the per-client quota so
-    /// one caller cannot monopolise iterator sessions.
-    pub fn store_session_for_client(
-        &self,
-        mut session: Session,
-        client_key: Option<&str>,
-    ) -> Result<Uuid, RpcError> {
-        self.purge_expired_sessions();
-        let client_key = client_key.unwrap_or(client_identity::ANONYMOUS_CLIENT_KEY);
-        let max_sessions = self.settings.max_sessions.max(1);
-        let max_per_client = self
-            .settings
-            .max_sessions_per_client
-            .max(1)
-            .min(max_sessions);
-        let mut guard = self.sessions.lock();
-        if guard.len() >= max_sessions {
-            return Err(RpcError::session_capacity_exceeded()
-                .with_data(format!("Maximum sessions ({max_sessions}) reached")));
-        }
-        let client_sessions = guard
-            .values()
-            .filter(|existing| existing.client_key() == Some(client_key))
-            .count();
-        if client_sessions >= max_per_client {
-            return Err(RpcError::session_capacity_exceeded().with_data(format!(
-                "Maximum sessions per client ({max_per_client}) reached"
-            )));
-        }
-        session.set_client_key(client_key);
-        let id = Uuid::new_v4();
-        guard.insert(id, session);
-        Ok(id)
-    }
-
-    pub fn with_session_mut<F, R>(&self, id: &Uuid, func: F) -> Option<R>
-    where
-        F: FnOnce(&mut Session) -> R,
-    {
-        let mut guard = self.sessions.lock();
-        guard.get_mut(id).map(func)
-    }
-
-    #[must_use]
-    pub fn terminate_session(&self, id: &Uuid) -> bool {
-        self.sessions.lock().remove(id).is_some()
-    }
-
     pub(crate) fn handlers_guard(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<RpcHandler>>> {
         self.handler_lookup.read()
     }
@@ -783,5 +656,12 @@ impl RpcServer {
     pub fn is_method_registered(&self, name: &str) -> bool {
         let key = name.to_ascii_lowercase();
         self.handler_lookup.read().contains_key(&key)
+    }
+
+    /// Ensures the global RPC request/error counters are registered in the
+    /// default Prometheus registry even before the first RPC request arrives.
+    pub fn ensure_prometheus_metrics_registered() {
+        let _ = std::sync::LazyLock::force(&RPC_REQ_TOTAL);
+        let _ = std::sync::LazyLock::force(&RPC_ERR_TOTAL);
     }
 }

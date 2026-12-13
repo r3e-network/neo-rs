@@ -1,3 +1,5 @@
+//! Integration tests for `TriggerType` parsing and flags.
+
 use neo_primitives::TriggerType;
 use std::str::FromStr;
 

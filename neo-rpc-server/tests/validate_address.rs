@@ -1,3 +1,5 @@
+//! Integration tests for `validateaddress` RPC address checksum validation.
+
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::{RpcServer, RpcServerConfig};

@@ -38,8 +38,57 @@
 //! merged set.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use neo_primitives::UInt256;
+
+/// Fast FNV-1a hasher builder for [`RwKey`] sets and version maps in speculative execution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RwKeyHashBuilder;
+
+/// FNV-1a hasher for [`RwKey`].
+#[derive(Debug)]
+pub struct RwKeyHasher {
+    state: u64,
+}
+
+impl Default for RwKeyHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            state: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl Hasher for RwKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.state ^= u64::from(byte);
+            self.state = self.state.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+impl BuildHasher for RwKeyHashBuilder {
+    type Hasher = RwKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        RwKeyHasher::default()
+    }
+}
+
+/// Set of state keys using [`RwKeyHashBuilder`].
+pub type RwKeySet = HashSet<RwKey, RwKeyHashBuilder>;
+/// Map of state keys to observed/written versions using [`RwKeyHashBuilder`].
+pub type RwKeyVersionMap = HashMap<RwKey, u64, RwKeyHashBuilder>;
 
 /// A logical state key.
 ///
@@ -127,14 +176,15 @@ impl From<RwKey> for Vec<u8> {
 ///
 /// Conflict detection is set based (`HashSet` intersection), so a check costs
 /// `O(min(|a|, |b|))` rather than `O(|a| * |b|)` as a `Vec::contains` scan would.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RwSetTracker {
-    read_keys: HashSet<RwKey>,
-    write_keys: HashSet<RwKey>,
-    absent_reads: HashSet<RwKey>,
-    read_prefixes: HashSet<RwKey>,
-    read_versions: HashMap<RwKey, u64>,
-    write_versions: HashMap<RwKey, u64>,
+    read_keys: RwKeySet,
+    write_keys: RwKeySet,
+    absent_reads: RwKeySet,
+    read_prefixes: RwKeySet,
+    read_versions: RwKeyVersionMap,
+    write_versions: RwKeyVersionMap,
+    track_versions: bool,
     generation: u64,
     write_clock: u64,
     access_count: usize,
@@ -144,6 +194,26 @@ pub struct RwSetTracker {
     pub log_events: Vec<RwKey>,
     /// Gas consumed during execution.
     pub gas_used: i64,
+}
+
+impl Default for RwSetTracker {
+    fn default() -> Self {
+        Self {
+            read_keys: RwKeySet::default(),
+            write_keys: RwKeySet::default(),
+            absent_reads: RwKeySet::default(),
+            read_prefixes: RwKeySet::default(),
+            read_versions: RwKeyVersionMap::default(),
+            write_versions: RwKeyVersionMap::default(),
+            track_versions: true,
+            generation: 0,
+            write_clock: 0,
+            access_count: 0,
+            notify_events: Vec::new(),
+            log_events: Vec::new(),
+            gas_used: 0,
+        }
+    }
 }
 
 impl RwSetTracker {
@@ -163,39 +233,51 @@ impl RwSetTracker {
         }
     }
 
+    /// Creates a conflict-only tracker that records read/write key sets and
+    /// prefix scans without maintaining per-key version maps.
+    #[must_use]
+    pub fn new_conflict_only(generation: u64) -> Self {
+        Self {
+            track_versions: false,
+            generation,
+            write_clock: generation,
+            ..Self::default()
+        }
+    }
+
     /// Returns every key read by this transaction, absent reads included.
     #[must_use]
-    pub fn read_set(&self) -> &HashSet<RwKey> {
+    pub fn read_set(&self) -> &RwKeySet {
         &self.read_keys
     }
 
     /// Returns every key written by this transaction.
     #[must_use]
-    pub fn write_set(&self) -> &HashSet<RwKey> {
+    pub fn write_set(&self) -> &RwKeySet {
         &self.write_keys
     }
 
     /// Returns the reads that observed no stored value.
     #[must_use]
-    pub fn absent_read_set(&self) -> &HashSet<RwKey> {
+    pub fn absent_read_set(&self) -> &RwKeySet {
         &self.absent_reads
     }
 
     /// Returns the scanned key prefixes.
     #[must_use]
-    pub fn read_prefix_set(&self) -> &HashSet<RwKey> {
+    pub fn read_prefix_set(&self) -> &RwKeySet {
         &self.read_prefixes
     }
 
     /// Returns the version each read observed. Tracked keys only.
     #[must_use]
-    pub fn read_versions(&self) -> &HashMap<RwKey, u64> {
+    pub fn read_versions(&self) -> &RwKeyVersionMap {
         &self.read_versions
     }
 
     /// Returns the version assigned to each write.
     #[must_use]
-    pub fn write_versions(&self) -> &HashMap<RwKey, u64> {
+    pub fn write_versions(&self) -> &RwKeyVersionMap {
         &self.write_versions
     }
 
@@ -230,6 +312,10 @@ impl RwSetTracker {
     pub fn record_read(&mut self, key: impl Into<RwKey>) {
         let key = key.into();
         self.access_count = self.access_count.saturating_add(1);
+        if !self.track_versions {
+            self.read_keys.insert(key);
+            return;
+        }
         if self.read_keys.insert(key.clone()) {
             let observed = self
                 .write_versions
@@ -255,7 +341,9 @@ impl RwSetTracker {
         let key = key.into();
         self.access_count = self.access_count.saturating_add(1);
         self.write_clock = self.write_clock.saturating_add(1);
-        self.write_versions.insert(key.clone(), self.write_clock);
+        if self.track_versions {
+            self.write_versions.insert(key.clone(), self.write_clock);
+        }
         self.write_keys.insert(key);
     }
 
@@ -341,6 +429,15 @@ impl RwSetTracker {
         self.write_keys.contains(key)
     }
 
+    /// Returns whether any key belonging to `contract_id` was written by this transaction.
+    #[must_use]
+    pub fn wrote_contract(&self, contract_id: i32) -> bool {
+        let prefix = contract_id.to_le_bytes();
+        self.write_keys
+            .iter()
+            .any(|key| key.as_bytes().starts_with(&prefix))
+    }
+
     /// Directional conflict check: does anything this tracker writes invalidate
     /// the other tracker?
     ///
@@ -398,10 +495,29 @@ impl RwSetTracker {
         stale
     }
 
-    /// Returns whether any read is stale against the committed tracker.
+    /// Returns whether any read is stale against the committed tracker without
+    /// allocating, cloning, sorting, or deduplicating keys.
     #[must_use]
     pub fn has_stale_reads(&self, committed: &RwSetTracker) -> bool {
-        !self.stale_read_keys(committed).is_empty()
+        if committed.write_versions.is_empty() {
+            return false;
+        }
+        if self.read_versions.iter().any(|(key, observed)| {
+            committed
+                .write_versions
+                .get(key)
+                .is_some_and(|written| written > observed)
+        }) {
+            return true;
+        }
+        if !self.read_prefixes.is_empty() {
+            return self.read_prefixes.iter().any(|prefix| {
+                committed.write_versions.iter().any(|(key, written)| {
+                    *written > self.generation && key.starts_with(prefix.as_bytes())
+                })
+            });
+        }
+        false
     }
 
     /// Folds another tracker's writes into this one, building the committed
@@ -412,17 +528,62 @@ impl RwSetTracker {
     /// against them. Reads of the merged tracker are not extended: the committed
     /// state only needs to answer "which keys changed, and when".
     pub fn merge_committed(&mut self, other: &RwSetTracker) {
-        for key in &other.write_keys {
-            let version = other
-                .write_versions
-                .get(key)
-                .copied()
-                .unwrap_or(other.generation);
-            let entry = self.write_versions.entry(key.clone()).or_insert(version);
-            if version > *entry {
-                *entry = version;
+        if other.write_keys.is_empty() {
+            self.write_clock = self.write_clock.max(other.write_clock);
+            self.generation = self.generation.max(other.generation);
+            return;
+        }
+        self.write_keys.reserve(other.write_keys.len());
+        if self.track_versions {
+            self.write_versions.reserve(other.write_keys.len());
+            for key in &other.write_keys {
+                let version = other
+                    .write_versions
+                    .get(key)
+                    .copied()
+                    .unwrap_or(other.generation);
+                let entry = self.write_versions.entry(key.clone()).or_insert(version);
+                if version > *entry {
+                    *entry = version;
+                }
+                self.write_keys.insert(key.clone());
             }
-            self.write_keys.insert(key.clone());
+        } else {
+            for key in &other.write_keys {
+                self.write_keys.insert(key.clone());
+            }
+        }
+        self.write_clock = self.write_clock.max(other.write_clock);
+        self.generation = self.generation.max(other.generation);
+    }
+
+    /// Consumes `other` and folds its write keys and versions into `self`,
+    /// moving owned key buffers directly instead of cloning every key twice.
+    pub fn merge_committed_owned(&mut self, mut other: Self) {
+        if other.write_keys.is_empty() {
+            self.write_clock = self.write_clock.max(other.write_clock);
+            self.generation = self.generation.max(other.generation);
+            return;
+        }
+        self.write_keys.reserve(other.write_keys.len());
+        if self.track_versions {
+            self.write_versions.reserve(other.write_keys.len());
+            let fallback_version = other.generation;
+            for key in other.write_keys.drain() {
+                let version = other
+                    .write_versions
+                    .remove(&key)
+                    .unwrap_or(fallback_version);
+                let entry = self.write_versions.entry(key.clone()).or_insert(version);
+                if version > *entry {
+                    *entry = version;
+                }
+                self.write_keys.insert(key);
+            }
+        } else {
+            for key in other.write_keys.drain() {
+                self.write_keys.insert(key);
+            }
         }
         self.write_clock = self.write_clock.max(other.write_clock);
         self.generation = self.generation.max(other.generation);
@@ -446,11 +607,13 @@ impl RwSetTracker {
     /// Reserves read-key capacity to avoid reallocation during execution.
     pub fn reserve_read_capacity(&mut self, additional: usize) {
         self.read_keys.reserve(additional);
-        self.read_versions.reserve(additional);
+        if self.track_versions {
+            self.read_versions.reserve(additional);
+        }
     }
 }
 
-fn sets_intersect(left: &HashSet<RwKey>, right: &HashSet<RwKey>) -> bool {
+fn sets_intersect(left: &RwKeySet, right: &RwKeySet) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
@@ -461,7 +624,7 @@ fn sets_intersect(left: &HashSet<RwKey>, right: &HashSet<RwKey>) -> bool {
     }
 }
 
-fn writes_match_prefixes(writes: &HashSet<RwKey>, prefixes: &HashSet<RwKey>) -> bool {
+fn writes_match_prefixes(writes: &RwKeySet, prefixes: &RwKeySet) -> bool {
     if writes.is_empty() || prefixes.is_empty() {
         return false;
     }
@@ -471,268 +634,4 @@ fn writes_match_prefixes(writes: &HashSet<RwKey>, prefixes: &HashSet<RwKey>) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key(n: u8) -> RwKey {
-        RwKey::new(vec![n; 32])
-    }
-
-    fn tracker(reads: &[u8], writes: &[u8]) -> RwSetTracker {
-        let mut result = RwSetTracker::new();
-        for &read in reads {
-            result.record_read(key(read));
-        }
-        for &write in writes {
-            result.record_write(key(write));
-        }
-        result
-    }
-
-    #[test]
-    fn records_reads_and_writes_without_duplicates() {
-        let mut set = RwSetTracker::new();
-        set.record_read(key(1));
-        set.record_read(key(1));
-        set.record_write(key(2));
-        set.record_write(key(2));
-
-        assert_eq!(set.read_set().len(), 1);
-        assert_eq!(set.write_set().len(), 1);
-        assert_eq!(set.total_accesses(), 4);
-        assert!(set.read(&key(1)));
-        assert!(set.wrote(&key(2)));
-        assert!(set.has_reads() && set.has_writes());
-    }
-
-    #[test]
-    fn disjoint_sets_do_not_conflict() {
-        let a = tracker(&[1, 2], &[3, 4]);
-        let b = tracker(&[5, 6], &[7, 8]);
-
-        assert!(!a.has_conflict(&b));
-        assert!(!b.has_conflict(&a));
-        assert!(!a.conflicts_with(&b));
-    }
-
-    #[test]
-    fn write_read_conflict_is_directional_for_conflicts_with() {
-        let writer = tracker(&[], &[1]);
-        let reader = tracker(&[1], &[]);
-
-        assert!(writer.conflicts_with(&reader));
-        assert!(!reader.conflicts_with(&writer));
-        assert!(reader.has_conflict(&writer));
-        assert!(writer.has_conflict(&reader));
-    }
-
-    #[test]
-    fn write_write_conflict() {
-        let a = tracker(&[], &[1]);
-        let b = tracker(&[], &[1]);
-
-        assert!(a.has_conflict(&b));
-        assert!(a.conflicts_with(&b));
-        assert!(b.conflicts_with(&a));
-    }
-
-    #[test]
-    fn absent_read_conflicts_with_later_creation() {
-        let mut reader = RwSetTracker::new();
-        reader.record_absent_read(key(9));
-        let writer = tracker(&[], &[9]);
-
-        assert!(reader.has_absent_reads());
-        assert!(reader.read(&key(9)));
-        assert!(writer.conflicts_with(&reader));
-        assert!(reader.has_conflict(&writer));
-
-        let unrelated = tracker(&[], &[10]);
-        assert!(!reader.has_conflict(&unrelated));
-    }
-
-    #[test]
-    fn prefix_read_conflicts_with_matching_write_only() {
-        let mut scanner = RwSetTracker::new();
-        scanner.record_read_prefix(vec![0xAA]);
-        scanner.record_read(RwKey::new(vec![0xAA, 0x01]));
-
-        let mut matching = RwSetTracker::new();
-        matching.record_write(RwKey::new(vec![0xAA, 0x02]));
-        assert!(scanner.has_conflict(&matching));
-
-        let mut non_matching = RwSetTracker::new();
-        non_matching.record_write(RwKey::new(vec![0xAB, 0x02]));
-        assert!(!scanner.has_conflict(&non_matching));
-        assert!(scanner.has_read_prefixes());
-    }
-
-    #[test]
-    fn prefix_read_of_wide_range_matches_nested_keys() {
-        let mut scanner = RwSetTracker::new();
-        scanner.record_read_prefix(vec![0x10, 0x20]);
-
-        let mut writer = RwSetTracker::new();
-        writer.record_write(RwKey::new(vec![0x10, 0x20, 0x30, 0x40]));
-
-        assert!(scanner.has_conflict(&writer));
-        assert!(writer.has_conflict(&scanner));
-    }
-
-    #[test]
-    fn events_are_not_conflict_keys() {
-        let mut a = RwSetTracker::new();
-        a.record_notify_event(key(1));
-        a.record_log_event(key(1));
-
-        let b = tracker(&[], &[1]);
-        assert!(!a.has_conflict(&b));
-        assert!(a.has_events());
-        assert!(!a.is_empty());
-    }
-
-    #[test]
-    fn write_versions_increase_and_reads_observe_them() {
-        let mut set = RwSetTracker::with_generation(5);
-        set.record_write(key(1));
-        set.record_read(key(1));
-
-        assert_eq!(set.read_versions().get(&key(1)), Some(&6));
-        assert_eq!(set.write_versions().get(&key(1)), Some(&6));
-        assert_eq!(set.write_clock(), 6);
-        assert_eq!(set.generation(), 5);
-
-        set.record_write(key(2));
-        assert_eq!(set.write_versions().get(&key(2)), Some(&7));
-    }
-
-    #[test]
-    fn stale_read_detects_read_before_committed_write() {
-        // The transaction executed against generation 0 and read key 1.
-        let mut candidate = RwSetTracker::with_generation(0);
-        candidate.record_read(key(1));
-
-        // A predecessor committed a write to key 1 at version 1.
-        let mut committed = RwSetTracker::new();
-        committed.record_write(key(1));
-
-        assert_eq!(candidate.stale_read_keys(&committed), vec![key(1)]);
-        assert!(candidate.has_stale_reads(&committed));
-    }
-
-    #[test]
-    fn read_after_committed_write_is_not_stale() {
-        let mut committed = RwSetTracker::new();
-        committed.record_write(key(1));
-
-        // The transaction started from the committed clock and saw that write.
-        let mut candidate = RwSetTracker::with_generation(committed.write_clock());
-        candidate.record_read(key(1));
-
-        assert!(candidate.stale_read_keys(&committed).is_empty());
-        assert!(!candidate.has_stale_reads(&committed));
-    }
-
-    #[test]
-    fn stale_prefix_read_detects_later_creation_in_range() {
-        let mut candidate = RwSetTracker::with_generation(0);
-        candidate.record_read_prefix(vec![0x01]);
-        candidate.record_read(RwKey::new(vec![0x01, 0xAA]));
-
-        let mut committed = RwSetTracker::new();
-        committed.record_write(RwKey::new(vec![0x01, 0xBB]));
-
-        assert_eq!(
-            candidate.stale_read_keys(&committed),
-            vec![RwKey::new(vec![0x01])]
-        );
-    }
-
-    #[test]
-    fn merge_committed_accumulates_writes_and_clock() {
-        let mut committed = RwSetTracker::new();
-        let first = tracker(&[1], &[10]);
-        let second = tracker(&[], &[11]);
-
-        committed.merge_committed(&first);
-        committed.merge_committed(&second);
-
-        assert!(committed.wrote(&key(10)));
-        assert!(committed.wrote(&key(11)));
-        assert_eq!(committed.write_set().len(), 2);
-        assert_eq!(committed.write_clock(), second.write_clock());
-
-        // The merged set answers structural conflict questions directly.
-        let later = tracker(&[11], &[]);
-        assert!(committed.has_conflict(&later));
-    }
-
-    #[test]
-    fn merge_committed_keeps_highest_version_per_key() {
-        let mut committed = RwSetTracker::new();
-        let mut early = RwSetTracker::with_generation(0);
-        early.record_write(key(1));
-        let mut late = RwSetTracker::with_generation(10);
-        late.record_write(key(1));
-        late.record_write(key(2));
-
-        committed.merge_committed(&late);
-        committed.merge_committed(&early);
-
-        assert_eq!(committed.write_versions().get(&key(1)), Some(&11));
-        assert_eq!(committed.write_clock(), 12);
-    }
-
-    #[test]
-    fn set_generation_raises_write_clock() {
-        let mut set = RwSetTracker::new();
-        set.set_generation(42);
-        set.record_write(key(1));
-
-        assert_eq!(set.generation(), 42);
-        assert_eq!(set.write_versions().get(&key(1)), Some(&43));
-    }
-
-    #[test]
-    fn clear_resets_observations_but_keeps_generation() {
-        let mut set = RwSetTracker::with_generation(7);
-        set.record_read(key(1));
-        set.record_absent_read(key(2));
-        set.record_write(key(3));
-        set.record_read_prefix(vec![0x04]);
-        set.record_notify_event(key(5));
-        set.record_log_event(key(6));
-        set.set_gas_used(11);
-        set.reserve_read_capacity(16);
-
-        set.clear();
-
-        assert!(!set.has_reads() && !set.has_writes());
-        assert!(!set.has_absent_reads() && !set.has_read_prefixes());
-        assert!(!set.has_events());
-        assert_eq!(set.total_accesses(), 0);
-        assert_eq!(set.gas_used, 0);
-        assert!(set.is_empty());
-        assert_eq!(set.generation(), 7);
-        assert_eq!(set.write_clock(), 7);
-    }
-
-    #[test]
-    fn empty_trackers_never_conflict() {
-        let empty = RwSetTracker::new();
-        assert!(empty.is_empty());
-        assert!(!empty.has_conflict(&empty));
-        assert!(empty.stale_read_keys(&empty).is_empty());
-    }
-
-    #[test]
-    fn has_conflict_uses_exact_key_equality() {
-        let mut a = RwSetTracker::new();
-        a.record_write(RwKey::new(vec![0x01]));
-        let mut b = RwSetTracker::new();
-        b.record_write(RwKey::new(vec![0x01, 0x00]));
-
-        // A prefix is not an equality match: only scanned ranges are prefixes.
-        assert!(!a.has_conflict(&b));
-    }
-}
+mod tests;

@@ -13,7 +13,6 @@ use crate::evaluation_stack::EvaluationStack;
 use crate::reference_counter::ReferenceCounter;
 use crate::script::Script;
 use crate::stack_item::StackItem;
-use neo_cryptography::Crypto;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +54,16 @@ pub struct ExecutionContext {
     try_stack: Option<Vec<ExceptionHandlingContext>>,
 }
 
+impl std::fmt::Debug for ExecutionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionContext")
+            .field("id", &self.id)
+            .field("instruction_pointer", &self.instruction_pointer)
+            .field("rvcount", &self.rvcount)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ExecutionContext {
     /// Creates a new execution context.
     /// This matches the C# implementation's constructor pattern.
@@ -77,9 +86,27 @@ impl ExecutionContext {
         reference_counter: &ReferenceCounter,
         stack_buffer: Option<Vec<StackItem>>,
     ) -> Self {
+        Self::new_with_shared_script_and_stack_buffer(
+            Arc::new(script),
+            rvcount,
+            reference_counter,
+            stack_buffer,
+        )
+    }
+
+    /// Creates a new execution context sharing an existing `Arc<Script>`
+    /// instance (preserving C# `ReferenceEquals(context.Script, ...)` across
+    /// calls into the same contract).
+    #[must_use]
+    pub fn new_with_shared_script_and_stack_buffer(
+        script: Arc<Script>,
+        rvcount: i32,
+        reference_counter: &ReferenceCounter,
+        stack_buffer: Option<Vec<StackItem>>,
+    ) -> Self {
         Self {
             id: next_context_id(),
-            shared_states: SharedStates::new_with_stack_buffer(
+            shared_states: SharedStates::new_with_shared_script_and_stack_buffer(
                 script,
                 reference_counter.clone(),
                 stack_buffer,
@@ -133,7 +160,7 @@ impl ExecutionContext {
     /// This mirrors the C# `Script.ToScriptHash()` behaviour (Hash160).
     #[must_use]
     pub fn script_hash(&self) -> [u8; 20] {
-        Crypto::hash160(self.script().as_bytes())
+        self.script().script_hash()
     }
 
     /// Returns the current instruction pointer.

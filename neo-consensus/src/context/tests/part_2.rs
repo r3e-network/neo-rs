@@ -1,0 +1,498 @@
+#![allow(dead_code, unused_imports)]
+
+use super::super::*;
+use super::*;
+use crate::test_support::create_test_validators;
+
+#[test]
+fn test_count_failed_with_old_messages() {
+    let validators = create_test_validators(7);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Simulate messages from validators at different block heights
+    ctx.last_seen_messages.insert(0, 100); // Current block - not failed
+    ctx.last_seen_messages.insert(1, 99); // Previous block - not failed
+    ctx.last_seen_messages.insert(2, 98); // Old block (< 99) - FAILED
+    ctx.last_seen_messages.insert(3, 95); // Very old block - FAILED
+    // Validators 4, 5, 6 have no messages - FAILED
+
+    // Failed: validators 2, 3, 4, 5, 6 = 5 validators
+    assert_eq!(ctx.count_failed(), 5);
+}
+
+#[test]
+fn test_count_failed_threshold() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(10, validators, Some(0), None);
+
+    // Block 10, threshold is 9 (block_index - 1)
+    // Messages at block 9 or higher are OK
+    // Messages at block 8 or lower are failed
+
+    ctx.last_seen_messages.insert(0, 10); // OK
+    ctx.last_seen_messages.insert(1, 9); // OK (exactly at threshold)
+    ctx.last_seen_messages.insert(2, 8); // FAILED (< threshold)
+    // Validator 3 has no message - FAILED
+
+    assert_eq!(ctx.count_failed(), 2); // Validators 2 and 3
+}
+
+#[test]
+fn test_more_than_f_nodes_committed_or_lost() {
+    // 7 validators: f = 2, M = 5
+    let validators = create_test_validators(7);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Initially: committed=0, failed=0, total=0, f=2
+    // 0 > 2? No
+    assert!(!ctx.more_than_f_nodes_committed_or_lost());
+
+    // Add 2 commits: committed=2, failed=0, total=2, f=2
+    // 2 > 2? No
+    ctx.commits.insert(0, vec![0x11]);
+    ctx.commits.insert(1, vec![0x22]);
+    assert!(!ctx.more_than_f_nodes_committed_or_lost());
+
+    // Add 1 more commit: committed=3, failed=0, total=3, f=2
+    // 3 > 2? Yes - SHOULD REQUEST RECOVERY
+    ctx.commits.insert(2, vec![0x33]);
+    assert!(ctx.more_than_f_nodes_committed_or_lost());
+}
+
+#[test]
+fn test_not_accepting_payloads_due_to_view_changing() {
+    // 4 validators: f = 1, M = 3
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(1), None);
+
+    assert!(!ctx.view_changing());
+    assert!(!ctx.not_accepting_payloads_due_to_view_changing());
+
+    // Simulate requesting a view change.
+    ctx.change_views.insert(1, (1, ChangeViewReason::Timeout));
+    assert!(ctx.view_changing());
+    assert!(ctx.not_accepting_payloads_due_to_view_changing());
+
+    // If more than F nodes committed or are lost, accept payloads again.
+    ctx.commits.insert(0, vec![0x11]);
+    ctx.commits.insert(2, vec![0x22]);
+    assert!(ctx.more_than_f_nodes_committed_or_lost());
+    assert!(!ctx.not_accepting_payloads_due_to_view_changing());
+}
+
+#[test]
+fn test_more_than_f_nodes_with_failed() {
+    // 7 validators: f = 2, M = 5
+    let validators = create_test_validators(7);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Simulate 2 commits and 1 failed node
+    ctx.commits.insert(0, vec![0x11]);
+    ctx.commits.insert(1, vec![0x22]);
+
+    ctx.last_seen_messages.insert(0, 100);
+    ctx.last_seen_messages.insert(1, 100);
+    ctx.last_seen_messages.insert(2, 100);
+    ctx.last_seen_messages.insert(3, 100);
+    ctx.last_seen_messages.insert(4, 100);
+    ctx.last_seen_messages.insert(5, 100);
+    ctx.last_seen_messages.insert(6, 95); // Old message - FAILED
+
+    // committed=2, failed=1, total=3, f=2
+    // 3 > 2? Yes - SHOULD REQUEST RECOVERY
+    assert_eq!(ctx.count_committed(), 2);
+    assert_eq!(ctx.count_failed(), 1);
+    assert!(ctx.more_than_f_nodes_committed_or_lost());
+}
+
+#[test]
+fn test_more_than_f_nodes_edge_case() {
+    // 4 validators: f = 1, M = 3
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(50, validators, Some(0), None);
+
+    // committed=1, failed=0, total=1, f=1
+    // 1 > 1? No
+    ctx.commits.insert(0, vec![0x11]);
+    assert!(!ctx.more_than_f_nodes_committed_or_lost());
+
+    // committed=1, failed=1, total=2, f=1
+    // 2 > 1? Yes - SHOULD REQUEST RECOVERY
+    ctx.last_seen_messages.insert(0, 50);
+    ctx.last_seen_messages.insert(1, 50);
+    ctx.last_seen_messages.insert(2, 50);
+    ctx.last_seen_messages.insert(3, 45); // Old - FAILED
+
+    assert_eq!(ctx.count_failed(), 1);
+    assert!(ctx.more_than_f_nodes_committed_or_lost());
+}
+
+#[test]
+fn test_update_last_seen_message() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    assert!(ctx.last_seen_messages.is_empty());
+
+    ctx.update_last_seen_message(0, 100);
+    assert_eq!(ctx.last_seen_messages.get(&0), Some(&100));
+
+    ctx.update_last_seen_message(1, 101);
+    assert_eq!(ctx.last_seen_messages.get(&1), Some(&101));
+
+    // Update existing entry
+    ctx.update_last_seen_message(0, 102);
+    assert_eq!(ctx.last_seen_messages.get(&0), Some(&102));
+}
+
+#[test]
+fn test_message_hash_caching() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Create test message hashes
+    let hash1 = UInt256::from_bytes(&[1u8; 32]).unwrap();
+    let hash2 = UInt256::from_bytes(&[2u8; 32]).unwrap();
+
+    // Initially, no messages have been seen
+    assert!(!ctx.has_seen_message(&hash1));
+    assert!(!ctx.has_seen_message(&hash2));
+
+    // Mark hash1 as seen
+    ctx.mark_message_seen(&hash1);
+    assert!(ctx.has_seen_message(&hash1));
+    assert!(!ctx.has_seen_message(&hash2));
+
+    // Mark hash2 as seen
+    ctx.mark_message_seen(&hash2);
+    assert!(ctx.has_seen_message(&hash1));
+    assert!(ctx.has_seen_message(&hash2));
+
+    // Marking the same hash again should be idempotent
+    ctx.mark_message_seen(&hash1);
+    assert!(ctx.has_seen_message(&hash1));
+}
+
+#[test]
+fn test_recovery_response_hash_cache_is_independent() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    let hash = UInt256::from_bytes(&[7u8; 32]).unwrap();
+
+    ctx.mark_message_seen(&hash);
+    assert!(!ctx.has_sent_recovery_response(&hash));
+    ctx.mark_recovery_response_sent(&hash);
+    assert!(ctx.has_sent_recovery_response(&hash));
+
+    ctx.reset_for_new_block(101, 2000);
+    assert!(!ctx.has_seen_message(&hash));
+    assert!(!ctx.has_sent_recovery_response(&hash));
+}
+
+#[test]
+fn test_extend_timer_does_not_change_view_changing_or_commit_timer() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    ctx.change_timer(1000, 5000);
+    ctx.change_views.insert(0, (1, ChangeViewReason::Timeout));
+    ctx.extend_timer_by_factor(2000, 4);
+    assert_eq!(ctx.view_start_time, 1000);
+    assert_eq!(ctx.get_timeout(), 5000);
+
+    ctx.change_views.clear();
+    ctx.commits.insert(0, vec![1]);
+    ctx.extend_timer_by_factor(2000, 4);
+    assert_eq!(ctx.view_start_time, 1000);
+    assert_eq!(ctx.get_timeout(), 5000);
+}
+
+#[test]
+fn test_message_cache_cleared_on_new_block() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Add some message hashes
+    let hash1 = UInt256::from_bytes(&[1u8; 32]).unwrap();
+    let hash2 = UInt256::from_bytes(&[2u8; 32]).unwrap();
+    ctx.mark_message_seen(&hash1);
+    ctx.mark_message_seen(&hash2);
+
+    assert!(ctx.has_seen_message(&hash1));
+    assert!(ctx.has_seen_message(&hash2));
+
+    // Reset for new block should clear the cache
+    ctx.reset_for_new_block(101, 2000);
+
+    assert!(!ctx.has_seen_message(&hash1));
+    assert!(!ctx.has_seen_message(&hash2));
+    assert_eq!(ctx.block_index, 101);
+}
+
+#[test]
+fn test_message_cache_not_cleared_on_view_change() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Add some message hashes
+    let hash1 = UInt256::from_bytes(&[1u8; 32]).unwrap();
+    ctx.mark_message_seen(&hash1);
+    assert!(ctx.has_seen_message(&hash1));
+
+    // Reset for new view should NOT clear the message cache
+    // (messages are still valid within the same block)
+    ctx.reset_for_new_view(1, 1000);
+
+    assert!(ctx.has_seen_message(&hash1));
+    assert_eq!(ctx.view_number, 1);
+}
+
+#[test]
+fn test_message_cache_prevents_replay() {
+    let validators = create_test_validators(7);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    // Simulate receiving the same message twice
+    let msg_hash = UInt256::from_bytes(&[0xaa; 32]).unwrap();
+
+    // First time: message is new
+    assert!(!ctx.has_seen_message(&msg_hash));
+    ctx.mark_message_seen(&msg_hash);
+
+    // Second time: message is duplicate (replay attack)
+    assert!(ctx.has_seen_message(&msg_hash));
+}
+
+#[test]
+fn test_message_cache_lru_limit() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    for i in 0..MAX_MESSAGE_CACHE_SIZE {
+        ctx.mark_message_seen(&message_hash(i as u32));
+    }
+
+    let first_hash = message_hash(0);
+    let second_hash = message_hash(1);
+    assert!(ctx.has_seen_message(&first_hash));
+    assert!(ctx.has_seen_message(&second_hash));
+    assert_eq!(ctx.seen_message_hashes.len(), MAX_MESSAGE_CACHE_SIZE);
+
+    let overflow_hash = message_hash(MAX_MESSAGE_CACHE_SIZE as u32);
+    ctx.mark_message_seen(&overflow_hash);
+
+    assert!(!ctx.has_seen_message(&first_hash));
+    assert!(ctx.has_seen_message(&second_hash));
+    assert!(ctx.has_seen_message(&overflow_hash));
+    assert_eq!(ctx.seen_message_hashes.len(), MAX_MESSAGE_CACHE_SIZE);
+}
+
+#[test]
+fn test_message_cache_duplicate_and_contains_do_not_refresh_lru_order() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+
+    for i in 0..MAX_MESSAGE_CACHE_SIZE {
+        ctx.mark_message_seen(&message_hash(i as u32));
+    }
+
+    let first_hash = message_hash(0);
+    let second_hash = message_hash(1);
+    assert!(ctx.has_seen_message(&first_hash));
+    ctx.mark_message_seen(&first_hash);
+
+    let overflow_hash = message_hash(MAX_MESSAGE_CACHE_SIZE as u32);
+    ctx.mark_message_seen(&overflow_hash);
+
+    assert!(!ctx.has_seen_message(&first_hash));
+    assert!(ctx.has_seen_message(&second_hash));
+    assert!(ctx.has_seen_message(&overflow_hash));
+}
+
+#[test]
+fn commit_signing_waits_for_proposed_transactions() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    ctx.proposed_block_hash = Some(UInt256::zero());
+    ctx.preparation_hash = Some(UInt256::zero());
+    ctx.proposed_tx_hashes = vec![UInt256::from([0x11; 32])];
+
+    assert!(
+        !ctx.can_sign_commit(),
+        "must not sign a commit before the proposed transactions are present"
+    );
+
+    ctx.mark_transactions_available();
+    assert!(ctx.can_sign_commit());
+}
+
+#[test]
+fn recovered_non_empty_proposal_requires_transaction_revalidation() {
+    let validators = create_test_validators(4);
+    let mut original = ConsensusContext::new(100, validators.clone(), Some(0), None);
+    original.proposed_block_hash = Some(UInt256::from([0x21; 32]));
+    original.preparation_hash = Some(UInt256::from([0x22; 32]));
+    original.proposed_tx_hashes = vec![UInt256::from([0x23; 32])];
+    original.mark_transactions_available();
+
+    let encoded = original.to_bytes().expect("serialize recovery state");
+    let mut recovered =
+        ConsensusContext::from_bytes(&encoded, validators, Some(0)).expect("recover context");
+
+    assert!(!recovered.transactions_available);
+    assert!(!recovered.can_sign_commit());
+    recovered.mark_transactions_available();
+    assert!(recovered.can_sign_commit());
+}
+
+#[test]
+fn recovered_empty_proposal_does_not_require_transaction_revalidation() {
+    let validators = create_test_validators(4);
+    let mut original = ConsensusContext::new(100, validators.clone(), Some(0), None);
+    original.proposed_block_hash = Some(UInt256::from([0x31; 32]));
+    original.preparation_hash = Some(UInt256::from([0x32; 32]));
+
+    let encoded = original.to_bytes().expect("serialize recovery state");
+    let recovered =
+        ConsensusContext::from_bytes(&encoded, validators, Some(0)).expect("recover context");
+
+    assert!(recovered.proposed_tx_hashes.is_empty());
+    assert!(recovered.can_sign_commit());
+}
+
+#[test]
+fn commit_persistence_permit_binds_exact_recovery_record() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    let proposal_hash = UInt256::from([0x41; 32]);
+    let signature = vec![0x42; 64];
+    ctx.proposed_block_hash = Some(proposal_hash);
+    ctx.add_commit(0, 0, signature.clone())
+        .expect("local commit");
+
+    let permit = ctx
+        .commit_persistence_permit()
+        .expect("build permit")
+        .expect("local permit");
+    assert!(permit.validate().is_ok());
+    assert!(permit.covers_commit(100, 0, 0, &signature));
+    assert!(!permit.covers_commit(100, 1, 0, &signature));
+
+    let mut tampered = permit;
+    tampered.recovery_state[0] ^= 1;
+    assert!(tampered.validate().is_err());
+}
+
+#[test]
+fn sealed_commit_permit_survives_view_change_for_recovery_relay() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    let proposal_hash = UInt256::from([0x51; 32]);
+    let signature = vec![0x52; 64];
+    ctx.proposed_block_hash = Some(proposal_hash);
+    ctx.add_commit(0, 0, signature.clone())
+        .expect("local commit");
+    ctx.seal_commit_persistence_permit().expect("seal permit");
+
+    ctx.reset_for_new_view(1, 2_000);
+    let permit = ctx
+        .commit_persistence_permit()
+        .expect("load sealed permit")
+        .expect("earlier-view permit");
+
+    assert!(permit.covers_commit(100, 0, 0, &signature));
+    assert_eq!(permit.proposal_hash, proposal_hash);
+}
+
+#[test]
+fn durable_recovery_write_failure_is_reported() {
+    let path = std::env::temp_dir().join(format!(
+        "neo-consensus-durable-failure-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("create blocking directory");
+
+    let result = ConsensusContext::save_bytes_durable(&path, b"recovery-state");
+    assert!(
+        result.is_err(),
+        "a directory cannot become a recovery record"
+    );
+
+    let _ = std::fs::remove_dir_all(&path);
+    let _ = std::fs::remove_file(std::format!("{}.tmp", path.display()));
+}
+
+#[test]
+fn rejected_message_suppression_lapses_at_ttl_boundary() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(0, validators, None, None);
+    let hash = message_hash(1);
+
+    // Nothing is suppressed before a rejection is recorded.
+    assert!(!ctx.has_recently_rejected_message(&hash, 1_000));
+
+    ctx.mark_message_rejected(&hash, 1_000);
+    assert!(ctx.has_recently_rejected_message(&hash, 1_000));
+    assert!(
+        ctx.has_recently_rejected_message(&hash, 1_000 + REJECTED_MESSAGE_TTL_MS - 1),
+        "suppression must hold for the whole TTL window"
+    );
+    // Exactly at the TTL the suppression lapses so a retransmission carrying
+    // a valid signature over the same unsigned data is verifiable again.
+    assert!(
+        !ctx.has_recently_rejected_message(&hash, 1_000 + REJECTED_MESSAGE_TTL_MS),
+        "suppression must not outlive the TTL"
+    );
+
+    // Rejection after expiry slides the window forward from the new time.
+    ctx.mark_message_rejected(&hash, 5_000 + REJECTED_MESSAGE_TTL_MS);
+    assert!(
+        ctx.has_recently_rejected_message(&hash, 5_000 + 2 * REJECTED_MESSAGE_TTL_MS - 1),
+        "renewed rejection restarts the TTL window"
+    );
+}
+
+#[test]
+fn rejected_message_cache_is_bounded_and_fail_closed() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(0, validators, None, None);
+
+    // Insert one hash more than the capacity: the LRU must evict the oldest
+    // rejection, never grow beyond the hard bound.
+    let evicted = message_hash(0);
+    ctx.mark_message_rejected(&evicted, 1_000);
+    for i in 1..=MAX_REJECTED_MESSAGE_CACHE_SIZE {
+        ctx.mark_message_rejected(&message_hash(i as u32), 1_000);
+    }
+
+    assert_eq!(
+        ctx.rejected_message_hashes.len(),
+        MAX_REJECTED_MESSAGE_CACHE_SIZE,
+        "rejected-message cache must never exceed its capacity"
+    );
+    // Fail-closed on eviction: the evicted hash degrades to a single extra
+    // secp256r1 verification if replayed — it can never be accepted.
+    assert!(!ctx.has_recently_rejected_message(&evicted, 1_000));
+    assert!(ctx.has_recently_rejected_message(&message_hash(1), 1_000));
+}
+
+#[test]
+fn add_commit_rejects_cross_view_overwrite_at_same_height() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(100, validators, Some(0), None);
+    let sig_v0 = vec![0x42; 64];
+    ctx.add_commit(0, 0, sig_v0.clone()).expect("view-0 commit");
+    assert!(ctx.has_sent_commit());
+
+    ctx.reset_for_new_view(1, 2_000);
+    assert!(ctx.has_sent_commit());
+    assert!(matches!(
+        ctx.add_commit(0, 1, vec![0x99; 64]),
+        Err(crate::ConsensusError::AlreadyReceived(0))
+    ));
+    assert_eq!(
+        ctx.commits.get(&0).map(Vec::as_slice),
+        Some(sig_v0.as_slice())
+    );
+    assert_eq!(ctx.commit_view_numbers.get(&0).copied(), Some(0));
+}

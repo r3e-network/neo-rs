@@ -79,7 +79,7 @@ impl ExecBatch {
     /// Add a transaction to this batch
     pub fn push(&mut self, tx: TeeMempoolEntry, gas: u64) {
         self.transactions.push(tx);
-        self.total_gas += gas;
+        self.total_gas = self.total_gas.saturating_add(gas);
         self.total_count += 1;
     }
 }
@@ -130,6 +130,17 @@ pub struct ContractBatchScheduler {
     max_batch_size: usize,
     /// Maximum gas limit per batch
     max_batch_gas: u64,
+}
+
+impl std::fmt::Debug for ContractBatchScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContractBatchScheduler")
+            .field("contract_queues", &self.contract_queues.read().len())
+            .field("default_queue", &self.default_queue.read().len())
+            .field("max_batch_size", &self.max_batch_size)
+            .field("max_batch_gas", &self.max_batch_gas)
+            .finish()
+    }
 }
 
 impl ContractBatchScheduler {
@@ -194,94 +205,37 @@ impl ContractBatchScheduler {
     /// - Scans bytecode for opcode 0x41 (SYSCALL)
     /// - Extracts 4-byte descriptor following opcode
     /// - Converts descriptor to UInt160 using Neo interop hash algorithm
-    /// - For CALLT (opcode 0x4E), returns None because resolution requires a
+    /// - For CALLT (opcode 0x37), returns None because resolution requires a
     ///   token table lookup
     fn extract_contract_hash(&self, data: &[u8]) -> Option<UInt160> {
+        const OP_CALLT: u8 = 0x37;
+        const OP_SYSCALL: u8 = 0x41;
+
         if data.is_empty() {
             return None;
         }
 
-        // Heuristic: look for SYSCALL opcodes and extract target contract
-        // This is static analysis only - NO VM EXECUTION
-        const OP_SYSCALL: u8 = 0x41;
-        const OP_CALLT: u8 = 0x4E;
-
         let mut pos = 0usize;
         while pos < data.len() {
             let opcode = data[pos];
-
             match opcode {
                 OP_SYSCALL => {
-                    // SYSCALL instruction format: 0x41 followed by 4-byte descriptor
-                    if pos + 5 <= data.len() {
-                        // Extract the 4-byte descriptor
-                        let descriptor: [u8; 4] =
-                            data[pos + 1..pos + 5].try_into().unwrap_or([0; 4]);
-
-                        // Convert descriptor to UInt160 using Hash160
-                        // NEO protocol: Hash160(descriptor) = RIPEMD160(SHA256(descriptor))
-                        // This matches the interop service hash computation used by Neo VM
-                        // Reference: Neo C# - ApplicationEngine.GetInteroperable()
-                        let hash_bytes = Crypto::hash160(&descriptor);
-
-                        return Some(UInt160::from(hash_bytes));
-                    }
+                    let operand_end = pos.checked_add(5)?;
+                    let descriptor: [u8; 4] = data.get(pos + 1..operand_end)?.try_into().ok()?;
+                    let hash_bytes = Crypto::hash160(&descriptor);
+                    return Some(UInt160::from(hash_bytes));
                 }
-
                 OP_CALLT => {
-                    // CALLT instruction - not supported (requires token ID → contract mapping)
-                    break;
+                    return None;
                 }
-
                 _ => {
-                    // Not SYSCALL or CALLT, continue scanning
+                    let size = instruction_size(data, pos)?;
+                    pos = pos.checked_add(size)?;
                 }
-            }
-
-            // Estimate instruction size (conservative minimum of 1 byte)
-            pos += 1;
-
-            // Handle instructions with operands (simple heuristic)
-            if let Some(instruction) = self.parse_instruction(data, pos) {
-                pos += instruction.size; // Fix: use .size field directly
-            } else {
-                pos += 1;
             }
         }
 
         None
-    }
-
-    /// Parse a single VM instruction (static analysis helper)
-    fn parse_instruction(&self, data: &[u8], pos: usize) -> Option<InstructionInfo> {
-        if pos >= data.len() {
-            return None;
-        }
-
-        let opcode = data[pos];
-
-        // Instruction operand sizes based on Neo VM spec
-        const INSTRUCTION_SIZES: [(u8, usize); 10] = [
-            (0x41, 5),   // SYSCALL: 1 byte opcode + 4 byte operand
-            (0x4E, 3),   // CALLT: 1 byte opcode + 2 byte token
-            (0x20, 1),   // PUSHINT8
-            (0x21, 9),   // PUSHINT16
-            (0x22, 17),  // PUSHINT32
-            (0x23, 33),  // PUSHINT64
-            (0x24, 65),  // PUSHINT128
-            (0x25, 129), // PUSHINT256
-            (0xC0, 1),   // PUSHDATA0 (minimum)
-            (0xC1, 1),   // PUSHDATA1 (minimum)
-        ];
-
-        for (op, size) in &INSTRUCTION_SIZES {
-            if *op == opcode && pos + size <= data.len() {
-                return Some(InstructionInfo { size: *size });
-            }
-        }
-
-        // Unknown instruction - assume 1 byte
-        Some(InstructionInfo { size: 1 })
     }
 
     /// Analyze all pending transactions and organize into batches
@@ -384,12 +338,6 @@ impl Default for ContractBatchScheduler {
     }
 }
 
-/// Information about a parsed VM instruction
-#[derive(Debug, Clone, Copy)]
-struct InstructionInfo {
-    size: usize,
-}
-
 /// Fast greedy packing algorithm for filling batches efficiently
 ///
 /// Simple first-fit strategy - O(n) complexity vs NP-complete bin packing
@@ -413,7 +361,7 @@ fn greedy_pack(
         let estimated_gas = estimate_gas_cost(&tx);
 
         if current_batch.total_count >= max_count
-            || current_batch.total_gas + estimated_gas > max_gas
+            || current_batch.total_gas.saturating_add(estimated_gas) > max_gas
         {
             // Fill current batch and start new one
             if !current_batch.transactions.is_empty() {
@@ -455,7 +403,7 @@ fn greedy_pack_from_deque(
 ///
 /// Within ~5-10% of actual execution cost - good enough for batching decisions.
 /// Actual exact costs are verified at execution time.
-pub fn estimate_gas_cost(tx: &TeeMempoolEntry) -> u64 {
+pub(crate) fn estimate_gas_cost(tx: &TeeMempoolEntry) -> u64 {
     // Primary source: system_fee already attached to transaction
     // Convert from i64 decimals to u64 gas units (assuming 1 gas = 1 decimal)
     let base_gas = if tx.system_fee >= 0 {
@@ -479,6 +427,67 @@ pub fn estimate_gas_cost(tx: &TeeMempoolEntry) -> u64 {
     base_gas
         .saturating_add(size_bonus as u64)
         .saturating_add(op_multiplier)
+}
+
+/// Returns the encoded byte length of a NeoVM instruction at `pos`, or
+/// `None` if `data` is truncated or contains an unknown opcode.
+fn instruction_size(data: &[u8], pos: usize) -> Option<usize> {
+    let opcode = *data.get(pos)?;
+    match opcode {
+        0x0C => {
+            let len = usize::from(*data.get(pos + 1)?);
+            2usize
+                .checked_add(len)
+                .filter(|size| pos.checked_add(*size).is_some_and(|end| end <= data.len()))
+        }
+        0x0D => {
+            let b0 = *data.get(pos + 1)?;
+            let b1 = *data.get(pos + 2)?;
+            let len = usize::from(u16::from_le_bytes([b0, b1]));
+            3usize
+                .checked_add(len)
+                .filter(|size| pos.checked_add(*size).is_some_and(|end| end <= data.len()))
+        }
+        0x0E => {
+            let b: [u8; 4] = data.get(pos + 1..pos + 5)?.try_into().ok()?;
+            let len = usize::try_from(u32::from_le_bytes(b)).ok()?;
+            5usize
+                .checked_add(len)
+                .filter(|size| pos.checked_add(*size).is_some_and(|end| end <= data.len()))
+        }
+        0x00 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2A | 0x2C | 0x2E | 0x30 | 0x32 | 0x34 | 0x3D
+        | 0x56 | 0x5F | 0x67 | 0x6F | 0x77 | 0x7F | 0x87 | 0xC4 | 0xD9 | 0xDB => {
+            Some(2).filter(|size| pos + size <= data.len())
+        }
+        0x01 | 0x37 | 0x3B | 0x57 => Some(3).filter(|size| pos + size <= data.len()),
+        0x02 | 0x0A | 0x23 | 0x25 | 0x27 | 0x29 | 0x2B | 0x2D | 0x2F | 0x31 | 0x33 | 0x35
+        | 0x3E | 0x41 => Some(5).filter(|size| pos + size <= data.len()),
+        0x03 | 0x3C => Some(9).filter(|size| pos + size <= data.len()),
+        0x04 => Some(17).filter(|size| pos + size <= data.len()),
+        0x05 => Some(33).filter(|size| pos + size <= data.len()),
+        // Invalid/unassigned opcodes matching neo_vm::OpCode table gaps.
+        0x06
+        | 0x07
+        | 0x42
+        | 0x44
+        | 0x47
+        | 0x4C
+        | 0x4F
+        | 0x8A
+        | 0x8F
+        | 0x94..=0x96
+        | 0xA7
+        | 0xAD..=0xB0
+        | 0xB2
+        | 0xBC..=0xBD
+        | 0xC7
+        | 0xC9
+        | 0xD5..=0xD7
+        | 0xDA
+        | 0xDC..=0xDF
+        | 0xE2..=0xFF => None,
+        _ => Some(1),
+    }
 }
 
 /// Priority queue implementation for contract-ordered transactions
@@ -527,249 +536,4 @@ impl<T> Default for PriorityQ<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    // Removed unused imports
-
-    /// Helper to create a test mempool entry
-    fn make_test_entry(index: u8, syscalls: u32) -> TeeMempoolEntry {
-        // Create minimal valid-looking script with SYSCALL instructions
-        let mut script = vec![0x00]; // NOP - minimal valid script
-        for _ in 0..syscalls {
-            script.push(0x41); // SYSCALL opcode
-            script.extend_from_slice(&(index as u32).to_le_bytes()); // Descriptor
-        }
-
-        let hash = [index; 32];
-        let sender = [index; 20];
-
-        // Create OrderingKey manually (no Default impl)
-        let ordering_key = crate::mempool::fair_ordering::OrderingKey {
-            primary: index as u64,
-            secondary: 0,
-            tx_hash: hash,
-        };
-
-        let timing = crate::mempool::fair_ordering::TransactionTiming::new(index as u64);
-
-        // Higher system fees to avoid gas limit issues in tests
-        TeeMempoolEntry {
-            hash,
-            data: script,
-            timing,
-            ordering_key,
-            network_fee: index as i64 * 1000,
-            system_fee: (index as i64 + 1) * 5000, // Increased base gas
-            sender,
-            content_state: crate::mempool::tee_mempool::ContentState::Resolved,
-            resolved_data: None,
-        }
-    }
-
-    #[test]
-    fn test_extract_contract_hash_detects_syscalls() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Script with SYSCALL instruction - minimal script
-        let script = vec![
-            0x41, // SYSCALL opcode
-            0x00, 0x00, // Descriptor (little-endian 4-byte)
-            0x00, 0x01,
-        ];
-
-        let contract = scheduler.extract_contract_hash(&script);
-        assert!(contract.is_some(), "Should detect SYSCALL in simple script");
-    }
-
-    #[test]
-    fn test_extract_contract_hash_no_syscall() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Script without SYSCALL (just PUSH ops)
-        let script = vec![
-            0x21, // PUSHINT16
-            0x01, 0x00, // Value
-            0xCE, // RET
-        ];
-
-        let _contract = scheduler.extract_contract_hash(&script);
-        // May or may not find something - our heuristic is imperfect
-        // But should be conservative
-    }
-
-    #[test]
-    fn test_schedule_groups_by_contract() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Create transactions targeting same contract (same contract hash index)
-        let txs: Vec<TeeMempoolEntry> = (0..10)
-            .map(|i| make_test_entry(i, 2)) // All with 2 SYSCALLs
-            .collect();
-
-        let batches = scheduler.schedule(&txs);
-
-        // Should create one or more batches
-        assert!(!batches.is_empty(), "Should create at least one batch");
-
-        // Each batch should respect limits
-        for batch in &batches {
-            assert!(
-                batch.total_count <= ContractBatchScheduler::DEFAULT_MAX_BATCH_SIZE,
-                "Batch count {} exceeds limit",
-                batch.total_count
-            );
-            assert!(
-                batch.total_gas <= ContractBatchScheduler::DEFAULT_MAX_BATCH_GAS,
-                "Batch gas {} exceeds limit",
-                batch.total_gas
-            );
-        }
-    }
-
-    #[test]
-    fn test_schedule_respects_gas_limits() {
-        let scheduler = ContractBatchScheduler::with_limits(100, 1_000_000); // Very high limit
-
-        let txs: Vec<TeeMempoolEntry> = (0..50).map(|i| make_test_entry(i, 1)).collect();
-
-        let batches = scheduler.schedule(&txs);
-
-        // Verify all batches within gas limits
-        for batch in &batches {
-            assert!(
-                batch.total_gas <= scheduler.max_batch_gas,
-                "Batch gas {} exceeded {}",
-                batch.total_gas,
-                scheduler.max_batch_gas
-            );
-        }
-    }
-
-    #[test]
-    fn test_schedule_respects_count_limits() {
-        let scheduler = ContractBatchScheduler::with_limits(10, 1_000_000); // Max 10 txs per batch
-
-        let txs: Vec<TeeMempoolEntry> = (0..50).map(|i| make_test_entry(i, 1)).collect();
-
-        let batches = scheduler.schedule(&txs);
-
-        // Every batch must have ≤10 transactions
-        for batch in &batches {
-            assert!(
-                batch.total_count <= 10,
-                "Batch has {} transactions, limit is 10",
-                batch.total_count
-            );
-        }
-    }
-
-    #[test]
-    fn test_metrics_accuracy() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Add some transactions - all with same syscall count but different indices
-        for i in 0..20 {
-            let tx = make_test_entry(i, 1);
-            scheduler.add_transaction(tx);
-        }
-
-        let metrics = scheduler.get_metrics();
-        assert_eq!(metrics.total_pending, 20);
-        // Some might be clustered by contract, others in default queue
-        // Either contracted batches exist OR default has many entries
-        assert!(metrics.contracted_batches >= 1 || metrics.default_pending > 0);
-    }
-
-    #[test]
-    fn test_clear_scheduler() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Add transactions
-        for i in 0..30 {
-            let tx = make_test_entry(i, 1);
-            scheduler.add_transaction(tx);
-        }
-        assert!(scheduler.len() > 0);
-
-        // Clear
-        scheduler.clear();
-        assert_eq!(scheduler.len(), 0);
-    }
-
-    #[test]
-    fn test_estimate_gas_consistency() {
-        let _scheduler = ContractBatchScheduler::new();
-
-        let entry1 = make_test_entry(1, 1);
-        let entry2 = make_test_entry(1, 2);
-
-        let gas1 = estimate_gas_cost(&entry1);
-        let gas2 = estimate_gas_cost(&entry2);
-
-        // More syscalls → higher estimated gas
-        assert!(gas2 >= gas1, "More syscalls should estimate higher gas");
-    }
-
-    #[test]
-    fn test_priority_queue_operations() {
-        let mut queue: PriorityQ<u32> = PriorityQ::new();
-
-        assert!(queue.is_empty());
-        assert_eq!(queue.len(), 0);
-
-        for i in 0..10 {
-            queue.push(i);
-        }
-
-        assert!(!queue.is_empty());
-        assert_eq!(queue.len(), 10);
-
-        let values: Vec<_> = queue.into_iter().collect();
-        assert_eq!(values.len(), 10);
-        assert_eq!(values, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    }
-
-    #[test]
-    fn test_exec_batch_lifecycle() {
-        let mut batch = ExecBatch::with_capacity(10);
-
-        assert_eq!(batch.total_count, 0);
-        assert_eq!(batch.total_gas, 0);
-
-        // Push items manually
-        let tx = make_test_entry(1, 1);
-        let gas = 1000u64;
-        batch.push(tx.clone(), gas);
-
-        assert_eq!(batch.total_count, 1);
-        assert_eq!(batch.total_gas, gas);
-        assert_eq!(batch.transactions.len(), 1);
-    }
-
-    #[test]
-    fn test_multi_contract_separation() {
-        let scheduler = ContractBatchScheduler::new();
-
-        // Create two groups with different contract hashes
-        let mut txs = Vec::new();
-
-        // Group 1: Target contract 1
-        for i in 0..5 {
-            txs.push(make_test_entry(i, 3)); // 3 SYSCALLs
-        }
-
-        // Group 2: Target contract 2 (different index)
-        for i in 100..105 {
-            txs.push(make_test_entry(i, 3)); // Same structure but different contract
-        }
-
-        let batches = scheduler.schedule(&txs);
-
-        // Should group similar contracts together
-        assert!(!batches.is_empty());
-
-        // Total transaction count should be preserved
-        let total_txs: usize = batches.iter().map(|b| b.total_count).sum();
-        assert_eq!(total_txs, txs.len());
-    }
-}
+mod tests;

@@ -104,12 +104,16 @@ impl ContractPermission {
         match &self.methods {
             WildCardContainer::Wildcard => {}
             WildCardContainer::List(methods) => {
-                if methods.is_empty() {
-                    return Err(Error::invalid_data("Method list cannot be empty"));
-                }
-
-                if methods.iter().any(std::string::String::is_empty) {
-                    return Err(Error::invalid_data("Method name cannot be empty"));
+                let mut seen = std::collections::HashSet::with_capacity(methods.len());
+                for method in methods {
+                    if method.is_empty() {
+                        return Err(Error::invalid_data("Method name cannot be empty"));
+                    }
+                    if !seen.insert(method.as_str()) {
+                        return Err(Error::invalid_data(format!(
+                            "Duplicate method permission '{method}'"
+                        )));
+                    }
                 }
             }
         }

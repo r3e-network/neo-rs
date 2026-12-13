@@ -3,9 +3,9 @@
 
 //! Crash-safe file primitives shared by the durable stores.
 //!
-//! * [`write_file_durable`] and [`replace_file_durable`] swap a whole file
+//! * [`crate::durable_fs::write_file_durable`] and [`crate::durable_fs::replace_file_durable`] swap a whole file
 //!   for new content without ever leaving a torn one behind.
-//! * [`JsonlJournal`] appends records to a file line by line and replays them.
+//! * [`crate::durable_fs::JsonlJournal`] appends records to a file line by line and replays them.
 //!
 //! Both synchronize what they write before returning, so an acknowledged
 //! change survives a crash.

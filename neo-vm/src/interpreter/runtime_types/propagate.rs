@@ -10,6 +10,29 @@ pub(crate) fn compound_id(value: &StackValue) -> Option<u64> {
         _ => None,
     }
 }
+
+/// Iteratively checks whether `value` is or contains any compound with `target_id`.
+pub(crate) fn contains_compound_id(value: &StackValue, target_id: u64) -> bool {
+    let mut pending = alloc::vec![value];
+    while let Some(current) = pending.pop() {
+        if compound_id(current) == Some(target_id) {
+            return true;
+        }
+        match current {
+            StackValue::Array(_, items) | StackValue::Struct(_, items) => {
+                pending.extend(items.iter());
+            }
+            StackValue::Map(_, entries) => {
+                for (key, entry) in entries {
+                    pending.push(key);
+                    pending.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
 /// Rewrites every alias of `updated` in the active state.
 ///
 /// Fails, leaving the offending alias untouched, when an alias sits so deep

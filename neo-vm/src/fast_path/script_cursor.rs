@@ -24,6 +24,7 @@ pub struct EntryInstruction {
 /// Every read either consumes the exact bytes the script declares or returns
 /// [`FastPathError::ParseError`], so callers can safely fall back to the
 /// canonical VM before changing state.
+#[derive(Debug)]
 pub struct InstructionCursor<'a> {
     script: &'a [u8],
     offset: usize,

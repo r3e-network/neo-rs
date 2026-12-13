@@ -22,11 +22,23 @@ type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
 type StoreFindFn =
     dyn Fn(Option<&StorageKey>, SeekDirection) -> Vec<(StorageKey, StorageItem)> + Send + Sync;
 
+/// Write-tracking cache fronting a [`Store`] or [`StoreSnapshot`].
 pub struct StoreCache {
     data_cache: PersistenceDataCache,
     store: Option<Arc<dyn Store>>,
     snapshot: Option<Arc<dyn StoreSnapshot>>,
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
+}
+
+impl std::fmt::Debug for StoreCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCache")
+            .field("data_cache", &self.data_cache)
+            .field("has_store", &self.store.is_some())
+            .field("has_snapshot", &self.snapshot.is_some())
+            .field("has_commit_profiler", &self.commit_profiler.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StoreCache {
@@ -47,6 +59,7 @@ impl StoreCache {
         config: DataCacheConfig,
     ) -> Self {
         let store_for_get = store.clone();
+        let store_for_multi_get = store.clone();
         let store_for_find = store.clone();
         let store_for_seek = store.clone();
         let store_generation = store.clone();
@@ -68,6 +81,7 @@ impl StoreCache {
             Some(store_find),
             config,
         );
+        data_cache.set_store_multi_get(move |keys| store_for_multi_get.try_multi_get(keys));
         data_cache.set_store_seek(move |prefix, start, direction, limit| {
             store_seek(prefix, start, direction, limit)
         });
@@ -105,12 +119,15 @@ impl StoreCache {
         config: DataCacheConfig,
     ) -> Self {
         let snapshot_for_get = snapshot.clone();
+        let snapshot_for_multi_get = snapshot.clone();
         let snapshot_for_find = snapshot.clone();
+        let snapshot_for_seek = snapshot.clone();
         let snapshot_get: Arc<StoreGetFn> = Arc::new(move |key: &StorageKey| {
-            let key_bytes = key.to_array();
-            snapshot_for_get
-                .try_get(&key_bytes)
-                .map(StorageItem::from_bytes)
+            key.with_serialized_bytes(|key_bytes| {
+                snapshot_for_get
+                    .try_get_bytes(key_bytes)
+                    .map(StorageItem::from_bytes)
+            })
         });
         let snapshot_find: Arc<StoreFindFn> = Arc::new(move |prefix, direction| {
             let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
@@ -119,12 +136,38 @@ impl StoreCache {
                 .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
                 .collect::<Vec<(StorageKey, StorageItem)>>()
         });
+        let snapshot_seek: Arc<StoreSeekFn> = Arc::new(move |prefix, start, direction, limit| {
+            let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
+            let start_bytes = start.map(|key| key.as_bytes().into_owned());
+            snapshot_for_seek
+                .seek_limited_bytes(
+                    prefix_bytes.as_deref(),
+                    start_bytes.as_deref(),
+                    direction,
+                    limit,
+                )
+                .into_iter()
+                .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
+                .collect()
+        });
         let mut data_cache = PersistenceDataCache::new_with_config(
             false,
             Some(snapshot_get),
             Some(snapshot_find),
             config,
         );
+        data_cache.set_store_multi_get(move |keys| {
+            let raw_keys: Vec<Vec<u8>> = keys.iter().map(StorageKey::to_array).collect();
+            let key_slices: Vec<&[u8]> = raw_keys.iter().map(Vec::as_slice).collect();
+            snapshot_for_multi_get
+                .try_multi_get_bytes(&key_slices)
+                .into_iter()
+                .map(|opt| opt.map(StorageItem::from_bytes))
+                .collect()
+        });
+        data_cache.set_store_seek(move |prefix, start, direction, limit| {
+            snapshot_seek(prefix, start, direction, limit)
+        });
         data_cache.set_store_token(snapshot.store_token());
         Self {
             data_cache,
@@ -153,6 +196,21 @@ impl StoreCache {
         }
 
         if !self.data_cache.has_pending_changes() {
+            self.data_cache.commit();
+            return Ok(());
+        }
+
+        let backing_store = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.store())
+            .or_else(|| self.store.clone());
+        if let Some(store_arc) = backing_store.as_ref()
+            && let Some(commit_result) = self.data_cache.with_tracked_entries(|entries| {
+                store_arc.commit_tracked_entries(entries, self.commit_profiler.as_deref())
+            })
+        {
+            commit_result.map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
             self.data_cache.commit();
             return Ok(());
         }
@@ -243,6 +301,7 @@ impl StoreCache {
     }
 }
 
+/// Applies a slice of tracked cache modifications to the given `writer`.
 pub fn apply_tracked<T>(
     tracked: &[(StorageKey, super::data_cache::Trackable)],
     writer: &mut T,
@@ -308,5 +367,56 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for Arc<StoreCache> {
 
     fn store_token(&self) -> usize {
         (**self).store_token()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::providers::MemoryStore;
+
+    #[test]
+    fn store_cache_from_snapshot_uses_bounded_seek_with_exclusive_cursor() {
+        let store = Arc::new(MemoryStore::new());
+        {
+            let mut cache = StoreCache::new_from_store(store.clone(), false);
+            for idx in 0..5u8 {
+                cache.add(
+                    StorageKey::new(7, vec![0xAA, idx]),
+                    StorageItem::from_bytes(vec![idx]),
+                );
+            }
+            cache.commit();
+        }
+
+        let mut snapshot = store.snapshot();
+        // Also stage an uncommitted put & delete inside the snapshot overlay.
+        {
+            let excl = Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+            excl.put(StorageKey::new(7, vec![0xAA, 1]).to_array(), vec![0x99])
+                .unwrap();
+            excl.delete(StorageKey::new(7, vec![0xAA, 3]).to_array())
+                .unwrap();
+        }
+
+        let snap_cache = StoreCache::new_from_snapshot(snapshot);
+        let prefix = StorageKey::new(7, vec![0xAA]);
+        let start = StorageKey::new(7, vec![0xAA, 0]);
+        let entries =
+            snap_cache.seek_limited(Some(&prefix), Some(&start), SeekDirection::Forward, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0.suffix(), &[0xAA, 1]);
+        assert_eq!(&*entries[0].1.value_bytes(), &[0x99]);
+        assert_eq!(entries[1].0.suffix(), &[0xAA, 2]);
+
+        let tail = snap_cache.seek_limited(
+            Some(&prefix),
+            Some(&entries[1].0),
+            SeekDirection::Forward,
+            2,
+        );
+        // Key 3 was deleted in snapshot, so only Key 4 remains.
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0.suffix(), &[0xAA, 4]);
     }
 }

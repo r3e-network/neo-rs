@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn mainnet_genesis_hash_matches_csharp() {
         let settings = ProtocolSettings::mainnet();
-        let mut genesis = create_genesis_block(&settings);
+        let genesis = create_genesis_block(&settings);
         let expected =
             UInt256::parse("0x1f4d1defa46faa5e7b9b8d3f79a06bec777d7c26c4aa5f6f5899a291daa87c15")
                 .expect("reference genesis hash should parse");

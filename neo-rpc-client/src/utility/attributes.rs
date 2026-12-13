@@ -9,7 +9,7 @@ use neo_protocol::payloads::{
 };
 
 /// Parses a transaction attribute from RPC JSON.
-pub fn attribute_from_json(json: &JObject) -> Result<TransactionAttribute, String> {
+pub(crate) fn attribute_from_json(json: &JObject) -> Result<TransactionAttribute, String> {
     let attr_type = json
         .get("type")
         .and_then(neo_json::JToken::as_string)
@@ -40,8 +40,10 @@ pub fn attribute_from_json(json: &JObject) -> Result<TransactionAttribute, Strin
                 .get("nkeys")
                 .ok_or("NotaryAssisted attribute missing 'nkeys' field")?;
             let nkeys = parse_u32_token(nkeys_token, "nkeys")?;
+            let nkeys = u8::try_from(nkeys)
+                .map_err(|_| format!("NotaryAssisted 'nkeys' out of u8 range: {nkeys}"))?;
             Ok(TransactionAttribute::NotaryAssisted(NotaryAssisted::new(
-                nkeys as u8,
+                nkeys,
             )))
         }
         "OracleResponse" => {

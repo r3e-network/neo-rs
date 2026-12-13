@@ -306,3 +306,49 @@ fn interrupted_rotation_is_recovered_with_linking_checkpoint() {
     assert!(DurableActionStore::open_with_options(&path, options.clone()).is_ok());
     cleanup(&path, 2);
 }
+
+#[test]
+fn prune_terminal_operations_bounds_terminal_entries_and_keeps_active_ones() {
+    let mut operations = BTreeMap::new();
+    let active_id = OperationId::new("active-running-op").unwrap();
+    let active_binding = binding(active_id.as_str());
+    operations.insert(
+        active_id.clone(),
+        ActionRecord {
+            binding_hash: active_binding.content_hash().unwrap(),
+            binding: active_binding,
+            state: ActionState::Running,
+            updated_at_unix_ms: 1,
+            outcome_code: "running".to_owned(),
+        },
+    );
+
+    for index in 0..5u64 {
+        let id = OperationId::new(format!("terminal-op-{index}")).unwrap();
+        let b = binding(id.as_str());
+        operations.insert(
+            id,
+            ActionRecord {
+                binding_hash: b.content_hash().unwrap(),
+                binding: b,
+                state: ActionState::Completed,
+                updated_at_unix_ms: 10 + index,
+                outcome_code: "completed".to_owned(),
+            },
+        );
+    }
+
+    prune_terminal_operations(&mut operations, 2);
+    assert!(
+        operations.contains_key(&active_id),
+        "active operation must never be evicted"
+    );
+    let remaining_terminals: Vec<String> = operations
+        .iter()
+        .filter(|(_, record)| record.state.is_terminal())
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect();
+    assert_eq!(remaining_terminals.len(), 2);
+    assert!(remaining_terminals.contains(&"terminal-op-3".to_owned()));
+    assert!(remaining_terminals.contains(&"terminal-op-4".to_owned()));
+}

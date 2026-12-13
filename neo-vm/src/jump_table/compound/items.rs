@@ -249,7 +249,9 @@ pub(super) fn pop_item(engine: &mut ExecutionEngine, _instruction: &Instruction)
 /// Implements the HASKEY operation.
 pub(super) fn has_key(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     let r = engine.reference_count();
-    let pre_gorgon = engine.limits().pre_gorgon_collection_semantics;
+    let limits = *engine.limits();
+    let pre_gorgon = limits.pre_gorgon_collection_semantics;
+    let max_item_size = limits.max_item_size;
 
     // Pop the key and collection from the stack
     let key = engine.pop()?;
@@ -257,21 +259,37 @@ pub(super) fn has_key(engine: &mut ExecutionEngine, _instruction: &Instruction) 
 
     let result = match &collection {
         StackItem::Array(array) => {
-            let index = has_key_collection_index(&key, pre_gorgon, "array")?;
+            let index = has_key_collection_index(&key, pre_gorgon, max_item_size, "array")?;
             index < array.len()
         }
         StackItem::Struct(structure) => {
-            let index = has_key_collection_index(&key, pre_gorgon, "struct")?;
+            let index = has_key_collection_index(&key, pre_gorgon, max_item_size, "struct")?;
             index < structure.len()
         }
         StackItem::Map(map) => map.contains_key(&key)?,
-        StackItem::ByteString(bytes) => byte_sequence_has_key(
-            crate::StackValue::ByteString(bytes.clone()),
-            &key,
-            pre_gorgon,
-        )?,
+        StackItem::ByteString(bytes) => {
+            if let Some(res) = super::byte_sequence_has_key_fast(&key, pre_gorgon, max_item_size) {
+                res? < bytes.len()
+            } else {
+                super::byte_sequence_has_key(
+                    crate::StackValue::ByteString(bytes.clone()),
+                    &key,
+                    pre_gorgon,
+                    max_item_size,
+                )?
+            }
+        }
         StackItem::Buffer(buffer) => {
-            byte_sequence_has_key(crate::StackValue::Buffer(buffer.data()), &key, pre_gorgon)?
+            if let Some(res) = super::byte_sequence_has_key_fast(&key, pre_gorgon, max_item_size) {
+                res? < buffer.len()
+            } else {
+                super::byte_sequence_has_key(
+                    crate::StackValue::Buffer(buffer.data()),
+                    &key,
+                    pre_gorgon,
+                    max_item_size,
+                )?
+            }
         }
         _ => {
             return Err(VmError::invalid_type_simple(
@@ -414,42 +432,62 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
 
     let result = match collection {
         StackItem::Array(array) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < array.len() => array
+            if let Some(idx) = key
+                .try_to_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&idx| idx < array.len())
+            {
+                array
                     .get(idx)
-                    .ok_or_else(|| VmError::invalid_operation_msg("Index out of range"))?,
-                _ => {
-                    // C# v3.11.2 throws through `ExecuteThrow` so the unwind's
-                    // reference delta is part of this opcode's price.
-                    let r3 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        r1 - r3,
-                        format!(
-                            "The index of VMArray is out of range, {index}/[0, {count}).",
-                            count = array.len()
-                        ),
-                    )?;
-                    return Ok(());
+                    .ok_or_else(|| VmError::invalid_operation_msg("Index out of range"))?
+            } else {
+                let index = key.as_integer()?;
+                match index.to_usize() {
+                    Some(idx) if idx < array.len() => array
+                        .get(idx)
+                        .ok_or_else(|| VmError::invalid_operation_msg("Index out of range"))?,
+                    _ => {
+                        super::ensure_pre_gorgon_int32_index(engine, &index)?;
+                        // C# v3.11.2 throws through `ExecuteThrow` so the unwind's
+                        // reference delta is part of this opcode's price.
+                        let r3 = engine.reference_count();
+                        throw_counted(
+                            engine,
+                            r1 - r3,
+                            format!(
+                                "The index of VMArray is out of range, {index}/[0, {count}).",
+                                count = array.len()
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
         }
         StackItem::Struct(structure) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < structure.len() => structure.get(idx)?,
-                _ => {
-                    let r3 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        r1 - r3,
-                        format!(
-                            "The index of VMArray is out of range, {index}/[0, {count}).",
-                            count = structure.len()
-                        ),
-                    )?;
-                    return Ok(());
+            if let Some(idx) = key
+                .try_to_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&idx| idx < structure.len())
+            {
+                structure.get(idx)?
+            } else {
+                let index = key.as_integer()?;
+                match index.to_usize() {
+                    Some(idx) if idx < structure.len() => structure.get(idx)?,
+                    _ => {
+                        super::ensure_pre_gorgon_int32_index(engine, &index)?;
+                        let r3 = engine.reference_count();
+                        throw_counted(
+                            engine,
+                            r1 - r3,
+                            format!(
+                                "The index of VMArray is out of range, {index}/[0, {count}).",
+                                count = structure.len()
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -466,22 +504,31 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
             }
         },
         StackItem::ByteString(bytes) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < bytes.len() => {
-                    pick_byte_sequence_item(crate::StackValue::ByteString(bytes.clone()), idx)?
-                }
-                _ => {
-                    let r3 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        r1 - r3,
-                        format!(
-                            "The index of PrimitiveType is out of range, {index}/[0, {count}).",
-                            count = bytes.len()
-                        ),
-                    )?;
-                    return Ok(());
+            if let Some(byte) = key
+                .try_to_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| bytes.get(idx).copied())
+            {
+                StackItem::from_i64(i64::from(byte))
+            } else {
+                let index = key.as_integer()?;
+                match index.to_usize() {
+                    Some(idx) if idx < bytes.len() => {
+                        pick_byte_sequence_item(crate::StackValue::ByteString(bytes.clone()), idx)?
+                    }
+                    _ => {
+                        super::ensure_pre_gorgon_int32_index(engine, &index)?;
+                        let r3 = engine.reference_count();
+                        throw_counted(
+                            engine,
+                            r1 - r3,
+                            format!(
+                                "The index of PrimitiveType is out of range, {index}/[0, {count}).",
+                                count = bytes.len()
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -496,6 +543,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
             match index.to_usize() {
                 Some(idx) if idx < length => pick_byte_sequence_item(value, idx)?,
                 _ => {
+                    super::ensure_pre_gorgon_int32_index(engine, &index)?;
                     let r3 = engine.reference_count();
                     throw_counted(
                         engine,
@@ -509,22 +557,31 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
             }
         }
         StackItem::Buffer(buffer) => {
-            let index = key.as_integer()?;
-            match index.to_usize() {
-                Some(idx) if idx < buffer.len() => {
-                    pick_byte_sequence_item(crate::StackValue::Buffer(buffer.data()), idx)?
-                }
-                _ => {
-                    let r3 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        r1 - r3,
-                        format!(
-                            "The index of Buffer is out of range, {index}/[0, {count}).",
-                            count = buffer.len()
-                        ),
-                    )?;
-                    return Ok(());
+            if let Some(byte) = key
+                .try_to_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| buffer.with_data(|b| b.get(idx).copied()))
+            {
+                StackItem::from_i64(i64::from(byte))
+            } else {
+                let index = key.as_integer()?;
+                match index.to_usize() {
+                    Some(idx) if idx < buffer.len() => {
+                        pick_byte_sequence_item(crate::StackValue::Buffer(buffer.data()), idx)?
+                    }
+                    _ => {
+                        super::ensure_pre_gorgon_int32_index(engine, &index)?;
+                        let r3 = engine.reference_count();
+                        throw_counted(
+                            engine,
+                            r1 - r3,
+                            format!(
+                                "The index of Buffer is out of range, {index}/[0, {count}).",
+                                count = buffer.len()
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -574,7 +631,9 @@ pub(super) fn size(engine: &mut ExecutionEngine, _instruction: &Instruction) -> 
     };
 
     // Push the size onto the stack
-    engine.push(StackItem::from_int(size))?;
+    let size_item =
+        i64::try_from(size).map_or_else(|_| StackItem::from_int(size), StackItem::from_i64);
+    engine.push(size_item)?;
     engine.collect_ref_delta(r - engine.reference_count());
 
     Ok(())

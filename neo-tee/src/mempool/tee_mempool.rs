@@ -164,7 +164,7 @@ struct ContentEncryption {
 ///
 /// With content encryption enabled (see [`TeeMempool::with_content_encryption`]
 /// or `TeeMempoolConfig::encrypt_contents = true`), `add_transaction`
-/// encrypts the payload through [`crate::mempool::crypto`] before storage:
+/// encrypts the payload through `crate::mempool::crypto` before storage:
 /// the host-visible pool state contains only ciphertext envelopes plus
 /// transaction hashes. Decryption is a separate stage driven by
 /// [`TeeMempool::resolve_pending`], which runs the fail-closed
@@ -197,6 +197,17 @@ pub struct TeeMempool {
     last_batch_time: RwLock<Instant>,
     /// Attestation proof of ordering (updated periodically)
     ordering_proof: RwLock<Option<OrderingProof>>,
+}
+
+impl std::fmt::Debug for TeeMempool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeeMempool")
+            .field("config", &self.config)
+            .field("transactions", &self.transactions.read().len())
+            .field("ordered", &self.ordered.read().len())
+            .field("sequence_counter", &*self.sequence_counter.read())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Cryptographic proof of fair ordering

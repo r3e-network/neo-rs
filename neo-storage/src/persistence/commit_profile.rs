@@ -22,6 +22,7 @@ pub enum StoreCommitStage {
 
 /// Receives elapsed storage timings without influencing persistence.
 pub trait StoreCommitProfiler: Send + Sync {
+    /// Records the elapsed duration observed for a storage commit `stage`.
     fn record(&self, stage: StoreCommitStage, elapsed: Duration);
 }
 

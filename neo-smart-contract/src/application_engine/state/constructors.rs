@@ -8,7 +8,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Block>,
-        protocol_settings: ProtocolSettings,
+        protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
@@ -30,7 +30,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Arc<Block>>,
-        protocol_settings: ProtocolSettings,
+        protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
@@ -40,7 +40,7 @@ impl ApplicationEngine {
             script_container,
             snapshot_cache,
             persisting_block,
-            protocol_settings,
+            protocol_settings.into(),
             gas_limit,
             HashMap::new(),
             Arc::new(Mutex::new(NativeContractsCache::default())),
@@ -61,7 +61,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Arc<Block>>,
-        protocol_settings: ProtocolSettings,
+        protocol_settings: Arc<ProtocolSettings>,
         gas_limit: i64,
         contracts: HashMap<UInt160, Arc<ContractState>>,
         native_contract_cache: Arc<Mutex<NativeContractsCache>>,
@@ -72,7 +72,24 @@ impl ApplicationEngine {
         let nonce_data =
             Self::initialize_nonce_data(script_container.as_ref(), persisting_block.as_deref());
         let original_snapshot_cache = Arc::clone(&snapshot_cache);
-        let engine = ExecutionEngine::new(Some(JumpTable::default()));
+        let persisting_idx = persisting_block.as_deref().map_or_else(
+            || {
+                native_services
+                    .state_reader
+                    .current_index(snapshot_cache.as_ref())
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            },
+            |block| block.header.index(),
+        );
+        let jump_table = if protocol_settings.is_hardfork_enabled(Hardfork::HfHuyao, persisting_idx)
+        {
+            JumpTable::static_default()
+        } else {
+            JumpTable::static_not_huyao()
+        };
+        static EMPTY_INTEROPS: OnceLock<Arc<InteropHandlerMap>> = OnceLock::new();
+        let engine = ExecutionEngine::new_without_interops_static(jump_table);
         let mut app = Self {
             trigger,
             script_container,
@@ -80,7 +97,9 @@ impl ApplicationEngine {
             protocol_settings,
             gas_limit,
             gas_consumed: 0,
-            fee_amount: gas_limit.saturating_mul(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER),
+            fee_amount: i128::from(gas_limit)
+                * i128::from(FEE_FACTOR)
+                * i128::from(OPCODE_PRICE_MULTIPLIER),
             fee_consumed: 0,
             exec_fee_factor: native_services.default_exec_fee_factor * (FEE_FACTOR as u32),
             dynamic_price_table: &super::op_code_prices_v1::DEFAULT_DYNAMIC_PRICE_TABLE,
@@ -91,7 +110,9 @@ impl ApplicationEngine {
             storage_price: native_services.default_storage_price,
             call_flags: CallFlags::ALL,
             vm_engine: VmEngineHost::new(engine),
-            interop_handlers: Arc::new(HashMap::new()),
+            interop_handlers: Arc::clone(
+                EMPTY_INTEROPS.get_or_init(|| Arc::new(InteropHandlerMap::default())),
+            ),
             snapshot_cache,
             original_snapshot_cache,
             notifications: Vec::new(),
@@ -106,6 +127,7 @@ impl ApplicationEngine {
             contracts,
             contract_query_results: HashMap::new(),
             native_fee_whitelist: HashMap::new(),
+            native_blocked_accounts: HashMap::new(),
             native_fee_cache_dirty: false,
             parsed_contract_scripts: HashMap::new(),
             storage_iterators: HashMap::new(),
@@ -116,15 +138,20 @@ impl ApplicationEngine {
             entry_script_hash: None,
             invocation_counter: HashMap::new(),
             pending_native_calls: Vec::new(),
+            pending_native_completions: Vec::new(),
+            native_callback_depths: Vec::new(),
             nonce_data,
             random_times: 0,
             diagnostic,
             fault_exception: None,
             unknown_hardfork_fault: None,
+            native_arg_null_mask: None,
+            native_any_args: None,
+            native_stack_item_override: None,
             states: HashMap::new(),
             event_observer: None,
             profiler: None,
-            rw_set_tracker: Mutex::new(None),
+            rw_set_tracker: Arc::new(Mutex::new(None)),
             rw_set_tracking: AtomicBool::new(false),
         };
         app.select_hardfork_vm_semantics();
@@ -153,7 +180,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Arc<Block>>,
-        protocol_settings: ProtocolSettings,
+        protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
         contracts: HashMap<UInt160, ContractState>,
         native_contract_cache: Arc<Mutex<NativeContractsCache>>,
@@ -187,7 +214,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Arc<Block>>,
-        protocol_settings: ProtocolSettings,
+        protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
         contracts: HashMap<UInt160, Arc<ContractState>>,
         native_contract_cache: Arc<Mutex<NativeContractsCache>>,
@@ -199,7 +226,7 @@ impl ApplicationEngine {
             script_container,
             snapshot_cache,
             persisting_block,
-            protocol_settings,
+            protocol_settings.into(),
             gas_limit,
             contracts,
             native_contract_cache,

@@ -107,6 +107,9 @@ pub(crate) fn trim_le_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
             break;
         }
     }
+    if bytes.len() == 1 && bytes[0] == 0 {
+        bytes.pop();
+    }
     bytes
 }
 
@@ -128,6 +131,9 @@ pub(crate) fn trim_le_bytes_slice(bytes: &[u8]) -> Vec<u8> {
         } else {
             break;
         }
+    }
+    if end == 1 && bytes[0] == 0 {
+        return Vec::new();
     }
     bytes[..end].to_vec()
 }

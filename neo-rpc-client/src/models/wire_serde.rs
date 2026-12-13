@@ -129,4 +129,29 @@ macro_rules! wire_serde {
             }
         }
     };
+    ($ty:ty, $to_json:path, $from_json:path, render_mut $settings:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                let settings = $settings;
+                let mut cloned = self.clone();
+                let json: JObject = $to_json(&mut cloned, &settings);
+                serde::Serialize::serialize(&neo_json::JToken::Object(json), serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let settings = $settings;
+                $crate::models::wire_serde::deserialize_wire_object(deserializer, |json| {
+                    $from_json(json, &settings)
+                })
+            }
+        }
+    };
 }

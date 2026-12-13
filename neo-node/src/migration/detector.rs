@@ -10,7 +10,7 @@ use std::path::Path;
 /// 1. neo-cli: config.json plus protocol.*.json, or a recognized Storage layout.
 /// 2. neo-go: config.yml or config.yaml. Chain storage is not required for
 ///    configuration-only migration.
-pub fn detect_implementation(source_dir: &Path) -> Result<NodeImplementation> {
+pub(crate) fn detect_implementation(source_dir: &Path) -> Result<NodeImplementation> {
     // Check neo-cli indicators
     let has_config_json = source_dir.join("config.json").exists();
     let has_protocol_json = source_dir

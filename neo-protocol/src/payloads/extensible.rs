@@ -263,13 +263,18 @@ impl Serializable for Extensible {
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         let mut payload = Self::deserialize_unsigned(reader)?;
 
-        // Read witness count (must be 1)
-        let count = reader.read_var_uint()?;
+        // Read witness count (must be 1; C# ExtensiblePayload.Deserialize uses ReadByte()).
+        let count = reader.read_u8()?;
         if count != 1 {
             return Err(IoError::invalid_data("Expected 1 witness"));
         }
 
         payload.witness = <Witness as Serializable>::deserialize(reader)?;
+        if payload.witness.script_hash() != payload.sender {
+            return Err(IoError::invalid_data(
+                "Extensible witness script hash does not match sender",
+            ));
+        }
         Ok(payload)
     }
 }
@@ -283,8 +288,8 @@ impl Default for Extensible {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::Crypto;
     use neo_codec::SerializableExtensions;
+    use neo_cryptography::Crypto;
 
     // ---- Preserved from neo-core extensible_payload.rs `mod tests` ----
     //
@@ -393,5 +398,36 @@ mod tests {
             let extensible_bytes = extensible.to_array().expect("extensible serialize");
             assert_eq!(extensible.size(), extensible_bytes.len());
         }
+    }
+
+    #[test]
+    fn deserialize_rejects_mismatched_witness_hash_and_noncanonical_count() {
+        let sender = UInt160::from_bytes(&Crypto::hash160(&[])).expect("empty script hash");
+        let mut payload = Extensible::new();
+        payload.category = "dBFT".to_string();
+        payload.valid_block_start = 0;
+        payload.valid_block_end = 1;
+        payload.sender = sender;
+        payload.data = vec![1, 2, 3];
+        payload.witness = Witness::new_with_scripts(vec![0x01], Vec::new());
+
+        // Mismatched verification script (hashes to something != sender).
+        let mut bad_witness_payload = payload.clone();
+        bad_witness_payload.witness = Witness::new_with_scripts(vec![0x01], vec![0x40]);
+        let bad_bytes = bad_witness_payload.to_array().expect("serialize");
+        let mut reader = MemoryReader::new(&bad_bytes);
+        assert!(<Extensible as Serializable>::deserialize(&mut reader).is_err());
+
+        // Replace single-byte witness count `0x01` with non-canonical varint `0xFD 0x01 0x00`.
+        let good_bytes = payload.to_array().expect("serialize");
+        let witness_len = payload.witness.size();
+        let count_offset = good_bytes.len() - witness_len - 1;
+        assert_eq!(good_bytes[count_offset], 1);
+        let mut noncanonical = Vec::with_capacity(good_bytes.len() + 2);
+        noncanonical.extend_from_slice(&good_bytes[..count_offset]);
+        noncanonical.extend_from_slice(&[0xFD, 0x01, 0x00]);
+        noncanonical.extend_from_slice(&good_bytes[count_offset + 1..]);
+        let mut reader = MemoryReader::new(&noncanonical);
+        assert!(<Extensible as Serializable>::deserialize(&mut reader).is_err());
     }
 }

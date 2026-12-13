@@ -38,7 +38,7 @@ use std::sync::Arc;
 /// installed [`EncryptedTransactionSubmitter`] decodes and opens them with its
 /// TEE crypto layer, binding the ciphertext to the claimed transaction hash
 /// as associated data, and fails closed on any problem.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct MempoolCiphertext {
     data: Vec<u8>,
 }
@@ -95,6 +95,7 @@ pub trait EncryptedTransactionSubmitter: Send + Sync {
 }
 
 /// Privacy-mode RPC method registration.
+#[derive(Debug)]
 pub struct RpcServerPrivacy;
 
 impl RpcServerPrivacy {

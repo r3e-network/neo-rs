@@ -28,9 +28,9 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Length of a state root hash.
-pub const HASH_LEN: usize = 32;
+pub(crate) const HASH_LEN: usize = 32;
 /// Bytes per height slot: one presence flag plus one hash.
-pub const SLOT_BYTES: u64 = 33;
+pub(crate) const SLOT_BYTES: u64 = 33;
 /// Presence flag value marking an occupied slot.
 const PRESENT: u8 = 1;
 
@@ -41,7 +41,7 @@ const READ_BUFFER_BYTES: usize = 1 << 20;
 
 /// Aggregate facts about a filled index, reported in the JSON result.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IndexStats {
+pub(crate) struct IndexStats {
     /// Distinct heights stored.
     pub heights: u64,
     /// Highest stored height.
@@ -55,7 +55,7 @@ pub struct IndexStats {
 }
 
 /// Height-addressed hash slots backed by a caller-owned temporary file.
-pub struct HeightHashIndex {
+pub(crate) struct HeightHashIndex {
     path: PathBuf,
     keep: bool,
     writer: BufWriter<File>,
@@ -74,7 +74,7 @@ impl HeightHashIndex {
     /// Creates an empty index in `dir`.
     ///
     /// The file is deleted on drop unless `keep` is set.
-    pub fn create(dir: &Path, keep: bool) -> io::Result<Self> {
+    pub(crate) fn create(dir: &Path, keep: bool) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("state-root-ref-index-{}.bin", std::process::id()));
         let writer_file = OpenOptions::new()
@@ -99,13 +99,13 @@ impl HeightHashIndex {
 
     /// Path of the temporary slot file.
     #[must_use]
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Bytes reserved by the slot file (worst-case temporary disk use).
     #[must_use]
-    pub fn allocated_bytes(&self) -> u64 {
+    pub(crate) fn allocated_bytes(&self) -> u64 {
         self.stats
             .max_height
             .map_or(0, |h| (u64::from(h) + 1) * SLOT_BYTES)
@@ -113,7 +113,7 @@ impl HeightHashIndex {
 
     /// Statistics gathered while filling the index.
     #[must_use]
-    pub fn stats(&self) -> &IndexStats {
+    pub(crate) fn stats(&self) -> &IndexStats {
         &self.stats
     }
 
@@ -121,7 +121,7 @@ impl HeightHashIndex {
     ///
     /// A repeat of an already stored height overwrites the slot but does not
     /// count as a distinct height, so `heights` stays a slot-occupancy count.
-    pub fn insert(&mut self, height: u32, hash: &[u8; HASH_LEN]) -> io::Result<()> {
+    pub(crate) fn insert(&mut self, height: u32, hash: &[u8; HASH_LEN]) -> io::Result<()> {
         // The sequential fast path is only safe for a height above everything
         // stored so far: such a slot cannot have been written yet, so there is
         // nothing to read back. A height at or below the high-water mark might
@@ -158,7 +158,7 @@ impl HeightHashIndex {
     ///
     /// Lookups must only happen after sealing: the read cache would otherwise
     /// be able to return a slot value that a later insert has already replaced.
-    pub fn seal(&mut self) -> io::Result<()> {
+    pub(crate) fn seal(&mut self) -> io::Result<()> {
         self.flush_batch()?;
         self.writer.flush()?;
         if self.reader.is_none() {
@@ -170,7 +170,7 @@ impl HeightHashIndex {
     }
 
     /// Returns the stored hash for `height` (`None` when absent or out of range).
-    pub fn get(&mut self, height: u32) -> io::Result<Option<[u8; HASH_LEN]>> {
+    pub(crate) fn get(&mut self, height: u32) -> io::Result<Option<[u8; HASH_LEN]>> {
         let Some(height) = self.clamp_to_range(height) else {
             return Ok(None);
         };

@@ -18,26 +18,47 @@ use std::time::Duration;
 /// Owned by `neo-primitives` so every plugin-style service shares one policy
 /// vocabulary; it is re-exported here because the RPC server settings surface
 /// is where operators configure it.
-pub use neo_primitives::UnhandledExceptionPolicy;
+pub(crate) use neo_primitives::UnhandledExceptionPolicy;
+
+fn deserialize_bind_address<'de, D>(deserializer: D) -> Result<IpAddr, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner.parse::<IpAddr>().map_err(de::Error::custom)
+}
 
 /// Represents a single RPC server configuration block (`RpcServersSettings`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RpcServerConfig {
+    /// Neo network magic number.
     #[serde(default = "RpcServerConfig::default_network", alias = "Network")]
     pub network: u32,
+    /// IP address the RPC server binds to.
     #[serde(
         default = "RpcServerConfig::default_bind_address",
-        alias = "BindAddress"
+        alias = "BindAddress",
+        deserialize_with = "deserialize_bind_address"
     )]
     pub bind_address: IpAddr,
+    /// TCP port the RPC server listens on.
     #[serde(default = "RpcServerConfig::default_port", alias = "Port")]
     pub port: u16,
+    /// Path to the PKCS#12 or PEM TLS certificate file.
     #[serde(default, alias = "SslCert")]
     pub ssl_cert: String,
+    /// Password for the configured TLS certificate archive.
     #[serde(default, alias = "SslCertPassword")]
     pub ssl_cert_password: String,
+    /// Paths to trusted client CA certificates for mutual TLS.
     #[serde(default, alias = "TrustedAuthorities")]
     pub trusted_authorities: Vec<String>,
+    /// Maximum number of concurrent TCP/TLS connections admitted.
     #[serde(
         default = "RpcServerConfig::default_max_concurrent_connections",
         alias = "MaxConcurrentConnections"
@@ -69,24 +90,31 @@ pub struct RpcServerConfig {
     /// derived default.
     #[serde(default, alias = "AdmissionBurst")]
     pub admission_burst: Option<u32>,
+    /// Maximum accepted HTTP request body size in bytes.
     #[serde(
         default = "RpcServerConfig::default_max_request_body_size",
         alias = "MaxRequestBodySize"
     )]
     pub max_request_body_size: usize,
+    /// Username required for HTTP Basic authentication (empty disables auth).
     #[serde(default, alias = "RpcUser")]
     pub rpc_user: String,
+    /// Password required for HTTP Basic authentication.
     #[serde(default, alias = "RpcPass")]
     pub rpc_pass: String,
+    /// Whether CORS response headers are enabled.
     #[serde(default = "RpcServerConfig::default_enable_cors", alias = "EnableCors")]
     pub enable_cors: bool,
+    /// Allowed CORS origin patterns when [`Self::enable_cors`] is `true`.
     #[serde(default, alias = "AllowOrigins")]
     pub allow_origins: Vec<String>,
+    /// HTTP keep-alive timeout in seconds (negative disables keep-alive timeout).
     #[serde(
         default = "RpcServerConfig::default_keep_alive_timeout",
         alias = "KeepAliveTimeout"
     )]
     pub keep_alive_timeout: i32,
+    /// Timeout in seconds for reading HTTP request headers (`0` disables).
     #[serde(
         default = "RpcServerConfig::default_request_headers_timeout",
         alias = "RequestHeadersTimeout"
@@ -107,37 +135,45 @@ pub struct RpcServerConfig {
         alias = "RequestBodyIdleTimeout"
     )]
     pub request_body_idle_timeout: u64,
+    /// Maximum GAS budget for read-only script invocations (in datoshi).
     #[serde(
         default = "RpcServerConfig::default_max_gas_invocation",
         deserialize_with = "deserialize_gas_value",
         alias = "MaxGasInvoke"
     )]
     pub max_gas_invoke: i64,
+    /// Maximum network fee allowed when building or signing wallet transactions (in datoshi).
     #[serde(
         default = "RpcServerConfig::default_max_fee",
         deserialize_with = "deserialize_gas_value",
         alias = "MaxFee"
     )]
     pub max_fee: i64,
+    /// Maximum number of items returned per `traverseiterator` RPC call.
     #[serde(
         default = "RpcServerConfig::default_max_iterator_result_items",
         alias = "MaxIteratorResultItems"
     )]
     pub max_iterator_result_items: usize,
+    /// Maximum VM evaluation stack size allowed for read-only invocations.
     #[serde(
         default = "RpcServerConfig::default_max_stack_size",
         alias = "MaxStackSize"
     )]
     pub max_stack_size: usize,
+    /// RPC method names explicitly disabled on this server instance.
     #[serde(default, alias = "DisabledMethods")]
     pub disabled_methods: Vec<String>,
+    /// Whether stateful RPC invocation sessions and iterator traversal are enabled.
     #[serde(default, alias = "SessionEnabled")]
     pub session_enabled: bool,
+    /// Idle expiration timeout for invocation sessions in seconds.
     #[serde(
         default = "RpcServerConfig::default_session_expiration_seconds",
         alias = "SessionExpirationTime"
     )]
     pub session_expiration_time: u64,
+    /// Number of entries returned per page by `findstorage`.
     #[serde(
         default = "RpcServerConfig::default_find_storage_page_size",
         alias = "FindStoragePageSize"
@@ -324,6 +360,7 @@ impl RpcServerConfig {
         (rate > 0).then(|| (rate, explicit_burst.unwrap_or(default_burst)))
     }
 
+    /// Returns [`Self::request_headers_timeout`] as a [`Duration`].
     #[must_use]
     pub const fn request_headers_timeout_duration(&self) -> Duration {
         Duration::from_secs(self.request_headers_timeout)
@@ -350,6 +387,7 @@ impl RpcServerConfig {
         }
     }
 
+    /// Returns [`Self::keep_alive_timeout`] as a [`Duration`], or `None` when negative.
     #[must_use]
     pub const fn keep_alive_timeout_duration(&self) -> Option<Duration> {
         if self.keep_alive_timeout < 0 {
@@ -487,19 +525,28 @@ impl Default for RpcServerConfig {
 }
 
 impl RpcServerSettings {
+    /// Loads and validates RPC server settings from an optional JSON plugin configuration.
     pub fn load(config: Option<&Value>) -> CoreResult<()> {
         let settings = if let Some(value) = config {
             let plugin_configuration = value.get("PluginConfiguration").unwrap_or(value);
-            let servers_section = plugin_configuration
-                .get("Servers")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let servers: Vec<RpcServerConfig> = serde_json::from_value(servers_section)
-                .unwrap_or_else(|_| vec![RpcServerConfig::default()]);
-            let exception_policy = plugin_configuration
-                .get("UnhandledExceptionPolicy")
-                .and_then(|policy| serde_json::from_value(policy.clone()).ok())
-                .unwrap_or(UnhandledExceptionPolicy::Ignore);
+            let servers: Vec<RpcServerConfig> = match plugin_configuration.get("Servers") {
+                None | Some(Value::Null) => vec![RpcServerConfig::default()],
+                Some(servers_section) => {
+                    serde_json::from_value(servers_section.clone()).map_err(|err| {
+                        neo_smart_contract::error::CoreError::invalid_data(format!(
+                            "Invalid RpcServer Servers configuration: {err}"
+                        ))
+                    })?
+                }
+            };
+            let exception_policy = match plugin_configuration.get("UnhandledExceptionPolicy") {
+                None | Some(Value::Null) => UnhandledExceptionPolicy::Ignore,
+                Some(policy) => serde_json::from_value(policy.clone()).map_err(|err| {
+                    neo_smart_contract::error::CoreError::invalid_data(format!(
+                        "Invalid UnhandledExceptionPolicy in RpcServer configuration: {err}"
+                    ))
+                })?,
+            };
             Self {
                 servers: if servers.is_empty() {
                     vec![RpcServerConfig::default()]
@@ -536,20 +583,24 @@ impl RpcServerSettings {
         Ok(())
     }
 
+    /// Returns a snapshot of the currently loaded global [`RpcServerSettings`].
     pub fn current() -> Self {
         CURRENT_SETTINGS.read().clone()
     }
 
+    /// Returns the configured RPC server entries.
     #[must_use]
     pub fn servers(&self) -> &[RpcServerConfig] {
         &self.servers
     }
 
+    /// Returns the configured unhandled exception policy.
     #[must_use]
     pub const fn exception_policy(&self) -> UnhandledExceptionPolicy {
         self.exception_policy
     }
 
+    /// Returns the server configuration matching `network`, if present.
     #[must_use]
     pub fn server_for_network(&self, network: u32) -> Option<RpcServerConfig> {
         self.servers
@@ -569,171 +620,4 @@ impl Default for RpcServerSettings {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::path::PathBuf;
-
-    #[test]
-    fn rpc_server_config_defaults_disable_cors() {
-        // CORS defaults to closed: open CORS (`*`) combined with wallet RPCs
-        // is an operations footgun. `rpc_server_config_loads_csharp_settings`
-        // covers the explicit `EnableCors: true` from the C# fixture; this
-        // locks the Rust-side default for configs that do not set it.
-        let config = RpcServerConfig::default();
-        assert!(!config.enable_cors);
-        assert!(config.allow_origins.is_empty());
-    }
-
-    #[test]
-    fn rpc_server_config_loads_csharp_settings() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let config_path = manifest_dir.join("../neo_csharp/node/plugins/RpcServer/RpcServer.json");
-        if !config_path.exists() {
-            eprintln!(
-                "SKIP: neo_csharp submodule not initialized (missing {})",
-                config_path.display()
-            );
-            return;
-        }
-        let raw = fs::read_to_string(&config_path).expect("read rpc server config");
-        let json: Value = serde_json::from_str(&raw).expect("parse rpc server config");
-        let servers = json["PluginConfiguration"]["Servers"]
-            .as_array()
-            .expect("servers array");
-        let server = servers.first().expect("server entry");
-
-        let config: RpcServerConfig =
-            serde_json::from_value(server.clone()).expect("deserialize config");
-
-        assert_eq!(config.network, 860_833_102);
-        assert_eq!(config.port, 10332);
-        assert_eq!(config.bind_address, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-        assert_eq!(config.ssl_cert, "");
-        assert_eq!(config.ssl_cert_password, "");
-        assert!(config.trusted_authorities.is_empty());
-        assert_eq!(config.rpc_user, "");
-        assert_eq!(config.rpc_pass, "");
-        // The C# fixture sets EnableCors explicitly to true — the loaded value
-        // must reflect the file, not the (deliberately closed) Rust default.
-        assert!(config.enable_cors);
-        assert!(config.allow_origins.is_empty());
-        assert_eq!(config.keep_alive_timeout, 60);
-        assert_eq!(config.request_headers_timeout, 15);
-        // The C# file has no body deadlines; omitted keys take the defaults.
-        assert_eq!(config.request_body_timeout, 120);
-        assert_eq!(config.request_body_idle_timeout, 30);
-        assert_eq!(config.max_gas_invoke, 2_000_000_000);
-        assert_eq!(config.max_fee, 10_000_000);
-        assert_eq!(config.max_concurrent_connections, 40);
-        assert_eq!(config.max_request_body_size, 5 * 1024 * 1024);
-        assert_eq!(config.max_iterator_result_items, 100);
-        assert_eq!(config.max_stack_size, 65_535);
-        assert_eq!(config.disabled_methods, vec!["openwallet"]);
-        assert!(!config.session_enabled);
-        assert_eq!(config.session_expiration_time, 60);
-        assert_eq!(config.find_storage_page_size, 50);
-    }
-
-    #[test]
-    fn request_body_deadlines_default_to_finite_values() {
-        let config = RpcServerConfig::default();
-        assert_eq!(
-            config.request_body_timeout_duration(),
-            Some(Duration::from_secs(120))
-        );
-        assert_eq!(
-            config.request_body_idle_timeout_duration(),
-            Some(Duration::from_secs(30))
-        );
-
-        // A config file written before these settings existed still loads,
-        // and gets the same deadlines.
-        let config: RpcServerConfig =
-            serde_json::from_value(serde_json::json!({ "Port": 10332 })).expect("deserialize");
-        assert_eq!(config, RpcServerConfig::default());
-    }
-
-    #[test]
-    fn request_body_deadlines_follow_explicit_settings() {
-        let config: RpcServerConfig = serde_json::from_value(serde_json::json!({
-            "RequestBodyTimeout": 45,
-            "RequestBodyIdleTimeout": 5,
-        }))
-        .expect("deserialize config");
-        assert_eq!(
-            config.request_body_timeout_duration(),
-            Some(Duration::from_secs(45))
-        );
-        assert_eq!(
-            config.request_body_idle_timeout_duration(),
-            Some(Duration::from_secs(5))
-        );
-
-        let config: RpcServerConfig = serde_json::from_value(serde_json::json!({
-            "request_body_timeout": 0,
-            "request_body_idle_timeout": 0,
-        }))
-        .expect("deserialize config");
-        assert_eq!(config.request_body_timeout_duration(), None);
-        assert_eq!(config.request_body_idle_timeout_duration(), None);
-    }
-
-    #[test]
-    fn admission_limit_defaults_to_headroom_over_the_method_limiter() {
-        let config = RpcServerConfig::default();
-        assert_eq!(config.admission_requests_per_second, None);
-        assert_eq!(config.admission_burst, None);
-        assert_eq!(config.admission_rate_limit(), Some((400, 800)));
-
-        // `rate_limit_burst: 0` means "use the rate", for both limiters.
-        let config = RpcServerConfig {
-            max_requests_per_second: 10,
-            rate_limit_burst: 0,
-            ..Default::default()
-        };
-        assert_eq!(config.admission_rate_limit(), Some((40, 40)));
-    }
-
-    #[test]
-    fn admission_limit_follows_explicit_settings() {
-        let config: RpcServerConfig = serde_json::from_value(serde_json::json!({
-            "AdmissionRequestsPerSecond": 7,
-            "AdmissionBurst": 9,
-        }))
-        .expect("deserialize config");
-        assert_eq!(config.admission_rate_limit(), Some((7, 9)));
-
-        let config: RpcServerConfig = serde_json::from_value(serde_json::json!({
-            "admission_requests_per_second": 7,
-        }))
-        .expect("deserialize config");
-        assert_eq!(config.admission_rate_limit(), Some((7, 7)));
-    }
-
-    #[test]
-    fn admission_limit_can_be_disabled() {
-        // Explicitly, while the method limiter stays on.
-        let config = RpcServerConfig {
-            admission_requests_per_second: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(config.admission_rate_limit(), None);
-
-        // Implicitly, by disabling rate limiting altogether.
-        let config = RpcServerConfig {
-            max_requests_per_second: 0,
-            ..Default::default()
-        };
-        assert_eq!(config.admission_rate_limit(), None);
-
-        // An explicit budget does not depend on the method limiter.
-        let config = RpcServerConfig {
-            max_requests_per_second: 0,
-            admission_requests_per_second: Some(50),
-            ..Default::default()
-        };
-        assert_eq!(config.admission_rate_limit(), Some((50, 50)));
-    }
-}
+mod tests;

@@ -18,10 +18,9 @@ use neo_json::{JObject, JToken};
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use num_bigint::BigInt;
-use serde::{Deserialize, Serialize};
 
 /// NEP11 balances for an address matching C# `RpcNep11Balances`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep11Balances {
     /// User script hash.
     pub user_script_hash: UInt160,
@@ -54,7 +53,7 @@ impl RpcNep11Balances {
 }
 
 /// Individual NEP11 balance per asset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep11Balance {
     /// Asset hash.
     pub asset_hash: UInt160,
@@ -69,6 +68,7 @@ pub struct RpcNep11Balance {
 }
 
 impl RpcNep11Balance {
+    /// Converts this NEP-11 asset balance to its JSON object representation.
     #[must_use]
     pub fn to_json(&self) -> JObject {
         let mut json = JObject::new();
@@ -89,6 +89,7 @@ impl RpcNep11Balance {
         json
     }
 
+    /// Parses a NEP-11 asset balance from its JSON object representation.
     pub fn from_json(json: &JObject) -> Result<Self, String> {
         let asset_hash_str = required_string(json, "assethash")?;
         let asset_hash = UInt160::parse(&asset_hash_str)
@@ -124,7 +125,7 @@ impl RpcNep11Balance {
 }
 
 /// Balance of a specific NEP11 token id.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcNep11TokenBalance {
     /// Token id bytes.
     pub token_id: Vec<u8>,
@@ -135,6 +136,7 @@ pub struct RpcNep11TokenBalance {
 }
 
 impl RpcNep11TokenBalance {
+    /// Converts this NEP-11 token balance entry to its JSON object representation.
     #[must_use]
     pub fn to_json(&self) -> JObject {
         let mut json = JObject::new();
@@ -152,6 +154,7 @@ impl RpcNep11TokenBalance {
         json
     }
 
+    /// Parses a NEP-11 token balance entry from its JSON object representation.
     pub fn from_json(json: &JObject) -> Result<Self, String> {
         let token_id_str = required_string(json, "tokenid")?;
         let token_id = Hex::try_decode(token_id_str.trim_start_matches("0x"))
@@ -166,6 +169,25 @@ impl RpcNep11TokenBalance {
         })
     }
 }
+
+wire_serde!(
+    RpcNep11Balances,
+    RpcNep11Balances::to_json,
+    RpcNep11Balances::from_json,
+    render ProtocolSettings::default_settings()
+);
+
+wire_serde!(
+    RpcNep11Balance,
+    RpcNep11Balance::to_json,
+    RpcNep11Balance::from_json
+);
+
+wire_serde!(
+    RpcNep11TokenBalance,
+    RpcNep11TokenBalance::to_json,
+    RpcNep11TokenBalance::from_json
+);
 
 #[cfg(test)]
 mod tests {
@@ -284,5 +306,12 @@ mod tests {
         assert_eq!(parsed.balances.len(), 1);
         assert_eq!(parsed.balances[0].tokens.len(), 1);
         assert_eq!(parsed.balances[0].tokens[0].amount, BigInt::from(5));
+
+        let wire = JToken::Object(parsed.to_json(&settings));
+        let via_serde = serde_json::to_value(&parsed).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        assert_eq!(via_serde["balance"][0]["tokens"][0]["tokenid"], "01");
+        let roundtrip: RpcNep11Balances = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(roundtrip.balances[0].tokens[0].amount, BigInt::from(5));
     }
 }

@@ -21,6 +21,7 @@ static PROVIDERS: LazyLock<RwLock<HashMap<String, Arc<dyn StoreProvider>>>> = La
 });
 
 /// Factory for creating stores.
+#[derive(Debug)]
 pub struct StoreFactory;
 
 impl StoreFactory {

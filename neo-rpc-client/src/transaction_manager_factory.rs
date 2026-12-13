@@ -11,10 +11,12 @@
 
 use crate::{RpcClient, RpcError, TransactionManager};
 use neo_protocol::payloads::{Signer, Transaction, TransactionAttribute};
+use neo_vm::VmState;
 use std::sync::Arc;
 
 /// Factory for creating `TransactionManager` instances
 /// Matches C# `TransactionManagerFactory`
+#[derive(Debug)]
 pub struct TransactionManagerFactory {
     /// The RPC client instance
     rpc_client: Arc<RpcClient>,
@@ -40,6 +42,7 @@ impl TransactionManagerFactory {
             .rpc_client
             .invoke_script_with_signers(script, signers)
             .await?;
+        Self::ensure_invoke_succeeded(&invoke_result)?;
 
         self.make_transaction_with_fee(script, invoke_result.system_fee()?, signers, &[])
             .await
@@ -58,9 +61,26 @@ impl TransactionManagerFactory {
             .rpc_client
             .invoke_script_with_signers(script, signers)
             .await?;
+        Self::ensure_invoke_succeeded(&invoke_result)?;
 
         self.make_transaction_with_fee(script, invoke_result.system_fee()?, signers, attributes)
             .await
+    }
+
+    fn ensure_invoke_succeeded(
+        invoke_result: &crate::models::RpcInvokeResult,
+    ) -> Result<(), RpcError> {
+        if invoke_result.state == VmState::FAULT {
+            let reason = invoke_result
+                .exception
+                .as_deref()
+                .filter(|msg| !msg.is_empty())
+                .unwrap_or("VM execution faulted");
+            return Err(RpcError::Other(format!(
+                "Transaction invoke faulted: {reason}"
+            )));
+        }
+        Ok(())
     }
 
     /// Create an unsigned Transaction object with given parameters and system fee
@@ -96,5 +116,50 @@ impl TransactionManagerFactory {
         tx.set_witnesses(Vec::new());
 
         Ok(TransactionManager::new(tx, self.rpc_client.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::{localhost_binding_permitted, mock_invokescript_any, rpc_response};
+    use mockito::Server;
+    use neo_json::{JArray, JObject, JToken};
+    use reqwest::Url;
+
+    #[tokio::test]
+    async fn make_transaction_rejects_fault_invoke_result() {
+        if !localhost_binding_permitted() {
+            return;
+        }
+        let mut server = Server::new_async().await;
+        let mut payload = JObject::new();
+        payload.insert("script".to_string(), JToken::String("AA==".to_string()));
+        payload.insert("state".to_string(), JToken::String("FAULT".to_string()));
+        payload.insert(
+            "gasconsumed".to_string(),
+            JToken::String("100000".to_string()),
+        );
+        payload.insert(
+            "exception".to_string(),
+            JToken::String("ASSERT failed".to_string()),
+        );
+        payload.insert("stack".to_string(), JToken::Array(JArray::new()));
+
+        let body = rpc_response(JToken::Object(payload));
+        mock_invokescript_any(&mut server, &body);
+
+        let url = Url::parse(&server.url()).expect("url");
+        let client = Arc::new(RpcClient::builder(url).build().expect("client"));
+        let factory = TransactionManagerFactory::new(client);
+
+        let err = factory.make_transaction(&[0x40], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("ASSERT failed"));
+
+        let err_attr = factory
+            .make_transaction_with_attributes(&[0x40], &[], &[])
+            .await
+            .unwrap_err();
+        assert!(err_attr.to_string().contains("ASSERT failed"));
     }
 }

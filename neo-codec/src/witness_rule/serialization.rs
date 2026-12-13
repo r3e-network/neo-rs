@@ -1,4 +1,4 @@
-use super::helpers::{ECPOINT_COMPRESSED_SIZE, read_group_bytes};
+use super::helpers::{ECPOINT_COMPRESSED_SIZE, ECPOINT_UNCOMPRESSED_SIZE, read_group_bytes};
 use super::{WitnessCondition, WitnessConditionType, WitnessRule, WitnessRuleAction};
 use crate::serializable::helper::{deserialize_array_with, serialize_array};
 use crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
@@ -69,14 +69,14 @@ fn deserialize_condition_list(
 /// Helper to deserialize and validate group bytes.
 fn deserialize_group_bytes(reader: &mut MemoryReader) -> IoResult<Vec<u8>> {
     let bytes = read_group_bytes(reader)?;
-    if bytes.len() != ECPOINT_COMPRESSED_SIZE {
+    if bytes.len() != ECPOINT_COMPRESSED_SIZE && bytes.len() != ECPOINT_UNCOMPRESSED_SIZE {
         return Err(IoError::invalid_data("Invalid ECPoint length"));
     }
     Ok(bytes)
 }
 
 /// Deserializes a witness condition, enforcing a maximum nesting depth.
-pub fn deserialize_with_depth(
+pub(super) fn deserialize_with_depth(
     reader: &mut MemoryReader,
     max_depth: usize,
 ) -> IoResult<WitnessCondition> {

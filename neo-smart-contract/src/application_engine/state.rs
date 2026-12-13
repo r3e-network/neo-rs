@@ -44,26 +44,114 @@ impl ApplicationEngine {
     }
     /// Stores a typed state value in the engine's state map.
     pub fn set_state<T: Any + Send + Sync>(&mut self, value: T) {
-        self.states.insert(TypeId::of::<T>(), Box::new(value));
+        let mut slot = Some(value);
+        let tid = TypeId::of::<T>();
+        if tid == TypeId::of::<NativeArgNullMask>() {
+            if let Some(v) = (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeArgNullMask>>()
+            {
+                self.native_arg_null_mask = v.take();
+                return;
+            }
+        } else if tid == TypeId::of::<NativeAnyArgs>() {
+            if let Some(v) = (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeAnyArgs>>() {
+                self.native_any_args = v.take();
+                return;
+            }
+        } else if tid == TypeId::of::<NativeStackItemOverride>()
+            && let Some(v) =
+                (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeStackItemOverride>>()
+        {
+            self.native_stack_item_override = v.take();
+            return;
+        }
+        if let Some(value) = slot {
+            self.states.insert(tid, Box::new(value));
+        }
     }
     /// Retrieves a reference to a typed state value.
     pub fn get_state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        let tid = TypeId::of::<T>();
+        if tid == TypeId::of::<NativeArgNullMask>() {
+            return self
+                .native_arg_null_mask
+                .as_ref()
+                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
+        }
+        if tid == TypeId::of::<NativeAnyArgs>() {
+            return self
+                .native_any_args
+                .as_ref()
+                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
+        }
+        if tid == TypeId::of::<NativeStackItemOverride>() {
+            return self
+                .native_stack_item_override
+                .as_ref()
+                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
+        }
         self.states
-            .get(&TypeId::of::<T>())
+            .get(&tid)
             .and_then(|boxed| boxed.downcast_ref::<T>())
     }
     /// Retrieves a mutable reference to a typed state value.
     pub fn get_state_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
+        let tid = TypeId::of::<T>();
+        if tid == TypeId::of::<NativeArgNullMask>() {
+            return self
+                .native_arg_null_mask
+                .as_mut()
+                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
+        }
+        if tid == TypeId::of::<NativeAnyArgs>() {
+            return self
+                .native_any_args
+                .as_mut()
+                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
+        }
+        if tid == TypeId::of::<NativeStackItemOverride>() {
+            return self
+                .native_stack_item_override
+                .as_mut()
+                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
+        }
         self.states
-            .get_mut(&TypeId::of::<T>())
+            .get_mut(&tid)
             .and_then(|boxed| boxed.downcast_mut::<T>())
     }
     /// Removes and returns a typed state value.
     pub fn take_state<T: Any + Send + Sync>(&mut self) -> Option<T> {
+        let tid = TypeId::of::<T>();
+        if tid == TypeId::of::<NativeArgNullMask>() {
+            let mut slot = self.native_arg_null_mask.take();
+            return (&mut slot as &mut dyn Any)
+                .downcast_mut::<Option<T>>()
+                .and_then(Option::take);
+        }
+        if tid == TypeId::of::<NativeAnyArgs>() {
+            let mut slot = self.native_any_args.take();
+            return (&mut slot as &mut dyn Any)
+                .downcast_mut::<Option<T>>()
+                .and_then(Option::take);
+        }
+        if tid == TypeId::of::<NativeStackItemOverride>() {
+            let mut slot = self.native_stack_item_override.take();
+            return (&mut slot as &mut dyn Any)
+                .downcast_mut::<Option<T>>()
+                .and_then(Option::take);
+        }
         self.states
-            .remove(&TypeId::of::<T>())
+            .remove(&tid)
             .and_then(|boxed| boxed.downcast::<T>().ok())
             .map(|boxed| *boxed)
+    }
+    /// Returns the raw `StackItem` forwarded by `System.Contract.CallNative`
+    /// for the `ContractParameterType::Any` argument at `index`, if present.
+    #[inline]
+    pub fn native_any_arg(&self, index: usize) -> Option<&StackItem> {
+        self.native_any_args
+            .as_ref()
+            .and_then(|args| args.0.get(index))
+            .and_then(Option::as_ref)
     }
     /// Native OnPersist and PostPersist do not enter the VM loop. The engine
     /// is constructed in `BREAK`, while C# `ApplicationEngine.Execute` records
@@ -120,17 +208,20 @@ impl ApplicationEngine {
         self.entry_script_hash
     }
     /// Checks if the current execution context has the required call flags.
+    #[inline]
     pub fn has_call_flags(&self, required: CallFlags) -> bool {
-        match self.current_execution_state() {
-            Ok(state_arc) => state_arc.lock().call_flags.contains(required),
-            Err(_) => false,
-        }
+        self.vm_engine.engine().current_context().is_some() && self.call_flags.contains(required)
     }
     /// Returns the call flags of the current execution context.
+    #[inline]
     pub fn get_current_call_flags(&self) -> VmResult<CallFlags> {
-        let state_arc = self.current_execution_state()?;
-        let call_flags = state_arc.lock().call_flags;
-        Ok(call_flags)
+        if self.vm_engine.engine().current_context().is_some() {
+            Ok(self.call_flags)
+        } else {
+            Err(VmError::invalid_operation_simple(
+                "No current execution context",
+            ))
+        }
     }
     /// Returns the execution state of the current context.
     pub fn current_execution_state(&self) -> VmResult<Arc<Mutex<ExecutionContextState>>> {
@@ -159,19 +250,7 @@ impl ApplicationEngine {
         limits.zero_shift_converts_to_integer = gorgon_enabled;
         limits.pre_gorgon_collection_semantics = !gorgon_enabled;
         self.vm_engine.engine_mut().set_limits(limits);
-        // C# `ApplicationEngine.Create`: Huyao runs the default jump table;
-        // earlier heights restore the pre-neo-vm-PR-606 SETITEM and the
-        // pre-PR-575 ROLL behaviours. Like the pricing mode below, the switch
-        // follows the configured Huyao height rather than Policy state.
-        let jump_table = if self
-            .protocol_settings
-            .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index())
-        {
-            JumpTable::default()
-        } else {
-            JumpTable::not_huyao()
-        };
-        self.vm_engine.engine_mut().set_jump_table(jump_table);
+        // JumpTable is already selected in ApplicationEngine::with_state.
         self.select_pricing_mode();
     }
     /// Selects how instruction prices are charged, mirroring the C#
@@ -198,6 +277,10 @@ impl ApplicationEngine {
     /// Returns the block currently being persisted, if any.
     pub fn persisting_block(&self) -> Option<&Block> {
         self.persisting_block.as_deref()
+    }
+    /// Returns a cheap `Arc` clone of the block currently being persisted, if any.
+    pub fn persisting_block_arc(&self) -> Option<Arc<Block>> {
+        self.persisting_block.as_ref().map(Arc::clone)
     }
     /// Returns the block currently being persisted, or an error if none.
     pub fn get_persisting_block(&self) -> Result<Block> {
@@ -238,16 +321,25 @@ impl ApplicationEngine {
     /// `ProtocolSettings` until that hardfork itself is enabled on chain, after
     /// which they come from Policy storage; later hardforks are only ever
     /// activated on chain through `Policy.activateHardfork`.
-    pub fn is_hardfork_enabled_at(&self, hardfork: Hardfork, index: u32) -> bool {
+    /// Returns the effective activation height of `hardfork` at an explicit block `index`.
+    pub fn hardfork_activation_height_at(&self, hardfork: Hardfork, index: u32) -> Option<u32> {
         let from_policy = !hardfork.is_config_managed()
             || (index > 0
                 && self
                     .protocol_settings
                     .is_hardfork_enabled(Hardfork::LAST_CONFIG_MANAGED, index - 1));
         if !from_policy {
-            return self.protocol_settings.is_hardfork_enabled(hardfork, index);
+            return self.protocol_settings.hardforks.get(&hardfork).copied();
         }
         self.policy_hardfork_height(hardfork)
+    }
+    /// Returns the effective activation height of `hardfork` at the current persisting index.
+    pub fn hardfork_activation_height(&self, hardfork: Hardfork) -> Option<u32> {
+        self.hardfork_activation_height_at(hardfork, self.persisting_index())
+    }
+    /// Returns `true` if `hardfork` is active at block `index`.
+    pub fn is_hardfork_enabled_at(&self, hardfork: Hardfork, index: u32) -> bool {
+        self.hardfork_activation_height_at(hardfork, index)
             .is_some_and(|height| index >= height)
     }
     /// Returns the on-chain Policy activation height of a hardfork.
@@ -279,18 +371,18 @@ impl ApplicationEngine {
     }
     /// Returns the total GAS consumed during execution, in datoshi.
     pub fn gas_consumed(&self) -> i64 {
-        self.gas_consumed
-            .saturating_add(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER - 1)
-            .saturating_div(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER)
+        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        (self.gas_consumed.saturating_add(scale - 1) / scale)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
     /// Returns the total fee consumed during execution, in datoshi.
     ///
     /// Matches C# `ApplicationEngine.FeeConsumed`, which divides the femtoGAS
     /// counter by `FeeFactor * OpcodePriceMultiplier` and rounds up.
     pub fn fee_consumed(&self) -> i64 {
-        self.fee_consumed
-            .saturating_add(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER - 1)
-            .saturating_div(FEE_FACTOR * OPCODE_PRICE_MULTIPLIER)
+        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        (self.fee_consumed.saturating_add(scale - 1) / scale)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
     /// Returns the raw execution fee factor (scaled into picoGAS units)
     /// cached from the Policy contract.
@@ -310,6 +402,7 @@ impl ApplicationEngine {
     pub fn result_stack(&self) -> &EvaluationStack {
         self.vm_engine.engine().result_stack()
     }
+    /// Returns a lock guard over the evaluation stack of the current execution context, if any.
     pub fn current_evaluation_stack(&self) -> Option<parking_lot::MutexGuard<'_, EvaluationStack>> {
         self.vm_engine
             .engine()
@@ -318,7 +411,7 @@ impl ApplicationEngine {
     }
     /// Returns the protocol settings used by this engine.
     pub fn protocol_settings(&self) -> &ProtocolSettings {
-        &self.protocol_settings
+        self.protocol_settings.as_ref()
     }
     /// Returns the script container being executed, if any.
     pub fn script_container(&self) -> Option<&Arc<dyn Verifiable>> {

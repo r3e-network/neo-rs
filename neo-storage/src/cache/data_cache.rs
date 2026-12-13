@@ -31,10 +31,10 @@ pub enum DataCacheError {
 pub type DataCacheResult<T = ()> = Result<T, DataCacheError>;
 
 /// Function type for store get operations.
-pub type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
+pub(super) type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
 
 /// Function type for store find operations.
-pub type StoreFindFn =
+pub(super) type StoreFindFn =
     dyn Fn(Option<&StorageKey>, SeekDirection) -> Vec<(StorageKey, StorageItem)> + Send + Sync;
 
 /// In-memory cache for blockchain storage with change tracking.

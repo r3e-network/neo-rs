@@ -4,8 +4,8 @@ use super::{
     Conflicts, NotValidBefore, NotaryAssisted, OracleResponse, OracleResponseCode,
     TransactionAttributeType,
 };
-use neo_cryptography::Base64;
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::Base64;
 use serde::{Deserialize, Serialize};
 
 /// Normative attributes; snapshot verification and fee policy live in the ledger.
@@ -98,7 +98,7 @@ impl TransactionAttribute {
             Self::OracleResponse(attr) => {
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("id".to_string(), serde_json::json!(attr.id));
-                    obj.insert("code".to_string(), serde_json::json!(attr.code));
+                    obj.insert("code".to_string(), serde_json::json!(attr.code.to_string()));
                     obj.insert(
                         "result".to_string(),
                         serde_json::json!(Base64::encode(&attr.result)),
@@ -167,5 +167,18 @@ mod tests {
         }
         assert!(TransactionAttribute::Conflicts(Conflicts::new(UInt256::zero())).allow_multiple());
         assert!(!TransactionAttribute::NotaryAssisted(NotaryAssisted::new(1)).allow_multiple());
+    }
+    #[test]
+    fn oracle_response_json_serializes_code_as_csharp_enum_name() {
+        let attr = TransactionAttribute::OracleResponse(OracleResponse::new(
+            7,
+            OracleResponseCode::NotFound,
+            vec![1, 2, 3],
+        ));
+        let json = attr.to_json();
+        assert_eq!(json["type"], "OracleResponse");
+        assert_eq!(json["id"], 7);
+        assert_eq!(json["code"], "NotFound");
+        assert_eq!(json["result"], Base64::encode([1, 2, 3]));
     }
 }

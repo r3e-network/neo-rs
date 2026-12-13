@@ -1,3 +1,5 @@
+//! Capability-restricted detached transaction prevalidation worker and bounded replay controller.
+
 pub mod containment;
 pub mod controller;
 
@@ -24,9 +26,9 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 use thiserror::Error;
 
+/// Maximum encoded length in bytes for a single probe request or outcome frame.
 pub const MAX_FRAME_BYTES: usize = 512 * 1024;
 const MAX_DETACHED_ENTRIES: usize = 4_096;
 const MAX_DETACHED_BYTES: usize = 384 * 1024;

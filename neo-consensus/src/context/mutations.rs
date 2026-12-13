@@ -57,6 +57,36 @@ impl ConsensusContext {
 
     /// Resets the context for a new view
     pub fn reset_for_new_view(&mut self, new_view: u8, timestamp: u64) {
+        if new_view == 0 {
+            self.last_change_views.clear();
+        } else {
+            self.last_change_views = self
+                .change_views
+                .iter()
+                .filter_map(|(&validator_index, &(entry_new_view, _reason))| {
+                    if entry_new_view < new_view {
+                        return None;
+                    }
+                    let invocation_script = self
+                        .change_view_invocations
+                        .get(&validator_index)
+                        .filter(|inv| !inv.is_empty())
+                        .cloned()?;
+                    Some((
+                        validator_index,
+                        LastChangeViewEntry {
+                            original_view: entry_new_view.saturating_sub(1),
+                            timestamp: self
+                                .last_change_view_timestamps
+                                .get(&validator_index)
+                                .copied()
+                                .unwrap_or(0),
+                            invocation_script,
+                        },
+                    ))
+                })
+                .collect();
+        }
         self.enter_view(new_view, timestamp);
         self.clear_proposal();
         // Keep change_views for recovery
@@ -87,6 +117,7 @@ impl ConsensusContext {
         self.prepare_responses.clear();
         self.prepare_response_hashes.clear();
         self.prepare_request_invocation = None;
+        self.pending_commit_validators.clear();
     }
 
     /// Resets the context for a new block
@@ -97,13 +128,17 @@ impl ConsensusContext {
         // Clear all data
         self.version = 0;
         self.prev_hash = UInt256::zero();
+        self.prev_timestamp = 0;
+        self.next_consensus = None;
         self.clear_proposal();
         self.rejected_tx_validators.clear();
         self.rejected_hash_counts.clear();
         self.commits.clear();
+        self.pending_commit_validators.clear();
         self.commit_view_numbers.clear();
         self.change_views.clear();
         self.change_view_invocations.clear();
+        self.last_change_views.clear();
         self.commit_invocations.clear();
         self.last_change_view_timestamps.clear();
         // Preserve C# LastSeenMessage history across blocks. On first setup,
@@ -154,12 +189,11 @@ impl ConsensusContext {
         signature: Vec<u8>,
     ) -> ConsensusResult<()> {
         self.ensure_validator_index(validator_index)?;
-        if let Some(existing_view) = self.commit_view_numbers.get(&validator_index)
-            && *existing_view == self.view_number
-        {
+        if self.commits.contains_key(&validator_index) {
             return Err(ConsensusError::AlreadyReceived(validator_index));
         }
         self.commits.insert(validator_index, signature);
+        self.pending_commit_validators.remove(&validator_index);
         self.commit_view_numbers
             .insert(validator_index, view_number);
         Ok(())
@@ -219,7 +253,7 @@ impl ConsensusContext {
         let elapsed = current_time.saturating_sub(self.view_start_time);
         let current_timeout = self.get_timeout();
         let extension = self
-            .expected_block_time
+            .effective_block_time()
             .saturating_mul(factor)
             .checked_div(self.m().max(1) as u64)
             .unwrap_or(0);
@@ -372,6 +406,7 @@ impl ConsensusContext {
             change_view_invocations: self.change_view_invocations.clone(),
             change_view_timestamps: self.last_change_view_timestamps.clone(),
             commit_invocations: self.commit_invocations.clone(),
+            last_change_views: self.last_change_views.clone(),
         }
     }
 
@@ -453,12 +488,13 @@ impl ConsensusContext {
             // Leaving view_start_time at 0 will cause the timeout logic to fire
             // instantly on the first on_timer_tick call.
             view_start_time: 0,
-            expected_block_time: 0, // Caller should update
+            expected_block_time: 0, // Caller updates via set_expected_block_time; effective_block_time() defaults to DEFAULT_BLOCK_TIME_MS
             timer_timeout: None,
             proposal_requested: state.prepare_request_received,
             version: 0,
             prev_hash: UInt256::zero(),
             prev_timestamp: 0,
+            next_consensus: None,
             max_transactions_per_block: DEFAULT_MAX_TRANSACTIONS_PER_BLOCK,
             proposed_block_hash: state.proposed_block_hash,
             preparation_hash: state.preparation_hash,
@@ -472,13 +508,15 @@ impl ConsensusContext {
             prepare_responses: state.prepare_responses,
             prepare_response_hashes: state.prepare_response_hashes,
             commits: state.commits,
+            pending_commit_validators: std::collections::HashSet::new(),
             commit_view_numbers: state.commit_view_numbers,
             change_views: state.change_views,
             prepare_request_invocation: state.prepare_request_invocation,
             change_view_invocations: state.change_view_invocations,
+            last_change_views: state.last_change_views,
             commit_invocations: state.commit_invocations,
             last_change_view_timestamps: state.change_view_timestamps,
-            last_seen_messages: HashMap::new(), // Not persisted
+            last_seen_messages: HashMap::new(), // Seeded in ConsensusService::resume
             seen_message_hashes: Self::new_seen_message_cache(), // Not persisted
             rejected_message_hashes: Self::new_rejected_message_cache(), // Not persisted
             recovery_response_hashes: Self::new_seen_message_cache(), // Not persisted

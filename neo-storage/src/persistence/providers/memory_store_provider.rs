@@ -5,6 +5,7 @@ use crate::persistence::{store::Store, store_provider::StoreProvider};
 use std::sync::Arc;
 
 /// A provider for creating MemoryStore instances.
+#[derive(Debug)]
 pub struct MemoryStoreProvider;
 
 impl MemoryStoreProvider {

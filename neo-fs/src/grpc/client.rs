@@ -7,9 +7,9 @@
 //!
 //! `get`/`head`/`search` mirror neo-go's helper (`Get`, the `header`
 //! command, `ObjectSearch`): non-OK status codes surface as errors, search
-//! pages are retried with the helper's backoff policy, and like the Go
-//! reference the response verification header is not checked (the payload
-//! checksum is the integrity gate for GET).
+//! pages are retried with the helper's backoff policy, GET verifies header
+//! content addressing, object ID signatures, and payload SHA-256 checksums,
+//! and `container_get` verifies the container SHA-256 ID.
 
 use super::proto::neo::fs::v2::{container, object, refs, session};
 use crate::address::ObjectAddress;
@@ -17,91 +17,40 @@ use crate::error::NeoFsError;
 use crate::ids::{ContainerId, ObjectId};
 use crate::pool::{DEFAULT_STREAM_TIMEOUT, DEFAULT_TIMEOUT};
 use crate::retry;
-use crate::signer::{NeoFsSigner, SCHEME_ECDSA_RFC6979_SHA256};
-use neo_cryptography::Crypto;
-use neo_cryptography::Hex;
+use crate::signer::{NeoFsSigner, SCHEME_ECDSA_RFC6979_SHA256, UserId};
+use neo_cryptography::ecc::ECPoint;
+use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 use prost::Message;
 use std::time::Duration;
 use tonic::Request;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
-/// Meta-header API version reported to storage nodes: 2.17, the protocol
-/// level of the vendored `neo.fs.v2` protos. Requests below 2.25 use the
-/// three-signature verification matryoshka, and servers attach response
-/// verification headers to `<= 2.17` requests.
-pub const API_VERSION_MAJOR: u32 = 2;
-pub const API_VERSION_MINOR: u32 = 17;
+#[cfg(test)]
+mod tests;
+mod types;
 
-/// Request TTL: maximum number of intermediate nodes in the route (the SDK
-/// default meta header value).
-pub const REQUEST_TTL: u32 = 2;
-
-/// Upper bound of one SearchV2 page (`SearchV2Request.Body.count`).
-pub const SEARCH_PAGE_SIZE_MAX: u32 = 1_000;
-
-/// Status code: request processed successfully.
-pub const STATUS_OK: u32 = 0;
-/// Status code: wrong NeoFS network magic (`CommonFail`, section 1).
-pub const STATUS_WRONG_MAGIC_NUMBER: u32 = 1_025;
-/// Status code: access denied by ACL (object section 2, code 0).
-pub const STATUS_ACCESS_DENIED: u32 = 2_048;
-/// Status code: object not found in container.
-pub const STATUS_OBJECT_NOT_FOUND: u32 = 2_049;
-/// Status code: object marked as deleted.
-pub const STATUS_OBJECT_ALREADY_REMOVED: u32 = 2_052;
-/// Status code: container not found (container section 3, code 0).
-pub const STATUS_CONTAINER_NOT_FOUND: u32 = 3_072;
+pub use types::{
+    API_VERSION_MAJOR, API_VERSION_MINOR, NeoFsContainer, NeoFsObject, REQUEST_TTL,
+    SEARCH_PAGE_SIZE_MAX, STATUS_ACCESS_DENIED, STATUS_CONTAINER_NOT_FOUND,
+    STATUS_OBJECT_ALREADY_REMOVED, STATUS_OBJECT_NOT_FOUND, STATUS_OK, STATUS_WRONG_MAGIC_NUMBER,
+    SearchResultItem,
+};
 
 /// Wire value of `refs.ChecksumType.SHA256`.
 const CHECKSUM_TYPE_SHA256: i32 = 2;
 
+/// Wire value of `refs.SignatureScheme.ECDSA_SHA512`.
+const SCHEME_ECDSA_SHA512: i32 = 0;
+
+/// Uncompressed `(0x04 || r || s)` length of NeoFS `ECDSA_SHA512` signatures.
+const NEOFS_ECDSA_SHA512_SIGNATURE_LEN: usize = 65;
+
+/// Maximum object payload bytes accepted from a single streamed `Get` response.
+const MAX_OBJECT_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Wire value of `object.MatchType.NUM_GE` (numeric 'greater or equal
 /// than').
 const MATCH_TYPE_NUM_GE: i32 = 6;
-
-/// Full GET result: object metadata plus the assembled payload.
-#[derive(Debug, Clone)]
-pub struct NeoFsObject {
-    /// Object ID reported by the server (SDK `object.Object.GetID`).
-    pub object_id: Option<ObjectId>,
-    /// Signature of the object ID (surfaced unchecked, like neo-go).
-    pub signature: Option<refs::Signature>,
-    /// Object header.
-    pub header: Option<object::Header>,
-    /// Payload bytes from all response chunks, in receiving order.
-    pub payload: Vec<u8>,
-}
-
-/// One SearchV2 result row: object ID plus the values of the requested
-/// attributes (SDK `client.SearchResultItem`).
-#[derive(Debug, Clone)]
-pub struct SearchResultItem {
-    /// Matching object ID.
-    pub id: ObjectId,
-    /// Values of the attributes requested in [`NeoFsClient::search`].
-    pub attributes: Vec<String>,
-}
-
-/// CONTAINER GET result: the container definition with its user attributes
-/// (SDK `container.Container`).
-#[derive(Debug, Clone)]
-pub struct NeoFsContainer {
-    /// The requested container ID.
-    pub container_id: ContainerId,
-    /// Full protobuf container (attributes, placement policy, basic ACL).
-    pub container: container::Container,
-}
-
-impl NeoFsContainer {
-    /// The value of a user attribute, if present (SDK `Container.Attribute`).
-    pub fn attribute(&self, key: &str) -> Option<&str> {
-        self.container
-            .attributes
-            .iter()
-            .find(|attribute| attribute.key == key)
-            .map(|attribute| attribute.value.as_str())
-    }
-}
 
 /// Client bound to one NeoFS storage node (SDK `client.Client` over one
 /// endpoint). Clone to share the pooled connection.
@@ -109,6 +58,12 @@ impl NeoFsContainer {
 pub struct NeoFsClient {
     client: object::object_service_client::ObjectServiceClient<Channel>,
     container_client: container::container_service_client::ContainerServiceClient<Channel>,
+}
+
+impl std::fmt::Debug for NeoFsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeoFsClient").finish_non_exhaustive()
+    }
 }
 
 impl NeoFsClient {
@@ -125,7 +80,7 @@ impl NeoFsClient {
             .connect_timeout(dial_timeout);
         if tls {
             builder = builder
-                .tls_config(ClientTlsConfig::new())
+                .tls_config(ClientTlsConfig::new().with_enabled_roots())
                 .map_err(|err| NeoFsError::Client(format!("invalid neofs tls config: {err}")))?;
         }
         let channel = builder
@@ -171,19 +126,58 @@ impl NeoFsClient {
             header: None,
             payload: Vec::new(),
         };
+        let mut expected_payload_len: Option<usize> = None;
         while let Some(response) = stream.message().await.map_err(grpc_error)? {
             check_status(response.meta_header.as_ref())?;
             match response.body.and_then(|body| body.object_part) {
                 Some(object::get_response::body::ObjectPart::Init(init)) => {
-                    result.object_id = init
-                        .object_id
-                        .as_ref()
-                        .map(|id| ObjectId::from_raw(&id.value))
-                        .transpose()?;
+                    if result.header.is_some() {
+                        return Err(NeoFsError::Client(
+                            "duplicate Init frame in neofs GET response".to_string(),
+                        ));
+                    }
+                    let header = init.header.ok_or_else(|| {
+                        NeoFsError::Client("neofs GET Init frame missing header".to_string())
+                    })?;
+                    verify_object_identity_and_signature(
+                        address,
+                        init.object_id.as_ref(),
+                        &header,
+                        init.signature.as_ref(),
+                    )?;
+                    let object_id = address.object;
+                    let declared_len = usize::try_from(header.payload_length).map_err(|_| {
+                        NeoFsError::Client("neofs GET payload length overflows usize".to_string())
+                    })?;
+                    if declared_len > MAX_OBJECT_PAYLOAD_BYTES {
+                        return Err(NeoFsError::Client(format!(
+                            "neofs GET payload length {declared_len} exceeds cap {MAX_OBJECT_PAYLOAD_BYTES}"
+                        )));
+                    }
+                    expected_payload_len = Some(declared_len);
+                    result.object_id = Some(object_id);
                     result.signature = init.signature;
-                    result.header = init.header;
+                    result.header = Some(header);
                 }
                 Some(object::get_response::body::ObjectPart::Chunk(chunk)) => {
+                    let Some(declared_len) = expected_payload_len else {
+                        return Err(NeoFsError::Client(
+                            "neofs GET received Chunk before Init frame".to_string(),
+                        ));
+                    };
+                    let next_len =
+                        result
+                            .payload
+                            .len()
+                            .checked_add(chunk.len())
+                            .ok_or_else(|| {
+                                NeoFsError::Client("neofs GET payload size overflow".to_string())
+                            })?;
+                    if next_len > declared_len || next_len > MAX_OBJECT_PAYLOAD_BYTES {
+                        return Err(NeoFsError::Client(
+                            "neofs GET payload exceeded declared length or cap".to_string(),
+                        ));
+                    }
                     result.payload.extend_from_slice(&chunk);
                 }
                 Some(object::get_response::body::ObjectPart::SplitInfo(info)) => {
@@ -191,6 +185,17 @@ impl NeoFsClient {
                 }
                 None => {}
             }
+        }
+        let Some(declared_len) = expected_payload_len else {
+            return Err(NeoFsError::Client(
+                "neofs GET response missing Init frame".to_string(),
+            ));
+        };
+        if result.payload.len() != declared_len {
+            return Err(NeoFsError::Client(format!(
+                "neofs GET payload length mismatch: received {} bytes, header declared {declared_len}",
+                result.payload.len()
+            )));
         }
         verify_payload_checksum(&result)?;
         Ok(result)
@@ -269,6 +274,7 @@ impl NeoFsClient {
             .ok_or_else(|| {
                 NeoFsError::Client("container get response carries no container".to_string())
             })?;
+        verify_container_id(container, &proto)?;
         Ok(NeoFsContainer {
             container_id: *container,
             container: proto,
@@ -342,7 +348,14 @@ pub async fn get_from_pool(
             let endpoint = pool.current_endpoint().to_string();
             let dial_timeout = pool.config().dial_timeout;
             async move {
-                let mut client = NeoFsClient::connect_with_timeout(&endpoint, dial_timeout).await?;
+                let mut client =
+                    match NeoFsClient::connect_with_timeout(&endpoint, dial_timeout).await {
+                        Ok(client) => client,
+                        Err(err) => {
+                            pool.rotate();
+                            return Err(err);
+                        }
+                    };
                 let result = client.get(signer, address).await;
                 if result.is_err() {
                     pool.rotate();
@@ -475,23 +488,267 @@ fn status_text(code: u32) -> &'static str {
     }
 }
 
+/// Decodes and normalizes a P-256 public key to its 33-byte compressed SEC1 form.
+fn normalize_p256_public_key(key: &[u8]) -> Result<[u8; 33], NeoFsError> {
+    let point = ECPoint::decode_secp256r1(key)
+        .map_err(|err| NeoFsError::Crypto(format!("invalid P-256 public key: {err}")))?;
+    let compressed: [u8; 33] = point
+        .as_bytes()
+        .try_into()
+        .map_err(|_| NeoFsError::Crypto("invalid P-256 compressed key length".to_string()))?;
+    Ok(compressed)
+}
+
+/// Verifies a NeoFS signature over `payload`, returning the normalized 33-byte
+/// compressed signer public key.
+fn verify_neofs_signature(
+    scheme: i32,
+    payload: &[u8],
+    sig: &refs::Signature,
+    label: &str,
+) -> Result<[u8; 33], NeoFsError> {
+    let pubkey = normalize_p256_public_key(&sig.key)?;
+    let valid = match scheme {
+        SCHEME_ECDSA_SHA512 => {
+            if sig.sign.len() != NEOFS_ECDSA_SHA512_SIGNATURE_LEN {
+                return Err(NeoFsError::Crypto(format!(
+                    "invalid {label} SHA-512 signature length: expected {NEOFS_ECDSA_SHA512_SIGNATURE_LEN}, got {}",
+                    sig.sign.len()
+                )));
+            }
+            Secp256r1Crypto::verify_neofs_sha512(payload, &sig.sign, &pubkey).map_err(|err| {
+                NeoFsError::Crypto(format!("invalid {label} SHA-512 signature: {err}"))
+            })?
+        }
+        SCHEME_ECDSA_RFC6979_SHA256 => {
+            let signature: &[u8; 64] = sig.sign.as_slice().try_into().map_err(|_| {
+                NeoFsError::Crypto(format!(
+                    "invalid {label} RFC6979 signature length: expected 64, got {}",
+                    sig.sign.len()
+                ))
+            })?;
+            Secp256r1Crypto::verify(payload, signature, &pubkey).map_err(|err| {
+                NeoFsError::Crypto(format!("invalid {label} RFC6979 signature: {err}"))
+            })?
+        }
+        other => {
+            return Err(NeoFsError::Client(format!(
+                "unsupported {label} signature scheme {other}"
+            )));
+        }
+    };
+    if !valid {
+        return Err(NeoFsError::Client(format!(
+            "neofs GET {label} signature verification failed"
+        )));
+    }
+    Ok(pubkey)
+}
+
+/// Verifies a NeoFS v1 object-put session token delegating signing authority
+/// from `header_owner_id` to `signer_pubkey`.
+fn verify_object_session_token(
+    token: &session::SessionToken,
+    address: &ObjectAddress,
+    creation_epoch: u64,
+    header_owner_id: &UserId,
+    signer_pubkey: &[u8; 33],
+) -> Result<(), NeoFsError> {
+    let body = token.body.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing body".to_string())
+    })?;
+    let sig = token.signature.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing signature".to_string())
+    })?;
+    let body_bytes = body.encode_to_vec();
+    let token_signer_pubkey =
+        verify_neofs_signature(sig.scheme, &body_bytes, sig, "session_token")?;
+
+    let token_owner_raw = body.owner_id.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing owner_id".to_string())
+    })?;
+    let token_owner = UserId::from_raw(&token_owner_raw.value)?;
+    if token_owner != *header_owner_id {
+        return Err(NeoFsError::Client(
+            "neofs GET object session_token owner_id mismatch".to_string(),
+        ));
+    }
+    if UserId::from_public_key(&token_signer_pubkey) != *header_owner_id {
+        return Err(NeoFsError::Client(
+            "neofs GET object session_token signature key does not match owner_id".to_string(),
+        ));
+    }
+    let delegated_key = normalize_p256_public_key(&body.session_key)?;
+    if delegated_key != *signer_pubkey {
+        return Err(NeoFsError::Client(
+            "neofs GET object signer key does not match session_token session_key".to_string(),
+        ));
+    }
+
+    let lifetime = body.lifetime.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing lifetime".to_string())
+    })?;
+    if creation_epoch < lifetime.nbf || creation_epoch > lifetime.exp {
+        return Err(NeoFsError::Client(format!(
+            "neofs GET object creation_epoch {creation_epoch} outside session_token lifetime [{}..={}]",
+            lifetime.nbf, lifetime.exp
+        )));
+    }
+
+    let Some(session::session_token::body::Context::Object(ctx)) = body.context.as_ref() else {
+        return Err(NeoFsError::Client(
+            "neofs GET object session_token must carry object session context".to_string(),
+        ));
+    };
+    if ctx.verb != session::object_session_context::Verb::Put as i32 {
+        return Err(NeoFsError::Client(format!(
+            "neofs GET object session_token verb {} is not Put",
+            ctx.verb
+        )));
+    }
+    let target = ctx.target.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing target".to_string())
+    })?;
+    let target_container_raw = target.container.as_ref().ok_or_else(|| {
+        NeoFsError::Client("neofs GET object session_token missing target container".to_string())
+    })?;
+    let target_container = ContainerId::from_raw(&target_container_raw.value)?;
+    if target_container != address.container {
+        return Err(NeoFsError::Client(
+            "neofs GET object session_token container mismatch".to_string(),
+        ));
+    }
+    if !target.objects.is_empty()
+        && !target
+            .objects
+            .iter()
+            .any(|obj| obj.value == address.object.as_bytes())
+    {
+        return Err(NeoFsError::Client(
+            "neofs GET object_id is not listed in session_token target objects".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies object content addressing (`SHA-256(header) == address.object`),
+/// reported container/object IDs, the cryptographic signature over
+/// `refs.ObjectID`, and owner / session-token authority binding.
+fn verify_object_identity_and_signature(
+    address: &ObjectAddress,
+    object_id: Option<&refs::ObjectId>,
+    header: &object::Header,
+    signature: Option<&refs::Signature>,
+) -> Result<(), NeoFsError> {
+    let reported_id = object_id
+        .ok_or_else(|| NeoFsError::Client("neofs GET Init frame missing object_id".to_string()))
+        .and_then(|id| ObjectId::from_raw(&id.value))?;
+    if reported_id != address.object {
+        return Err(NeoFsError::Client(format!(
+            "neofs GET returned mismatched object_id {reported_id} (expected {})",
+            address.object
+        )));
+    }
+    let container_id = header
+        .container_id
+        .as_ref()
+        .ok_or_else(|| NeoFsError::Client("neofs GET header missing container_id".to_string()))
+        .and_then(|id| ContainerId::from_raw(&id.value))?;
+    if container_id != address.container {
+        return Err(NeoFsError::Client(format!(
+            "neofs GET returned mismatched container_id {container_id} (expected {})",
+            address.container
+        )));
+    }
+    let owner_id = header
+        .owner_id
+        .as_ref()
+        .ok_or_else(|| NeoFsError::Client("neofs GET header missing owner_id".to_string()))
+        .and_then(|id| UserId::from_raw(&id.value))?;
+    let header_hash = Crypto::sha256(&header.encode_to_vec());
+    if header_hash != *address.object.as_bytes() {
+        return Err(NeoFsError::Client(
+            "neofs GET object header SHA-256 mismatch".to_string(),
+        ));
+    }
+    let sig = signature.ok_or_else(|| {
+        NeoFsError::Client("neofs GET Init frame missing object signature".to_string())
+    })?;
+    let signed_id = refs::ObjectId {
+        value: address.object.as_bytes().to_vec(),
+    };
+    let signed_bytes = signed_id.encode_to_vec();
+    let signer_pubkey = verify_neofs_signature(sig.scheme, &signed_bytes, sig, "object")?;
+
+    match (
+        header.session_token.as_ref(),
+        header.session_token_v2.as_ref(),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(NeoFsError::Client(
+                "neofs GET header carries both session_token and session_token_v2".to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(NeoFsError::Client(
+                "neofs GET header uses unsupported session_token_v2".to_string(),
+            ));
+        }
+        (Some(token), None) => {
+            verify_object_session_token(
+                token,
+                address,
+                header.creation_epoch,
+                &owner_id,
+                &signer_pubkey,
+            )?;
+        }
+        (None, None) => {
+            if UserId::from_public_key(&signer_pubkey) != owner_id {
+                return Err(NeoFsError::Client(
+                    "neofs GET object signer key does not match header owner_id".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies container content addressing (`SHA-256(container) == expected`).
+fn verify_container_id(
+    expected: &ContainerId,
+    container: &container::Container,
+) -> Result<(), NeoFsError> {
+    let digest = Crypto::sha256(&container.encode_to_vec());
+    if digest != *expected.as_bytes() {
+        return Err(NeoFsError::Client(
+            "neofs container definition SHA-256 mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies the GET result payload against the header's SHA-256 checksum
 /// (`Header.payload_hash`, checksum type `SHA256`).
 fn verify_payload_checksum(result: &NeoFsObject) -> Result<(), NeoFsError> {
-    let Some(checksum) = result
+    let checksum = result
         .header
         .as_ref()
         .and_then(|header| header.payload_hash.as_ref())
-    else {
-        return Ok(());
-    };
-    if checksum.r#type == CHECKSUM_TYPE_SHA256 {
-        let digest = Crypto::sha256(&result.payload);
-        if checksum.sum.as_slice() != digest.as_slice() {
-            return Err(NeoFsError::Client(
-                "object payload checksum mismatch".to_string(),
-            ));
-        }
+        .ok_or_else(|| {
+            NeoFsError::Client("object header missing payload SHA-256 checksum".to_string())
+        })?;
+    if checksum.r#type != CHECKSUM_TYPE_SHA256 {
+        return Err(NeoFsError::Client(format!(
+            "unsupported object payload checksum type {}",
+            checksum.r#type
+        )));
+    }
+    let digest = Crypto::sha256(&result.payload);
+    if checksum.sum.as_slice() != digest.as_slice() {
+        return Err(NeoFsError::Client(
+            "object payload checksum mismatch".to_string(),
+        ));
     }
     Ok(())
 }
@@ -511,37 +768,4 @@ fn split_object_error(address: &ObjectAddress, info: &object::SplitInfo) -> NeoF
 /// Maps a tonic RPC error to the crate error type.
 fn grpc_error(status: tonic::Status) -> NeoFsError {
     NeoFsError::Client(format!("neofs grpc call failed: {status}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The numeric search predicate targets `MatchType.NUM_GE` (wire 6) so
-    /// servers compare block indexes as integers, not strings.
-    #[test]
-    fn number_ge_filter_uses_the_numeric_match_type() {
-        let filter = number_ge_filter("Block", "1000000");
-        assert_eq!(filter.match_type, MATCH_TYPE_NUM_GE);
-        assert_eq!(filter.key, "Block");
-        assert_eq!(filter.value, "1000000");
-    }
-
-    /// Container attribute lookup drives the fetchers' container magic
-    /// check (SDK `Container.Attribute`).
-    #[test]
-    fn container_attribute_lookup_matches_by_key() {
-        let mut proto = container::Container::default();
-        proto.attributes.push(container::container::Attribute {
-            key: "Magic".to_string(),
-            value: "860833102".to_string(),
-        });
-        let container = NeoFsContainer {
-            container_id: ContainerId::from_base58("C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc")
-                .expect("sdk container vector"),
-            container: proto,
-        };
-        assert_eq!(container.attribute("Magic"), Some("860833102"));
-        assert_eq!(container.attribute("missing"), None);
-    }
 }

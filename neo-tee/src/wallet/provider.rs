@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Provider for TEE-protected wallets
+#[derive(Debug)]
 pub struct TeeWalletProvider {
     enclave: Arc<TeeEnclave>,
 }

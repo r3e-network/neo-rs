@@ -145,8 +145,8 @@ pub(super) fn execute(
                 script[ip + 3],
                 script[ip + 4],
             ]);
-            // NeoVM: negative (high bit set) or oversized lengths are invalid
-            if raw_len > 0x0010_0000 {
+            // NeoVM rejects payloads exceeding MaxItemSize (negative/high-bit lengths also exceed it).
+            if raw_len as usize > crate::MAX_ITEM_SIZE {
                 return Err("PUSHDATA4 length exceeds maximum".to_string());
             }
             let len = raw_len as usize;

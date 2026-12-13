@@ -16,6 +16,7 @@ mod serialization;
 mod strings;
 
 /// The StdLib native contract.
+#[derive(Debug)]
 pub struct StdLib {
     id: i32,
     hash: UInt160,

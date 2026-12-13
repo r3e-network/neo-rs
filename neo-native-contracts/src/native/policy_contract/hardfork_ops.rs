@@ -195,7 +195,16 @@ impl PolicyContract {
             engine.snapshot_cache().as_ref(),
             hardfork,
         ) {
-            Some(height) => Ok(Self::encode_u32(height)),
+            Some(height) => {
+                if height == 0 {
+                    engine.set_state(
+                        neo_smart_contract::application_engine::NativeStackItemOverride(
+                            neo_vm::StackItem::from_int(0),
+                        ),
+                    );
+                }
+                Ok(Self::encode_u32(height))
+            }
             None => Ok(Vec::new()),
         }
     }

@@ -5,10 +5,10 @@ use neo_rpc::server::{RpcException, RpcHandler, RpcMethodDescriptor, RpcServer, 
 use serde_json::Value;
 use std::sync::Arc;
 
-pub struct RpcServerConsensus;
+pub(crate) struct RpcServerConsensus;
 
 impl RpcServerConsensus {
-    pub fn register_handlers() -> Vec<RpcHandler> {
+    pub(crate) fn register_handlers() -> Vec<RpcHandler> {
         vec![Self::handler("startconsensus", Self::start_consensus)]
     }
 

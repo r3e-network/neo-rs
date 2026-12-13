@@ -78,6 +78,10 @@ impl CommittingHandler for StateServiceCommitHandlers {
         StateServiceCommitHandlers::run_during_fast_sync(self)
     }
 
+    fn needs_execution_receipts(&self) -> bool {
+        StateServiceCommitHandlers::needs_execution_receipts(self)
+    }
+
     fn blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,

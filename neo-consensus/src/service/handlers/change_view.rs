@@ -42,7 +42,9 @@ impl ConsensusService {
         // A stale ChangeView doubles as a RecoveryRequest in C#. It must not
         // enter current-view accounting or overwrite monotonic state.
         if new_view <= self.context.view_number {
-            self.maybe_send_recovery_response(payload)?;
+            if !self.is_recovering {
+                self.maybe_send_recovery_response(payload)?;
+            }
             return Ok(());
         }
 
@@ -81,16 +83,24 @@ impl ConsensusService {
 
         self.context
             .add_change_view(payload.validator_index, new_view, reason, timestamp)?;
-        if !payload.witness.is_empty() {
+        if change_view_msg.rejected_hashes.is_empty() && !payload.witness.is_empty() {
             self.context.change_view_invocations.insert(
                 payload.validator_index,
                 invocation_script_from_signature(&payload.witness),
             );
+        } else {
+            self.context
+                .change_view_invocations
+                .remove(&payload.validator_index);
         }
 
-        // Check if we have enough change view requests
-        if self.context.has_enough_change_views(new_view) {
-            self.change_view(new_view)?;
+        // Check if we have enough change view requests for any view up to `new_view`
+        if new_view > self.context.view_number
+            && let Some(target_view) = ((self.context.view_number + 1)..=new_view)
+                .rev()
+                .find(|&v| self.context.has_enough_change_views(v))
+        {
+            self.change_view(target_view)?;
         }
 
         Ok(())
@@ -121,6 +131,14 @@ impl ConsensusService {
                 "Ignoring view change request: local Commit already sent"
             );
             return Ok(());
+        }
+
+        // C# `DBFTPlugin.RequestChangeView`: view 255 cannot advance further,
+        // so reschedule the timer for view 255 and fall back to requesting recovery.
+        if self.context.view_number == u8::MAX {
+            self.context
+                .change_timer_for_view(current_timestamp(), self.context.view_number);
+            return self.request_recovery();
         }
 
         let new_view = crate::context::next_view_number(self.context.view_number)?;
@@ -155,64 +173,75 @@ impl ConsensusService {
         );
 
         // Add our own change view and broadcast it.
-        self.make_and_broadcast_change_view(reason, timestamp)?;
+        self.make_and_broadcast_change_view(new_view, reason, timestamp)?;
 
-        // Check if we already have enough
-        if self.context.has_enough_change_views(new_view) {
-            self.change_view(new_view)?;
+        // Check if we already have enough for any view up to `new_view`
+        if new_view > self.context.view_number
+            && let Some(target_view) = ((self.context.view_number + 1)..=new_view)
+                .rev()
+                .find(|&v| self.context.has_enough_change_views(v))
+        {
+            self.change_view(target_view)?;
         }
 
         Ok(())
     }
 
-    /// Builds, records and broadcasts a `ChangeView` for the current view.
+    /// Builds, records and broadcasts a `ChangeView` advancing to `target_view`.
     ///
     /// Does not run the recovery/timer preconditions; callers that adopt an
     /// already-agreed view use this directly to emit `ChangeAgreement`.
     fn make_and_broadcast_change_view(
         &mut self,
+        target_view: u8,
         reason: ChangeViewReason,
         timestamp: u64,
     ) -> ConsensusResult<()> {
-        let new_view = crate::context::next_view_number(self.context.view_number)?;
+        let original_view = target_view.saturating_sub(1);
+        let my_index = self.my_index()?;
 
-        let mut rejected = self.context.rejected_hashes_above_f();
+        let mut msg = ChangeViewMessage::new(
+            self.context.block_index,
+            original_view,
+            my_index,
+            timestamp,
+            reason,
+        );
         if matches!(
             reason,
             ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
-        ) && let Some(my_index) = self.context.my_index
-        {
-            // C# includes the sender's own rejected hashes even when fewer
-            // than F+1 validators have reported them yet.
-            for (hash, validators) in &self.context.rejected_tx_validators {
-                if validators.contains(&my_index) {
-                    rejected.push(*hash);
-                }
-            }
+        ) {
+            let mut rejected: Vec<neo_primitives::UInt256> = self
+                .context
+                .rejected_tx_validators
+                .iter()
+                .filter_map(|(&hash, validators)| validators.contains(&my_index).then_some(hash))
+                .collect();
+            rejected.sort();
+            msg = msg.with_rejected_hashes(rejected);
         }
-        rejected.sort_unstable();
-        rejected.dedup();
 
-        self.context
-            .add_change_view(self.my_index()?, new_view, reason, timestamp)?;
+        let payload = self.create_payload_for_view(
+            original_view,
+            ConsensusMessageType::ChangeView,
+            msg.serialize(),
+        )?;
+        let cache_invocation = (msg.rejected_hashes.is_empty() && !payload.witness.is_empty())
+            .then(|| invocation_script_from_signature(&payload.witness));
 
-        let msg = ChangeViewMessage::new(
-            self.context.block_index,
-            self.context.view_number,
-            self.my_index()?,
-            timestamp,
-            reason,
-        )
-        .with_rejected_hashes(rejected);
-
-        let payload = self.create_payload(ConsensusMessageType::ChangeView, msg.serialize())?;
-        if !payload.witness.is_empty() {
-            self.context.change_view_invocations.insert(
-                self.my_index()?,
-                invocation_script_from_signature(&payload.witness),
-            );
-        }
         self.broadcast(payload)?;
+        self.context
+            .add_change_view(my_index, target_view, reason, timestamp)?;
+        // RecoveryMessage compact ChangeView entries do not carry rejected_hashes,
+        // so caching a signature over non-empty rejected_hashes would produce an
+        // unverifiable RecoveryMessage entry.
+        if let Some(invocation) = cache_invocation {
+            self.context
+                .change_view_invocations
+                .insert(my_index, invocation);
+        } else {
+            self.context.change_view_invocations.remove(&my_index);
+        }
         Ok(())
     }
 
@@ -290,19 +319,35 @@ impl ConsensusService {
                 .is_none_or(|(stored_view, _)| *stored_view < new_view)
         });
         if needs_agreement {
-            self.make_and_broadcast_change_view(ChangeViewReason::ChangeAgreement, timestamp)?;
+            self.make_and_broadcast_change_view(
+                new_view,
+                ChangeViewReason::ChangeAgreement,
+                timestamp,
+            )?;
         }
 
+        // Preserve current-view pending commits (received before PrepareRequest
+        // in the old view) across view change so they stay counted toward
+        // committed-or-lost checks, block duplicates, and appear in Recovery.
+        for (validator_index, (view_number, signature, invocation)) in self.pending_commits.drain()
+        {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.context.commits.entry(validator_index)
+            {
+                entry.insert(signature);
+                self.context
+                    .commit_view_numbers
+                    .insert(validator_index, view_number);
+                self.context
+                    .commit_invocations
+                    .insert(validator_index, invocation);
+            }
+        }
         self.context.reset_for_new_view(new_view, timestamp);
-        self.pending_commits.clear();
         // Recovery replay uses the C# recovery-primary branch: the new primary
         // gets the full backoff interval instead of the initial proposal delay.
         if self.is_recovering && self.context.is_primary() {
-            let timeout = self
-                .context
-                .expected_block_time
-                .saturating_mul(1u64 << (u32::from(new_view) + 1).min(63));
-            self.context.change_timer(timestamp, timeout);
+            self.context.change_timer_for_view(timestamp, new_view);
         }
 
         self.send_event(ConsensusEvent::ViewChanged {

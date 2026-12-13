@@ -1,3 +1,5 @@
+//! Integration tests for [`PersistenceDataCache`](neo_storage::persistence::PersistenceDataCache) overlay consistency.
+
 use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
 use neo_storage::{StorageItem, StorageKey};

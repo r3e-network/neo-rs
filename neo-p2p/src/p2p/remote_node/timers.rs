@@ -9,6 +9,7 @@ use tracing::trace;
 
 const TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
+const INBOUND_LIVENESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 impl RemoteNode {
     pub(super) fn ensure_timer(&mut self, ctx: &mut neo_actors::ActorContext) {
@@ -42,6 +43,15 @@ impl RemoteNode {
         let removed = self.pending_known_hashes.prune_older_than(cutoff);
         if removed > 0 {
             trace!(target: "neo", removed, "expired pending known hashes removed");
+        }
+
+        if self.handshake_complete && self.last_received.elapsed() >= INBOUND_LIVENESS_TIMEOUT {
+            return self
+                .fail(
+                    ctx,
+                    crate::p2p::error::P2PError::timeout("peer inbound liveness"),
+                )
+                .await;
         }
 
         if self.handshake_complete && self.last_sent.elapsed() >= PING_INTERVAL {

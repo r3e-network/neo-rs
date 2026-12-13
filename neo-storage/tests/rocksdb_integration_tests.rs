@@ -1,3 +1,5 @@
+//! Integration tests for the RocksDB storage backend.
+
 #[cfg(feature = "rocksdb")]
 mod rocksdb_integration_tests {
     use neo_storage::persistence::providers::rocksdb::provider::RocksDBStoreProvider;
@@ -553,6 +555,72 @@ mod rocksdb_integration_tests {
             read.current_entries
                 <= neo_storage::persistence::ReadCacheConfig::default().max_entries,
             "resident entries stay inside the configured budget"
+        );
+    }
+
+    #[test]
+    fn rocksdb_multi_get_and_snapshot_multi_get_resolve_mixed_overlay_states() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("multi_get");
+
+        let provider = RocksDBStoreProvider::new(StorageConfig {
+            path: db_path,
+            ..Default::default()
+        });
+        let store = provider.get_store("").expect("rocksdb store");
+
+        let k1 = StorageKey::new(3, vec![1]);
+        let k2 = StorageKey::new(3, vec![2]);
+        let k3 = StorageKey::new(3, vec![3]);
+        let k4 = StorageKey::new(3, vec![4]);
+
+        let mut writer = StoreCache::new_from_store(Arc::clone(&store), false);
+        writer.add(k1.clone(), StorageItem::from_bytes(vec![10]));
+        writer.add(k2.clone(), StorageItem::from_bytes(vec![20]));
+        writer.add(k3.clone(), StorageItem::from_bytes(vec![30]));
+        writer.commit();
+
+        // Store-level batched read (cold miss + populated cache hit).
+        let store_batch = store.try_multi_get(&[k1.clone(), k4.clone(), k2.clone()]);
+        assert_eq!(
+            store_batch
+                .iter()
+                .map(|v| v.as_ref().map(|i| i.value_bytes().into_owned()))
+                .collect::<Vec<_>>(),
+            vec![Some(vec![10]), None, Some(vec![20])]
+        );
+
+        // Snapshot-level batched read with pending put & pending delete.
+        let mut snap = store.snapshot();
+        {
+            let snap_mut = Arc::get_mut(&mut snap).expect("exclusive snapshot");
+            snap_mut.put(k4.to_array(), vec![40]).unwrap();
+            snap_mut.delete(k2.to_array()).unwrap();
+        }
+        let k1_raw = k1.to_array();
+        let k2_raw = k2.to_array();
+        let k3_raw = k3.to_array();
+        let k4_raw = k4.to_array();
+        let snap_batch = snap.try_multi_get_bytes(&[&k1_raw, &k2_raw, &k3_raw, &k4_raw]);
+        assert_eq!(
+            snap_batch,
+            vec![Some(vec![10]), None, Some(vec![30]), Some(vec![40])]
+        );
+
+        // StoreCache::data_cache().try_multi_get_uncached with uncommitted overlay.
+        let cache = StoreCache::new_from_store(Arc::clone(&store), false);
+        cache
+            .data_cache()
+            .try_add(k4.clone(), StorageItem::from_bytes(vec![44]))
+            .unwrap();
+        cache.data_cache().try_delete(&k1).unwrap();
+        let merged = cache.data_cache().try_multi_get_uncached(&[k1, k2, k3, k4]);
+        assert_eq!(
+            merged
+                .into_iter()
+                .map(|v| v.map(|i| i.to_value()))
+                .collect::<Vec<_>>(),
+            vec![None, Some(vec![20]), Some(vec![30]), Some(vec![44])]
         );
     }
 }

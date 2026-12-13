@@ -30,6 +30,9 @@ pub enum OracleServiceError {
     /// An internal processing step failed.
     #[error("oracle processing error: {0}")]
     Processing(String),
+    /// The filtered oracle response exceeded the consensus `MAX_RESULT_SIZE` limit.
+    #[error("oracle response too large: {0}")]
+    ResponseTooLarge(String),
     /// The request URL was rejected by the SSRF/whitelist policy.
     #[error("URL blocked by security policy")]
     UrlBlocked,

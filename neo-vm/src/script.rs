@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Instruction storage strategy.
 ///
@@ -75,7 +75,7 @@ enum InstructionCache {
 ///
 /// Two scripts are equal when their bytecode is equal (neo-vm v3.11.3 compares
 /// the HASH160 of both; bytes differ from that only on a hash collision).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Script {
     /// Immutable script data shared by clones. The outer `Script` keeps a
     /// distinct identity, but cloning one no longer copies the byte code.
@@ -89,6 +89,25 @@ pub struct Script {
 
     /// Eagerly computed hash code (no lock needed for reads).
     hash_code: u64,
+
+    /// Lazily cached HASH160 of the script bytes (matches C# Neo.VM v3.11.3 `Script.ScriptHash`).
+    script_hash: OnceLock<[u8; 20]>,
+}
+
+impl Clone for Script {
+    fn clone(&self) -> Self {
+        let script_hash = OnceLock::new();
+        if let Some(&hash) = self.script_hash.get() {
+            let _ = script_hash.set(hash);
+        }
+        Self {
+            script: Arc::clone(&self.script),
+            instructions: self.instructions.clone(),
+            strict_mode: self.strict_mode,
+            hash_code: self.hash_code,
+            script_hash,
+        }
+    }
 }
 
 impl PartialEq for Script {
@@ -106,6 +125,7 @@ impl Hash for Script {
 }
 
 /// Iterator over the instructions in a script.
+#[derive(Debug)]
 pub struct InstructionIterator<'a> {
     script: &'a Script,
     position: usize,
@@ -131,6 +151,25 @@ impl Iterator for InstructionIterator<'_> {
 }
 
 impl Script {
+    /// Returns whether strict bytecode boundary mode is enabled for this script.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict_mode
+    }
+
+    /// Returns the eagerly pre-parsed instruction table when available so the
+    /// VM dispatch loop can borrow decoded instructions without cloning `Arc`.
+    #[inline(always)]
+    pub(crate) const fn eager_instruction_table(
+        &self,
+    ) -> Option<&Arc<Vec<Option<Arc<Instruction>>>>> {
+        match &self.instructions {
+            InstructionCache::Eager(table) => Some(table),
+            InstructionCache::Lazy(_) => None,
+        }
+    }
+
     /// Computes the hash code for the given script bytes.
     fn compute_hash(script: &[u8]) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -156,18 +195,23 @@ impl Script {
         let mut s = Self {
             script,
             instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
-            strict_mode: false, // Start with false to allow parsing
+            strict_mode,
             hash_code,
+            script_hash: OnceLock::new(),
         };
 
-        // One parse covers validation for both modes and leaves a lock-free
-        // table. Contract execution uses this constructor, so later instruction
-        // fetches do not hash or take a lock.
-        let table = s.parse_instruction_table()?;
-        s.instructions = InstructionCache::Eager(Arc::new(table));
+        // Pre-parse an instruction table for the lock-free dispatch fast path.
+        // In strict mode invalid opcodes/operands fail script construction; in
+        // non-strict mode (C# `new Script(bytes, strictMode: false)`), trailing
+        // truncated bytes or unaligned jump targets fall back to lazy decoding.
         if strict_mode {
+            s.strict_mode = false;
+            let table = s.parse_instruction_table()?;
+            s.instructions = InstructionCache::Eager(Arc::new(table));
             s.strict_mode = true;
             s.validate_strict()?;
+        } else if let Ok(table) = s.parse_instruction_table() {
+            s.instructions = InstructionCache::Eager(Arc::new(table));
         }
 
         Ok(s)
@@ -189,6 +233,7 @@ impl Script {
             instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
             strict_mode: false,
             hash_code,
+            script_hash: OnceLock::new(),
         }
     }
 
@@ -201,6 +246,7 @@ impl Script {
             instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
             strict_mode: false,
             hash_code,
+            script_hash: OnceLock::new(),
         }
     }
 
@@ -260,6 +306,9 @@ impl Script {
             // Index by byte offset. Arc::clone is an atomic increment.
             InstructionCache::Eager(table) => match table.get(position).and_then(Option::as_ref) {
                 Some(instruction) => Ok(Arc::clone(instruction)),
+                None if !self.strict_mode => {
+                    Ok(Arc::new(Instruction::parse(&self.script, position)?))
+                }
                 None => Err(VmError::invalid_operation_msg(format!(
                     "Position {position} is not an instruction boundary"
                 ))),
@@ -389,6 +438,15 @@ impl Script {
     #[must_use]
     pub fn hash_code(&self) -> u64 {
         self.hash_code
+    }
+
+    /// Returns the cached `HASH160` (`RIPEMD160(SHA256(bytes))`) of the script
+    /// bytecode (matches C# Neo.VM v3.11.3 `Script.ScriptHash`).
+    #[must_use]
+    pub fn script_hash(&self) -> [u8; 20] {
+        *self
+            .script_hash
+            .get_or_init(|| neo_cryptography::Crypto::hash160(&self.script))
     }
 
     /// Calculates the jump target for a jump instruction.
@@ -584,6 +642,25 @@ mod tests {
     }
 
     #[test]
+    fn script_hash_is_cached_hash160() {
+        let empty = Script::new_relaxed(Vec::new());
+        let expected = [
+            0xB4, 0x72, 0xA2, 0x66, 0xD0, 0xBD, 0x89, 0xC1, 0x37, 0x06, 0xA4, 0x13, 0x2C, 0xCF,
+            0xB1, 0x6F, 0x7C, 0x3B, 0x9F, 0xCB,
+        ];
+        assert_eq!(empty.script_hash(), expected);
+        assert_eq!(empty.script_hash(), expected);
+
+        let non_empty = Script::new_relaxed(vec![OpCode::PUSH1.byte(), OpCode::RET.byte()]);
+        let hash = non_empty.script_hash();
+        assert_eq!(
+            hash,
+            neo_cryptography::Crypto::hash160(non_empty.as_bytes())
+        );
+        assert_eq!(non_empty.clone().script_hash(), hash);
+    }
+
+    #[test]
     fn test_script_with_valid_jumps() {
         // Create a valid script with jumps
         let script_bytes = vec![
@@ -608,5 +685,53 @@ mod tests {
         // The instruction at the target should be PUSH2
         let target_instr = script.get_instruction(target).unwrap();
         assert_eq!(target_instr.opcode(), OpCode::PUSH2);
+    }
+
+    #[test]
+    fn non_strict_script_allows_trailing_truncated_bytes_and_unaligned_jump() {
+        use crate::VmState as VMState;
+        use crate::execution_engine::ExecutionEngine;
+
+        // 1. Valid RET followed by truncated PUSHINT16 operand byte (0x01 with no payload)
+        let trailing_bytes = vec![
+            OpCode::PUSH1.byte(),
+            OpCode::RET.byte(),
+            OpCode::PUSHINT16.byte(),
+        ];
+        assert!(Script::new(trailing_bytes.clone(), true).is_err());
+        let non_strict =
+            Script::new(trailing_bytes, false).expect("non-strict loads trailing bytes");
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(non_strict, -1, 0).unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
+        assert_eq!(
+            engine.result_stack().peek(0).unwrap().as_int().unwrap(),
+            1.into()
+        );
+
+        // 2. Unaligned jump into the operand bytes of PUSHDATA1 [PUSH1, RET]
+        // offset 0: JMP +4 -> lands at offset 4, which is inside PUSHDATA1's payload [PUSH2, RET]
+        // offset 2: PUSHDATA1 (0x0C) len=2 payload=[PUSH2, RET]
+        // offset 6: PUSH0 RET
+        let mid_bytes = vec![
+            OpCode::JMP.byte(),
+            0x04,
+            OpCode::PUSHDATA1.byte(),
+            0x02,
+            OpCode::PUSH2.byte(),
+            OpCode::RET.byte(),
+            OpCode::PUSH0.byte(),
+            OpCode::RET.byte(),
+        ];
+        assert!(Script::new(mid_bytes.clone(), true).is_err());
+        let non_strict_mid =
+            Script::new(mid_bytes, false).expect("non-strict loads unaligned jump");
+        let mut engine2 = ExecutionEngine::new(None);
+        engine2.load_script(non_strict_mid, -1, 0).unwrap();
+        assert_eq!(engine2.execute(), VMState::HALT);
+        assert_eq!(
+            engine2.result_stack().peek(0).unwrap().as_int().unwrap(),
+            2.into()
+        );
     }
 }

@@ -13,7 +13,7 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_vm::VmState as VMState;
 use num_bigint::BigInt;
-use num_traits::One;
+use num_traits::{One, Zero};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ const NEP11_TRANSFER_RECEIVED_PREFIX: u8 = 0xfa;
 const NEP11_BALANCE_OF_GAS: i64 = 34_000_000;
 
 /// NEP-11 token tracker.
+#[derive(Debug)]
 pub struct Nep11Tracker {
     base: TrackerBase,
 }
@@ -113,23 +114,45 @@ impl Nep11Tracker {
         token_id: &[u8],
         snapshot: &PersistenceDataCache,
     ) {
-        // Both balances come from a single script, so the transfer costs one
-        // engine setup: the answer for `from` is pushed first and therefore sits
-        // deeper on the result stack.
-        let Some(engine) = self.base.call_contract(
-            snapshot,
-            record.asset,
-            NEP11_BALANCE_OF_GAS,
-            &[
+        let mut calls: Vec<(UInt160, ContractCall<'_>)> = Vec::with_capacity(2);
+        if record.from != UInt160::zero() {
+            calls.push((
+                record.from,
                 ContractCall {
                     method: "balanceOf",
                     args: vec![record.from.to_bytes(), token_id.to_vec()],
                 },
+            ));
+        }
+        if record.to != UInt160::zero() && record.to != record.from {
+            calls.push((
+                record.to,
                 ContractCall {
                     method: "balanceOf",
                     args: vec![record.to.to_bytes(), token_id.to_vec()],
                 },
-            ],
+            ));
+        }
+        if calls.is_empty() {
+            return;
+        }
+
+        let contract_calls: Vec<ContractCall<'_>> = calls
+            .iter()
+            .map(|(_, call)| ContractCall {
+                method: call.method,
+                args: call.args.clone(),
+            })
+            .collect();
+
+        // Both balances come from a single script when two accounts are
+        // affected, so the transfer costs one engine setup: the earlier call's
+        // answer sits deeper on the result stack.
+        let Some(engine) = self.base.call_contract(
+            snapshot,
+            record.asset,
+            NEP11_BALANCE_OF_GAS,
+            &contract_calls,
         ) else {
             TrackerBase::log(
                 self.track_name(),
@@ -139,7 +162,8 @@ impl Nep11Tracker {
             return;
         };
 
-        if engine.state().contains(VMState::FAULT) || engine.result_stack().len() != 2 {
+        let expected = calls.len();
+        if engine.state().contains(VMState::FAULT) || engine.result_stack().len() != expected {
             TrackerBase::log(
                 self.track_name(),
                 "Divisible NEP-11 balanceOf returned unexpected stack size",
@@ -148,26 +172,27 @@ impl Nep11Tracker {
             return;
         }
 
-        let Ok(to_item) = engine.result_stack().peek(0) else {
-            return;
-        };
-        let Ok(from_item) = engine.result_stack().peek(1) else {
-            return;
-        };
-        let Ok(to_balance) = to_item.as_integer() else {
-            return;
-        };
-        let Ok(from_balance) = from_item.as_integer() else {
-            return;
-        };
+        let mut updates = Vec::with_capacity(expected);
+        for (idx, (account, _)) in calls.iter().enumerate() {
+            let stack_depth = expected - 1 - idx;
+            let Ok(item) = engine.result_stack().peek(stack_depth) else {
+                return;
+            };
+            let neo_vm::StackItem::Integer(balance) = item else {
+                return;
+            };
+            updates.push((*account, balance.to_bigint()));
+        }
 
-        let key_to = Nep11BalanceKey::new(record.to, record.asset, token_id.to_vec());
-        let key_from = Nep11BalanceKey::new(record.from, record.asset, token_id.to_vec());
-        let value_to = self.base.token_balance(to_balance);
-        let value_from = self.base.token_balance(from_balance);
-
-        let _ = self.base.put(NEP11_BALANCE_PREFIX, &key_to, &value_to);
-        let _ = self.base.put(NEP11_BALANCE_PREFIX, &key_from, &value_from);
+        for (account, balance) in updates {
+            let key = Nep11BalanceKey::new(account, record.asset, token_id.to_vec());
+            if balance <= BigInt::zero() {
+                let _ = self.base.delete(NEP11_BALANCE_PREFIX, &key);
+            } else {
+                let value = self.base.token_balance(balance);
+                let _ = self.base.put(NEP11_BALANCE_PREFIX, &key, &value);
+            }
+        }
     }
 
     fn save_nft_balance(&mut self, record: &TransferRecord, token_id: &[u8]) {
@@ -222,6 +247,192 @@ impl Tracker for Nep11Tracker {
                     transfer_index,
                 );
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{store_contract_state, test_system};
+    use crate::tokens_tracker::{TokenBalance, find_prefix};
+    use neo_primitives::ContractParameterType;
+    use neo_smart_contract::contract_state::{ContractState, NefFile};
+    use neo_smart_contract::manifest::{
+        ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+    };
+    use neo_storage::persistence::{StoreProvider, providers::MemoryStoreProvider};
+    use neo_vm::{OpCode, ScriptBuilder};
+
+    /// Builds a divisible NEP-11 mock contract whose `balanceOf(owner, tokenId)`
+    /// faults on `UInt160::zero()` and returns `alice_bal` for `alice`,
+    /// `bob_bal` for any other non-zero account.
+    fn build_divisible_nep11_contract(
+        alice: UInt160,
+        alice_bal: i64,
+        bob_bal: i64,
+    ) -> ContractState {
+        let mut script = ScriptBuilder::new();
+        // Stack on entry: [tokenId (depth 1), owner (depth 0)]
+        script.emit_opcode(OpCode::SWAP);
+        script.emit_opcode(OpCode::DROP); // Drop tokenId; stack: [owner]
+        script.emit_opcode(OpCode::DUP);
+        script.emit_push(&UInt160::zero().to_bytes());
+        script.emit_opcode(OpCode::EQUAL);
+        let not_zero_jump = 3i32;
+        script
+            .emit_jump(OpCode::JMPIFNOT, not_zero_jump)
+            .expect("jump");
+        script.emit_opcode(OpCode::ABORT);
+
+        // If owner == alice -> return alice_bal else return bob_bal.
+        script.emit_push(&alice.to_bytes());
+        script.emit_opcode(OpCode::EQUAL);
+        let else_jump = 4i32;
+        script.emit_jump(OpCode::JMPIFNOT, else_jump).expect("jump");
+        script.emit_push_int(alice_bal);
+        script.emit_opcode(OpCode::RET);
+        script.emit_push_int(bob_bal);
+        script.emit_opcode(OpCode::RET);
+
+        let nef = NefFile::new("divisible-nep11".to_string(), script.to_array());
+        let mut manifest = ContractManifest::new("DivisibleNep11".to_string());
+        manifest.supported_standards.push("NEP-11".to_string());
+        let p_owner =
+            ContractParameterDefinition::new("owner".to_string(), ContractParameterType::Hash160)
+                .expect("owner param");
+        let p_token = ContractParameterDefinition::new(
+            "tokenId".to_string(),
+            ContractParameterType::ByteArray,
+        )
+        .expect("token param");
+        let method = ContractMethodDescriptor::new(
+            "balanceOf".to_string(),
+            vec![p_owner, p_token],
+            ContractParameterType::Integer,
+            0,
+            true,
+        )
+        .expect("method");
+        manifest.abi = ContractAbi::new(vec![method], Vec::new());
+        let hash = ContractState::calculate_hash(&UInt160::zero(), nef.checksum, &manifest.name);
+        ContractState::new(1, hash, nef, manifest)
+    }
+
+    fn read_balance(
+        store: &Arc<dyn neo_storage::persistence::Store>,
+        user: UInt160,
+        asset: UInt160,
+        token_id: &[u8],
+    ) -> Option<BigInt> {
+        let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
+        prefix.push(NEP11_BALANCE_PREFIX);
+        prefix.extend_from_slice(&user.to_bytes());
+        find_prefix::<Nep11BalanceKey, TokenBalance>(store.as_ref(), &prefix, 100)
+            .expect("find prefix")
+            .into_iter()
+            .find(|(key, _)| key.asset_script_hash == asset && key.token == token_id)
+            .map(|(_, value)| value.balance)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn divisible_nep11_skips_zero_address_and_deletes_zero_balances() {
+        let system = test_system();
+        let store = MemoryStoreProvider::new()
+            .get_store("nep11")
+            .expect("memory store");
+        let alice = UInt160::from_bytes(&[0x11; 20]).expect("alice");
+        let bob = UInt160::from_bytes(&[0x22; 20]).expect("bob");
+        let token_id = vec![0x01, 0x02];
+
+        // 1. Mint (from == zero) -> only queries bob (must not call balanceOf(zero)).
+        let contract = build_divisible_nep11_contract(alice, 0, 5);
+        let asset = contract.hash;
+        store_contract_state(&mut system.context().store_snapshot_cache(), &contract);
+        let snapshot = system.store_cache().data_cache().clone();
+        let mut tracker = Nep11Tracker::new(Arc::clone(&store), 100, false, Arc::clone(&system));
+        tracker.base_mut().reset_batch();
+        tracker.save_divisible_nft_balance(
+            &TransferRecord {
+                asset,
+                from: UInt160::zero(),
+                to: bob,
+                token_id: Some(token_id.clone()),
+                amount: BigInt::from(5),
+            },
+            &token_id,
+            &snapshot,
+        );
+        tracker.base_mut().commit().expect("commit");
+        assert_eq!(
+            read_balance(&store, UInt160::zero(), asset, &token_id),
+            None
+        );
+        assert_eq!(
+            read_balance(&store, bob, asset, &token_id),
+            Some(BigInt::from(5))
+        );
+
+        // 2. Full transfer alice -> bob where alice now has 0 and bob has 5:
+        //    seed alice with an existing balance first and verify it is deleted.
+        let key_alice = Nep11BalanceKey::new(alice, asset, token_id.clone());
+        let seed_two = tracker.base_mut().token_balance(BigInt::from(2));
+        tracker.base_mut().reset_batch();
+        tracker
+            .base_mut()
+            .put(NEP11_BALANCE_PREFIX, &key_alice, &seed_two)
+            .expect("seed alice");
+        tracker.base_mut().commit().expect("commit seed");
+        assert_eq!(
+            read_balance(&store, alice, asset, &token_id),
+            Some(BigInt::from(2))
+        );
+
+        tracker.base_mut().reset_batch();
+        tracker.save_divisible_nft_balance(
+            &TransferRecord {
+                asset,
+                from: alice,
+                to: bob,
+                token_id: Some(token_id.clone()),
+                amount: BigInt::from(2),
+            },
+            &token_id,
+            &snapshot,
+        );
+        tracker.base_mut().commit().expect("commit transfer");
+        assert_eq!(read_balance(&store, alice, asset, &token_id), None);
+        assert_eq!(
+            read_balance(&store, bob, asset, &token_id),
+            Some(BigInt::from(5))
+        );
+
+        // 3. Burn (to == zero) where alice has 0 -> deletes alice without calling balanceOf(zero).
+        let seed_one = tracker.base_mut().token_balance(BigInt::from(1));
+        tracker.base_mut().reset_batch();
+        tracker
+            .base_mut()
+            .put(NEP11_BALANCE_PREFIX, &key_alice, &seed_one)
+            .expect("re-seed alice");
+        tracker.base_mut().commit().expect("commit re-seed");
+
+        tracker.base_mut().reset_batch();
+        tracker.save_divisible_nft_balance(
+            &TransferRecord {
+                asset,
+                from: alice,
+                to: UInt160::zero(),
+                token_id: Some(token_id.clone()),
+                amount: BigInt::from(1),
+            },
+            &token_id,
+            &snapshot,
+        );
+        tracker.base_mut().commit().expect("commit burn");
+        assert_eq!(read_balance(&store, alice, asset, &token_id), None);
+        assert_eq!(
+            read_balance(&store, UInt160::zero(), asset, &token_id),
+            None
         );
     }
 }

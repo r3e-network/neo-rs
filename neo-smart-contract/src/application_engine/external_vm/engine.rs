@@ -13,11 +13,25 @@ impl ApplicationEngine {
             return None;
         }
         // Diagnostics must not change consensus semantics by forcing the jump-table path.
-        if !self.pending_native_calls.is_empty() {
+        if !self.pending_native_calls.is_empty()
+            || !self.pending_native_completions.is_empty()
+            || self.use_dynamic_pricing
+        {
             return None;
         }
         let engine = self.vm_engine.engine();
         if matches!(engine.state(), VMState::HALT | VMState::FAULT) {
+            return None;
+        }
+        // If any caller frame on the invocation stack has an active TRY block,
+        // keep child frames on the canonical engine so catchable exceptions can
+        // unwind into the caller's handler rather than terminating via
+        // `ExternalVmHost::host_errors_are_fatal() -> true`.
+        if engine
+            .invocation_stack()
+            .iter()
+            .any(|ctx| ctx.try_stack_len() > 0)
+        {
             return None;
         }
         let context = engine.current_context()?;
@@ -28,14 +42,16 @@ impl ApplicationEngine {
         {
             return None;
         }
-        let invocation_stack = engine.invocation_stack();
-        let shares_caller_stack = invocation_stack
-            .len()
-            .checked_sub(2)
-            .and_then(|caller_index| invocation_stack.get(caller_index))
-            .is_some_and(|caller| context.shares_evaluation_stack_with(caller));
         let script = context.script().as_bytes();
         if script_uses_application_engine_host(script) {
+            return None;
+        }
+        // Reject pointers, aliased/cyclic compound identities, or mutable compounds
+        // when the frame performs host calls that could observe or mutate aliases.
+        if super::stack_item_incompatible_with_external_vm(
+            context.evaluation_stack().iter().as_slice(),
+            super::script_has_external_host_call(script),
+        ) {
             return None;
         }
         // The interpreter refuses values nested deeper than its limit, and the
@@ -62,7 +78,7 @@ impl ApplicationEngine {
             script: script.to_vec(),
             initial_stack,
             initial_ip: context.instruction_pointer(),
-            result_stack_limit: external_result_stack_limit(context.rvcount(), shares_caller_stack),
+            result_stack_limit: None,
             max_instructions: engine.limits().max_instructions,
             instructions_executed: engine.instructions_executed,
         })
@@ -103,6 +119,8 @@ impl ApplicationEngine {
         message: String,
         instructions_executed: u64,
     ) -> VMState {
+        // C# `ApplicationEngine.OnFault` clears all accumulated notifications.
+        self.notifications.clear();
         if instructions_executed > 0 {
             self.vm_engine.engine_mut().instructions_executed = instructions_executed;
         }

@@ -9,21 +9,30 @@ use crate::stall::{ConsensusObservation, DetectionResult, StallDetector};
 
 const SYSTEM_INSTRUCTION: &str = r"Return one bare JSON object only. Use diagnosis schema_version=1 and evidence_schema_version=1. Cite only supplied evidence IDs. observed_height must equal the supplied current height. Allowed actions are: observe_only, alert_operator, capture_consensus_snapshot, request_validator_review, enter_safe_maintenance. Do not invent actions, evidence, commands, URLs, files, wallets, signers, or tools. The response is advisory and cannot execute actions.";
 
+/// Combined deterministic detection result and optional advisory model diagnosis.
 #[derive(Debug)]
 pub struct DiagnosticReport {
+    /// Deterministic stall classification produced by [`StallDetector`].
     pub detection: DetectionResult,
+    /// Validated advisory diagnosis returned by the model, if any.
     pub diagnosis: Option<Diagnosis>,
+    /// Failure encountered while invoking or validating the model, if any.
     pub model_failure: Option<ModelFailure>,
 }
 
+/// Advisory model failure recorded without blocking deterministic detection.
 #[derive(Debug, Error)]
 pub enum ModelFailure {
+    /// Model provider call failed or hit a runtime limit.
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    /// Model output violated schema, evidence, or action policy validation.
     #[error(transparent)]
     Rejected(#[from] DiagnosisError),
 }
 
+/// Coordinator pairing deterministic stall detection with an advisory model provider.
+#[derive(Debug)]
 pub struct DiagnosticAgent<P, A> {
     detector: StallDetector,
     provider: P,
@@ -33,6 +42,7 @@ pub struct DiagnosticAgent<P, A> {
 }
 
 impl<P: ModelProvider, A: AuditLog> DiagnosticAgent<P, A> {
+    /// Creates a diagnostic agent with fixed detection, provider, audit log, and validator.
     #[must_use]
     pub const fn new(
         detector: StallDetector,
@@ -271,15 +281,25 @@ fn provider_error_code(error: &ProviderError) -> &'static str {
     }
 }
 
+/// Errors returned by [`DiagnosticAgent`] analysis methods.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
+    /// Supplied evidence bundle failed validation or hashing.
     #[error(transparent)]
     Evidence(#[from] EvidenceError),
+    /// Appending an audit event failed.
     #[error(transparent)]
     Audit(#[from] AuditError),
+    /// Evidence bundle tip height did not match the consensus observation height.
     #[error("evidence tip height {evidence} does not match observation height {observation}")]
-    EvidenceHeightMismatch { evidence: u32, observation: u32 },
+    EvidenceHeightMismatch {
+        /// Tip height reported in the evidence bundle.
+        evidence: u32,
+        /// Local height reported in the consensus observation.
+        observation: u32,
+    },
+    /// Serializing the redacted model request envelope failed.
     #[error("failed to serialize redacted model input")]
     Serialization,
 }

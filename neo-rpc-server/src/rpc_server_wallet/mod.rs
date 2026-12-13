@@ -49,12 +49,15 @@ use crate::rpc_helpers::{
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer, RpcSignerRuntime};
 
+mod context_signing;
 mod management;
 mod prepared;
 mod query;
 mod signing;
 mod transfer;
 
+/// RPC handler provider for protected wallet management and transaction signing methods.
+#[derive(Debug)]
 pub struct RpcServerWallet;
 
 const INVALID_OPERATION_HRESULT: i32 = -2146233079;
@@ -64,12 +67,14 @@ impl RpcServerWallet {
     /// Registers all wallet RPC handlers.
     ///
     /// # Security
-    /// Wallet methods are protected: the dispatcher invokes them only for a
-    /// request that authenticated against configured `RpcUser`/`RpcPass`
-    /// credentials, and refuses them when none are configured. This is stricter
-    /// than C#, which leaves them open on a server without credentials.
+    /// Wallet management and signing methods are protected: the dispatcher
+    /// invokes them only for a request that authenticated against configured
+    /// `RpcUser`/`RpcPass` credentials, and refuses them when none are
+    /// configured. This is stricter than C#, which leaves them open on a
+    /// server without credentials. `calculatenetworkfee` is public (stateless
+    /// fee estimation matching C# `RpcServer.Wallet.cs`).
     pub fn register_handlers() -> Vec<RpcHandler> {
-        super::rpc_handlers![
+        let mut handlers = super::rpc_handlers![
             // Wallet methods are protected; see `routes::handlers::process_request`.
             protected;
             "closewallet" => Self::close_wallet,
@@ -80,12 +85,23 @@ impl RpcServerWallet {
             "importprivkey" => Self::import_priv_key,
             "listaddress" => Self::list_address,
             "openwallet" => Self::open_wallet,
+        ];
+        handlers.extend(super::rpc_handlers![
             "calculatenetworkfee" => Self::calculate_network_fee,
+        ]);
+        handlers.extend(super::rpc_handlers![
+            protected;
             "sendfrom" => Self::send_from,
             "sendtoaddress" => Self::send_to_address,
             "sendmany" => Self::send_many,
             "canceltransaction" => Self::cancel_transaction,
-        ]
+            "sign" => Self::sign,
+            "signmsg" => Self::sign_msg,
+        ]);
+        handlers.extend(super::rpc_handlers![
+            "verifymsg" => Self::verify_msg,
+        ]);
+        handlers
     }
 
     fn parse_script_hash(server: &RpcServer, value: &str) -> Result<UInt160, RpcException> {

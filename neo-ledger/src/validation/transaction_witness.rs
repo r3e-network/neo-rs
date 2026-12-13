@@ -19,16 +19,40 @@ use std::sync::Arc;
 /// derived by the state-dependent caller from the captured contract shape via
 /// `Helper::signature_contract_cost` / `Helper::multi_signature_contract_cost`,
 /// which need the protocol settings and the verification index.
+#[derive(Debug)]
 pub enum StandardWitnessVerification {
+    /// Witness does not match a standard signature or multi-signature template and requires VM execution.
     NonStandard,
+    /// Witness verified via the single-signature fast path.
     Signature,
+    /// Witness verified via the multi-signature fast path with parsed `(m, n)` parameters.
     MultiSignature(MultiSigContractParameters),
 }
 
+/// Fast-path verification for standard single-signature and multi-signature transaction witnesses.
 pub fn verify_standard_witness(
     hash: &UInt160,
     witness: &Witness,
     sign_data: &[u8],
+) -> Result<StandardWitnessVerification, VerifyResult> {
+    evaluate_standard_witness(hash, witness, Some(sign_data))
+}
+
+/// Classifies a witness as single-signature, multi-signature, or non-standard without
+/// re-running ECDSA signature verification (for transactions whose signatures already passed
+/// state-independent verification). Still enforces `witness.script_hash() == *hash` and
+/// quick invocation script layout.
+pub fn classify_standard_witness(
+    hash: &UInt160,
+    witness: &Witness,
+) -> Result<StandardWitnessVerification, VerifyResult> {
+    evaluate_standard_witness(hash, witness, None)
+}
+
+fn evaluate_standard_witness(
+    hash: &UInt160,
+    witness: &Witness,
+    sign_data: Option<&[u8]>,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
     if let Some(public_key) = parse_single_signature_contract(witness.verification_script()) {
         if witness.script_hash() != *hash {
@@ -38,12 +62,14 @@ pub fn verify_standard_witness(
             // R04: a standard contract with a non-quick-format invocation must use the VM path.
             return Ok(StandardWitnessVerification::NonStandard);
         };
-        let mut signature_bytes = [0u8; 64];
-        signature_bytes.copy_from_slice(signature);
-        let verified = Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key)
-            .map_err(|_| VerifyResult::Invalid)?;
-        if !verified {
-            return Err(VerifyResult::InvalidSignature);
+        if let Some(sign_data) = sign_data {
+            let mut signature_bytes = [0u8; 64];
+            signature_bytes.copy_from_slice(signature);
+            let verified = Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key)
+                .map_err(|_| VerifyResult::Invalid)?;
+            if !verified {
+                return Err(VerifyResult::InvalidSignature);
+            }
         }
         return Ok(StandardWitnessVerification::Signature);
     }
@@ -64,34 +90,43 @@ pub fn verify_standard_witness(
     if public_keys.is_empty() || signatures.len() != m {
         return Err(VerifyResult::Invalid);
     }
-    let total_keys = public_keys.len();
-    // Every ordered slot is checked against the same signing bytes.
-    let mut sig_index = 0usize;
-    let mut key_index = 0usize;
-    while sig_index < m && key_index < total_keys {
-        let signature = &signatures[sig_index];
-        if signature.len() != 64 {
-            return Err(VerifyResult::Invalid);
+    if let Some(sign_data) = sign_data {
+        let total_keys = public_keys.len();
+        // Every ordered slot is checked against the same signing bytes.
+        let mut sig_index = 0usize;
+        let mut key_index = 0usize;
+        while sig_index < m && key_index < total_keys {
+            let signature = &signatures[sig_index];
+            if signature.len() != 64 {
+                return Err(VerifyResult::Invalid);
+            }
+            let mut signature_bytes = [0u8; 64];
+            signature_bytes.copy_from_slice(signature);
+            let verified =
+                Secp256r1Crypto::verify(sign_data, &signature_bytes, &public_keys[key_index])
+                    .map_err(|_| VerifyResult::Invalid)?;
+            if verified {
+                sig_index += 1;
+            }
+            key_index += 1;
+            if m.saturating_sub(sig_index) > total_keys.saturating_sub(key_index) {
+                return Err(VerifyResult::InvalidSignature);
+            }
         }
-        let mut signature_bytes = [0u8; 64];
-        signature_bytes.copy_from_slice(signature);
-        let verified =
-            Secp256r1Crypto::verify(sign_data, &signature_bytes, &public_keys[key_index])
-                .map_err(|_| VerifyResult::Invalid)?;
-        if verified {
-            sig_index += 1;
-        }
-        key_index += 1;
-        if m.saturating_sub(sig_index) > total_keys.saturating_sub(key_index) {
+        if sig_index != m {
             return Err(VerifyResult::InvalidSignature);
         }
-    }
-    if sig_index != m {
-        return Err(VerifyResult::InvalidSignature);
+    } else {
+        for signature in &signatures {
+            if signature.len() != 64 {
+                return Err(VerifyResult::Invalid);
+            }
+        }
     }
     Ok(StandardWitnessVerification::MultiSignature(parameters))
 }
 
+/// Verifies a non-standard transaction witness using the VM and records consumed GAS in `fee`.
 pub fn verify_transaction_witness(
     transaction: &Transaction,
     settings: &ProtocolSettings,
@@ -170,6 +205,7 @@ pub fn verify_transaction_witness(
     }
 }
 
+/// Extracts the 33-byte compressed public key from a standard single-signature verification script.
 pub fn parse_single_signature_contract(script: &[u8]) -> Option<&[u8]> {
     if !Helper::is_signature_contract(script) {
         return None;

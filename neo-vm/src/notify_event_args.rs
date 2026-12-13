@@ -74,12 +74,16 @@ impl Interoperable for NotifyEventArgs {
     }
 
     fn to_stack_item(&self) -> Result<StackItem, crate::VmError> {
-        // Returns an array with [ScriptHash, EventName, State]
-        let state: Vec<StackItem> = self.state.clone();
+        // Returns an array with [ScriptHash, EventName, State].
+        // C# SendNotification marks State read-only via DeepCopy(asImmutable: true).
+        let state_array = StackItem::from_array(self.state.clone());
+        if let StackItem::Array(arr) = &state_array {
+            arr.set_read_only(true);
+        }
         Ok(StackItem::from_array(vec![
             StackItem::from_byte_string(self.script_hash.to_bytes()),
             StackItem::from_byte_string(self.event_name.clone().into_bytes()),
-            StackItem::from_array(state),
+            state_array,
         ]))
     }
 

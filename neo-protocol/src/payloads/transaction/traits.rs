@@ -70,7 +70,6 @@ impl WitnessData for Transaction {
     fn witnesses(&self) -> Vec<&Witness> {
         self.witnesses.iter().collect()
     }
-    // Preserve historical mutable access without strengthening invalidation.
     fn witnesses_mut(&mut self) -> Vec<&mut Witness> {
         self.witnesses.iter_mut().collect()
     }

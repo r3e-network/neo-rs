@@ -24,8 +24,7 @@ impl StdLib {
         let string_data = self.validate_string_arg(args, "base64UrlDecode")?;
         let decoded = Base64::url_decode_no_pad_lenient(&string_data)
             .map_err(|_| Error::native_contract("Invalid base64url data"))?;
-        let decoded_string = String::from_utf8(decoded)
-            .map_err(|_| Error::native_contract("Invalid UTF-8 string"))?;
+        let decoded_string = String::from_utf8_lossy(&decoded).into_owned();
         Ok(decoded_string.into_bytes())
     }
 

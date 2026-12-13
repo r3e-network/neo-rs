@@ -1,3 +1,5 @@
+//! Build script generating NeoFS gRPC bindings when the `grpc` feature is enabled.
+
 use std::env;
 use std::path::PathBuf;
 

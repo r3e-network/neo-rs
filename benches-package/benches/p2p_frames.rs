@@ -3,7 +3,7 @@
 //! This measures `NetworkMessage::to_bytes` (including optional LZ4
 //! compression) and `NetworkMessage::from_bytes` for a 500-transaction block.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_codec::{MemoryReader, Serializable};
 use neo_primitives::UInt160;
 use neo_primitives::WitnessScope;
@@ -60,5 +60,8 @@ fn bench_p2p_block_frames(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_p2p_block_frames);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_p2p_block_frames(&mut criterion);
+    criterion.final_summary();
+}

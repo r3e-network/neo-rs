@@ -195,6 +195,9 @@ impl ReferenceCounter {
     /// stack referenced in turn.
     fn add_sub_items(&self, sub_items: SubItems) {
         self.increase(sub_items.primitives);
+        if sub_items.compounds.is_empty() {
+            return;
+        }
         let mut pending = vec![sub_items.compounds.into_iter()];
         while let Some(siblings) = pending.last_mut() {
             let Some(item) = siblings.next() else {
@@ -230,6 +233,9 @@ impl ReferenceCounter {
     /// removed the same way.
     pub(crate) fn remove_sub_items(&self, sub_items: SubItems) {
         self.decrease(sub_items.primitives);
+        if sub_items.compounds.is_empty() {
+            return;
+        }
         let mut pending = vec![sub_items.compounds.into_iter()];
         while let Some(siblings) = pending.last_mut() {
             let Some(item) = siblings.next() else {

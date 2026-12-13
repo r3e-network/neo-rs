@@ -35,7 +35,7 @@
 use anyhow::{Context, Result};
 use neo_primitives::durable_fs::{JsonlJournal, OpenError, TailRepair};
 use neo_wallets::signing::{
-    RemoteSignRejection, RemoteSignRequest, RemoteSignResponse, SignPayload, SignPurpose,
+    KeyRef, RemoteSignRejection, RemoteSignRequest, RemoteSignResponse, SignPayload, SignPurpose,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -118,22 +118,42 @@ impl ConsensusSlot {
     }
 }
 
-/// Extracts the phase from a `neo-consensus/<version>/<phase>` encoding.
+const CONSENSUS_ALLOWED_PHASES: &[&str] = &[
+    "prepare_request",
+    "prepare_response",
+    "commit",
+    "change_view",
+    "recovery_request",
+    "recovery_message",
+];
+
+/// Extracts the phase from an exact `neo-consensus/v1/<phase>` encoding.
 fn consensus_phase(encoding: &str) -> Option<String> {
-    let rest = encoding.strip_prefix(CONSENSUS_ENCODING_PREFIX)?;
-    let rest = rest.strip_prefix('/')?;
-    let phase = rest.rsplit('/').next()?.trim();
-    if phase.is_empty() {
-        None
-    } else {
-        Some(phase.to_ascii_lowercase())
+    let mut parts = encoding.split('/');
+    let prefix = parts.next()?;
+    let version = parts.next()?;
+    let phase = parts.next()?;
+    if parts.next().is_some()
+        || prefix != CONSENSUS_ENCODING_PREFIX
+        || version != "v1"
+        || phase.trim() != phase
+    {
+        return None;
     }
+    let normalized = phase.to_ascii_lowercase();
+    CONSENSUS_ALLOWED_PHASES
+        .contains(&normalized.as_str())
+        .then_some(normalized)
 }
 
 /// Durable state of one dispatched signing request.
+#[derive(Debug)]
 pub enum JournalState {
     /// Recorded but not yet signed (deferred dispatch or a crash mid-signing).
-    InFlight { request: RemoteSignRequest },
+    InFlight {
+        /// Original signing request awaiting completion.
+        request: RemoteSignRequest,
+    },
     /// Durably completed; replayed verbatim on re-dispatch and query.
     Succeeded(RemoteSignResponse),
     /// Durably and permanently rejected; replayed verbatim.
@@ -141,10 +161,17 @@ pub enum JournalState {
 }
 
 /// One journaled request.
+#[derive(Debug)]
 pub struct JournalEntry {
     /// Digest binding the request content; re-use with another digest is an
     /// idempotency conflict.
     pub request_digest: [u8; 32],
+    /// Authenticated caller common name that initiated the request.
+    pub client_common_name: Option<String>,
+    /// Signing key reference bound to this operation.
+    pub key_ref: Option<KeyRef>,
+    /// Signing purpose bound to this operation.
+    pub purpose: Option<SignPurpose>,
     /// Durable state of the operation.
     pub state: JournalState,
 }
@@ -159,6 +186,12 @@ enum JournalRecord {
         request: RemoteSignRequest,
         #[serde(default)]
         slot: Option<ConsensusSlot>,
+        #[serde(default)]
+        client_common_name: Option<String>,
+        #[serde(default)]
+        key_ref: Option<KeyRef>,
+        #[serde(default)]
+        purpose: Option<SignPurpose>,
     },
     Succeeded {
         request_id: String,
@@ -166,6 +199,12 @@ enum JournalRecord {
         response: RemoteSignResponse,
         #[serde(default)]
         slot: Option<ConsensusSlot>,
+        #[serde(default)]
+        client_common_name: Option<String>,
+        #[serde(default)]
+        key_ref: Option<KeyRef>,
+        #[serde(default)]
+        purpose: Option<SignPurpose>,
     },
     Failed {
         request_id: String,
@@ -173,10 +212,17 @@ enum JournalRecord {
         rejection: RemoteSignRejection,
         #[serde(default)]
         slot: Option<ConsensusSlot>,
+        #[serde(default)]
+        client_common_name: Option<String>,
+        #[serde(default)]
+        key_ref: Option<KeyRef>,
+        #[serde(default)]
+        purpose: Option<SignPurpose>,
     },
 }
 
 /// Append-only, restart-surviving operation journal.
+#[derive(Debug)]
 pub struct Journal {
     journal: JsonlJournal,
     entries: BTreeMap<String, JournalEntry>,
@@ -198,7 +244,7 @@ impl Journal {
         let mut slots = BTreeMap::new();
         let journal = JsonlJournal::open(&path, |record: JournalRecord| {
             apply_record(&mut entries, &mut slots, record);
-            Ok::<(), !>(())
+            Ok::<(), std::convert::Infallible>(())
         })
         .map_err(|error| match error {
             OpenError::Io(error) => anyhow::Error::new(error)
@@ -270,12 +316,16 @@ impl Journal {
         &mut self,
         request: &RemoteSignRequest,
         slot: Option<&ConsensusSlot>,
+        client_common_name: Option<&str>,
     ) -> Result<()> {
         self.append(JournalRecord::InFlight {
             request_id: request.request_id.clone(),
             request_digest: request.request_digest,
             request: request.clone(),
             slot: slot.cloned(),
+            client_common_name: client_common_name.map(str::to_string),
+            key_ref: Some(request.key_ref.clone()),
+            purpose: Some(request.purpose.clone()),
         })
     }
 
@@ -285,12 +335,16 @@ impl Journal {
         request: &RemoteSignRequest,
         response: &RemoteSignResponse,
         slot: Option<&ConsensusSlot>,
+        client_common_name: Option<&str>,
     ) -> Result<()> {
         self.append(JournalRecord::Succeeded {
             request_id: request.request_id.clone(),
             request_digest: request.request_digest,
             response: response.clone(),
             slot: slot.cloned(),
+            client_common_name: client_common_name.map(str::to_string),
+            key_ref: Some(request.key_ref.clone()),
+            purpose: Some(request.purpose.clone()),
         })
     }
 
@@ -300,12 +354,16 @@ impl Journal {
         request: &RemoteSignRequest,
         rejection: &RemoteSignRejection,
         slot: Option<&ConsensusSlot>,
+        client_common_name: Option<&str>,
     ) -> Result<()> {
         self.append(JournalRecord::Failed {
             request_id: request.request_id.clone(),
             request_digest: request.request_digest,
             rejection: rejection.clone(),
             slot: slot.cloned(),
+            client_common_name: client_common_name.map(str::to_string),
+            key_ref: Some(request.key_ref.clone()),
+            purpose: Some(request.purpose.clone()),
         })
     }
 
@@ -338,6 +396,9 @@ fn apply_record(
             request_digest,
             request,
             slot,
+            client_common_name,
+            key_ref,
+            purpose,
         } => {
             reserve(slots, slot, &request_id);
             // A completed entry is never downgraded by a late in-flight record.
@@ -350,6 +411,9 @@ fn apply_record(
                     request_id,
                     JournalEntry {
                         request_digest,
+                        client_common_name,
+                        key_ref: key_ref.or_else(|| Some(request.key_ref.clone())),
+                        purpose: purpose.or_else(|| Some(request.purpose.clone())),
                         state: JournalState::InFlight { request },
                     },
                 );
@@ -360,12 +424,25 @@ fn apply_record(
             request_digest,
             response,
             slot,
+            client_common_name,
+            key_ref,
+            purpose,
         } => {
             reserve(slots, slot, &request_id);
+            let existing = entries.get(&request_id);
+            let client_common_name =
+                client_common_name.or_else(|| existing.and_then(|e| e.client_common_name.clone()));
+            let key_ref = key_ref
+                .or_else(|| Some(response.key_ref.clone()))
+                .or_else(|| existing.and_then(|e| e.key_ref.clone()));
+            let purpose = purpose.or_else(|| existing.and_then(|e| e.purpose.clone()));
             entries.insert(
                 request_id,
                 JournalEntry {
                     request_digest,
+                    client_common_name,
+                    key_ref,
+                    purpose,
                     state: JournalState::Succeeded(response),
                 },
             );
@@ -375,12 +452,25 @@ fn apply_record(
             request_digest,
             rejection,
             slot,
+            client_common_name,
+            key_ref,
+            purpose,
         } => {
             reserve(slots, slot, &request_id);
+            let existing = entries.get(&request_id);
+            let client_common_name =
+                client_common_name.or_else(|| existing.and_then(|e| e.client_common_name.clone()));
+            let key_ref = key_ref
+                .or_else(|| Some(rejection.key_ref.clone()))
+                .or_else(|| existing.and_then(|e| e.key_ref.clone()));
+            let purpose = purpose.or_else(|| existing.and_then(|e| e.purpose.clone()));
             entries.insert(
                 request_id,
                 JournalEntry {
                     request_digest,
+                    client_common_name,
+                    key_ref,
+                    purpose,
                     state: JournalState::Failed(rejection),
                 },
             );
@@ -449,6 +539,30 @@ mod tests {
             ))
             .is_none()
         );
+        assert!(
+            ConsensusSlot::from_request(&slot_request(
+                "req-bad-version",
+                "neo-consensus/v2/commit",
+                &[0, 0, 0, 7, 3]
+            ))
+            .is_none()
+        );
+        assert!(
+            ConsensusSlot::from_request(&slot_request(
+                "req-extra-slash",
+                "neo-consensus/v1/extra/commit",
+                &[0, 0, 0, 7, 3]
+            ))
+            .is_none()
+        );
+        assert!(
+            ConsensusSlot::from_request(&slot_request(
+                "req-unknown-phase",
+                "neo-consensus/v1/commit2",
+                &[0, 0, 0, 7, 3]
+            ))
+            .is_none()
+        );
     }
 
     #[test]
@@ -459,10 +573,10 @@ mod tests {
         {
             let mut journal = Journal::open(dir.path()).expect("journal");
             journal
-                .record_in_flight(&request, Some(&slot))
+                .record_in_flight(&request, Some(&slot), None)
                 .expect("in-flight record");
             journal
-                .record_failed(&request, &rejection(&request), None)
+                .record_failed(&request, &rejection(&request), None, None)
                 .expect("failed record");
             assert_eq!(journal.slot_owner(&slot), Some("req-durable"));
         }
@@ -481,7 +595,9 @@ mod tests {
         let request = slot_request("req-torn", "neo-consensus/v1/commit", &[0, 0, 0, 3, 0]);
         {
             let mut journal = Journal::open(dir.path()).expect("journal");
-            journal.record_in_flight(&request, None).expect("record");
+            journal
+                .record_in_flight(&request, None, None)
+                .expect("record");
         }
         let path = dir.path().join(JOURNAL_FILE_NAME);
         let mut text = std::fs::read_to_string(&path).expect("read journal");
@@ -491,7 +607,9 @@ mod tests {
         let mut journal = Journal::open(dir.path()).expect("reopened journal");
         assert_eq!(journal.len(), 1);
         // The truncated file is appendable again.
-        journal.record_in_flight(&request, None).expect("append");
+        journal
+            .record_in_flight(&request, None, None)
+            .expect("append");
         assert_eq!(
             std::fs::read_to_string(&path)
                 .expect("read journal")
@@ -510,10 +628,10 @@ mod tests {
         {
             let mut journal = Journal::open(dir.path()).expect("journal");
             journal
-                .record_in_flight(&first, Some(&slot))
+                .record_in_flight(&first, Some(&slot), None)
                 .expect("first record");
             journal
-                .record_in_flight(&second, None)
+                .record_in_flight(&second, None, None)
                 .expect("second record");
         }
         let path = dir.path().join(JOURNAL_FILE_NAME);
@@ -538,7 +656,7 @@ mod tests {
         {
             let mut journal = Journal::open(dir.path()).expect("journal");
             journal
-                .record_in_flight(&first, Some(&slot))
+                .record_in_flight(&first, Some(&slot), None)
                 .expect("first record");
         }
         let path = dir.path().join(JOURNAL_FILE_NAME);
@@ -551,7 +669,9 @@ mod tests {
             assert_eq!(journal.len(), 1);
             assert_eq!(journal.slot_owner(&slot), Some("req-first"));
             assert_eq!(std::fs::read(&path).expect("read journal"), intact);
-            journal.record_in_flight(&second, None).expect("append");
+            journal
+                .record_in_flight(&second, None, None)
+                .expect("append");
         }
 
         // The append did not fuse with the unterminated record, so neither is
@@ -568,7 +688,9 @@ mod tests {
         let request = slot_request("req-kept", "neo-consensus/v1/commit", &[0, 0, 0, 6, 0]);
         {
             let mut journal = Journal::open(dir.path()).expect("journal");
-            journal.record_in_flight(&request, None).expect("record");
+            journal
+                .record_in_flight(&request, None, None)
+                .expect("record");
         }
         let path = dir.path().join(JOURNAL_FILE_NAME);
         let record = std::fs::read(&path).expect("read journal");
@@ -576,9 +698,7 @@ mod tests {
         corrupted.extend_from_slice(&record);
         std::fs::write(&path, &corrupted).expect("write corrupted journal");
 
-        let error = Journal::open(dir.path())
-            .err()
-            .expect("a corrupted journal must not open");
+        let error = Journal::open(dir.path()).expect_err("a corrupted journal must not open");
         assert!(error.to_string().contains("corrupted at byte 0"), "{error}");
         assert_eq!(std::fs::read(&path).expect("read journal"), corrupted);
     }

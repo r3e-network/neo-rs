@@ -6,7 +6,8 @@
     clippy::enum_variant_names,
     clippy::module_inception,
     clippy::result_large_err,
-    dead_code
+    dead_code,
+    unreachable_pub
 )]
 pub(super) mod neofs_proto {
     pub mod neo {

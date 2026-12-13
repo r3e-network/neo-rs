@@ -1,8 +1,8 @@
 //! Validation and `Option`-handling extension traits.
 //!
 //! These traits previously lived in `neo-core/src/macros.rs` and were moved
-//! here because they are defined entirely in terms of [`IoError`] and
-//! [`IoResult`], which are owned by this crate.
+//! here because they are defined entirely in terms of [`crate::IoError`] and
+//! [`crate::IoResult`], which are owned by this crate.
 
 use crate::{IoError, IoResult};
 

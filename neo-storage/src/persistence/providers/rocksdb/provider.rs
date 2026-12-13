@@ -25,6 +25,7 @@ pub use crate::persistence::write_batch_buffer::{
 };
 
 /// Commits buffered writes to RocksDB in batches; exposes aggregate stats.
+#[derive(Debug)]
 pub struct BatchCommitter {
     pub(crate) buffer: WriteBatchBuffer,
 }
@@ -480,7 +481,7 @@ pub(crate) fn iterator_from<'a>(
 /// Returns the smallest key that is strictly greater than all keys with the
 /// given prefix. Increments the last non-`0xFF` byte and truncates trailing
 /// `0xFF` bytes. Returns `None` when every byte is `0xFF` (no upper bound).
-fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut result = prefix.to_vec();
     for i in (0..result.len()).rev() {
         if result[i] < 0xFF {
@@ -491,6 +492,42 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     }
     // All bytes are 0xFF — no finite upper bound exists.
     None
+}
+
+pub(crate) fn bounded_upper_key(prefix: Option<&[u8]>, upper_prefix: &[u8]) -> Option<Vec<u8>> {
+    let a = prefix.and_then(prefix_successor);
+    let b = prefix_successor(upper_prefix);
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn reverse_bounded_prefix_iterator<'a>(
+    db: &'a DB,
+    read_options: Option<ReadOptions>,
+    prefix: Option<&[u8]>,
+    upper_prefix: &[u8],
+    read_ahead_config: &ReadAheadConfig,
+) -> Option<DBIteratorWithThreadMode<'a, DB>> {
+    let upper_bound = bounded_upper_key(prefix, upper_prefix);
+    if let (Some(lower), Some(upper)) = (prefix, &upper_bound)
+        && upper.as_slice() <= lower
+    {
+        return None;
+    }
+    let mut opts = read_options.unwrap_or_else(|| build_read_options(None, read_ahead_config));
+    if let Some(prefix) = prefix
+        && !prefix.is_empty()
+    {
+        opts.set_iterate_lower_bound(prefix.to_vec());
+    }
+    if let Some(upper) = upper_bound {
+        opts.set_iterate_upper_bound(upper);
+    }
+    Some(db.iterator_opt(IteratorMode::End, opts))
 }
 
 pub(crate) fn reverse_prefix_iterator<'a>(

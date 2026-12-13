@@ -48,6 +48,7 @@ where
             finished_cache: Mutex::new(ExpiringSet::new(FINISHED_CACHE_TTL)),
             dedup: Mutex::new(OracleDedupState::default()),
             cancel: AtomicBool::new(false),
+            lifecycle_lock: Mutex::new(()),
             request_task: Mutex::new(None),
             timer_task: Mutex::new(None),
             counter: AtomicU64::new(1),
@@ -102,6 +103,7 @@ where
     /// Starts the service with the given oracle wallet: resolves the oracle
     /// designated set and spawns the request and timer tasks.
     pub fn start(self: &Arc<Self>, wallet: Arc<W>) {
+        let _lifecycle = self.lifecycle_lock.lock();
         if self.is_running() {
             return;
         }
@@ -153,11 +155,13 @@ where
 
     /// Stops the service, cancelling pending requests and timers.
     pub fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock();
         self.cancel.store(true, Ordering::SeqCst);
         *self.wallet.write() = None;
         self.status
             .store(OracleStatus::Stopped.as_u8(), Ordering::SeqCst);
         self.pending_queue.lock().clear();
+        self.dedup.lock().in_flight.clear();
         if let Some(handle) = self.request_task.lock().take() {
             handle.abort();
         }

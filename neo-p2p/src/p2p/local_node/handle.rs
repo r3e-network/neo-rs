@@ -195,6 +195,21 @@ impl LocalNodeHandle {
             block_index,
         })
     }
+
+    /// Broadcasts `Inv` payloads (grouped via `InvPayload::create_group`) to connected peers.
+    pub fn broadcast_inv(
+        &self,
+        inventory_type: crate::p2p::payloads::InventoryType,
+        hashes: Vec<neo_primitives::UInt256>,
+    ) -> ActorRuntimeResult<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        self.tell(LocalNodeCommand::BroadcastInv {
+            inventory_type,
+            hashes,
+        })
+    }
 }
 
 impl From<ActorRef> for LocalNodeHandle {

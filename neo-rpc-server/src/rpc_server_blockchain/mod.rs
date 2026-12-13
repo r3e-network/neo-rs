@@ -10,9 +10,9 @@ use crate::rpc_helpers::{
     serialize_to_base64,
 };
 use crate::rpc_server::{RpcHandler, RpcServer};
+use neo_codec::Serializable;
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
-use neo_codec::Serializable;
 use neo_native_contracts::native::{
     contract_management::ContractManagement,
     ledger_contract::{HashOrIndex, LedgerContract},
@@ -22,15 +22,19 @@ use neo_protocol::payloads::{block::Block, header::Header};
 use neo_rpc_client::models::RpcContractState;
 use neo_smart_contract::contract_state::ContractState;
 use neo_storage::StorageKey;
-use neo_storage::persistence::SeekDirection;
+use neo_storage::persistence::{ReadOnlyStore, SeekDirection, StoreCache};
 use neo_wallets::helper::Helper as WalletHelper;
 use num_traits::ToPrimitive;
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
+use std::sync::Arc;
 
+/// RPC handler provider for blockchain state and chain-query methods.
+#[derive(Debug)]
 pub struct RpcServerBlockchain;
 
 impl RpcServerBlockchain {
+    /// Registers the blockchain JSON-RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "getbestblockhash" => Self::get_best_block_hash,
@@ -306,45 +310,49 @@ impl RpcServerBlockchain {
         let prefix_bytes =
             decode_base64_text(prefix, format!("invalid Base64 storage prefix: {prefix}"))?;
         let start = match params.get(2) {
-            None => 0usize,
-            Some(Value::Number(number)) => number
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .ok_or_else(|| invalid_params("start index must be a non-negative integer"))?,
-            _ => return Err(invalid_params("start index must be a non-negative integer")),
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(s)) => {
+                decode_base64_text(s, format!("invalid Base64 start key: {s}"))?
+            }
+            _ => return Err(invalid_params("Invalid 'start': expected Base64 string")),
         };
+        if !start.is_empty() && !start.starts_with(&prefix_bytes) {
+            return Err(invalid_params(
+                "Invalid 'start': must start with the given prefix",
+            ));
+        }
 
-        let store = server.system().store_cache();
-        let contract_id = Self::resolve_contract_id(&store, &identifier)?;
+        let snapshot = server.system().store().snapshot();
+        let snapshot_cache = StoreCache::new_from_snapshot(Arc::clone(&snapshot));
+        let contract_id = Self::resolve_contract_id(&snapshot_cache, &identifier)?;
         let prefix_key = StorageKey::new(contract_id, prefix_bytes);
-        let iter = store.find(Some(&prefix_key), SeekDirection::Forward);
-
-        let mut results = Vec::new();
-        let mut skipped = 0usize;
-        let mut truncated = false;
+        let start_key = (!start.is_empty()).then(|| StorageKey::new(contract_id, start.clone()));
         let page_size = server.settings().find_storage_page_size;
-        for (key, value) in iter {
-            if key.id != contract_id {
-                continue;
-            }
-            if skipped < start {
-                skipped += 1;
-                continue;
-            }
-            if results.len() >= page_size {
-                truncated = true;
-                break;
-            }
+        let mut entries = snapshot_cache.seek_limited(
+            Some(&prefix_key),
+            start_key.as_ref(),
+            SeekDirection::Forward,
+            page_size.saturating_add(1),
+        );
+        let truncated = entries.len() > page_size;
+        if truncated {
+            entries.truncate(page_size);
+        }
 
+        let mut results = Vec::with_capacity(entries.len());
+        let mut last_key = (!start.is_empty()).then_some(start);
+        for (key, value) in entries {
+            let suffix = key.suffix();
             results.push(json!({
-                "key": Base64::encode(key.suffix()),
+                "key": Base64::encode(suffix),
                 "value": Base64::encode(&*value.value_bytes()),
             }));
+            last_key = Some(suffix.to_vec());
         }
 
         Ok(json!({
             "truncated": truncated,
-            "next": start + results.len(),
+            "next": last_key.as_deref().map(Base64::encode).unwrap_or_default(),
             "results": results,
         }))
     }
@@ -352,19 +360,15 @@ impl RpcServerBlockchain {
     fn get_native_contracts(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
         let system = server.system();
         let store = system.store_cache();
-        let settings = system.settings();
-        let ledger = LedgerContract::new();
-        let block_height = ledger.current_index(&store).map_err(internal_error)?;
 
         let registry = neo_native_contracts::native::composition::standard_registry();
         let mut contract_states = Vec::new();
 
         for contract in registry.contracts() {
-            let state = ContractManagement::get_contract_from_store_cache(&store, &contract.hash())
-                .map_err(internal_error)?
-                .or_else(|| contract.contract_state(settings, block_height));
-
-            if let Some(state) = state {
+            if let Some(state) =
+                ContractManagement::get_contract_from_store_cache(&store, &contract.hash())
+                    .map_err(internal_error)?
+            {
                 contract_states.push(state);
             }
         }
@@ -397,14 +401,12 @@ impl RpcServerBlockchain {
             let votes = neo
                 .get_candidate_vote_snapshot(&snapshot, &point)
                 .map_err(internal_error)?;
-            let votes_value = votes.to_i64().ok_or_else(|| {
-                RpcException::from(
-                    RpcError::internal_server_error().with_data("candidate vote out of range"),
-                )
-            })?;
+            let votes_i32 = votes
+                .to_i32()
+                .ok_or_else(|| internal_error("Validator vote count exceeds i32 range"))?;
             result.push(json!({
                 "publickey": Hex::encode(point.as_bytes()),
-                "votes": votes_value,
+                "votes": votes_i32,
             }));
         }
         Ok(Value::Array(result))
@@ -459,11 +461,13 @@ impl RpcServerBlockchain {
         let store = server.system().store_cache();
         let snapshot = store.data_cache();
         let neo = neo_native_contracts::native::neo_token::NeoToken::new();
-        let committee = neo.committee_from_snapshot(snapshot).ok_or_else(|| {
+        let mut committee = neo.committee_from_snapshot(snapshot).ok_or_else(|| {
             RpcException::from(
                 RpcError::internal_server_error().with_data("committee not available"),
             )
         })?;
+        // C# `NeoToken.GetCommittee(snapshot)` returns members sorted ascending by ECPoint.
+        committee.sort();
         let members: Vec<Value> = committee
             .iter()
             .map(|point| Value::String(Hex::encode(point.as_bytes())))
@@ -560,7 +564,7 @@ impl RpcServerBlockchain {
         current_index: u32,
         next_hash: Option<UInt256>,
     ) -> Map<String, Value> {
-        let mut header_clone = header.clone();
+        let header_clone = header.clone();
         let hash = header_clone.hash();
         let mut json = Map::new();
         json.insert("hash".to_string(), Value::String(hash.to_string()));
@@ -650,11 +654,7 @@ impl RpcServerBlockchain {
         identifier: &ContractNameOrHashOrId,
     ) -> Result<i32, RpcException> {
         if let ContractNameOrHashOrId::Id(id) = identifier {
-            let state = ContractManagement::get_contract_by_id_from_store_cache(store, *id)
-                .map_err(internal_error)?;
-            state
-                .map(|contract| contract.id)
-                .ok_or_else(|| RpcException::from(RpcError::unknown_contract()))
+            Ok(*id)
         } else {
             let contract = Self::load_contract_state(store, identifier)?
                 .ok_or_else(|| RpcException::from(RpcError::unknown_contract()))?;

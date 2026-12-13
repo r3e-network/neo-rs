@@ -3,11 +3,14 @@
 use neo_primitives::UnhandledExceptionPolicy;
 use std::time::Duration;
 
-/// Maximum response size for oracle requests (64KB).
-pub const MAX_ORACLE_RESPONSE_SIZE: usize = 64 * 1024;
+/// Maximum response size for oracle requests (65,535 bytes, matching C# `OracleResponse.MaxResultSize`).
+pub const MAX_ORACLE_RESPONSE_SIZE: usize =
+    neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
 
-/// Default request timeout for oracle HTTPS requests (30 seconds).
-pub const DEFAULT_ORACLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default request timeout for oracle HTTPS requests (5 seconds, matching C# `OracleSettings`).
+pub const DEFAULT_ORACLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum number of HTTPS redirects followed per oracle request.
+pub const DEFAULT_ORACLE_MAX_REDIRECTS: u8 = 2;
 
 /// Oracle service configuration settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub struct OracleServiceSettings {
     pub allowed_content_types: Vec<String>,
     /// Per-request HTTPS timeout.
     pub https_timeout: Duration,
+    /// Maximum number of HTTPS redirects to follow after the initial request.
+    pub max_redirects: u8,
     /// NeoFS REST/gRPC endpoint used for object retrieval.
     pub neofs_endpoint: String,
     /// Timeout applied to NeoFS operations.
@@ -66,6 +71,7 @@ impl Default for OracleServiceSettings {
             allow_private_host: false,
             allowed_content_types: vec!["application/json".to_string()],
             https_timeout: DEFAULT_ORACLE_REQUEST_TIMEOUT,
+            max_redirects: DEFAULT_ORACLE_MAX_REDIRECTS,
             neofs_endpoint: "http://127.0.0.1:8080".to_string(),
             neofs_timeout: Duration::from_millis(15_000),
             neofs_bearer_token: None,
@@ -77,12 +83,7 @@ impl Default for OracleServiceSettings {
             auto_start: false,
             exception_policy: UnhandledExceptionPolicy::Ignore,
             url_whitelist: Vec::new(),
-            url_blacklist: vec![
-                "localhost".to_string(),
-                "127.0.0.1".to_string(),
-                "::1".to_string(),
-                "0.0.0.0".to_string(),
-            ],
+            url_blacklist: Vec::new(),
             max_response_size: MAX_ORACLE_RESPONSE_SIZE,
             enable_deduplication: true,
         }
@@ -100,9 +101,19 @@ impl OracleServiceSettings {
     /// Validates a URL against whitelist and blacklist.
     /// Returns true if the URL is allowed.
     pub fn is_url_allowed(&self, url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let host_lower = parsed.host_str().map(|h| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        });
+
         // Check blacklist first
         for blocked in &self.url_blacklist {
-            if url.contains(blocked) {
+            if url_matches_rule(&parsed, host_lower.as_deref(), blocked) {
                 return false;
             }
         }
@@ -112,7 +123,7 @@ impl OracleServiceSettings {
             return self
                 .url_whitelist
                 .iter()
-                .any(|allowed| url.contains(allowed));
+                .any(|allowed| url_matches_rule(&parsed, host_lower.as_deref(), allowed));
         }
 
         true
@@ -146,6 +157,46 @@ impl OracleServiceSettings {
     }
 }
 
+fn url_matches_rule(parsed: &url::Url, host_lower: Option<&str>, rule: &str) -> bool {
+    let pattern = rule.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern.contains("://") {
+        let Ok(pat) = url::Url::parse(pattern) else {
+            return false;
+        };
+        if !parsed.scheme().eq_ignore_ascii_case(pat.scheme()) {
+            return false;
+        }
+        let pat_host = pat.host_str().map(|h| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        });
+        if host_lower != pat_host.as_deref() {
+            return false;
+        }
+        if pat.port().is_some() && parsed.port_or_known_default() != pat.port_or_known_default() {
+            return false;
+        }
+        let pat_path = pat.path();
+        return pat_path == "/"
+            || parsed.path() == pat_path
+            || (pat_path.ends_with('/') && parsed.path().starts_with(pat_path))
+            || parsed
+                .path()
+                .strip_prefix(pat_path)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
+    let host_pat = pattern
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host_lower.is_some_and(|h| h == host_pat || h.ends_with(&format!(".{host_pat}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +222,63 @@ mod tests {
         assert_eq!(settings.max_response_size, MAX_ORACLE_RESPONSE_SIZE);
         assert_eq!(settings.https_timeout, DEFAULT_ORACLE_REQUEST_TIMEOUT);
         assert!(!settings.auto_start);
+    }
+
+    #[test]
+    fn url_rule_path_matching_requires_segment_boundary() {
+        let matched = url::Url::parse("https://api.example.com/v1").unwrap();
+        let nested = url::Url::parse("https://api.example.com/v1/rates").unwrap();
+        let sibling = url::Url::parse("https://api.example.com/v10/rates").unwrap();
+        let evil = url::Url::parse("https://api.example.com/v1evil").unwrap();
+
+        assert!(url_matches_rule(
+            &matched,
+            Some("api.example.com"),
+            "https://api.example.com/v1"
+        ));
+        assert!(url_matches_rule(
+            &nested,
+            Some("api.example.com"),
+            "https://api.example.com/v1"
+        ));
+        assert!(!url_matches_rule(
+            &sibling,
+            Some("api.example.com"),
+            "https://api.example.com/v1"
+        ));
+        assert!(!url_matches_rule(
+            &evil,
+            Some("api.example.com"),
+            "https://api.example.com/v1"
+        ));
+        assert!(url_matches_rule(
+            &nested,
+            Some("api.example.com"),
+            "https://api.example.com/v1/"
+        ));
+        assert!(!url_matches_rule(
+            &sibling,
+            Some("api.example.com"),
+            "https://api.example.com/v1/"
+        ));
+    }
+
+    #[test]
+    fn url_blacklist_and_whitelist_normalize_trailing_dots() {
+        let mut settings = OracleServiceSettings::default();
+        settings
+            .url_blacklist
+            .push("internal.partner.com".to_string());
+        settings
+            .url_blacklist
+            .push("https://api.example.com/admin".to_string());
+
+        assert!(!settings.is_url_allowed("https://internal.partner.com./data.json"));
+        assert!(!settings.is_url_allowed("https://sub.internal.partner.com./data.json"));
+        assert!(!settings.is_url_allowed("https://api.example.com./admin"));
+
+        settings.url_blacklist.clear();
+        settings.url_whitelist = vec!["allowed.example.com".to_string()];
+        assert!(settings.is_url_allowed("https://allowed.example.com./ok"));
     }
 }

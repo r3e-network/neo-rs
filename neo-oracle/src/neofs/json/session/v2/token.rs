@@ -1,5 +1,7 @@
 use super::super::super::super::proto::neofs_v2;
-use super::super::super::helpers::{json_string, push_json_field, token_lifetime_json};
+use super::super::super::helpers::{
+    finish_json, json_string, push_json_field, token_lifetime_json,
+};
 use super::super::super::object::{neofs_json_owner_id, neofs_json_signature};
 use super::context::neofs_json_session_context_v2;
 
@@ -20,16 +22,11 @@ pub(crate) fn neofs_json_session_token_v2(
         push_json_field(&mut out, &mut first, "signature", &signature);
     }
     if let Some(origin) = token.origin.as_ref() {
-        let json =
-            neofs_json_session_token_v2(origin.as_ref()).unwrap_or_else(|| "{ }".to_string());
+        let json = neofs_json_session_token_v2(origin.as_ref()).unwrap_or_else(|| "{}".to_string());
         push_json_field(&mut out, &mut first, "origin", &json);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }
 
@@ -57,7 +54,7 @@ fn neofs_json_session_token_v2_body(
             if let Some(subject_json) = neofs_json_session_target(subject) {
                 subjects_json.push_str(&subject_json);
             } else {
-                subjects_json.push_str("{ }");
+                subjects_json.push_str("{}");
             }
         }
         subjects_json.push_str(" ]");
@@ -79,7 +76,7 @@ fn neofs_json_session_token_v2_body(
             if let Some(context_json) = neofs_json_session_context_v2(context) {
                 contexts_json.push_str(&context_json);
             } else {
-                contexts_json.push_str("{ }");
+                contexts_json.push_str("{}");
             }
         }
         contexts_json.push_str(" ]");
@@ -89,11 +86,7 @@ fn neofs_json_session_token_v2_body(
         push_json_field(&mut out, &mut first, "final", "true");
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }
 
@@ -114,10 +107,6 @@ fn neofs_json_session_target(target: &neofs_v2::session::Target) -> Option<Strin
         }
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }

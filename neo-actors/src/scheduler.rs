@@ -7,7 +7,7 @@ use tokio::time;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Delivers delayed and recurring messages to actors on the runtime.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Scheduler {
     runtime: Handle,
 }
@@ -107,7 +107,8 @@ impl Scheduler {
 pub type Cancelable = ScheduleHandle;
 
 #[must_use = "scheduled messages are cancelled when the handle is dropped"]
-/// Cancels a scheduled send on `cancel` or when the last handle drops.
+/// Cancels a scheduled send on `cancel` or when any handle drops.
+#[derive(Debug)]
 pub struct ScheduleHandle {
     token: CancellationToken,
     _drop_guard: DropGuard,

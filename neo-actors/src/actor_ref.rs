@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub struct ActorRef {
     pub(crate) path: ActorPath,
     mailbox: mpsc::Sender<MailboxCommand>,
+    system_mailbox: Option<mpsc::UnboundedSender<SystemMessage>>,
     pub(crate) system: Weak<ActorSystemInner>,
 }
 
@@ -32,6 +33,21 @@ impl ActorRef {
         Self {
             path,
             mailbox,
+            system_mailbox: None,
+            system,
+        }
+    }
+
+    pub(crate) fn with_system_channel(
+        path: ActorPath,
+        mailbox: mpsc::Sender<MailboxCommand>,
+        system_mailbox: mpsc::UnboundedSender<SystemMessage>,
+        system: Weak<ActorSystemInner>,
+    ) -> Self {
+        Self {
+            path,
+            mailbox,
+            system_mailbox: Some(system_mailbox),
             system,
         }
     }
@@ -84,9 +100,15 @@ impl ActorRef {
             .map_err(|e| ActorRuntimeError::send(e.to_string()))
     }
 
-    /// Delivers a system command to the actor's mailbox without blocking; a
-    /// full or closed mailbox is reported as a send error.
+    /// Delivers a system command to the actor's priority system channel when
+    /// available, or its mailbox without blocking; a closed channel is
+    /// reported as a send error.
     fn send_system(&self, message: SystemMessage) -> ActorRuntimeResult<()> {
+        if let Some(system_mailbox) = &self.system_mailbox {
+            return system_mailbox
+                .send(message)
+                .map_err(|e| ActorRuntimeError::send(e.to_string()));
+        }
         self.mailbox
             .try_send(MailboxCommand::Message(MailboxMessage::System(message)))
             .map_err(|e| ActorRuntimeError::send(e.to_string()))
@@ -141,6 +163,10 @@ impl ActorRef {
     /// Returns true while the actor system backing this reference is alive.
     pub fn is_alive(&self) -> bool {
         self.system.upgrade().is_some()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.mailbox.is_closed()
     }
 
     pub(crate) fn unique_child_name() -> String {

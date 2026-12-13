@@ -17,8 +17,8 @@ use super::super::models::{
 };
 use crate::RpcError;
 use crate::serialization;
-use neo_cryptography::Base64;
 use neo_codec::Serializable;
+use neo_cryptography::Base64;
 use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
@@ -41,6 +41,10 @@ use super::hooks::RpcRequestOutcome;
 use super::{MAX_JSON_NESTING, RPC_NAME_REGEX, RpcClient, RpcClientHooks};
 use crate::utility::cloned_token_array;
 
+mod queries;
+#[cfg(test)]
+mod tests;
+
 fn serialize_to_base64<T: Serializable>(value: &T) -> Result<String, ClientRpcError> {
     serialization::serializable_to_base64(value)
         .map_err(|err| ClientRpcError::new(-32603, format!("serialization failed: {err}")))
@@ -48,7 +52,6 @@ fn serialize_to_base64<T: Serializable>(value: &T) -> Result<String, ClientRpcEr
 
 impl RpcClient {
     /// Creates a configurable builder for the RPC client.
-    #[must_use]
     pub fn builder(url: Url) -> RpcClientBuilder {
         RpcClientBuilder::new(url)
     }
@@ -161,7 +164,8 @@ impl RpcClient {
         let start = Instant::now();
 
         let result: Result<RpcResponse, ClientRpcError> = async {
-            let request_json = request.to_json().to_string();
+            let request_json = serde_json::to_string(&JToken::Object(request.to_json()))
+                .map_err(|e| ClientRpcError::new(-32603, e.to_string()))?;
 
             let response = self
                 .http_client
@@ -172,9 +176,8 @@ impl RpcClient {
                 .await
                 .map_err(|e| ClientRpcError::new(-32603, format!("HTTP error: {e}")))?;
 
-            let content = response.text().await.map_err(|e| {
-                ClientRpcError::new(-32603, format!("Failed to read response: {e}"))
-            })?;
+            let content =
+                Self::read_bounded_response_text(response, Self::MAX_RPC_RESPONSE_BYTES).await?;
 
             Self::as_rpc_response(&content, throw_on_error)
         }
@@ -231,7 +234,8 @@ impl RpcClient {
     /// Gets the RPC method name from a function name
     /// Matches C# `GetRpcName`
     pub fn get_rpc_name(method_name: &str) -> String {
-        let regex = RPC_NAME_REGEX.get_or_init(|| Regex::new(r"(.*?)(Hex|Both)?(Async)?").unwrap());
+        let regex =
+            RPC_NAME_REGEX.get_or_init(|| Regex::new(r"^(.*?)(Hex|Both)?(Async)?$").unwrap());
 
         regex.replace(method_name, "$1").to_lowercase()
     }
@@ -286,22 +290,15 @@ impl RpcClient {
         parameters.push(JToken::String(Base64::encode(script)));
 
         if !signers.is_empty() {
-            let mut signer_tokens = Vec::with_capacity(signers.len());
-            for signer in signers {
-                let serialized = serde_json::to_string(signer).map_err(|err| {
-                    ClientRpcError::new(
-                        -32603,
-                        format!("Failed to serialize signer for invokescript: {err}"),
-                    )
-                })?;
-                let token = JToken::parse(&serialized, MAX_JSON_NESTING).map_err(|err| {
-                    ClientRpcError::new(
-                        -32603,
-                        format!("Failed to parse signer for invokescript: {err}"),
-                    )
-                })?;
-                signer_tokens.push(token);
-            }
+            let signer_tokens: Vec<JToken> = signers
+                .iter()
+                .map(|signer| {
+                    JToken::Object(crate::utility::signer_to_json(
+                        signer,
+                        &self.protocol_settings,
+                    ))
+                })
+                .collect();
             parameters.push(cloned_token_array(&signer_tokens));
         }
 
@@ -519,270 +516,5 @@ impl RpcClient {
             )
             .await?;
         token_as_string(result, "getstorage")
-    }
-
-    /// Returns the block index in which the transaction is found.
-    /// Matches C# `GetTransactionHeightAsync`
-    pub async fn get_transaction_height(&self, tx_hash: &str) -> Result<u32, ClientRpcError> {
-        let result = self
-            .rpc_send_async(
-                "gettransactionheight",
-                vec![JToken::String(tx_hash.to_string())],
-            )
-            .await?;
-        let value = token_as_string(result, "gettransactionheight")?;
-        value
-            .parse::<u32>()
-            .map_err(|_| ClientRpcError::new(-32603, format!("Invalid height value: {value}")))
-    }
-
-    /// Returns the list of native contracts.
-    /// Matches C# `GetNativeContractsAsync`
-    pub async fn get_native_contracts(&self) -> Result<Vec<RpcContractState>, ClientRpcError> {
-        let result = self.rpc_send_async("getnativecontracts", vec![]).await?;
-        parse_object_array_result(
-            &result,
-            "getnativecontracts returned non-array",
-            "getnativecontracts returned null entry",
-            "getnativecontracts returned non-object",
-            RpcContractState::from_json,
-        )
-    }
-
-    /// Obtains the list of unconfirmed transactions in memory.
-    /// Matches C# `GetRawMempoolAsync`
-    pub async fn get_raw_mempool(&self) -> Result<Vec<String>, ClientRpcError> {
-        let result = self.rpc_send_async("getrawmempool", vec![]).await?;
-        let array = result
-            .as_array()
-            .ok_or_else(|| ClientRpcError::new(-32603, "getrawmempool returned non-array"))?;
-        let mut hashes = Vec::with_capacity(array.len());
-        for item in array.iter() {
-            let token = item
-                .as_ref()
-                .ok_or_else(|| ClientRpcError::new(-32603, "getrawmempool returned null entry"))?;
-            let hash = token.as_string().ok_or_else(|| {
-                ClientRpcError::new(-32603, "getrawmempool returned non-string entry")
-            })?;
-            hashes.push(hash);
-        }
-        Ok(hashes)
-    }
-
-    /// Obtains the list of unconfirmed transactions in memory (verified + unverified).
-    /// Matches C# `GetRawMempoolBothAsync`
-    pub async fn get_raw_mempool_both(&self) -> Result<RpcRawMemPool, ClientRpcError> {
-        let result = self
-            .rpc_send_async("getrawmempool", vec![JToken::Boolean(true)])
-            .await?;
-        let obj = token_as_object(result, "getrawmempool")?;
-        RpcRawMemPool::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets NEP-17 transfers.
-    pub async fn get_nep17_transfers(
-        &self,
-        address: &str,
-        start_time: Option<u64>,
-        end_time: Option<u64>,
-    ) -> Result<RpcNep17Transfers, ClientRpcError> {
-        let mut params = vec![JToken::String(address.to_string())];
-        if let Some(start) = start_time {
-            params.push(JToken::Number(start as f64));
-        }
-        if let Some(end) = end_time {
-            params.push(JToken::Number(end as f64));
-        }
-
-        let result = self.rpc_send_async("getnep17transfers", params).await?;
-        let obj = token_as_object(result, "getnep17transfers")?;
-        RpcNep17Transfers::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets NEP-17 balances.
-    pub async fn get_nep17_balances(
-        &self,
-        address: &str,
-    ) -> Result<RpcNep17Balances, ClientRpcError> {
-        let result = self
-            .rpc_send_async(
-                "getnep17balances",
-                vec![JToken::String(address.to_string())],
-            )
-            .await?;
-        let obj = token_as_object(result, "getnep17balances")?;
-        RpcNep17Balances::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets NEP-11 transfers.
-    pub async fn get_nep11_transfers(
-        &self,
-        address: &str,
-    ) -> Result<RpcNep11Transfers, ClientRpcError> {
-        let result = self
-            .rpc_send_async(
-                "getnep11transfers",
-                vec![JToken::String(address.to_string())],
-            )
-            .await?;
-        let obj = token_as_object(result, "getnep11transfers")?;
-        RpcNep11Transfers::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets NEP-11 balances.
-    pub async fn get_nep11_balances(
-        &self,
-        address: &str,
-    ) -> Result<RpcNep11Balances, ClientRpcError> {
-        let result = self
-            .rpc_send_async(
-                "getnep11balances",
-                vec![JToken::String(address.to_string())],
-            )
-            .await?;
-        let obj = token_as_object(result, "getnep11balances")?;
-        RpcNep11Balances::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets contract state by hash.
-    pub async fn get_contract_state(&self, hash: &str) -> Result<RpcContractState, ClientRpcError> {
-        let result = self
-            .rpc_send_async("getcontractstate", vec![JToken::String(hash.to_string())])
-            .await?;
-        let obj = token_as_object(result, "getcontractstate")?;
-        RpcContractState::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets contract state by numeric contract ID.
-    pub async fn get_contract_state_by_id(
-        &self,
-        id: i32,
-    ) -> Result<RpcContractState, ClientRpcError> {
-        let result = self
-            .rpc_send_async("getcontractstate", vec![JToken::Number(f64::from(id))])
-            .await?;
-        let obj = token_as_object(result, "getcontractstate")?;
-        RpcContractState::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Gets NEP-11 properties.
-    pub async fn get_nep11_properties(
-        &self,
-        nep11_contract: &str,
-        token_id_hex: &str,
-    ) -> Result<JObject, ClientRpcError> {
-        let params = vec![
-            JToken::String(nep11_contract.to_string()),
-            JToken::String(token_id_hex.to_string()),
-        ];
-
-        let result = self.rpc_send_async("getnep11properties", params).await?;
-        token_as_object(result, "getnep11properties")
-    }
-
-    /// Retrieves a transaction by hash.
-    pub async fn get_transaction(&self, hash: &str) -> Result<RpcTransaction, ClientRpcError> {
-        let result = self
-            .rpc_send_async(
-                "getrawtransaction",
-                vec![JToken::String(hash.to_string()), JToken::Boolean(true)],
-            )
-            .await?;
-        let obj = token_as_object(result, "getrawtransaction")?;
-        RpcTransaction::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Retrieves the application log for a block or transaction hash.
-    /// Matches C# `GetApplicationLogAsync`
-    pub async fn get_application_log(
-        &self,
-        hash: &str,
-    ) -> Result<RpcApplicationLog, ClientRpcError> {
-        let result = self
-            .rpc_send_async("getapplicationlog", vec![JToken::String(hash.to_string())])
-            .await?;
-        let obj = token_as_object(result, "getapplicationlog")?;
-        RpcApplicationLog::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Retrieves the application log for a block or transaction hash with trigger filtering.
-    /// Matches C# `GetApplicationLogAsync` with trigger parameter
-    pub async fn get_application_log_with_trigger(
-        &self,
-        hash: &str,
-        trigger: &str,
-    ) -> Result<RpcApplicationLog, ClientRpcError> {
-        let params = vec![
-            JToken::String(hash.to_string()),
-            JToken::String(trigger.to_string()),
-        ];
-        let result = self.rpc_send_async("getapplicationlog", params).await?;
-        let obj = token_as_object(result, "getapplicationlog")?;
-        RpcApplicationLog::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
-    }
-
-    /// Retrieves a transaction by hash as raw hex.
-    /// Matches C# `GetRawTransactionHexAsync`
-    pub async fn get_raw_transaction_hex(&self, hash: &str) -> Result<String, ClientRpcError> {
-        let result = self
-            .rpc_send_async("getrawtransaction", vec![JToken::String(hash.to_string())])
-            .await?;
-        token_as_string(result, "getrawtransaction")
-    }
-
-    /// Calculates the network fee for a transaction.
-    /// Matches C# `CalculateNetworkFeeAsync`
-    pub async fn calculate_network_fee(&self, tx: &Transaction) -> Result<i64, ClientRpcError> {
-        let base64 = serialize_to_base64(tx)?;
-        let result = self
-            .rpc_send_async("calculatenetworkfee", vec![JToken::String(base64)])
-            .await?;
-        parse_i64_object_field(
-            result,
-            "calculatenetworkfee",
-            "networkfee",
-            "Missing networkfee in calculatenetworkfee result",
-            "networkfee",
-            "Invalid networkfee token type",
-        )
-    }
-
-    /// Broadcasts a raw transaction.
-    /// Returns the transaction hash on success (C# parity).
-    pub async fn send_raw_transaction(&self, tx: &Transaction) -> Result<UInt256, ClientRpcError> {
-        let base64 = serialize_to_base64(tx)?;
-        let result = self
-            .rpc_send_async("sendrawtransaction", vec![JToken::String(base64)])
-            .await?;
-        parse_uint256_object_field(
-            result,
-            "sendrawtransaction",
-            "hash",
-            "Missing hash in sendrawtransaction",
-            "Invalid tx hash",
-        )
-    }
-
-    /// Broadcasts a block.
-    /// Returns the block hash on success (C# parity).
-    pub async fn submit_block(&self, block: &Block) -> Result<UInt256, ClientRpcError> {
-        let base64 = serialize_to_base64(block)?;
-        let result = self
-            .rpc_send_async("submitblock", vec![JToken::String(base64)])
-            .await?;
-        parse_uint256_object_field(
-            result,
-            "submitblock",
-            "hash",
-            "Missing hash in submitblock",
-            "Invalid block hash",
-        )
     }
 }

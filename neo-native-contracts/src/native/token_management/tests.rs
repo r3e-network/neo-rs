@@ -10,6 +10,7 @@
 
 use super::*;
 use neo_primitives::TriggerType;
+use neo_protocol::ProtocolSettings;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::StackValue;
 use std::sync::Arc;
@@ -21,12 +22,14 @@ fn sample_uint160(seed: u8) -> UInt160 {
 /// Builds an engine with TokenManagement attached to that engine only; the
 /// contract is deliberately absent from the standard registry.
 fn make_engine() -> ApplicationEngine {
+    let settings = ProtocolSettings::default();
+    let genesis = crate::genesis::create_genesis_block(&settings);
     let mut engine = ApplicationEngine::new(
         TriggerType::Application,
         None,
         Arc::new(PersistenceDataCache::new(false)),
-        None,
-        ProtocolSettings::default(),
+        Some(genesis),
+        settings,
         400_000_000,
         None,
         crate::native::composition::default_native_services(),
@@ -218,13 +221,25 @@ fn nft_state_new() {
     assert!(nft.properties.is_empty());
 }
 
+fn make_engine_with_caller(caller: UInt160) -> ApplicationEngine {
+    let mut engine = make_engine();
+    engine
+        .load_script_with_state(vec![0x40], -1, 0, |state| {
+            state.call_flags = neo_primitives::CallFlags::ALL;
+            state.script_hash = Some(caller);
+            state.calling_script_hash = Some(caller);
+        })
+        .expect("load caller context");
+    engine
+}
+
 #[test]
 fn create_reads_mintable_as_neo_boolean() {
     let contract = TokenManagement::new();
     let owner = sample_uint160(7);
 
     for (label, mintable, expected) in mintable_cases() {
-        let mut engine = make_engine();
+        let mut engine = make_engine_with_caller(owner);
         let args = vec![
             vec![0],
             owner.to_bytes(),
@@ -255,7 +270,7 @@ fn create_non_fungible_reads_mintable_as_neo_boolean() {
     let owner = sample_uint160(8);
 
     for (label, mintable, expected) in mintable_cases() {
-        let mut engine = make_engine();
+        let mut engine = make_engine_with_caller(owner);
         let args = vec![
             owner.to_bytes(),
             b"Collectible".to_vec(),
@@ -275,4 +290,211 @@ fn create_non_fungible_reads_mintable_as_neo_boolean() {
             "mintable {label}"
         );
     }
+}
+
+#[test]
+fn token_management_rejects_unauthorized_calls_and_cross_type_mint() {
+    let contract = TokenManagement::new();
+    let owner = sample_uint160(9);
+    let attacker = sample_uint160(10);
+    let recipient = sample_uint160(11);
+
+    // Zero / unauthorized caller cannot create token for owner.
+    let mut unauth_engine = make_engine();
+    assert!(
+        contract
+            .invoke_method(
+                &mut unauth_engine,
+                "createNonFungible",
+                &[owner.to_bytes(), b"Art".to_vec(), b"ART".to_vec(), vec![0]],
+            )
+            .is_err()
+    );
+
+    // Owner creates non-mintable NFT.
+    let mut owner_engine = make_engine_with_caller(owner);
+    let non_mintable_id = contract
+        .invoke_method(
+            &mut owner_engine,
+            "createNonFungible",
+            &[
+                owner.to_bytes(),
+                b"FixedArt".to_vec(),
+                b"FIX".to_vec(),
+                vec![0],
+            ],
+        )
+        .expect("create non-mintable nft");
+    assert!(
+        contract
+            .invoke_method(
+                &mut owner_engine,
+                "mintNFT",
+                &[non_mintable_id.clone(), recipient.to_bytes()],
+            )
+            .is_err(),
+        "non-mintable NFT must reject mintNFT"
+    );
+
+    // Owner creates mintable NFT; fungible mint must reject NFT asset.
+    let nft_asset_id = contract
+        .invoke_method(
+            &mut owner_engine,
+            "createNonFungible",
+            &[
+                owner.to_bytes(),
+                b"MintableArt".to_vec(),
+                b"MNT".to_vec(),
+                vec![1],
+            ],
+        )
+        .expect("create mintable nft");
+    assert!(
+        contract
+            .invoke_method(
+                &mut owner_engine,
+                "mint",
+                &[nft_asset_id.clone(), attacker.to_bytes(), vec![5]],
+            )
+            .is_err(),
+        "fungible mint must reject NFT asset"
+    );
+
+    let nft_id = contract
+        .invoke_method(
+            &mut owner_engine,
+            "mintNFT",
+            &[nft_asset_id, recipient.to_bytes()],
+        )
+        .expect("mintNFT");
+
+    // Zero calling script hash cannot burn or transfer someone else's NFT.
+    let mut zero_caller_engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        Arc::clone(&owner_engine.snapshot_cache()),
+        None,
+        ProtocolSettings::default(),
+        400_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("zero caller engine");
+    zero_caller_engine.register_native_contract(Arc::new(TokenManagement::new()));
+    assert!(
+        contract
+            .invoke_method(&mut zero_caller_engine, "burnNFT", &[nft_id.clone()])
+            .is_err(),
+        "zero calling hash must not bypass burnNFT owner check"
+    );
+    assert_eq!(
+        contract
+            .invoke_method(
+                &mut zero_caller_engine,
+                "transferNFT",
+                &[
+                    nft_id,
+                    recipient.to_bytes(),
+                    attacker.to_bytes(),
+                    Vec::new()
+                ],
+            )
+            .expect("transferNFT returns false without witness"),
+        vec![0]
+    );
+}
+
+#[test]
+fn token_management_rejects_invalid_token_type_and_validates_zero_transfer() {
+    let contract = TokenManagement::new();
+    let owner = sample_uint160(12);
+    let attacker = sample_uint160(13);
+    let mut engine = make_engine_with_caller(owner);
+
+    // 256 encodes as [0x00, 0x01]; must not silently pass as TokenType::Fungible (0).
+    let invalid_type = BigInt::from(256).to_signed_bytes_le();
+    assert!(
+        contract
+            .invoke_method(
+                &mut engine,
+                "create",
+                &[
+                    invalid_type,
+                    owner.to_bytes(),
+                    b"BadToken".to_vec(),
+                    b"BAD".to_vec(),
+                    vec![8],
+                    vec![1],
+                    Vec::new(),
+                ],
+            )
+            .is_err()
+    );
+
+    // Zero-amount transfer on nonexistent asset must fail, and unauthorized caller
+    // must return false before zero-amount short-circuit.
+    let fake_asset = sample_uint160(99);
+    assert!(
+        contract
+            .invoke_method(
+                &mut engine,
+                "transfer",
+                &[
+                    fake_asset.to_bytes(),
+                    owner.to_bytes(),
+                    attacker.to_bytes(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+            )
+            .is_err()
+    );
+
+    let asset_id = contract
+        .invoke_method(
+            &mut engine,
+            "create",
+            &[
+                Vec::new(),
+                owner.to_bytes(),
+                b"ZeroCheck".to_vec(),
+                b"ZCHK".to_vec(),
+                vec![8],
+                vec![1],
+                Vec::new(),
+            ],
+        )
+        .expect("create fungible");
+    assert_eq!(
+        contract
+            .invoke_method(
+                &mut engine,
+                "transfer",
+                &[
+                    asset_id.clone(),
+                    attacker.to_bytes(),
+                    owner.to_bytes(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+            )
+            .expect("unauthorized zero transfer"),
+        vec![0]
+    );
+    assert_eq!(
+        contract
+            .invoke_method(
+                &mut engine,
+                "transfer",
+                &[
+                    asset_id,
+                    owner.to_bytes(),
+                    attacker.to_bytes(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+            )
+            .expect("authorized zero transfer"),
+        vec![1]
+    );
 }

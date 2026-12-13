@@ -12,7 +12,7 @@ pub(super) async fn neofs_grpc_client(
         .connect_timeout(NEOFS_GRPC_CONNECT_TIMEOUT);
     if endpoint.to_ascii_lowercase().starts_with("https://") {
         builder = builder
-            .tls_config(ClientTlsConfig::new())
+            .tls_config(ClientTlsConfig::new().with_enabled_roots())
             .map_err(|err| format!("invalid neofs tls config: {err}"))?;
     }
     let channel = builder

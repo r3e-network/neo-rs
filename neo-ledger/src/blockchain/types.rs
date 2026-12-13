@@ -36,13 +36,16 @@ pub type UnverifiedBlocksList = Vec<Arc<Block>>;
 /// Event emitted after a block has been persisted successfully.
 #[derive(Debug, Clone)]
 pub struct PersistCompleted {
+    /// Block that was committed.
     pub block: Arc<Block>,
 }
 
 /// Event emitted when block persistence fails.
 #[derive(Debug, Clone)]
 pub struct PersistFailed {
+    /// Block whose persistence failed.
     pub block: Arc<Block>,
+    /// Error message describing the persistence failure.
     pub error: String,
 }
 
@@ -64,10 +67,17 @@ pub enum BlockchainCommand {
     /// Every inbound block is verified by the actor: the former `pre_verified`
     /// flag had no producer that ever set it to `true`, so accepting it only
     /// offered a way to skip state-dependent validation.
-    InventoryBlock { block: Arc<Block>, relay: bool },
+    InventoryBlock {
+        /// Block received from network inventory.
+        block: Arc<Block>,
+        /// Whether to relay the block after successful verification.
+        relay: bool,
+    },
     /// Inventory extensible command
     InventoryExtensible {
+        /// Extensible payload received from network inventory.
         payload: neo_protocol::payloads::Extensible,
+        /// Whether to relay the payload after successful verification.
         relay: bool,
     },
     /// Headers command
@@ -87,8 +97,11 @@ pub enum BlockchainCommand {
 /// Import block command.
 #[derive(Debug, Clone)]
 pub struct Import {
+    /// Leading block of the import batch.
     pub block: Arc<Block>,
+    /// Ordered blocks included in the import request.
     pub blocks: Vec<Arc<Block>>,
+    /// Whether blocks must pass verification before persistence.
     pub verify: bool,
 }
 
@@ -143,11 +156,22 @@ pub enum ImportError {
     /// No system context was attached, so nothing could be persisted.
     SystemUnavailable,
     /// The block failed verification against the local chain state.
-    VerificationFailure { index: u32 },
+    VerificationFailure {
+        /// Height of the block that failed verification.
+        index: u32,
+    },
     /// A local storage/pipeline failure prevented the durable commit.
-    PersistenceFailure { index: u32 },
+    PersistenceFailure {
+        /// Height of the block that failed to persist.
+        index: u32,
+    },
     /// The block is ahead of the next expected height.
-    FutureGap { index: u32, expected: u32 },
+    FutureGap {
+        /// Height of the out-of-sequence block.
+        index: u32,
+        /// Next block height expected by the local chain.
+        expected: u32,
+    },
     /// Every requested block was already committed before the request.
     AlreadyComplete,
 }
@@ -178,6 +202,7 @@ impl std::fmt::Display for ImportError {
 /// Fill memory pool command.
 #[derive(Debug, Clone)]
 pub struct FillMemoryPool {
+    /// Transactions queued to populate the memory pool.
     pub transactions: Vec<neo_protocol::payloads::Transaction>,
 }
 
@@ -188,14 +213,18 @@ pub struct FillCompleted;
 /// Reverify inventory command.
 #[derive(Debug, Clone)]
 pub struct Reverify {
+    /// Inventory items scheduled for reverification.
     pub items: Vec<ReverifyItem>,
+    /// Additional inventory items scheduled for reverification.
     pub inventories: Vec<ReverifyItem>,
 }
 
 /// Item to reverify.
 #[derive(Debug, Clone)]
 pub struct ReverifyItem {
+    /// Inventory hash.
     pub hash: UInt256,
+    /// Inventory payload to reverify.
     pub payload: InventoryPayload,
 }
 
@@ -375,8 +404,12 @@ impl BlockchainHandle {
 /// Inventory payload wrapper.
 #[derive(Debug, Clone)]
 pub enum InventoryPayload {
+    /// Full block payload.
     Block(Arc<Block>),
+    /// Transaction payload.
     Transaction(neo_protocol::payloads::Transaction),
+    /// Extensible payload.
     Extensible(neo_protocol::payloads::Extensible),
+    /// Raw inventory type and serialized payload bytes.
     Raw(neo_primitives::InventoryType, Vec<u8>),
 }

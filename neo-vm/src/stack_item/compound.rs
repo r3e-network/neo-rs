@@ -29,24 +29,36 @@ pub(crate) struct CompoundInner {
     pub(crate) id: usize,
     /// Indicates whether the value is read-only.
     pub(crate) is_read_only: bool,
+    /// Diagnostic reported when the value is mutated after being frozen.
+    pub(crate) read_only_msg: &'static str,
+    /// Diagnostic reported when an item is popped from the empty value.
+    pub(crate) empty_msg: &'static str,
 }
 
 impl CompoundInner {
     /// Creates the state for a new compound value with the specified items.
-    pub(crate) fn new(items: Vec<StackItem>) -> Self {
+    pub(crate) fn new(
+        items: Vec<StackItem>,
+        read_only_msg: &'static str,
+        empty_msg: &'static str,
+    ) -> Self {
         Self {
             items,
             stack_references: 0,
             id: next_stack_item_id(),
             is_read_only: false,
+            read_only_msg,
+            empty_msg,
         }
     }
 
-    /// Rejects a mutation of a read-only value, reporting `message`.
+    /// Rejects a mutation of a read-only value.
     #[inline]
-    fn ensure_mutable(&self, message: &'static str) -> VmResult<()> {
+    fn ensure_mutable(&self) -> VmResult<()> {
         if self.is_read_only {
-            Err(VmError::invalid_operation_msg(message.to_string()))
+            Err(VmError::invalid_operation_msg(
+                self.read_only_msg.to_string(),
+            ))
         } else {
             Ok(())
         }
@@ -61,62 +73,48 @@ impl CompoundInner {
     ///
     /// The caller drops the returned item only after releasing the lock, since
     /// dropping a compound item may take other locks.
-    pub(crate) fn set(
-        &mut self,
-        index: usize,
-        item: StackItem,
-        message: &'static str,
-    ) -> VmResult<StackItem> {
+    pub(crate) fn set(&mut self, index: usize, item: StackItem) -> VmResult<StackItem> {
         if index >= self.items.len() {
             return Err(index_out_of_range(index));
         }
 
-        self.ensure_mutable(message)?;
+        self.ensure_mutable()?;
         Ok(std::mem::replace(&mut self.items[index], item))
     }
 
     /// Adds an item to the end of the value.
-    pub(crate) fn push(&mut self, item: StackItem, message: &'static str) -> VmResult<()> {
-        self.ensure_mutable(message)?;
+    pub(crate) fn push(&mut self, item: StackItem) -> VmResult<()> {
+        self.ensure_mutable()?;
         self.items.push(item);
         Ok(())
     }
 
-    /// Removes and returns the last item, reporting `empty` when there is none.
-    pub(crate) fn pop(
-        &mut self,
-        empty: &'static str,
-        message: &'static str,
-    ) -> VmResult<StackItem> {
-        self.ensure_mutable(message)?;
+    /// Removes and returns the last item, failing if empty.
+    pub(crate) fn pop(&mut self) -> VmResult<StackItem> {
+        self.ensure_mutable()?;
         self.items
             .pop()
-            .ok_or_else(|| VmError::invalid_operation_msg(empty))
+            .ok_or_else(|| VmError::invalid_operation_msg(self.empty_msg))
     }
 
     /// Inserts an item at `index`.
-    pub(crate) fn insert(
-        &mut self,
-        index: usize,
-        item: StackItem,
-        message: &'static str,
-    ) -> VmResult<()> {
+    pub(crate) fn insert(&mut self, index: usize, item: StackItem) -> VmResult<()> {
         if index > self.items.len() {
             return Err(index_out_of_range(index));
         }
 
-        self.ensure_mutable(message)?;
+        self.ensure_mutable()?;
         self.items.insert(index, item);
         Ok(())
     }
 
     /// Removes and returns the item at `index`.
-    pub(crate) fn remove(&mut self, index: usize, message: &'static str) -> VmResult<StackItem> {
+    pub(crate) fn remove(&mut self, index: usize) -> VmResult<StackItem> {
         if index >= self.items.len() {
             return Err(index_out_of_range(index));
         }
 
-        self.ensure_mutable(message)?;
+        self.ensure_mutable()?;
         Ok(self.items.remove(index))
     }
 
@@ -124,14 +122,14 @@ impl CompoundInner {
     ///
     /// The caller drops the returned items only after releasing the lock, since
     /// dropping a compound item may take other locks.
-    pub(crate) fn clear(&mut self, message: &'static str) -> VmResult<Vec<StackItem>> {
-        self.ensure_mutable(message)?;
+    pub(crate) fn clear(&mut self) -> VmResult<Vec<StackItem>> {
+        self.ensure_mutable()?;
         Ok(std::mem::take(&mut self.items))
     }
 
     /// Reverses the order of the items.
-    pub(crate) fn reverse(&mut self, message: &'static str) -> VmResult<()> {
-        self.ensure_mutable(message)?;
+    pub(crate) fn reverse(&mut self) -> VmResult<()> {
+        self.ensure_mutable()?;
         self.items.reverse();
         Ok(())
     }
@@ -198,19 +196,13 @@ impl CompoundInner {
 #[derive(Debug, Clone)]
 pub(crate) struct Compound {
     inner: Arc<Mutex<CompoundInner>>,
-    /// Diagnostic reported when the value is mutated after being frozen.
-    read_only: &'static str,
-    /// Diagnostic reported when an item is popped from the empty value.
-    empty: &'static str,
 }
 
 impl Compound {
     /// Creates the state for a new compound value with the specified items.
     pub(crate) fn new(items: Vec<StackItem>, read_only: &'static str, empty: &'static str) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(CompoundInner::new(items))),
-            read_only,
-            empty,
+            inner: Arc::new(Mutex::new(CompoundInner::new(items, read_only, empty))),
         }
     }
 
@@ -276,29 +268,29 @@ impl Compound {
 
     /// Sets the item at the specified index.
     pub(crate) fn set(&self, index: usize, item: StackItem) -> VmResult<()> {
-        let replaced = self.inner.lock().set(index, item, self.read_only)?;
+        let replaced = self.inner.lock().set(index, item)?;
         drop(replaced);
         Ok(())
     }
 
     /// Adds an item to the end of the value.
     pub(crate) fn push(&self, item: StackItem) -> VmResult<()> {
-        self.inner.lock().push(item, self.read_only)
+        self.inner.lock().push(item)
     }
 
     /// Removes and returns the last item in the value.
     pub(crate) fn pop(&self) -> VmResult<StackItem> {
-        self.inner.lock().pop(self.empty, self.read_only)
+        self.inner.lock().pop()
     }
 
     /// Inserts an item at the specified index.
     pub(crate) fn insert(&self, index: usize, item: StackItem) -> VmResult<()> {
-        self.inner.lock().insert(index, item, self.read_only)
+        self.inner.lock().insert(index, item)
     }
 
     /// Removes the item at the specified index.
     pub(crate) fn remove(&self, index: usize) -> VmResult<StackItem> {
-        self.inner.lock().remove(index, self.read_only)
+        self.inner.lock().remove(index)
     }
 
     /// Gets the number of items in the value.
@@ -312,14 +304,14 @@ impl Compound {
 
     /// Removes all items from the value.
     pub(crate) fn clear(&self) -> VmResult<()> {
-        let removed = self.inner.lock().clear(self.read_only)?;
+        let removed = self.inner.lock().clear()?;
         drop(removed);
         Ok(())
     }
 
     /// Reverses the order of the items.
     pub(crate) fn reverse(&self) -> VmResult<()> {
-        self.inner.lock().reverse(self.read_only)
+        self.inner.lock().reverse()
     }
 
     /// Provides zero-copy read access to the items under the lock.
@@ -346,7 +338,11 @@ impl Compound {
     /// A deep copy of the value with the same diagnostics, frozen from stack
     /// references.
     pub(crate) fn deep_cloned_read_only(&self) -> Compound {
-        let copy = Compound::new(self.deep_cloned_items(), self.read_only, self.empty);
+        let (read_only, empty) = {
+            let guard = self.inner.lock();
+            (guard.read_only_msg, guard.empty_msg)
+        };
+        let copy = Compound::new(self.deep_cloned_items(), read_only, empty);
         copy.set_read_only(true);
         copy
     }

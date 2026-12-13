@@ -42,6 +42,7 @@ use super::*;
 /// events.push("Event 101");
 /// events.push("Event 102");
 /// ```
+#[derive(Debug)]
 pub struct PooledVec<T> {
     pub(super) inner: Vec<T>,
     max_capacity: usize,

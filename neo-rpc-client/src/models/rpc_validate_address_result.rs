@@ -10,10 +10,9 @@
 // modifications are permitted.
 
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Address validation result matching C# `RpcValidateAddressResult`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcValidateAddressResult {
     /// The address that was validated
     pub address: String,
@@ -49,6 +48,12 @@ impl RpcValidateAddressResult {
         Ok(Self { address, is_valid })
     }
 }
+
+wire_serde!(
+    RpcValidateAddressResult,
+    RpcValidateAddressResult::to_json,
+    RpcValidateAddressResult::from_json
+);
 
 #[cfg(test)]
 mod tests {

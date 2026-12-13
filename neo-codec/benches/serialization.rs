@@ -1,4 +1,6 @@
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+//! Neo codec serialization benchmarks.
+
+use criterion::{BenchmarkId, Criterion, Throughput, black_box};
 use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{UINT256_SIZE, UInt256};
 
@@ -143,11 +145,11 @@ fn bench_freeze(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_single_serialization,
-    bench_array_serialization,
-    bench_var_int_encoding,
-    bench_freeze
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_single_serialization(&mut criterion);
+    bench_array_serialization(&mut criterion);
+    bench_var_int_encoding(&mut criterion);
+    bench_freeze(&mut criterion);
+    criterion.final_summary();
+}

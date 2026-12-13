@@ -1,3 +1,5 @@
+//! Integration tests for `FindOptions` flag semantics.
+
 use neo_primitives::FindOptions;
 
 #[test]

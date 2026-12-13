@@ -5,7 +5,7 @@
 /// Peer manager operations exposed to observability layers.
 ///
 /// Provides peer connection statistics. This is a minimal observability
-/// subset of the full [`PeerManager`](crate::traits::PeerManager) trait.
+/// subset of the full `PeerManager` trait.
 pub trait PeerManagerService: Send + Sync {
     /// Current connected peer count.
     fn peer_count(&self) -> usize;

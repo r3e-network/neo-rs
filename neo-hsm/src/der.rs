@@ -13,7 +13,7 @@ const COMPONENT_SIZE: usize = 32;
 /// # Errors
 ///
 /// Returns [`HsmError::SigningFailed`] when the signature is not DER.
-pub fn signature_to_raw(der: &[u8]) -> HsmResult<Vec<u8>> {
+pub(crate) fn signature_to_raw(der: &[u8]) -> HsmResult<Vec<u8>> {
     let invalid = |message: &str| HsmError::SigningFailed(message.to_string());
 
     // SEQUENCE with a short-form length that covers exactly the rest of the
@@ -33,13 +33,23 @@ pub fn signature_to_raw(der: &[u8]) -> HsmResult<Vec<u8>> {
         read_component(der, &mut position, "r")?,
         read_component(der, &mut position, "s")?,
     ];
+    if position != der.len() {
+        return Err(invalid("Invalid DER signature length"));
+    }
 
     // Right-align each big-endian component into its 32-byte half.
     let mut raw = [0u8; 2 * COMPONENT_SIZE];
-    for (half, component) in raw.chunks_exact_mut(COMPONENT_SIZE).zip(components) {
+    for (half, component) in raw
+        .as_chunks_mut::<COMPONENT_SIZE>()
+        .0
+        .iter_mut()
+        .zip(components)
+    {
         half[COMPONENT_SIZE - component.len()..].copy_from_slice(component);
     }
-    Ok(raw.to_vec())
+    let normalized = neo_cryptography::Secp256r1Crypto::normalize_signature(&raw)
+        .map_err(|e| invalid(&format!("Invalid secp256r1 signature: {e}")))?;
+    Ok(normalized.to_vec())
 }
 
 /// Reads the INTEGER at `position` and returns its magnitude without a leading
@@ -58,10 +68,20 @@ fn read_component<'a>(der: &'a [u8], position: &mut usize, name: &str) -> HsmRes
         return Err(invalid("bad length"));
     }
     let start = *position + 2;
-    let value = der
+    let raw = der
         .get(start..start + len)
         .ok_or_else(|| invalid("truncated"))?;
-    let value = value.strip_prefix(&[0x00]).unwrap_or(value);
+    if raw[0] & 0x80 != 0 {
+        return Err(invalid("negative integer not allowed"));
+    }
+    let value = if raw[0] == 0x00 {
+        if raw.len() == 1 || (raw[1] & 0x80 == 0) {
+            return Err(invalid("non-canonical leading zero"));
+        }
+        &raw[1..]
+    } else {
+        raw
+    };
     if value.is_empty() || value.len() > COMPONENT_SIZE {
         return Err(invalid("out of range"));
     }
@@ -139,5 +159,38 @@ mod tests {
                 "accepted {der:02x?}"
             );
         }
+    }
+
+    #[test]
+    fn non_canonical_and_negative_integers_are_rejected() {
+        // Negative r (0x80 without sign padding byte 0x00)
+        let negative_r = [0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01];
+        assert!(signature_to_raw(&negative_r).is_err());
+
+        // Non-canonical leading zero padding on r (next byte has high bit 0)
+        let non_canonical_zero = [0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01];
+        assert!(signature_to_raw(&non_canonical_zero).is_err());
+
+        // Canonical zero r = 0 is still invalid for ECDSA
+        let zero_r = [0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01];
+        assert!(signature_to_raw(&zero_r).is_err());
+    }
+
+    #[test]
+    fn high_s_signature_is_normalized_to_low_s() {
+        // secp256r1 curve order n - 1
+        let high_s: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
+            0xfc, 0x63, 0x25, 0x50,
+        ];
+        // SEQUENCE(0x30, len=38), INTEGER r=1 (0x02, 0x01, 0x01), INTEGER s=n-1 (0x02, 0x21, 0x00, high_s)
+        let mut der = vec![0x30, 38, 0x02, 0x01, 0x01, 0x02, 0x21, 0x00];
+        der.extend_from_slice(&high_s);
+
+        let raw = signature_to_raw(&der).expect("high-S DER should normalize to low-S");
+        assert_eq!(raw[31], 1);
+        assert_eq!(&raw[32..63], &[0u8; 31]);
+        assert_eq!(raw[63], 1, "n - (n - 1) must normalize to 1");
     }
 }

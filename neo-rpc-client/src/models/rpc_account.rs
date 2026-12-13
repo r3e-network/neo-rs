@@ -11,10 +11,9 @@
 
 use super::super::utility::insert_optional_string;
 use neo_json::{JObject, JToken};
-use serde::{Deserialize, Serialize};
 
 /// Account information matching C# `RpcAccount`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcAccount {
     /// Account address
     pub address: String,
@@ -70,6 +69,8 @@ impl RpcAccount {
         })
     }
 }
+
+wire_serde!(RpcAccount, RpcAccount::to_json, RpcAccount::from_json);
 
 #[cfg(test)]
 mod tests {

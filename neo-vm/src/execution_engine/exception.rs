@@ -80,6 +80,12 @@ impl ExecutionEngine {
                 "The opcode ENDTRY can't be executed in a FINALLY block",
             ));
         } else if current_try_snapshot.has_finally() {
+            let finally_pointer = current_try_snapshot.finally_pointer();
+            let finally_position = usize::try_from(finally_pointer)
+                .map_err(|_| VmError::InvalidJump(finally_pointer))?;
+            if finally_position > context.script().len() {
+                return Err(VmError::InvalidJump(finally_pointer));
+            }
             let try_entry = context
                 .try_stack_last_mut()
                 .expect("try stack should not be empty");
@@ -90,17 +96,17 @@ impl ExecutionEngine {
                 .ok_or_else(|| VmError::InvalidJump(end_offset))?;
             try_entry.set_end_pointer(end_pointer);
 
-            let finally_pointer = try_entry.finally_pointer();
-            let finally_position = usize::try_from(finally_pointer)
-                .map_err(|_| VmError::InvalidJump(finally_pointer))?;
             context.set_instruction_pointer(finally_position);
         } else {
-            context.pop_try_context();
             let end_pointer = base_ip
                 .checked_add(end_offset)
                 .ok_or_else(|| VmError::InvalidJump(end_offset))?;
             let end_position =
                 usize::try_from(end_pointer).map_err(|_| VmError::InvalidJump(end_pointer))?;
+            if end_position > context.script().len() {
+                return Err(VmError::InvalidJump(end_pointer));
+            }
+            context.pop_try_context();
             context.set_instruction_pointer(end_position);
         }
 
@@ -131,8 +137,6 @@ impl ExecutionEngine {
 
         if self.uncaught_exception.is_some() {
             let exception = self.uncaught_exception.take();
-            // v3.11.2 EndFinally: ExecuteThrow(engine, engine.UncaughtException,
-            // out int refsDelta); runStats.CollectRefDelta(refsDelta);
             let refs_delta = self.execute_throw_counted(exception)?;
             self.collect_ref_delta(refs_delta);
         } else {
@@ -141,6 +145,9 @@ impl ExecutionEngine {
             let context = self
                 .current_context_mut()
                 .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+            if end_position > context.script().len() {
+                return Err(VmError::InvalidJump(end_pointer));
+            }
             context.set_instruction_pointer(end_position);
             self.is_jumping = true;
         }
@@ -160,48 +167,27 @@ impl ExecutionEngine {
     /// exception it pushes into a catch block; the delta feeds
     /// `RunStats.CollectRefDelta` for dynamic pricing.
     pub fn execute_throw_counted(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
-        let refs_before = self.reference_count();
-        self.execute_throw_inner(ex)?;
-        Ok(refs_before - self.reference_count())
+        self.execute_throw_inner(ex)
     }
 
-    fn execute_throw_inner(&mut self, ex: Option<StackItem>) -> VmResult<()> {
+    fn execute_throw_inner(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
         use crate::ExceptionHandlingState;
 
         self.uncaught_exception = ex;
 
-        let mut idx = self.invocation_stack.len();
-        while idx > 0 {
-            idx -= 1;
+        let refs_before = self.reference_count();
+        let stack_len = self.invocation_stack.len();
+        let mut pop = 0usize;
+        let mut found_handler: Option<(bool, i32, usize)> = None;
 
-            while self.invocation_stack.len() > idx + 1 {
-                if let Some(mut ctx) = self.invocation_stack.pop() {
-                    self.unload_context(&mut ctx)?;
-                    self.recycle_context_stack(&mut ctx);
-                }
-            }
-
-            if self.invocation_stack.is_empty() {
-                break;
-            }
-
-            if !self
-                .invocation_stack
-                .last()
-                .expect("context should exist")
-                .has_try_context()
-            {
-                if let Some(mut ctx) = self.invocation_stack.pop() {
-                    self.unload_context(&mut ctx)?;
-                    self.recycle_context_stack(&mut ctx);
-                }
-                continue;
-            }
-
+        // Phase 1: Scan the invocation stack top-down WITHOUT popping or unloading
+        // frames (C# JumpTable.ExecuteThrow). If no handler catches the exception,
+        // the invocation stack and host state remain intact when FAULTing.
+        for reverse_idx in 0..stack_len {
+            let frame_idx = stack_len - 1 - reverse_idx;
             loop {
                 let (state, has_finally, catch_pointer, finally_pointer) = {
-                    let context = self.invocation_stack.last().expect("context should exist");
-
+                    let context = &self.invocation_stack[frame_idx];
                     if let Some(try_context) = context.try_stack_last() {
                         (
                             try_context.state(),
@@ -217,61 +203,81 @@ impl ExecutionEngine {
                 if state == ExceptionHandlingState::Finally
                     || (state == ExceptionHandlingState::Catch && !has_finally)
                 {
-                    if let Some(context) = self.invocation_stack.last_mut() {
-                        context.pop_try_context();
-                    }
+                    self.invocation_stack[frame_idx].pop_try_context();
                     continue;
                 }
 
                 if state == ExceptionHandlingState::Try && catch_pointer >= 0 {
-                    {
-                        let context = self
-                            .invocation_stack
-                            .last_mut()
-                            .expect("context should exist");
-                        let try_context = context
-                            .try_stack_last_mut()
-                            .expect("try context should exist");
-                        try_context.set_state(ExceptionHandlingState::Catch);
-                        if let Some(exception) = self.uncaught_exception.take() {
-                            context.push(exception)?;
-                        }
-                        let catch_position = usize::try_from(catch_pointer)
-                            .map_err(|_| VmError::InvalidJump(catch_pointer))?;
-                        context.set_instruction_pointer(catch_position);
-                    }
-                    self.is_jumping = true;
-                    return Ok(());
-                }
-
-                {
-                    let context = self
-                        .invocation_stack
-                        .last_mut()
-                        .expect("context should exist");
-                    let try_context = context
-                        .try_stack_last_mut()
-                        .expect("try context should exist");
-                    try_context.set_state(ExceptionHandlingState::Finally);
+                    let catch_position = usize::try_from(catch_pointer)
+                        .map_err(|_| VmError::InvalidJump(catch_pointer))?;
+                    found_handler = Some((true, catch_pointer, catch_position));
+                } else {
                     let finally_position = usize::try_from(finally_pointer)
                         .map_err(|_| VmError::InvalidJump(finally_pointer))?;
-                    context.set_instruction_pointer(finally_position);
+                    found_handler = Some((false, finally_pointer, finally_position));
                 }
-                self.is_jumping = true;
-                return Ok(());
+                break;
             }
 
+            if found_handler.is_some() {
+                break;
+            }
+            pop += 1;
+        }
+
+        let Some((is_catch, target_pointer, target_position)) = found_handler else {
+            if let Some(exception) = self.uncaught_exception.clone() {
+                self.set_state(VMState::FAULT);
+                return Err(VmError::UnhandledException(exception));
+            }
+            return Ok(refs_before - self.reference_count());
+        };
+
+        // Phase 2: Handler located `pop` frames down — unload all inner frames first.
+        for _ in 0..pop {
             if let Some(mut ctx) = self.invocation_stack.pop() {
                 self.unload_context(&mut ctx)?;
                 self.recycle_context_stack(&mut ctx);
             }
         }
 
-        if let Some(exception) = self.uncaught_exception.clone() {
-            self.set_state(VMState::FAULT);
-            Err(VmError::UnhandledException(exception))
+        let mut refs_delta = refs_before - self.reference_count();
+        if is_catch {
+            let refs_before_push = self.reference_count();
+            {
+                let context = self
+                    .invocation_stack
+                    .last_mut()
+                    .expect("context should exist");
+                if target_position > context.script().len() {
+                    return Err(VmError::InvalidJump(target_pointer));
+                }
+                let try_context = context
+                    .try_stack_last_mut()
+                    .expect("try context should exist");
+                try_context.set_state(ExceptionHandlingState::Catch);
+                if let Some(exception) = self.uncaught_exception.take() {
+                    context.push(exception)?;
+                }
+                context.set_instruction_pointer(target_position);
+            }
+            refs_delta += self.reference_count() - refs_before_push;
         } else {
-            Ok(())
+            let context = self
+                .invocation_stack
+                .last_mut()
+                .expect("context should exist");
+            if target_position > context.script().len() {
+                return Err(VmError::InvalidJump(target_pointer));
+            }
+            let try_context = context
+                .try_stack_last_mut()
+                .expect("try context should exist");
+            try_context.set_state(ExceptionHandlingState::Finally);
+            context.set_instruction_pointer(target_position);
         }
+
+        self.is_jumping = true;
+        Ok(refs_delta)
     }
 }

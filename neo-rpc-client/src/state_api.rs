@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 /// State service API
 /// Matches C# `StateAPI`
+#[derive(Debug)]
 pub struct StateApi {
     /// The RPC client instance
     rpc_client: Arc<RpcClient>,

@@ -7,7 +7,7 @@
 mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::Block as ExecutionBlock;
 use neo_storage::persistence::providers::RocksDBStoreProvider;
@@ -45,5 +45,8 @@ fn bench_rocksdb_persist_empty_block(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_rocksdb_persist_empty_block);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_rocksdb_persist_empty_block(&mut criterion);
+    criterion.final_summary();
+}

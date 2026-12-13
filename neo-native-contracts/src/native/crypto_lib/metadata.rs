@@ -7,8 +7,8 @@ macro_rules! crypto_method_table {
             $($args)*
             ;
             {
-                safe "recoverSecp256K1", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray], returns = ByteArray, active = HfEchidna, deprecated = HfHuyao, names = ["messageHash", "signature"] => engine recover_secp256k1;
-                safe "recoverSecp256K1", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray], returns = ByteArray, active = HfHuyao, names = ["messageHash", "signature"] => engine recover_secp256k1;
+                safe "recoverSecp256K1", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray], returns = ByteArray, active = HfEchidna, deprecated = HfHuyao, nullable = true, names = ["messageHash", "signature"] => engine recover_secp256k1;
+                safe "recoverSecp256K1", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray], returns = ByteArray, active = HfHuyao, nullable = true, names = ["messageHash", "signature"] => engine recover_secp256k1;
                 safe "sha256", fee = 1 << 15, flags = [], params = [ByteArray], returns = ByteArray, names = ["data"] => args sha256;
                 safe "ripemd160", fee = 1 << 15, flags = [], params = [ByteArray], returns = ByteArray, names = ["data"] => args ripemd160;
                 safe "murmur32", fee = 1 << 13, flags = [], params = [ByteArray, Integer], returns = ByteArray, names = ["data", "seed"] => args murmur32;

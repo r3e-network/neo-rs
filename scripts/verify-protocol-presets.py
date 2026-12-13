@@ -70,7 +70,11 @@ def rpc(url: str, method: str, params: list | None = None) -> dict:
 
 def parse_preset(kind: str) -> dict:
     src = PROTOCOL_RS.read_text(encoding="utf-8")
-    m = re.search(r"pub fn %s\(\) -> Self \{(.*?)\n    \}" % kind, src, re.S)
+    m = re.search(
+        r"pub(?:\(crate\)|\(super\))?\s+fn %s\(\) -> Self \{(.*?)\n    \}" % kind,
+        src,
+        re.S,
+    )
     if not m:
         raise SystemExit(f"cannot locate {kind}() in {PROTOCOL_RS}")
     body = m.group(1)

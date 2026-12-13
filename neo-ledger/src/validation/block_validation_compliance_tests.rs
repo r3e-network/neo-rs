@@ -44,7 +44,7 @@ mod tests {
             .decode(&vector.base64)
             .expect("valid Base64 block payload");
         let mut reader = MemoryReader::new(&wire);
-        let mut block =
+        let block =
             <Block as Serializable>::deserialize(&mut reader).expect("C# block must deserialize");
 
         assert_eq!(block.index(), vector.height);

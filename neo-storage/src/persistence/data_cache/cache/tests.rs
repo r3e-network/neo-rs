@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 fn item(value: &[u8]) -> StorageItem {
     StorageItem::from_bytes(value.to_vec())
@@ -44,6 +45,11 @@ fn delete_update_delete_preserves_the_tombstone() {
         vec![(key.to_array(), None)],
         "a re-deleted key must still emit a deletion"
     );
+
+    let ledger_key = StorageKey::new(-4, vec![0x01, 0x02]);
+    cache.add(ledger_key, item(b"ledger-block-payload"));
+    let filtered = cache.extract_raw_changes_excluding_contract(-4);
+    assert_eq!(filtered, vec![(key.to_array(), None)]);
 }
 
 #[test]
@@ -65,6 +71,30 @@ fn isolated_fork_does_not_share_the_parent_read_cache() {
     assert_eq!(fork.get(&key).unwrap().to_value(), b"fork".to_vec());
     // A speculative fork write must never become visible to the parent.
     assert_eq!(parent.get(&key).unwrap().to_value(), b"parent".to_vec());
+}
+
+#[test]
+fn isolated_fork_of_cloned_overlay_reads_parent_without_committing_to_it() {
+    let key = StorageKey::new(1, b"overlay-shared".to_vec());
+    let store_get: Arc<StoreGetFn> =
+        Arc::new(|_key: &StorageKey| Some(StorageItem::from_bytes(b"base".to_vec())));
+    let parent = Arc::new(PersistenceDataCache::new_with_config(
+        false,
+        Some(store_get),
+        None,
+        untracked_read_config(),
+    ));
+    let overlay = parent.clone_cache_from_arc();
+    let fork = overlay.fork_isolated();
+
+    assert_eq!(fork.get(&key).unwrap().to_value(), b"base".to_vec());
+
+    fork.update(key.clone(), item(b"fork-only"));
+    fork.commit();
+
+    assert_eq!(fork.get(&key).unwrap().to_value(), b"fork-only".to_vec());
+    assert_eq!(overlay.get(&key).unwrap().to_value(), b"base".to_vec());
+    assert_eq!(parent.get(&key).unwrap().to_value(), b"base".to_vec());
 }
 
 #[test]
@@ -239,4 +269,338 @@ fn cache_only_unprefixed_find_uses_serialized_byte_order() {
         .map(|(key, _)| key.id())
         .collect();
     assert_eq!(ids, [10, -5]);
+}
+
+#[test]
+fn try_update_batch_uncached_invalidates_caches_without_populating_read_cache() {
+    use crate::persistence::read_cache::ReadCacheConfig;
+
+    let added_key = StorageKey::new(1, b"added".to_vec());
+    let backed_key = StorageKey::new(1, b"backed".to_vec());
+    let untouched_key = StorageKey::new(1, b"untouched".to_vec());
+    let backed_clone = backed_key.clone();
+    let untouched_clone = untouched_key.clone();
+    let store_get: Arc<StoreGetFn> = Arc::new(move |key: &StorageKey| {
+        if *key == backed_clone {
+            Some(item(b"old-backed"))
+        } else if *key == untouched_clone {
+            Some(item(b"stay"))
+        } else {
+            None
+        }
+    });
+
+    let config = DataCacheConfig {
+        track_reads_in_write_cache: false,
+        enable_read_cache: true,
+        read_cache_config: ReadCacheConfig::default(),
+        enable_hot_key_cache: true,
+        ..DataCacheConfig::default()
+    };
+    let cache = PersistenceDataCache::new_with_config(false, Some(store_get), None, config);
+
+    // Warm read_cache and hot_key_cache for backed_key and untouched_key.
+    assert_eq!(cache.get(&backed_key).unwrap().to_value(), b"old-backed");
+    assert_eq!(cache.get(&untouched_key).unwrap().to_value(), b"stay");
+    let inserts_before = cache.read_cache_stats().unwrap().inserts;
+
+    cache.try_add(added_key.clone(), item(b"initial")).unwrap();
+    let read_events = Arc::new(AtomicUsize::new(0));
+    let update_events = Arc::new(AtomicUsize::new(0));
+    let r_counter = Arc::clone(&read_events);
+    let u_counter = Arc::clone(&update_events);
+    cache.on_read(Arc::new(move |_, _, _| {
+        r_counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    cache.on_update(Arc::new(move |_, _, _| {
+        u_counter.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    cache
+        .try_update_batch_uncached(vec![
+            (added_key.clone(), item(b"updated-add")),
+            (backed_key.clone(), item(b"updated-backed")),
+        ])
+        .unwrap();
+
+    // Preserves Added -> Added vs NotFound -> Changed semantics.
+    assert_eq!(state_of(&cache, &added_key), Some(TrackState::Added));
+    assert_eq!(state_of(&cache, &backed_key), Some(TrackState::Changed));
+    assert_eq!(cache.get(&added_key).unwrap().to_value(), b"updated-add");
+    assert_eq!(
+        cache.get(&backed_key).unwrap().to_value(),
+        b"updated-backed"
+    );
+    // Batch update must NOT insert into read_cache.
+    assert_eq!(cache.read_cache_stats().unwrap().inserts, inserts_before);
+    // Registered hooks still fire.
+    assert_eq!(update_events.load(Ordering::Relaxed), 2);
+    assert_eq!(cache.get(&untouched_key).unwrap().to_value(), b"stay");
+    assert_eq!(read_events.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn single_lock_delete_and_cache_fast_paths_preserve_state_transitions() {
+    let k_added = StorageKey::new(2, b"a".to_vec());
+    let k_none = StorageKey::new(2, b"n".to_vec());
+    let k_backed = StorageKey::new(2, b"b".to_vec());
+    let k_missing = StorageKey::new(2, b"m".to_vec());
+    let k_backed_clone = k_backed.clone();
+    let store_get: Arc<StoreGetFn> =
+        Arc::new(move |key: &StorageKey| (*key == k_backed_clone).then(|| item(b"in-store")));
+    let cache = PersistenceDataCache::new_with_config(
+        false,
+        Some(store_get),
+        None,
+        DataCacheConfig::default(),
+    );
+
+    // Hot-key cache empty fast-path before any fills.
+    assert!(cache.get(&k_missing).is_none());
+    cache.delete(&k_missing);
+    assert_eq!(state_of(&cache, &k_missing), None);
+
+    // Added -> delete removes entry completely.
+    cache.try_add(k_added.clone(), item(b"v")).unwrap();
+    cache.try_delete(&k_added).unwrap();
+    assert_eq!(state_of(&cache, &k_added), None);
+
+    // TrackState::None -> delete becomes Deleted.
+    cache.try_add(k_none.clone(), item(b"v2")).unwrap();
+    cache.commit();
+    assert_eq!(state_of(&cache, &k_none), Some(TrackState::None));
+    cache.try_delete(&k_none).unwrap();
+    assert_eq!(state_of(&cache, &k_none), Some(TrackState::Deleted));
+    cache.try_delete(&k_none).unwrap();
+    assert_eq!(state_of(&cache, &k_none), Some(TrackState::Deleted));
+
+    // NotFound in dictionary + present in backing store -> Deleted.
+    cache.try_delete(&k_backed).unwrap();
+    assert_eq!(state_of(&cache, &k_backed), Some(TrackState::Deleted));
+
+    // ReadCache::remove fast-path on absent vs present key with bloom enabled.
+    let rc = ReadCache::with_defaults();
+    assert!(rc.remove(&k_missing).is_none());
+    rc.put(k_backed.clone(), item(b"rc-val"), 32);
+    assert!(rc.remove(&k_missing).is_none());
+    assert_eq!(rc.remove(&k_backed).unwrap().to_value(), b"rc-val");
+    assert!(rc.remove(&k_backed).is_none());
+}
+
+#[test]
+fn find_linear_merge_and_single_lock_batch_merge_match_canonical_semantics() {
+    let k1 = StorageKey::new(5, vec![0x01]);
+    let k2 = StorageKey::new(5, vec![0x02]);
+    let k3 = StorageKey::new(5, vec![0x03]);
+    let k4 = StorageKey::new(-2, vec![0x04]);
+
+    let backed = vec![
+        (k1.clone(), item(b"base-1")),
+        (k2.clone(), item(b"base-2")),
+        (k3.clone(), item(b"base-3")),
+    ];
+    let store_get: Arc<StoreGetFn> = {
+        let backed = backed.clone();
+        Arc::new(move |key: &StorageKey| {
+            backed
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, value)| value.clone())
+        })
+    };
+    let store_find: Arc<StoreFindFn> = Arc::new(move |prefix, direction| {
+        let prefix_bytes = prefix.map(|p| p.as_bytes().into_owned());
+        let mut rows: Vec<(StorageKey, StorageItem)> = backed
+            .iter()
+            .filter(|(k, _)| {
+                prefix_bytes
+                    .as_deref()
+                    .is_none_or(|p| k.starts_with_serialized(p))
+            })
+            .cloned()
+            .collect();
+        match direction {
+            SeekDirection::Forward => rows.sort_by(|(a, _), (b, _)| a.compare_serialized(b)),
+            SeekDirection::Backward => rows.sort_by(|(a, _), (b, _)| b.compare_serialized(a)),
+        }
+        rows
+    });
+
+    let parent = PersistenceDataCache::new_with_config(
+        false,
+        Some(store_get),
+        Some(store_find),
+        DataCacheConfig::default(),
+    );
+    let child = parent.clone_cache();
+    child.try_update(k2.clone(), item(b"override-2")).unwrap();
+    child.try_delete(&k1).unwrap();
+    child.try_add(k4.clone(), item(b"added-neg")).unwrap();
+
+    // Forward & backward linear-merged scans (with prefix and without prefix)
+    let prefix_5 = StorageKey::new(5, Vec::new());
+    let fwd: Vec<_> = child
+        .find(Some(&prefix_5), SeekDirection::Forward)
+        .map(|(k, v)| (k, v.to_value()))
+        .collect();
+    assert_eq!(
+        fwd,
+        vec![
+            (k2.clone(), b"override-2".to_vec()),
+            (k3.clone(), b"base-3".to_vec()),
+        ]
+    );
+    let bwd: Vec<_> = child
+        .find(Some(&prefix_5), SeekDirection::Backward)
+        .map(|(k, v)| (k, v.to_value()))
+        .collect();
+    assert_eq!(
+        bwd,
+        vec![
+            (k3.clone(), b"base-3".to_vec()),
+            (k2.clone(), b"override-2".to_vec()),
+        ]
+    );
+
+    // Unprefixed scan orders positive id (5) before negative id (-2 = 0xFEFFFFFF).
+    let unprefixed: Vec<_> = child
+        .find(None, SeekDirection::Forward)
+        .map(|(k, _)| k.id)
+        .collect();
+    assert_eq!(unprefixed, vec![5, 5, -2]);
+
+    // Single-lock merge_from_child applies Added, Changed, Deleted into parent.
+    parent.merge_from_child(&child);
+    assert!(parent.get(&k1).is_none());
+    assert_eq!(parent.get(&k2).unwrap().to_value(), b"override-2");
+    assert_eq!(parent.get(&k3).unwrap().to_value(), b"base-3");
+    assert_eq!(parent.get(&k4).unwrap().to_value(), b"added-neg");
+    assert!(child.tracked_items().is_empty());
+}
+
+#[test]
+fn seek_limited_paginates_past_tombstones_for_store_seek_and_store_find() {
+    use crate::persistence::ReadOnlyStore;
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::write_store::WriteStore;
+
+    let mut store = MemoryStore::new();
+    let k1 = StorageKey::new(9, vec![0x01]);
+    let k2 = StorageKey::new(9, vec![0x02]);
+    let k3 = StorageKey::new(9, vec![0x03]);
+    let k4 = StorageKey::new(9, vec![0x04]);
+    for (k, v) in [(&k1, b"v1"), (&k2, b"v2"), (&k3, b"v3"), (&k4, b"v4")] {
+        store.put(k.to_array(), v.to_vec()).unwrap();
+    }
+
+    // 1. store_seek path: delete the first 2 keys and ask for limit=2.
+    let mut seek_cache = PersistenceDataCache::new_with_config(
+        false,
+        {
+            let store = store.clone();
+            Some(Arc::new(move |key| {
+                store.try_get(&key.to_array()).map(StorageItem::from_bytes)
+            }))
+        },
+        None,
+        DataCacheConfig::default(),
+    );
+    seek_cache.set_store_seek(move |prefix, start, direction, limit| {
+        store.seek_limited(prefix, start, direction, limit)
+    });
+    seek_cache.delete(&k1);
+    seek_cache.delete(&k2);
+
+    let prefix = StorageKey::new(9, Vec::new());
+    let fwd_seek: Vec<_> = seek_cache
+        .seek_limited(Some(&prefix), None, SeekDirection::Forward, 2)
+        .into_iter()
+        .map(|(k, v)| (k, v.to_value()))
+        .collect();
+    assert_eq!(
+        fwd_seek,
+        vec![(k3.clone(), b"v3".to_vec()), (k4.clone(), b"v4".to_vec())]
+    );
+
+    // 2. store_find fallback path: delete first 2 keys and ask for limit=2.
+    let backed = vec![
+        (k1.clone(), item(b"v1")),
+        (k2.clone(), item(b"v2")),
+        (k3.clone(), item(b"v3")),
+        (k4.clone(), item(b"v4")),
+    ];
+    let find_cache = PersistenceDataCache::new_with_config(
+        false,
+        Some({
+            let backed = backed.clone();
+            Arc::new(move |key| {
+                backed
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
+        }),
+        Some(Arc::new(move |prefix_arg, direction| {
+            let p = prefix_arg.map(|k| k.as_bytes().into_owned());
+            let mut rows: Vec<_> = backed
+                .iter()
+                .filter(|(k, _)| p.as_deref().is_none_or(|pb| k.starts_with_serialized(pb)))
+                .cloned()
+                .collect();
+            if matches!(direction, SeekDirection::Backward) {
+                rows.reverse();
+            }
+            rows
+        })),
+        DataCacheConfig::default(),
+    );
+    find_cache.delete(&k1);
+    find_cache.delete(&k2);
+
+    let fwd_find: Vec<_> = find_cache
+        .seek_limited(Some(&prefix), None, SeekDirection::Forward, 2)
+        .into_iter()
+        .map(|(k, v)| (k, v.to_value()))
+        .collect();
+    assert_eq!(fwd_find, vec![(k3, b"v3".to_vec()), (k4, b"v4".to_vec())]);
+}
+
+#[test]
+fn pending_contract_writes_and_store_generation_delegate_to_parent_overlay() {
+    let mut parent_cache = PersistenceDataCache::new(false);
+    let gen_counter = Arc::new(std::sync::atomic::AtomicU64::new(77));
+    {
+        let gen_counter = Arc::clone(&gen_counter);
+        parent_cache.set_generation_source(move || gen_counter.load(Ordering::Relaxed));
+    }
+    let parent = Arc::new(parent_cache);
+    let child = Arc::new(parent.clone_cache_from_arc());
+    let grandchild = child.clone_cache_from_arc();
+
+    assert_eq!(child.store_generation(), 77);
+    assert_eq!(grandchild.store_generation(), 77);
+    assert!(!parent.has_pending_contract_writes(-7));
+    assert!(!child.has_pending_contract_writes(-7));
+    assert!(!grandchild.has_pending_contract_writes(-7));
+
+    parent.add(StorageKey::new(-7, b"fee".to_vec()), item(b"val"));
+    assert!(parent.has_pending_contract_writes(-7));
+    assert!(child.has_pending_contract_writes(-7));
+    assert!(grandchild.has_pending_contract_writes(-7));
+    assert!(!child.has_pending_contract_writes(-5));
+
+    let isolated = child.fork_isolated();
+    assert!(isolated.has_pending_contract_writes(-7));
+    assert_eq!(isolated.store_generation(), 77);
+
+    parent.commit();
+    assert!(!parent.has_pending_contract_writes(-7));
+    assert!(!child.has_pending_contract_writes(-7));
+
+    child.add(StorageKey::new(-7, b"fee2".to_vec()), item(b"val2"));
+    assert!(child.has_pending_contract_writes(-7));
+    assert!(grandchild.has_pending_contract_writes(-7));
+    child.reset();
+    assert!(!child.has_pending_contract_writes(-7));
+    assert!(!grandchild.has_pending_contract_writes(-7));
 }

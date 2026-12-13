@@ -26,13 +26,12 @@ pub trait SerializablePayload: Send + Sync {
 
     /// Computes the hash of this payload.
     ///
-    /// Default implementation: `SHA256(SHA256(hash_data()))`
+    /// Default implementation: single `SHA256(hash_data())` (matching Neo N3 `IVerifiable.Hash`).
     fn hash(&self) -> UInt256 {
         use sha2::{Digest, Sha256};
         let data = self.hash_data();
-        let first = Sha256::digest(&data);
-        let second = Sha256::digest(first);
-        UInt256::from_bytes(&second).unwrap_or_default()
+        let digest = Sha256::digest(&data);
+        UInt256::from_bytes(&digest).unwrap_or_default()
     }
 
     /// Returns the number of witnesses attached to this payload.
@@ -43,4 +42,34 @@ pub trait SerializablePayload: Send + Sync {
 
     /// Returns the verification script for the witness at the given index.
     fn verification_script(&self, index: usize) -> &[u8];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SerializablePayload;
+    use sha2::{Digest, Sha256};
+
+    struct DummyPayload(Vec<u8>);
+
+    impl SerializablePayload for DummyPayload {
+        fn hash_data(&self) -> Vec<u8> {
+            self.0.clone()
+        }
+        fn witness_count(&self) -> usize {
+            0
+        }
+        fn invocation_script(&self, _index: usize) -> &[u8] {
+            &[]
+        }
+        fn verification_script(&self, _index: usize) -> &[u8] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn default_hash_matches_single_sha256() {
+        let payload = DummyPayload(b"neo-n3-payload".to_vec());
+        let expected = Sha256::digest(b"neo-n3-payload");
+        assert_eq!(payload.hash().as_bytes(), expected.as_slice());
+    }
 }

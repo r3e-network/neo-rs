@@ -22,6 +22,7 @@ pub trait CommitPersistencePort {
 }
 
 /// Authorization decisions for Commit-bound signature egress.
+#[derive(Debug, Clone, Copy)]
 pub struct CommitEgressGuard;
 
 impl CommitEgressGuard {
@@ -207,6 +208,7 @@ mod tests {
             timestamp: 0,
             nonce: 0,
             primary_index: 0,
+            next_consensus: neo_primitives::UInt160::zero(),
             transaction_hashes: Vec::new(),
             signatures: vec![(0, recovered_signature)],
             validator_pubkeys: vec![neo_cryptography::ECPoint::infinity(

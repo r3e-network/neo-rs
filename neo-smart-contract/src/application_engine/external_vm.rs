@@ -33,11 +33,34 @@ impl<'a> ExternalVmHost<'a> {
     }
 }
 impl SyscallProvider for ExternalVmHost<'_> {
+    fn host_errors_are_fatal(&self) -> bool {
+        true
+    }
+
     fn semantics(&self) -> InterpreterSemantics {
         let limits = self.engine.vm_engine.engine().limits();
+        let pre_huyao = !self.engine.is_hardfork_enabled(Hardfork::HfHuyao);
         InterpreterSemantics {
             zero_shift_converts_to_integer: limits.zero_shift_converts_to_integer,
             pre_gorgon_collection_semantics: limits.pre_gorgon_collection_semantics,
+            pre_huyao_roll_semantics: pre_huyao,
+            pre_huyao_set_item_buffer_unsigned: pre_huyao
+                && !limits.pre_gorgon_collection_semantics,
+        }
+    }
+
+    fn interop_equals(&self, left: u64, right: u64) -> bool {
+        if left == right {
+            return true;
+        }
+        match (
+            self.runtime_items.get(&left),
+            self.runtime_items.get(&right),
+        ) {
+            (Some(StackItem::InteropInterface(a)), Some(StackItem::InteropInterface(b))) => {
+                Arc::ptr_eq(a, b) || a.value_equals(b.as_ref()).unwrap_or(false)
+            }
+            _ => false,
         }
     }
 
@@ -53,6 +76,7 @@ impl SyscallProvider for ExternalVmHost<'_> {
             profiler.record_opcode(opcode);
             profiler.record_external_instruction();
         }
+        self.engine.capture_whitelisted();
         let opcode_price = ApplicationEngine::get_opcode_price(opcode);
         if opcode_price > 0 {
             self.engine
@@ -110,6 +134,7 @@ impl ExternalVmHost<'_> {
                 entry.required_call_flags
             ));
         }
+        self.engine.capture_whitelisted();
         if entry.price > 0 {
             self.engine
                 .add_cpu_fee(entry.price)
@@ -267,15 +292,13 @@ impl ExternalVmHost<'_> {
                 let message = String::from_utf8(message_bytes).map_err(|_| {
                     "Failed to convert byte array to string: Invalid UTF-8 sequence".to_string()
                 })?;
-                let container = self
-                    .engine
-                    .script_container()
-                    .ok_or_else(|| "No script container".to_string())?;
+                let container = self.engine.script_container().cloned();
                 let script_hash = self
                     .engine
                     .current_script_hash()
                     .unwrap_or_else(UInt160::zero);
-                let event = LogEventArgs::new(Arc::clone(container), script_hash, message);
+                let event =
+                    LogEventArgs::new_with_optional_container(container, script_hash, message);
                 self.engine.emit_log_event(event);
                 Ok(())
             }
@@ -292,6 +315,7 @@ fn take_tail<T>(built: &mut Vec<T>, len: usize) -> Vec<T> {
 impl ApplicationEngine {
     pub(super) fn try_execute_with_external_vm(&mut self) -> Option<VMState> {
         let execution = self.prepare_external_vm_execution()?;
+        self.capture_whitelisted();
         let _depth = ExternalVmDepthGuard::enter();
         let mut host = ExternalVmHost::new(self, &execution);
         let result = if let Some(result_stack_limit) = execution.result_stack_limit {
@@ -316,20 +340,25 @@ impl ApplicationEngine {
                 if result.state == VMState::HALT
                     && let Err(message) = host.replace_canonical_stack(&result.stack)
                 {
+                    host.engine.capture_whitelisted();
                     return Some(
                         host.engine
                             .apply_external_vm_fault(message, instructions_executed),
                     );
                 }
+                host.engine.capture_whitelisted();
                 Some(
                     host.engine
                         .apply_external_vm_result(result, instructions_executed),
                 )
             }
-            Err(message) => Some(
-                host.engine
-                    .apply_external_vm_fault(message, instructions_executed),
-            ),
+            Err(message) => {
+                host.engine.capture_whitelisted();
+                Some(
+                    host.engine
+                        .apply_external_vm_fault(message, instructions_executed),
+                )
+            }
         }
     }
 }
@@ -388,22 +417,142 @@ impl Drop for ExternalVmDepthGuard {
         EXTERNAL_VM_DEPTH.with(|depth| depth.set(depth.get() - 1));
     }
 }
+pub(super) fn script_has_external_host_call(script: &[u8]) -> bool {
+    let Ok(instructions) = neo_vm::parse_script_instructions(script) else {
+        return true;
+    };
+    instructions
+        .into_iter()
+        .any(|instruction| matches!(instruction.opcode(), OpCode::SYSCALL | OpCode::CALLT))
+}
+
+pub(super) fn stack_item_incompatible_with_external_vm(
+    stack: &[neo_vm::StackItem],
+    has_external_host_call: bool,
+) -> bool {
+    use std::collections::HashSet;
+
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    enum CompoundId {
+        Buffer(usize),
+        Array(usize),
+        Struct(usize),
+        Map(usize),
+    }
+
+    let mut seen_compounds: HashSet<CompoundId> = HashSet::new();
+    let mut worklist: Vec<neo_vm::StackItem> = stack.to_vec();
+
+    while let Some(item) = worklist.pop() {
+        match item {
+            neo_vm::StackItem::Pointer(_) => return true,
+            neo_vm::StackItem::Buffer(buffer) => {
+                if has_external_host_call || !seen_compounds.insert(CompoundId::Buffer(buffer.id()))
+                {
+                    return true;
+                }
+            }
+            neo_vm::StackItem::Array(array) => {
+                if has_external_host_call || !seen_compounds.insert(CompoundId::Array(array.id())) {
+                    return true;
+                }
+                worklist.extend(array.items());
+            }
+            neo_vm::StackItem::Struct(structure) => {
+                if has_external_host_call
+                    || !seen_compounds.insert(CompoundId::Struct(structure.id()))
+                {
+                    return true;
+                }
+                worklist.extend(structure.items());
+            }
+            neo_vm::StackItem::Map(map) => {
+                if has_external_host_call || !seen_compounds.insert(CompoundId::Map(map.id())) {
+                    return true;
+                }
+                for (key, value) in map.iter() {
+                    worklist.push(key);
+                    worklist.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
 fn script_uses_application_engine_host(script: &[u8]) -> bool {
     let Ok(instructions) = neo_vm::parse_script_instructions(script) else {
         return true;
     };
     let invocation_stack = neo_vm::interop_hash("System.Runtime.GetInvocationStack");
+    let mut has_try = false;
+    let mut has_host_call = false;
+    let mut has_non_runtime_host_call = false;
+    let mut has_pusha = false;
+    let mut has_compound_op = false;
     for instruction in instructions {
+        let opcode = instruction.opcode();
         // Static fields are canonical contract state. Until their object identity
         // can be preserved across the ABI bridge, both initialization and every
         // initialized static slot must stay on the canonical engine.
-        if instruction.opcode() == OpCode::INITSSLOT {
+        if matches!(
+            opcode,
+            OpCode::INITSSLOT | OpCode::CALLA | OpCode::APPEND | OpCode::SETITEM
+        ) {
             return true;
+        }
+        if opcode == OpCode::PUSHA {
+            has_pusha = true;
         }
         // The fast interpreter deliberately owns caller slots and TRY frames.
         // Projecting the complete invocation stack would expose the incomplete
         // canonical mirror, so this one introspection syscall stays canonical.
-        if instruction.opcode() == OpCode::SYSCALL && instruction.token_u32() == invocation_stack {
+        if opcode == OpCode::SYSCALL {
+            let api = instruction.token_u32();
+            if api == invocation_stack {
+                return true;
+            }
+            has_host_call = true;
+            if external_runtime_syscall(api).is_none() {
+                has_non_runtime_host_call = true;
+            }
+        } else if opcode == OpCode::CALLT {
+            has_host_call = true;
+            has_non_runtime_host_call = true;
+        }
+        if matches!(opcode, OpCode::TRY | OpCode::TRY_L) {
+            has_try = true;
+        }
+        if matches!(
+            opcode,
+            OpCode::NEWBUFFER
+                | OpCode::MEMCPY
+                | OpCode::PACKMAP
+                | OpCode::PACKSTRUCT
+                | OpCode::PACK
+                | OpCode::UNPACK
+                | OpCode::NEWARRAY0
+                | OpCode::NEWARRAY
+                | OpCode::NEWARRAY_T
+                | OpCode::NEWSTRUCT0
+                | OpCode::NEWSTRUCT
+                | OpCode::NEWMAP
+                | OpCode::APPEND
+                | OpCode::SETITEM
+                | OpCode::REVERSEITEMS
+                | OpCode::REMOVE
+                | OpCode::CLEARITEMS
+                | OpCode::POPITEM
+                | OpCode::CONVERT
+        ) {
+            has_compound_op = true;
+        }
+        if (has_try && has_host_call)
+            || (has_pusha && has_host_call)
+            || (has_non_runtime_host_call && has_compound_op)
+        {
             return true;
         }
     }
@@ -497,13 +646,6 @@ fn pop_vm_bytes(
         .to_byte_string_bytes()
         .ok_or_else(|| format!("{syscall} expects a byte-convertible argument, got {value:?}"))
 }
-fn external_result_stack_limit(rvcount: i32, shares_caller_stack: bool) -> Option<usize> {
-    // Canonical RET ignores rvcount when a cloned context shares its caller's
-    // evaluation stack. Applying the limit inside the fast interpreter would
-    // discard method arguments before the shared-stack RET can run.
-    (rvcount >= 0 && !shares_caller_stack).then_some(rvcount as usize)
-}
-
 fn external_vm_trace_enabled() -> bool {
     neo_primitives::process_flag!("NEO_TRACE_EXTERNAL_VM", false)
 }

@@ -9,6 +9,7 @@ use governor::{
     DefaultDirectRateLimiter, Quota, RateLimiter, middleware::StateInformationMiddleware,
 };
 use neo_cryptography::BloomFilter;
+use neo_primitives::{UInt160, UInt256};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use tracing::{debug, warn};
@@ -142,15 +143,43 @@ impl BloomFilterState {
                 return false;
             }
         };
-        let hash_bytes = hash.to_array();
-        if filter.check(&hash_bytes) {
+        Self::matches_filter(filter, &hash, tx.signers().iter().map(|s| s.account))
+    }
+
+    fn matches_filter(
+        filter: &BloomFilter,
+        hash: &UInt256,
+        accounts: impl IntoIterator<Item = UInt160>,
+    ) -> bool {
+        if filter.check(&hash.to_array()) {
             return true;
         }
 
-        tx.signers().iter().any(|signer| {
-            let account_bytes = signer.account.as_bytes();
-            filter.check(account_bytes.as_ref())
-        })
+        accounts
+            .into_iter()
+            .any(|account| filter.check(account.as_bytes().as_ref()))
+    }
+
+    pub(super) fn matches_transaction_with_hash(&self, hash: &UInt256, tx: &Transaction) -> bool {
+        let Some(filter) = self.filter.as_ref() else {
+            return true;
+        };
+        Self::matches_filter(filter, hash, tx.signers().iter().map(|s| s.account))
+    }
+
+    pub(super) fn matches_transaction_parts(
+        &self,
+        hash: &UInt256,
+        accounts: Option<&[UInt160]>,
+    ) -> bool {
+        let Some(filter) = self.filter.as_ref() else {
+            return true;
+        };
+        Self::matches_filter(filter, hash, accounts.unwrap_or(&[]).iter().copied())
+    }
+
+    pub(super) fn has_filter(&self) -> bool {
+        self.filter.is_some()
     }
 }
 
@@ -169,6 +198,25 @@ impl RemoteNode {
 
     pub(super) fn bloom_filter_flags(&self, block: &Block) -> Option<Vec<bool>> {
         self.bloom_filter.flags(block)
+    }
+
+    pub(super) fn matches_tx_bloom_filter(
+        &self,
+        hash: &UInt256,
+        tx_accounts: Option<&[UInt160]>,
+    ) -> bool {
+        self.bloom_filter
+            .matches_transaction_parts(hash, tx_accounts)
+    }
+
+    pub(super) fn matches_tx_inventory_bloom(&self, tx: &mut Transaction) -> bool {
+        if !self.bloom_filter.has_filter() {
+            return true;
+        }
+        let Ok(hash) = tx.try_hash() else {
+            return false;
+        };
+        self.bloom_filter.matches_transaction_with_hash(&hash, tx)
     }
 }
 
@@ -358,5 +406,33 @@ mod tests {
         block.transactions = vec![tx1, tx2];
 
         assert_eq!(state.flags(&block), Some(vec![false, true]));
+    }
+
+    #[test]
+    fn matches_transaction_parts_checks_hash_and_accounts_without_tx_clone() {
+        let matched_account = UInt160::from([7u8; 20]);
+        let other_account = UInt160::from([8u8; 20]);
+        let tx = transaction_with_account(vec![OpCode::PUSH1.byte()], matched_account);
+        let tx_hash = tx.try_hash().expect("hash");
+
+        let mut filter = BloomFilter::new(256, 3, 0).expect("filter");
+        filter.add(matched_account.as_bytes().as_ref());
+        let mut state = BloomFilterState::default();
+        assert!(state.matches_transaction_parts(&tx_hash, None));
+
+        state.on_filter_load(
+            &FilterLoadPayload::create_from_bloom_filter(&filter),
+            endpoint(),
+        );
+        assert!(state.matches_transaction_parts(&tx_hash, Some(&[matched_account])));
+        assert!(!state.matches_transaction_parts(&tx_hash, Some(&[other_account])));
+        assert!(!state.matches_transaction_parts(&tx_hash, None));
+
+        filter.add(&tx_hash.to_array());
+        state.on_filter_load(
+            &FilterLoadPayload::create_from_bloom_filter(&filter),
+            endpoint(),
+        );
+        assert!(state.matches_transaction_parts(&tx_hash, None));
     }
 }

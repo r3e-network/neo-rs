@@ -1,21 +1,124 @@
 use crate::persistence::data_cache::prefetch::PrefetchConfig;
 use crate::persistence::read_cache::ReadCacheConfig;
-use crate::types::StorageKey;
-use std::collections::HashMap;
+use crate::types::{StorageItem, StorageKey};
+use hashbrown::HashMap;
+use parking_lot::RwLock;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Represents an entry in the cache.
 pub use crate::cache::Trackable;
 
+/// Shared mutable storage-item cell used by [`crate::persistence::PersistenceDataCache::find_live_items`]
+/// so [`StorageIterator`](crate) mirrors C# `DataCache.Seek` live `Trackable.Item` references.
+pub type LiveStorageItem = Arc<RwLock<StorageItem>>;
+
+/// Wraps a [`StorageItem`] in a [`LiveStorageItem`] cell.
+#[inline]
+#[must_use]
+pub fn live_storage_item(item: StorageItem) -> LiveStorageItem {
+    Arc::new(RwLock::new(item))
+}
+
+/// Fast SwissTable hasher mixing integer fields and `xxh3_64` byte slices without
+/// allocating a large streaming buffer on each lookup.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastStorageHashBuilder;
+
+#[derive(Default)]
+pub(crate) struct FastStorageHasher {
+    hash: u64,
+}
+
+impl FastStorageHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.hash = self
+            .hash
+            .rotate_left(13)
+            .wrapping_add(value)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl Hasher for FastStorageHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.hash;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.mix(xxhash_rust::xxh3::xxh3_64(bytes));
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.mix(i as u64);
+    }
+}
+
+impl BuildHasher for FastStorageHashBuilder {
+    type Hasher = FastStorageHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastStorageHasher::default()
+    }
+}
+
 /// Internal state protected by RwLock for thread-safe Copy-on-Write
 pub(crate) struct InnerState {
-    pub(crate) dictionary: HashMap<StorageKey, Trackable>,
+    pub(crate) dictionary: HashMap<StorageKey, Trackable, FastStorageHashBuilder>,
+    pub(crate) live_cells: HashMap<StorageKey, LiveStorageItem, FastStorageHashBuilder>,
 }
 
 impl InnerState {
     pub(crate) fn new() -> Self {
         Self {
-            dictionary: HashMap::new(),
+            dictionary: HashMap::with_hasher(FastStorageHashBuilder),
+            live_cells: HashMap::with_hasher(FastStorageHashBuilder),
         }
     }
 }
@@ -58,12 +161,16 @@ impl Default for DataCacheConfig {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataCacheError {
+    /// Mutation was attempted on a read-only cache.
     #[error("cache is read-only")]
     ReadOnly,
+    /// Cache entry is in an invalid tracking state for the requested operation.
     #[error("invalid cache state transition: {0}")]
     InvalidState(String),
+    /// Committing tracked changes to the backing store failed.
     #[error("unable to commit changes: {0}")]
     CommitFailed(String),
 }
 
+/// Result alias for [`PersistenceDataCache`](super::PersistenceDataCache) operations.
 pub type DataCacheResult<T = ()> = Result<T, DataCacheError>;

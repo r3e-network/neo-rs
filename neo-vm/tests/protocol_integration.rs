@@ -1,3 +1,5 @@
+//! NeoVM protocol integration tests covering serialization and opcodes.
+
 use neo_vm::{
     BinarySerializer, ExecutionEngine, ExecutionEngineLimits, JumpTable, OpCode, Script, StackItem,
     VmState,

@@ -45,7 +45,7 @@ impl From<StorageError> for neo_smart_contract::CoreError {
 /// Uses the default cache configuration, which keeps speculative prefetching
 /// disabled; callers that opt in use [`init_store_with_config`].
 #[allow(dead_code)] // default-configuration entry point kept for non-opt-in callers
-pub fn init_store(
+pub(crate) fn init_store(
     store_provider: &Arc<dyn StoreProvider>,
     storage_path: Option<&str>,
 ) -> Result<(Arc<dyn Store>, Arc<StoreCache>), StorageError> {
@@ -54,7 +54,7 @@ pub fn init_store(
 
 /// Initializes the primary store and its hydration cache with an explicit
 /// cache configuration (read cache, speculative prefetch).
-pub fn init_store_with_config(
+pub(crate) fn init_store_with_config(
     store_provider: &Arc<dyn StoreProvider>,
     storage_path: Option<&str>,
     cache_config: DataCacheConfig,
@@ -94,7 +94,7 @@ pub fn init_store_with_config(
 /// - Contract state is corrupted
 /// - Required native contract state is missing
 /// - Deserialization fails
-pub fn hydrate_native_contracts(
+pub(crate) fn hydrate_native_contracts(
     store_cache: &StoreCache,
     native_services: &neo_smart_contract::application_engine::EngineNativeServices,
     settings: &neo_protocol::ProtocolSettings,
@@ -130,7 +130,7 @@ pub fn hydrate_native_contracts(
 /// # Errors
 /// Returns `StorageError` if validation fails.
 #[cfg(test)]
-pub fn validate_chain_integrity(
+pub(crate) fn validate_chain_integrity(
     ledger: &Arc<LedgerContext>,
     header_cache: &Arc<HeaderCache>,
     expected_height: u32,

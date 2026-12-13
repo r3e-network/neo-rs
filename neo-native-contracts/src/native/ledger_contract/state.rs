@@ -24,32 +24,32 @@ const RECORD_KIND_TRANSACTION: u8 = 0x01;
 const RECORD_KIND_CONFLICT_STUB: u8 = 0x02;
 
 #[derive(Clone)]
-pub enum TransactionStateRecord {
+pub(super) enum TransactionStateRecord {
     Full(PersistedTransactionState),
     ConflictStub { block_index: u32 },
 }
 
-pub fn serialize_trimmed_block(trimmed: &TrimmedBlock) -> Result<Vec<u8>> {
+pub(super) fn serialize_trimmed_block(trimmed: &TrimmedBlock) -> Result<Vec<u8>> {
     let mut writer = BinaryWriter::new();
     <TrimmedBlock as Serializable>::serialize(trimmed, &mut writer)
         .map_err(|e| Error::serialization(e.to_string()))?;
     Ok(writer.to_bytes())
 }
 
-pub fn deserialize_trimmed_block(bytes: &[u8]) -> Result<TrimmedBlock> {
+pub(super) fn deserialize_trimmed_block(bytes: &[u8]) -> Result<TrimmedBlock> {
     let mut reader = MemoryReader::new(bytes);
     <TrimmedBlock as Serializable>::deserialize(&mut reader)
         .map_err(|e| Error::serialization(e.to_string()))
 }
 
-pub fn serialize_transaction(tx: &Transaction) -> Result<Vec<u8>> {
+pub(super) fn serialize_transaction(tx: &Transaction) -> Result<Vec<u8>> {
     let mut writer = BinaryWriter::new();
     <Transaction as Serializable>::serialize(tx, &mut writer)
         .map_err(|e| Error::serialization(e.to_string()))?;
     Ok(writer.to_bytes())
 }
 
-pub fn serialize_transaction_record(record: &TransactionStateRecord) -> Result<Vec<u8>> {
+pub(super) fn serialize_transaction_record(record: &TransactionStateRecord) -> Result<Vec<u8>> {
     let mut writer = BinaryWriter::new();
     match record {
         TransactionStateRecord::Full(state) => {
@@ -80,7 +80,7 @@ pub fn serialize_transaction_record(record: &TransactionStateRecord) -> Result<V
     Ok(writer.to_bytes())
 }
 
-pub fn deserialize_transaction_record(bytes: &[u8]) -> Result<TransactionStateRecord> {
+pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<TransactionStateRecord> {
     if bytes.is_empty() {
         return Err(Error::invalid_data(
             "transaction state record payload is empty",
@@ -121,7 +121,7 @@ pub fn deserialize_transaction_record(bytes: &[u8]) -> Result<TransactionStateRe
     }
 }
 
-pub fn serialize_hash_index_state(hash: &UInt256, index: u32) -> Result<Vec<u8>> {
+pub(super) fn serialize_hash_index_state(hash: &UInt256, index: u32) -> Result<Vec<u8>> {
     let mut writer = BinaryWriter::new();
     writer
         .write_bytes(&hash.to_bytes())
@@ -132,7 +132,7 @@ pub fn serialize_hash_index_state(hash: &UInt256, index: u32) -> Result<Vec<u8>>
     Ok(writer.to_bytes())
 }
 
-pub fn deserialize_hash_index_state(bytes: &[u8]) -> Result<HashIndexState> {
+pub(super) fn deserialize_hash_index_state(bytes: &[u8]) -> Result<HashIndexState> {
     if bytes.len() < 36 {
         return Err(Error::invalid_data(
             "HashIndexState payload is shorter than expected",

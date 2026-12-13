@@ -10,19 +10,33 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
+/// Supported HTTP model provider wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    /// OpenAI Chat Completions compatible JSON API.
     OpenAiCompatible,
+    /// Anthropic Messages API.
     Anthropic,
+    /// Local or remote Ollama `/api/chat` API.
     Ollama,
 }
 
+/// Validated environment variable name holding a provider credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct CredentialEnv(String);
 
+impl TryFrom<String> for CredentialEnv {
+    type Error = ProviderError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
 impl CredentialEnv {
+    /// Validates and constructs an uppercase environment variable reference name.
     pub fn new(name: impl Into<String>) -> Result<Self, ProviderError> {
         let name = name.into();
         let valid = !name.is_empty()
@@ -46,16 +60,20 @@ impl CredentialEnv {
         std::env::var(&self.0).map_err(|_| ProviderError::MissingCredential(self.0.clone()))
     }
 
+    /// Returns the environment variable name without reading its secret value.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.0
     }
 }
 
+/// Circuit breaker thresholds governing consecutive retryable provider failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
+    /// Number of consecutive retryable failures before opening the circuit.
     pub failure_threshold: u32,
+    /// Duration in milliseconds the circuit stays open before retrying.
     pub open_for_ms: u64,
 }
 
@@ -68,15 +86,23 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// Timeout, concurrency, request/token budget, retry, and circuit-breaker limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeLimits {
+    /// Per-attempt request and semaphore acquisition timeout in milliseconds.
     pub request_timeout_ms: u64,
+    /// Maximum number of concurrent in-flight provider calls.
     pub max_concurrency: usize,
+    /// Maximum total requests permitted over the provider's lifetime.
     pub request_budget: u64,
+    /// Maximum cumulative estimated tokens permitted over the provider's lifetime.
     pub token_budget: u64,
+    /// Maximum retry attempts after a retryable failure (at most 5).
     pub max_retries: u8,
+    /// Linear backoff base in milliseconds between retry attempts.
     pub retry_backoff_ms: u64,
+    /// Circuit breaker configuration for consecutive transient errors.
     pub circuit_breaker: CircuitBreakerConfig,
 }
 
@@ -116,21 +142,30 @@ impl RuntimeLimits {
     }
 }
 
+/// Endpoint, model, credential reference, and runtime limits for an HTTP model provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpProviderConfig {
+    /// HTTPS provider endpoint URL (or HTTP only for loopback hosts).
     pub endpoint: Url,
+    /// Model identifier passed to the provider API.
     pub model: String,
+    /// Optional environment variable holding the API bearer token or key.
     pub credential_env: Option<CredentialEnv>,
+    /// Execution limits enforced by [`GovernedProvider`].
     pub limits: RuntimeLimits,
 }
 
 impl HttpProviderConfig {
+    /// Validates model name, endpoint scheme/credentials, required credential ref, and limits.
     pub fn validate(&self, credential_required: bool) -> Result<(), ProviderError> {
         if self.model.trim().is_empty() || self.model.len() > 256 {
             return Err(ProviderError::InvalidConfig(
                 "model must be non-empty".to_owned(),
             ));
+        }
+        if let Some(credential_env) = &self.credential_env {
+            CredentialEnv::new(credential_env.name())?;
         }
         if credential_required && self.credential_env.is_none() {
             return Err(ProviderError::InvalidConfig(
@@ -156,23 +191,27 @@ impl HttpProviderConfig {
 }
 
 fn endpoint_is_allowed(endpoint: &Url) -> bool {
-    if endpoint.scheme() == "https" {
-        return true;
+    match endpoint.scheme() {
+        "https" => endpoint.host().is_some(),
+        "http" => match endpoint.host() {
+            Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+            Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        },
+        _ => false,
     }
-    endpoint.scheme() == "http"
-        && endpoint.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        })
 }
 
+/// Bounded prompt payload sent to a [`ModelProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRequest {
+    /// Fixed system instruction constraining the advisory JSON output format.
     pub system_instruction: String,
+    /// Serialized, redacted diagnostic evidence envelope.
     pub evidence_json: String,
+    /// Maximum output tokens requested from the model.
     pub max_output_tokens: u32,
 }
 
@@ -186,35 +225,55 @@ impl ModelRequest {
     }
 }
 
+/// Structured response text and optional token usage counts returned by a [`ModelProvider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelResponse {
+    /// Raw completion text returned by the model.
     pub content: String,
+    /// Prompt token count reported by the provider, if available.
     pub input_tokens: Option<u64>,
+    /// Completion token count reported by the provider, if available.
     pub output_tokens: Option<u64>,
 }
 
+/// Asynchronous advisory completion interface implemented by model providers.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    /// Submits a redacted diagnostic `request` and returns the raw model response.
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError>;
 }
 
+/// Errors returned when configuring or calling a [`ModelProvider`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderError {
+    /// Provider configuration failed validation.
     #[error("provider configuration is invalid: {0}")]
     InvalidConfig(String),
+    /// Configured credential environment variable was not set or unreadable.
     #[error("credential environment variable is unavailable: {0}")]
     MissingCredential(String),
+    /// Provider request or concurrency acquisition timed out.
     #[error("provider request timed out")]
     Timeout,
+    /// Lifetime request or token budget has been exhausted.
     #[error("provider request or token budget is exhausted")]
     BudgetExhausted,
+    /// Circuit breaker is open due to consecutive transient failures.
     #[error("provider circuit breaker is open")]
     CircuitOpen,
+    /// Underlying HTTP transport or I/O call failed.
     #[error("provider transport failed: {0}")]
     Transport(String),
+    /// Provider returned a non-success HTTP status code.
     #[error("provider returned HTTP {status}: {message}")]
-    Http { status: u16, message: String },
+    Http {
+        /// HTTP status code returned by the provider.
+        status: u16,
+        /// Truncated response body or fallback description.
+        message: String,
+    },
+    /// Provider response exceeded the size limit or lacked valid structured content.
     #[error("provider response is invalid: {0}")]
     InvalidResponse(String),
 }
@@ -234,6 +293,8 @@ struct RuntimeState {
     open_until: Option<Instant>,
 }
 
+/// Wrapper enforcing budgets, concurrency caps, timeouts, retries, and a circuit breaker.
+#[derive(Debug)]
 pub struct GovernedProvider<P> {
     inner: P,
     limits: RuntimeLimits,
@@ -242,6 +303,7 @@ pub struct GovernedProvider<P> {
 }
 
 impl<P> GovernedProvider<P> {
+    /// Wraps `inner` with validated [`RuntimeLimits`].
     pub fn new(inner: P, limits: RuntimeLimits) -> Result<Self, ProviderError> {
         let limits = limits.validate()?;
         Ok(Self {
@@ -337,6 +399,7 @@ impl<P: ModelProvider> ModelProvider for GovernedProvider<P> {
     }
 }
 
+#[derive(Debug)]
 struct HttpTransport {
     kind: ProviderKind,
     config: HttpProviderConfig,
@@ -519,12 +582,15 @@ async fn read_body_limited(response: reqwest::Response) -> Result<Vec<u8>, Provi
 }
 
 macro_rules! http_provider {
-    ($name:ident, $kind:expr) => {
+    ($name:ident, $kind:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug)]
         pub struct $name {
             inner: GovernedProvider<HttpTransport>,
         }
 
         impl $name {
+            /// Validates `config` and constructs a governed HTTP model provider.
             pub fn new(config: HttpProviderConfig) -> Result<Self, ProviderError> {
                 let limits = config.limits;
                 let transport = HttpTransport::new($kind, config)?;
@@ -546,207 +612,21 @@ macro_rules! http_provider {
     };
 }
 
-http_provider!(OpenAiCompatibleProvider, ProviderKind::OpenAiCompatible);
-http_provider!(AnthropicProvider, ProviderKind::Anthropic);
-http_provider!(OllamaProvider, ProviderKind::Ollama);
+http_provider!(
+    OpenAiCompatibleProvider,
+    ProviderKind::OpenAiCompatible,
+    "Governed OpenAI-compatible HTTP advisory model provider."
+);
+http_provider!(
+    AnthropicProvider,
+    ProviderKind::Anthropic,
+    "Governed Anthropic HTTP advisory model provider."
+);
+http_provider!(
+    OllamaProvider,
+    ProviderKind::Ollama,
+    "Governed Ollama HTTP advisory model provider."
+);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
-    use std::thread;
-
-    fn spawn_redirect_server(
-        location: &str,
-    ) -> (Url, mpsc::Receiver<String>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
-        let address = listener.local_addr().expect("redirect server address");
-        let location = location.to_owned();
-        let (request_sender, request_receiver) = mpsc::channel();
-        let task = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept provider request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set request read timeout");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).expect("read provider request");
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..count]);
-            }
-            request_sender
-                .send(String::from_utf8_lossy(&request).into_owned())
-                .expect("capture provider request");
-            let response = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write redirect response");
-        });
-        (
-            Url::parse(&format!("http://{address}/v1/complete")).expect("provider URL"),
-            request_receiver,
-            task,
-        )
-    }
-
-    fn provider_config(endpoint: Url, credential_env: &str) -> HttpProviderConfig {
-        let mut limits = RuntimeLimits::default();
-        limits.request_timeout_ms = 500;
-        limits.max_retries = 0;
-        HttpProviderConfig {
-            endpoint,
-            model: "redirect-security-test".to_owned(),
-            credential_env: Some(CredentialEnv::new(credential_env).expect("credential reference")),
-            limits,
-        }
-    }
-
-    fn request() -> ModelRequest {
-        ModelRequest {
-            system_instruction: "diagnose only".to_owned(),
-            evidence_json: "{}".to_owned(),
-            max_output_tokens: 16,
-        }
-    }
-
-    fn spawn_body_server(status: &str, chunked: bool) -> (Url, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind body server");
-        let address = listener.local_addr().expect("body server address");
-        let payload = format!(
-            "{}{}",
-            " ".repeat(MAX_RESPONSE_BYTES),
-            r#"{"choices":[{"message":{"content":"{}"}}]}"#
-        );
-        let body = if chunked {
-            let mut body = format!("{:x}\r\n", payload.len());
-            body.push_str(&payload);
-            body.push_str("\r\n0\r\n\r\n");
-            body
-        } else {
-            payload
-        };
-        let status = status.to_owned();
-        let task = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept provider request");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set request read timeout");
-            let mut buffer = [0_u8; 4096];
-            while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut buffer).expect("read provider request");
-                if count == 0 {
-                    break;
-                }
-            }
-            let framing = if chunked {
-                "Transfer-Encoding: chunked\r\n".to_owned()
-            } else {
-                format!("Content-Length: {}\r\n", body.len())
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{framing}Connection: close\r\n\r\n{body}"
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        });
-        (
-            Url::parse(&format!("http://{address}/v1/complete")).expect("provider URL"),
-            task,
-        )
-    }
-
-    #[tokio::test]
-    async fn provider_rejects_oversized_success_and_error_bodies() {
-        for (status, chunked, expected) in [
-            ("200 OK", false, "success"),
-            ("200 OK", true, "chunked"),
-            ("500 Internal Server Error", false, "error"),
-        ] {
-            let (endpoint, task) = spawn_body_server(status, chunked);
-            let mut config = provider_config(endpoint, "NEO_TEST_BODY_KEY");
-            // A loopback provider needs no credential.
-            config.credential_env = None;
-            let provider = OllamaProvider::new(config).expect("Ollama provider");
-
-            let result = provider.complete(request()).await;
-            match expected {
-                "error" => assert!(
-                    matches!(result, Err(ProviderError::Http { status: 500, .. })),
-                    "{status} chunked={chunked}: {result:?}"
-                ),
-                _ => assert!(
-                    matches!(
-                        result,
-                        Err(ProviderError::InvalidResponse(ref message)) if message.contains("limit")
-                    ),
-                    "{status} chunked={chunked}: {result:?}"
-                ),
-            }
-            task.join().expect("body server task");
-        }
-    }
-
-    #[tokio::test]
-    async fn all_llm_http_clients_reject_redirects_without_forwarding_credentials() {
-        let cases = [
-            (
-                ProviderKind::OpenAiCompatible,
-                "NEO_TEST_OPENAI_REDIRECT_KEY",
-            ),
-            (ProviderKind::Anthropic, "NEO_TEST_ANTHROPIC_REDIRECT_KEY"),
-            (ProviderKind::Ollama, "NEO_TEST_OLLAMA_REDIRECT_KEY"),
-        ];
-
-        for (kind, credential_env) in cases {
-            let credential = format!("task16-{kind:?}-secret").to_ascii_lowercase();
-            // SAFETY: this test owns unique variable names and runs all cases serially.
-            unsafe { std::env::set_var(credential_env, &credential) };
-            let redirect_target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
-            redirect_target
-                .set_nonblocking(true)
-                .expect("set redirect target nonblocking");
-            let target_address = redirect_target
-                .local_addr()
-                .expect("redirect target address");
-            let (endpoint, captured_request, redirect_task) =
-                spawn_redirect_server(&format!("http://{target_address}/credential-leak"));
-            let config = provider_config(endpoint, credential_env);
-            let provider: Box<dyn ModelProvider> = match kind {
-                ProviderKind::OpenAiCompatible => {
-                    Box::new(OpenAiCompatibleProvider::new(config).expect("OpenAI provider"))
-                }
-                ProviderKind::Anthropic => {
-                    Box::new(AnthropicProvider::new(config).expect("Anthropic provider"))
-                }
-                ProviderKind::Ollama => {
-                    Box::new(OllamaProvider::new(config).expect("Ollama provider"))
-                }
-            };
-
-            let result = provider.complete(request()).await;
-            assert!(matches!(
-                result,
-                Err(ProviderError::Http { status: 302, .. })
-            ));
-            redirect_task.join().expect("redirect server task");
-            let initial_request = captured_request
-                .recv_timeout(Duration::from_secs(1))
-                .expect("captured initial provider request")
-                .to_ascii_lowercase();
-            assert!(initial_request.contains(&credential));
-            assert!(matches!(
-                redirect_target.accept(),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-            ));
-            // SAFETY: this test removes only the unique variable it set above.
-            unsafe { std::env::remove_var(credential_env) };
-        }
-    }
-}
+mod tests;

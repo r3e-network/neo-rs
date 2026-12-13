@@ -96,6 +96,7 @@ socket2 = { workspace = true }
 
 # Cryptography
 zeroize = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

@@ -194,6 +194,18 @@ where
     inner: Option<LruIntoIter<T, ()>>,
 }
 
+impl<T> std::fmt::Debug for HashSetCacheIntoIter<T>
+where
+    T: Eq + Hash,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remaining = self.inner.as_ref().map_or(0, |iter| iter.len());
+        f.debug_struct("HashSetCacheIntoIter")
+            .field("remaining", &remaining)
+            .finish()
+    }
+}
+
 impl<T> Iterator for HashSetCacheIntoIter<T>
 where
     T: Eq + Hash,

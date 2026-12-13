@@ -17,8 +17,8 @@
 //!
 //! | Combination | Flags |
 //! |-------------|-------|
-//! | `STATES` | `READ_STATES | WRITE_STATES` |
-//! | `READ_ONLY` | `READ_STATES | ALLOW_CALL` |
+//! | `STATES` | `READ_STATES` \| `WRITE_STATES` |
+//! | `READ_ONLY` | `READ_STATES` \| `ALLOW_CALL` |
 //! | `ALL` | All flags combined |
 //!
 //! ## Example

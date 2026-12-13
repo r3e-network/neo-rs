@@ -8,6 +8,7 @@
 use crate::native::stack_value_numeric::stack_value_to_u32;
 use neo_smart_contract::error::{CoreError, CoreError as Error, CoreResult as Result};
 use neo_vm::StackValue;
+use neo_vm::{BinarySerializer, ExecutionEngineLimits};
 use num_bigint::BigInt;
 
 /// Notary deposit state (matches C# Deposit in Notary).
@@ -38,50 +39,49 @@ impl Deposit {
         &mut self,
         stack_value: StackValue,
     ) -> std::result::Result<(), CoreError> {
-        if let StackValue::Struct(items) = stack_value {
-            if items.len() < 2 {
-                return Ok(());
-            }
-
-            if let Some(amount) = items[0].to_bigint() {
-                self.amount = amount;
-            }
-
-            if let Some(till) = stack_value_to_u32(&items[1]) {
-                self.till = till;
-            }
+        let StackValue::Struct(items) = stack_value else {
+            return Err(CoreError::serialization(
+                "Invalid Notary deposit stack item: expected Struct",
+            ));
+        };
+        if items.len() != 2 {
+            return Err(CoreError::serialization(format!(
+                "Invalid Notary deposit field count: expected 2, got {}",
+                items.len()
+            )));
         }
 
+        let amount = items[0]
+            .to_bigint()
+            .ok_or_else(|| CoreError::serialization("Invalid Notary deposit amount field"))?;
+        let till = stack_value_to_u32(&items[1])
+            .ok_or_else(|| CoreError::serialization("Invalid Notary deposit till field"))?;
+
+        self.amount = amount;
+        self.till = till;
         Ok(())
     }
 }
 
-/// Serializes a Deposit to bytes (matching C# StorageItem format).
+/// Serializes a Deposit to bytes using C# `IInteroperable` `BinarySerializer` format (`Struct[amount, till]`).
 pub(super) fn serialize_deposit(deposit: &Deposit) -> Vec<u8> {
-    let amount_bytes = deposit.amount.to_signed_bytes_le();
-    let mut result = Vec::with_capacity(1 + amount_bytes.len() + 4);
-    result.push(amount_bytes.len() as u8);
-    result.extend_from_slice(&amount_bytes);
-    result.extend_from_slice(&deposit.till.to_le_bytes());
-    result
+    BinarySerializer::serialize_stack_value(
+        &deposit.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .expect("Notary Deposit StackValue serialization within default limits")
 }
 
-/// Deserializes a Deposit from bytes.
+/// Deserializes a Deposit from C# `IInteroperable` `BinarySerializer` bytes.
 pub(super) fn deserialize_deposit(data: &[u8]) -> Result<Deposit> {
     if data.is_empty() {
         return Err(Error::native_contract("Empty deposit data"));
     }
-    let amount_len = data[0] as usize;
-    if data.len() < 1 + amount_len + 4 {
-        return Err(Error::native_contract(
-            "Invalid deposit data length".to_string(),
-        ));
-    }
-    let amount_bytes = &data[1..=amount_len];
-    let amount = BigInt::from_signed_bytes_le(amount_bytes);
-    let till_bytes = &data[1 + amount_len..1 + amount_len + 4];
-    let till = u32::from_le_bytes([till_bytes[0], till_bytes[1], till_bytes[2], till_bytes[3]]);
-    Ok(Deposit::new(amount, till))
+    let stack_value = BinarySerializer::deserialize_stack_value(data)
+        .map_err(|e| Error::serialization(format!("Invalid deposit data: {e}")))?;
+    let mut deposit = Deposit::default();
+    deposit.from_stack_value(stack_value)?;
+    Ok(deposit)
 }
 
 #[cfg(test)]
@@ -90,11 +90,17 @@ mod tests {
 
     #[test]
     fn deposit_serialization_roundtrips() {
-        let deposit = Deposit::new(BigInt::from(1000000000i64), 12345);
+        let deposit = Deposit::new(BigInt::from(1_000_000_000i64), 12345);
         let data = serialize_deposit(&deposit);
         let deserialized = deserialize_deposit(&data).unwrap();
         assert_eq!(deserialized.amount, deposit.amount);
         assert_eq!(deserialized.till, deposit.till);
+
+        // Matches C# BinarySerializer encoding of StackItem.Struct([BigInt, Integer]).
+        assert_eq!(data[0], 0x41); // StackItemType::Struct
+        assert_eq!(data[1], 0x02); // 2 fields
+        assert!(deserialize_deposit(&[]).is_err());
+        assert!(deserialize_deposit(&[0x41, 0x01, 0x21, 0x01, 0x01]).is_err());
     }
 
     #[test]

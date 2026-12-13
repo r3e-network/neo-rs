@@ -7,9 +7,7 @@
 //! `TaskManager` can rely on identical semantics.
 
 use crate::p2p::payloads::{NodeCapability, VersionPayload};
-use neo_codec::Serializable;
 use neo_primitives::UInt256;
-use neo_protocol::payloads::Block;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -49,10 +47,13 @@ pub struct TaskSession {
     pub index_tasks: HashMap<u32, Instant>,
     /// Hashes that are available globally but owned by another session.
     pub available_tasks: HashSet<UInt256>,
-    /// Blocks received but not yet persisted. This holds full block payloads while
-    /// waiting for validation/persistence to complete.
-    pub received_block: HashMap<u32, Block>,
-    /// Approximate serialized bytes currently held in [`Self::received_block`].
+    /// Hashes of blocks received but not yet persisted.
+    ///
+    /// Storing only the `UInt256` digest per height instead of the full
+    /// deserialized `Block` caps per-session metadata at ~36 bytes/entry while
+    /// preserving conflicting-block and persist-mismatch detection.
+    pub received_block: HashMap<u32, UInt256>,
+    /// Approximate bytes currently held in [`Self::received_block`].
     received_block_bytes: usize,
     /// Whether the remote peer advertised the full-node capability.
     pub is_full_node: bool,
@@ -70,6 +71,10 @@ pub struct TaskSession {
     /// persisted. Their index tasks stay tracked while the block is held, so
     /// the task manager drains this to release the ones no longer held.
     evicted_received: Vec<u32>,
+    /// Heights previously requested from this peer whose index task timed out,
+    /// retained until persisted or supplied so genuine late replies can still
+    /// be accepted while blocking unsolicited block hijacking.
+    timed_out_heights: HashSet<u32>,
     /// Blocks this peer has delivered since it was registered.
     pub blocks_received: u32,
     /// When the peer last delivered a block; `None` until the first one.
@@ -152,6 +157,7 @@ impl TaskSession {
             block_task_timeouts: 0,
             last_header_request: None,
             evicted_received: Vec::new(),
+            timed_out_heights: HashSet::new(),
             blocks_received: 0,
             last_block_received: None,
             unanswered_requests: VecDeque::new(),
@@ -226,15 +232,23 @@ impl TaskSession {
         }
     }
 
+    /// Moves `last_block_received` into the past, for tests of silent peers.
+    #[cfg(test)]
+    pub fn age_last_block_received(&mut self, by: Duration) {
+        if let Some(at) = self.last_block_received.as_mut() {
+            *at -= by;
+        }
+    }
+
     /// The requests the peer has not started to answer, if it has delivered
     /// nothing at all for `timeout`, or for as long as it needs for a few
     /// blocks at the pace it kept while it had work (see
     /// [`Self::slow_answer_grace`]).
     ///
-    /// A peer that is still streaming an earlier answer has not dropped the
-    /// requests waiting behind it, so its activity, not the age of a single
-    /// request, tells a lost request. Once the peer is silent, nothing it still
-    /// holds is waited for.
+    /// A peer that is still actively streaming an earlier answer
+    /// (`last_block_received` within `timeout`) has not dropped the requests
+    /// waiting behind it. Once the peer goes silent for `timeout`, nothing it
+    /// still holds is waited for.
     pub fn unanswered_requests_timed_out(&mut self, timeout: Duration) -> Vec<(u32, u32)> {
         let Some(front) = self.unanswered_requests.front() else {
             return Vec::new();
@@ -243,7 +257,7 @@ impl TaskSession {
         if front.sent_at.elapsed() < timeout
             || self
                 .last_block_received
-                .is_some_and(|at| at > front.sent_at)
+                .is_some_and(|at| at.elapsed() < timeout)
         {
             return Vec::new();
         }
@@ -358,6 +372,7 @@ impl TaskSession {
     /// the height no longer counts as work the peer owes, so a round can hand
     /// it fresh heights sooner.
     pub fn note_height_supplied(&mut self, height: u32) {
+        self.timed_out_heights.remove(&height);
         let mut position = 0;
         while position < self.unanswered_requests.len() {
             let request = self.unanswered_requests[position];
@@ -393,6 +408,28 @@ impl TaskSession {
                     );
                     position += 2;
                 }
+            }
+        }
+    }
+
+    /// Removes all queued heights up to and including `persisted_index`.
+    pub fn prune_unanswered_up_to(&mut self, persisted_index: u32) {
+        self.timed_out_heights.retain(|&idx| idx > persisted_index);
+        let mut position = 0;
+        while position < self.unanswered_requests.len() {
+            let request = self.unanswered_requests[position];
+            if request.start_height > persisted_index {
+                position += 1;
+                continue;
+            }
+            let end = request.start_height.saturating_add(request.count);
+            if end.saturating_sub(1) <= persisted_index || request.count == 0 {
+                self.unanswered_requests.remove(position);
+            } else {
+                let trim = persisted_index - request.start_height + 1;
+                self.unanswered_requests[position].start_height += trim;
+                self.unanswered_requests[position].count -= trim;
+                position += 1;
             }
         }
     }
@@ -462,6 +499,33 @@ impl TaskSession {
         self.index_tasks.remove(&index)
     }
 
+    /// Records a height whose request on this session expired so late copies
+    /// from the same peer remain distinguishable from unsolicited blocks.
+    pub fn record_timed_out_height(&mut self, height: u32) {
+        const MAX_TIMED_OUT_HEIGHTS: usize = 4096;
+        if self.timed_out_heights.len() < MAX_TIMED_OUT_HEIGHTS {
+            self.timed_out_heights.insert(height);
+        }
+    }
+
+    /// Clears timed-out tracking once a height has been supplied or persisted.
+    pub fn clear_timed_out_height(&mut self, height: u32) {
+        self.timed_out_heights.remove(&height);
+    }
+
+    /// Returns whether this peer is currently tracked or recently timed out
+    /// for `height`, so unsolicited block payloads are rejected.
+    #[must_use]
+    pub fn was_height_requested(&self, height: u32) -> bool {
+        self.index_tasks.contains_key(&height)
+            || self.received_block.contains_key(&height)
+            || self.timed_out_heights.contains(&height)
+            || self.unanswered_requests.iter().any(|request| {
+                height >= request.start_height
+                    && height < request.start_height.saturating_add(request.count)
+            })
+    }
+
     /// Returns and clears the indexes of blocks evicted without persistence.
     pub fn drain_evicted_received_blocks(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.evicted_received)
@@ -474,6 +538,9 @@ impl TaskSession {
     {
         self.available_tasks.extend(hashes);
     }
+
+    const RECEIVED_BLOCK_ENTRY_BYTES: usize =
+        std::mem::size_of::<u32>() + std::mem::size_of::<UInt256>();
 
     /// Returns true when another unverified block must not be retained.
     #[must_use]
@@ -509,9 +576,9 @@ impl TaskSession {
         !self.received_block_budget_exhausted()
     }
 
-    /// Stores a received block for later validation.
+    /// Stores a received block hash for later validation.
     ///
-    /// Returns `false` when the per-peer byte/block budget would be exceeded
+    /// Returns `false` when the per-peer block budget would be exceeded
     /// and no higher retained index can be evicted. The caller must not treat
     /// such a block as queued for persistence and must not ask for another
     /// range while the budget is exhausted.
@@ -519,58 +586,36 @@ impl TaskSession {
     /// A block nearer the persist frontier displaces the highest retained
     /// index so the buffer cannot fill with later heights and stall the next
     /// block.
-    pub fn store_received_block(&mut self, index: u32, block: Block) -> bool {
-        let size = block.size();
-        let replaced = self.received_block.remove(&index);
-        if let Some(old) = &replaced {
-            self.received_block_bytes = self.received_block_bytes.saturating_sub(old.size());
+    pub fn store_received_block(&mut self, index: u32, block_hash: UInt256) -> bool {
+        let size = Self::RECEIVED_BLOCK_ENTRY_BYTES;
+        if let Some(existing) = self.received_block.get_mut(&index) {
+            *existing = block_hash;
+            self.note_block_received(false);
+            return true;
         }
 
         if !self.received_block_fits(size) {
-            let mut evicted = Vec::new();
-            while !self.received_block_fits(size) {
-                let Some(evict_index) = self
-                    .received_block
-                    .keys()
-                    .copied()
-                    .filter(|candidate| *candidate > index)
-                    .max()
-                else {
-                    break;
-                };
-                let Some(removed) = self.received_block.remove(&evict_index) else {
-                    break;
-                };
-                self.received_block_bytes =
-                    self.received_block_bytes.saturating_sub(removed.size());
-                evicted.push((evict_index, removed));
+            let Some(evict_index) = self
+                .received_block
+                .keys()
+                .copied()
+                .filter(|candidate| *candidate > index)
+                .max()
+            else {
+                return false;
+            };
+            if self.received_block.remove(&evict_index).is_some() {
+                self.received_block_bytes = self.received_block_bytes.saturating_sub(size);
+                self.evicted_received.push(evict_index);
             }
-
-            if self.received_block_fits(size) {
-                self.received_block.insert(index, block);
-                self.received_block_bytes = self.received_block_bytes.saturating_add(size);
-                self.evicted_received
-                    .extend(evicted.into_iter().map(|(index, _)| index));
-                self.note_block_received(replaced.is_none());
-                return true;
+            if !self.received_block_fits(size) {
+                return false;
             }
-
-            for (evict_index, removed) in evicted {
-                let removed_size = removed.size();
-                self.received_block.insert(evict_index, removed);
-                self.received_block_bytes = self.received_block_bytes.saturating_add(removed_size);
-            }
-            if let Some(old) = replaced {
-                let old_size = old.size();
-                self.received_block.insert(index, old);
-                self.received_block_bytes = self.received_block_bytes.saturating_add(old_size);
-            }
-            return false;
         }
 
-        self.received_block.insert(index, block);
+        self.received_block.insert(index, block_hash);
         self.received_block_bytes = self.received_block_bytes.saturating_add(size);
-        self.note_block_received(replaced.is_none());
+        self.note_block_received(true);
         true
     }
 
@@ -601,11 +646,13 @@ impl TaskSession {
             && self.received_block_bytes.saturating_add(size) <= Self::MAX_RECEIVED_BLOCK_BYTES
     }
 
-    /// Removes a cached received block and updates the byte accounting.
-    pub fn remove_received_block(&mut self, index: u32) -> Option<Block> {
-        let block = self.received_block.remove(&index)?;
-        self.received_block_bytes = self.received_block_bytes.saturating_sub(block.size());
-        Some(block)
+    /// Removes a cached received block hash and updates the byte accounting.
+    pub fn remove_received_block(&mut self, index: u32) -> Option<UInt256> {
+        let block_hash = self.received_block.remove(&index)?;
+        self.received_block_bytes = self
+            .received_block_bytes
+            .saturating_sub(Self::RECEIVED_BLOCK_ENTRY_BYTES);
+        Some(block_hash)
     }
 
     /// Drops a cached received block that will not be persisted from here and
@@ -618,12 +665,12 @@ impl TaskSession {
 
     /// Retains only received blocks with an index greater than `persisted`.
     pub fn retain_received_blocks_after(&mut self, persisted: u32) {
+        self.timed_out_heights.retain(|&idx| idx > persisted);
         self.received_block.retain(|&idx, _| idx > persisted);
         self.received_block_bytes = self
             .received_block
-            .values()
-            .map(Block::size)
-            .fold(0usize, usize::saturating_add);
+            .len()
+            .saturating_mul(Self::RECEIVED_BLOCK_ENTRY_BYTES);
     }
 
     /// Returns the approximate serialized bytes held in `received_block`.
@@ -657,7 +704,11 @@ impl TaskSession {
 
     /// Removes and returns any index tasks that exceeded the timeout.
     pub fn prune_timed_out_index_tasks(&mut self, timeout: Duration) -> Vec<u32> {
-        Self::prune_tasks(&mut self.index_tasks, timeout)
+        let expired = Self::prune_tasks(&mut self.index_tasks, timeout);
+        for &height in &expired {
+            self.note_height_supplied(height);
+        }
+        expired
     }
 
     /// How long the peer has gone without delivering a block.
@@ -707,128 +758,4 @@ impl TaskSession {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn block_at(index: u32) -> Block {
-        let mut block = Block::new();
-        block.header.set_index(index);
-        block
-    }
-
-    #[test]
-    fn supplied_height_leaves_the_queued_requests() {
-        let mut session = TaskSession::new(&VersionPayload::default());
-        session.note_index_request(10, 3);
-        session.note_index_request(20, 4);
-
-        // The first height of a request moves its start, a middle height
-        // splits it and the last height shortens it.
-        session.note_height_supplied(10);
-        session.note_height_supplied(22);
-        assert_eq!(session.pending_index_request(), Some((11, 2)));
-        assert_eq!(
-            session.queued_request_count(),
-            3,
-            "the split request waits too"
-        );
-        session.note_height_supplied(23);
-        assert_eq!(session.queued_request_count(), 2);
-        assert_eq!(
-            session.pending_index_request(),
-            Some((11, 2)),
-            "the request that ran empty leaves the queue"
-        );
-
-        // A height supplied at the end of the first request shortens it, the
-        // first height removes it.
-        session.note_height_supplied(12);
-        assert_eq!(session.queued_request_count(), 2);
-        assert_eq!(session.pending_index_request(), Some((11, 1)));
-        session.note_height_supplied(11);
-        assert_eq!(session.queued_request_count(), 1);
-        assert_eq!(
-            session.pending_index_request(),
-            Some((20, 2)),
-            "the request behind is waited for from its first height"
-        );
-        session.note_height_supplied(21);
-        assert_eq!(session.pending_index_request(), Some((20, 1)));
-    }
-
-    #[test]
-    fn received_block_budget_is_enforced_and_released() {
-        let mut session = TaskSession::new(&VersionPayload::default());
-
-        for index in 0..TaskSession::MAX_RECEIVED_BLOCKS as u32 {
-            assert!(session.store_received_block(index, block_at(index)));
-        }
-        assert_eq!(
-            session.received_block.len(),
-            TaskSession::MAX_RECEIVED_BLOCKS
-        );
-        assert!(
-            !session.store_received_block(
-                TaskSession::MAX_RECEIVED_BLOCKS as u32,
-                block_at(TaskSession::MAX_RECEIVED_BLOCKS as u32)
-            ),
-            "a full per-peer cache must reject new blocks"
-        );
-
-        let bytes_before = session.received_block_bytes();
-        assert!(session.remove_received_block(0).is_some());
-        assert!(session.received_block_bytes() < bytes_before);
-        assert!(
-            session.store_received_block(
-                TaskSession::MAX_RECEIVED_BLOCKS as u32,
-                block_at(TaskSession::MAX_RECEIVED_BLOCKS as u32)
-            ),
-            "space freed by persistence/removal must be reusable"
-        );
-    }
-
-    #[test]
-    fn full_received_block_cache_keeps_the_lower_index() {
-        let mut session = TaskSession::new(&VersionPayload::default());
-        let start = 1_000u32;
-        for index in start..start + TaskSession::MAX_RECEIVED_BLOCKS as u32 {
-            assert!(session.store_received_block(index, block_at(index)));
-        }
-
-        let bytes_before = session.received_block_bytes();
-        let incoming = start - 1;
-        assert!(
-            session.store_received_block(incoming, block_at(incoming)),
-            "a nearer block must displace the highest retained index"
-        );
-        let highest = start + TaskSession::MAX_RECEIVED_BLOCKS as u32 - 1;
-        assert!(session.received_block.contains_key(&incoming));
-        assert!(!session.received_block.contains_key(&highest));
-        assert_eq!(
-            session.received_block.len(),
-            TaskSession::MAX_RECEIVED_BLOCKS
-        );
-        assert_eq!(session.received_block_bytes(), bytes_before);
-        assert!(session.received_block_budget_exhausted());
-
-        assert!(
-            !session.store_received_block(highest, block_at(highest)),
-            "a higher block must not displace the persist frontier"
-        );
-        assert!(session.received_block.contains_key(&incoming));
-        assert_eq!(session.received_block_bytes(), bytes_before);
-    }
-
-    #[test]
-    fn reserve_slot_drops_highest_block_above_the_needed_height() {
-        let mut session = TaskSession::new(&VersionPayload::default());
-        let start = 5_000u32;
-        for index in start..start + TaskSession::MAX_RECEIVED_BLOCKS as u32 {
-            assert!(session.store_received_block(index, block_at(index)));
-        }
-        assert!(session.reserve_received_block_slot_for(501));
-        assert!(session.received_block.is_empty());
-        assert!(!session.received_block_budget_exhausted());
-        assert_eq!(session.received_block_bytes(), 0);
-    }
-}
+mod tests;

@@ -5,7 +5,7 @@
 //! reported as block-processing throughput. Full-block benchmarks require a
 //! replay harness with real state.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box};
 use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
@@ -73,7 +73,7 @@ fn bench_header_hash(c: &mut Criterion) {
     c.bench_function("header_hash", |b| {
         b.iter(|| {
             // Clear cached hash to force recomputation each iteration.
-            let mut h = header.clone();
+            let h = header.clone();
             black_box(h.hash());
         });
     });
@@ -104,13 +104,13 @@ fn bench_transaction_serialize(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_header_serialize,
-    bench_header_deserialize,
-    bench_header_roundtrip,
-    bench_header_hash,
-    bench_transaction_hash,
-    bench_transaction_serialize,
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_header_serialize(&mut criterion);
+    bench_header_deserialize(&mut criterion);
+    bench_header_roundtrip(&mut criterion);
+    bench_header_hash(&mut criterion);
+    bench_transaction_hash(&mut criterion);
+    bench_transaction_serialize(&mut criterion);
+    criterion.final_summary();
+}

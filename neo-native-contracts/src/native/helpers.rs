@@ -15,6 +15,7 @@ use neo_vm::BinarySerializer;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
 use num_bigint::BigInt;
+use num_traits::Zero;
 
 pub use neo_smart_contract::application_engine::NativeChainQueries;
 
@@ -77,21 +78,16 @@ pub(crate) fn stack_item_from_payload(data: &[u8]) -> StackItem {
         .unwrap_or_else(|_| StackItem::from_byte_string(data.to_vec()))
 }
 
-/// Encodes an integer the way the native contracts store and return it.
+/// Encodes an integer the way Neo N3 C# stores and returns it
+/// (`BigInteger.ToByteArrayStandard()`).
 ///
-/// The encoding is little-endian two's-complement, with zero normalized to a
-/// single `0x00` byte instead of an empty slice. Token amounts, stored integer
-/// settings and ABI return values all use that exact byte sequence, so it has a
-/// single owner here rather than a restatement per contract.
-///
-/// `PolicyContract` keeps its own encoder: policy parameters are written in a
-/// padded minimal form that encodes zero as an empty slice.
+/// The encoding is minimal little-endian two's-complement, with zero encoded as
+/// an empty slice `[]` (matching C# `StorageItem(BigInteger)`).
 pub(crate) fn encode_bigint(value: &BigInt) -> Vec<u8> {
-    let mut bytes = value.to_signed_bytes_le();
-    if bytes.is_empty() {
-        bytes.push(0);
+    if value.is_zero() {
+        return Vec::new();
     }
-    bytes
+    value.to_signed_bytes_le()
 }
 
 /// Decodes an integer stored the way [`encode_bigint`] writes it:
@@ -102,6 +98,7 @@ pub(crate) fn decode_bigint(bytes: &[u8]) -> BigInt {
 
 /// Facade exposing helper methods with the same names/semantics used by the C# port
 /// where possible. These route to protocol settings or native contracts when available.
+#[derive(Debug)]
 pub struct NativeHelpers;
 
 impl NativeHelpers {
@@ -168,10 +165,17 @@ impl NativeHelpers {
         caller: &UInt160,
         contract: &UInt160,
         method: &str,
+        has_return_value: bool,
         args: Vec<StackItem>,
     ) -> CoreResult<()> {
         let original_depth = engine.invocation_stack().len();
-        engine.call_from_native_contract_dynamic(caller, contract, method, args)?;
+        engine.call_from_native_contract_dynamic(
+            caller,
+            contract,
+            method,
+            has_return_value,
+            args,
+        )?;
         if engine.execute_until_invocation_stack_depth(original_depth) == neo_vm::VmState::FAULT {
             let message = engine
                 .fault_exception()
@@ -270,5 +274,11 @@ mod tests {
             second.hash.unwrap()
         );
         assert_eq!(*first.calls.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn encode_bigint_encodes_zero_as_empty_slice() {
+        assert!(encode_bigint(&BigInt::zero()).is_empty());
+        assert_eq!(decode_bigint(&[]), BigInt::zero());
     }
 }

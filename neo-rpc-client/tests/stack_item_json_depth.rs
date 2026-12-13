@@ -59,27 +59,37 @@ fn drop_later<T: Send + 'static>(value: T) {
 
 #[test]
 fn rpc_json_at_max_depth_on_1mib_stack() {
-    let array = on_big_stack(|| nested_arrays(LEVELS));
-    let (array, value) = on_1mib(move || {
-        let value = stack_item_rpc_json(&array, None).expect("a nested array renders");
-        (array, value)
-    });
-    let types = on_big_stack(move || {
-        let text = value.to_string();
-        drop(value);
-        text.matches("\"type\"").count()
-    });
-    assert_eq!(types, LEVELS, "one envelope per nesting level");
-
-    let (array, error) = on_1mib(move || {
-        let error = stack_item_rpc_json(&array, Some(4096))
-            .expect_err("the size budget is exhausted long before the leaf")
+    // 1. 2048-deep chain must fail cleanly with depth limit (never overflow 1 MiB thread stack).
+    let deep_array = on_big_stack(|| nested_arrays(LEVELS));
+    let (deep_array, depth_err) = on_1mib(move || {
+        let error = stack_item_rpc_json(&deep_array, None)
+            .expect_err("2048-deep array exceeds MAX_TO_JSON_DEPTH = 64")
             .to_string();
-        (array, error)
+        (deep_array, error)
     });
     assert!(
-        error.contains("Max size reached"),
-        "unexpected error: {error}"
+        depth_err.contains("depth"),
+        "unexpected depth error: {depth_err}"
     );
-    drop_later(array);
+    drop_later(deep_array);
+
+    // 2. Maximum allowed 32-level empty array chain renders cleanly on a 1 MiB stack.
+    let valid_array = on_big_stack(|| nested_arrays(32));
+    let (valid_array, value) = on_1mib(move || {
+        let value = stack_item_rpc_json(&valid_array, None)
+            .expect("32-deep empty array renders at JSON depth 63");
+        (valid_array, value)
+    });
+    assert_eq!(value.to_string().matches("\"type\"").count(), 32);
+    drop_later(valid_array);
+
+    // 3. Size budget limit still rejects oversized shallow payloads.
+    let wide = StackItem::from_array(vec![StackItem::Null; 512]);
+    let size_err = stack_item_rpc_json(&wide, Some(4096))
+        .expect_err("the size budget is exhausted by a wide array")
+        .to_string();
+    assert!(
+        size_err.contains("Max size reached"),
+        "unexpected size error: {size_err}"
+    );
 }

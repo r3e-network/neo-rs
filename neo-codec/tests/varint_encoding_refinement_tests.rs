@@ -1,5 +1,5 @@
-// Neo N3 VarInt Encoding Refinement Tests
-// Test suite for var_int.rs (lines 1-84) verification against Coq model
+//! Neo N3 VarInt Encoding Refinement Tests
+//! Test suite for `var_int.rs` (lines 1-84) verification against Coq model.
 
 use neo_codec::var_int::{encoded_len, read_var_int_prefix, write_var_int};
 

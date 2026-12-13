@@ -1,7 +1,7 @@
 //! Normative scenarios retained from core header, block, wire-parity, and
 //! transaction serialization tests, plus low-layer migration regressions.
-use neo_cryptography::{Crypto, Hex, MerkleTree};
 use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+use neo_cryptography::{Crypto, Hex, MerkleTree};
 use neo_primitives::{OracleResponseCode, SerializablePayload, UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::{BlockHeader, conversions};
 use neo_protocol::payloads::{
@@ -90,9 +90,9 @@ fn either_type_rejects_a_second_witness() {
 // Existing payload Header's three normative tests (state tests belong to ledger).
 #[test]
 fn try_hash_matches_legacy_hash_for_valid_header() {
-    let mut header = sample_header();
-    let mut legacy = header.clone();
-    assert_eq!(header.try_hash().unwrap(), Header::hash(&mut legacy));
+    let header = sample_header();
+    let legacy = header.clone();
+    assert_eq!(header.try_hash().unwrap(), Header::hash(&legacy));
 }
 #[test]
 fn try_get_hash_data_matches_serialize_unsigned() {
@@ -115,8 +115,8 @@ fn iverifiable_header_hash_uses_try_hash() {
 // Existing payload Block's six normative tests (cache validation is ledger-owned).
 #[test]
 fn block_try_hash_delegates_to_header() {
-    let mut block = sample_block();
-    let mut header = block.header.clone();
+    let block = sample_block();
+    let header = block.header.clone();
     assert_eq!(block.try_hash().unwrap(), header.try_hash().unwrap());
 }
 #[test]
@@ -289,7 +289,7 @@ mod serialization_compatibility_tests {
 
 #[test]
 fn header_hash_and_field_order_are_the_common_single_sha256_preimage() {
-    let mut header = sample_header();
+    let header = sample_header();
     let bytes = header.try_get_hash_data().unwrap();
     assert_eq!(&bytes[0..4], &0u32.to_le_bytes());
     assert_eq!(&bytes[4..36], &[0x11; 32]);

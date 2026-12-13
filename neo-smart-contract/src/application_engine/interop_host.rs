@@ -45,11 +45,16 @@ impl InteropHost for ApplicationEngine {
         engine: &mut ExecutionEngine,
         context: &ExecutionContext,
     ) -> VmResult<()> {
-        self.invalidate_fee_whitelist();
-        let state_arc =
-            context.get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-        let call_flags = state_arc.lock().call_flags;
-        engine.set_call_flags(call_flags);
+        let stack = engine.invocation_stack();
+        let is_internal_call =
+            stack.len() >= 2 && stack[stack.len() - 2].shares_evaluation_stack_with(context);
+        if !is_internal_call {
+            self.invalidate_fee_whitelist();
+            let state_arc = context
+                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+            let call_flags = state_arc.lock().call_flags;
+            engine.set_call_flags(call_flags);
+        }
         if let Some(diagnostic) = self.diagnostic.as_mut() {
             diagnostic.context_loaded(context);
         }
@@ -60,18 +65,32 @@ impl InteropHost for ApplicationEngine {
         engine: &mut ExecutionEngine,
         context: &ExecutionContext,
     ) -> VmResult<()> {
-        // CALL clones share the script, evaluation stack and ExecutionContextState
-        // with their caller. Their RET cannot change the current contract, snapshot,
-        // call flags or fee-whitelist state, so avoid repeating the cross-contract
-        // refresh on this hot path. Diagnostics still observe every unloaded frame.
-        // Script identity (not script-hash equality) is required: a dynamic self-call
-        // loads a fresh Script and must still take the cross-contract path below.
-        let is_cross_contract_unload = engine.current_context().is_none_or(|current_ctx| {
-            !std::sync::Arc::ptr_eq(&current_ctx.script_arc(), &context.script_arc())
-        });
+        // Internal CALL/CALL_L/CALLA/_initialize clones share their EvaluationStack
+        // and ExecutionContextState with their caller. Their RET cannot change the
+        // current contract, snapshot, call flags or fee-whitelist state, so avoid
+        // repeating the cross-contract refresh on this hot path. Cross-contract
+        // calls (including dynamic self-calls, which share `Arc<Script>`) allocate a
+        // fresh EvaluationStack and must run the full unload path below.
+        let popped_to_native_callback = self
+            .native_callback_depths
+            .last()
+            .copied()
+            .is_some_and(|depth| engine.invocation_stack().len() == depth);
+        if popped_to_native_callback {
+            self.native_callback_depths.pop();
+        }
+        let is_cross_contract_unload = engine
+            .current_context()
+            .is_none_or(|current_ctx| !current_ctx.shares_evaluation_stack_with(context));
         if !is_cross_contract_unload {
             if let Some(diagnostic) = self.diagnostic.as_mut() {
                 diagnostic.context_unloaded(context);
+            }
+            self.finish_pending_native_completion(engine)?;
+            if popped_to_native_callback
+                && let Some(exception) = engine.uncaught_exception().cloned()
+            {
+                return Err(neo_vm::VmError::UnhandledException(exception));
             }
             return Ok(());
         }
@@ -116,7 +135,7 @@ impl InteropHost for ApplicationEngine {
                     // the engine's visible state diverge from storage. The
                     // failed call faults the engine like any other host
                     // failure (review §4.2).
-                    snapshot.try_commit().map_err(|error| {
+                    snapshot.commit_and_drain().map_err(|error| {
                         VmError::invalid_operation_msg(format!(
                             "cross-contract snapshot commit failed: {error}"
                         ))
@@ -149,13 +168,20 @@ impl InteropHost for ApplicationEngine {
                         }
                     }
                 }
-            } else if notification_count > 0 {
-                if notification_count >= self.notifications.len() {
-                    self.notifications.clear();
-                } else {
-                    let retain = self.notifications.len() - notification_count;
-                    self.notifications.truncate(retain);
+            } else {
+                if notification_count > 0 {
+                    if notification_count >= self.notifications.len() {
+                        self.notifications.clear();
+                    } else {
+                        let retain = self.notifications.len() - notification_count;
+                        self.notifications.truncate(retain);
+                    }
                 }
+                self.contracts
+                    .retain(|hash, _| self.native_registry.is_native(hash));
+                self.contract_query_results.clear();
+                self.native_fee_whitelist.clear();
+                self.native_blocked_accounts.clear();
             }
         }
         self.refresh_context_tracking()
@@ -170,17 +196,23 @@ impl InteropHost for ApplicationEngine {
         } else {
             engine.set_call_flags(CallFlags::ALL);
         }
+        self.finish_pending_native_completion(engine)?;
+        if popped_to_native_callback && let Some(exception) = engine.uncaught_exception().cloned() {
+            return Err(neo_vm::VmError::UnhandledException(exception));
+        }
         Ok(())
     }
+
+    #[inline]
     fn pre_execute_instruction(
         &mut self,
-        _engine: &mut ExecutionEngine,
+        engine: &mut ExecutionEngine,
         instruction: &Instruction,
     ) -> VmResult<()> {
         // C# captures the whitelist flag in `_whitelisted` before every
         // instruction, so the charges made later in the same instruction see
         // the state it started with.
-        self.capture_whitelisted();
+        self.capture_whitelisted_for_engine(engine);
         if !self.use_dynamic_pricing {
             let opcode_price = Self::get_opcode_price(instruction.opcode.byte());
             if opcode_price > 0 {
@@ -193,13 +225,18 @@ impl InteropHost for ApplicationEngine {
             profiler.record_opcode(instruction.opcode.byte());
         }
         if let Some(diagnostic) = self.diagnostic.as_mut() {
-            diagnostic.pre_execute_instruction(instruction);
+            diagnostic.pre_execute_instruction_with_engine(engine, instruction);
         }
         Ok(())
     }
+    #[inline]
+    fn needs_post_execute(&self) -> bool {
+        self.use_dynamic_pricing || self.diagnostic.is_some()
+    }
+    #[inline]
     fn post_execute_instruction(
         &mut self,
-        _engine: &mut ExecutionEngine,
+        engine: &mut ExecutionEngine,
         instruction: Option<&Instruction>,
         run_stats: &neo_vm::run_stats::RunStats,
     ) -> VmResult<()> {
@@ -207,7 +244,10 @@ impl InteropHost for ApplicationEngine {
             // C# `ApplicationEngine.PostExecuteInstruction` reports the
             // implicit RET to the diagnostic when there is no current
             // instruction.
-            diagnostic.post_execute_instruction(instruction.unwrap_or(&Instruction::ret()));
+            diagnostic.post_execute_instruction_with_engine(
+                engine,
+                instruction.unwrap_or(&Instruction::ret()),
+            );
         }
         if self.use_dynamic_pricing {
             // C# charges the instruction from the `RunStats` collected while it
@@ -322,6 +362,36 @@ impl InteropHost for ApplicationEngine {
             None,
         )
         .map_err(|e| VmError::invalid_operation_msg(format!("CALLT failed: {e}")))?;
+        Ok(())
+    }
+}
+
+impl ApplicationEngine {
+    /// Completes (pops native args and pushes return value) or discards a deferred
+    /// native call once execution unwinds back to its `native_frame_depth`.
+    fn finish_pending_native_completion(&mut self, engine: &mut ExecutionEngine) -> VmResult<()> {
+        let depth = engine.invocation_stack().len();
+        if engine.uncaught_exception().is_some() {
+            while self
+                .pending_native_completions
+                .last()
+                .is_some_and(|completion| completion.native_frame_depth >= depth)
+            {
+                self.pending_native_completions.pop();
+            }
+            return Ok(());
+        }
+        if let Some(completion) = self
+            .pending_native_completions
+            .pop_if(|completion| completion.native_frame_depth == depth)
+        {
+            for _ in 0..completion.arg_count {
+                engine.pop()?;
+            }
+            if let Some(return_item) = completion.return_item {
+                engine.push(return_item)?;
+            }
+        }
         Ok(())
     }
 }

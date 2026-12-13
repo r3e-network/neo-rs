@@ -91,8 +91,7 @@ impl RemoteNode {
         self.send_wire_message(&message).await
     }
     pub(super) async fn send_wire_message(&mut self, message: &NetworkMessage) -> ActorResult {
-        let mut connection = self.connection.lock().await;
-        if let Err(err) = connection.send_message(message).await {
+        if let Err(err) = self.writer.send_message_immediate(message).await {
             if err.is_timeout() {
                 crate::p2p::timeouts::inc_write_timeout();
             }
@@ -101,21 +100,6 @@ impl RemoteNode {
                 endpoint = %self.endpoint,
                 error = %err,
                 "failed to send message to peer"
-            );
-            return Err(neo_actors::ActorRuntimeError::system(err.to_string()));
-        }
-
-        // Flush every outbound message so protocol-critical requests (headers/getdata/etc.)
-        // are put on the wire immediately instead of waiting for buffer thresholds.
-        if let Err(err) = connection.flush().await {
-            if err.is_timeout() {
-                crate::p2p::timeouts::inc_write_timeout();
-            }
-            tracing::warn!(
-                target: "neo",
-                endpoint = %self.endpoint,
-                error = %err,
-                "failed to flush outbound message"
             );
             return Err(neo_actors::ActorRuntimeError::system(err.to_string()));
         }

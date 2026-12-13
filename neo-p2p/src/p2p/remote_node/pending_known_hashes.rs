@@ -1,12 +1,13 @@
 //! Tracks recently announced hashes to avoid duplicate inventory processing.
-use indexmap::IndexMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use neo_primitives::UInt256;
 
 /// Tracks hashes announced by peers to avoid re-requesting/duplicating inventories.
 pub(crate) struct PendingKnownHashes {
-    inner: IndexMap<UInt256, Instant>,
+    inner: HashMap<UInt256, Instant>,
+    order: VecDeque<(UInt256, Instant)>,
     capacity: usize,
 }
 
@@ -17,13 +18,22 @@ pub(super) const PENDING_KNOWN_HASH_TTL: Duration = Duration::from_secs(60);
 impl PendingKnownHashes {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            inner: IndexMap::with_capacity(capacity.max(1)),
+            inner: HashMap::with_capacity(capacity.max(1)),
+            order: VecDeque::with_capacity(capacity.max(1)),
             capacity,
         }
     }
 
     pub(crate) fn contains(&self, hash: &UInt256) -> bool {
         self.inner.contains_key(hash)
+    }
+
+    fn compact_if_bloated(&mut self) {
+        let limit = self.capacity.saturating_mul(4).max(64);
+        if self.order.len() > limit {
+            self.order
+                .retain(|(hash, timestamp)| self.inner.get(hash).copied() == Some(*timestamp));
+        }
     }
 
     /// Attempts to add a hash to the pending set.
@@ -34,9 +44,14 @@ impl PendingKnownHashes {
             self.prune_older_than(cutoff);
         }
 
-        // If at capacity after pruning, remove oldest entry to make room
+        // If at capacity after pruning, remove oldest live entry to make room
         if self.inner.len() >= self.capacity && !self.inner.is_empty() {
-            self.inner.shift_remove_index(0);
+            while let Some((oldest_hash, oldest_ts)) = self.order.pop_front() {
+                if self.inner.get(&oldest_hash).copied() == Some(oldest_ts) {
+                    self.inner.remove(&oldest_hash);
+                    break;
+                }
+            }
         }
 
         if self.inner.contains_key(&hash) {
@@ -44,27 +59,31 @@ impl PendingKnownHashes {
         }
 
         self.inner.insert(hash, timestamp);
+        self.order.push_back((hash, timestamp));
+        self.compact_if_bloated();
         true
     }
 
     pub(crate) fn remove(&mut self, hash: &UInt256) -> bool {
-        self.inner.shift_remove(hash).is_some()
+        self.inner.remove(hash).is_some()
     }
 
     pub(crate) fn clear(&mut self) {
         self.inner.clear();
+        self.order.clear();
     }
 
     pub(crate) fn prune_older_than(&mut self, cutoff: Instant) -> usize {
         let mut removed = 0;
-        while let Some((_, timestamp)) = self.inner.get_index(0) {
-            if *timestamp >= cutoff {
+        while let Some(&(front_hash, front_ts)) = self.order.front() {
+            if front_ts >= cutoff {
                 break;
             }
-            if self.inner.shift_remove_index(0).is_none() {
-                break;
+            self.order.pop_front();
+            if self.inner.get(&front_hash).copied() == Some(front_ts) {
+                self.inner.remove(&front_hash);
+                removed += 1;
             }
-            removed += 1;
         }
         removed
     }
@@ -206,5 +225,23 @@ mod tests {
         assert!(!cache.contains(&make_hash(1)));
         assert!(!cache.contains(&make_hash(2)));
         assert_eq!(cache.inner.len(), 0);
+    }
+
+    #[test]
+    fn lazy_remove_reinsertion_and_compaction_preserve_fifo() {
+        let now = Instant::now();
+        let mut cache = PendingKnownHashes::new(2);
+
+        assert!(cache.try_add(make_hash(1), now));
+        assert!(cache.try_add(make_hash(2), now));
+        assert!(cache.remove(&make_hash(1)));
+        assert!(cache.try_add(make_hash(1), now + Duration::from_secs(1)));
+        assert_eq!(cache.inner.len(), 2);
+
+        // Adding a third item must evict hash(2), not the newly re-inserted hash(1).
+        assert!(cache.try_add(make_hash(3), now + Duration::from_secs(2)));
+        assert!(cache.contains(&make_hash(1)));
+        assert!(!cache.contains(&make_hash(2)));
+        assert!(cache.contains(&make_hash(3)));
     }
 }

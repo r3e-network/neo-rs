@@ -28,6 +28,7 @@ struct BalanceChangeRecord {
 }
 
 /// NEP-17 token tracker.
+#[derive(Debug)]
 pub struct Nep17Tracker {
     base: TrackerBase,
 }
@@ -91,7 +92,7 @@ impl Nep17Tracker {
         let Ok(balance_item) = engine.peek(0) else {
             return;
         };
-        let Ok(balance) = balance_item.as_integer() else {
+        let neo_vm::StackItem::Integer(balance) = balance_item else {
             TrackerBase::log(
                 self.track_name(),
                 "balanceOf returned non-integer",
@@ -99,6 +100,7 @@ impl Nep17Tracker {
             );
             return;
         };
+        let balance = balance.into_bigint();
 
         if balance.is_zero() {
             let _ = self.base.delete(NEP17_BALANCE_PREFIX, &key);

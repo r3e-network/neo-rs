@@ -59,6 +59,7 @@ pub(super) struct ContractStorage {
 }
 
 /// ContractManagement native contract
+#[derive(Debug)]
 pub struct ContractManagement {
     pub(super) id: i32,
     pub(super) hash: UInt160,
@@ -184,13 +185,21 @@ impl ContractManagement {
         data: &[u8],
         is_update: bool,
     ) -> Result<()> {
-        let args = vec![
-            stack_item_from_payload(data),
-            StackItem::from_bool(is_update),
-        ];
+        let data_item = engine
+            .native_any_arg(2)
+            .cloned()
+            .unwrap_or_else(|| stack_item_from_payload(data));
+        let args = vec![data_item, StackItem::from_bool(is_update)];
         // C# awaits CallFromNativeContractAsync before SendNotification, so
         // _initialize and _deploy (and their notifications) finish first.
-        NativeHelpers::call_contract_method(engine, &self.hash, contract_hash, "_deploy", args)
+        NativeHelpers::call_contract_method(
+            engine,
+            &self.hash,
+            contract_hash,
+            "_deploy",
+            false,
+            args,
+        )
     }
 
     /// Creates a new ContractManagement instance

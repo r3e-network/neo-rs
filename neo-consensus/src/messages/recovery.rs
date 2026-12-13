@@ -73,6 +73,11 @@ impl Serializable for ChangeViewPayloadCompact {
         let original_view_number = reader.read_u8()?;
         let timestamp = reader.read_u64()?;
         let invocation_script = reader.read_var_bytes(MAX_INVOCATION_SCRIPT)?;
+        if invocation_script.is_empty() {
+            return Err(neo_codec::IoError::invalid_data(
+                "Recovery compact invocation script cannot be empty.",
+            ));
+        }
         Ok(Self {
             validator_index,
             original_view_number,
@@ -107,6 +112,11 @@ impl Serializable for PreparationPayloadCompact {
     fn deserialize(reader: &mut MemoryReader) -> neo_codec::IoResult<Self> {
         let validator_index = reader.read_u8()?;
         let invocation_script = reader.read_var_bytes(MAX_INVOCATION_SCRIPT)?;
+        if invocation_script.is_empty() {
+            return Err(neo_codec::IoError::invalid_data(
+                "Recovery compact invocation script cannot be empty.",
+            ));
+        }
         Ok(Self {
             validator_index,
             invocation_script,
@@ -143,6 +153,11 @@ impl Serializable for CommitPayloadCompact {
         let validator_index = reader.read_u8()?;
         let signature = reader.read_bytes(64)?;
         let invocation_script = reader.read_var_bytes(MAX_INVOCATION_SCRIPT)?;
+        if invocation_script.is_empty() {
+            return Err(neo_codec::IoError::invalid_data(
+                "Recovery compact invocation script cannot be empty.",
+            ));
+        }
         Ok(Self {
             view_number,
             validator_index,
@@ -321,6 +336,12 @@ impl RecoveryMessage {
             deserialize_array::<CommitPayloadCompact>(&mut reader, u8::MAX as usize)
                 .map_err(|_| crate::ConsensusError::invalid_proposal("RecoveryMessage commits"))?;
 
+        if reader.position() != data.len() {
+            return Err(crate::ConsensusError::invalid_proposal(
+                "RecoveryMessage trailing bytes",
+            ));
+        }
+
         Ok(Self {
             block_index,
             view_number,
@@ -446,5 +467,44 @@ mod tests {
         expected.extend_from_slice(&[0xFF, 0x00]);
 
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn test_recovery_deserialize_rejects_trailing_bytes() {
+        let msg = RecoveryMessage::new(100, 0, 1);
+        let mut bytes = msg.serialize();
+        bytes.push(0x00);
+        assert!(RecoveryMessage::deserialize(&bytes, 100, 0, 1).is_err());
+    }
+
+    #[test]
+    fn compact_payloads_reject_empty_invocation_script() {
+        let cv = ChangeViewPayloadCompact {
+            validator_index: 0,
+            original_view_number: 0,
+            timestamp: 1,
+            invocation_script: Vec::new(),
+        };
+        let mut msg_cv = RecoveryMessage::new(100, 0, 1);
+        msg_cv.change_view_messages.push(cv);
+        assert!(RecoveryMessage::deserialize(&msg_cv.serialize(), 100, 0, 1).is_err());
+
+        let prep = PreparationPayloadCompact {
+            validator_index: 0,
+            invocation_script: Vec::new(),
+        };
+        let mut msg_prep = RecoveryMessage::new(100, 0, 1);
+        msg_prep.preparation_messages.push(prep);
+        assert!(RecoveryMessage::deserialize(&msg_prep.serialize(), 100, 0, 1).is_err());
+
+        let commit = CommitPayloadCompact {
+            view_number: 0,
+            validator_index: 0,
+            signature: vec![0x11; 64],
+            invocation_script: Vec::new(),
+        };
+        let mut msg_commit = RecoveryMessage::new(100, 0, 1);
+        msg_commit.commit_messages.push(commit);
+        assert!(RecoveryMessage::deserialize(&msg_commit.serialize(), 100, 0, 1).is_err());
     }
 }

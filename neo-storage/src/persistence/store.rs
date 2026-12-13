@@ -1,8 +1,9 @@
 use super::{
-    read_cache::ReadCacheStatsSnapshot, read_only_store::ReadOnlyStore,
-    store_snapshot::StoreSnapshot, write_batch_buffer::WriteBatchStatsSnapshot,
-    write_store::WriteStore,
+    commit_profile::StoreCommitProfiler, read_cache::ReadCacheStatsSnapshot,
+    read_only_store::ReadOnlyStore, store_snapshot::StoreSnapshot,
+    write_batch_buffer::WriteBatchStatsSnapshot, write_store::WriteStore,
 };
+use crate::types::StorageKey;
 use parking_lot::RwLock;
 use std::any::Any;
 use std::path::Path;
@@ -201,6 +202,17 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// cannot report a version fall back to `0`, which disables that check.
     fn state_generation(&self) -> u64 {
         0
+    }
+
+    /// Commits tracked `(key, value)` entries directly to the backend without
+    /// opening a point-in-time snapshot. Returns `None` when the backend uses
+    /// the standard snapshot commit path.
+    fn commit_tracked_entries(
+        &self,
+        _entries: &mut [(&StorageKey, Option<&[u8]>)],
+        _profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        None
     }
 
     /// Downcast support for concrete implementations.

@@ -13,18 +13,29 @@ pub const MAX_UNKNOWN_CAPABILITY_DATA: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeCapability {
     /// The node is listening on a TCP port.
-    TcpServer { port: u16 },
+    TcpServer {
+        /// Listening TCP port.
+        port: u16,
+    },
     /// The node is listening on a WebSocket port.
-    WsServer { port: u16 },
+    WsServer {
+        /// Listening WebSocket port.
+        port: u16,
+    },
     /// The node disables peer-to-peer compression.
     DisableCompression,
     /// The node maintains the full current state.
-    FullNode { start_height: u32 },
+    FullNode {
+        /// Earliest block height retained by the full node.
+        start_height: u32,
+    },
     /// The node stores full historical blocks.
     ArchivalNode,
     /// Any capability not recognised by this implementation.
     Unknown {
+        /// Capability type tag.
         ty: NodeCapabilityType,
+        /// Opaque capability payload bytes.
         data: Vec<u8>,
     },
 }
@@ -79,10 +90,12 @@ impl NodeCapability {
     }
 }
 
+/// Computes the serialized byte length of a slice of node capabilities.
 pub fn node_capabilities_size(capabilities: &[NodeCapability]) -> usize {
     helper::get_var_size_serializable_slice(capabilities)
 }
 
+/// Serializes a list of node capabilities into `writer`.
 pub fn serialize_node_capabilities(
     capabilities: &[NodeCapability],
     writer: &mut BinaryWriter,
@@ -90,6 +103,7 @@ pub fn serialize_node_capabilities(
     helper::serialize_array(capabilities, writer)
 }
 
+/// Deserializes up to `max` node capabilities and rejects duplicate known types.
 pub fn deserialize_node_capabilities(
     reader: &mut MemoryReader,
     max: usize,

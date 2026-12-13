@@ -303,6 +303,14 @@ pub struct WalletManager {
     factories: Vec<Box<dyn WalletFactory>>,
 }
 
+impl std::fmt::Debug for WalletManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletManager")
+            .field("factories", &self.factories.len())
+            .finish()
+    }
+}
+
 impl WalletManager {
     /// Creates a new wallet manager with no registered factories.
     #[must_use]

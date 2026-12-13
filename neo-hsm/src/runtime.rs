@@ -28,6 +28,16 @@ pub struct HsmRuntime {
     pub address_version: u8,
 }
 
+impl std::fmt::Debug for HsmRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HsmRuntime")
+            .field("device_info", self.signer.device_info())
+            .field("active_key", &self.active_key)
+            .field("address_version", &self.address_version)
+            .finish_non_exhaustive()
+    }
+}
+
 impl HsmRuntime {
     /// Returns information reported by the connected hardware device.
     pub fn device_info(&self) -> &HsmDeviceInfo {
@@ -242,20 +252,21 @@ mod tests {
         )
         .with_skip_pin(true);
 
-        let error = initialize_with_config(config, 0x35, &ConsoleCredentialProvider)
-            .await
-            .err()
-            .expect("PIN bypass must fail closed");
+        let Err(error) = initialize_with_config(config, 0x35, &ConsoleCredentialProvider).await
+        else {
+            panic!("PIN bypass must fail closed");
+        };
         assert!(error.to_string().contains("cannot be skipped"));
     }
 
     #[cfg(not(feature = "hsm-ledger"))]
     #[tokio::test]
     async fn ledger_feature_is_required_without_software_fallback() {
-        let error = initialize_with_config(HsmConfig::ledger(0), 0x35, &ConsoleCredentialProvider)
-            .await
-            .err()
-            .expect("missing Ledger feature must fail closed");
+        let Err(error) =
+            initialize_with_config(HsmConfig::ledger(0), 0x35, &ConsoleCredentialProvider).await
+        else {
+            panic!("missing Ledger feature must fail closed");
+        };
         assert!(error.to_string().contains("hsm-ledger"));
     }
 

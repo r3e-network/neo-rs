@@ -9,7 +9,7 @@ use super::parsing::{
 };
 
 /// Converts a `neo-json` representation of an RPC stack item into `neo-vm-rs`.
-pub fn stack_item_from_json(json: &JObject) -> Result<StackValue, String> {
+pub(super) fn stack_item_from_json(json: &JObject) -> Result<StackValue, String> {
     let item_type = json
         .get("type")
         .and_then(neo_json::JToken::as_string)
@@ -78,7 +78,7 @@ pub fn stack_item_from_json(json: &JObject) -> Result<StackValue, String> {
 }
 
 /// Converts an RPC stack value into its `neo-json` representation.
-pub fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
+pub(super) fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
     let mut json = JObject::new();
     json.insert(
         "type".to_string(),
@@ -131,11 +131,11 @@ pub fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
     Ok(json)
 }
 
-pub fn stack_items_to_json(items: &[StackValue]) -> Result<JToken, String> {
+pub(crate) fn stack_items_to_json(items: &[StackValue]) -> Result<JToken, String> {
     fallible_object_array(items, stack_item_to_json)
 }
 
-pub fn stack_items_from_json_field(json: &JObject, field: &str) -> Vec<StackValue> {
+pub(crate) fn stack_items_from_json_field(json: &JObject, field: &str) -> Vec<StackValue> {
     parse_object_array_lossy(json, field, stack_item_from_json)
 }
 
@@ -190,17 +190,17 @@ fn insert_base64_value(json: &mut JObject, bytes: &[u8]) {
     json.insert("value".to_string(), JToken::String(Base64::encode(bytes)));
 }
 
-pub fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
+pub(super) fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
     value
         .to_bigint()
         .ok_or_else(|| format!("Cannot convert {} to Integer", stack_value_type_name(value)))
 }
 
-pub fn stack_value_to_bool(value: &StackValue) -> bool {
+pub(super) fn stack_value_to_bool(value: &StackValue) -> bool {
     value.to_bool()
 }
 
-pub fn stack_value_to_string(value: &StackValue) -> Result<String, String> {
+pub(super) fn stack_value_to_string(value: &StackValue) -> Result<String, String> {
     match value {
         StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
             String::from_utf8(bytes.clone()).map_err(|err| err.to_string())

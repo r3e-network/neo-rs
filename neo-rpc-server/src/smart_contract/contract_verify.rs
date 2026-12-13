@@ -20,8 +20,8 @@ use crate::rpc_server::RpcServer;
 use neo_vm::OpCode;
 
 use super::helpers::{
-    final_rpc_vm_state_string, internal_error, invalid_params, parse_contract_parameters,
-    parse_signers_and_witnesses, stack_item_to_json_limited,
+    DEFAULT_RESPONSE_BUDGET_BYTES, final_rpc_vm_state_string, internal_error, invalid_params,
+    parse_contract_parameters, parse_signers_and_witnesses, stack_item_to_json_limited,
 };
 
 pub(super) fn invoke_contract_verify(
@@ -49,7 +49,8 @@ pub(super) fn invoke_contract_verify(
 
     let verify_method = contract
         .manifest
-        .get_method("verify")
+        .abi
+        .get_method_ref("verify", parameters.len())
         .cloned()
         .ok_or_else(|| {
             RpcException::from(rpc_error_factory::invalid_contract_verification_hash(
@@ -94,7 +95,7 @@ pub(super) fn invoke_contract_verify(
         Some(tx_container),
         Arc::clone(&snapshot_cache),
         None,
-        system.settings().clone(),
+        system.settings_arc(),
         server.settings().max_gas_invoke,
         None,
         neo_native_contracts::native::composition::default_native_services(),
@@ -113,36 +114,31 @@ pub(super) fn invoke_contract_verify(
     engine.execute_allow_fault();
 
     let state = final_rpc_vm_state_string(engine.state())?;
-    let mut exception = engine
+    let exception = engine
         .fault_exception()
         .map_or(Value::Null, |message| Value::String(message.to_string()));
 
     let mut stack_items = Vec::new();
-    let mut stack_error: Option<RpcException> = None;
+    let mut response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
     for item in engine.result_stack().iter() {
-        match stack_item_to_json_limited(item, None, server.settings().max_stack_size) {
+        match stack_item_to_json_limited(
+            item,
+            None,
+            server.settings().max_stack_size,
+            &mut response_budget,
+        ) {
             Ok(value) => stack_items.push(value),
-            Err(err) => {
-                stack_error = Some(err);
-                break;
-            }
+            Err(err) => stack_items.push(Value::String(format!("error: {err}"))),
         }
     }
-    if let Some(err) = stack_error.as_ref() {
-        exception = Value::String(err.to_string());
-    }
 
-    let mut result = json!({
+    let result = json!({
         "script": Base64::encode(&invocation_script),
         "state": state,
         "gasconsumed": engine.fee_consumed().to_string(),
         "exception": exception,
+        "stack": stack_items,
     });
-    if stack_error.is_none()
-        && let Value::Object(ref mut obj) = result
-    {
-        obj.insert("stack".to_string(), Value::Array(stack_items));
-    }
 
     Ok(result)
 }

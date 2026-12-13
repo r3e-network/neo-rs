@@ -64,6 +64,16 @@ pub struct ExternalKeyAccount<B: SigningBackend> {
     backend: B,
 }
 
+impl<B: SigningBackend> std::fmt::Debug for ExternalKeyAccount<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalKeyAccount")
+            .field("script_hash", &self.script_hash)
+            .field("label", &self.label)
+            .field("is_default", &self.is_default.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl<B: SigningBackend> ExternalKeyAccount<B> {
     /// Creates the account for `public_key`.
     ///
@@ -200,6 +210,15 @@ impl<B: SigningBackend> WalletAccount for ExternalKeyAccount<B> {
 pub struct AccountIndex<B: SigningBackend> {
     accounts: RwLock<HashMap<UInt160, Arc<ExternalKeyAccount<B>>>>,
     default: RwLock<Option<UInt160>>,
+}
+
+impl<B: SigningBackend> std::fmt::Debug for AccountIndex<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountIndex")
+            .field("accounts", &self.accounts.read().len())
+            .field("default", &*self.default.read())
+            .finish()
+    }
 }
 
 impl<B: SigningBackend> AccountIndex<B> {

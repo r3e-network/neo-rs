@@ -82,9 +82,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to load rpc server settings")?;
 
-    let settings = RpcServerSettings::current()
-        .server_for_network(network)
-        .unwrap_or_default();
+    let settings = resolve_server_config_for_startup(network, rpc_config_path)?;
 
     let has_application_logs = system
         .get_service::<ApplicationLogsService>()
@@ -128,20 +126,30 @@ pub(crate) async fn start_rpc_server_if_enabled(
         crate::tee_integration::active_runtime().as_ref(),
     )?;
 
-    let tls_config = match neo_rpc::server::build_tls_config_from_settings(server.settings()).await
-    {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::error!("RPC TLS configuration error: {err}");
-            None
-        }
-    };
+    let tls_config = neo_rpc::server::build_tls_config_from_settings(server.settings())
+        .await
+        .map_err(|err| anyhow::anyhow!("RPC TLS configuration error: {err}"))?;
 
     let handle = Arc::new(ParkingRwLock::new(server));
-    neo_rpc::server::register_server(network, Arc::clone(&handle));
     handle
         .write()
-        .start_rpc_server(Arc::downgrade(&handle), tls_config);
+        .start_rpc_server(Arc::downgrade(&handle), tls_config)
+        .map_err(|err| anyhow::anyhow!("failed to start RPC server: {err}"))?;
+    neo_rpc::server::register_server(network, Arc::clone(&handle));
 
     Ok(Some(handle))
+}
+
+pub(super) fn resolve_server_config_for_startup(
+    network: u32,
+    explicit_path: Option<&str>,
+) -> Result<neo_rpc::server::RpcServerConfig> {
+    let settings = RpcServerSettings::current().server_for_network(network);
+    match (settings, explicit_path) {
+        (Some(server), _) => Ok(server),
+        (None, Some(path)) => anyhow::bail!(
+            "RPC configuration file '{path}' does not define a server entry for network {network}"
+        ),
+        (None, None) => Ok(neo_rpc::server::RpcServerConfig::default()),
+    }
 }

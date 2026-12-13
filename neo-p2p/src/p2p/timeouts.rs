@@ -23,8 +23,11 @@ pub fn inc_write_timeout() {
 /// Snapshot of timeout counters (best-effort, relaxed ordering).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutStats {
+    /// Count of P2P handshake timeouts.
     pub handshake: usize,
+    /// Count of socket read timeouts.
     pub read: usize,
+    /// Count of socket write timeouts.
     pub write: usize,
 }
 

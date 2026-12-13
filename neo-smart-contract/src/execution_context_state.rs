@@ -56,6 +56,30 @@ pub struct ExecutionContextState {
     pub parameter_types: Vec<ContractParameterType>,
 }
 
+impl std::fmt::Debug for ExecutionContextState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionContextState")
+            .field("script_hash", &self.script_hash)
+            .field("calling_script_hash", &self.calling_script_hash)
+            .field("has_calling_context", &self.calling_context.is_some())
+            .field(
+                "native_calling_script_hash",
+                &self.native_calling_script_hash,
+            )
+            .field("has_contract", &self.contract.is_some())
+            .field("call_flags", &self.call_flags)
+            .field("has_snapshot_cache", &self.snapshot_cache.is_some())
+            .field("notification_count", &self.notification_count)
+            .field("is_dynamic_call", &self.is_dynamic_call)
+            .field("whitelisted", &self.whitelisted)
+            .field("method_name", &self.method_name)
+            .field("argument_count", &self.argument_count)
+            .field("return_type", &self.return_type)
+            .field("parameter_types", &self.parameter_types)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ExecutionContextState {
     /// Creates a new execution context state
     pub fn new() -> Self {

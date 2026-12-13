@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 /// - Private key: scalar (32 bytes)
 /// - Public key: G2 point (96 bytes compressed)
 /// - Signature: G1 point (48 bytes compressed)
+#[derive(Debug, Clone, Copy)]
 pub struct Bls12381Crypto;
 
 /// Domain Separation Tag for Neo BLS12-381 signatures.
@@ -131,7 +132,12 @@ impl Bls12381Crypto {
         }
 
         if signatures.len() == 1 {
-            return Ok(signatures[0]);
+            let parsed = Self::parse_signature(
+                &signatures[0],
+                "Invalid signature",
+                "Signature not in G1 subgroup",
+            )?;
+            return Ok(parsed.to_bytes());
         }
 
         let signatures = signatures
@@ -279,5 +285,11 @@ mod tests {
     fn invalid_private_key_scalars_are_rejected() {
         assert!(Bls12381Crypto::derive_public_key(&[0u8; 32]).is_err());
         assert!(Bls12381Crypto::derive_public_key(&[0xffu8; 32]).is_err());
+    }
+
+    #[test]
+    fn aggregate_single_invalid_signature_is_rejected() {
+        assert!(Bls12381Crypto::aggregate_signatures(&[[0u8; 48]]).is_err());
+        assert!(Bls12381Crypto::aggregate_signatures(&[[0xffu8; 48]]).is_err());
     }
 }

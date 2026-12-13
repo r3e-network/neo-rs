@@ -38,6 +38,9 @@ impl OracleNeoFsProtocol {
                 let Some(checksum) = header.payload_hash.as_ref() else {
                     return (OracleResponseCode::Error, String::new());
                 };
+                if checksum.r#type != neofs_v2::refs::ChecksumType::Sha256 as i32 {
+                    return (OracleResponseCode::Error, String::new());
+                }
                 checksum_result(&checksum.sum)
             }
             Some(range) => {

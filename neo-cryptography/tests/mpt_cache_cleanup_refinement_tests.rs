@@ -275,14 +275,14 @@ fn test_complex_tree_structure() {
     let mut branch = Node::new_branch();
     let leaf1 = Arc::new(Node::new_leaf(vec![1, 2, 3]));
     let leaf2 = Arc::new(Node::new_leaf(vec![4, 5, 6]));
-    branch.children[0] = Arc::clone(&leaf1);
-    branch.children[1] = Arc::clone(&leaf2);
+    branch.set_child_arc(0, Arc::clone(&leaf1));
+    branch.set_child_arc(1, Arc::clone(&leaf2));
     let hash = branch.try_hash().unwrap();
     cache.put(hash, Arc::new(branch));
     let retrieved = cache.get(&hash).unwrap();
     assert_eq!(retrieved.try_hash().unwrap(), hash);
-    assert!(Arc::ptr_eq(&retrieved.children[0], &leaf1));
-    assert!(Arc::ptr_eq(&retrieved.children[1], &leaf2));
+    assert!(Arc::ptr_eq(&retrieved.children()[0], &leaf1));
+    assert!(Arc::ptr_eq(&retrieved.children()[1], &leaf2));
 }
 
 #[test]

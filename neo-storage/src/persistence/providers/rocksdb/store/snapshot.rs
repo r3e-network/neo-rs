@@ -1,4 +1,14 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
+struct SyncReadOptions(mem::ManuallyDrop<ReadOptions>);
+
+// SAFETY: `ReadOptions` is configured once at snapshot creation and passed only
+// as immutable `&ReadOptions` (`const rocksdb_readoptions_t*`) into thread-safe
+// RocksDB point-read / multi-get C FFI calls. It is explicitly dropped before
+// `snapshot` and `db` in `RocksDbSnapshot::drop`.
+unsafe impl Send for SyncReadOptions {}
+unsafe impl Sync for SyncReadOptions {}
+
 /// Overlay snapshot over a `RocksDbStore`: buffered writes staged in memory,
 /// reads served from pending changes and a DB point-in-time, and an
 /// all-or-nothing `try_commit`.
@@ -19,7 +29,9 @@ pub struct RocksDbSnapshot {
     /// Wrapped in `ManuallyDrop` so the explicit `Drop` impl can release it
     /// before `db` is freed. Do not reorder or unwrap without updating `Drop`.
     snapshot: mem::ManuallyDrop<DbSnapshot<'static>>,
-    pending_changes: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// Pre-configured `ReadOptions` bound to `snapshot`, reused across point reads.
+    point_read_options: SyncReadOptions,
+    pending_changes: Mutex<FastHashMap<Vec<u8>, Option<Vec<u8>>, FastStorageHashBuilder>>,
     has_pending_changes: AtomicBool,
     /// Optional read cache for this snapshot
     read_cache: Option<Arc<StorageReadCache>>,
@@ -31,6 +43,21 @@ pub struct RocksDbSnapshot {
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
 }
 
+impl std::fmt::Debug for RocksDbSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RocksDbSnapshot")
+            .field("path", &self.db.path())
+            .field(
+                "has_pending_changes",
+                &self.has_pending_changes.load(Ordering::Relaxed),
+            )
+            .field("has_read_cache", &self.read_cache.is_some())
+            .field("read_ahead_config", &self.read_ahead_config)
+            .field("has_commit_profiler", &self.commit_profiler.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Pending writes ordered by key, ascending.
 ///
 /// A `WriteBatch` reaches the memtable in batch order. The memtable keeps a
@@ -40,10 +67,13 @@ pub struct RocksDbSnapshot {
 /// re-searching the list. Hash-keyed rows (MPT nodes) stay randomly distributed
 /// and gain nothing from the order. Keys are unique in the map, so the order
 /// cannot change which value wins.
-pub(super) fn ordered_pending_writes(
-    pending: &HashMap<Vec<u8>, Option<Vec<u8>>>,
-) -> Vec<(&Vec<u8>, &Option<Vec<u8>>)> {
-    let mut ordered: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = pending.iter().collect();
+pub(super) fn ordered_pending_writes<'a, M>(
+    pending: &'a M,
+) -> Vec<(&'a Vec<u8>, &'a Option<Vec<u8>>)>
+where
+    &'a M: IntoIterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)>,
+{
+    let mut ordered: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = pending.into_iter().collect();
     ordered.sort_unstable_by_key(|(left, _)| *left);
     ordered
 }
@@ -56,10 +86,14 @@ impl RocksDbSnapshot {
         read_ahead_config: ReadAheadConfig,
     ) -> Self {
         let snapshot = Self::create_snapshot(&db);
+        let point_read_options = SyncReadOptions(mem::ManuallyDrop::new(
+            Self::build_point_read_options(&snapshot, &read_ahead_config),
+        ));
 
         Self {
             snapshot: mem::ManuallyDrop::new(snapshot),
-            pending_changes: Mutex::new(HashMap::new()),
+            point_read_options,
+            pending_changes: Mutex::new(FastHashMap::with_hasher(FastStorageHashBuilder)),
             has_pending_changes: AtomicBool::new(false),
             read_cache,
             read_ahead_config,
@@ -91,11 +125,14 @@ impl RocksDbSnapshot {
         provider::build_read_options(Some(&*self.snapshot), &self.read_ahead_config)
     }
 
-    fn point_read_options(&self) -> ReadOptions {
+    fn build_point_read_options(
+        snapshot: &DbSnapshot<'static>,
+        read_ahead_config: &ReadAheadConfig,
+    ) -> ReadOptions {
         let mut options = ReadOptions::default();
-        options.set_snapshot(&*self.snapshot);
-        options.set_verify_checksums(self.read_ahead_config.verify_checksums);
-        options.fill_cache(self.read_ahead_config.fill_cache);
+        options.set_snapshot(snapshot);
+        options.set_verify_checksums(read_ahead_config.verify_checksums);
+        options.fill_cache(read_ahead_config.fill_cache);
         options
     }
 
@@ -109,45 +146,89 @@ impl RocksDbSnapshot {
     fn merged_entries(
         &self,
         key_prefix: Option<&[u8]>,
+        upper_prefix: Option<&[u8]>,
         direction: SeekDirection,
     ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         if !self.has_pending_changes.load(Ordering::Acquire) {
             return None;
         }
         let prefix = key_prefix.unwrap_or(&[]);
+        let upper_bound =
+            upper_prefix.and_then(|upper| provider::bounded_upper_key(key_prefix, upper));
         let pending_changes = {
             let pending = self.pending_changes.lock();
             if pending.is_empty() {
                 return None;
             }
-            pending
+            let filtered = pending
                 .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
+                .filter(|(key, _)| {
+                    key.starts_with(prefix)
+                        && upper_bound
+                            .as_ref()
+                            .is_none_or(|upper| key.as_slice() < upper.as_slice())
+                })
                 .map(|(key, value)| (key.clone(), value.clone()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            if filtered.is_empty() {
+                return None;
+            }
+            filtered
         };
 
         let mut items = BTreeMap::new();
-        let iterator = provider::iterator_from(
-            self.db.as_ref(),
-            Some(self.read_options()),
-            prefix,
-            SeekDirection::Forward,
-            &self.read_ahead_config,
-        );
-        for res in iterator {
-            let (key, value) = match res {
-                Ok(entry) => entry,
-                // R11: an iterator error means the merged view is incomplete.
-                // Silently skipping the row would let callers treat absent
-                // data as authoritative, so the scan fails closed instead.
-                Err(err) => fail_fast_read("snapshot iterator", &err),
-            };
-            let key_vec = key.to_vec();
-            if !prefix.is_empty() && !key_vec.starts_with(prefix) {
-                break;
+        if let Some(upper) = upper_prefix {
+            if let Some(iterator) = provider::reverse_bounded_prefix_iterator(
+                self.db.as_ref(),
+                Some(self.read_options()),
+                key_prefix,
+                upper,
+                &self.read_ahead_config,
+            ) {
+                for res in iterator {
+                    let (key, value) = match res {
+                        Ok(entry) => entry,
+                        Err(err) => fail_fast_read("snapshot iterator", &err),
+                    };
+                    let key_vec = key.to_vec();
+                    if !prefix.is_empty() && !key_vec.starts_with(prefix) {
+                        break;
+                    }
+                    if let Some(upper) = upper_bound.as_ref()
+                        && key_vec.as_slice() >= upper.as_slice()
+                    {
+                        continue;
+                    }
+                    items.insert(key_vec, value.to_vec());
+                }
             }
-            items.insert(key_vec, value.to_vec());
+        } else {
+            let iterator = provider::iterator_from(
+                self.db.as_ref(),
+                Some(self.read_options()),
+                prefix,
+                SeekDirection::Forward,
+                &self.read_ahead_config,
+            );
+            for res in iterator {
+                let (key, value) = match res {
+                    Ok(entry) => entry,
+                    // R11: an iterator error means the merged view is incomplete.
+                    // Silently skipping the row would let callers treat absent
+                    // data as authoritative, so the scan fails closed instead.
+                    Err(err) => fail_fast_read("snapshot iterator", &err),
+                };
+                let key_vec = key.to_vec();
+                if !prefix.is_empty() && !key_vec.starts_with(prefix) {
+                    break;
+                }
+                if let Some(upper) = upper_bound.as_ref()
+                    && key_vec.as_slice() >= upper.as_slice()
+                {
+                    continue;
+                }
+                items.insert(key_vec, value.to_vec());
+            }
         }
 
         for (key, value) in pending_changes {
@@ -223,8 +304,8 @@ impl RocksDbSnapshot {
             // No WAL record exists for this commit, so it only becomes durable
             // once the memtable is flushed.
             self.store
-                .memtable_only_writes
-                .store(true, Ordering::Release);
+                .wal_disabled_write_gen
+                .fetch_add(1, Ordering::AcqRel);
         }
 
         // Invalidate only after the atomic database write succeeds. Invalidating
@@ -237,12 +318,8 @@ impl RocksDbSnapshot {
                 self.commit_profiler.as_deref(),
                 StoreCommitStage::CacheInvalidation,
             );
-            self.store.invalidate_read_cache(
-                self.pending_changes
-                    .get_mut()
-                    .keys()
-                    .map(|key| StorageKey::from_bytes(key))
-                    .collect::<Vec<_>>(),
+            self.store.invalidate_read_cache_raw(
+                self.pending_changes.get_mut().keys().map(Vec::as_slice),
             );
         }
         self.pending_changes.get_mut().clear();
@@ -260,8 +337,27 @@ impl Drop for RocksDbSnapshot {
         // allocation would be gone and `release_snapshot` would access freed
         // memory (use-after-free, R08). ManuallyDrop lets us call
         // `drop_in_place` here, before Rust auto-drops `db` and `store`.
-        unsafe { mem::ManuallyDrop::drop(&mut self.snapshot) };
+        // SAFETY: Drop `point_read_options` (which borrows `snapshot`) first,
+        // then drop `snapshot` before releasing `db` (R08).
+        unsafe {
+            mem::ManuallyDrop::drop(&mut self.point_read_options.0);
+            mem::ManuallyDrop::drop(&mut self.snapshot);
+        }
         // `db` and `store` are dropped subsequently in declaration order.
+    }
+}
+
+impl RocksDbSnapshot {
+    fn try_get_slice(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(change) = self.pending_change(key) {
+            return change;
+        }
+
+        match self.db.get_pinned_opt(key, &self.point_read_options.0) {
+            Ok(Some(value)) => Some(value.as_ref().to_vec()),
+            Ok(None) => None,
+            Err(err) => fail_fast_read("snapshot get", &err),
+        }
     }
 }
 
@@ -274,14 +370,12 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbSnapshot {
     }
 
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
-        if let Some(change) = self.pending_change(key.as_slice()) {
-            return change;
-        }
+        self.try_get_slice(key.as_slice())
+    }
 
-        match self.db.get_opt(key, &self.point_read_options()) {
-            Ok(value) => value,
-            Err(err) => fail_fast_read("snapshot get", &err),
-        }
+    fn try_multi_get(&self, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
+        let slices: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        self.try_multi_get_bytes(&slices)
     }
 
     fn find(
@@ -289,7 +383,7 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbSnapshot {
         key_prefix: Option<&Vec<u8>>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        if let Some(items) = self.merged_entries(key_prefix.map(Vec::as_slice), direction) {
+        if let Some(items) = self.merged_entries(key_prefix.map(Vec::as_slice), None, direction) {
             return Box::new(items.into_iter());
         }
 
@@ -302,26 +396,41 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbSnapshot {
             "snapshot iterator",
         )
     }
+
+    fn find_backward_from(
+        &self,
+        key_prefix: Option<&Vec<u8>>,
+        upper_bound_prefix: &Vec<u8>,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        if let Some(items) = self.merged_entries(
+            key_prefix.map(Vec::as_slice),
+            Some(upper_bound_prefix.as_slice()),
+            SeekDirection::Backward,
+        ) {
+            return Box::new(items.into_iter());
+        }
+
+        let Some(iterator) = provider::reverse_bounded_prefix_iterator(
+            self.db.as_ref(),
+            Some(self.read_options()),
+            key_prefix.map(Vec::as_slice),
+            upper_bound_prefix.as_slice(),
+            &self.read_ahead_config,
+        ) else {
+            return Box::new(std::iter::empty());
+        };
+        Box::new(iterator.map(|res| match res {
+            Ok((key, value)) => (key.to_vec(), value.to_vec()),
+            Err(err) => fail_fast_read("snapshot iterator", &err),
+        }))
+    }
 }
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbSnapshot {
     fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
-        let raw = key.to_array();
-        if let Some(change) = self.pending_change(raw.as_slice()) {
-            // R10: uncommitted values must never enter the shared
-            // latest-state cache.
-            return change.map(StorageItem::from_bytes);
-        }
-
-        // R10: a snapshot reads its own historical view. It must not consult
-        // the shared cache (which holds latest-state values for keys mutated
-        // after this snapshot was created) nor populate it with historical
-        // values that post-commit readers would then observe.
-        match self.db.get_opt(&raw, &self.point_read_options()) {
-            Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes)),
-            Ok(None) => None,
-            Err(err) => fail_fast_read("snapshot get", &err),
-        }
+        // R10: a snapshot reads its own historical view and must not consult
+        // or populate the shared latest-state cache.
+        key.with_serialized_bytes(|raw| self.try_get_slice(raw).map(StorageItem::from_bytes))
     }
 
     fn find(
@@ -331,7 +440,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbSnapshot {
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         let prefix_bytes = key_prefix.map(StorageKey::to_array);
 
-        if let Some(items) = self.merged_entries(prefix_bytes.as_deref(), direction) {
+        if let Some(items) = self.merged_entries(prefix_bytes.as_deref(), None, direction) {
             // R10: snapshot views must not populate the shared latest-state
             // read cache.
             return Box::new(items.into_iter().map(|(key_vec, value)| {
@@ -377,6 +486,168 @@ impl WriteStore<Vec<u8>, Vec<u8>> for RocksDbSnapshot {
 }
 
 impl StoreSnapshot for RocksDbSnapshot {
+    fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.try_get_slice(key)
+    }
+
+    fn seek_limited_bytes(
+        &self,
+        key_prefix: Option<&[u8]>,
+        start: Option<&[u8]>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        if let Some(merged) = self.merged_entries(key_prefix, None, direction) {
+            return merged
+                .into_iter()
+                .filter(|(key, _)| {
+                    start.is_none_or(|cursor| match direction {
+                        SeekDirection::Forward => key.as_slice() > cursor,
+                        SeekDirection::Backward => key.as_slice() < cursor,
+                    })
+                })
+                .take(limit)
+                .collect();
+        }
+
+        let mut entries = Vec::with_capacity(limit.min(64));
+        let push = |key_vec: Vec<u8>, value: Vec<u8>, entries: &mut Vec<_>| {
+            if let Some(prefix) = key_prefix
+                && !key_vec.starts_with(prefix)
+            {
+                return false;
+            }
+            if let Some(cursor) = start {
+                let outside = match direction {
+                    SeekDirection::Forward => key_vec.as_slice() <= cursor,
+                    SeekDirection::Backward => key_vec.as_slice() >= cursor,
+                };
+                if outside {
+                    return true;
+                }
+            }
+            entries.push((key_vec, value));
+            true
+        };
+
+        match direction {
+            SeekDirection::Forward => {
+                if let (Some(prefix), Some(cursor)) = (key_prefix, start)
+                    && provider::prefix_successor(prefix)
+                        .is_some_and(|upper| cursor >= upper.as_slice())
+                {
+                    return Vec::new();
+                }
+                let seek = match (key_prefix, start) {
+                    (Some(prefix), Some(cursor)) if cursor > prefix => cursor,
+                    (Some(prefix), _) => prefix,
+                    (None, Some(cursor)) => cursor,
+                    (None, None) => &[],
+                };
+                for res in provider::iterator_from(
+                    self.db.as_ref(),
+                    Some(self.read_options()),
+                    seek,
+                    SeekDirection::Forward,
+                    &self.read_ahead_config,
+                ) {
+                    let (key, value) = match res {
+                        Ok(entry) => entry,
+                        Err(err) => fail_fast_read("snapshot iterator", &err),
+                    };
+                    if !push(key.to_vec(), value.to_vec(), &mut entries) {
+                        break;
+                    }
+                    if entries.len() == limit {
+                        break;
+                    }
+                }
+            }
+            SeekDirection::Backward => {
+                if let (Some(prefix), Some(cursor)) = (key_prefix, start)
+                    && cursor <= prefix
+                {
+                    return Vec::new();
+                }
+                let from = match (key_prefix, start) {
+                    (Some(prefix), Some(cursor))
+                        if provider::prefix_successor(prefix)
+                            .is_some_and(|upper| cursor >= upper.as_slice()) =>
+                    {
+                        None
+                    }
+                    (_, cursor) => cursor,
+                };
+                for res in provider::reverse_prefix_iterator_from(
+                    self.db.as_ref(),
+                    Some(self.read_options()),
+                    key_prefix.unwrap_or(&[]),
+                    from,
+                    &self.read_ahead_config,
+                ) {
+                    let (key, value) = match res {
+                        Ok(entry) => entry,
+                        Err(err) => fail_fast_read("snapshot iterator", &err),
+                    };
+                    if !push(key.to_vec(), value.to_vec(), &mut entries) {
+                        break;
+                    }
+                    if entries.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        entries
+    }
+
+    fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if keys.len() == 1 {
+            return vec![self.try_get_slice(keys[0])];
+        }
+
+        let mut results = vec![None; keys.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            let pending = self.pending_changes.lock();
+            for (idx, &key) in keys.iter().enumerate() {
+                if let Some(change) = pending.get(key) {
+                    results[idx] = change.clone();
+                } else {
+                    miss_indices.push(idx);
+                    miss_keys.push(key);
+                }
+            }
+        } else {
+            miss_indices.extend(0..keys.len());
+            miss_keys.extend_from_slice(keys);
+        }
+
+        if miss_keys.is_empty() {
+            return results;
+        }
+
+        let fetched = self.db.multi_get_opt(miss_keys, &self.point_read_options.0);
+        for (idx, res) in miss_indices.into_iter().zip(fetched) {
+            results[idx] = match res {
+                Ok(value) => value,
+                Err(err) => fail_fast_read("snapshot multi_get", &err),
+            };
+        }
+
+        results
+    }
+
     fn store(&self) -> Arc<dyn Store> {
         self.store_view.clone()
     }

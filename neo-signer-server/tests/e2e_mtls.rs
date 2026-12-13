@@ -92,7 +92,7 @@ async fn full_success_path_signs_consensus_payload() {
         .expect("consensus signature");
     assert!(verify_provider_signature(
         &response,
-        digest,
+        request.payload.signing_digest(),
         &sealed_public_key
     ));
 
@@ -183,7 +183,7 @@ async fn result_unknown_recovers_through_query_without_double_signing() {
     };
     assert!(verify_provider_signature(
         &response,
-        digest,
+        request.payload.signing_digest(),
         &harness.server.service().public_key()
     ));
 
@@ -480,7 +480,7 @@ async fn sealed_signing_key_survives_a_server_restart() {
             .expect("signature on first boot");
         assert!(verify_provider_signature(
             &response,
-            [0x66; 32],
+            request.payload.signing_digest(),
             &first_public_key
         ));
     }
@@ -520,7 +520,7 @@ async fn sealed_signing_key_survives_a_server_restart() {
         .expect("signature on second boot");
     assert!(verify_provider_signature(
         &response,
-        [0x67; 32],
+        request.payload.signing_digest(),
         &first_public_key
     ));
     assert_eq!(second.server.service().signatures_issued(), 1);

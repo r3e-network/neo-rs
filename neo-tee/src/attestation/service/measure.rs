@@ -26,7 +26,7 @@ impl AttestationService {
     /// # Reference
     ///
     /// Intel SGX Developer Guide, Section 2.4: Enclave Measurement
-    /// https://www.intel.com/content/www/us/en/developer/tools/software-guard-extensions/overview.html
+    /// <https://www.intel.com/content/www/us/en/developer/tools/software-guard-extensions/overview.html>
     pub fn compute_mrenclave(&self, enclave_binary: &[u8]) -> [u8; 32] {
         self.compute_mrenclave_with_metadata(enclave_binary, &EnclaveMetadata::default())
     }

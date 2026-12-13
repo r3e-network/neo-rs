@@ -13,6 +13,8 @@ pub struct BlockData {
     pub nonce: u64,
     /// Primary validator index
     pub primary_index: u8,
+    /// `NextConsensus` script hash to place in the assembled block header.
+    pub next_consensus: neo_primitives::UInt160,
     /// Transaction hashes included in the block
     pub transaction_hashes: Vec<UInt256>,
     /// Commit signatures from validators (`validator_index`, signature)

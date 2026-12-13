@@ -154,6 +154,12 @@ pub(crate) fn spawn_metrics_pump(
         let mut fast_sync_enabled = metrics_system.context().is_fast_sync_mode();
         let mut previous_profile: Option<ExecutionProfileSnapshot> = None;
         let mut profile_reported_at = Instant::now();
+        const STORAGE_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+        let canonical_storage_path = metrics_storage_path.as_deref().map(|path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+        });
+        let disk_system = std::sync::Arc::new(parking_lot::Mutex::new(System::new()));
+        let mut last_storage_sample: Option<Instant> = None;
         loop {
             tokio::select! {
                 () = tokio::time::sleep(tick) => {}
@@ -216,22 +222,26 @@ pub(crate) fn spawn_metrics_pump(
                 timeouts.handshake + timeouts.read + timeouts.write,
             );
 
-            if let Some(storage_path) = metrics_storage_path.as_deref() {
-                let storage_path = std::fs::canonicalize(storage_path)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(storage_path));
-                let mut system = System::new();
-                system.refresh_disks_list();
-                if let Some(disk) = system
-                    .disks()
-                    .iter()
-                    .filter(|disk| storage_path.starts_with(disk.mount_point()))
-                    .max_by_key(|disk| disk.mount_point().as_os_str().len())
+            if let Some(storage_path) = canonical_storage_path.clone()
+                && last_storage_sample.is_none_or(|sampled_at| {
+                    sampled_at.elapsed() >= STORAGE_METRICS_SAMPLE_INTERVAL
+                })
+            {
+                let system = std::sync::Arc::clone(&disk_system);
+                if let Ok(Some((available, total))) = tokio::task::spawn_blocking(move || {
+                    let mut sys = system.lock();
+                    sys.refresh_disks_list();
+                    sys.disks()
+                        .iter()
+                        .filter(|disk| storage_path.starts_with(disk.mount_point()))
+                        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+                        .map(|disk| (disk.available_space(), disk.total_space()))
+                })
+                .await
                 {
-                    crate::metrics::update_storage_metrics(
-                        disk.available_space(),
-                        disk.total_space(),
-                    );
+                    crate::metrics::update_storage_metrics(available, total);
                 }
+                last_storage_sample = Some(Instant::now());
             }
 
             // Acceleration telemetry: fast-path counters, the store's read
@@ -245,41 +255,36 @@ pub(crate) fn spawn_metrics_pump(
             ));
 
             // Enabled with `[execution] profiling`: where the persisting
-            // thread spent the last seconds. Only live samples are reported.
+            // thread spent the last ~5 seconds. Intermediate 1s ticks preserve
+            // the baseline until the 5s window elapses.
             let profile = metrics_system.execution_stats().profile_snapshot();
-            if profile.enabled {
-                let now = Instant::now();
-                if now.duration_since(profile_reported_at) >= Duration::from_secs(5)
-                    && let Some(previous) = &previous_profile
-                    && let Some(delta) = persist_profile_delta(previous, &profile)
-                {
-                    let interval = now.duration_since(profile_reported_at);
-                    profile_reported_at = now;
-                    info!(
-                        target: "neo",
-                        height = block_height,
-                        interval_ms = interval.as_millis() as u64,
-                        blocks = delta.blocks,
-                        snapshot_open_ms = delta.snapshot_open_ms,
-                        hash_ms = delta.transaction_hash_ms,
-                        on_persist_ms = delta.on_persist_ms,
-                        tx_loop_ms = delta.transaction_loop_ms,
-                        post_persist_ms = delta.post_persist_ms,
-                        precommit_ms = delta.participant_precommit_ms,
-                        change_extraction_ms = delta.state_change_extraction_ms,
-                        mpt_ms = delta.mpt_ms,
-                        store_commit_ms = delta.store_commit_ms,
-                        change_application_ms = delta.store_change_application_ms,
-                        batch_build_ms = delta.store_write_batch_build_ms,
-                        db_write_ms = delta.store_database_write_ms,
-                        runtime_update_ms = delta.runtime_update_ms,
-                        post_commit_ms = delta.post_commit_ms,
-                        "block persist profile"
-                    );
-                }
-                previous_profile = Some(profile);
-            } else {
-                previous_profile = None;
+            if let Some((interval, delta)) = sample_persist_profile_delta(
+                &mut previous_profile,
+                &mut profile_reported_at,
+                &profile,
+                Instant::now(),
+            ) {
+                info!(
+                    target: "neo",
+                    height = block_height,
+                    interval_ms = interval.as_millis() as u64,
+                    blocks = delta.blocks,
+                    snapshot_open_ms = delta.snapshot_open_ms,
+                    hash_ms = delta.transaction_hash_ms,
+                    on_persist_ms = delta.on_persist_ms,
+                    tx_loop_ms = delta.transaction_loop_ms,
+                    post_persist_ms = delta.post_persist_ms,
+                    precommit_ms = delta.participant_precommit_ms,
+                    change_extraction_ms = delta.state_change_extraction_ms,
+                    mpt_ms = delta.mpt_ms,
+                    store_commit_ms = delta.store_commit_ms,
+                    change_application_ms = delta.store_change_application_ms,
+                    batch_build_ms = delta.store_write_batch_build_ms,
+                    db_write_ms = delta.store_database_write_ms,
+                    runtime_update_ms = delta.runtime_update_ms,
+                    post_commit_ms = delta.post_commit_ms,
+                    "block persist profile"
+                );
             }
 
             // Honest metrics: every reported value is backed by a real data
@@ -348,6 +353,32 @@ fn collect_acceleration_snapshot(system: &NeoSystem) -> AccelerationSnapshot {
     )
 }
 
+pub(crate) fn sample_persist_profile_delta(
+    previous_profile: &mut Option<ExecutionProfileSnapshot>,
+    profile_reported_at: &mut Instant,
+    profile: &ExecutionProfileSnapshot,
+    now: Instant,
+) -> Option<(Duration, PersistProfileDelta)> {
+    const PROFILE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+    if !profile.enabled {
+        *previous_profile = None;
+        return None;
+    }
+    let Some(previous) = previous_profile.as_ref() else {
+        *previous_profile = Some(profile.clone());
+        *profile_reported_at = now;
+        return None;
+    };
+    let interval = now.duration_since(*profile_reported_at);
+    if interval < PROFILE_REPORT_INTERVAL {
+        return None;
+    }
+    let delta = persist_profile_delta(previous, profile);
+    *previous_profile = Some(profile.clone());
+    *profile_reported_at = now;
+    delta.map(|delta| (interval, delta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +425,57 @@ mod tests {
         // Profiling was toggled: the new sample restarted from zero.
         let restarted = ExecutionProfileSnapshot::default();
         assert_eq!(persist_profile_delta(&sample, &restarted), None);
+    }
+
+    #[test]
+    fn sample_persist_profile_delta_preserves_5s_baseline_across_1s_ticks() {
+        let t0 = Instant::now();
+        let mut reported_at = t0;
+        let mut previous = None;
+
+        let s0 = ExecutionProfileSnapshot {
+            enabled: true,
+            blocks: 10,
+            store_commit: Duration::from_millis(100),
+            ..ExecutionProfileSnapshot::default()
+        };
+        assert!(sample_persist_profile_delta(&mut previous, &mut reported_at, &s0, t0).is_none());
+
+        // Intermediate 1s..4s ticks must NOT advance the baseline.
+        for secs in 1..5 {
+            let mid = ExecutionProfileSnapshot {
+                enabled: true,
+                blocks: 10 + secs,
+                store_commit: Duration::from_millis(100 + secs * 25),
+                ..ExecutionProfileSnapshot::default()
+            };
+            assert!(
+                sample_persist_profile_delta(
+                    &mut previous,
+                    &mut reported_at,
+                    &mid,
+                    t0 + Duration::from_secs(secs),
+                )
+                .is_none()
+            );
+        }
+
+        let s5 = ExecutionProfileSnapshot {
+            enabled: true,
+            blocks: 15,
+            store_commit: Duration::from_millis(225),
+            ..ExecutionProfileSnapshot::default()
+        };
+        let (interval, delta) = sample_persist_profile_delta(
+            &mut previous,
+            &mut reported_at,
+            &s5,
+            t0 + Duration::from_secs(5),
+        )
+        .expect("5s window emits cumulative delta");
+        assert_eq!(interval, Duration::from_secs(5));
+        assert_eq!(delta.blocks, 5);
+        assert_eq!(delta.store_commit_ms, 125);
     }
 
     #[tokio::test(flavor = "multi_thread")]

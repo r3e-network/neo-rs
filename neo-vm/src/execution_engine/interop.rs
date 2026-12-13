@@ -34,12 +34,23 @@ impl ExecutionEngine {
     /// `ExecutionEngine` and that no aliasing `&mut` references exist during callbacks.
     pub unsafe fn set_interop_host(&mut self, host: *mut dyn InteropHost) {
         // SAFETY: The caller is responsible for upholding the HostPtr invariants.
-        self.interop_host = Some(unsafe { HostPtr::new(host) });
+        let ptr = unsafe { HostPtr::new(host) };
+        self.host_needs_post_execute = ptr.needs_post_execute();
+        self.interop_host = Some(ptr);
+    }
+
+    /// Re-queries [`InteropHost::needs_post_execute`] for the currently attached host.
+    #[inline]
+    pub fn refresh_host_flags(&mut self) {
+        self.host_needs_post_execute = self
+            .interop_host
+            .is_some_and(|host| host.needs_post_execute());
     }
 
     /// Clears the registered interop host.
     pub fn clear_interop_host(&mut self) {
         self.interop_host = None;
+        self.host_needs_post_execute = false;
     }
 
     /// Returns a mutable reference to the configured interop host, if any.

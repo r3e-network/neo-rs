@@ -88,6 +88,7 @@ pub struct HandlerParticipantBridge {
     committed: Box<CommittedHandler>,
     rollback: Option<Box<DiscardHandler>>,
     fast_sync: bool,
+    needs_receipts: bool,
 }
 
 impl HandlerParticipantBridge {
@@ -108,6 +109,7 @@ impl HandlerParticipantBridge {
             committed: Box::new(committed),
             rollback: None,
             fast_sync: false,
+            needs_receipts: true,
         }
     }
 
@@ -136,6 +138,13 @@ impl HandlerParticipantBridge {
         self
     }
 
+    /// Sets whether this participant requires materialized per-transaction
+    /// execution receipts during [`CommitParticipant::precommit`].
+    pub fn with_needs_execution_receipts(mut self, needs_receipts: bool) -> Self {
+        self.needs_receipts = needs_receipts;
+        self
+    }
+
     /// Returns `true` when a rollback body is attached (i.e. `discard` is not a
     /// no-op).
     pub fn has_rollback(&self) -> bool {
@@ -146,6 +155,10 @@ impl HandlerParticipantBridge {
 impl CommitParticipant for HandlerParticipantBridge {
     fn run_during_fast_sync(&self) -> bool {
         self.fast_sync
+    }
+
+    fn needs_execution_receipts(&self) -> bool {
+        self.needs_receipts
     }
 
     fn precommit(&self, context: &StageContext<'_>) -> Result<(), String> {
@@ -179,6 +192,7 @@ impl fmt::Debug for HandlerParticipantBridge {
                 },
             )
             .field("fast_sync", &self.fast_sync)
+            .field("needs_execution_receipts", &self.needs_receipts)
             .finish()
     }
 }

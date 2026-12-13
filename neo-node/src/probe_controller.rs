@@ -5,8 +5,8 @@
 //! freeze the paths consumed by the node diagnostics runtime.
 
 #[cfg(test)]
-pub use neo_probe::controller::ProbeUncertainReason;
-pub use neo_probe::controller::{
+pub(crate) use neo_probe::controller::ProbeUncertainReason;
+pub(crate) use neo_probe::controller::{
     ProbeContextRechecker, ProbeController, ProbeControllerConfig, ProbeControllerResult,
     ProbeVerdict, probe_context_matches, validate_probe_startup,
 };

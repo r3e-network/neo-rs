@@ -3,6 +3,7 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_wallets::Wallet;
 use std::{any::Any, sync::Arc};
 
+/// Result alias using a boxed thread-safe error for event handler callbacks.
 pub type CoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Handler of Committed event from Blockchain.
@@ -18,6 +19,11 @@ pub trait CommittingHandler {
     /// Indicates whether this handler should run during fast sync
     fn run_during_fast_sync(&self) -> bool {
         false
+    }
+
+    /// Indicates whether this handler reads `application_executed_list`.
+    fn needs_execution_receipts(&self) -> bool {
+        true
     }
 
     /// Called when a block is committing, while its state is still in the cache.

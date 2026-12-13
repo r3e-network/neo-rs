@@ -14,8 +14,8 @@ use neo_ai_agent::{
     QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
     UnsignedTransaction, is_sender_authorized_failure,
 };
-use neo_cryptography::{Crypto, Hex};
 use neo_codec::BinaryWriter;
+use neo_cryptography::{Crypto, Hex};
 use neo_mempool::{
     QuarantineConfig as MempoolQuarantineConfig, QuarantineMetadata as MempoolQuarantineMetadata,
 };
@@ -282,16 +282,27 @@ fn plain_execution_observation(
 
 struct SystemProbeControl {
     controller: ProbeController,
+    tasks: BackgroundTasks,
 }
 
 impl ProbeControl for SystemProbeControl {
     fn try_submit(&self, job: ProbeJob) -> Result<(), ProbeSubmissionError> {
         let snapshot = SnapshotInput::from_job(&job, Vec::new());
         let frame = ProbeRequestFrame::new(job, snapshot).map_err(|_| ProbeSubmissionError)?;
-        self.controller
+        let submission = self
+            .controller
             .try_submit(frame)
-            .map(|_| ())
-            .map_err(|_| ProbeSubmissionError)
+            .map_err(|_| ProbeSubmissionError)?;
+        let shutdown = self.tasks.cancellation_token();
+        self.tasks.spawn("ai-probe-submission", async move {
+            tokio::select! {
+                // Dropping the `submission.wait()` future on cancellation drops
+                // `ProbeSubmission`, whose `Drop` cancels the probe token.
+                () = shutdown.cancelled() => {}
+                _ = submission.wait() => {}
+            }
+        });
+        Ok(())
     }
 }
 
@@ -337,7 +348,10 @@ impl ProbeHost for SystemAiAgentHost {
             }
         });
         Ok(Some(ProbeSession {
-            control: Arc::new(SystemProbeControl { controller }),
+            control: Arc::new(SystemProbeControl {
+                controller,
+                tasks: self.tasks.clone(),
+            }),
             config: session_config,
         }))
     }

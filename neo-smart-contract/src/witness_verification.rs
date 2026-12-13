@@ -24,21 +24,18 @@ pub fn verify_witness_signature(
     hash_data: &[u8],
     account: &UInt160,
 ) -> CoreResult<bool> {
-    // 1. Extract public key from verification script
-    let public_key = extract_public_key_from_verification_script(witness)?;
+    // 1. Extract public key and signature slices without heap allocation.
+    let public_key = extract_public_key_slice(witness)?;
+    let signature = extract_signature_slice(witness)?;
 
-    // 2. Extract signature from invocation script
-    let signature = extract_signature_from_invocation_script(witness)?;
-
-    // 3. Verify signature against hash_data using the public key
-    let signature_valid = verify_ecdsa_signature(hash_data, &signature, &public_key)?;
-    if !signature_valid {
+    // 2. Reject wrong-account witnesses before expensive ECDSA curve math;
+    //    `is_signature_contract` already verified the exact redeem-script layout.
+    if UInt160::from_script(witness.verification_script()) != *account {
         return Ok(false);
     }
 
-    // 4. Verify that the public key corresponds to the account
-    let computed_account = compute_script_hash_from_public_key(&public_key)?;
-    Ok(computed_account == *account)
+    // 3. Verify signature against hash_data using the public key.
+    verify_ecdsa_signature(hash_data, signature, public_key)
 }
 
 /// Verifies a multi-signature witness against the provided message.
@@ -103,17 +100,17 @@ pub fn verify_witness_multi_signature(
     Ok(sig_index == required_signatures)
 }
 
-/// Extracts public key from verification script (matches C# verification script parsing exactly).
-fn extract_public_key_from_verification_script(witness: &Witness) -> Result<Vec<u8>, CoreError> {
+/// Extracts the compressed public key slice from a single-signature verification script.
+fn extract_public_key_slice(witness: &Witness) -> Result<&[u8], CoreError> {
     if !Helper::is_signature_contract(witness.verification_script()) {
         return Err(CoreError::Invalid {
             message: "Unsupported verification script format".to_string(),
         });
     }
 
-    let public_key = witness.verification_script()[2..35].to_vec();
+    let public_key = &witness.verification_script()[2..35];
 
-    if public_key.len() != 33 || (public_key[0] != 0x02 && public_key[0] != 0x03) {
+    if public_key[0] != 0x02 && public_key[0] != 0x03 {
         return Err(CoreError::Invalid {
             message: "Invalid compressed public key format".to_string(),
         });
@@ -122,17 +119,17 @@ fn extract_public_key_from_verification_script(witness: &Witness) -> Result<Vec<
     Ok(public_key)
 }
 
-/// Extracts the 64-byte signature from a single-signature invocation script.
+/// Extracts the 64-byte signature slice from a single-signature invocation script.
 ///
 /// The `PUSHDATA1`/length layout is owned by `neo-vm`'s
 /// [`parse_single_signature_invocation`]; this only maps the absent case onto
 /// this crate's error type so the layout cannot drift from the canonical one.
-fn extract_signature_from_invocation_script(witness: &Witness) -> Result<Vec<u8>, CoreError> {
-    parse_single_signature_invocation(witness.invocation_script())
-        .map(<[u8]>::to_vec)
-        .ok_or_else(|| CoreError::Invalid {
+fn extract_signature_slice(witness: &Witness) -> Result<&[u8], CoreError> {
+    parse_single_signature_invocation(witness.invocation_script()).ok_or_else(|| {
+        CoreError::Invalid {
             message: "Invalid invocation script format".to_string(),
-        })
+        }
+    })
 }
 
 /// Verifies ECDSA signature (matches C# ECDsa.VerifyData exactly).
@@ -152,29 +149,6 @@ fn verify_ecdsa_signature(
             message: format!("ECDSA verification failed: {e}"),
         }
     })
-}
-
-/// Computes script hash from public key (matches C# Contract.CreateSignatureContract exactly).
-fn compute_script_hash_from_public_key(public_key: &[u8]) -> CoreResult<UInt160> {
-    let verification_script = create_verification_script_from_public_key(public_key)?;
-    Ok(UInt160::from_script(&verification_script))
-}
-
-/// Creates verification script from public key (matches C# Contract.CreateSignatureRedeemScript exactly).
-fn create_verification_script_from_public_key(public_key: &[u8]) -> Result<Vec<u8>, CoreError> {
-    if public_key.len() != 33 {
-        return Err(CoreError::Invalid {
-            message: "Public key must be 33 bytes (compressed)".to_string(),
-        });
-    }
-
-    if public_key[0] != 0x02 && public_key[0] != 0x03 {
-        return Err(CoreError::Invalid {
-            message: "Invalid compressed public key format".to_string(),
-        });
-    }
-
-    Ok(Helper::signature_redeem_script(public_key))
 }
 
 /// Witness verification helpers over the canonical `neo-protocol` payload.
@@ -278,5 +252,31 @@ mod tests {
             verify_witness_multi_signature(message, &account, m, &public_keys, &signatures[..1])
                 .unwrap();
         assert!(!bad);
+    }
+
+    #[test]
+    fn verify_witness_signature_validates_account_and_malformed_inputs_without_alloc() {
+        let private_key = [7u8; 32];
+        let public_key = Secp256r1Crypto::derive_public_key(&private_key).unwrap();
+        let verification_script = Helper::signature_redeem_script(&public_key);
+        let account = UInt160::from_script(&verification_script);
+        let message = b"neo-single-sig-witness-test";
+        let signature = Secp256r1Crypto::sign(message, &private_key).unwrap();
+
+        let mut invocation_script = Vec::with_capacity(66);
+        invocation_script.push(neo_vm::OpCode::PUSHDATA1.byte());
+        invocation_script.push(64);
+        invocation_script.extend_from_slice(&signature);
+
+        let witness = Witness::new_with_scripts(invocation_script, verification_script.clone());
+        assert!(verify_witness_signature(&witness, message, &account).unwrap());
+        assert!(!verify_witness_signature(&witness, b"other", &account).unwrap());
+        assert!(!verify_witness_signature(&witness, message, &UInt160::zero()).unwrap());
+
+        let bad_inv = Witness::new_with_scripts(vec![0x01, 0x02], verification_script);
+        assert!(verify_witness_signature(&bad_inv, message, &account).is_err());
+
+        let bad_ver = Witness::new_with_scripts(vec![neo_vm::OpCode::PUSHDATA1.byte(); 66], vec![]);
+        assert!(verify_witness_signature(&bad_ver, message, &account).is_err());
     }
 }

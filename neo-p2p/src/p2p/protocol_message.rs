@@ -307,38 +307,96 @@ impl NetworkMessage {
     /// `allow_compression` mirrors the C# `Message.ToArray(bool)` behaviour.
     pub fn to_bytes(&self, allow_compression: bool) -> P2PResult<Vec<u8>> {
         let payload_bytes = self.payload.to_bytes()?;
-        let message = Message::create_from_payload_bytes(
+        Message::encode_wire_bytes(
             self.header.command,
-            payload_bytes,
+            &payload_bytes,
             allow_compression && self.payload.should_try_compress(),
         )
-        .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?;
-        message
-            .to_bytes(allow_compression)
-            .map_err(|e| P2PMessageError::Io(e.to_string()))
+        .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))
     }
 
     /// Decodes a message from raw wire bytes (flags + command + var payload).
     pub fn from_bytes(bytes: &[u8]) -> P2PResult<Self> {
+        Self::from_bytes_with_handshake(bytes, true)
+    }
+
+    /// Decodes a message from raw wire bytes while enforcing pre-/post-handshake
+    /// per-command uncompressed payload budgets before LZ4 decompression.
+    pub fn from_bytes_with_handshake(bytes: &[u8], handshake_complete: bool) -> P2PResult<Self> {
         let mut reader = MemoryReader::new(bytes);
-        let message: super::Message = neo_codec::Serializable::deserialize(&mut reader)
+        let flags = MessageFlags::from_byte(
+            reader
+                .read_u8()
+                .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?,
+        );
+        let command_byte = reader
+            .read_u8()
+            .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?;
+        let command = MessageCommand::from_byte(command_byte)
             .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?;
 
-        if reader.remaining() != 0 {
+        let payload_len = usize::try_from(
+            reader
+                .read_var_int(super::message::PAYLOAD_MAX_SIZE as u64)
+                .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))?,
+        )
+        .map_err(|_| P2PMessageError::InvalidMessage("payload length overflow".into()))?;
+        let max_tx = neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
+        let max_wire_length = if command == MessageCommand::Transaction {
+            if flags.is_compressed() {
+                max_tx + (max_tx / 255) + 64
+            } else {
+                max_tx
+            }
+        } else {
+            super::message::PAYLOAD_MAX_SIZE
+        };
+        if payload_len > max_wire_length {
+            return Err(P2PMessageError::InvalidMessage(format!(
+                "The {command:?} payload size exceeds the maximum of {max_wire_length} bytes."
+            )));
+        }
+
+        let payload_start = bytes.len().saturating_sub(reader.remaining());
+        let payload_end = payload_start
+            .checked_add(payload_len)
+            .ok_or_else(|| P2PMessageError::InvalidMessage("payload end overflow".into()))?;
+        if payload_end > bytes.len() {
+            return Err(P2PMessageError::InvalidMessage(
+                "unexpected EOF reading payload".into(),
+            ));
+        }
+        if payload_end != bytes.len() {
             return Err(P2PMessageError::InvalidMessage(
                 "trailing data after message".into(),
             ));
         }
+        let wire_slice = &bytes[payload_start..payload_end];
 
-        let payload = ProtocolMessage::from_bytes(message.command, message.payload())?;
+        let decompressed_owned;
+        let payload_raw: &[u8] = if wire_slice.is_empty() {
+            &[]
+        } else if flags.is_compressed() {
+            let max_uncompressed = super::framed_codec::command_max_uncompressed_payload_size(
+                command,
+                handshake_complete,
+            );
+            decompressed_owned =
+                neo_codec::decompress_lz4(wire_slice, max_uncompressed).map_err(|e| {
+                    P2PMessageError::InvalidMessage(format!("Failed to decompress payload: {e}"))
+                })?;
+            &decompressed_owned
+        } else {
+            wire_slice
+        };
+
+        let payload = ProtocolMessage::from_bytes(command, payload_raw)?;
 
         Ok(Self {
-            header: MessageHeader {
-                command: message.command,
-            },
-            flags: message.flags,
+            header: MessageHeader { command },
+            flags,
             payload,
-            wire_payload: Some(message.payload_compressed),
+            wire_payload: Some(wire_slice.to_vec()),
         })
     }
 }
@@ -565,5 +623,32 @@ mod tests {
                 .expect("serializes without compression");
             assert_eq!(message.wire_size(), serialized.len(), "{message:?}");
         }
+    }
+
+    #[test]
+    fn compressed_ping_exceeding_command_cap_is_rejected_before_allocating() {
+        // Compress 1 KiB of zeros as a Ping message (command uncompressed limit is 64 bytes).
+        let huge = vec![0u8; 1024];
+        let compressed = neo_codec::compress_lz4(&huge).expect("compress");
+        let mut wire = Vec::new();
+        wire.push(MessageFlags::COMPRESSED.to_byte());
+        wire.push(MessageCommand::Ping.to_byte());
+        neo_codec::var_int::write_var_bytes(&compressed, &mut wire);
+
+        let err = NetworkMessage::from_bytes_with_handshake(&wire, false)
+            .expect_err("oversized compressed Ping must be rejected");
+        assert!(matches!(err, P2PMessageError::InvalidMessage(_)));
+
+        // Pre-handshake Block payload larger than 16 KiB must also be rejected before decompression.
+        let large_block = vec![0u8; 32 * 1024];
+        let compressed_block = neo_codec::compress_lz4(&large_block).expect("compress block");
+        let mut block_wire = Vec::new();
+        block_wire.push(MessageFlags::COMPRESSED.to_byte());
+        block_wire.push(MessageCommand::Block.to_byte());
+        neo_codec::var_int::write_var_bytes(&compressed_block, &mut block_wire);
+
+        let pre_err = NetworkMessage::from_bytes_with_handshake(&block_wire, false)
+            .expect_err("oversized pre-handshake Block must be rejected");
+        assert!(matches!(pre_err, P2PMessageError::InvalidMessage(_)));
     }
 }

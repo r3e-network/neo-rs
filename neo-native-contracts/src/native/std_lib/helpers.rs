@@ -82,22 +82,26 @@ impl StdLib {
     }
 
     pub(super) fn parse_hex_twos_complement(&self, input: &str) -> Result<BigInt> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
+        if input.is_empty() {
             return Err(Error::native_contract(
                 "Invalid hex number format".to_string(),
             ));
         }
-        if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        if input.starts_with('+') || input.starts_with('-') {
+            return Err(Error::native_contract(
+                "Invalid hex number format".to_string(),
+            ));
+        }
+        if !input.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::native_contract(
                 "Invalid hex number format".to_string(),
             ));
         }
 
-        let normalized = trimmed.to_ascii_lowercase();
+        let normalized = input.to_ascii_lowercase();
         let unsigned = BigInt::from_str_radix(&normalized, 16)
             .map_err(|_| Error::native_contract("Invalid hex number format"))?;
-        let bits = trimmed
+        let bits = input
             .len()
             .checked_mul(4)
             .ok_or_else(|| Error::native_contract("Hex value too large"))?;
@@ -120,8 +124,7 @@ impl StdLib {
         }
         if value.sign() != Sign::Minus {
             let hex = value.to_str_radix(16);
-            let requires_sign_padding =
-                hex.len().is_multiple_of(2) && matches!(hex.as_bytes().first(), Some(b'8'..=b'f'));
+            let requires_sign_padding = matches!(hex.as_bytes().first(), Some(b'8'..=b'f'));
             return if requires_sign_padding {
                 format!("0{hex}")
             } else {

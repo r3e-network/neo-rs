@@ -32,6 +32,7 @@ mod metadata;
 mod storage;
 
 /// The RoleManagement native contract.
+#[derive(Debug)]
 pub struct RoleManagement {
     id: i32,
     hash: UInt160,
@@ -312,7 +313,7 @@ mod tests {
             Some(script_container),
             snapshot,
             None,
-            Default::default(),
+            ProtocolSettings::default(),
             TEST_GAS_LIMIT,
             None,
             crate::native::composition::default_native_services(),
@@ -602,5 +603,21 @@ mod tests {
                 .contains("Duplicate publickeys are not allowed"),
             "duplicate validation should not run before existing designation check: {err}"
         );
+    }
+
+    #[test]
+    fn designate_as_role_accepts_struct_public_keys() {
+        let contract = RoleManagement::new();
+        let serialized_struct = neo_vm::BinarySerializer::serialize_stack_value(
+            &neo_vm::StackValue::Struct(vec![neo_vm::StackValue::ByteString(
+                sample_point(0x55).as_bytes().to_vec(),
+            )]),
+            &neo_vm::ExecutionEngineLimits::default(),
+        )
+        .expect("serialize struct");
+        let parsed = contract
+            .parse_public_keys(&serialized_struct)
+            .expect("Struct of pubkeys must be accepted like Array");
+        assert_eq!(parsed.len(), 1);
     }
 }

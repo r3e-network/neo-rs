@@ -1,4 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+//! NeoVM opcode dispatch benchmark suite.
+
+use criterion::{Criterion, black_box};
 use neo_vm::{OpCode, ScriptBuilder, StackValue, VmState, interpret, validate_strict_script};
 
 /// Benchmark opcode dispatch: PUSH1+PUSH1+ADD+DROP repeated 1000 times.
@@ -105,13 +107,13 @@ fn bench_script_builder(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_vm_add_loop,
-    bench_vm_nop_loop,
-    bench_stack_push_pop,
-    bench_stack_peek,
-    bench_script_parse,
-    bench_script_builder,
-);
-criterion_main!(benches);
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_vm_add_loop(&mut criterion);
+    bench_vm_nop_loop(&mut criterion);
+    bench_stack_push_pop(&mut criterion);
+    bench_stack_peek(&mut criterion);
+    bench_script_parse(&mut criterion);
+    bench_script_builder(&mut criterion);
+    criterion.final_summary();
+}

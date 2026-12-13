@@ -15,10 +15,9 @@ use neo_json::{JObject, JToken};
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Header as BlockHeader;
-use serde::{Deserialize, Serialize};
 
 /// RPC block header information matching C# `RpcBlockHeader`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcBlockHeader {
     /// The block header data
     pub header: BlockHeader,
@@ -76,6 +75,13 @@ impl RpcBlockHeader {
         json
     }
 }
+
+wire_serde!(
+    RpcBlockHeader,
+    RpcBlockHeader::to_json,
+    RpcBlockHeader::from_json,
+    render_mut ProtocolSettings::default_settings()
+);
 
 #[cfg(test)]
 mod tests {
@@ -154,5 +160,20 @@ mod tests {
         let mut parsed = RpcBlockHeader::from_json(&expected, &settings).expect("parse");
         let actual = parsed.to_json(&settings);
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn block_header_serde_matches_wire_codec() {
+        let mut hdr = RpcBlockHeader {
+            header: BlockHeader::new(),
+            confirmations: 5,
+            next_block_hash: Some(UInt256::from([0x22; 32])),
+        };
+        let wire = JToken::Object(hdr.to_json(&ProtocolSettings::default_settings()));
+        let via_serde = serde_json::to_value(&hdr).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        let decoded: RpcBlockHeader = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(decoded.confirmations, 5);
+        assert_eq!(decoded.next_block_hash, Some(UInt256::from([0x22; 32])));
     }
 }

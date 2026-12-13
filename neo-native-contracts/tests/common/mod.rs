@@ -11,7 +11,7 @@ use neo_storage::persistence::PersistenceDataCache;
 use std::sync::Arc;
 
 /// An empty block at `index` carrying the Neo genesis timestamp.
-pub fn make_test_block(index: u32) -> Block {
+pub(crate) fn make_test_block(index: u32) -> Block {
     let header = neo_protocol::execution::BlockHeader::new(
         0,
         UInt256::zero(),
@@ -28,7 +28,7 @@ pub fn make_test_block(index: u32) -> Block {
 
 /// An application-trigger engine over `snapshot`: default protocol settings,
 /// unlimited gas and the default native services.
-pub fn make_test_engine(snapshot: Arc<PersistenceDataCache>) -> ApplicationEngine {
+pub(crate) fn make_test_engine(snapshot: Arc<PersistenceDataCache>) -> ApplicationEngine {
     ApplicationEngine::new(
         TriggerType::Application,
         None,

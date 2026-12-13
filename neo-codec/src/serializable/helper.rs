@@ -87,7 +87,8 @@ pub fn deserialize_array<T: Serializable>(
     reader: &mut MemoryReader,
     max: usize,
 ) -> IoResult<Vec<T>> {
-    let count = reader.read_var_int(max as u64)? as usize;
+    let count = usize::try_from(reader.read_var_int(max as u64)?)
+        .map_err(|_| IoError::invalid_data("array length overflows usize"))?;
     if count > max {
         return Err(IoError::invalid_data(format!(
             "array length {count} exceeds maximum {max}"
@@ -108,7 +109,8 @@ pub fn deserialize_array_with<T, F>(
 where
     F: FnMut(&mut MemoryReader) -> IoResult<T>,
 {
-    let count = reader.read_var_int(max as u64)? as usize;
+    let count = usize::try_from(reader.read_var_int(max as u64)?)
+        .map_err(|_| IoError::invalid_data("array length overflows usize"))?;
     if count > max {
         return Err(IoError::invalid_data(format!(
             "array length {count} exceeds maximum {max}"
@@ -129,7 +131,8 @@ pub fn deserialize_exact_array<T: Serializable>(
     expected: usize,
     mismatch_message: &'static str,
 ) -> IoResult<Vec<T>> {
-    let count = reader.read_var_int(expected as u64)? as usize;
+    let count = usize::try_from(reader.read_var_int(expected as u64)?)
+        .map_err(|_| IoError::invalid_data("array length overflows usize"))?;
     if count != expected {
         return Err(IoError::invalid_data(mismatch_message));
     }

@@ -75,6 +75,19 @@ impl Blockchain {
     /// handle and the chain-state view and returns the verdict.
     #[tracing::instrument(name = "blockchain_new_tx", skip(self, transaction), fields(tx_hash = tracing::field::Empty))]
     pub(super) fn on_new_transaction(&self, transaction: &Transaction) -> VerifyResult {
+        self.admit_transaction_inner(transaction, false)
+    }
+
+    #[tracing::instrument(name = "blockchain_preverified_tx", skip(self, transaction), fields(tx_hash = tracing::field::Empty))]
+    pub(super) fn on_preverified_transaction(&self, transaction: &Transaction) -> VerifyResult {
+        self.admit_transaction_inner(transaction, true)
+    }
+
+    fn admit_transaction_inner(
+        &self,
+        transaction: &Transaction,
+        preverified: bool,
+    ) -> VerifyResult {
         let span = tracing::Span::current();
         if let Ok(hash) = transaction.try_hash() {
             span.record("tx_hash", tracing::field::display(&hash));
@@ -88,6 +101,10 @@ impl Blockchain {
         let chain = PersistedChain::new(&store_cache, &settings);
         let memory_pool = context.memory_pool_handle();
         let mut pool = memory_pool.lock();
-        neo_mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
+        if preverified {
+            neo_mempool::admit_preverified_transaction(&mut pool, transaction, &chain, &settings)
+        } else {
+            neo_mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
+        }
     }
 }

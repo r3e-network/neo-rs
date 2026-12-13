@@ -5,6 +5,7 @@ use fastbloom::AtomicBloomFilter;
 ///
 /// This is deliberately separate from `neo_cryptography::BloomFilter`, which implements
 /// Neo P2P protocol filter semantics.
+#[derive(Debug)]
 pub struct NegativeLookupBloom {
     filter: AtomicBloomFilter,
 }

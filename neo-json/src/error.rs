@@ -29,6 +29,9 @@ pub enum JsonError {
     /// total node count) was exceeded.
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
+    /// The serialized JSON output exceeded the caller's maximum byte budget.
+    #[error("output too large: exceeded {0} bytes")]
+    OutputTooLarge(usize),
     /// UTF-8 decoding failed.
     #[error(transparent)]
     Utf8(#[from] FromUtf8Error),

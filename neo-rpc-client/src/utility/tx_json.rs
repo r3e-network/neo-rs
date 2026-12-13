@@ -1,7 +1,7 @@
-use neo_cryptography::Base64;
-use neo_cryptography::Hex;
 use neo_codec::serializable::Serializable;
 use neo_codec::serializable::helper::get_var_size;
+use neo_cryptography::Base64;
+use neo_cryptography::Hex;
 use neo_json::{JObject, JToken};
 use neo_ledger::Block;
 use neo_primitives::UInt256;
@@ -18,7 +18,7 @@ use super::parsing::{
 use super::witness::{payload_witness_from_json, payload_witness_to_json, witness_to_json};
 
 /// Converts a block to JSON representation.
-pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) -> JObject {
+pub(super) fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) -> JObject {
     let mut json = JObject::new();
 
     // Compute hash first before borrowing header
@@ -48,7 +48,7 @@ pub fn block_to_json(block: &mut Block, protocol_settings: &ProtocolSettings) ->
 /// Appends the header fields shared by block and block-header JSON (C#
 /// `HeaderToJson`): `version` through `witnesses`. Callers insert their own
 /// leading `hash` / `size` pair, which differ between the two shapes.
-pub fn insert_header_fields(
+pub(super) fn insert_header_fields(
     json: &mut JObject,
     header: &BlockHeader,
     protocol_settings: &ProtocolSettings,
@@ -95,7 +95,7 @@ pub fn insert_header_fields(
 }
 
 /// Parses a block header from JSON (C# `HeaderFromJson`).
-pub fn header_from_json(
+pub(super) fn header_from_json(
     json: &JObject,
     protocol_settings: &ProtocolSettings,
 ) -> Result<BlockHeader, String> {
@@ -173,7 +173,7 @@ pub fn header_from_json(
 
 /// Converts JSON to a block
 /// Matches C# `BlockFromJson`
-pub fn block_from_json(
+pub(super) fn block_from_json(
     json: &JObject,
     protocol_settings: &ProtocolSettings,
 ) -> Result<Block, String> {
@@ -199,7 +199,10 @@ pub fn block_from_json(
 
 /// Converts a transaction to JSON
 /// Matches C# `TransactionToJson`
-pub fn transaction_to_json(tx: &Transaction, protocol_settings: &ProtocolSettings) -> JObject {
+pub(super) fn transaction_to_json(
+    tx: &Transaction,
+    protocol_settings: &ProtocolSettings,
+) -> JObject {
     let mut json = JObject::new();
 
     json.insert("hash".to_string(), JToken::String(tx.hash().to_string()));
@@ -262,7 +265,7 @@ pub fn transaction_to_json(tx: &Transaction, protocol_settings: &ProtocolSetting
 
 /// Converts JSON to a transaction
 /// Matches C# `TransactionFromJson`
-pub fn transaction_from_json(
+pub(super) fn transaction_from_json(
     json: &JObject,
     _protocol_settings: &ProtocolSettings,
 ) -> Result<Transaction, String> {
@@ -354,7 +357,7 @@ pub fn transaction_from_json(
     Ok(tx)
 }
 
-fn signer_to_json(
+pub(crate) fn signer_to_json(
     signer: &neo_protocol::payloads::Signer,
     _protocol_settings: &ProtocolSettings,
 ) -> JObject {
@@ -368,7 +371,10 @@ fn signer_to_json(
         JToken::String(signer.scopes.to_string()),
     );
 
-    if !signer.allowed_contracts.is_empty() {
+    if signer
+        .scopes
+        .contains(neo_protocol::payloads::WitnessScope::CUSTOM_CONTRACTS)
+    {
         json.insert(
             "allowedcontracts".to_string(),
             token_array(&signer.allowed_contracts, |contract| {
@@ -377,7 +383,10 @@ fn signer_to_json(
         );
     }
 
-    if !signer.allowed_groups.is_empty() {
+    if signer
+        .scopes
+        .contains(neo_protocol::payloads::WitnessScope::CUSTOM_GROUPS)
+    {
         json.insert(
             "allowedgroups".to_string(),
             token_array(&signer.allowed_groups, |group| {
@@ -386,7 +395,10 @@ fn signer_to_json(
         );
     }
 
-    if !signer.rules.is_empty() {
+    if signer
+        .scopes
+        .contains(neo_protocol::payloads::WitnessScope::WITNESS_RULES)
+    {
         json.insert(
             "rules".to_string(),
             object_array(&signer.rules, rule_to_json),

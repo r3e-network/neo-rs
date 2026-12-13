@@ -1,17 +1,21 @@
 use super::header_cache::HeaderCache;
 use super::resolver::LedgerWitnessHashResolver;
 use super::rules::{BlockValidationError, validate_primary_index, validate_timestamp_progression};
+use super::transaction_witness::{StandardWitnessVerification, verify_standard_witness};
 use super::witness::load_contract_verification;
-use neo_native_contracts::{LedgerContract, composition::standard_native_services};
+use neo_native_contracts::{LedgerContract, PolicyContract, composition::standard_native_services};
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::Header;
 use neo_protocol::protocol_settings::ProtocolSettings;
+use neo_protocol::signing_data;
 use neo_protocol::witness::Witness;
 use neo_smart_contract::application_engine::ApplicationEngine;
+use neo_smart_contract::helper::Helper;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use std::sync::Arc;
 use tracing::debug;
 
+/// Default GAS limit allocated to block header witness verification.
 pub const HEADER_VERIFY_GAS: i64 = 300_000_000;
 
 #[derive(Debug)]
@@ -33,6 +37,7 @@ impl HeaderSelfValidationFailure {
     }
 }
 
+/// Validates `header` primary index, height, previous hash, and timestamp progression against its predecessor.
 pub fn validate_header_against_previous(
     header: &Header,
     settings: &ProtocolSettings,
@@ -109,6 +114,22 @@ fn log_self_validation_failure(
     }
 }
 
+/// Reads `(current_height, exec_fee_factor)` once for header witness fee calculation.
+pub fn header_witness_fee_params(
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+) -> (u32, i64) {
+    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let exec_fee_factor = PolicyContract::new()
+        .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
+        .unwrap_or(
+            (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
+                * neo_smart_contract::application_engine::FEE_FACTOR as u32) as i64,
+        );
+    (height, exec_fee_factor)
+}
+
+/// Verifies a header's witness against `script_hash` using the VM verification trigger and `gas_limit`.
 pub fn verify_header_witness_against_hash(
     header: &Header,
     settings: &ProtocolSettings,
@@ -116,6 +137,26 @@ pub fn verify_header_witness_against_hash(
     script_hash: &UInt160,
     witness: &Witness,
     gas_limit: i64,
+) -> bool {
+    verify_header_witness_against_hash_with_fee(
+        header,
+        settings,
+        snapshot,
+        script_hash,
+        witness,
+        gas_limit,
+        None,
+    )
+}
+
+fn verify_header_witness_against_hash_with_fee(
+    header: &Header,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    script_hash: &UInt160,
+    witness: &Witness,
+    gas_limit: i64,
+    fee_params: Option<(u32, i64)>,
 ) -> bool {
     debug!(target: "neo", %script_hash, gas_limit, "verifying witness against script hash");
     if gas_limit < 0 {
@@ -129,6 +170,35 @@ pub fn verify_header_witness_against_hash(
     if let Err(e) = neo_vm::validate_strict_script(witness.invocation_script()) {
         tracing::warn!(target: "neo", %script_hash, error = %e, invocation_len = witness.invocation_script().len(), "invocation script is invalid");
         return false;
+    }
+    if let Ok(sign_data) = signing_data::get_sign_data_vec(header, settings.network) {
+        match verify_standard_witness(script_hash, witness, &sign_data) {
+            Ok(
+                kind @ (StandardWitnessVerification::Signature
+                | StandardWitnessVerification::MultiSignature(_)),
+            ) => {
+                let (height, exec_fee_factor) =
+                    fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
+                let verify_height = height.saturating_add(1);
+                let cost = match kind {
+                    StandardWitnessVerification::Signature => {
+                        Helper::signature_contract_cost(settings, verify_height, exec_fee_factor)
+                    }
+                    StandardWitnessVerification::MultiSignature(parameters) => {
+                        Helper::multi_signature_contract_cost(
+                            settings,
+                            verify_height,
+                            exec_fee_factor,
+                            &parameters,
+                        )
+                    }
+                    StandardWitnessVerification::NonStandard => unreachable!(),
+                };
+                return cost <= verification_gas;
+            }
+            Err(_) => return false,
+            Ok(StandardWitnessVerification::NonStandard) => {}
+        }
     }
     let container: Arc<dyn Verifiable> = Arc::new(header.clone());
     let snapshot_arc = Arc::new(snapshot.clone());
@@ -212,6 +282,7 @@ pub fn verify_header_witness_against_hash(
     }
 }
 
+/// Validates `header` and verifies its witness against the previous trimmed block in `store_cache`.
 pub fn verify_header(
     header: &Header,
     settings: &ProtocolSettings,
@@ -265,6 +336,7 @@ pub fn verify_header(
     verified
 }
 
+/// Verifies `header` against the tail of `header_cache`, falling back to `store_cache` when empty.
 pub fn verify_header_with_cache(
     header: &Header,
     settings: &ProtocolSettings,
@@ -302,11 +374,38 @@ pub fn verify_header_after(
     settings: &ProtocolSettings,
     store_cache: &StoreCache,
 ) -> bool {
+    verify_header_after_inner(prev_header, header, settings, store_cache, None)
+}
+
+/// Verifies `header` as the successor of `prev_header` using pre-fetched `(current_height, exec_fee_factor)`.
+pub fn verify_header_after_with_fee(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    current_height: u32,
+    exec_fee_factor: i64,
+) -> bool {
+    verify_header_after_inner(
+        prev_header,
+        header,
+        settings,
+        store_cache,
+        Some((current_height, exec_fee_factor)),
+    )
+}
+
+fn verify_header_after_inner(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    fee_params: Option<(u32, i64)>,
+) -> bool {
     if let Err(error) = validate_self(header, settings) {
         log_self_validation_failure(header, settings, &error, true);
         return false;
     }
-    let mut prev_header = prev_header.clone();
     let prev_hash = match prev_header.try_hash() {
         Ok(hash) => hash,
         Err(error) => {
@@ -326,13 +425,14 @@ pub fn verify_header_after(
         return false;
     }
     debug!(target: "neo", index = header.index(), prev_index, %prev_hash, %script_hash, "verifying witness against script_hash: {script_hash}");
-    let verified = verify_header_witness_against_hash(
+    let verified = verify_header_witness_against_hash_with_fee(
         header,
         settings,
         store_cache.data_cache(),
         &script_hash,
         &header.witness,
         HEADER_VERIFY_GAS,
+        fee_params,
     );
     if !verified {
         tracing::warn!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, failed_check = "verify_witness_against_hash", "header witness verification failed against cached previous");

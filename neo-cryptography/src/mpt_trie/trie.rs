@@ -31,6 +31,18 @@ where
     profile: Option<Arc<MptProfile>>,
 }
 
+impl<S> std::fmt::Debug for Trie<S>
+where
+    S: MptStoreSnapshot,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Trie")
+            .field("cache", &self.cache)
+            .field("full_state", &self.full_state)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S> Trie<S>
 where
     S: MptStoreSnapshot,
@@ -100,13 +112,34 @@ where
         if self.root.is_empty() {
             None
         } else {
-            let _ = Self::parallel_hash_subtrees(&self.root, self.profile.as_deref());
+            if self.root.is_dirty() {
+                if Self::count_dirty_nodes_up_to(&self.root, update::PARALLEL_HASH_MIN_DIRTY_NODES)
+                    >= update::PARALLEL_HASH_MIN_DIRTY_NODES
+                {
+                    let _ = Self::parallel_hash_subtrees(&self.root, self.profile.as_deref());
+                } else {
+                    let _ = Self::serial_hash_subtrees(&self.root, self.profile.as_deref());
+                }
+            }
             Some(self.root.hash())
         }
     }
 
     /// Enumerates key/value pairs under the supplied prefix, optionally resuming from `from`.
     pub fn find(&mut self, prefix: &[u8], from: Option<&[u8]>) -> MptResult<Vec<TrieEntry>> {
+        self.find_limited(prefix, from, None)
+    }
+
+    /// Enumerates up to `max_results` key/value pairs under `prefix`, optionally resuming from `from`.
+    pub fn find_limited(
+        &mut self,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        max_results: Option<usize>,
+    ) -> MptResult<Vec<TrieEntry>> {
+        if let Some(0) = max_results {
+            return Ok(Vec::new());
+        }
         if let Some(from_bytes) = from
             && !from_bytes.starts_with(prefix)
         {
@@ -154,26 +187,33 @@ where
             resolved_path,
             from_path.as_deref().unwrap_or(&[]),
             offset,
+            max_results,
             &mut results,
         )?;
         Ok(results)
     }
 
-    fn ensure_lookup_key(key: &[u8]) -> MptResult<Vec<u8>> {
-        let path = Self::to_nibbles(key);
-        if path.is_empty() {
+    fn encode_lookup_key_into<'a>(
+        key: &[u8],
+        buf: &'a mut [u8; MAX_KEY_LENGTH],
+    ) -> MptResult<&'a [u8]> {
+        if key.is_empty() {
             return Err(MptError::key(
                 "the key cannot be empty; at least one nibble is required",
             ));
         }
-        if path.len() > MAX_KEY_LENGTH {
+        let nibble_len = key.len().saturating_mul(2);
+        if nibble_len > MAX_KEY_LENGTH {
             return Err(MptError::key(format!(
-                "key length {} exceeds maximum {}",
-                path.len(),
-                MAX_KEY_LENGTH
+                "key length {nibble_len} exceeds maximum {MAX_KEY_LENGTH}"
             )));
         }
-        Ok(path)
+        for (i, &byte) in key.iter().enumerate() {
+            let offset = i * 2;
+            buf[offset] = byte >> 4;
+            buf[offset + 1] = byte & 0x0F;
+        }
+        Ok(&buf[..nibble_len])
     }
 
     fn ensure_prefix(key: &[u8]) -> MptResult<Vec<u8>> {

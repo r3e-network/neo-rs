@@ -51,6 +51,12 @@ impl TokenManagement {
         }
 
         let owner = parse_uint160_arg(&args[0], "owner")?;
+        let caller = engine.calling_script_hash();
+        if caller != owner && !engine.check_witness_hash(&owner)? {
+            return Err(CoreError::native_contract(
+                "TokenManagement.createNonFungible: unauthorized owner",
+            ));
+        }
 
         let name = String::from_utf8_lossy(&args[1]).to_string();
         let symbol = String::from_utf8_lossy(&args[2]).to_string();
@@ -117,11 +123,16 @@ impl TokenManagement {
             ));
         }
 
+        let Some(ref mintable_address) = token_state.mintable_address else {
+            return Err(CoreError::native_contract(
+                "TokenManagement.mintNFT: token is not mintable",
+            ));
+        };
         let calling_hash = engine.calling_script_hash();
-        if token_state.owner != calling_hash && !calling_hash.is_zero() {
+        if calling_hash != *mintable_address && !engine.check_witness_hash(mintable_address)? {
             return Err(CoreError::native_contract(format!(
-                "TokenManagement.mintNFT: only owner can mint (owner={}, calling={})",
-                token_state.owner.to_hex_string(),
+                "TokenManagement.mintNFT: only mintable_address can mint (mintable={}, calling={})",
+                mintable_address.to_hex_string(),
                 calling_hash.to_hex_string()
             )));
         }
@@ -203,9 +214,8 @@ impl TokenManagement {
             ));
         };
 
-        if nft_state.owner != engine.calling_script_hash()
-            && !engine.calling_script_hash().is_zero()
-        {
+        let calling_hash = engine.calling_script_hash();
+        if nft_state.owner != calling_hash && !engine.check_witness_hash(&nft_state.owner)? {
             return Err(CoreError::native_contract(
                 "TokenManagement.burnNFT: only owner can burn",
             ));
@@ -275,7 +285,7 @@ impl TokenManagement {
         }
 
         let calling_hash = engine.calling_script_hash();
-        if from != calling_hash && !calling_hash.is_zero() && !engine.check_witness(&from)? {
+        if from != calling_hash && !engine.check_witness(&from)? {
             return Ok(vec![0]);
         }
 

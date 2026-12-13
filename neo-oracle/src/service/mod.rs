@@ -3,12 +3,12 @@
 //! This module is the authoritative Oracle service implementation. Its
 //! submodule layout mirrors the reference implementation:
 //!
-//! - [`handlers`]: blockchain-committing and wallet-changed hooks
-//! - [`lifecycle`]: construction, start/stop and the unhandled-exception policy
-//! - [`processing`]: request/timer loops, URL dispatch and per-request handling
-//! - [`transactions`]: pending-queue signature aggregation, threshold relay and
+//! - `handlers`: blockchain-committing and wallet-changed hooks
+//! - `lifecycle`: construction, start/stop and the unhandled-exception policy
+//! - `processing`: request/timer loops, URL dispatch and per-request handling
+//! - `transactions`: pending-queue signature aggregation, threshold relay and
 //!   inbound `submitoracleresponse` handling
-//! - [`utils`]: signature verification helper
+//! - `utils`: signature verification helper
 //!
 //! Every ledger-, wallet- and signer-facing dependency is expressed through the
 //! port traits in [`crate::ports`], so this crate stays free of host-node
@@ -128,11 +128,37 @@ where
     finished_cache: Mutex<ExpiringSet<u64>>,
     dedup: Mutex<OracleDedupState>,
     cancel: AtomicBool,
+    lifecycle_lock: Mutex<()>,
     request_task: Mutex<Option<JoinHandle<()>>>,
     timer_task: Mutex<Option<JoinHandle<()>>>,
     counter: AtomicU64,
     https: OracleHttpsProtocol,
     neofs: OracleNeoFsProtocol,
+}
+
+impl<S, W, Sig, TB, R, V> std::fmt::Debug for OracleService<S, W, Sig, TB, R, V>
+where
+    S: SnapshotFactory + Send + Sync + 'static,
+    S::Snapshot: OracleSnapshot,
+    W: OracleWallet + Send + Sync + 'static,
+    Sig: OracleSigner + Send + Sync + 'static,
+    TB: ResponseTxBuilder + Send + Sync + 'static,
+    R: TxRelay + Send + Sync + 'static,
+    V: SignatureVerifier + Send + Sync + 'static,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OracleService")
+            .field("settings", &self.settings)
+            .field(
+                "status",
+                &self.status.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "cancel",
+                &self.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S, W, Sig, TB, R, V> OracleService<S, W, Sig, TB, R, V>
@@ -145,9 +171,9 @@ where
     R: TxRelay + Send + Sync + 'static,
     V: SignatureVerifier + Send + Sync + 'static,
 {
-    /// Checks if a request is a duplicate and should be skipped.
-    /// Returns true if the request is a duplicate.
-    pub fn is_duplicate_request(&self, request_id: u64, url: &str) -> bool {
+    /// Checks if a request ID is a duplicate and should be skipped.
+    /// Returns true if the request ID is already in-flight or recently completed.
+    pub fn is_duplicate_request(&self, request_id: u64) -> bool {
         if !self.settings.enable_deduplication {
             return false;
         }
@@ -158,49 +184,46 @@ where
         // Clean up expired entries
         dedup.prune_expired_completed(now);
 
-        // Check if URL is currently being processed
-        if dedup.in_flight.contains(url) {
+        // Check if request_id is currently being processed
+        if dedup.in_flight.contains(&request_id) {
             tracing::debug!(
                 target: "neo::oracle",
                 request_id,
-                url = %url,
                 "Request already in-flight"
             );
             return true;
         }
 
-        // Check if we've seen this URL recently
-        if dedup.is_recent_completed(url, now) {
+        // Check if we've seen this request_id recently
+        if dedup.is_recent_completed(request_id, now) {
             tracing::debug!(
                 target: "neo::oracle",
                 request_id,
-                url = %url,
                 "Duplicate request detected (recent)"
             );
             return true;
         }
 
-        // Mark URL as in-flight
-        dedup.start(url);
+        // Mark request_id as in-flight
+        dedup.start(request_id);
 
         false
     }
 
-    /// Marks a request as completed and removes it from in-flight.
-    pub fn mark_request_completed(&self, request_id: u64, url: &str) {
-        self.dedup.lock().complete(url, SystemTime::now());
+    /// Marks a request ID as completed and removes it from in-flight.
+    pub fn mark_request_completed(&self, request_id: u64) {
+        self.dedup.lock().complete(request_id, SystemTime::now());
 
         tracing::debug!(
             target: "neo::oracle",
             request_id,
-            url = %url,
             "Request marked as completed"
         );
     }
 
-    /// Cleans up in-flight requests (call on error/timeout).
-    pub fn cleanup_in_flight(&self, url: &str) {
-        self.dedup.lock().cleanup_in_flight(url);
+    /// Cleans up an in-flight request ID (call on error/timeout).
+    pub fn cleanup_in_flight(&self, request_id: u64) {
+        self.dedup.lock().cleanup_in_flight(request_id);
     }
 
     /// Validates a URL against security policies.

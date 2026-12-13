@@ -1,3 +1,5 @@
+//! Build script generating NeoFS gRPC client bindings for the Oracle service.
+
 use std::env;
 use std::path::PathBuf;
 

@@ -2,7 +2,7 @@
 //!
 //! Proofs use the StateService wire format (`getproof`), which
 //! [`StateProof::decode`] owns. The state root comes from the RPC peer too, but
-//! is accepted only after [`HeaderChain::verify_state_root`] has checked its
+//! is accepted only after `HeaderChain::verify_state_root` has checked its
 //! validator signature (see the crate trust model).
 
 use neo_cryptography::{Crypto, mpt_trie::StateProof};

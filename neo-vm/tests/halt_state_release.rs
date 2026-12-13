@@ -1,3 +1,5 @@
+//! Memory-release regression tests when NeoVM reaches `HALT`.
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},

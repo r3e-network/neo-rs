@@ -24,7 +24,11 @@ impl NativeContract for NeoToken {
         Self::ID
     }
 
-    fn is_active(&self, _settings: &ProtocolSettings, _block_height: u32) -> bool {
+    fn is_active_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> bool {
         true
     }
 
@@ -36,8 +40,12 @@ impl NativeContract for NeoToken {
         Some(NativeHelpers::committee_address(settings, Some(snapshot)))
     }
 
-    fn supported_standards(&self, settings: &ProtocolSettings, block_height: u32) -> Vec<String> {
-        Self::supported_standards_metadata(settings, block_height)
+    fn supported_standards_with(
+        &self,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> Vec<String> {
+        Self::supported_standards_metadata(hf_checker, block_height)
     }
 
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
@@ -115,10 +123,10 @@ impl NativeContract for NeoToken {
     /// OnPersist: Refresh committee if required.
     /// Matches C# NeoToken.OnPersistAsync.
     fn on_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
-        let block = engine.get_persisting_block()?;
+        let block_index = engine.persisting_index();
 
         let committee_count = engine.protocol_settings().committee_members_count();
-        if !Self::should_refresh_committee(block.index(), committee_count) {
+        if !Self::should_refresh_committee(block_index, committee_count) {
             return Ok(());
         }
 
@@ -139,7 +147,7 @@ impl NativeContract for NeoToken {
         if profiling {
             tracing::info!(
                 target: "neo",
-                block_index = block.index(),
+                block_index,
                 old_committee_ms,
                 compute_ms,
                 candidate_count = new_committee.len(),
@@ -185,7 +193,9 @@ impl NativeContract for NeoToken {
     /// PostPersist: Distribute GAS rewards to committee members.
     /// Matches C# NeoToken.PostPersistAsync.
     fn post_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
-        let block = engine.get_persisting_block()?;
+        let block = engine
+            .persisting_block_arc()
+            .ok_or_else(|| CoreError::native_contract("No persisting block available"))?;
         let profiling = neo_smart_contract::env_flags::persist_profile_enabled();
         let elapsed_ns = |started: Option<std::time::Instant>| {
             started.map_or(0, |value| {
@@ -265,7 +275,7 @@ impl NativeContract for NeoToken {
                 // Validate votes
                 let votes = if gorgon_enabled {
                     match self.get_candidate_state(snapshot.as_ref(), pubkey) {
-                        Ok(Some(state)) => state.votes,
+                        Ok(Some(state)) if state.registered => state.votes,
                         _ => BigInt::zero(),
                     }
                 } else {

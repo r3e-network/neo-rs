@@ -9,16 +9,15 @@
 //! within the allowed dependency set; the byte layout matches `bitvec`'s
 //! `BitVec<u8, Lsb0>::into_vec()` exactly.
 
-use neo_cryptography::MerkleTree;
 use neo_codec::serializable::helper::{
     deserialize_array, get_var_size_bytes, get_var_size_serializable_slice, get_var_size_usize,
     serialize_array,
 };
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 /// Represents a block that is filtered by a BloomFilter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,40 +64,13 @@ impl MerkleBlockPayload {
             .collect::<IoResult<Vec<_>>>()?;
 
         let mut tree = MerkleTree::new(&tx_hashes);
-        let padded_flags = pad_flags(filter_bits, tree.depth());
-        tree.trim(&padded_flags);
+        let mut filter_bits = filter_bits;
+        filter_bits.resize(block.transactions.len(), false);
+        tree.trim(&filter_bits);
         let hashes = tree.to_hash_array();
-        let flags = pack_flags(&padded_flags);
+        let flags = pack_flags(&filter_bits);
 
         Ok(Self::new(block.header.clone(), tx_count, hashes, flags))
-    }
-}
-
-/// Pads or truncates the per-transaction flags to the tree's leaf width.
-fn pad_flags(mut flags: Vec<bool>, depth: usize) -> Vec<bool> {
-    if depth == 0 {
-        return flags;
-    }
-    if depth == 1 {
-        if flags.is_empty() {
-            flags.push(false);
-        } else {
-            flags.truncate(1);
-        }
-        return flags;
-    }
-
-    let target_len = 1usize << (depth - 1);
-    match flags.len().cmp(&target_len) {
-        Ordering::Greater => {
-            flags.truncate(target_len);
-            flags
-        }
-        Ordering::Less => {
-            flags.resize(target_len, false);
-            flags
-        }
-        Ordering::Equal => flags,
     }
 }
 
@@ -190,40 +162,25 @@ mod tests {
     }
 
     #[test]
-    fn pad_flags_single_depth_adds_padding_flag() {
-        assert_eq!(pad_flags(Vec::new(), 1), vec![false]);
-        assert_eq!(pad_flags(vec![true], 1), vec![true]);
-    }
-
-    #[test]
-    fn pad_flags_extends_and_truncates_to_width() {
-        // Depth 3 => 4 leaves.
-        assert_eq!(pad_flags(vec![true], 3), vec![true, false, false, false]);
-        assert_eq!(
-            pad_flags(vec![true, true, true, true, true], 3),
-            vec![true, true, true, true]
-        );
-    }
-
-    #[test]
-    fn merkle_block_payload_new_stores_fields() {
-        let header = Header::new();
-        let hashes = vec![UInt256::from([1u8; 32])];
-        let flags = vec![0xFF];
-        let payload = MerkleBlockPayload::new(header.clone(), 5, hashes.clone(), flags.clone());
-
-        assert_eq!(payload.tx_count, 5);
-        assert_eq!(payload.hashes, hashes);
-        assert_eq!(payload.flags, flags);
-    }
-
-    #[test]
-    fn try_create_empty_block_produces_single_flag() {
+    fn try_create_empty_block_produces_empty_flags() {
         let block = Block::new();
         let payload = MerkleBlockPayload::try_create(&block, Vec::new()).expect("payload");
         assert_eq!(payload.tx_count, 0);
-        // Depth 0 for an empty tree: pad_flags returns the empty vec unchanged.
+        assert!(payload.flags.is_empty());
         assert!(payload.hashes.is_empty());
+    }
+
+    #[test]
+    fn try_create_resizes_flags_to_exact_tx_count() {
+        let mut block = Block::new();
+        block.transactions = vec![Transaction::new(), Transaction::new(), Transaction::new()];
+        let payload = MerkleBlockPayload::try_create(
+            &block,
+            vec![true, false, false, true, true, true, true, true, true],
+        )
+        .expect("payload");
+        assert_eq!(payload.tx_count, 3);
+        assert_eq!(payload.flags, vec![0b001]);
     }
 
     fn write_payload_bytes(writer: &mut BinaryWriter, tx_count: u32, hashes: usize) {

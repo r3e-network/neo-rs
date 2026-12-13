@@ -19,6 +19,7 @@ description = "Generic asynchronous actor runtime (Actor, ActorRef, ActorSystem,
 # their owning crates and are supplied by callers through `Props`.
 async-trait = { workspace = true }
 dashmap = { workspace = true }
+futures = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

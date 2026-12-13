@@ -137,7 +137,7 @@ impl From<RegisterMethodError> for JsonRpseeAdapterError {
 }
 
 /// Shared context used by the optional jsonrpsee RPC module.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct JsonRpseeContext {
     server: Weak<RwLock<RpcServer>>,
     disabled: Arc<HashSet<String>>,
@@ -148,6 +148,7 @@ pub struct JsonRpseeContext {
 }
 
 impl JsonRpseeContext {
+    /// Creates a [`JsonRpseeContext`] without rate limiting for the given `server` and `disabled` method set.
     #[must_use]
     pub fn new(server: Weak<RwLock<RpcServer>>, disabled: Arc<HashSet<String>>) -> Self {
         Self {
@@ -243,6 +244,7 @@ pub struct JsonRpseeBatchLimits<S> {
 }
 
 impl<S> JsonRpseeBatchLimits<S> {
+    /// Wraps an inner jsonrpsee `service` with Neo's batch depth validation.
     pub const fn new(service: S) -> Self {
         Self { service }
     }
@@ -419,6 +421,7 @@ fn parse_array_params(params: Params<'_>, max_len: u64) -> Result<Vec<Value>, Er
 
     match serde_json::from_str::<Value>(raw) {
         Ok(Value::Array(values)) => Ok(values),
+        Ok(Value::Null) => Ok(Vec::new()),
         Ok(_) => Err(error_object(RpcError::invalid_request())),
         Err(err) => Err(error_object(
             RpcError::invalid_params().with_data(err.to_string()),
@@ -432,4 +435,16 @@ fn error_object(error: RpcError) -> ErrorObjectOwned {
         error.error_message(),
         error.data().map(std::string::ToString::to_string),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_array_params_treats_null_as_empty_array() {
+        let params = Params::new(Some("null"));
+        let parsed = parse_array_params(params, 1024).expect("null params should parse");
+        assert!(parsed.is_empty());
+    }
 }

@@ -110,7 +110,12 @@ impl ContractGroup {
             .to_byte_string_bytes()
             .ok_or_else(|| Error::invalid_data("ContractGroup signature must be byte string"))?;
 
-        let pub_key = ECPoint::from_bytes(&pub_key_bytes)
+        if pub_key_bytes.len() != 33 {
+            return Err(Error::invalid_data(
+                "ContractGroup public key must be 33 bytes",
+            ));
+        }
+        let pub_key = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, &pub_key_bytes)
             .map_err(|e| Error::invalid_data(format!("Failed to decode ECPoint: {e}")))?;
 
         Ok(Self {

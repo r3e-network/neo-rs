@@ -1,8 +1,11 @@
 use super::*;
+/// Errors returned when admitting a probe job against rate and cooldown limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeAdmissionError {
+    /// Too many probe jobs were admitted within the global rate window.
     GlobalRateLimited,
+    /// The target transaction was probed too recently and is still in cooldown.
     TransactionCooldown,
 }
 #[derive(Debug, Default)]
@@ -45,20 +48,33 @@ impl ProbeAdmissionState {
         Ok(())
     }
 }
+/// Checks whether the blockchain context captured in a probe job is still current.
 pub trait ProbeContextRechecker: Send + Sync {
+    /// Returns `true` if `job`'s observed context still matches current chain state.
     fn is_current(&self, job: &ProbeJob) -> bool;
 }
+
+/// Returns `true` when `job`'s observed height and tip hash match the supplied chain tip.
 pub fn probe_context_matches(job: &ProbeJob, current_height: u32, current_tip_hash: &str) -> bool {
     job.context.observed_height == current_height && job.context.tip_hash == current_tip_hash
 }
+
+/// Validated configuration for [`ProbeController`].
 #[derive(Debug, Clone)]
 pub struct ProbeControllerConfig {
+    /// Path to the fixed `neo-probe` worker executable.
     pub executable: PathBuf,
+    /// Bounded capacity of the pending probe queue.
     pub queue_capacity: usize,
+    /// Number of concurrent worker executions allowed (must be `1`).
     pub concurrency: usize,
+    /// Wall-clock timeout enforced per individual replay run.
     pub replay_timeout: Duration,
+    /// Combined wall-clock timeout enforced across the full double-replay suite.
     pub suite_timeout: Duration,
+    /// Per-worker memory limit in bytes.
     pub memory_limit_bytes: u64,
+    /// Maximum frame size in bytes accepted for worker I/O.
     pub frame_limit_bytes: usize,
 }
 impl From<&DiagnosticsSection> for ProbeControllerConfig {
@@ -122,15 +138,20 @@ impl ProbeControllerConfig {
         Ok(self)
     }
 }
+/// Errors raised while validating configuration or containment capabilities at controller startup.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeStartupError {
+    /// A configuration parameter fell outside the restricted probe bounds.
     #[error("invalid restricted probe configuration: {0}")]
     InvalidConfig(&'static str),
+    /// The configured worker executable path failed safety or existence checks.
     #[error("restricted probe worker path is invalid: {0}")]
     InvalidWorkerPath(&'static str),
+    /// The host platform lacks required containment properties.
     #[error("restricted probe containment is unsupported: {0}")]
     UnsupportedContainment(String),
+    /// The returned containment evidence did not match the requested profile or was incomplete.
     #[error("restricted probe capability does not match the requested profile")]
     CapabilityProfileMismatch,
 }
@@ -170,6 +191,7 @@ fn validate_worker_path(path: &Path) -> Result<PathBuf, ProbeStartupError> {
     }
     Ok(canonical)
 }
+/// Builds and validates a [`ProbeControllerConfig`] against the supplied containment capability provider.
 pub fn validate_probe_startup(
     section: &DiagnosticsSection,
     capabilities: &dyn ProbeContainmentCapabilityProvider,

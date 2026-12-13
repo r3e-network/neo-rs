@@ -1,5 +1,7 @@
 use super::frame::{decode_payload, read_frame, verify_binding, write_frame};
 use super::*;
+
+/// Reads a single framed [`ProbeRequestFrame`] from `reader`, executes it, and writes the [`ProbeOutcome`] frame to `writer`.
 pub fn run_worker_once<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -9,6 +11,8 @@ pub fn run_worker_once<R: Read, W: Write>(
     let outcome = execute_request(&request)?;
     write_frame(writer, &outcome)
 }
+
+/// Validates a probe request, executes the transaction in a deterministic detached sandbox, and returns the resulting [`ProbeOutcome`].
 pub fn execute_request(request: &ProbeRequestFrame) -> Result<ProbeOutcome, WorkerError> {
     request.job.validate()?;
     if request.job.action != ProbeAction::TransactionPreflight {
@@ -366,12 +370,13 @@ fn vm_result_fingerprint(report: &VmProbeReport) -> String {
 /// Runs one deterministic sandbox pre-execution of `job.transaction` against
 /// an isolated, memory-only copy of the detached snapshot.
 fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeReport {
-    let started = Instant::now();
     let budget_ms = job.budget.max_duration_ms;
     let gas_limit = sandbox_gas_limit(budget_ms);
     let memory = memory_footprint(job, entries);
 
-    let tx = match Transaction::from_bytes(&job.transaction.transaction_bytes) {
+    let tx = match Transaction::from_bytes(&job.transaction.transaction_bytes)
+        .or_else(|_| Transaction::from_unsigned_bytes(&job.transaction.transaction_bytes))
+    {
         Ok(tx) => tx,
         Err(error) => {
             return VmProbeReport::deterministic_fault(
@@ -438,7 +443,6 @@ fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeRepor
     let notifications = engine.notifications().len();
     let logs = engine.logs().len();
     let result_stack_items = engine.result_stack().len();
-    let timeout_exceeded = started.elapsed().as_millis() > u128::from(budget_ms);
     let vm_state = match state {
         VmState::HALT => "HALT",
         VmState::FAULT => "FAULT",
@@ -450,8 +454,6 @@ fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeRepor
     let message = fault_message.as_deref().unwrap_or(fallback_message);
     let mut report = if state == VmState::FAULT && is_budget_exhaustion_fault(message) {
         VmProbeReport::uncertain("budget_exceeded", vm_state, memory)
-    } else if timeout_exceeded {
-        VmProbeReport::uncertain("timeout", vm_state, memory)
     } else if state == VmState::HALT {
         VmProbeReport::completed(memory)
     } else if state == VmState::FAULT {

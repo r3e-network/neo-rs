@@ -9,6 +9,7 @@ use crate::types::StorageKey;
 use std::sync::Arc;
 
 /// Represents a write transaction over a store or snapshot.
+#[derive(Debug)]
 pub struct StoreTransaction {
     cache: StoreCache,
 }

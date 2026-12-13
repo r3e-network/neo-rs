@@ -314,10 +314,9 @@ fn remove_context_keeps_the_stack_that_ret_recycles() {
 
 #[test]
 fn fault_unwinding_recycles_the_abandoned_stack() {
-    // The array is still on the evaluation stack when THROW unwinds, so
-    // clearing the recycled buffer is what releases it. That release must go
-    // through `Drop`, not through the reference counter.
-    let build = || {
+    // 1. Uncaught THROW leaves frames on the invocation stack (C# JumpTable.ExecuteThrow),
+    // so no abandoned frame is unloaded or recycled.
+    let uncaught_build = || {
         Script::new_relaxed(vec![
             OpCode::PUSH1.byte(),
             OpCode::NEWARRAY.byte(),
@@ -325,17 +324,66 @@ fn fault_unwinding_recycles_the_abandoned_stack() {
             OpCode::THROW.byte(),
         ])
     };
-    let pooled = assert_parity(build);
-    assert_eq!(pooled.state, VMState::FAULT);
+    let uncaught_pooled = run(StackAllocatorLimits::default(), uncaught_build());
+    let uncaught_unpooled = run(DISABLED, uncaught_build());
+    assert_eq!(uncaught_pooled.state, VMState::FAULT);
+    assert_eq!(uncaught_unpooled.state, VMState::FAULT);
+    assert_eq!(uncaught_pooled.references, uncaught_unpooled.references);
+    assert!(uncaught_pooled.references > 0);
+    assert_eq!(uncaught_pooled.recycled, 0);
+    assert_eq!(uncaught_pooled.retained_buffers, 0);
+
+    // 2. Caught cross-frame THROW unwinds and unloads the inner frame, recycling its
+    // abandoned evaluation stack and releasing the abandoned array through Drop.
+    let run_caught_unwind = |limits: StackAllocatorLimits| -> Outcome {
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_stack_allocator_limits(limits);
+        // Caller: TRY(+5, 0); NOP; RET; CATCH: DROP; RET
+        let caller = Script::new_relaxed(vec![
+            OpCode::TRY.byte(),
+            5,
+            0,
+            OpCode::NOP.byte(),
+            OpCode::RET.byte(),
+            OpCode::DROP.byte(),
+            OpCode::RET.byte(),
+        ]);
+        let callee = uncaught_build();
+        engine.load_script(caller, 0, 0).expect("load caller");
+        engine.execute_next().expect("execute TRY in caller");
+        engine.load_script(callee, 0, 0).expect("load callee");
+        let state = engine.execute();
+        let references = engine.reference_counter().signed_count();
+        let result = engine.result_stack().iter().map(describe).collect();
+        let stats = engine.stack_allocator_stats();
+        Outcome {
+            state,
+            references,
+            result,
+            acquired: stats.acquired,
+            recycled: stats.recycled,
+            retained_buffers: stats.retained_buffers,
+            retained_bytes: stats.retained_bytes,
+            rejected: stats.rejected(),
+        }
+    };
+
+    let pooled = run_caught_unwind(StackAllocatorLimits::default());
+    let unpooled = run_caught_unwind(DISABLED);
+    assert_eq!(pooled.state, VMState::HALT);
+    assert_eq!(pooled.state, unpooled.state);
+    assert_eq!(pooled.references, unpooled.references);
     assert!(
         pooled.references > 0,
         "the abandoned array still owns its references"
     );
     assert_eq!(
-        pooled.recycled, 1,
-        "THROW hands the dead context's buffer back"
+        pooled.recycled, 2,
+        "caught THROW unwinds the inner frame and RET unloads the caller"
     );
-    assert_eq!(pooled.retained_buffers, 1);
+    assert_eq!(pooled.retained_buffers, 2);
+    assert_eq!(unpooled.recycled, 0);
+    assert!(unpooled.rejected >= 1);
 }
 
 #[test]

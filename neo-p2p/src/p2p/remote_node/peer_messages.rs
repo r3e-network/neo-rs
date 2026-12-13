@@ -19,38 +19,36 @@ use std::sync::Arc;
 use tracing::warn;
 
 impl RemoteNode {
+    pub(super) fn update_last_block_index(&mut self, last_block_index: u32, ctx: &ActorContext) {
+        if last_block_index > self.last_block_index {
+            self.last_block_index = last_block_index;
+            self.local_node
+                .update_peer_height(&self.endpoint, self.last_block_index);
+        }
+        if let Err(err) = self
+            .system
+            .task_manager()
+            .update_peer(ctx.self_ref(), self.last_block_index)
+        {
+            warn!(target: "neo", error = %err, "failed to forward peer height update to task manager");
+        }
+    }
+
     pub(super) async fn on_ping(
         &mut self,
         payload: &PingPayload,
         ctx: &mut ActorContext,
     ) -> ActorResult {
-        self.last_block_index = payload.last_block_index;
-        if let Err(err) = self
-            .system
-            .task_manager()
-            .update_peer(ctx.self_ref(), payload.last_block_index)
-        {
-            warn!(target: "neo", error = %err, "failed to forward peer height update to task manager");
-        }
+        self.update_last_block_index(payload.last_block_index, ctx);
         let local_index = self.current_local_block_index();
         let pong = ProtocolMessage::pong_with_block_index(local_index, payload.nonce);
         self.enqueue_message(NetworkMessage::new(pong)).await
     }
 
     pub(super) fn on_pong(&mut self, payload: &PingPayload, ctx: &ActorContext) {
-        if payload.last_block_index > self.last_block_index {
-            self.last_block_index = payload.last_block_index;
-        }
-        // C# forwards Pong heights to TaskManager; without this a peer that
-        // never sends PING stays frozen at its VERSION height and the sync
-        // pipeline stops issuing requests.
-        if let Err(err) = self
-            .system
-            .task_manager()
-            .update_peer(ctx.self_ref(), payload.last_block_index)
-        {
-            warn!(target: "neo", error = %err, "failed to forward peer height update from pong");
-        }
+        // C# forwards Pong heights through monotonic UpdateLastBlockIndex; without
+        // this a peer that never sends PING stays frozen at its VERSION height.
+        self.update_last_block_index(payload.last_block_index, ctx);
     }
 
     pub(super) fn on_addr(&mut self, payload: AddrPayload, ctx: &ActorContext) {
@@ -92,13 +90,8 @@ impl RemoteNode {
         // updates TaskManager from OnHeaders). The session keeps the maximum
         // of all reports, so this cannot lower a Version/Ping height.
         if !payload.headers.is_empty() {
-            if let Some(last) = payload.headers.last()
-                && let Err(err) = self
-                    .system
-                    .task_manager()
-                    .update_peer(ctx.self_ref(), last.index())
-            {
-                warn!(target: "neo", error = %err, "failed to forward header height to task manager");
+            if let Some(last) = payload.headers.last() {
+                self.update_last_block_index(last.index(), ctx);
             }
             if let Err(err) = self
                 .system

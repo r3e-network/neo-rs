@@ -10,11 +10,11 @@
 //!
 //! | Family prefix | Source |
 //! | --- | --- |
-//! | `neo_fast_path_*` | [`FastPathStatsSnapshot`] from `neo-system` |
-//! | `neo_storage_read_cache_*`, `neo_storage_write_buffer_*` | [`StoreAccelerationStats`] from `neo-storage` |
+//! | `neo_fast_path_*` | `FastPathStatsSnapshot` from `neo-system` |
+//! | `neo_storage_read_cache_*`, `neo_storage_write_buffer_*` | `StoreAccelerationStats` from `neo-storage` |
 //! | `neo_state_root_*` | `StateRootNodeCacheStats` from `neo-state-service` |
-//! | `neo_mpt_stage_seconds_total` | [`ExecutionProfileSnapshot`] from `neo-system` |
-//! | `neo_native_hook_*` | [`ExecutionProfileSnapshot`] native hook phases from `neo-system` |
+//! | `neo_mpt_stage_seconds_total` | `ExecutionProfileSnapshot` from `neo-system` |
+//! | `neo_native_hook_*` | `ExecutionProfileSnapshot` native hook phases from `neo-system` |
 //!
 //! Every family uses bounded labels (fixed value sets declared by the enums
 //! below), and every unit is one of counts, bytes, or seconds. Capturing a
@@ -31,21 +31,21 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 
-pub use acceleration::{AccelerationSnapshot, update_acceleration_metrics};
-pub use prometheus::gather_prometheus;
-pub use telemetry::Telemetry;
+pub(crate) use acceleration::{AccelerationSnapshot, update_acceleration_metrics};
+pub(crate) use prometheus::gather_prometheus;
+pub(crate) use telemetry::Telemetry;
 
 /// Global telemetry instance for the node
-pub static TELEMETRY: LazyLock<Arc<Telemetry>> =
+pub(crate) static TELEMETRY: LazyLock<Arc<Telemetry>> =
     LazyLock::new(|| Arc::new(Telemetry::new("neo-node", env!("CARGO_PKG_VERSION"))));
 
 /// Returns the global telemetry instance
-pub fn telemetry() -> &'static Arc<Telemetry> {
+pub(crate) fn telemetry() -> &'static Arc<Telemetry> {
     &TELEMETRY
 }
 
 /// Updates all node metrics
-pub fn update_node_metrics(
+pub(crate) fn update_node_metrics(
     block_height: u32,
     header_height: u32,
     verified_height: u32,
@@ -60,11 +60,11 @@ pub fn update_node_metrics(
 }
 
 /// Updates timeout metrics
-pub fn update_timeout_metrics(_peer_count: usize, timeout_count: usize) {
+pub(crate) fn update_timeout_metrics(_peer_count: usize, timeout_count: usize) {
     telemetry().update_timeouts(timeout_count as u64);
 }
 
 /// Updates the storage gauges of the volume holding the node's data directory
-pub fn update_storage_metrics(free_bytes: u64, total_bytes: u64) {
+pub(crate) fn update_storage_metrics(free_bytes: u64, total_bytes: u64) {
     telemetry().update_storage(free_bytes, total_bytes);
 }

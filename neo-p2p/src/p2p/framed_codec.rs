@@ -1,11 +1,12 @@
 use super::message::PAYLOAD_MAX_SIZE;
-use bytes::{BufMut, BytesMut};
-use neo_codec::var_int::{read_var_int_prefix, write_var_int};
+use super::{MessageCommand, MessageFlags};
+use bytes::{BufMut, Bytes, BytesMut};
+use neo_codec::var_int::{encoded_len, read_var_int_prefix, write_var_int};
 use neo_primitives::{NetworkError, NetworkResult};
+use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 use tokio_util::codec::{Decoder, Encoder};
 
 const FRAME_HEADER_LEN: usize = 2;
-const INITIAL_FRAME_CAPACITY: usize = 256;
 
 /// Neo P2P message codec for flags + command + var-bytes payload frames.
 #[derive(Clone, Debug)]
@@ -18,19 +19,18 @@ impl NeoMessageCodec {
     pub fn new(max_payload_size: usize) -> Self {
         Self { max_payload_size }
     }
-}
 
-impl Default for NeoMessageCodec {
-    fn default() -> Self {
-        Self::new(PAYLOAD_MAX_SIZE)
+    /// Returns the configured default maximum payload size.
+    pub fn max_payload_size(&self) -> usize {
+        self.max_payload_size
     }
-}
 
-impl Decoder for NeoMessageCodec {
-    type Item = Vec<u8>;
-    type Error = NetworkError;
-
-    fn decode(&mut self, src: &mut BytesMut) -> NetworkResult<Option<Self::Item>> {
+    /// Decodes a single frame enforcing `effective_max` tightened by per-command wire bounds.
+    pub fn decode_with_max_payload(
+        &mut self,
+        src: &mut BytesMut,
+        effective_max: usize,
+    ) -> NetworkResult<Option<Bytes>> {
         if src.len() < FRAME_HEADER_LEN + 1 {
             return Ok(None);
         }
@@ -40,17 +40,16 @@ impl Decoder for NeoMessageCodec {
             return Ok(None);
         };
 
-        if payload_length > self.max_payload_size as u64 {
+        let command_limit = command_wire_max_payload(src[1], src[0], effective_max);
+        if payload_length > command_limit as u64 {
             return Err(NetworkError::InvalidMessage(format!(
-                "Payload length {payload_length} exceeds maximum {}",
-                self.max_payload_size
+                "Payload length {payload_length} exceeds maximum {command_limit}"
             )));
         }
 
         let payload_length = usize::try_from(payload_length).map_err(|_| {
             NetworkError::InvalidMessage(format!(
-                "Payload length {payload_length} exceeds maximum {}",
-                self.max_payload_size
+                "Payload length {payload_length} exceeds maximum {command_limit}"
             ))
         })?;
         let frame_len = FRAME_HEADER_LEN
@@ -63,11 +62,93 @@ impl Decoder for NeoMessageCodec {
         }
 
         let frame = src.split_to(frame_len);
-        let mut message = Vec::with_capacity(frame_len.max(INITIAL_FRAME_CAPACITY));
+        if varint_len == encoded_len(payload_length as u64) {
+            return Ok(Some(frame.freeze()));
+        }
+
+        let mut message = Vec::with_capacity(
+            FRAME_HEADER_LEN + encoded_len(payload_length as u64) + payload_length,
+        );
         message.extend_from_slice(&frame[..FRAME_HEADER_LEN]);
         write_var_int(payload_length as u64, &mut message);
         message.extend_from_slice(&frame[FRAME_HEADER_LEN + varint_len..]);
-        Ok(Some(message))
+        Ok(Some(Bytes::from(message)))
+    }
+}
+
+fn command_payload_budget(
+    command: MessageCommand,
+    handshake_complete: bool,
+    default_max: usize,
+) -> usize {
+    let cap = match command {
+        MessageCommand::Transaction => MAX_TRANSACTION_SIZE,
+        MessageCommand::Version => 8 * 1024,
+        MessageCommand::Verack
+        | MessageCommand::Ping
+        | MessageCommand::Pong
+        | MessageCommand::GetHeaders
+        | MessageCommand::GetBlockByIndex
+        | MessageCommand::GetBlocks
+        | MessageCommand::GetAddr
+        | MessageCommand::Mempool
+        | MessageCommand::FilterClear => 64,
+        MessageCommand::FilterAdd => 1024,
+        MessageCommand::FilterLoad | MessageCommand::Addr => 64 * 1024,
+        MessageCommand::Inv | MessageCommand::GetData | MessageCommand::NotFound => 32 * 1024,
+        MessageCommand::Block
+        | MessageCommand::Headers
+        | MessageCommand::MerkleBlock
+        | MessageCommand::Extensible
+        | MessageCommand::Reject
+        | MessageCommand::Alert
+        | MessageCommand::Unknown(_) => {
+            if handshake_complete {
+                default_max
+            } else {
+                16 * 1024
+            }
+        }
+    };
+    if !handshake_complete {
+        cap.min(16 * 1024).min(default_max)
+    } else {
+        cap.min(default_max)
+    }
+}
+
+pub(crate) fn command_max_uncompressed_payload_size(
+    command: MessageCommand,
+    handshake_complete: bool,
+) -> usize {
+    command_payload_budget(command, handshake_complete, PAYLOAD_MAX_SIZE)
+}
+
+fn command_wire_max_payload(command_byte: u8, flags_byte: u8, default_max: usize) -> usize {
+    let Ok(command) = MessageCommand::from_byte(command_byte) else {
+        return default_max;
+    };
+    let compressed = MessageFlags::from_byte(flags_byte).is_compressed();
+    let uncompressed_cap = command_payload_budget(command, true, default_max);
+    if command == MessageCommand::Transaction && compressed {
+        uncompressed_cap + (uncompressed_cap / 255) + 64
+    } else {
+        uncompressed_cap
+    }
+}
+
+impl Default for NeoMessageCodec {
+    fn default() -> Self {
+        Self::new(PAYLOAD_MAX_SIZE)
+    }
+}
+
+impl Decoder for NeoMessageCodec {
+    type Item = Bytes;
+    type Error = NetworkError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> NetworkResult<Option<Self::Item>> {
+        self.decode_with_max_payload(src, self.max_payload_size)
     }
 }
 

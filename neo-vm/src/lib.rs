@@ -4,7 +4,6 @@
 // See LICENSE file for details
 
 #![warn(missing_docs)]
-#![feature(never_type)]
 //! # Neo Virtual Machine (`NeoVM`)
 //!
 //! An embedded Neo Virtual Machine runtime for `neo-core`.
@@ -278,7 +277,9 @@ pub use interpreter::{
     interpret_with_stack_and_syscalls_at_with_result_limit, interpret_with_syscalls,
     last_interpreter_ip, last_result_limit, last_result_stack_len, last_result_stage,
 };
-pub use runtime::rw_set_tracker::{RwKey, RwSetTracker};
+pub use runtime::rw_set_tracker::{
+    RwKey, RwKeyHashBuilder, RwKeyHasher, RwKeySet, RwKeyVersionMap, RwSetTracker,
+};
 pub use runtime::{RuntimeStack, VmContext};
 pub use vm::{
     DEFAULT_MAX_INVOCATION_DEPTH, DEFAULT_MAX_STACK_DEPTH, ExceptionHandlingContext,

@@ -70,7 +70,7 @@ use crate::p2p::payloads::{
     transaction::Transaction,
 };
 use crate::p2p::services::PeerManagerService;
-use crate::p2p::{NetworkMessage, PeerContribution, ProtocolMessage};
+use crate::p2p::{NetworkMessage, ProtocolMessage};
 use async_trait::async_trait;
 use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, Props, Terminated};
 use neo_codec::{BinaryWriter, Serializable};
@@ -85,7 +85,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     net::{TcpListener, TcpStream, lookup_host},
-    sync::{Mutex, oneshot},
+    sync::oneshot,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, trace, warn};

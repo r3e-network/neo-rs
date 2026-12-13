@@ -11,6 +11,7 @@ macro_rules! define_index {
         $name:ident, $map:ident, $index_type:expr, $($key_bound:tt)+
     ) => {
         $(#[$meta])*
+        #[derive(Debug)]
         pub struct $name<K, V>
         where
             K: $($key_bound)+,
@@ -149,9 +150,13 @@ use std::hash::Hash;
 /// Index configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexConfig {
+    /// Human-readable name of the index.
     pub name: String,
+    /// Underlying index data structure type.
     pub index_type: IndexType,
+    /// Whether keys in the index must map to at most one value.
     pub unique: bool,
+    /// Whether string key comparisons are case-sensitive.
     pub case_sensitive: bool,
 }
 
@@ -169,18 +174,26 @@ impl Default for IndexConfig {
 /// Index type enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexType {
+    /// Ordered B-tree index supporting range queries.
     BTree,
+    /// Hash-map index supporting exact key lookups.
     Hash,
+    /// Composite multi-key index.
     Composite,
 }
 
 /// Index statistics
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexStats {
+    /// Current number of distinct keys stored in the index.
     pub entries: usize,
+    /// Cumulative number of lookup operations performed.
     pub lookups: u64,
+    /// Cumulative number of insert operations performed.
     pub inserts: u64,
+    /// Cumulative number of delete operations performed.
     pub deletes: u64,
+    /// Estimated memory usage in bytes.
     pub memory_usage: usize,
 }
 

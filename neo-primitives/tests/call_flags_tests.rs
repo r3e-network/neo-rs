@@ -1,3 +1,5 @@
+//! Integration tests for `CallFlags` bitmask semantics.
+
 use neo_primitives::CallFlags;
 
 #[test]

@@ -4,8 +4,8 @@
 //!
 //! This module provides the base trait for NEP-17 compatible tokens,
 //! equivalent to the C# FungibleToken\<TState> abstract class. Both
-//! [`GasToken`](super::gas_token::GasToken) and
-//! [`NeoToken`](super::neo_token::NeoToken) implement this trait.
+//! [`GasToken`] and
+//! [`NeoToken`] implement this trait.
 //!
 //! Import adaptation:
 //! - `crate::UInt160` → `neo_primitives::UInt160`
@@ -103,7 +103,7 @@ pub trait FungibleToken: NativeContract {
     ///
     /// Kept as a trait method so implementations name the amount encoding
     /// through the trait; the byte sequence itself is owned by
-    /// [`encode_bigint`].
+    /// `encode_bigint`.
     fn ft_encode_amount(value: &BigInt) -> Vec<u8>
     where
         Self: Sized,
@@ -128,6 +128,7 @@ pub trait FungibleToken: NativeContract {
     /// (C# `FungibleToken.Transfer` argument handling): rejects a wrong argument
     /// count with the caller's expected-arguments message and a negative amount.
     fn ft_parse_transfer_args(
+        engine: &ApplicationEngine,
         args: &[Vec<u8>],
         expected: &str,
     ) -> Result<(UInt160, UInt160, BigInt, StackItem)>
@@ -141,7 +142,10 @@ pub trait FungibleToken: NativeContract {
         let from = Self::ft_read_account(&args[0])?;
         let to = Self::ft_read_account(&args[1])?;
         let amount = decode_bigint(&args[2]);
-        let data_item = stack_item_from_payload(&args[3]);
+        let data_item = engine
+            .native_any_arg(3)
+            .cloned()
+            .unwrap_or_else(|| stack_item_from_payload(&args[3]));
 
         // Validate amount is non-negative
         PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
@@ -205,7 +209,7 @@ pub trait FungibleToken: NativeContract {
     /// Queues the NEP-17 `onNEP17Payment` callback on `to` when `to` is a
     /// deployed contract; plain accounts receive no callback (C#
     /// `FungibleToken.PostTransferAsync`). `data` is the recipient's `data`
-    /// argument as decoded by [`super::helpers::stack_item_from_payload`].
+    /// argument as decoded by `super::helpers::stack_item_from_payload`.
     fn ft_queue_nep17_payment(
         &self,
         engine: &mut ApplicationEngine,
@@ -225,8 +229,50 @@ pub trait FungibleToken: NativeContract {
                 self.hash(),
                 *to,
                 "onNEP17Payment",
+                false,
                 vec![from_item, StackItem::from_int(amount.clone()), data],
             );
+        }
+        Ok(())
+    }
+
+    /// Invokes `onNEP17Payment` synchronously inside an active native call when
+    /// `to` is a deployed contract, matching C# `await Contract.CallFromNativeContractAsync`.
+    /// Falls back to queuing when no VM script frame is active (scriptless Rust unit tests).
+    fn ft_invoke_nep17_payment_inline(
+        &self,
+        engine: &mut ApplicationEngine,
+        to: &UInt160,
+        from: Option<&UInt160>,
+        amount: &BigInt,
+        data: StackItem,
+    ) -> Result<()> {
+        let snapshot = engine.snapshot_cache();
+        let is_contract =
+            ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), to)?.is_some();
+        if is_contract {
+            let from_item = from.map_or_else(StackItem::null, |addr| {
+                StackItem::from_byte_string(addr.to_bytes())
+            });
+            let args = vec![from_item, StackItem::from_int(amount.clone()), data];
+            if engine.invocation_stack().is_empty() {
+                engine.queue_contract_call_from_native(
+                    self.hash(),
+                    *to,
+                    "onNEP17Payment",
+                    false,
+                    args,
+                );
+            } else {
+                crate::native::helpers::NativeHelpers::call_contract_method(
+                    engine,
+                    &self.hash(),
+                    to,
+                    "onNEP17Payment",
+                    false,
+                    args,
+                )?;
+            }
         }
         Ok(())
     }

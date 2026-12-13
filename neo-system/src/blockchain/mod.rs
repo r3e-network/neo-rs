@@ -119,6 +119,21 @@ pub struct Blockchain {
     pipeline_perf: pipeline_perf::PipelinePerf,
 }
 
+impl std::fmt::Debug for Blockchain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Blockchain")
+            .field("has_system_context", &self.system_context.is_some())
+            .field(
+                "local_persist_failures",
+                &self
+                    ._local_persist_failures
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field("has_drain_timer", &self._drain_timer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Blockchain {
     /// Creates the blockchain actor over the given ledger context.
     pub fn new(ledger: Arc<LedgerContext>) -> Self {

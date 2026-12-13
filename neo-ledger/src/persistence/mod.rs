@@ -81,6 +81,7 @@ pub use profile::{PersistenceProfiler, PersistenceStage};
 pub use receipt::{ExecutionReceipt, PersistReceipt};
 pub use transaction_loop::{
     TransactionLoopContext, TransactionLoopOutcome, TransactionLoopStrategy, execute_serially,
+    persist_huyao_transaction_vm_state,
 };
 
 use profile::StageTimer;

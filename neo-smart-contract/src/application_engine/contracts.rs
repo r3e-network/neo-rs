@@ -34,6 +34,11 @@ fn contract_state_cache_enabled() -> bool {
     !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_STATE_CACHE")
 }
 impl ApplicationEngine {
+    #[inline]
+    pub(crate) fn block_tracing_enabled() -> bool {
+        trace_block_range().is_some()
+    }
+    #[inline]
     pub(crate) fn should_trace_block(block_idx: u32) -> bool {
         trace_block_range().is_some_and(|(start, end)| block_idx >= start && block_idx <= end)
     }
@@ -87,8 +92,10 @@ impl ApplicationEngine {
             }
         }
         if let Some(native) = self.native_registry.get(hash) {
-            let block_height = self.current_block_index();
-            if let Some(contract) = native.contract_state(&self.protocol_settings, block_height) {
+            let block_height = self.persisting_index();
+            if let Some(contract) = native
+                .contract_state_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+            {
                 if diag {
                     tracing::warn!(target: "neo", block_index = block_idx, %hash, id = contract.id, "TRACE: fetch_contract found as native");
                 }
@@ -138,8 +145,7 @@ impl ApplicationEngine {
     }
 
     fn is_contract_blocked(&mut self, contract_hash: &UInt160) -> Result<bool> {
-        self.native_state_reader
-            .is_blocked(self.snapshot_cache.as_ref(), contract_hash)
+        self.is_account_blocked_cached(contract_hash)
     }
     fn cache_committed_contract(&mut self, hash: UInt160, contract: Arc<ContractState>) {
         self.contracts.insert(hash, Arc::clone(&contract));
@@ -224,6 +230,7 @@ impl ApplicationEngine {
         self.contract_query_results.clear();
         self.native_fee_cache_dirty = true;
         self.native_fee_whitelist.clear();
+        self.native_blocked_accounts.clear();
         self.native_contract_cache
             .lock()
             .invalidate_contract_states();
@@ -244,24 +251,34 @@ impl ApplicationEngine {
                 "Method offset cannot be negative".to_string(),
             ));
         }
+        let script_scope = if self.is_hardfork_enabled(Hardfork::HfHuyao) {
+            0
+        } else {
+            self.vm_engine
+                .engine()
+                .current_context()
+                .map_or(0, ExecutionContext::context_id)
+        };
+        let cache_key = (contract.hash, script_scope);
         let cache_matches = self
             .parsed_contract_scripts
-            .get(&contract.hash)
+            .get(&cache_key)
             .and_then(|(owner, _)| owner.upgrade())
             .is_some_and(|owner| Arc::ptr_eq(&owner, &contract));
         if !cache_matches {
-            let parsed = cached_contract_script(&contract.nef.script)?;
+            let parsed = Arc::new(cached_contract_script(&contract.nef.script)?);
             self.parsed_contract_scripts
-                .insert(contract.hash, (Arc::downgrade(&contract), parsed));
+                .insert(cache_key, (Arc::downgrade(&contract), parsed));
         }
-        // Clone the outer Script to preserve C# reference identity and per-call
-        // snapshot unload behavior; immutable bytes and instructions are shared.
-        let script = self
-            .parsed_contract_scripts
-            .get(&contract.hash)
-            .expect("parsed script cache was just populated")
-            .1
-            .clone();
+        // Share the cached `Arc<Script>` within the same caller snapshot scope,
+        // matching C# `ContractState.Script` reference identity before HF_Huyao.
+        let script = Arc::clone(
+            &self
+                .parsed_contract_scripts
+                .get(&cache_key)
+                .expect("parsed script cache was just populated")
+                .1,
+        );
         let rvcount = i32::from(has_return_value);
         let offset = method.offset as usize;
         let contract_for_state = Arc::clone(&contract);
@@ -287,7 +304,7 @@ impl ApplicationEngine {
                 .map_err(|error| Error::invalid_operation(error.to_string()))?;
         }
         let context =
-            self.load_parsed_script_with_state(script, rvcount, offset, move |state| {
+            self.load_shared_script_with_state(script, rvcount, offset, move |state| {
                 state.call_flags = flags;
                 state.script_hash = Some(contract_for_state.hash);
                 state.contract = Some(contract_for_state);
@@ -370,10 +387,7 @@ impl ApplicationEngine {
             let executing_contract = if self.is_hardfork_enabled(Hardfork::HfDomovoi) {
                 executing_contract
             } else {
-                match executing_contract {
-                    Some(contract) => Some(contract),
-                    None => self.fetch_contract(&previous_hash).ok(),
-                }
+                self.fetch_contract(&previous_hash).ok()
             };
             if let Some(executing_contract) = executing_contract
                 && !executing_contract.manifest.can_call(
@@ -389,16 +403,16 @@ impl ApplicationEngine {
             }
         }
         flags &= calling_flags;
-        let whitelisted_fixed_fee = if self
-            .protocol_settings
-            .is_hardfork_enabled(Hardfork::HfFaun, self.current_block_index())
-        {
-            self.native_state_reader.whitelisted_fee(
-                self.snapshot_cache.as_ref(),
-                &contract.hash,
-                &method.name,
-                method.parameters.len() as u32,
-            )?
+        if args.len() != method.parameters.len() {
+            return Err(Error::invalid_operation(format!(
+                "Method {} Expects {} Arguments But Receives {} Arguments",
+                method.name,
+                method.parameters.len(),
+                args.len()
+            )));
+        }
+        let whitelisted_fixed_fee = if self.is_hardfork_enabled(Hardfork::HfFaun) {
+            self.whitelisted_native_fee(contract.hash, &method.name, method.parameters.len())?
         } else {
             None
         };
@@ -557,12 +571,14 @@ impl ApplicationEngine {
         calling_script_hash: &UInt160,
         contract_hash: &UInt160,
         method: &str,
+        has_return_value: bool,
         args: Vec<StackItem>,
     ) -> Result<()> {
         self.call_from_native_contract_dynamic_with_context(
             calling_script_hash,
             contract_hash,
             method,
+            has_return_value,
             args,
             None,
         )
@@ -573,6 +589,7 @@ impl ApplicationEngine {
         calling_script_hash: &UInt160,
         contract_hash: &UInt160,
         method: &str,
+        has_return_value: bool,
         args: Vec<StackItem>,
         calling_context_override: Option<ExecutionContext>,
     ) -> Result<()> {
@@ -587,7 +604,10 @@ impl ApplicationEngine {
                     args.len(),
                 ))
             })?;
-        let has_return_value = method_descriptor.return_type != ContractParameterType::Void;
+        if let Some(diagnostic) = self.diagnostic.as_mut() {
+            diagnostic.call_from_native(contract_hash, method, &args);
+        }
+        let target_depth = self.vm_engine.engine().invocation_stack().len();
         let context = self.call_contract_internal(
             &contract,
             method_descriptor,
@@ -596,6 +616,7 @@ impl ApplicationEngine {
             &args,
             calling_context_override,
         )?;
+        self.native_callback_depths.push(target_depth);
         let state_arc =
             context.get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
         state_arc.lock().native_calling_script_hash = Some(*calling_script_hash);
@@ -616,15 +637,18 @@ impl ApplicationEngine {
         calling_script_hash: UInt160,
         contract_hash: UInt160,
         method: impl Into<String>,
+        has_return_value: bool,
         args: Vec<StackItem>,
     ) {
         self.pending_native_calls.push(PendingNativeCall {
             calling_script_hash,
             contract_hash,
             method: method.into(),
+            has_return_value,
             args,
         });
     }
+
     /// Loads any queued native calls (FIFO order) into the VM.
     ///
     /// This is invoked by `System.Contract.CallNative` after a native method
@@ -648,6 +672,7 @@ impl ApplicationEngine {
                 &call.calling_script_hash,
                 &call.contract_hash,
                 &call.method,
+                call.has_return_value,
                 call.args,
                 Some(native_invoke_context.clone()),
             )?;

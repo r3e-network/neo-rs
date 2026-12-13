@@ -28,6 +28,7 @@ mod storage;
 pub use state::{LedgerTransactionStates, PersistedTransactionState};
 
 /// LedgerContract native contract
+#[derive(Debug)]
 pub struct LedgerContract {
     id: i32,
     hash: UInt160,
@@ -58,6 +59,7 @@ impl LedgerContract {
 }
 
 /// Hash or index parameter for block queries
+#[derive(Debug)]
 pub enum HashOrIndex {
     /// Queries by block hash.
     Hash(UInt256),
@@ -287,5 +289,209 @@ mod tests {
                 .contains_conflict_hash(&snapshot, &base_only_conflict, &[signer], 10)
                 .expect("base-only conflict")
         );
+    }
+
+    #[test]
+    fn get_transaction_from_block_checks_traceability_before_tx_index_range() {
+        use std::sync::Arc;
+        let ledger = LedgerContract::new();
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let settings = neo_protocol::ProtocolSettings::default();
+        let genesis = crate::genesis::create_genesis_block(&settings);
+        let genesis_hash = genesis.hash();
+        let trimmed = crate::native::trimmed_block::TrimmedBlock::create(
+            genesis.header.clone().into(),
+            Vec::new(),
+        );
+        snapshot.add(
+            block_storage_key(ledger.id, &genesis_hash),
+            neo_storage::StorageItem::from_bytes(
+                neo_codec::SerializableExtensions::to_array(&trimmed).unwrap(),
+            ),
+        );
+        snapshot.add(
+            block_hash_storage_key(ledger.id, 0),
+            neo_storage::StorageItem::from_bytes(genesis_hash.to_bytes()),
+        );
+        ledger
+            .set_current_block_state(&snapshot, &genesis_hash, 0)
+            .unwrap();
+
+        let mut engine = neo_smart_contract::application_engine::ApplicationEngine::new(
+            neo_primitives::TriggerType::Application,
+            None,
+            Arc::clone(&snapshot),
+            Some(genesis),
+            settings,
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+
+        // 1. Missing block hash with negative tx_index (-1) returns Ok(Null) (block check happens first).
+        let missing = ledger
+            .invoke_get_transaction_from_block(
+                &mut engine,
+                &[UInt256::zero().to_bytes(), (-1i32).to_le_bytes().to_vec()],
+            )
+            .expect("missing block returns Ok(Null) before tx_index bounds check");
+        assert!(matches!(
+            neo_vm::BinarySerializer::deserialize_stack_value(&missing).unwrap(),
+            neo_vm::StackValue::Null
+        ));
+
+        // 2. Existing traceable block (height 0, 0 txs) with tx_index = -1 or 0 returns Err (FAULT).
+        assert!(
+            ledger
+                .invoke_get_transaction_from_block(
+                    &mut engine,
+                    &[genesis_hash.to_bytes(), (-1i32).to_le_bytes().to_vec()],
+                )
+                .is_err(),
+            "negative tx_index on existing traceable block must FAULT"
+        );
+        assert!(
+            ledger
+                .invoke_get_transaction_from_block(
+                    &mut engine,
+                    &[genesis_hash.to_bytes(), 0i32.to_le_bytes().to_vec()],
+                )
+                .is_err(),
+            "out-of-range tx_index on existing traceable block must FAULT"
+        );
+    }
+
+    #[test]
+    fn on_persist_single_loop_preserves_later_tx_overwritten_by_earlier_conflict_stub() {
+        use crate::native::NativeContract;
+        use neo_protocol::payloads::{
+            Block, Conflicts, Signer, Transaction, TransactionAttribute, Witness, WitnessScope,
+        };
+        use std::sync::Arc;
+
+        let ledger = LedgerContract::new();
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let mut settings = neo_protocol::ProtocolSettings::default();
+        settings.hardforks.clear();
+        let genesis = crate::genesis::create_genesis_block(&settings);
+        let exec_genesis = neo_protocol::execution::Block::from(&genesis);
+        ledger
+            .store_block_state(&snapshot, &exec_genesis, &[])
+            .expect("store genesis");
+        ledger
+            .set_current_block_state(&snapshot, &genesis.hash(), 0)
+            .expect("set genesis current");
+
+        let alice = UInt160::from_bytes(&[0x11; 20]).unwrap();
+        let bob = UInt160::from_bytes(&[0x22; 20]).unwrap();
+
+        let mut tx2 = Transaction::new();
+        tx2.set_nonce(2);
+        tx2.set_script(vec![0x40]);
+        tx2.set_signers(vec![Signer::new(bob, WitnessScope::NONE)]);
+        tx2.set_witnesses(vec![Witness::new()]);
+        let tx2_hash = tx2.hash();
+
+        let mut tx1 = Transaction::new();
+        tx1.set_nonce(1);
+        tx1.set_script(vec![0x40]);
+        tx1.set_signers(vec![Signer::new(alice, WitnessScope::NONE)]);
+        tx1.set_attributes(vec![TransactionAttribute::Conflicts(Conflicts::new(
+            tx2_hash,
+        ))]);
+        tx1.set_witnesses(vec![Witness::new()]);
+        let tx1_hash = tx1.hash();
+
+        let mut block1 = Block::new();
+        block1.header.set_index(1);
+        block1.header.set_prev_hash(genesis.hash());
+        block1.transactions = vec![tx1.clone(), tx2.clone()];
+        let block1_hash = block1.hash();
+
+        let mut on_persist_engine = neo_smart_contract::application_engine::ApplicationEngine::new(
+            neo_primitives::TriggerType::OnPersist,
+            None,
+            Arc::clone(&snapshot),
+            Some(block1.clone()),
+            settings.clone(),
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+
+        ledger
+            .on_persist(&mut on_persist_engine)
+            .expect("on_persist");
+        ledger
+            .update_current_block_state(snapshot.as_ref(), &block1_hash, 1)
+            .expect("update current block");
+
+        // `tx1` wrote a conflict stub for `tx2`, then `tx2` overwrote it with `Full`.
+        assert!(
+            ledger
+                .contains_transaction(snapshot.as_ref(), &tx1_hash)
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .contains_transaction(snapshot.as_ref(), &tx2_hash)
+                .unwrap()
+        );
+
+        // Now reverse the order (`tx2` then `tx1`): `tx1` writes ConflictStub over `tx2`.
+        // `get_transaction_from_block(block, 1)` still returns `tx1` because it uses `TrimmedBlock`
+        // rather than trying to read all transactions in the block.
+        let snapshot2 = Arc::new(PersistenceDataCache::new(false));
+        ledger
+            .store_block_state(&snapshot2, &exec_genesis, &[])
+            .expect("store genesis 2");
+        ledger
+            .set_current_block_state(&snapshot2, &genesis.hash(), 0)
+            .expect("set genesis current 2");
+        let mut block2 = Block::new();
+        block2.header.set_index(1);
+        block2.header.set_prev_hash(genesis.hash());
+        block2.transactions = vec![tx2, tx1];
+        let block2_hash = block2.hash();
+
+        let mut on_persist_2 = neo_smart_contract::application_engine::ApplicationEngine::new(
+            neo_primitives::TriggerType::OnPersist,
+            None,
+            Arc::clone(&snapshot2),
+            Some(block2.clone()),
+            settings.clone(),
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+        ledger.on_persist(&mut on_persist_2).expect("on_persist 2");
+        ledger
+            .update_current_block_state(snapshot2.as_ref(), &block2_hash, 1)
+            .expect("update current block 2");
+
+        let mut app_engine = neo_smart_contract::application_engine::ApplicationEngine::new(
+            neo_primitives::TriggerType::Application,
+            None,
+            Arc::clone(&snapshot2),
+            Some(block2),
+            settings,
+            400_000_000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .unwrap();
+        let tx_at_1 = ledger
+            .invoke_get_transaction_from_block(
+                &mut app_engine,
+                &[block2_hash.to_bytes(), 1i32.to_le_bytes().to_vec()],
+            )
+            .expect("get_transaction_from_block(1) must succeed even when tx 0 is ConflictStub");
+        assert!(!matches!(
+            neo_vm::BinarySerializer::deserialize_stack_value(&tx_at_1).unwrap(),
+            neo_vm::StackValue::Null
+        ));
     }
 }

@@ -62,7 +62,7 @@ impl StorageKey {
         if let Some(ref cache) = self.cache {
             cache.len()
         } else {
-            Self::PREFIX_LENGTH + self.key.len()
+            std::mem::size_of::<i32>() + self.key.len()
         }
     }
 
@@ -184,6 +184,25 @@ impl StorageKey {
         }
     }
 
+    /// Passes the full serialized key bytes (`contract_id_le || suffix`) to `f`
+    /// without heap allocation when cached or when the key fits in 128 bytes.
+    #[inline]
+    pub fn with_serialized_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(ref cache) = self.cache {
+            return f(cache);
+        }
+        let total_len = std::mem::size_of::<i32>() + self.key.len();
+        if total_len <= 128 {
+            let mut stack_buf = [0u8; 128];
+            stack_buf[..4].copy_from_slice(&self.id.to_le_bytes());
+            stack_buf[4..total_len].copy_from_slice(&self.key);
+            f(&stack_buf[..total_len])
+        } else {
+            let owned = self.build();
+            f(&owned)
+        }
+    }
+
     /// Converts the storage key to an owned byte array for storage.
     #[must_use]
     pub fn to_array(&self) -> Vec<u8> {
@@ -235,7 +254,15 @@ impl StorageKey {
     /// compares against the cached serialized buffer.
     #[must_use]
     pub fn starts_with_serialized(&self, prefix: &[u8]) -> bool {
-        self.as_bytes().starts_with(prefix)
+        if let Some(cached) = &self.cache {
+            return cached.starts_with(prefix);
+        }
+        let id_bytes = self.id.to_le_bytes();
+        if prefix.len() <= id_bytes.len() {
+            id_bytes.starts_with(prefix)
+        } else {
+            prefix[..4] == id_bytes && self.key.starts_with(&prefix[4..])
+        }
     }
 
     /// Determines whether the serialized key bytes equal the given bytes.
@@ -243,7 +270,12 @@ impl StorageKey {
     /// Mirrors C# v3.11.2 `StorageKey.SequenceEqual(ReadOnlySpan<byte>)`.
     #[must_use]
     pub fn serialized_equals(&self, other: &[u8]) -> bool {
-        self.as_bytes().as_ref() == other
+        if let Some(cached) = &self.cache {
+            return cached.as_slice() == other;
+        }
+        other.len() == 4 + self.key.len()
+            && other[..4] == self.id.to_le_bytes()
+            && other[4..] == self.key
     }
 
     /// Compares two keys in serialized byte order (C# `StorageKeyComparer`).
@@ -255,7 +287,14 @@ impl StorageKey {
     /// single contract id must use this comparison to match C# seek order.
     #[must_use]
     pub fn compare_serialized(&self, other: &StorageKey) -> std::cmp::Ordering {
-        self.as_bytes().as_ref().cmp(other.as_bytes().as_ref())
+        if self.cache.is_none() && other.cache.is_none() {
+            return self
+                .id
+                .to_le_bytes()
+                .cmp(&other.id.to_le_bytes())
+                .then_with(|| self.key.cmp(&other.key));
+        }
+        self.with_serialized_bytes(|lhs| other.with_serialized_bytes(|rhs| lhs.cmp(rhs)))
     }
 
     /// Compares the serialized key against raw bytes in byte order.
@@ -265,7 +304,18 @@ impl StorageKey {
     /// serialized buffer (e.g. a range end in `FindRange`).
     #[must_use]
     pub fn compare_serialized_bytes(&self, other: &[u8]) -> std::cmp::Ordering {
-        self.as_bytes().as_ref().cmp(other)
+        if let Some(cached) = &self.cache {
+            return cached.as_slice().cmp(other);
+        }
+        if other.len() >= 4 {
+            return self
+                .id
+                .to_le_bytes()
+                .as_slice()
+                .cmp(&other[..4])
+                .then_with(|| self.key.as_slice().cmp(&other[4..]));
+        }
+        self.with_serialized_bytes(|bytes| bytes.cmp(other))
     }
 }
 
@@ -474,7 +524,10 @@ mod tests {
     #[test]
     fn test_storage_key_length() {
         let key = StorageKey::new(-1, vec![0x01, 0x02, 0x03]);
-        assert_eq!(key.length(), 8);
+        assert_eq!(key.length(), 7);
+        assert_eq!(key.length(), key.to_array().len());
+        let roundtrip = StorageKey::from_bytes(&key.to_array());
+        assert_eq!(roundtrip.length(), 7);
     }
 
     #[test]
@@ -606,5 +659,63 @@ mod tests {
 
         assert_eq!(low.cmp(&high), low.compare_serialized(&high));
         assert_eq!(high.cmp(&low), high.compare_serialized(&low));
+    }
+
+    #[test]
+    fn test_storage_key_with_serialized_bytes_matches_to_array() {
+        let short = StorageKey::new(-4, vec![0x01, 0x02, 0x03]);
+        short.with_serialized_bytes(|bytes| assert_eq!(bytes, short.to_array().as_slice()));
+
+        let cached = StorageKey::from_bytes(&short.to_array());
+        cached.with_serialized_bytes(|bytes| assert_eq!(bytes, cached.to_array().as_slice()));
+
+        let boundary = StorageKey::new(7, vec![0xAA; 124]);
+        boundary.with_serialized_bytes(|bytes| {
+            assert_eq!(bytes.len(), 128);
+            assert_eq!(bytes, boundary.to_array().as_slice());
+        });
+
+        let long = StorageKey::new(7, vec![0xBB; 125]);
+        long.with_serialized_bytes(|bytes| {
+            assert_eq!(bytes.len(), 129);
+            assert_eq!(bytes, long.to_array().as_slice());
+        });
+    }
+
+    #[test]
+    fn test_storage_key_zero_alloc_comparisons_cover_boundaries() {
+        let short_raw = vec![0x01, 0x02];
+        let short_cached = StorageKey::from(short_raw.clone());
+        let standard = StorageKey::new(-3, vec![0xAA; 160]);
+        let standard_raw = standard.to_array();
+
+        for prefix_len in 0..=8 {
+            let prefix = &standard_raw[..prefix_len];
+            assert_eq!(
+                standard.starts_with_serialized(prefix),
+                standard.as_bytes().starts_with(prefix)
+            );
+        }
+        assert!(!standard.starts_with_serialized(&[0xAA; 200]));
+        assert!(standard.serialized_equals(&standard_raw));
+        assert!(!standard.serialized_equals(&standard_raw[..3]));
+        assert_eq!(
+            standard.compare_serialized_bytes(&short_raw),
+            standard.as_bytes().as_ref().cmp(short_raw.as_slice())
+        );
+        assert_eq!(
+            standard.compare_serialized(&short_cached),
+            standard
+                .as_bytes()
+                .as_ref()
+                .cmp(short_cached.as_bytes().as_ref())
+        );
+        assert_eq!(
+            short_cached.compare_serialized(&standard),
+            short_cached
+                .as_bytes()
+                .as_ref()
+                .cmp(standard.as_bytes().as_ref())
+        );
     }
 }

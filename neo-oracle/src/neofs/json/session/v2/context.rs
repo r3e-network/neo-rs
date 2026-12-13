@@ -1,5 +1,5 @@
 use super::super::super::super::proto::neofs_v2;
-use super::super::super::helpers::push_json_field;
+use super::super::super::helpers::{finish_json, push_json_field};
 use super::super::super::object::neofs_json_container_id;
 use super::verbs::neofs_session_verb_name;
 
@@ -24,10 +24,6 @@ pub(super) fn neofs_json_session_context_v2(
         push_json_field(&mut out, &mut first, "verbs", &verbs_json);
     }
 
-    if first {
-        out.push('}');
-    } else {
-        out.push_str(" }");
-    }
+    finish_json(&mut out, first);
     Some(out)
 }

@@ -39,10 +39,19 @@ pub trait NativeContract: Any + Send + Sync {
     /// Gets the supported methods of the native contract.
     fn methods(&self) -> &[NativeMethod];
 
+    /// Determines whether the native contract is active under `hf_checker`.
+    fn is_active_with(
+        &self,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> bool {
+        self.active_in()
+            .is_none_or(|hardfork| hf_checker(hardfork, block_height))
+    }
+
     /// Determines whether the native contract is active under the given settings.
     fn is_active(&self, settings: &ProtocolSettings, block_height: u32) -> bool {
-        self.active_in()
-            .is_none_or(|hardfork| settings.is_hardfork_enabled(hardfork, block_height))
+        self.is_active_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_height)
     }
 
     /// Returns hardforks that should trigger a contract manifest refresh.
@@ -78,18 +87,20 @@ pub trait NativeContract: Any + Send + Sync {
         hardforks
     }
 
-    /// Returns whether this block should initialize/refresh the native contract.
+    /// Returns whether this block should initialize/refresh the native contract,
+    /// resolving hardfork activation heights through `activation_height`.
     ///
-    /// Matches C# `NativeContract.IsInitializeBlock` semantics.
-    fn is_initialize_block(
+    /// Matches C# `NativeContract.IsInitializeBlock` semantics including post-Huyao
+    /// Policy-managed hardfork activations.
+    fn is_initialize_block_with(
         &self,
-        settings: &ProtocolSettings,
+        activation_height: &dyn Fn(Hardfork) -> Option<u32>,
         index: u32,
     ) -> (bool, Vec<Hardfork>) {
         let mut hits = Vec::new();
         for hardfork in self.used_hardforks() {
-            if let Some(&activation_height) = settings.hardforks.get(&hardfork)
-                && activation_height == index
+            if let Some(height) = activation_height(hardfork)
+                && height == index
             {
                 hits.push(hardfork);
             }
@@ -106,30 +117,72 @@ pub trait NativeContract: Any + Send + Sync {
         (false, Vec::new())
     }
 
+    /// Returns whether this block should initialize/refresh the native contract.
+    ///
+    /// Matches C# `NativeContract.IsInitializeBlock` semantics.
+    fn is_initialize_block(
+        &self,
+        settings: &ProtocolSettings,
+        index: u32,
+    ) -> (bool, Vec<Hardfork>) {
+        self.is_initialize_block_with(&|hf| settings.hardforks.get(&hf).copied(), index)
+    }
+
+    /// Returns the contract state metadata using `hf_checker` for hardfork checks.
+    fn contract_state_with(
+        &self,
+        hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        block_height: u32,
+    ) -> Option<ContractState> {
+        if !self.is_active_with(hf_checker, block_height) {
+            return None;
+        }
+        Some(build_native_contract_state_with(
+            self,
+            hf_checker,
+            block_height,
+        ))
+    }
+
     /// Returns the contract state metadata if available.
     fn contract_state(
         &self,
         settings: &ProtocolSettings,
         block_height: u32,
     ) -> Option<ContractState> {
-        if !self.is_active(settings, block_height) {
-            return None;
-        }
-        Some(build_native_contract_state(self, settings, block_height))
+        self.contract_state_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_height)
+    }
+
+    /// Returns supported standards for the contract manifest using `hf_checker`.
+    fn supported_standards_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> Vec<String> {
+        Vec::new()
     }
 
     /// Returns supported standards for the contract manifest.
-    fn supported_standards(&self, _settings: &ProtocolSettings, _block_height: u32) -> Vec<String> {
+    fn supported_standards(&self, settings: &ProtocolSettings, block_height: u32) -> Vec<String> {
+        self.supported_standards_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_height)
+    }
+
+    /// Returns event descriptors for the contract manifest ABI using `hf_checker`.
+    fn events_with(
+        &self,
+        _hf_checker: &dyn Fn(Hardfork, u32) -> bool,
+        _block_height: u32,
+    ) -> Vec<ContractEventDescriptor> {
         Vec::new()
     }
 
     /// Returns event descriptors for the contract manifest ABI.
     fn events(
         &self,
-        _settings: &ProtocolSettings,
-        _block_height: u32,
+        settings: &ProtocolSettings,
+        block_height: u32,
     ) -> Vec<ContractEventDescriptor> {
-        Vec::new()
+        self.events_with(&|hf, h| settings.is_hardfork_enabled(hf, h), block_height)
     }
 
     /// Invokes a method on the native contract.
@@ -279,13 +332,18 @@ impl NativeMethod {
         self
     }
 
+    /// Returns true if this method is active under `hf_checker` at the given height.
+    pub fn is_active_with<F: Fn(Hardfork, u32) -> bool>(
+        &self,
+        hf_checker: F,
+        block_height: u32,
+    ) -> bool {
+        is_active_for(self, hf_checker, block_height)
+    }
+
     /// Returns true if this method is active at the given height.
     pub fn is_active(&self, settings: &ProtocolSettings, block_height: u32) -> bool {
-        is_active_for(
-            self,
-            |hardfork, height| settings.is_hardfork_enabled(hardfork, height),
-            block_height,
-        )
+        self.is_active_with(|hf, h| settings.is_hardfork_enabled(hf, h), block_height)
     }
 
     /// Creates a new safe (read-only) method.
@@ -347,6 +405,7 @@ pub fn is_active_for<T: HardforkActivable>(
 }
 
 /// Base implementation for native contracts.
+#[derive(Debug)]
 pub struct BaseNativeContract {
     /// The hash of the contract.
     pub hash: UInt160,
@@ -439,12 +498,12 @@ macro_rules! impl_native_contract {
             self
         }
 
-        $(fn events(
+        $(fn events_with(
             &self,
-            settings: &::neo_protocol::ProtocolSettings,
+            hf_checker: &dyn Fn(::neo_protocol::Hardfork, u32) -> bool,
             block_height: u32,
         ) -> ::std::vec::Vec<$crate::manifest::ContractEventDescriptor> {
-            Self::$events(settings, block_height)
+            Self::$events(hf_checker, block_height)
         })?
     };
     // Arm 1: hash is a struct field (ident) — generates `self.$hash_field`
@@ -466,9 +525,9 @@ macro_rules! impl_native_contract {
     };
 }
 
-fn build_native_contract_state<T: NativeContract + ?Sized>(
+fn build_native_contract_state_with<T: NativeContract + ?Sized>(
     contract: &T,
-    settings: &ProtocolSettings,
+    hf_checker: &dyn Fn(Hardfork, u32) -> bool,
     block_height: u32,
 ) -> ContractState {
     let syscall_hash = neo_vm::interop_hash("System.Contract.CallNative");
@@ -485,7 +544,7 @@ fn build_native_contract_state<T: NativeContract + ?Sized>(
     let mut methods: Vec<&NativeMethod> = contract
         .methods()
         .iter()
-        .filter(|method| method.is_active(settings, block_height))
+        .filter(|method| method.is_active_with(hf_checker, block_height))
         .collect();
     methods.sort_by(|a, b| {
         a.name
@@ -537,8 +596,8 @@ fn build_native_contract_state<T: NativeContract + ?Sized>(
     let nef = NefFile::new("neo-core-v3.0".to_string(), builder.to_array());
 
     let mut manifest = ContractManifest::new_native(contract.name().to_string());
-    manifest.supported_standards = contract.supported_standards(settings, block_height);
-    manifest.abi = ContractAbi::new(abi_methods, contract.events(settings, block_height));
+    manifest.supported_standards = contract.supported_standards_with(hf_checker, block_height);
+    manifest.abi = ContractAbi::new(abi_methods, contract.events_with(hf_checker, block_height));
 
     ContractState::new(contract.id(), contract.hash(), nef, manifest)
 }

@@ -14,10 +14,9 @@ use neo_json::JObject;
 use neo_ledger::Block;
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
-use serde::{Deserialize, Serialize};
 
 /// RPC block information matching C# `RpcBlock`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcBlock {
     /// The block data
     pub block: Block,
@@ -71,6 +70,13 @@ impl RpcBlock {
     }
 }
 
+wire_serde!(
+    RpcBlock,
+    RpcBlock::to_json,
+    RpcBlock::from_json,
+    render_mut ProtocolSettings::default_settings()
+);
+
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::rpc_case_result;
@@ -85,5 +91,20 @@ mod tests {
         let mut parsed = RpcBlock::from_json(&expected, &settings).expect("parse");
         let actual = parsed.to_json(&settings);
         assert_eq!(expected.to_string(), actual.to_string());
+    }
+
+    #[test]
+    fn block_serde_matches_wire_codec() {
+        let mut block = RpcBlock {
+            block: Block::new(),
+            confirmations: 3,
+            next_block_hash: Some(UInt256::from([0x11; 32])),
+        };
+        let wire = neo_json::JToken::Object(block.to_json(&ProtocolSettings::default_settings()));
+        let via_serde = serde_json::to_value(&block).expect("serialize");
+        assert_eq!(via_serde, serde_json::to_value(&wire).expect("wire value"));
+        let decoded: RpcBlock = serde_json::from_value(via_serde).expect("deserialize");
+        assert_eq!(decoded.confirmations, 3);
+        assert_eq!(decoded.next_block_hash, Some(UInt256::from([0x11; 32])));
     }
 }

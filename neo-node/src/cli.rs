@@ -9,7 +9,7 @@ use std::path::PathBuf;
     about = "AI-driven Neo N3 blockchain full node",
     version
 )]
-pub struct NodeCli {
+pub(crate) struct NodeCli {
     /// Path to the TOML configuration file.
     #[arg(
         long,
@@ -21,23 +21,43 @@ pub struct NodeCli {
     pub config: PathBuf,
 
     /// Overrides the configured storage path.
-    #[arg(long, value_name = "PATH", env = "NEO_STORAGE")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_STORAGE",
+        help_heading = "Storage"
+    )]
     pub storage: Option<PathBuf>,
 
     /// Overrides the storage backend (memory, rocksdb).
-    #[arg(long, value_name = "BACKEND", env = "NEO_BACKEND")]
+    #[arg(
+        long,
+        value_name = "BACKEND",
+        env = "NEO_BACKEND",
+        help_heading = "Storage"
+    )]
     pub backend: Option<String>,
 
     /// Open storage read-only (offline checks only).
-    #[arg(long, env = "NEO_STORAGE_READONLY")]
+    #[arg(long, env = "NEO_STORAGE_READONLY", help_heading = "Storage")]
     pub storage_read_only: bool,
 
     /// Overrides the network magic used during the P2P handshake.
-    #[arg(long, value_name = "MAGIC", env = "NEO_NETWORK_MAGIC")]
+    #[arg(
+        long,
+        value_name = "MAGIC",
+        env = "NEO_NETWORK_MAGIC",
+        help_heading = "Networking"
+    )]
     pub network_magic: Option<u32>,
 
     /// Overrides the P2P listening port.
-    #[arg(long, value_name = "PORT", env = "NEO_LISTEN_PORT")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        env = "NEO_LISTEN_PORT",
+        help_heading = "Networking"
+    )]
     pub listen_port: Option<u16>,
 
     /// Replaces the configured seed nodes (comma separated).
@@ -45,32 +65,58 @@ pub struct NodeCli {
         long = "seed",
         value_delimiter = ',',
         value_name = "HOST:PORT",
-        env = "NEO_SEED_NODES"
+        env = "NEO_SEED_NODES",
+        help_heading = "Networking"
     )]
     pub seed_nodes: Vec<String>,
 
     /// Overrides the maximum number of concurrent connections.
-    #[arg(long, value_name = "N", env = "NEO_MAX_CONNECTIONS")]
+    #[arg(
+        long,
+        value_name = "N",
+        env = "NEO_MAX_CONNECTIONS",
+        help_heading = "Networking"
+    )]
     pub max_connections: Option<usize>,
 
     /// Overrides the minimum desired number of peers.
-    #[arg(long, value_name = "N", env = "NEO_MIN_CONNECTIONS")]
+    #[arg(
+        long,
+        value_name = "N",
+        env = "NEO_MIN_CONNECTIONS",
+        help_heading = "Networking"
+    )]
     pub min_connections: Option<usize>,
 
     /// Overrides the per-address connection cap.
-    #[arg(long, value_name = "N", env = "NEO_MAX_CONNECTIONS_PER_ADDRESS")]
+    #[arg(
+        long,
+        value_name = "N",
+        env = "NEO_MAX_CONNECTIONS_PER_ADDRESS",
+        help_heading = "Networking"
+    )]
     pub max_connections_per_address: Option<usize>,
 
     /// Maximum broadcast history entries to retain in memory.
-    #[arg(long, value_name = "N", env = "NEO_BROADCAST_HISTORY_LIMIT")]
+    #[arg(
+        long,
+        value_name = "N",
+        env = "NEO_BROADCAST_HISTORY_LIMIT",
+        help_heading = "Networking"
+    )]
     pub broadcast_history_limit: Option<usize>,
 
     /// Disables compression for outbound connections.
-    #[arg(long, env = "NEO_DISABLE_COMPRESSION")]
+    #[arg(long, env = "NEO_DISABLE_COMPRESSION", help_heading = "Networking")]
     pub disable_compression: bool,
 
     /// Overrides the block time in seconds.
-    #[arg(long, value_name = "SECONDS", env = "NEO_BLOCK_TIME")]
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "NEO_BLOCK_TIME",
+        help_heading = "Networking"
+    )]
     pub block_time: Option<u64>,
 
     /// Run in daemon mode (no console output except errors).
@@ -79,7 +125,12 @@ pub struct NodeCli {
 
     /// Enable the web admin console on this port (loopback by default).
     #[cfg(feature = "admin")]
-    #[arg(long, value_name = "PORT", env = "NEO_ADMIN_PORT")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        env = "NEO_ADMIN_PORT",
+        help_heading = "Admin Console"
+    )]
     pub admin_port: Option<u16>,
 
     /// Admin console bind address (loopback unless a token is configured).
@@ -88,7 +139,8 @@ pub struct NodeCli {
         long,
         value_name = "ADDR",
         env = "NEO_ADMIN_BIND",
-        default_value = "127.0.0.1"
+        default_value = "127.0.0.1",
+        help_heading = "Admin Console"
     )]
     pub admin_bind: String,
 
@@ -100,7 +152,8 @@ pub struct NodeCli {
         long,
         value_name = "TOKEN",
         env = "NEO_ADMIN_TOKEN",
-        hide_env_values = true
+        hide_env_values = true,
+        help_heading = "Admin Console"
     )]
     pub admin_token: Option<String>,
 
@@ -109,19 +162,34 @@ pub struct NodeCli {
     /// terminating proxy fronts the console so clients are throttled
     /// individually.
     #[cfg(feature = "admin")]
-    #[arg(long, value_name = "ADDR", env = "NEO_ADMIN_TRUSTED_PROXY")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "NEO_ADMIN_TRUSTED_PROXY",
+        help_heading = "Admin Console"
+    )]
     pub admin_trusted_proxy: Option<std::net::IpAddr>,
 
     /// Override RPC bind address.
-    #[arg(long, value_name = "ADDR", env = "NEO_RPC_BIND")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "NEO_RPC_BIND",
+        help_heading = "RPC Server"
+    )]
     pub rpc_bind: Option<String>,
 
     /// Override RPC port.
-    #[arg(long, value_name = "PORT", env = "NEO_RPC_PORT")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        env = "NEO_RPC_PORT",
+        help_heading = "RPC Server"
+    )]
     pub rpc_port: Option<u16>,
 
     /// Disable RPC CORS.
-    #[arg(long, env = "NEO_RPC_DISABLE_CORS")]
+    #[arg(long, env = "NEO_RPC_DISABLE_CORS", help_heading = "RPC Server")]
     pub rpc_disable_cors: bool,
 
     /// Override RPC basic auth username.
@@ -129,7 +197,8 @@ pub struct NodeCli {
         long,
         value_name = "USER",
         env = "NEO_RPC_USER",
-        hide_env_values = true
+        hide_env_values = true,
+        help_heading = "RPC Server"
     )]
     pub rpc_user: Option<String>,
 
@@ -138,12 +207,18 @@ pub struct NodeCli {
         long,
         value_name = "PASS",
         env = "NEO_RPC_PASS",
-        hide_env_values = true
+        hide_env_values = true,
+        help_heading = "RPC Server"
     )]
     pub rpc_pass: Option<String>,
 
     /// Override RPC TLS certificate path.
-    #[arg(long, value_name = "PATH", env = "NEO_RPC_TLS_CERT")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_RPC_TLS_CERT",
+        help_heading = "RPC Server"
+    )]
     pub rpc_tls_cert: Option<String>,
 
     /// Override RPC TLS certificate password.
@@ -151,20 +226,36 @@ pub struct NodeCli {
         long,
         value_name = "PASS",
         env = "NEO_RPC_TLS_PASS",
-        hide_env_values = true
+        hide_env_values = true,
+        help_heading = "RPC Server"
     )]
     pub rpc_tls_cert_password: Option<String>,
 
     /// Override logging path.
-    #[arg(long, value_name = "PATH", env = "NEO_LOG_PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_LOG_PATH",
+        help_heading = "Logging"
+    )]
     pub logging_path: Option<String>,
 
     /// Override logging level.
-    #[arg(long, value_name = "LEVEL", env = "NEO_LOG_LEVEL")]
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        env = "NEO_LOG_LEVEL",
+        help_heading = "Logging"
+    )]
     pub logging_level: Option<String>,
 
     /// Override logging format.
-    #[arg(long, value_name = "FORMAT", env = "NEO_LOG_FORMAT")]
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        env = "NEO_LOG_FORMAT",
+        help_heading = "Logging"
+    )]
     pub logging_format: Option<String>,
 
     /// Override RPC allowed CORS origins (comma-separated).
@@ -172,7 +263,8 @@ pub struct NodeCli {
         long,
         value_delimiter = ',',
         value_name = "ORIGIN",
-        env = "NEO_RPC_ALLOW_ORIGINS"
+        env = "NEO_RPC_ALLOW_ORIGINS",
+        help_heading = "RPC Server"
     )]
     pub rpc_allow_origins: Vec<String>,
 
@@ -181,85 +273,111 @@ pub struct NodeCli {
         long,
         value_delimiter = ',',
         value_name = "METHOD",
-        env = "NEO_RPC_DISABLED_METHODS"
+        env = "NEO_RPC_DISABLED_METHODS",
+        help_heading = "RPC Server"
     )]
     pub rpc_disabled_methods: Vec<String>,
 
     /// Apply hardened RPC defaults (auth required, CORS disabled, common risky methods disabled).
-    #[arg(long)]
+    #[arg(long, help_heading = "RPC Server")]
     pub rpc_hardened: bool,
 
     /// Enable TEE (Trusted Execution Environment) mode for wallet and mempool protection.
     #[cfg(feature = "tee")]
-    #[arg(long)]
+    #[arg(long, help_heading = "Security & Signers")]
     pub tee: bool,
 
     /// Automatically enable TEE when available; fall back to ordinary mode if TEE setup fails.
     #[cfg(feature = "tee")]
-    #[arg(long, conflicts_with = "tee")]
+    #[arg(long, conflicts_with = "tee", help_heading = "Security & Signers")]
     pub tee_auto: bool,
 
     /// Path to store TEE sealed data.
     #[cfg(feature = "tee")]
-    #[arg(long, value_name = "PATH", default_value = "./tee_data")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "./tee_data",
+        help_heading = "Security & Signers"
+    )]
     pub tee_data_path: PathBuf,
 
     /// TEE fair ordering policy (fcfs, batched, commit-reveal).
     #[cfg(feature = "tee")]
-    #[arg(long, value_name = "POLICY", default_value = "batched")]
+    #[arg(
+        long,
+        value_name = "POLICY",
+        default_value = "batched",
+        help_heading = "Security & Signers"
+    )]
     pub tee_ordering_policy: String,
 
     /// Enable HSM (Hardware Security Module) mode for wallet signing.
     #[cfg(feature = "hsm")]
-    #[arg(long)]
+    #[arg(long, help_heading = "Security & Signers")]
     pub hsm: bool,
 
     /// HSM device type (ledger or pkcs11).
     #[cfg(feature = "hsm")]
-    #[arg(long, value_name = "DEVICE", default_value = "ledger")]
+    #[arg(
+        long,
+        value_name = "DEVICE",
+        default_value = "ledger",
+        help_heading = "Security & Signers"
+    )]
     pub hsm_device: String,
 
     /// PKCS#11 library path (required for pkcs11 device type).
     #[cfg(feature = "hsm")]
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help_heading = "Security & Signers")]
     pub hsm_pkcs11_lib: Option<PathBuf>,
 
     /// HSM slot ID for PKCS#11 or Ledger device index.
     #[cfg(feature = "hsm")]
-    #[arg(long, value_name = "SLOT", default_value = "0")]
+    #[arg(
+        long,
+        value_name = "SLOT",
+        default_value = "0",
+        help_heading = "Security & Signers"
+    )]
     pub hsm_slot: u64,
 
     /// HSM key ID or derivation path (e.g., m/44'/888'/0'/0/0 for Ledger).
     #[cfg(feature = "hsm")]
-    #[arg(long, value_name = "KEY_ID")]
+    #[arg(long, value_name = "KEY_ID", help_heading = "Security & Signers")]
     pub hsm_key_id: Option<String>,
 
     /// Skip interactive PIN prompt (for testing only, not recommended).
     #[cfg(feature = "hsm")]
-    #[arg(long)]
+    #[arg(long, help_heading = "Security & Signers")]
     pub hsm_no_pin: bool,
 
     /// Validate configuration and exit without starting the node.
-    #[arg(long)]
+    #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_config: bool,
 
     /// Validate storage backend connectivity and exit without starting the node.
-    #[arg(long)]
+    #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_storage: bool,
 
     /// Run both config and storage checks, then exit.
-    #[arg(long)]
+    #[arg(long, help_heading = "Sync & Maintenance")]
     pub check_all: bool,
 
     /// Import blocks from a Neo `.acc` file before starting networking.
     ///
     /// The file format is the standard offline package payload used by Neo tooling.
     /// If you have a `.zip` package, unzip it first and pass the inner `.acc` path.
-    #[arg(long, value_name = "PATH", env = "NEO_IMPORT_ACC")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_IMPORT_ACC",
+        help_heading = "Sync & Maintenance"
+    )]
     pub import_acc: Option<PathBuf>,
 
     /// Exit after finishing `--import-acc` instead of starting the node.
-    #[arg(long, requires = "import_acc")]
+    #[arg(long, requires = "import_acc", help_heading = "Sync & Maintenance")]
     pub import_only: bool,
 
     /// Copy every open store into a consistent backup directory, then exit.
@@ -272,7 +390,8 @@ pub struct NodeCli {
         long,
         value_name = "PATH",
         env = "NEO_BACKUP_DIR",
-        conflicts_with = "import_acc"
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
     )]
     pub backup_dir: Option<PathBuf>,
 
@@ -287,7 +406,12 @@ pub struct NodeCli {
     /// A store that a running node holds can be read this way too, though the
     /// figures are then taken while the node writes; the admin console reports
     /// every open store of a running node.
-    #[arg(long, env = "NEO_DB_STAT", conflicts_with = "import_acc")]
+    #[arg(
+        long,
+        env = "NEO_DB_STAT",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
     pub db_stat: bool,
 
     /// Bootstrap the chain from an NGD data package before networking.
@@ -297,7 +421,7 @@ pub struct NodeCli {
     /// (MD5-verified, resumable), imports it with the accelerated importer,
     /// and then joins the network for the tail sync. An explicit
     /// `--import-acc` path takes precedence.
-    #[arg(long, env = "NEO_FAST_SYNC")]
+    #[arg(long, env = "NEO_FAST_SYNC", help_heading = "Sync & Maintenance")]
     pub fast_sync: bool,
 
     /// Bootstrap the chain from a NeoFS archive container before networking.
@@ -308,13 +432,18 @@ pub struct NodeCli {
     /// path, then joins the network for the tail sync. An explicit
     /// `--import-acc` path takes precedence. Requires the `neofs-sync`
     /// build feature.
-    #[arg(long, env = "NEO_NEOFS_SYNC")]
+    #[arg(long, env = "NEO_NEOFS_SYNC", help_heading = "Sync & Maintenance")]
     pub neofs_sync: bool,
 
     /// Enable the health and metrics HTTP listener (`/live`, `/healthz`, `/readyz`,
     /// `/health`, `/ready`, `/metrics`) on this port. Also opened by an enabled
     /// `[telemetry.metrics]` section.
-    #[arg(long, value_name = "PORT", env = "NEO_HEALTH_PORT")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        env = "NEO_HEALTH_PORT",
+        help_heading = "Health & Metrics"
+    )]
     pub health_port: Option<u16>,
 
     /// Address for the health and metrics listener (loopback only by default).
@@ -325,29 +454,50 @@ pub struct NodeCli {
         long,
         value_name = "ADDR",
         env = "NEO_HEALTH_BIND",
-        default_value_t = crate::health::DEFAULT_BIND.to_string()
+        default_value_t = crate::health::DEFAULT_BIND.to_string(),
+        help_heading = "Health & Metrics"
     )]
     pub health_bind: String,
 
     /// Fail /healthz, /readyz (and the /health, /ready aliases) when the header lag
     /// exceeds this value (blocks). Defaults to 300; 0 disables the check.
-    #[arg(long, value_name = "BLOCKS", env = "NEO_HEALTH_MAX_HEADER_LAG")]
+    #[arg(
+        long,
+        value_name = "BLOCKS",
+        env = "NEO_HEALTH_MAX_HEADER_LAG",
+        help_heading = "Health & Metrics"
+    )]
     pub health_max_header_lag: Option<u32>,
 
     /// Enable state root calculation and validation.
-    #[arg(long, env = "NEO_STATE_ROOT", alias = "stateroot")]
+    #[arg(
+        long,
+        env = "NEO_STATE_ROOT",
+        alias = "stateroot",
+        help_heading = "State Root"
+    )]
     pub state_root: bool,
 
     /// Path to store state root data (defaults to StateRoot subdirectory of storage path).
-    #[arg(long, value_name = "PATH", env = "NEO_STATE_ROOT_PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_STATE_ROOT_PATH",
+        help_heading = "State Root"
+    )]
     pub state_root_path: Option<PathBuf>,
 
     /// Enable full state history tracking (keeps all historical state, increases storage usage).
-    #[arg(long, env = "NEO_STATE_ROOT_FULL_STATE")]
+    #[arg(long, env = "NEO_STATE_ROOT_FULL_STATE", help_heading = "State Root")]
     pub state_root_full_state: bool,
 
     /// Path to NEP-6 wallet file for validator mode.
-    #[arg(long, value_name = "PATH", env = "NEO_WALLET")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_WALLET",
+        help_heading = "Security & Signers"
+    )]
     pub wallet: Option<PathBuf>,
 
     /// Password for the NEP-6 wallet file.
@@ -355,7 +505,8 @@ pub struct NodeCli {
         long,
         value_name = "PASSWORD",
         env = "NEO_WALLET_PASSWORD",
-        hide_env_values = true
+        hide_env_values = true,
+        help_heading = "Security & Signers"
     )]
     pub wallet_password: Option<String>,
 
@@ -368,7 +519,12 @@ pub struct NodeCli {
     /// - Continues syncing from the last block height
     ///
     /// Example: --migrate-from /path/to/neo-cli
-    #[arg(long, value_name = "PATH", env = "NEO_MIGRATE_FROM")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_MIGRATE_FROM",
+        help_heading = "Migration"
+    )]
     pub migrate_from: Option<PathBuf>,
 
     /// Force migration type (neo-cli or neo-go) instead of auto-detection.
@@ -376,12 +532,13 @@ pub struct NodeCli {
         long,
         value_name = "TYPE",
         env = "NEO_MIGRATE_TYPE",
-        requires = "migrate_from"
+        requires = "migrate_from",
+        help_heading = "Migration"
     )]
     pub migrate_type: Option<String>,
 
     /// Skip storage migration, only import configuration.
-    #[arg(long, requires = "migrate_from")]
+    #[arg(long, requires = "migrate_from", help_heading = "Migration")]
     pub migrate_config_only: bool,
 }
 

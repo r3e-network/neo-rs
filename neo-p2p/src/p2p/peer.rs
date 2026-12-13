@@ -102,7 +102,6 @@ impl PeerState {
         self.listener_tcp_port = config.tcp.map_or(0, |endpoint| endpoint.port());
         self.config = config;
         self.configured = true;
-        self.configure_upnp();
         self.ensure_timer(ctx);
     }
 
@@ -418,47 +417,25 @@ impl PeerState {
         self.timer = Some(handle);
     }
 
-    /// Performs UPnP discovery and port forwarding using blocking I/O.
-    ///
-    /// **Note:** This method uses `reqwest::blocking` and synchronous UDP sockets
-    /// internally, which will block the calling thread. It is called only once
-    /// during initial peer configuration (startup), so the brief blocking window
-    /// is acceptable. If this is ever moved into a hot path or called from an
-    /// async context on the Tokio runtime, wrap the call in
-    /// `tokio::task::spawn_blocking`.
+    /// Claims the one-shot UPnP setup of C# `Peer.OnStart`; returns the listener
+    /// port when this node should try UPnP, marking it as configured.
     #[cfg(feature = "upnp")]
-    fn configure_upnp(&mut self) {
-        use crate::upnp::UPnP;
-
-        if self.listener_tcp_port == 0 || self.upnp_configured {
-            return;
-        }
-
-        let all_intranet = self
-            .local_addresses
-            .iter()
-            .all(|addr| !is_ipv4_mapped(addr) || is_intranet_address(addr));
-
-        if !all_intranet {
-            return;
-        }
-
-        if !UPnP::discover() {
-            return;
-        }
-
-        if let Some(ip) = UPnP::get_external_ip()
-            && let Ok(addr) = ip.parse::<IpAddr>()
+    pub(crate) fn claim_upnp_setup(&mut self) -> Option<u16> {
+        if self.listener_tcp_port == 0
+            || self.upnp_configured
+            || !upnp_eligible(&self.local_addresses)
         {
-            self.local_addresses.insert(addr);
+            return None;
         }
-
-        let _ = UPnP::forward_port(self.listener_tcp_port as i32, "TCP", "NEO Tcp");
         self.upnp_configured = true;
+        Some(self.listener_tcp_port)
     }
 
-    #[cfg(not(feature = "upnp"))]
-    fn configure_upnp(&mut self) {}
+    /// Records an address of this node learned after start-up (UPnP external IP).
+    #[cfg(feature = "upnp")]
+    pub(crate) fn add_local_address(&mut self, addr: IpAddr) {
+        self.local_addresses.insert(addr.to_canonical());
+    }
 }
 
 /// Messages handled by the peer controller.  These align with the public
@@ -532,18 +509,29 @@ fn collect_local_addresses() -> HashSet<IpAddr> {
 
 fn normalize_endpoint(endpoint: SocketAddr) -> SocketAddr {
     match endpoint {
-        SocketAddr::V6(v6) => v6.ip().to_ipv4().map_or(SocketAddr::V6(v6), |ipv4| {
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().map_or(SocketAddr::V6(v6), |ipv4| {
             SocketAddr::new(IpAddr::V4(ipv4), v6.port())
         }),
         _ => endpoint,
     }
 }
 
-// Only the UPnP-gated peer configuration consumes this predicate directly;
-// `is_intranet_address` unmaps IPv4-mapped addresses internally.
-#[cfg(feature = "upnp")]
+// `is_intranet_address` unmaps IPv4-mapped addresses internally; `upnp_eligible`
+// distinguishes IPv4 (mapped or native) from global IPv6 addresses.
+#[cfg(any(test, feature = "upnp"))]
 fn is_ipv4_mapped(addr: &IpAddr) -> bool {
-    matches!(addr, IpAddr::V6(v6) if v6.to_ipv4().is_some())
+    matches!(addr, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+/// C# `LocalAddresses.All(p => !p.IsIPv4MappedToIPv6 || IsIntranetAddress(p))`.
+/// C# keeps every local address mapped to IPv6, so "IPv4-mapped" means IPv4;
+/// Rust keeps IPv4 unmapped, so both forms count as IPv4 here.
+#[cfg(any(test, feature = "upnp"))]
+fn upnp_eligible(local_addresses: &HashSet<IpAddr>) -> bool {
+    local_addresses.iter().all(|addr| {
+        let is_v4 = matches!(addr, IpAddr::V4(_)) || is_ipv4_mapped(addr);
+        !is_v4 || is_intranet_address(addr)
+    })
 }
 
 /// C# v3.11.2 `Peer.IsIntranetAddress` (minus the caller-side local-address
@@ -554,7 +542,7 @@ fn is_ipv4_mapped(addr: &IpAddr) -> bool {
 pub(crate) fn is_intranet_address(addr: &IpAddr) -> bool {
     // `UnMap`: IPv4-mapped IPv6 addresses are judged as IPv4.
     let addr = match addr {
-        IpAddr::V6(v6) if let Some(v4) = v6.to_ipv4() => IpAddr::V4(v4),
+        IpAddr::V6(v6) if let Some(v4) = v6.to_ipv4_mapped() => IpAddr::V4(v4),
         _ => *addr,
     };
     match addr {
@@ -583,5 +571,60 @@ impl Drop for PeerState {
         if let Some(handle) = self.timer.take() {
             handle.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod upnp_tests {
+    use super::*;
+
+    #[test]
+    fn upnp_eligibility_matches_csharp_ipv4_mapped_semantics() {
+        let intranet_and_global_v6: HashSet<IpAddr> = [
+            "127.0.0.1".parse().unwrap(),
+            "192.168.1.5".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(upnp_eligible(&intranet_and_global_v6));
+
+        let mapped_intranet: HashSet<IpAddr> = ["::ffff:10.0.0.1".parse().unwrap()].into();
+        assert!(upnp_eligible(&mapped_intranet));
+
+        assert!(upnp_eligible(&HashSet::new()));
+
+        let with_public_v4: HashSet<IpAddr> =
+            ["192.168.1.5".parse().unwrap(), "8.8.8.8".parse().unwrap()]
+                .into_iter()
+                .collect();
+        assert!(!upnp_eligible(&with_public_v4));
+
+        let mapped_public_v4: HashSet<IpAddr> = ["::ffff:8.8.8.8".parse().unwrap()].into();
+        assert!(!upnp_eligible(&mapped_public_v4));
+    }
+
+    #[cfg(feature = "upnp")]
+    #[test]
+    fn claim_upnp_setup_is_one_shot_and_skips_public_hosts() {
+        let mut state = PeerState::new(10333);
+        state.listener_tcp_port = 10333;
+        state.local_addresses = ["127.0.0.1".parse().unwrap(), "192.168.1.5".parse().unwrap()]
+            .into_iter()
+            .collect();
+        assert_eq!(state.claim_upnp_setup(), Some(10333));
+        assert_eq!(state.claim_upnp_setup(), None);
+
+        let mut public_state = PeerState::new(10333);
+        public_state.listener_tcp_port = 10333;
+        public_state.local_addresses = ["8.8.8.8".parse().unwrap()].into_iter().collect();
+        assert_eq!(public_state.claim_upnp_setup(), None);
+
+        let mut no_listener = PeerState::new(0);
+        no_listener.listener_tcp_port = 0;
+        no_listener.local_addresses = ["127.0.0.1".parse().unwrap()].into_iter().collect();
+        assert_eq!(no_listener.claim_upnp_setup(), None);
     }
 }

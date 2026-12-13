@@ -5,7 +5,7 @@ pub(in crate::service) fn compute_merkle_root(hashes: &[UInt256]) -> UInt256 {
     neo_cryptography::MerkleTree::compute_root(hashes).unwrap_or_else(UInt256::zero)
 }
 
-pub(in crate::service) fn compute_next_consensus_address(validators: &[ValidatorInfo]) -> UInt160 {
+pub(crate) fn compute_next_consensus_address(validators: &[ValidatorInfo]) -> UInt160 {
     use neo_cryptography::ECPoint;
     use neo_vm::ScriptBuilder;
 

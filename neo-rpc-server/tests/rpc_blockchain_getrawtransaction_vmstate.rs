@@ -1,5 +1,9 @@
+//! Integration tests for `getrawtransaction` verbose output and VM state fields.
+
+use neo_codec::{
+    BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt,
+};
 use neo_cryptography::Base64;
-use neo_codec::{BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt};
 use neo_native_contracts::native::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::{Block as LedgerBlock, BlockHeader as LedgerBlockHeader};

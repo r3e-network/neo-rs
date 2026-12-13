@@ -15,10 +15,10 @@
 use crate::error::OracleServiceError;
 use crate::ports::{OracleSnapshot, ResponseTxHost};
 use crate::request::OracleRequest;
-use neo_cryptography::ECPoint;
 use neo_codec::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
+use neo_cryptography::ECPoint;
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::{OracleResponseCode, UInt160};
 use neo_protocol::payloads::Transaction;
@@ -67,12 +67,12 @@ pub fn create_response_tx(
     let oracle_sign_contract = Contract::create_multi_sig_contract(m, oracle_nodes);
     let oracle_contract_hash = host.oracle_contract_hash();
 
-    let height = snapshot.ledger_height().saturating_sub(1);
-    let max_vub = snapshot.max_valid_until_block_increment();
-    let mut valid_until_block = block_index.saturating_add(max_vub);
-    while use_current_height && valid_until_block <= height {
-        valid_until_block = valid_until_block.saturating_add(max_vub);
-    }
+    let valid_until_block = compute_response_vub(
+        block_index,
+        snapshot.current_index(),
+        snapshot.max_valid_until_block_increment(),
+        use_current_height,
+    );
 
     let mut tx = Transaction::new();
     tx.set_version(0);
@@ -190,8 +190,167 @@ pub fn create_response_tx(
     size += get_var_size_serializable_slice(tx.attributes());
     let comp3 = size as i64 * fee_per_byte;
     let final_network_fee = tx.network_fee().saturating_add(comp3);
+    if final_network_fee > request.gas_for_response {
+        return Err(OracleServiceError::BuildFailed(format!(
+            "insufficient gas for oracle response: required network fee {final_network_fee}, available {}",
+            request.gas_for_response
+        )));
+    }
     tx.set_network_fee(final_network_fee);
     tx.set_system_fee(request.gas_for_response - final_network_fee);
 
     Ok(tx)
+}
+
+fn compute_response_vub(
+    block_index: u32,
+    height: u32,
+    max_vub: u32,
+    use_current_height: bool,
+) -> u32 {
+    let mut valid_until_block = block_index.saturating_add(max_vub);
+    if max_vub > 0 {
+        while use_current_height && valid_until_block <= height {
+            valid_until_block = valid_until_block.saturating_add(max_vub);
+        }
+    }
+    valid_until_block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OracleServiceError, compute_response_vub, create_response_tx};
+    use crate::ports::{OracleSnapshot, ResponseTxHost, VerificationOutcome};
+    use crate::request::OracleRequest;
+    use neo_cryptography::ECPoint;
+    use neo_primitives::{CallFlags, OracleResponseCode, UInt160, UInt256};
+    use neo_protocol::payloads::{OracleResponse, Transaction};
+    use neo_protocol::protocol_settings::ProtocolSettings;
+    use neo_smart_contract::{
+        ContractMethodDescriptor, ContractState, contract_state::NefFile,
+        manifest::ContractManifest,
+    };
+    use neo_vm::VmState;
+
+    struct BudgetSnapshot {
+        settings: ProtocolSettings,
+    }
+
+    impl OracleSnapshot for BudgetSnapshot {
+        fn ledger_height(&self) -> u32 {
+            10
+        }
+        fn designated_oracles(&self, _height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn get_request(&self, _id: u64) -> Result<Option<OracleRequest>, OracleServiceError> {
+            Ok(None)
+        }
+        fn get_requests(&self) -> Result<Vec<(u64, OracleRequest)>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn get_requests_by_url(
+            &self,
+            _url: &str,
+        ) -> Result<Vec<(u64, OracleRequest)>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn transaction_block_index(
+            &self,
+            _tx_hash: &UInt256,
+        ) -> Result<Option<u32>, OracleServiceError> {
+            Ok(Some(5))
+        }
+        fn max_valid_until_block_increment(&self) -> u32 {
+            100
+        }
+        fn protocol_settings(&self) -> &ProtocolSettings {
+            &self.settings
+        }
+        fn exec_fee_factor_with_decimals(&self) -> i64 {
+            30
+        }
+        fn fee_per_byte(&self) -> i64 {
+            1000
+        }
+    }
+
+    struct StubHost {
+        oracle_hash: UInt160,
+        contract: ContractState,
+    }
+
+    impl ResponseTxHost for StubHost {
+        fn oracle_contract_hash(&self) -> UInt160 {
+            self.oracle_hash
+        }
+        fn contract_state(
+            &self,
+            _snapshot: &dyn OracleSnapshot,
+            hash: &UInt160,
+        ) -> Result<Option<ContractState>, OracleServiceError> {
+            Ok((*hash == self.oracle_hash).then(|| self.contract.clone()))
+        }
+        fn execute_verification(
+            &self,
+            _snapshot: &dyn OracleSnapshot,
+            _tx: &Transaction,
+            _contract: &ContractState,
+            _method: &ContractMethodDescriptor,
+            _call_flags: CallFlags,
+        ) -> Result<VerificationOutcome, OracleServiceError> {
+            Ok(VerificationOutcome {
+                state: VmState::Halt,
+                fee_consumed: 1_000,
+            })
+        }
+    }
+
+    #[test]
+    fn compute_response_vub_advances_strictly_past_ledger_height_and_terminates_on_zero() {
+        // When ledger_height == block_index + max_vub (20), backup tx must advance
+        // to 30 because valid_until_block == ledger_height is already expired.
+        assert_eq!(compute_response_vub(10, 20, 10, true), 30);
+        // Primary tx keeps initial block_index + max_vub.
+        assert_eq!(compute_response_vub(10, 20, 10, false), 20);
+        // Zero max_vub terminates immediately instead of looping forever.
+        assert_eq!(compute_response_vub(10, 20, 0, true), 10);
+    }
+
+    #[test]
+    fn create_response_tx_rejects_negative_system_fee_when_budget_below_network_fee() {
+        let settings = ProtocolSettings::mainnet();
+        let oracle_nodes = vec![settings.standby_committee[0].clone()];
+        let snapshot = BudgetSnapshot { settings };
+        let oracle_hash = UInt160::from_bytes(&[0x11; 20]).expect("oracle hash");
+        let manifest = ContractManifest::parse_bytes(
+            br#"{"name":"Oracle","groups":[],"features":{},"supportedstandards":[],"abi":{"methods":[{"name":"verify","parameters":[],"returntype":"Boolean","offset":0,"safe":true}],"events":[]},"permissions":[],"trusts":"*","extra":null}"#,
+        )
+        .expect("oracle manifest");
+        let host = StubHost {
+            oracle_hash,
+            contract: ContractState::new(-9, oracle_hash, NefFile::default(), manifest),
+        };
+        let request = OracleRequest::new(
+            UInt256::from([0x22; 32]),
+            1, // far smaller than final_network_fee
+            "https://example.com".to_string(),
+            None,
+            UInt160::zero(),
+            "cb".to_string(),
+            Vec::new(),
+        );
+        let mut response = OracleResponse::new(1, OracleResponseCode::Success, b"ok".to_vec());
+
+        let err = create_response_tx(
+            &host,
+            &snapshot,
+            &request,
+            &mut response,
+            &oracle_nodes,
+            false,
+        )
+        .expect_err("must reject when final_network_fee > gas_for_response");
+        assert!(matches!(err, OracleServiceError::BuildFailed(_)));
+    }
 }

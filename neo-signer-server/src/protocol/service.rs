@@ -202,7 +202,14 @@ impl SignerService {
             ));
         }
 
-        // Challenge nonces are single-use: reject replays.
+        // Challenge nonces are single-use: atomically reserve the nonce while
+        // pruning expired entries so concurrent replays cannot race.
+        let reservation_expires_at = now.saturating_add(
+            self.config
+                .max_challenge_age_ms
+                .saturating_mul(2)
+                .max(60_000),
+        );
         {
             let mut used = self.used_challenges.lock();
             used.retain(|_, expires_at| *expires_at > now);
@@ -210,6 +217,19 @@ impl SignerService {
                 return Err(SignError::new(
                     SignErrorCode::VerificationFailed,
                     "attestation challenge nonce was already used (replay)",
+                ));
+            }
+            used.insert(challenge.challenge, reservation_expires_at);
+        }
+
+        // Enforce a bound on active sessions after pruning expired ones.
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|_, record| now < record.expires_at_unix_ms);
+            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                return Err(SignError::new(
+                    SignErrorCode::ProviderFailure,
+                    "maximum active attestation sessions reached",
                 ));
             }
         }
@@ -276,16 +296,27 @@ impl SignerService {
             )
         })?;
 
-        self.sessions.lock().insert(
-            session_id.clone(),
-            SessionRecord {
-                session_id,
-                session_private_key,
-                key_ref: challenge.key_ref.clone(),
-                client_common_name: identity.common_name().to_string(),
-                expires_at_unix_ms,
-            },
-        );
+        {
+            let mut sessions = self.sessions.lock();
+            let post_now = now_unix_ms();
+            sessions.retain(|_, record| post_now < record.expires_at_unix_ms);
+            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                return Err(SignError::new(
+                    SignErrorCode::ProviderFailure,
+                    "maximum active attestation sessions reached",
+                ));
+            }
+            sessions.insert(
+                session_id.clone(),
+                SessionRecord {
+                    session_id,
+                    session_private_key,
+                    key_ref: challenge.key_ref.clone(),
+                    client_common_name: identity.common_name().to_string(),
+                    expires_at_unix_ms,
+                },
+            );
+        }
         self.used_challenges
             .lock()
             .insert(challenge.challenge, expires_at_unix_ms);
@@ -318,8 +349,37 @@ impl SignerService {
         let mut journal = self.journal.lock();
 
         // Idempotency: a completed request is replayed verbatim and is never
-        // re-signed, even across restarts.
+        // re-signed, even across restarts — but only for the same caller, key,
+        // and purpose.
         if let Some(entry) = journal.get(&request.request_id) {
+            if entry
+                .client_common_name
+                .as_deref()
+                .is_some_and(|owner| owner != identity.common_name())
+            {
+                return SignOutcome::Unauthorized(format!(
+                    "request '{}' is bound to a different client identity",
+                    request.request_id
+                ));
+            }
+            if entry
+                .key_ref
+                .as_ref()
+                .is_some_and(|key_ref| key_ref != &request.key_ref)
+            {
+                return SignOutcome::Ambiguous(
+                    "request id is already bound to a different key".to_string(),
+                );
+            }
+            if entry
+                .purpose
+                .as_ref()
+                .is_some_and(|purpose| purpose != &request.purpose)
+            {
+                return SignOutcome::Ambiguous(
+                    "request id is already bound to a different purpose".to_string(),
+                );
+            }
             if entry.request_digest != request.request_digest {
                 return SignOutcome::Ambiguous(
                     "request id is already bound to a different request digest".to_string(),
@@ -362,7 +422,12 @@ impl SignerService {
                 Ok(rejection) => {
                     // Journal the rejection durably too: a repeated dispatch
                     // replays it verbatim instead of re-evaluating the slot.
-                    if let Err(error) = journal.record_failed(request, &rejection, None) {
+                    if let Err(error) = journal.record_failed(
+                        request,
+                        &rejection,
+                        None,
+                        Some(identity.common_name()),
+                    ) {
                         tracing::warn!(
                             "failed to journal the permanent rejection for {}: {error}",
                             request.request_id
@@ -381,7 +446,9 @@ impl SignerService {
         // Test fault: record the dispatch, do not sign, answer ambiguously.
         // The first query performs the deferred signing and reports Pending.
         if self.config.faults.hold_dispatch {
-            if let Err(error) = journal.record_in_flight(request, slot.as_ref()) {
+            if let Err(error) =
+                journal.record_in_flight(request, slot.as_ref(), Some(identity.common_name()))
+            {
                 return SignOutcome::Ambiguous(format!(
                     "failed to record the dispatch durably: {error}"
                 ));
@@ -391,7 +458,13 @@ impl SignerService {
             );
         }
 
-        match self.complete_request(&mut journal, request, &session, slot.as_ref()) {
+        match self.complete_request(
+            &mut journal,
+            request,
+            &session,
+            slot.as_ref(),
+            Some(identity.common_name()),
+        ) {
             Ok(response) => SignOutcome::Succeeded(response),
             Err(error) => SignOutcome::Ambiguous(format!("failed to complete signing: {error}")),
         }
@@ -409,9 +482,32 @@ impl SignerService {
         validate_remote_schema(query.schema_version)?;
         self.authorize(Some(identity), &query.key_ref, None)?;
         let mut journal = self.journal.lock();
-        let Some(entry) = journal.get_mut(&query.request_id) else {
+        let Some(entry) = journal.get(&query.request_id) else {
             return Ok(RemoteOperationStatus::NotFound);
         };
+        if entry
+            .client_common_name
+            .as_deref()
+            .is_some_and(|owner| owner != identity.common_name())
+        {
+            return Err(SignError::new(
+                SignErrorCode::PolicyDenied,
+                "query identity does not match the recorded request owner",
+            ));
+        }
+        if entry
+            .key_ref
+            .as_ref()
+            .is_some_and(|key_ref| key_ref != &query.key_ref)
+        {
+            return Err(SignError::new(
+                SignErrorCode::InvalidRequest,
+                "query key_ref does not match the recorded request",
+            ));
+        }
+        if let Some(purpose) = entry.purpose.as_ref() {
+            self.authorize(Some(identity), &query.key_ref, Some(purpose))?;
+        }
         if entry.request_digest != query.request_digest {
             return Err(SignError::new(
                 SignErrorCode::InvalidRequest,
@@ -427,16 +523,24 @@ impl SignerService {
             }),
             JournalState::InFlight { request } => {
                 let request = request.clone();
-                let session = request
-                    .attestation_session_id
-                    .as_deref()
-                    .and_then(|session_id| self.live_session(session_id));
-                if let Some(session) = session {
+                if let Some(session) = self.valid_session(&request, identity) {
                     // Deferred completion: perform the signing now. This
                     // query still reports Pending because the operation had
                     // not completed when it arrived.
                     let slot = ConsensusSlot::from_request(&request);
-                    let _ = self.complete_request(&mut journal, &request, &session, slot.as_ref());
+                    if let Err(error) = self.complete_request(
+                        &mut journal,
+                        &request,
+                        &session,
+                        slot.as_ref(),
+                        Some(identity.common_name()),
+                    ) {
+                        tracing::warn!(
+                            request_id = %request.request_id,
+                            %error,
+                            "deferred signing completion failed during query"
+                        );
+                    }
                 }
                 Ok(RemoteOperationStatus::Pending)
             }
@@ -453,16 +557,6 @@ impl SignerService {
         let session_id = request.attestation_session_id.as_deref()?;
         let session = self.sessions.lock().get(session_id).cloned()?;
         if !session.is_valid_at(now_unix_ms(), &request.key_ref, identity) {
-            return None;
-        }
-        Some(session)
-    }
-
-    /// Looks up a live session by id (used for deferred completion, where the
-    /// session key must still authenticate the response).
-    fn live_session(&self, session_id: &str) -> Option<SessionRecord> {
-        let session = self.sessions.lock().get(session_id).cloned()?;
-        if now_unix_ms() >= session.expires_at_unix_ms {
             return None;
         }
         Some(session)
@@ -494,21 +588,31 @@ impl SignerService {
                 ),
             ));
         }
-        // Anti-equivocation: a consensus slot that is already reserved by a
-        // different request must never receive a second signature - not now,
-        // and not after a restart (the reservation is journaled on disk).
-        if let Some(slot) = ConsensusSlot::from_request(request)
-            && let Some(owner) = journal.slot_owner(&slot)
-            && owner != request.request_id
-        {
-            return Some((
-                "policy_permanent_denial",
-                format!(
-                    "consensus slot ({}) is already reserved by request '{owner}'; \
-                     signing a different payload for the same slot would equivocate",
-                    slot.describe()
-                ),
-            ));
+        // Fail closed for consensus signing: every consensus request must bind
+        // to an explicit canonical slot before it can reach the sealed key.
+        if request.purpose == SignPurpose::Consensus {
+            let Some(slot) = ConsensusSlot::from_request(request) else {
+                return Some((
+                    "policy_permanent_denial",
+                    "consensus signing requires a canonical neo-consensus/v1/<phase> slot payload"
+                        .to_string(),
+                ));
+            };
+            // Anti-equivocation: a consensus slot that is already reserved by a
+            // different request must never receive a second signature - not now,
+            // and not after a restart (the reservation is journaled on disk).
+            if let Some(owner) = journal.slot_owner(&slot)
+                && owner != request.request_id
+            {
+                return Some((
+                    "policy_permanent_denial",
+                    format!(
+                        "consensus slot ({}) is already reserved by request '{owner}'; \
+                         signing a different payload for the same slot would equivocate",
+                        slot.describe()
+                    ),
+                ));
+            }
         }
         None
     }
@@ -526,13 +630,16 @@ impl SignerService {
         request: &RemoteSignRequest,
         session: &SessionRecord,
         slot: Option<&ConsensusSlot>,
+        client_common_name: Option<&str>,
     ) -> SignResult<RemoteSignResponse> {
-        journal.record_in_flight(request, slot).map_err(|error| {
-            SignError::new(
-                SignErrorCode::StorageFailure,
-                format!("failed to journal the dispatch durably: {error}"),
-            )
-        })?;
+        journal
+            .record_in_flight(request, slot, client_common_name)
+            .map_err(|error| {
+                SignError::new(
+                    SignErrorCode::StorageFailure,
+                    format!("failed to journal the dispatch durably: {error}"),
+                )
+            })?;
 
         let payload_digest = request.payload.signing_digest();
         let signature = self.key.sign_prehash(&payload_digest).map_err(|error| {
@@ -565,7 +672,7 @@ impl SignerService {
         )?);
 
         journal
-            .record_succeeded(request, &response, slot)
+            .record_succeeded(request, &response, slot, client_common_name)
             .map_err(|error| {
                 SignError::new(
                     SignErrorCode::StorageFailure,

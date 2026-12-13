@@ -28,12 +28,28 @@ pub(super) async fn handle_post_request(
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
     // A11: do not pre-charge Standard here — process_object charges the method tier once.
-    let (response, unauthorized) = process_body(
-        &filters,
-        auth_header.as_deref(),
-        body.as_ref(),
-        Some(client_ip),
-    );
+    // Offload synchronous RPC execution (VM, RocksDB, MPT proofs, scrypt, batches)
+    // so Tokio worker threads stay responsive for P2P, health, and timers.
+    let blocking_filters = filters.clone();
+    let blocking_auth = auth_header.clone();
+    let client_key = crate::client_identity::current_client_key();
+    let (response, unauthorized) = tokio::task::spawn_blocking(move || {
+        let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+        process_body(
+            &blocking_filters,
+            blocking_auth.as_deref(),
+            body.as_ref(),
+            Some(client_ip),
+        )
+    })
+    .await
+    .unwrap_or_else(|err| {
+        error!(target: "neo::rpc", error = %err, "RPC POST worker task failed");
+        (
+            Some(error_response(None, RpcError::internal_server_error())),
+            false,
+        )
+    });
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
     let mut http_response = build_http_response(response, unauthorized, challenge);
@@ -73,9 +89,28 @@ pub(super) async fn handle_get_request(
                 rejected_request(&filters, Some(client_ip), RpcError::bad_request())
             }
             Some(Value::Object(obj)) => {
-                let outcome =
-                    process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
-                (outcome.response, outcome.unauthorized)
+                let blocking_filters = filters.clone();
+                let blocking_auth = auth_header.clone();
+                let client_key = crate::client_identity::current_client_key();
+                tokio::task::spawn_blocking(move || {
+                    let _client_key_guard =
+                        crate::client_identity::enter_blocking_client_key(client_key);
+                    let outcome = process_object(
+                        obj,
+                        &blocking_filters,
+                        blocking_auth.as_deref(),
+                        Some(client_ip),
+                    );
+                    (outcome.response, outcome.unauthorized)
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
+                    (
+                        Some(error_response(None, RpcError::internal_server_error())),
+                        false,
+                    )
+                })
             }
             Some(_) | None => {
                 rejected_request(&filters, Some(client_ip), RpcError::invalid_request())
@@ -247,20 +282,14 @@ fn process_request(
         }
     }
 
-    let params_value = obj.remove("params").unwrap_or(Value::Array(Vec::new()));
+    let params_value = match obj.remove("params") {
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(other) => other,
+    };
     let Value::Array(params) = params_value else {
         RPC_ERR_TOTAL.inc();
         return RequestOutcome::error(error_response(id, RpcError::invalid_request()), false);
     };
-
-    let (server_arc, handler) =
-        match resolve_rpc_handler(&filters.server, filters.disabled.as_ref(), &method) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                RPC_ERR_TOTAL.inc();
-                return RequestOutcome::error(error_response(id, err), false);
-            }
-        };
 
     let authenticated: Option<&BasicAuth> = match filters.auth.as_ref() {
         Some(auth) => {
@@ -278,6 +307,15 @@ fn process_request(
         }
         None => None,
     };
+
+    let (server_arc, handler) =
+        match resolve_rpc_handler(&filters.server, filters.disabled.as_ref(), &method) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                RPC_ERR_TOTAL.inc();
+                return RequestOutcome::error(error_response(id, err), false);
+            }
+        };
 
     // R-1: a protected method runs only for a request that authenticated
     // against credentials with a non-empty password. A server with no (or

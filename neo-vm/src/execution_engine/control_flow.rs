@@ -67,7 +67,7 @@ impl ExecutionEngine {
         let context = self
             .current_context()
             .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
-        if position >= context.script().len() {
+        if position > context.script().len() {
             return Err(VmError::invalid_operation_msg(format!(
                 "Call target out of range: {position}"
             )));

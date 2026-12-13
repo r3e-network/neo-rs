@@ -113,6 +113,7 @@ pub(super) fn append(state: &mut StoreState, record: ActionRecord) -> Result<(),
     state.journal.append(&mut entry)?;
     let record = entry.record.expect("record entries carry a record");
     state.operations.insert(operation_id, record);
+    prune_terminal_operations(&mut state.operations, MAX_RETAINED_TERMINAL_OPERATIONS);
     Ok(())
 }
 
@@ -156,5 +157,6 @@ pub(super) fn replay_entry(
         return Err(ActionStoreError::BrokenJournal(entry.sequence));
     }
     operations.insert(id, record.clone());
+    prune_terminal_operations(operations, MAX_RETAINED_TERMINAL_OPERATIONS);
     Ok(())
 }

@@ -1,7 +1,4 @@
-use super::helpers::{
-    compute_header_hash, compute_merkle_root, compute_next_consensus_address, current_timestamp,
-    generate_nonce,
-};
+use super::helpers::{compute_header_hash, compute_merkle_root, current_timestamp, generate_nonce};
 use super::{ConsensusEvent, ConsensusService};
 use crate::messages::PrepareRequestMessage;
 use crate::{ConsensusMessageType, ConsensusResult};
@@ -32,10 +29,15 @@ impl ConsensusService {
             return Ok(());
         }
         if self.context.is_primary() {
-            // A mempool callback is one-shot for each primary/view. Once the
-            // PrepareRequest has been broadcast, later callbacks must not
-            // replace the proposal or broadcast a second request.
-            if self.context.prepare_request_received || !self.context.proposal_requested() {
+            if self.context.prepare_request_received {
+                // Recovered primary already broadcast its PrepareRequest in this view,
+                // so skip proposal creation and allow confirmation of `proposed_tx_hashes`.
+                if self.context.transactions_available {
+                    return Ok(());
+                }
+            } else if !self.context.proposal_requested() {
+                // A mempool callback is one-shot for each primary/view unless the
+                // primary recovered with an unconfirmed PrepareRequest.
                 return Ok(());
             }
         }
@@ -43,7 +45,7 @@ impl ConsensusService {
             return Ok(());
         }
 
-        if self.context.is_primary() {
+        if self.context.is_primary() && !self.context.prepare_request_received {
             // C# `MakePrepareRequest`: max(now, PrevHeader.Timestamp + 1).
             // Using the local clock alone lets a slightly-behind primary emit
             // a timestamp that every validator rejects as non-increasing.
@@ -86,7 +88,7 @@ impl ConsensusService {
 
             // Compute block header hash for commit signatures.
             let merkle_root = compute_merkle_root(&self.context.proposed_tx_hashes);
-            let next_consensus = compute_next_consensus_address(&self.context.validators);
+            let next_consensus = self.context.next_consensus_address();
             self.context.proposed_block_hash = Some(compute_header_hash(
                 self.context.version,
                 self.context.prev_hash,
@@ -122,7 +124,10 @@ impl ConsensusService {
 
         if self.context.proposed_tx_hashes.is_empty() {
             self.context.mark_transactions_available();
-            self.send_prepare_response()?;
+            if !self.context.is_primary() {
+                self.send_prepare_response()?;
+            }
+            self.check_prepare_responses()?;
             self.check_commits()?;
             return Ok(());
         }
@@ -135,7 +140,10 @@ impl ConsensusService {
             .all(|hash| available.contains(hash));
         if all_present {
             self.context.mark_transactions_available();
-            self.send_prepare_response()?;
+            if !self.context.is_primary() {
+                self.send_prepare_response()?;
+            }
+            self.check_prepare_responses()?;
             self.check_commits()?;
         }
 

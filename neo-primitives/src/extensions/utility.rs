@@ -22,6 +22,7 @@ static LOGGING: LazyLock<Mutex<Option<LogEventHandler>>> = LazyLock::new(|| Mute
 
 /// A utility class that provides common functions.
 /// Matches C# `Utility` class.
+#[derive(Debug, Clone, Copy)]
 pub struct ExtensionsUtility;
 
 impl ExtensionsUtility {

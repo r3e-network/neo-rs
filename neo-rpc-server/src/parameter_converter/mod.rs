@@ -14,25 +14,25 @@ mod tests;
 
 /// Context supplied when converting RPC parameters.
 #[derive(Debug, Clone, Copy)]
-pub struct ConversionContext {
+pub(crate) struct ConversionContext {
     pub address_version: u8,
 }
 
 impl ConversionContext {
-    pub const fn new(address_version: u8) -> Self {
+    pub(crate) const fn new(address_version: u8) -> Self {
         Self { address_version }
     }
 }
 
 /// Trait implemented by types that can be constructed from a JSON-RPC token.
-pub trait RpcConvertible: Sized {
+pub(crate) trait RpcConvertible: Sized {
     fn from_token(token: &JToken, ctx: &ConversionContext) -> Result<Self, RpcException>;
 }
 
-pub struct ParameterConverter;
+pub(crate) struct ParameterConverter;
 
 impl ParameterConverter {
-    pub fn convert<T: RpcConvertible>(
+    pub(crate) fn convert<T: RpcConvertible>(
         token: &JToken,
         ctx: &ConversionContext,
     ) -> Result<T, RpcException> {
