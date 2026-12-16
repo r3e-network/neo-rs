@@ -301,7 +301,7 @@ pub use error::{VmError, VmResult};
 pub use evaluation_stack::EvaluationStack;
 pub use execution_context::ExecutionContext;
 pub use execution_engine::ExecutionEngine;
-pub use interop_service::InteropService;
+pub use interop_service::{FAST_GAS_SLOW_OPCODE, FastGasPlan, InteropService};
 
 pub use interoperable::Interoperable;
 pub use json_serializer::JsonSerializer;

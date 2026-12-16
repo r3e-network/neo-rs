@@ -79,6 +79,8 @@ impl RemoteNode {
         let endpoint = self.endpoint;
         let handshake_done = Arc::clone(&self.handshake_done);
         let handshake_notify = Arc::clone(&self.handshake_notify);
+        let inbound_queued_bytes = Arc::clone(&self.inbound_queued_bytes);
+        let inbound_budget_notify = Arc::clone(&self.inbound_budget_notify);
         let cancellation = self.reader_cancellation.child_token();
         // Detached tracked reader task: dropping the handle (rather than
         // awaiting) is intentional; the tracker owns cancellation/teardown.
@@ -93,11 +95,46 @@ impl RemoteNode {
                 match result {
                     Ok((message, was_done)) => {
                         let command = message.command();
+                        let weight = super::inbound_message_weight(&message);
+                        loop {
+                            let current = inbound_queued_bytes.load(Ordering::Acquire);
+                            if current == 0
+                                || current.saturating_add(weight)
+                                    <= super::MAX_INBOUND_QUEUED_BYTES
+                            {
+                                inbound_queued_bytes.fetch_add(weight, Ordering::AcqRel);
+                                break;
+                            }
+                            let notified = inbound_budget_notify.notified();
+                            if inbound_queued_bytes
+                                .load(Ordering::Acquire)
+                                .saturating_add(weight)
+                                <= super::MAX_INBOUND_QUEUED_BYTES
+                            {
+                                continue;
+                            }
+                            tokio::select! {
+                                () = cancellation.cancelled() => return,
+                                () = notified => {}
+                            }
+                        }
                         let delivered = tokio::select! {
-                            () = cancellation.cancelled() => break,
+                            () = cancellation.cancelled() => {
+                                let _ = inbound_queued_bytes.try_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(weight)),
+                                );
+                                break;
+                            }
                             delivered = actor.tell_async(RemoteNodeCommand::Inbound(message)) => delivered,
                         };
                         if let Err(err) = delivered {
+                            let _ = inbound_queued_bytes.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(weight)),
+                            );
                             warn!(target: "neo", error = %err, "failed to deliver inbound message to remote node actor");
                             break;
                         } else {

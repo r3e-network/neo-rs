@@ -98,6 +98,9 @@ impl ChainedRecord for ActionJournalEntry {
     }
 }
 
+/// Maximum retained operations in memory before oldest terminal records are pruned.
+const MAX_RETAINED_OPERATIONS: usize = 65_536;
+
 /// Appends `snapshot` as the next journal entry and makes it the operation's state.
 pub(super) fn append_snapshot(
     state: &mut DurableActionLogState,
@@ -115,6 +118,22 @@ pub(super) fn append_snapshot(
     };
     state.journal.append(&mut entry)?;
     let snapshot = entry.snapshot.expect("record entries carry a snapshot");
+    if !state.operations.contains_key(&operation_id)
+        && state.operations.len() >= MAX_RETAINED_OPERATIONS
+        && let Some(evict_id) = state
+            .operations
+            .iter()
+            .filter(|(_, existing)| {
+                matches!(
+                    existing.state,
+                    DurableActionState::Completed | DurableActionState::FailedBeforeEffect
+                )
+            })
+            .min_by_key(|(_, existing)| existing.updated_at_unix_ms)
+            .map(|(id, _)| id.clone())
+    {
+        state.operations.remove(&evict_id);
+    }
     state.operations.insert(operation_id, snapshot);
     Ok(())
 }

@@ -67,38 +67,52 @@ fn estimate_header_size(validators: &[neo_cryptography::ECPoint], m: usize) -> u
     header.size()
 }
 
+pub(super) fn conflicts_with_context_indexed(
+    tx: &Transaction,
+    proposed_hashes: &std::collections::HashSet<UInt256>,
+    existing_conflicts: &std::collections::HashSet<UInt256>,
+) -> bool {
+    if tx.attributes().iter().any(|attr| {
+        matches!(attr, TransactionAttribute::Conflicts(c) if proposed_hashes.contains(&c.hash))
+    }) {
+        warn!(target: "neo", tx_hash = %tx.hash(), "transaction conflicts with proposed set");
+        return true;
+    }
+
+    if existing_conflicts.contains(&tx.hash()) {
+        warn!(target: "neo", tx_hash = %tx.hash(), "existing transaction conflicts with new tx");
+        return true;
+    }
+    false
+}
+
+pub(super) fn extend_conflict_hashes(
+    tx: &Transaction,
+    into: &mut std::collections::HashSet<UInt256>,
+) {
+    for attr in tx.attributes() {
+        if let TransactionAttribute::Conflicts(conflicts) = attr {
+            into.insert(conflicts.hash);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn conflicts_with_context(
     tx: &Transaction,
     proposed_hashes: &std::collections::HashSet<UInt256>,
     existing: &HashMap<UInt256, Transaction>,
 ) -> bool {
-    let new_conflicts = conflict_hashes(tx);
-    if new_conflicts
-        .iter()
-        .any(|hash| proposed_hashes.contains(hash))
-    {
-        warn!(target: "neo", tx_hash = %tx.hash(), "transaction conflicts with proposed set");
-        return true;
-    }
-
+    let mut existing_conflicts = std::collections::HashSet::new();
     for other in existing.values() {
-        if conflict_hashes(other).iter().any(|hash| *hash == tx.hash()) {
-            warn!(target: "neo", tx_hash = %tx.hash(), "existing transaction conflicts with new tx");
-            return true;
-        }
+        extend_conflict_hashes(other, &mut existing_conflicts);
     }
-    false
+    conflicts_with_context_indexed(tx, proposed_hashes, &existing_conflicts)
 }
 
-fn conflict_hashes(tx: &Transaction) -> Vec<UInt256> {
-    tx.attributes()
-        .iter()
-        .filter_map(|attr| match attr {
-            TransactionAttribute::Conflicts(conflicts) => Some(conflicts.hash),
-            _ => None,
-        })
-        .collect()
-}
+#[cfg(not(test))]
+#[allow(dead_code)]
+fn conflicts_with_context_unused_marker() {}
 
 pub(super) fn signer_accounts(tx: &Transaction) -> Vec<neo_primitives::UInt160> {
     tx.signers().iter().map(|signer| signer.account).collect()

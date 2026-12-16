@@ -26,6 +26,7 @@ mod native_impl;
 mod state;
 mod storage;
 pub use state::{LedgerTransactionStates, PersistedTransactionState};
+pub use storage::TransactionPresence;
 
 /// LedgerContract native contract
 #[derive(Debug)]

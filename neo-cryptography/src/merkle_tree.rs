@@ -54,14 +54,11 @@ impl MerkleTree {
         let mut depth = 1;
         while nodes.len() > 1 {
             let mut parents = Vec::with_capacity(nodes.len().div_ceil(2));
-            let mut index = 0;
-            while index < nodes.len() {
-                let left = nodes[index].clone();
-                let shared_right = index + 1 >= nodes.len();
-                let right = if !shared_right {
-                    nodes[index + 1].clone()
-                } else {
-                    left.clone()
+            let mut iter = nodes.into_iter();
+            while let Some(left) = iter.next() {
+                let (right, shared_right) = match iter.next() {
+                    Some(right) => (right, false),
+                    None => (left.clone(), true),
                 };
 
                 let hash = MerkleTree::hash_pair(&left.hash, &right.hash);
@@ -71,8 +68,6 @@ impl MerkleTree {
                     right: Some(Box::new(right)),
                     shared_right,
                 });
-
-                index += 2;
             }
             nodes = parents;
             depth += 1;
@@ -114,33 +109,51 @@ impl MerkleTree {
             return Some(hashes[0]);
         }
 
-        // Work buffer - we'll reduce this in-place level by level
-        let mut current: Vec<UInt256> = hashes.to_vec();
+        // Parallel threshold: rayon dispatch + join barriers cost tens of microseconds,
+        // which dominates hashing below ~1024 leaves. Keep smaller levels purely serial
+        // and in-place for minimal latency and zero thread-pool synchronization.
+        const PARALLEL_THRESHOLD: usize = 1024;
 
-        // Parallel threshold: use rayon when level has 8+ nodes
-        // Below this, overhead of thread spawning exceeds benefit
-        const PARALLEL_THRESHOLD: usize = 8;
+        // First level reads directly from `hashes` into a half-sized buffer,
+        // avoiding a full copy of the leaf slice.
+        let first_next_len = hashes.len().div_ceil(2);
+        let mut current: Vec<UInt256> = if hashes.len() >= PARALLEL_THRESHOLD {
+            (0..first_next_len)
+                .into_par_iter()
+                .map(|i| {
+                    let left_idx = i * 2;
+                    let left = &hashes[left_idx];
+                    let right = hashes.get(left_idx + 1).unwrap_or(left);
+                    MerkleTree::hash_pair(left, right)
+                })
+                .collect()
+        } else {
+            let mut buf = Vec::with_capacity(first_next_len);
+            for i in 0..first_next_len {
+                let left_idx = i * 2;
+                let left = &hashes[left_idx];
+                let right = hashes.get(left_idx + 1).unwrap_or(left);
+                buf.push(MerkleTree::hash_pair(left, right));
+            }
+            buf
+        };
 
         while current.len() > 1 {
             let len = current.len();
             let next_len = len.div_ceil(2);
 
-            // For large levels, compute hash pairs in parallel
-            // Each thread processes independent pairs - no synchronization needed
             if len >= PARALLEL_THRESHOLD {
                 let next: Vec<UInt256> = (0..next_len)
                     .into_par_iter()
                     .map(|i| {
                         let left_idx = i * 2;
                         let left = &current[left_idx];
-                        // If odd number of elements, duplicate the last one (protocol requirement)
                         let right = current.get(left_idx + 1).unwrap_or(left);
                         MerkleTree::hash_pair(left, right)
                     })
                     .collect();
                 current = next;
             } else {
-                // For small levels, reduce in-place to avoid allocating a new Vec per level.
                 for out in 0..next_len {
                     let left = current[out * 2];
                     let right = current.get(out * 2 + 1).copied().unwrap_or(left);
@@ -580,5 +593,12 @@ mod tests {
         let sample_root = MerkleTree::compute_root(&sample);
         let sample_tree_root = MerkleTree::compute_root_with_tree(&sample);
         assert_eq!(sample_root, sample_tree_root, "Sample verification failed");
+    }
+
+    #[test]
+    fn merkle_tree_new_handles_large_odd_inputs_and_matches_compute_root() {
+        let hashes: Vec<UInt256> = (0..257).map(|i| test_hash((i % 251) as u8)).collect();
+        let tree = MerkleTree::new(&hashes);
+        assert_eq!(tree.root(), MerkleTree::compute_root(&hashes).as_ref());
     }
 }

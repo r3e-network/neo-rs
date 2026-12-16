@@ -14,6 +14,8 @@ impl fmt::Debug for StackItem {
         enum Task {
             /// Print a stack item at the given indentation column.
             Item(StackItem, usize),
+            /// Exit an active compound ancestor after printing its body.
+            Leave(CompoundIdentity),
             /// Already-rendered text.
             Text(String),
             /// A numeric field value.
@@ -23,6 +25,8 @@ impl fmt::Debug for StackItem {
             /// Newline followed by `n` spaces.
             Indent(usize),
         }
+
+        const MAX_DEBUG_ITEMS: usize = 4096;
 
         fn text(value: &str) -> Task {
             Task::Text(value.to_string())
@@ -211,8 +215,14 @@ impl fmt::Debug for StackItem {
 
         let pretty = f.alternate();
         let mut tasks = vec![Task::Item(self.clone(), 0)];
+        let mut active: std::collections::HashSet<CompoundIdentity> =
+            std::collections::HashSet::new();
+        let mut visited_items = 0usize;
         while let Some(task) = tasks.pop() {
             match task {
+                Task::Leave(identity) => {
+                    active.remove(&identity);
+                }
                 Task::Text(value) => f.write_str(&value)?,
                 Task::Num(value) => write!(f, "{value}")?,
                 Task::Bool(value) => write!(f, "{value}")?,
@@ -223,6 +233,19 @@ impl fmt::Debug for StackItem {
                     }
                 }
                 Task::Item(item, indent) => {
+                    visited_items += 1;
+                    if visited_items > MAX_DEBUG_ITEMS {
+                        f.write_str("...")?;
+                        continue;
+                    }
+                    let mut leaving_identity = None;
+                    if let Some(identity) = compound_identity(&item) {
+                        if !active.insert(identity) {
+                            f.write_str("<cycle>")?;
+                            continue;
+                        }
+                        leaving_identity = Some(identity);
+                    }
                     let tokens = match &item {
                         Self::Array(array) => {
                             let (items, id, stack_references, is_read_only) =
@@ -295,6 +318,9 @@ impl fmt::Debug for StackItem {
                             None
                         }
                     };
+                    if let Some(identity) = leaving_identity {
+                        tasks.push(Task::Leave(identity));
+                    }
                     if let Some(tokens) = tokens {
                         tasks.extend(tokens.into_iter().rev());
                     }

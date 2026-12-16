@@ -236,22 +236,42 @@ pub struct RpcInvokedContract {
     pub call: Vec<RpcInvokedContract>,
 }
 
+const MAX_INVOKED_CONTRACT_DEPTH: usize = 64;
+
 impl RpcInvokedContract {
     /// Creates from JSON
     pub fn from_json(json: &JObject) -> Result<Self, String> {
+        Self::from_json_with_depth(json, 0)
+    }
+
+    fn from_json_with_depth(json: &JObject, depth: usize) -> Result<Self, String> {
+        if depth >= MAX_INVOKED_CONTRACT_DEPTH {
+            return Err(format!(
+                "Invoked contract call graph exceeds maximum depth of {MAX_INVOKED_CONTRACT_DEPTH}"
+            ));
+        }
         let hash_text = required_string(json, "hash")?;
         let hash = UInt160::parse(&hash_text)
             .map_err(|_| format!("Missing or invalid 'hash' field: {hash_text}"))?;
-        let call = parse_object_array_lossy(json, "call", Self::from_json);
+        let call = parse_object_array_lossy(json, "call", |entry| {
+            Self::from_json_with_depth(entry, depth + 1)
+        });
         Ok(Self { hash, call })
     }
 
     /// Converts to JSON
     pub fn to_json(&self) -> JObject {
+        self.to_json_with_depth(0)
+    }
+
+    fn to_json_with_depth(&self, depth: usize) -> JObject {
         let mut json = JObject::new();
         json.insert("hash".to_string(), JToken::String(self.hash.to_string()));
-        if !self.call.is_empty() {
-            json.insert("call".to_string(), object_array(&self.call, Self::to_json));
+        if !self.call.is_empty() && depth < MAX_INVOKED_CONTRACT_DEPTH {
+            json.insert(
+                "call".to_string(),
+                object_array(&self.call, |entry| entry.to_json_with_depth(depth + 1)),
+            );
         }
         json
     }

@@ -1,11 +1,12 @@
+use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
 use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use parking_lot::RwLock;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
@@ -39,10 +40,10 @@ pub struct PrefetchAdmission {
 }
 
 /// Cache entry with metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CacheEntry<V> {
     value: V,
-    access_count: u64,
+    access_count: AtomicU64,
     last_access: Option<Instant>,
     size_bytes: usize,
     /// Cache generation observed when this entry was written.
@@ -57,7 +58,7 @@ impl<V> CacheEntry<V> {
     fn new(value: V, size_bytes: usize, generation: u64, track_time: bool) -> Self {
         Self {
             value,
-            access_count: 1,
+            access_count: AtomicU64::new(1),
             last_access: track_time.then(Instant::now),
             size_bytes,
             generation,
@@ -65,7 +66,7 @@ impl<V> CacheEntry<V> {
     }
 
     fn record_access(&mut self, track_time: bool) {
-        self.access_count += 1;
+        self.access_count.fetch_add(1, Ordering::Relaxed);
         if track_time {
             self.last_access = Some(Instant::now());
         }
@@ -269,9 +270,9 @@ where
     V: Clone,
 {
     config: ReadCacheConfig,
-    data: RwLock<LruCache<K, CacheEntry<V>>>,
+    data: RwLock<LruCache<K, CacheEntry<V>, FastStorageHashBuilder>>,
     stats: Arc<ReadCacheStats>,
-    bloom_filter: Option<Arc<NegativeLookupBloom>>,
+    bloom_filter: OnceLock<NegativeLookupBloom>,
     /// Monotonic counter advanced by every authoritative write.
     ///
     /// It is the freshness clock that lets speculative batch inserts recognise
@@ -288,7 +289,7 @@ where
         f.debug_struct("ReadCache")
             .field("config", &self.config)
             .field("stats", &self.stats)
-            .field("has_bloom_filter", &self.bloom_filter.is_some())
+            .field("has_bloom_filter", &self.config.enable_bloom_filter)
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -301,25 +302,30 @@ where
 {
     /// Creates a new read cache with the specified configuration.
     pub fn new(config: ReadCacheConfig) -> Self {
-        let bloom_filter = if config.enable_bloom_filter {
-            Some(Arc::new(NegativeLookupBloom::new(
-                config.bloom_filter_capacity,
-                config.bloom_filter_fpr,
-            )))
-        } else {
-            None
-        };
-
         Self {
             config,
-            data: RwLock::new(LruCache::new(
+            data: RwLock::new(LruCache::with_hasher(
                 NonZeroUsize::new(config.max_entries.max(1))
                     .expect("read cache capacity is clamped to at least one entry"),
+                FastStorageHashBuilder,
             )),
             stats: Arc::new(ReadCacheStats::new()),
-            bloom_filter,
+            bloom_filter: OnceLock::new(),
             generation: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn get_or_init_bloom(&self) -> Option<&NegativeLookupBloom> {
+        if !self.config.enable_bloom_filter {
+            return None;
+        }
+        Some(self.bloom_filter.get_or_init(|| {
+            NegativeLookupBloom::new(
+                self.config.bloom_filter_capacity,
+                self.config.bloom_filter_fpr,
+            )
+        }))
     }
 
     /// Creates a new read cache with default configuration.
@@ -331,9 +337,13 @@ where
     /// so callers can reject a missing key before acquiring the data lock.
     #[inline]
     fn fast_bloom_check(&self, key: &K) -> bool {
-        self.bloom_filter
-            .as_ref()
-            .is_none_or(|b| b.might_contain_hash(key.hash_for_bloom()))
+        if !self.config.enable_bloom_filter {
+            return true;
+        }
+        let Some(bloom) = self.bloom_filter.get() else {
+            return false;
+        };
+        bloom.might_contain_hash(key.hash_for_bloom())
     }
 
     /// Gets a value from the cache.
@@ -349,6 +359,30 @@ where
                 self.stats.record_bloom_negative();
                 self.stats.counters.record_miss();
             }
+            return None;
+        }
+
+        if self.config.ttl.is_none() {
+            let data = self.data.read();
+            if let Some(entry) = data.peek(key) {
+                let hits = entry.access_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let value = entry.value.clone();
+                if (hits & 15) == 0 {
+                    drop(data);
+                    if let Some(mut write_data) = self.data.try_write() {
+                        let _ = write_data.get_mut(key);
+                    }
+                }
+                if self.config.enable_stats {
+                    self.stats.counters.record_hit();
+                }
+                trace!(target: "neo", "cache hit");
+                return Some(value);
+            }
+            if self.config.enable_stats {
+                self.stats.counters.record_miss();
+            }
+            trace!(target: "neo", "cache miss");
             return None;
         }
 
@@ -401,7 +435,10 @@ where
         }
 
         let track_time = self.config.ttl.is_some();
-        let bloom_hash = self.bloom_filter.as_ref().map(|_| key.hash_for_bloom());
+        let bloom_hash = self
+            .config
+            .enable_bloom_filter
+            .then(|| key.hash_for_bloom());
         let generation = self.next_generation();
         let mut data = self.data.write();
         // Promote an existing key once up front so LRU eviction drops older peers first.
@@ -431,8 +468,8 @@ where
 
         // Update bloom filter BEFORE committing `current_entries` release
         // so concurrent `remove` sees the bloom bit whenever it sees non-zero entries.
-        if let Some(ref bloom) = self.bloom_filter
-            && let Some(hash) = bloom_hash
+        if let Some(hash) = bloom_hash
+            && let Some(bloom) = self.get_or_init_bloom()
         {
             bloom.insert_hash(hash);
         }
@@ -516,7 +553,11 @@ where
         }
 
         let track_time = self.config.ttl.is_some();
-        let collect_bloom = self.bloom_filter.is_some();
+        let bloom = if accepted.is_empty() {
+            None
+        } else {
+            self.get_or_init_bloom()
+        };
 
         for (key, value, size_bytes) in accepted {
             // Never insert past the budget, even when eviction could not free
@@ -533,7 +574,7 @@ where
                 continue;
             }
 
-            if collect_bloom && let Some(ref bloom) = self.bloom_filter {
+            if let Some(bloom) = bloom {
                 bloom.insert_hash(key.hash_for_bloom());
             }
             let entry = CacheEntry::new(value, size_bytes, source_generation, track_time);
@@ -603,7 +644,7 @@ where
 
         data.clear();
 
-        if let Some(ref bloom) = self.bloom_filter {
+        if let Some(bloom) = self.bloom_filter.get() {
             bloom.clear();
         }
 
@@ -628,8 +669,9 @@ where
     }
 
     /// Returns true if the cache is empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.data.read().is_empty()
+        self.stats.current_entries.load(Ordering::Relaxed) == 0
     }
 
     /// Gets a snapshot of statistics.
@@ -650,7 +692,7 @@ where
 
         let data = self.data.read();
         if let Some(entry) = data.peek(key) {
-            entry.access_count >= self.config.prefetch_threshold
+            entry.access_count.load(Ordering::Relaxed) >= self.config.prefetch_threshold
         } else {
             false
         }
@@ -665,7 +707,7 @@ where
 
     fn projected_bytes_after_put(
         &self,
-        data: &LruCache<K, CacheEntry<V>>,
+        data: &LruCache<K, CacheEntry<V>, FastStorageHashBuilder>,
         key: &K,
         size_bytes: usize,
     ) -> usize {
@@ -720,7 +762,7 @@ where
     }
 
     /// Evicts the least recently used entry.
-    fn evict_lru(&self, data: &mut LruCache<K, CacheEntry<V>>) -> bool {
+    fn evict_lru(&self, data: &mut LruCache<K, CacheEntry<V>, FastStorageHashBuilder>) -> bool {
         if let Some((_key, entry)) = data.pop_lru() {
             self.record_eviction(entry.size_bytes);
 
@@ -733,7 +775,7 @@ where
 
     fn push_cache_entry(
         &self,
-        data: &mut LruCache<K, CacheEntry<V>>,
+        data: &mut LruCache<K, CacheEntry<V>, FastStorageHashBuilder>,
         key: K,
         entry: CacheEntry<V>,
     ) -> bool {

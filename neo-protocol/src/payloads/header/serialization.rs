@@ -17,7 +17,7 @@ impl Header {
     pub(super) fn serialize_unsigned(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.unsigned().write(writer)
     }
-    fn unsigned(&self) -> UnsignedHeader {
+    pub(super) fn unsigned(&self) -> UnsignedHeader {
         UnsignedHeader {
             version: self.version,
             previous_hash: self.prev_hash,

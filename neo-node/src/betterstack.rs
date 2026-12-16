@@ -152,6 +152,7 @@ impl io::Write for ForwardingLineWriter {
             // Forwarding disabled: swallow the bytes so the layer is inert.
             return Ok(buf.len());
         };
+        const MAX_LINE_BUFFER_BYTES: usize = 1024 * 1024;
         self.buf.push_str(&String::from_utf8_lossy(buf));
         while let Some(pos) = self.buf.find('\n') {
             let line: String = self.buf.drain(..=pos).collect();
@@ -159,6 +160,10 @@ impl io::Write for ForwardingLineWriter {
             if !line.is_empty() {
                 enqueue_line(forward, line);
             }
+        }
+        if self.buf.len() > MAX_LINE_BUFFER_BYTES {
+            let overflow = std::mem::take(&mut self.buf);
+            enqueue_line(forward, overflow.trim_end());
         }
         Ok(buf.len())
     }
@@ -200,7 +205,7 @@ pub(crate) fn start_forwarder(
     }
 
     let token = read_source_token(&section.source_token_env)?;
-    let (tx, rx) = mpsc::channel::<String>(section.max_queue.max(1));
+    let (tx, rx) = mpsc::channel::<String>(section.max_queue.clamp(1, 1_000_000));
     let status = Arc::new(BetterStackStatus::new(true));
     tokio::spawn(forward_loop(rx, section.clone(), token, status.clone()));
     info!(
@@ -241,7 +246,7 @@ async fn forward_loop(
     status: Arc<BetterStackStatus>,
 ) {
     let flush_interval = Duration::from_millis(section.flush_interval_ms).max(MIN_FLUSH_INTERVAL);
-    let batch_size = section.batch_size.max(1);
+    let batch_size = section.batch_size.clamp(1, 10_000);
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))

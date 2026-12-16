@@ -16,6 +16,30 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RocksDbStore {
         if keys.len() == 1 {
             return vec![self.try_get(&keys[0])];
         }
+        if let Some(cf) = self.db.cf_handle(rocksdb::DEFAULT_COLUMN_FAMILY_NAME) {
+            let mut opts = rocksdb::ReadOptions::default();
+            opts.set_verify_checksums(self.read_ahead_config.verify_checksums);
+            opts.fill_cache(self.read_ahead_config.fill_cache);
+            opts.set_pin_data(true);
+
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+            let fetched = self.db.batched_multi_get_cf_opt(
+                &cf,
+                order.iter().map(|&idx| keys[idx].as_slice()),
+                true,
+                &opts,
+            );
+            let mut results = vec![None; keys.len()];
+            for (idx, res) in order.into_iter().zip(fetched) {
+                results[idx] = match res {
+                    Ok(Some(value)) => Some(value.as_ref().to_vec()),
+                    Ok(None) => None,
+                    Err(err) => fail_fast_read("multi_get", &err),
+                };
+            }
+            return results;
+        }
         self.db
             .multi_get(keys)
             .into_iter()
@@ -121,17 +145,45 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RocksDbStore {
             return results;
         }
 
-        let fetched = self.db.multi_get(&miss_raw_keys);
-        for (idx, res) in miss_indices.into_iter().zip(fetched) {
-            let value = match res {
-                Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes)),
-                Ok(None) => None,
-                Err(err) => fail_fast_read("multi_get", &err),
-            };
-            if let Some(item) = &value {
-                self.fill_read_cache(&keys[idx], item, generation);
+        if let Some(cf) = self.db.cf_handle(rocksdb::DEFAULT_COLUMN_FAMILY_NAME) {
+            let mut opts = rocksdb::ReadOptions::default();
+            opts.set_verify_checksums(self.read_ahead_config.verify_checksums);
+            opts.fill_cache(self.read_ahead_config.fill_cache);
+            opts.set_pin_data(true);
+
+            let mut order: Vec<usize> = (0..miss_raw_keys.len()).collect();
+            order.sort_unstable_by(|&a, &b| miss_raw_keys[a].cmp(&miss_raw_keys[b]));
+            let fetched = self.db.batched_multi_get_cf_opt(
+                &cf,
+                order.iter().map(|&pos| miss_raw_keys[pos].as_slice()),
+                true,
+                &opts,
+            );
+            for (pos, res) in order.into_iter().zip(fetched) {
+                let idx = miss_indices[pos];
+                let value = match res {
+                    Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes.as_ref().to_vec())),
+                    Ok(None) => None,
+                    Err(err) => fail_fast_read("multi_get", &err),
+                };
+                if let Some(item) = &value {
+                    self.fill_read_cache(&keys[idx], item, generation);
+                }
+                results[idx] = value;
             }
-            results[idx] = value;
+        } else {
+            let fetched = self.db.multi_get(&miss_raw_keys);
+            for (idx, res) in miss_indices.into_iter().zip(fetched) {
+                let value = match res {
+                    Ok(Some(bytes)) => Some(StorageItem::from_bytes(bytes)),
+                    Ok(None) => None,
+                    Err(err) => fail_fast_read("multi_get", &err),
+                };
+                if let Some(item) = &value {
+                    self.fill_read_cache(&keys[idx], item, generation);
+                }
+                results[idx] = value;
+            }
         }
 
         results

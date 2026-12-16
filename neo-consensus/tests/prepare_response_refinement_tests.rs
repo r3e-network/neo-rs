@@ -58,33 +58,31 @@ fn test_too_short_hash_rejected() {
 
 #[test]
 fn test_too_long_hash_rejected() {
-    // Too long: 64 bytes (double UInt256 size)
-    let too_long = vec![0u8; 64];
+    // C# `PrepareResponse.Deserialize` reads 32 bytes and ignores trailing bytes.
+    let mut with_trailing = vec![0xABu8; 32];
+    with_trailing.extend_from_slice(&[0xCDu8; 32]);
 
     let result: ConsensusResult<PrepareResponseMessage> =
-        PrepareResponseMessage::deserialize_body(&too_long, 100, 0, 1);
+        PrepareResponseMessage::deserialize_body(&with_trailing, 100, 0, 1);
 
-    assert!(result.is_err(), "Too-long hash must be rejected");
-
-    match result {
-        Err(ConsensusError::InvalidProposal { message }) => {
-            assert!(message.contains("invalid hash length"));
-        }
-        _ => panic!("Expected InvalidProposal error"),
-    }
+    let msg = result.expect("32-byte hash with trailing bytes should decode like C#");
+    assert_eq!(
+        msg.preparation_hash,
+        UInt256::from_bytes(&[0xABu8; 32]).unwrap()
+    );
 }
 
 #[test]
 fn test_off_by_one_hash_boundaries() {
-    // Boundary test: 31 bytes (one short)
+    // Boundary test: 31 bytes (one short) fails
     let thirty_one = vec![0u8; 31];
     let result_31 = PrepareResponseMessage::deserialize_body(&thirty_one, 100, 0, 1);
     assert!(result_31.is_err());
 
-    // Boundary test: 33 bytes (one long)
+    // Boundary test: 33 bytes (trailing byte ignored, first 32 decoded) passes per C#
     let thirty_three = vec![0u8; 33];
     let result_33 = PrepareResponseMessage::deserialize_body(&thirty_three, 100, 0, 1);
-    assert!(result_33.is_err());
+    assert!(result_33.is_ok());
 
     // Exactly 32 passes
     let exact_thirty_two = vec![0u8; 32];
@@ -242,20 +240,23 @@ fn test_validation_enforces_binary_gatekeeping() {
 
         match result {
             Ok(msg) => {
-                assert_eq!(len, 32, "Only 32 bytes should pass deserialization");
+                assert!(len >= 32, "Only lengths >= 32 should pass deserialization");
                 // Validate with itself
                 assert!(msg.validate(&msg.preparation_hash).is_ok());
                 safe_count += 1;
             }
             Err(_) => {
-                assert_ne!(len, 32, "Anything != 32 should fail deserialization");
+                assert!(len < 32, "Anything < 32 should fail deserialization");
                 unsafe_count += 1;
             }
         }
     }
 
-    assert_eq!(safe_count, 1, "Exactly one length (32) should pass");
-    assert_eq!(unsafe_count, 7, "All other lengths should fail");
+    assert_eq!(
+        safe_count, 5,
+        "All lengths >= 32 (32, 33, 64, 100, 256) should pass"
+    );
+    assert_eq!(unsafe_count, 3, "All lengths < 32 (0, 16, 31) should fail");
 }
 
 /// **Test Category: Edge Cases and Boundaries**
@@ -415,15 +416,18 @@ fn test_comprehensive_coverage_summary() {
         }
     }
 
-    // Coq model prediction: exactly one valid length
-    assert_eq!(pass_lengths.len(), 1, "Coq lemma: exactly one valid length");
-    assert!(pass_lengths.contains(&32), "Coq constant: HASH_LENGTH = 32");
+    // C# PrepareResponse.Deserialize accepts any slice of at least 32 bytes (32..=100)
+    assert_eq!(pass_lengths.len(), 69, "All lengths >= 32 should pass");
+    assert!(
+        pass_lengths.contains(&32),
+        "HASH_LENGTH = 32 is the minimum"
+    );
 
-    // Failures: everything else (includes length 32 which passes)
+    // Failures: lengths strictly below 32 (0..=31)
     assert_eq!(
         fail_lengths.len(),
-        100,
-        "All lengths except 32 should fail (plus 32 itself)"
+        32,
+        "All lengths strictly below 32 should fail"
     );
 
     println!(

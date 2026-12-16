@@ -24,7 +24,7 @@ type StoreFindFn =
 
 /// Write-tracking cache fronting a [`Store`] or [`StoreSnapshot`].
 pub struct StoreCache {
-    data_cache: PersistenceDataCache,
+    data_cache: Arc<PersistenceDataCache>,
     store: Option<Arc<dyn Store>>,
     snapshot: Option<Arc<dyn StoreSnapshot>>,
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
@@ -90,7 +90,7 @@ impl StoreCache {
         // store's version before they are returned.
         data_cache.set_generation_source(move || store_generation.state_generation());
         Self {
-            data_cache,
+            data_cache: Arc::new(data_cache),
             commit_profiler: None,
             store: Some(store),
             snapshot: None,
@@ -100,6 +100,15 @@ impl StoreCache {
     /// Provides read-only access to the underlying in-memory data cache.
     pub fn data_cache(&self) -> &PersistenceDataCache {
         &self.data_cache
+    }
+
+    /// Returns a shared handle to the underlying data cache.
+    ///
+    /// Cloning the handle does not duplicate the overlay: unlike cloning
+    /// [`PersistenceDataCache`], all handles keep sharing the same cache state so
+    /// the transaction can still detect that it is the sole owner of that state.
+    pub fn data_cache_arc(&self) -> Arc<PersistenceDataCache> {
+        Arc::clone(&self.data_cache)
     }
 
     /// Returns the speculative prefetch counters.
@@ -120,6 +129,7 @@ impl StoreCache {
     ) -> Self {
         let snapshot_for_get = snapshot.clone();
         let snapshot_for_multi_get = snapshot.clone();
+        let snapshot_for_multi_get_raw = snapshot.clone();
         let snapshot_for_find = snapshot.clone();
         let snapshot_for_seek = snapshot.clone();
         let snapshot_get: Arc<StoreGetFn> = Arc::new(move |key: &StorageKey| {
@@ -157,20 +167,33 @@ impl StoreCache {
             config,
         );
         data_cache.set_store_multi_get(move |keys| {
-            let raw_keys: Vec<Vec<u8>> = keys.iter().map(StorageKey::to_array).collect();
-            let key_slices: Vec<&[u8]> = raw_keys.iter().map(Vec::as_slice).collect();
+            let mut arena = Vec::with_capacity(keys.len() * 36);
+            let mut ranges = Vec::with_capacity(keys.len());
+            for key in keys {
+                let start = arena.len();
+                key.with_serialized_bytes(|raw| arena.extend_from_slice(raw));
+                ranges.push((start, arena.len()));
+            }
+            let key_slices: Vec<&[u8]> = ranges
+                .into_iter()
+                .map(|(start, end)| &arena[start..end])
+                .collect();
             snapshot_for_multi_get
                 .try_multi_get_bytes(&key_slices)
                 .into_iter()
                 .map(|opt| opt.map(StorageItem::from_bytes))
                 .collect()
         });
+        data_cache.set_store_multi_get_raw(move |raw_keys| {
+            snapshot_for_multi_get_raw.try_multi_get_bytes(raw_keys)
+        });
         data_cache.set_store_seek(move |prefix, start, direction, limit| {
             snapshot_seek(prefix, start, direction, limit)
         });
         data_cache.set_store_token(snapshot.store_token());
+        data_cache.set_snapshot_generation(snapshot.store().state_generation());
         Self {
-            data_cache,
+            data_cache: Arc::new(data_cache),
             commit_profiler: None,
             store: None,
             snapshot: Some(snapshot),
@@ -191,12 +214,25 @@ impl StoreCache {
 
     /// Commits all changes, returning an error if read-only.
     pub fn try_commit(&mut self) -> DataCacheResult {
+        self.try_commit_inner(false)
+    }
+
+    /// Commits all changes when the owning transaction is being consumed,
+    /// releasing an exclusively-owned snapshot's MVCC read pin right before a
+    /// direct store commit so no redundant undo-log clone is allocated.
+    pub(crate) fn try_commit_releasing_read_pin(&mut self) -> DataCacheResult {
+        self.try_commit_inner(true)
+    }
+
+    fn try_commit_inner(&mut self, release_exclusive_pin: bool) -> DataCacheResult {
         if self.data_cache.is_read_only() {
             return Err(DataCacheError::ReadOnly);
         }
 
         if !self.data_cache.has_pending_changes() {
-            self.data_cache.commit();
+            if !release_exclusive_pin {
+                self.data_cache.commit();
+            }
             return Ok(());
         }
 
@@ -205,14 +241,54 @@ impl StoreCache {
             .as_ref()
             .map(|snapshot| snapshot.store())
             .or_else(|| self.store.clone());
-        if let Some(store_arc) = backing_store.as_ref()
-            && let Some(commit_result) = self.data_cache.with_tracked_entries(|entries| {
-                store_arc.commit_tracked_entries(entries, self.commit_profiler.as_deref())
-            })
-        {
-            commit_result.map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
-            self.data_cache.commit();
-            return Ok(());
+        if let Some(store_arc) = backing_store.as_ref() {
+            let consumed_owned = release_exclusive_pin && self.data_cache.is_exclusively_owned();
+            if consumed_owned
+                && store_arc.supports_direct_commit()
+                && let Some(snapshot) = self.snapshot.as_ref()
+            {
+                snapshot.release_read_pin();
+            }
+            if consumed_owned && store_arc.supports_owned_entry_commit() {
+                let (entries, raw_puts) = self.data_cache.drain_owned_entry_changes();
+                let result = store_arc.commit_owned_entry_changes(
+                    entries,
+                    raw_puts,
+                    self.commit_profiler.as_deref(),
+                );
+                return match result {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(e)) => Err(DataCacheError::CommitFailed(e.to_string())),
+                    None => Err(DataCacheError::CommitFailed(
+                        "owned entry commit unsupported by backend".to_string(),
+                    )),
+                };
+            }
+            if let Some(commit_result) = if store_arc.supports_owned_raw_commit() {
+                self.data_cache
+                    .with_tracked_and_owned_raw_entries(|entries, raw_puts| {
+                        store_arc.commit_tracked_and_owned_raw_entries(
+                            entries,
+                            raw_puts,
+                            self.commit_profiler.as_deref(),
+                        )
+                    })
+            } else {
+                self.data_cache
+                    .with_tracked_and_raw_entries(|entries, raw_puts| {
+                        store_arc.commit_tracked_and_raw_entries(
+                            entries,
+                            raw_puts,
+                            self.commit_profiler.as_deref(),
+                        )
+                    })
+            } {
+                commit_result.map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
+                if !release_exclusive_pin {
+                    self.data_cache.commit();
+                }
+                return Ok(());
+            }
         }
 
         let mut writer_snapshot = {
@@ -247,7 +323,9 @@ impl StoreCache {
             snapshot
                 .try_commit()
                 .map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
-            self.data_cache.commit();
+            if !release_exclusive_pin {
+                self.data_cache.commit();
+            }
         } else {
             let msg = "unable to obtain mutable snapshot for commit; changes not persisted";
             warn!(target: "neo", "{msg}");

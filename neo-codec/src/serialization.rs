@@ -6,6 +6,7 @@
 use crate::codec_error::{CodecError, CodecResult};
 use crate::compression::DEFAULT_MAX_DECOMPRESSED_SIZE;
 use crate::{BinaryWriter, MemoryReader, Serializable};
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 
 /// Serializes data to binary format (production implementation matching C# Neo exactly)
@@ -21,7 +22,11 @@ pub fn deserialize<T: for<'de> Deserialize<'de>>(data: &[u8]) -> CodecResult<T> 
         return Err(CodecError::deserialization("Cannot deserialize empty data"));
     }
 
-    bincode::deserialize(data)
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(data.len() as u64)
+        .deserialize(data)
         .map_err(|e| CodecError::deserialization(format!("Binary deserialization failed: {e}")))
 }
 
@@ -477,5 +482,12 @@ mod tests {
             data
         );
         assert!(decompress_data_with_limit(&compressed, data.len() - 1).is_err());
+    }
+
+    #[test]
+    fn bincode_deserialize_rejects_oversized_length_prefix_without_alloc_bomb() {
+        // 8-byte u64::MAX length prefix cannot decode cleanly under data.len() byte limit.
+        let crafted = [0xFFu8; 8];
+        assert!(deserialize::<Vec<u8>>(&crafted).is_err());
     }
 }

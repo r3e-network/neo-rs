@@ -68,6 +68,11 @@ pub(crate) fn init_store_with_config(
                 store_provider.name()
             ),
         })?;
+    let mut cache_config = cache_config;
+    if store.is_in_memory() && !cache_config.prefetch.enabled {
+        cache_config.enable_read_cache = false;
+        cache_config.enable_hot_key_cache = false;
+    }
     let store_cache = Arc::new(StoreCache::new_from_store_with_config(
         Arc::clone(&store),
         false,

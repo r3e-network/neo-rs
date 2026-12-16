@@ -84,6 +84,7 @@ pub struct HttpNode {
     client: reqwest::Client,
     url: Url,
     credentials: Option<UpstreamCredentials>,
+    timeout: Duration,
     max_response_bytes: usize,
     max_block_bytes: usize,
     next_id: AtomicU64,
@@ -120,6 +121,7 @@ impl HttpNode {
             client,
             url: config.parsed_url()?,
             credentials: config.credentials()?,
+            timeout,
             max_response_bytes,
             max_block_bytes,
             next_id: AtomicU64::new(1),
@@ -207,79 +209,94 @@ impl NodeRpc for HttpNode {
     }
 
     async fn block_evidence(&self, height: u32) -> Result<BlockEvidence> {
-        let encoded = self.call("getblock", json!([height, false])).await?;
-        let encoded = encoded
-            .as_str()
-            .context("getblock result is not a string")?;
-        if encoded.len() > self.max_block_bytes.saturating_mul(2) {
-            bail!("encoded block exceeds configured limit");
-        }
-        let raw_block =
-            Base64::try_decode(encoded).context("getblock result is not canonical Base64")?;
-        if raw_block.len() > self.max_block_bytes {
-            bail!("decoded block exceeds configured limit");
-        }
-
-        let hash = self.call("getblockhash", json!([height])).await?;
-        let block_hash = parse_hash(hash.as_str(), "block hash")?;
-
-        let mut reader = MemoryReader::new(&raw_block);
-        let block = <Block as Serializable>::deserialize(&mut reader)
-            .context("failed to decode upstream raw block")?;
-        if reader.position() != raw_block.len() {
-            bail!("upstream raw block has trailing bytes");
-        }
-        let decoded_hash = block
-            .computed_hash()
-            .context("failed to compute decoded block hash")?;
-        if decoded_hash != block_hash {
-            bail!("decoded block hash {decoded_hash} does not match getblockhash {block_hash}");
-        }
-
-        let root = self.call("getstateroot", json!([height])).await?;
-        if strict_u32(
-            root.get("index").context("state root index missing")?,
-            "state index",
-        )? != height
-        {
-            bail!("state root height does not match requested height");
-        }
-        let state_root = parse_hash(root.get("roothash").and_then(Value::as_str), "state root")?;
-
-        let log = self
-            .call("getapplicationlog", json!([block_hash.to_string()]))
-            .await?;
-        if let Some(log_hash) = log.get("blockhash")
-            && parse_hash(log_hash.as_str(), "application-log block hash")? != block_hash
-        {
-            bail!("application log belongs to another block");
-        }
-        let block_executions = parse_executions(&log, "application log executions missing")?;
-
-        let mut tx_executions = Vec::with_capacity(block.transactions.len());
-        for tx in &block.transactions {
-            let tx_hash = tx.hash();
-            let tx_log = self
-                .call("getapplicationlog", json!([tx_hash.to_string()]))
-                .await
-                .with_context(|| format!("failed to fetch application log for tx {tx_hash}"))?;
-            if let Some(log_txid) = tx_log.get("txid")
-                && parse_hash(log_txid.as_str(), "application-log txid")? != tx_hash
-            {
-                bail!("application log txid belongs to another transaction");
+        let total_budget = self.timeout.saturating_mul(6).max(Duration::from_secs(30));
+        tokio::time::timeout(total_budget, async {
+            let encoded = self.call("getblock", json!([height, false])).await?;
+            let encoded = encoded
+                .as_str()
+                .context("getblock result is not a string")?;
+            if encoded.len() > self.max_block_bytes.saturating_mul(2) {
+                bail!("encoded block exceeds configured limit");
             }
-            let context_msg = format!("application log executions missing for tx {tx_hash}");
-            tx_executions.extend(parse_executions(&tx_log, &context_msg)?);
-        }
+            let raw_block =
+                Base64::try_decode(encoded).context("getblock result is not canonical Base64")?;
+            if raw_block.len() > self.max_block_bytes {
+                bail!("decoded block exceeds configured limit");
+            }
 
-        let executions = assemble_block_executions(block_executions, tx_executions);
+            let hash = self.call("getblockhash", json!([height])).await?;
+            let block_hash = parse_hash(hash.as_str(), "block hash")?;
 
-        Ok(BlockEvidence {
-            raw_block,
-            block_hash,
-            state_root,
-            executions,
+            let mut reader = MemoryReader::new(&raw_block);
+            let block = <Block as Serializable>::deserialize(&mut reader)
+                .context("failed to decode upstream raw block")?;
+            if reader.position() != raw_block.len() {
+                bail!("upstream raw block has trailing bytes");
+            }
+            let decoded_hash = block
+                .computed_hash()
+                .context("failed to compute decoded block hash")?;
+            if decoded_hash != block_hash {
+                bail!("decoded block hash {decoded_hash} does not match getblockhash {block_hash}");
+            }
+
+            let root = self.call("getstateroot", json!([height])).await?;
+            if strict_u32(
+                root.get("index").context("state root index missing")?,
+                "state index",
+            )? != height
+            {
+                bail!("state root height does not match requested height");
+            }
+            let state_root =
+                parse_hash(root.get("roothash").and_then(Value::as_str), "state root")?;
+
+            let log = self
+                .call("getapplicationlog", json!([block_hash.to_string()]))
+                .await?;
+            if let Some(log_hash) = log.get("blockhash")
+                && parse_hash(log_hash.as_str(), "application-log block hash")? != block_hash
+            {
+                bail!("application log belongs to another block");
+            }
+            let block_executions = parse_executions(&log, "application log executions missing")?;
+
+            // Bound per-block transaction receipt fanout to 8 concurrent RPCs while preserving order.
+            let tx_hashes: Vec<UInt256> = block.transactions.iter().map(|tx| tx.hash()).collect();
+            let mut tx_results =
+                futures::stream::iter(tx_hashes.into_iter().map(|tx_hash| async move {
+                    let tx_log = self
+                        .call("getapplicationlog", json!([tx_hash.to_string()]))
+                        .await
+                        .with_context(|| {
+                            format!("failed to fetch application log for tx {tx_hash}")
+                        })?;
+                    if let Some(log_txid) = tx_log.get("txid")
+                        && parse_hash(log_txid.as_str(), "application-log txid")? != tx_hash
+                    {
+                        bail!("application log txid belongs to another transaction");
+                    }
+                    let context_msg =
+                        format!("application log executions missing for tx {tx_hash}");
+                    parse_executions(&tx_log, &context_msg)
+                }))
+                .buffered(8);
+            let mut tx_executions = Vec::with_capacity(block.transactions.len());
+            while let Some(res) = tx_results.next().await {
+                tx_executions.extend(res?);
+            }
+
+            let executions = assemble_block_executions(block_executions, tx_executions);
+
+            Ok(BlockEvidence {
+                raw_block,
+                block_hash,
+                state_root,
+                executions,
+            })
         })
+        .await
+        .with_context(|| format!("block evidence fetch timed out for height {height}"))?
     }
 }
 

@@ -33,8 +33,9 @@ pub(super) fn configure_live_reference_roots(system: &NeoSystem) -> Result<()> {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
         .context("NEO_REFERENCE_ROOTS_RPC requires the state service to be enabled")?;
     let fetch_endpoints = Arc::clone(&endpoints);
+    let worker = Arc::new(ReferenceRootBatchWorker::spawn(fetch_endpoints)?);
     let cache = Arc::new(LiveReferenceRootCache::new(Arc::new(
-        move |start, count| fetch_reference_root_batch(&fetch_endpoints, start, count),
+        move |start, count| worker.fetch_batch(start, count),
     )));
     state_store.set_reference_root_fetcher(Arc::new(move |height| cache.get(height).ok()));
     info!(
@@ -103,33 +104,80 @@ impl LiveReferenceRootCache {
     }
 }
 
-fn fetch_reference_root_batch(
-    endpoints: &Arc<Vec<String>>,
+struct ReferenceRootBatchWorker {
+    tx: std::sync::mpsc::SyncSender<(u32, u32, std::sync::mpsc::SyncSender<ReferenceRootBatch>)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ReferenceRootBatchWorker {
+    fn drop(&mut self) {
+        // Channel closure lets the worker thread exit and drop reqwest::blocking::Client
+        // safely off any Tokio async runtime thread.
+        let (dummy_tx, _) = std::sync::mpsc::sync_channel(0);
+        self.tx = dummy_tx;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl ReferenceRootBatchWorker {
+    fn spawn(endpoints: Arc<Vec<String>>) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(
+            u32,
+            u32,
+            std::sync::mpsc::SyncSender<ReferenceRootBatch>,
+        )>(8);
+        let handle = thread::Builder::new()
+            .name("state-root-rpc-worker".to_string())
+            .spawn(move || {
+                let client = build_reference_root_client();
+                while let Ok((start_height, count, reply)) = rx.recv() {
+                    let result = match &client {
+                        Ok(client) => fetch_reference_root_batch_with_client(
+                            client,
+                            &endpoints,
+                            start_height,
+                            count,
+                        ),
+                        Err(err) => Err(err.clone()),
+                    };
+                    let _ = reply.send(result);
+                }
+            })
+            .context("failed to spawn reference RPC worker thread")?;
+        Ok(Self {
+            tx,
+            handle: Some(handle),
+        })
+    }
+
+    fn fetch_batch(&self, start_height: u32, count: u32) -> ReferenceRootBatch {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send((start_height, count, reply_tx))
+            .map_err(|_| "reference RPC worker channel closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "reference RPC worker thread terminated unexpectedly".to_string())?
+    }
+}
+
+fn fetch_reference_root_batch_with_client(
+    client: &reqwest::blocking::Client,
+    endpoints: &[String],
     start_height: u32,
     count: u32,
 ) -> ReferenceRootBatch {
-    // Cap every prefetch at the remote StateService's published local root. Near the
-    // chain tip, asking for all 32 heights would otherwise include future blocks and
-    // fail the whole batch even though the requested root is already available.
-    // Construct and drop the blocking client off async runtime threads.
-    let endpoints = Arc::clone(endpoints);
-    thread::Builder::new()
-        .name(format!("state-root-rpc-batch-{start_height}"))
-        .spawn(move || {
-            let client = build_reference_root_client()?;
-            let mut errors = Vec::new();
-            for (attempt, backoff_ms) in REFERENCE_ROOT_RETRY_BACKOFF_MS
-                .iter()
-                .chain(std::iter::once(&0))
-                .enumerate()
-            {
-                for endpoint in endpoints.iter() {
-                    let result = fetch_available_reference_root_count(
-                        &client,
-                        endpoint,
-                        start_height,
-                        count,
-                    )
+    let mut errors = Vec::new();
+    for (attempt, backoff_ms) in REFERENCE_ROOT_RETRY_BACKOFF_MS
+        .iter()
+        .chain(std::iter::once(&0))
+        .enumerate()
+    {
+        for endpoint in endpoints {
+            let result =
+                fetch_available_reference_root_count(client, endpoint, start_height, count)
                     .and_then(|available_count| {
                         let request = Value::Array(
                             (start_height..start_height.saturating_add(available_count))
@@ -151,45 +199,53 @@ fn fetch_reference_root_batch(
                             .and_then(reqwest::blocking::Response::json::<Value>)
                             .map_err(|error| error.to_string())
                             .and_then(|payload| {
-                                parse_reference_root_batch(
-                                    payload,
-                                    start_height,
-                                    available_count,
-                                )
+                                parse_reference_root_batch(payload, start_height, available_count)
                             })
                     });
-                    match result {
-                        Ok(roots) => {
-                            for (height, root) in &roots {
-                                if let Ok(root) = root {
-                                    info!(
-                                        target: "neo::state_service",
-                                        height = *height,
-                                        root_hash = %root,
-                                        endpoint,
-                                        attempt = attempt + 1,
-                                        "reference state root fetched from live RPC"
-                                    );
-                                }
-                            }
-                            return Ok(roots);
-                        }
-                        Err(error) => {
-                            errors.push(format!("attempt {} {endpoint}: {error}", attempt + 1));
+            match result {
+                Ok(roots) => {
+                    for (height, root) in &roots {
+                        if let Ok(root) = root {
+                            info!(
+                                target: "neo::state_service",
+                                height = *height,
+                                root_hash = %root,
+                                endpoint,
+                                attempt = attempt + 1,
+                                "reference state root fetched from live RPC"
+                            );
                         }
                     }
+                    return Ok(roots);
                 }
-                if attempt + 1 < REFERENCE_ROOT_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(
-                        *backoff_ms,
-                    ));
+                Err(error) => {
+                    errors.push(format!("attempt {} {endpoint}: {error}", attempt + 1));
                 }
             }
-            Err(format!(
-                "all reference RPC endpoints failed for batch {start_height}..{} after {REFERENCE_ROOT_ATTEMPTS} attempts: {}",
-                start_height.saturating_add(count),
-                errors.join("; ")
-            ))
+        }
+        if attempt + 1 < REFERENCE_ROOT_ATTEMPTS {
+            thread::sleep(Duration::from_millis(*backoff_ms));
+        }
+    }
+    Err(format!(
+        "all reference RPC endpoints failed for batch {start_height}..{} after {REFERENCE_ROOT_ATTEMPTS} attempts: {}",
+        start_height.saturating_add(count),
+        errors.join("; ")
+    ))
+}
+
+#[cfg(test)]
+fn fetch_reference_root_batch(
+    endpoints: &Arc<Vec<String>>,
+    start_height: u32,
+    count: u32,
+) -> ReferenceRootBatch {
+    let endpoints = Arc::clone(endpoints);
+    thread::Builder::new()
+        .name(format!("state-root-rpc-batch-{start_height}"))
+        .spawn(move || {
+            let client = build_reference_root_client()?;
+            fetch_reference_root_batch_with_client(&client, &endpoints, start_height, count)
         })
         .map_err(|error| format!("failed to spawn reference RPC batch thread: {error}"))?
         .join()

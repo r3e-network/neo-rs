@@ -55,15 +55,8 @@ pub trait BloomFilterKey {
 }
 
 impl BloomFilterKey for StorageKey {
+    #[inline]
     fn hash_for_bloom(&self) -> u64 {
-        // Combine id and key bytes for hashing
-        let id_bytes = self.id().to_le_bytes();
-        let key_bytes = self.key();
-
-        // Use xxh3 with a seed for consistent hashing
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        hasher.update(&id_bytes);
-        hasher.update(key_bytes);
-        hasher.digest()
+        self.with_serialized_bytes(xxhash_rust::xxh3::xxh3_64)
     }
 }

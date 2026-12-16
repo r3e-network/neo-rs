@@ -19,8 +19,8 @@ use crate::new_transaction_event_args::NewTransactionEventArgs;
 use crate::pool_item::{PoolItem, PriorityKey};
 use crate::transaction_removed_event_args::TransactionRemovedEventArgs;
 use neo_ledger::validation::{
-    TransactionVerificationContext, verify_transaction_state_dependent_preverified_refs,
-    verify_transaction_state_dependent_refs, verify_transaction_state_independent,
+    SnapshotValidationCache, TransactionVerificationContext,
+    verify_transaction_state_dependent_preverified_refs, verify_transaction_state_independent,
 };
 use neo_native_contracts::{LedgerContract, PolicyContract};
 use neo_native_contracts::{NativeContract as _, Notary};
@@ -30,6 +30,7 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::payloads::{Signer, Transaction, conflicts::Conflicts};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::PersistenceDataCache;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -166,11 +167,14 @@ impl MemoryPool {
             admission_verdict: None,
             _max_milliseconds_to_reverify_tx: time_per_block_ms / 3.0,
             _max_milliseconds_to_reverify_tx_per_idle: time_per_block_ms / 15.0,
-            verified: PoolIndex::with_capacity(capacity),
-            unverified: PoolIndex::with_capacity(capacity / 4),
-            conflicts: HashMap::with_capacity(capacity / 2),
-            unverified_conflicts: HashMap::with_capacity(capacity / 8),
-            sender_counts: HashMap::with_capacity(capacity / 2),
+            // Cap initial HashMap preallocation so empty/small mempools do not
+            // fault tens of megabytes at node startup while keeping `self.capacity`
+            // as the logical upper bound.
+            verified: PoolIndex::with_capacity(capacity.min(256)),
+            unverified: PoolIndex::with_capacity((capacity / 4).min(64)),
+            conflicts: HashMap::with_capacity((capacity / 2).min(128)),
+            unverified_conflicts: HashMap::with_capacity((capacity / 8).min(64)),
+            sender_counts: HashMap::with_capacity((capacity / 2).min(128)),
             verification_context: TransactionVerificationContext::new(),
             quarantine: HashMap::new(),
             quarantine_history: HashMap::new(),
@@ -234,63 +238,82 @@ impl MemoryPool {
             .max(1)
     }
 
-    fn check_conflicts(&self, tx: &Transaction) -> Result<Vec<PoolItem>, VerifyResult> {
+    fn check_conflicts(&self, tx: &Transaction) -> Result<(Vec<PoolItem>, usize), VerifyResult> {
+        const MAX_CONFLICTS_PER_TARGET: usize = 256;
         let mut to_remove = Vec::new();
         let mut total_conflict_fee = 0i64;
+        let mut common_signer_removals = 0usize;
         if tx.sender().is_none() {
-            return Ok(to_remove);
+            return Ok((to_remove, 0));
         }
 
         let mut seen_hashes: Option<HashSet<UInt256>> = None;
-        let mut push_unique = |item: &PoolItem| {
-            let item_hash = item.transaction.hash();
+        let mut push_unique = |item: &PoolItem, has_common: bool| {
+            let item_hash = item.priority.hash;
             if let Some(seen) = seen_hashes.as_mut() {
                 if seen.insert(item_hash) {
+                    if has_common {
+                        common_signer_removals += 1;
+                    }
                     to_remove.push(item.clone());
                 }
                 return;
             }
             if !to_remove
                 .iter()
-                .any(|existing: &PoolItem| existing.transaction.hash() == item_hash)
+                .any(|existing: &PoolItem| existing.priority.hash == item_hash)
             {
+                if has_common {
+                    common_signer_removals += 1;
+                }
                 to_remove.push(item.clone());
                 if to_remove.len() >= 4 {
                     seen_hashes = Some(
                         to_remove
                             .iter()
-                            .map(|existing| existing.transaction.hash())
+                            .map(|existing| existing.priority.hash)
                             .collect(),
                     );
                 }
             }
         };
 
-        if let Some(conflicting_hashes) = self.conflicts.get(&tx.hash()) {
+        if let Ok(tx_hash) = tx.try_hash()
+            && let Some(conflicting_hashes) = self.conflicts.get(&tx_hash)
+        {
             for hash in conflicting_hashes {
                 if let Some(conflict_item) = self.verified.get(hash) {
                     // C# v3.11.2 `CheckConflicts` step 1 matches any common
                     // signer (`HasCommonSigner(tx.Signers, unsortedTx.Tx.Signers)`)
                     // instead of the resolved payer of `tx`.
-                    if has_common_signer(tx.signers(), conflict_item.transaction.signers()) {
+                    let has_common =
+                        has_common_signer(tx.signers(), conflict_item.transaction.signers());
+                    if has_common {
                         total_conflict_fee = total_conflict_fee
                             .saturating_add(conflict_item.transaction.network_fee());
                     }
-                    push_unique(conflict_item);
+                    push_unique(conflict_item, has_common);
                 }
             }
         }
 
         for attr in tx.attributes() {
-            if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr
-                && let Some(conflict_item) = self.verified.get(hash)
-            {
-                if !has_common_signer(tx.signers(), conflict_item.transaction.signers()) {
+            if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
+                if self
+                    .conflicts
+                    .get(hash)
+                    .is_some_and(|set| set.len() >= MAX_CONFLICTS_PER_TARGET)
+                {
                     return Err(VerifyResult::HasConflicts);
                 }
-                total_conflict_fee =
-                    total_conflict_fee.saturating_add(conflict_item.transaction.network_fee());
-                push_unique(conflict_item);
+                if let Some(conflict_item) = self.verified.get(hash) {
+                    if !has_common_signer(tx.signers(), conflict_item.transaction.signers()) {
+                        return Err(VerifyResult::HasConflicts);
+                    }
+                    total_conflict_fee =
+                        total_conflict_fee.saturating_add(conflict_item.transaction.network_fee());
+                    push_unique(conflict_item, true);
+                }
             }
         }
 
@@ -298,7 +321,7 @@ impl MemoryPool {
             return Err(VerifyResult::HasConflicts);
         }
 
-        Ok(to_remove)
+        Ok((to_remove, common_signer_removals))
     }
 
     fn register_conflicts(&mut self, tx_hash: UInt256, tx: &Transaction) {
@@ -439,14 +462,7 @@ impl MemoryPool {
             return VerifyResult::AlreadyInPool;
         }
 
-        if !preverified {
-            let state_independent_result = verify_transaction_state_independent(&tx, settings);
-            if state_independent_result != VerifyResult::Succeed {
-                return state_independent_result;
-            }
-        }
-
-        let conflicts_to_remove = match self.check_conflicts(&tx) {
+        let (conflicts_to_remove, _common_signer_removals) = match self.check_conflicts(&tx) {
             Ok(list) => list,
             Err(result) => return result,
         };
@@ -466,8 +482,15 @@ impl MemoryPool {
             }
         }
 
-        // Fee-per-byte eviction gate BEFORE state-dependent NeoVM/storage work:
-        // when the pool is full (even after conflict replacement) and this tx
+        if !preverified {
+            let state_independent_result = verify_transaction_state_independent(&tx, settings);
+            if state_independent_result != VerifyResult::Succeed {
+                return state_independent_result;
+            }
+        }
+
+        // Fee-per-byte eviction gate BEFORE expensive witness/state-dependent work:
+        // when the pool is full (after conflict replacements) and this tx
         // cannot beat the lowest-priority item, reject immediately.
         if self.count().saturating_sub(conflicts_to_remove.len()) >= self.capacity
             && !self.can_transaction_fit_in_pool(&tx)

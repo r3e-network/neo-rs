@@ -26,121 +26,122 @@ pub(crate) fn encode_retained_value_to_slice(
     buf: &mut [u8],
     mut pos: usize,
 ) -> Result<usize, String> {
-    match value {
-        StackValue::Integer(value) => {
-            ensure_retained_capacity(buf, pos, 9)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_INTEGER;
-            pos += 1;
-            buf[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
-            Ok(pos + 8)
-        }
-        StackValue::BigInteger(bytes) => {
-            pos = encode_retained_tag_and_len(
-                STACK_VALUE_CODEC_TAG_BIG_INTEGER,
-                bytes.len(),
-                buf,
-                pos,
-            )?;
-            ensure_retained_capacity(buf, pos, bytes.len())?;
-            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
-            Ok(pos + bytes.len())
-        }
-        StackValue::ByteString(bytes) => {
-            pos = encode_retained_tag_and_len(
-                STACK_VALUE_CODEC_TAG_BYTESTRING,
-                bytes.len(),
-                buf,
-                pos,
-            )?;
-            ensure_retained_capacity(buf, pos, bytes.len())?;
-            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
-            Ok(pos + bytes.len())
-        }
-        StackValue::Boolean(value) => {
-            ensure_retained_capacity(buf, pos, 2)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_BOOLEAN;
-            buf[pos + 1] = u8::from(*value);
-            Ok(pos + 2)
-        }
-        StackValue::Pointer(value) => {
-            ensure_retained_capacity(buf, pos, 9)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_POINTER;
-            pos += 1;
-            buf[pos..pos + 8].copy_from_slice(&(*value as u64).to_le_bytes());
-            Ok(pos + 8)
-        }
-        StackValue::Array(id, items) => {
-            pos = encode_retained_tag_id_len(
-                STACK_VALUE_CODEC_TAG_ARRAY,
-                *id,
-                items.len(),
-                buf,
-                pos,
-            )?;
-            for item in items {
-                pos = encode_retained_value_to_slice(item, buf, pos)?;
+    let mut work: Vec<&StackValue> = vec![value];
+    while let Some(current) = work.pop() {
+        match current {
+            StackValue::Integer(value) => {
+                ensure_retained_capacity(buf, pos, 9)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_INTEGER;
+                pos += 1;
+                buf[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+                pos += 8;
             }
-            Ok(pos)
-        }
-        StackValue::Struct(id, items) => {
-            pos = encode_retained_tag_id_len(
-                STACK_VALUE_CODEC_TAG_STRUCT,
-                *id,
-                items.len(),
-                buf,
-                pos,
-            )?;
-            for item in items {
-                pos = encode_retained_value_to_slice(item, buf, pos)?;
+            StackValue::BigInteger(bytes) => {
+                pos = encode_retained_tag_and_len(
+                    STACK_VALUE_CODEC_TAG_BIG_INTEGER,
+                    bytes.len(),
+                    buf,
+                    pos,
+                )?;
+                ensure_retained_capacity(buf, pos, bytes.len())?;
+                buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+                pos += bytes.len();
             }
-            Ok(pos)
-        }
-        StackValue::Map(id, entries) => {
-            pos = encode_retained_tag_id_len(
-                STACK_VALUE_CODEC_TAG_MAP,
-                *id,
-                entries.len(),
-                buf,
-                pos,
-            )?;
-            for (key, value) in entries {
-                pos = encode_retained_value_to_slice(key, buf, pos)?;
-                pos = encode_retained_value_to_slice(value, buf, pos)?;
+            StackValue::ByteString(bytes) => {
+                pos = encode_retained_tag_and_len(
+                    STACK_VALUE_CODEC_TAG_BYTESTRING,
+                    bytes.len(),
+                    buf,
+                    pos,
+                )?;
+                ensure_retained_capacity(buf, pos, bytes.len())?;
+                buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+                pos += bytes.len();
             }
-            Ok(pos)
-        }
-        StackValue::Buffer(id, bytes) => {
-            pos = encode_retained_tag_id_len(
-                STACK_VALUE_CODEC_TAG_BUFFER,
-                *id,
-                bytes.len(),
-                buf,
-                pos,
-            )?;
-            ensure_retained_capacity(buf, pos, bytes.len())?;
-            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
-            Ok(pos + bytes.len())
-        }
-        StackValue::Interop(handle) => {
-            ensure_retained_capacity(buf, pos, 9)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_INTEROP;
-            pos += 1;
-            buf[pos..pos + 8].copy_from_slice(&handle.to_le_bytes());
-            Ok(pos + 8)
-        }
-        StackValue::Iterator(handle) => {
-            ensure_retained_capacity(buf, pos, 9)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_ITERATOR;
-            pos += 1;
-            buf[pos..pos + 8].copy_from_slice(&handle.to_le_bytes());
-            Ok(pos + 8)
-        }
-        StackValue::Null => {
-            ensure_retained_capacity(buf, pos, 1)?;
-            buf[pos] = STACK_VALUE_CODEC_TAG_NULL;
-            Ok(pos + 1)
+            StackValue::Boolean(value) => {
+                ensure_retained_capacity(buf, pos, 2)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_BOOLEAN;
+                buf[pos + 1] = u8::from(*value);
+                pos += 2;
+            }
+            StackValue::Pointer(value) => {
+                ensure_retained_capacity(buf, pos, 9)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_POINTER;
+                pos += 1;
+                buf[pos..pos + 8].copy_from_slice(&(*value as u64).to_le_bytes());
+                pos += 8;
+            }
+            StackValue::Array(id, items) => {
+                pos = encode_retained_tag_id_len(
+                    STACK_VALUE_CODEC_TAG_ARRAY,
+                    *id,
+                    items.len(),
+                    buf,
+                    pos,
+                )?;
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Struct(id, items) => {
+                pos = encode_retained_tag_id_len(
+                    STACK_VALUE_CODEC_TAG_STRUCT,
+                    *id,
+                    items.len(),
+                    buf,
+                    pos,
+                )?;
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Map(id, entries) => {
+                pos = encode_retained_tag_id_len(
+                    STACK_VALUE_CODEC_TAG_MAP,
+                    *id,
+                    entries.len(),
+                    buf,
+                    pos,
+                )?;
+                for (key, value) in entries.iter().rev() {
+                    work.push(value);
+                    work.push(key);
+                }
+            }
+            StackValue::Buffer(id, bytes) => {
+                pos = encode_retained_tag_id_len(
+                    STACK_VALUE_CODEC_TAG_BUFFER,
+                    *id,
+                    bytes.len(),
+                    buf,
+                    pos,
+                )?;
+                ensure_retained_capacity(buf, pos, bytes.len())?;
+                buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+                pos += bytes.len();
+            }
+            StackValue::Interop(handle) => {
+                ensure_retained_capacity(buf, pos, 9)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_INTEROP;
+                pos += 1;
+                buf[pos..pos + 8].copy_from_slice(&handle.to_le_bytes());
+                pos += 8;
+            }
+            StackValue::Iterator(handle) => {
+                ensure_retained_capacity(buf, pos, 9)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_ITERATOR;
+                pos += 1;
+                buf[pos..pos + 8].copy_from_slice(&handle.to_le_bytes());
+                pos += 8;
+            }
+            StackValue::Null => {
+                ensure_retained_capacity(buf, pos, 1)?;
+                buf[pos] = STACK_VALUE_CODEC_TAG_NULL;
+                pos += 1;
+            }
         }
     }
+    Ok(pos)
 }
 
 fn encode_retained_tag_and_len(
@@ -230,92 +231,183 @@ pub(crate) fn decode_retained_prefix_into(
 fn decode_retained_value(
     bytes: &[u8],
     pos: &mut usize,
-    depth: usize,
+    initial_depth: usize,
 ) -> Result<StackValue, String> {
-    if depth > MAX_RETAINED_DECODE_DEPTH {
-        return Err("decode depth exceeds maximum".to_string());
-    }
-    if *pos >= bytes.len() {
-        return Err("truncated retained prefix tag".to_string());
+    enum Frame {
+        Array {
+            id: u64,
+            remaining: usize,
+            items: Vec<StackValue>,
+        },
+        Struct {
+            id: u64,
+            remaining: usize,
+            items: Vec<StackValue>,
+        },
+        Map {
+            id: u64,
+            remaining: usize,
+            entries: Vec<(StackValue, StackValue)>,
+            pending_key: Option<StackValue>,
+        },
     }
 
-    let tag = bytes[*pos];
-    *pos += 1;
-    match tag {
-        STACK_VALUE_CODEC_TAG_INTEGER => {
-            let value = decode_retained_i64(bytes, pos)?;
-            Ok(StackValue::Integer(value))
+    let mut frames: Vec<Frame> = Vec::new();
+
+    loop {
+        if initial_depth.saturating_add(frames.len()) > MAX_RETAINED_DECODE_DEPTH {
+            return Err("decode depth exceeds maximum".to_string());
         }
-        STACK_VALUE_CODEC_TAG_BIG_INTEGER => {
-            let data = decode_retained_bytes(bytes, pos)?;
-            Ok(StackValue::BigInteger(data))
+        if *pos >= bytes.len() {
+            return Err("truncated retained prefix tag".to_string());
         }
-        STACK_VALUE_CODEC_TAG_BYTESTRING => {
-            let data = decode_retained_bytes(bytes, pos)?;
-            Ok(StackValue::ByteString(data))
-        }
-        STACK_VALUE_CODEC_TAG_BOOLEAN => {
-            let value = decode_retained_u8(bytes, pos)?;
-            Ok(StackValue::Boolean(value != 0))
-        }
-        STACK_VALUE_CODEC_TAG_POINTER => {
-            let value = decode_retained_u64(bytes, pos)?;
-            let pointer = usize::try_from(value).map_err(|_| "pointer out of range".to_string())?;
-            Ok(StackValue::Pointer(pointer))
-        }
-        STACK_VALUE_CODEC_TAG_ARRAY => {
-            let id = decode_retained_u64(bytes, pos)?;
-            let len = decode_retained_u32(bytes, pos)? as usize;
-            if len > MAX_RETAINED_COLLECTION_LEN {
-                return Err("collection length exceeds maximum".to_string());
+
+        let tag = bytes[*pos];
+        *pos += 1;
+        let leaf = match tag {
+            STACK_VALUE_CODEC_TAG_INTEGER => StackValue::Integer(decode_retained_i64(bytes, pos)?),
+            STACK_VALUE_CODEC_TAG_BIG_INTEGER => {
+                StackValue::BigInteger(decode_retained_bytes(bytes, pos)?)
             }
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                items.push(decode_retained_value(bytes, pos, depth + 1)?);
+            STACK_VALUE_CODEC_TAG_BYTESTRING => {
+                StackValue::ByteString(decode_retained_bytes(bytes, pos)?)
             }
-            Ok(StackValue::Array(id, items))
-        }
-        STACK_VALUE_CODEC_TAG_STRUCT => {
-            let id = decode_retained_u64(bytes, pos)?;
-            let len = decode_retained_u32(bytes, pos)? as usize;
-            if len > MAX_RETAINED_COLLECTION_LEN {
-                return Err("collection length exceeds maximum".to_string());
+            STACK_VALUE_CODEC_TAG_BOOLEAN => {
+                StackValue::Boolean(decode_retained_u8(bytes, pos)? != 0)
             }
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                items.push(decode_retained_value(bytes, pos, depth + 1)?);
+            STACK_VALUE_CODEC_TAG_POINTER => {
+                let value = decode_retained_u64(bytes, pos)?;
+                let pointer =
+                    usize::try_from(value).map_err(|_| "pointer out of range".to_string())?;
+                StackValue::Pointer(pointer)
             }
-            Ok(StackValue::Struct(id, items))
-        }
-        STACK_VALUE_CODEC_TAG_MAP => {
-            let id = decode_retained_u64(bytes, pos)?;
-            let len = decode_retained_u32(bytes, pos)? as usize;
-            if len > MAX_RETAINED_COLLECTION_LEN {
-                return Err("collection length exceeds maximum".to_string());
+            STACK_VALUE_CODEC_TAG_ARRAY => {
+                let id = decode_retained_u64(bytes, pos)?;
+                let len = decode_retained_u32(bytes, pos)? as usize;
+                if len > MAX_RETAINED_COLLECTION_LEN {
+                    return Err("collection length exceeds maximum".to_string());
+                }
+                if len > 0 {
+                    frames.push(Frame::Array {
+                        id,
+                        remaining: len,
+                        items: Vec::with_capacity(len),
+                    });
+                    continue;
+                }
+                StackValue::Array(id, Vec::new())
             }
-            let mut entries = Vec::with_capacity(len);
-            for _ in 0..len {
-                let key = decode_retained_value(bytes, pos, depth + 1)?;
-                let value = decode_retained_value(bytes, pos, depth + 1)?;
-                entries.push((key, value));
+            STACK_VALUE_CODEC_TAG_STRUCT => {
+                let id = decode_retained_u64(bytes, pos)?;
+                let len = decode_retained_u32(bytes, pos)? as usize;
+                if len > MAX_RETAINED_COLLECTION_LEN {
+                    return Err("collection length exceeds maximum".to_string());
+                }
+                if len > 0 {
+                    frames.push(Frame::Struct {
+                        id,
+                        remaining: len,
+                        items: Vec::with_capacity(len),
+                    });
+                    continue;
+                }
+                StackValue::Struct(id, Vec::new())
             }
-            Ok(StackValue::Map(id, entries))
+            STACK_VALUE_CODEC_TAG_MAP => {
+                let id = decode_retained_u64(bytes, pos)?;
+                let len = decode_retained_u32(bytes, pos)? as usize;
+                if len > MAX_RETAINED_COLLECTION_LEN {
+                    return Err("collection length exceeds maximum".to_string());
+                }
+                if len > 0 {
+                    frames.push(Frame::Map {
+                        id,
+                        remaining: len,
+                        entries: Vec::with_capacity(len),
+                        pending_key: None,
+                    });
+                    continue;
+                }
+                StackValue::Map(id, Vec::new())
+            }
+            STACK_VALUE_CODEC_TAG_BUFFER => {
+                let id = decode_retained_u64(bytes, pos)?;
+                let data = decode_retained_bytes(bytes, pos)?;
+                StackValue::Buffer(id, data)
+            }
+            STACK_VALUE_CODEC_TAG_INTEROP => StackValue::Interop(decode_retained_u64(bytes, pos)?),
+            STACK_VALUE_CODEC_TAG_ITERATOR => {
+                StackValue::Iterator(decode_retained_u64(bytes, pos)?)
+            }
+            STACK_VALUE_CODEC_TAG_NULL => StackValue::Null,
+            _ => return Err(format!("invalid retained prefix tag 0x{tag:02x}")),
+        };
+
+        let mut completed = Some(leaf);
+        while let Some(frame) = frames.last_mut() {
+            let value = completed.take().expect("completed child value");
+            match frame {
+                Frame::Array {
+                    id,
+                    remaining,
+                    items,
+                } => {
+                    items.push(value);
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        let id = *id;
+                        let items = core::mem::take(items);
+                        frames.pop();
+                        completed = Some(StackValue::Array(id, items));
+                        continue;
+                    }
+                    break;
+                }
+                Frame::Struct {
+                    id,
+                    remaining,
+                    items,
+                } => {
+                    items.push(value);
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        let id = *id;
+                        let items = core::mem::take(items);
+                        frames.pop();
+                        completed = Some(StackValue::Struct(id, items));
+                        continue;
+                    }
+                    break;
+                }
+                Frame::Map {
+                    id,
+                    remaining,
+                    entries,
+                    pending_key,
+                } => match pending_key.take() {
+                    None => {
+                        *pending_key = Some(value);
+                        break;
+                    }
+                    Some(key) => {
+                        entries.push((key, value));
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            let id = *id;
+                            let entries = core::mem::take(entries);
+                            frames.pop();
+                            completed = Some(StackValue::Map(id, entries));
+                            continue;
+                        }
+                        break;
+                    }
+                },
+            }
         }
-        STACK_VALUE_CODEC_TAG_BUFFER => {
-            let id = decode_retained_u64(bytes, pos)?;
-            let data = decode_retained_bytes(bytes, pos)?;
-            Ok(StackValue::Buffer(id, data))
+
+        if let Some(root) = completed {
+            return Ok(root);
         }
-        STACK_VALUE_CODEC_TAG_INTEROP => {
-            let handle = decode_retained_u64(bytes, pos)?;
-            Ok(StackValue::Interop(handle))
-        }
-        STACK_VALUE_CODEC_TAG_ITERATOR => {
-            let handle = decode_retained_u64(bytes, pos)?;
-            Ok(StackValue::Iterator(handle))
-        }
-        STACK_VALUE_CODEC_TAG_NULL => Ok(StackValue::Null),
-        _ => Err(format!("invalid retained prefix tag 0x{tag:02x}")),
     }
 }
 

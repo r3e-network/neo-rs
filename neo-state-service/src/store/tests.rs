@@ -178,10 +178,10 @@ fn rollback_discards_staged_local_root_marker() {
     let root = StateRoot::new_current(HEIGHT, UInt256::from([8u8; 32]));
     let snapshot = PersistenceDataCache::new(false);
     assert!(state_store.stage_local_root(&root, &snapshot));
-    assert!(state_store.staged_local_roots.lock().contains_key(&HEIGHT));
+    assert!(state_store.write_lock.lock().contains_key(&HEIGHT));
 
     state_store.discard_staged_local_root(HEIGHT);
-    assert!(state_store.staged_local_roots.lock().is_empty());
+    assert!(state_store.write_lock.lock().is_empty());
     assert!(!state_store.on_local_root_committed(&root));
     assert_eq!(state_store.local_root_index(), 0);
 }

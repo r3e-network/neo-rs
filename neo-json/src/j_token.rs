@@ -257,3 +257,65 @@ impl JToken {
         Ok(number as i32)
     }
 }
+
+pub(crate) fn drop_jtoken_children_iteratively(children: impl IntoIterator<Item = Option<JToken>>) {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static DROP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static DROP_QUEUE: RefCell<Vec<JToken>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let was_active = DROP_ACTIVE.with(|flag| flag.replace(true));
+    DROP_QUEUE.with(|q| {
+        let mut queue = q.borrow_mut();
+        for item in children.into_iter().flatten() {
+            if matches!(item, JToken::Array(_) | JToken::Object(_)) {
+                queue.push(item);
+            }
+        }
+    });
+    if was_active {
+        return;
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            DROP_ACTIVE.with(|flag| flag.set(false));
+        }
+    }
+    let _guard = ResetGuard;
+
+    loop {
+        let next = DROP_QUEUE.with(|q| q.borrow_mut().pop());
+        let Some(mut token) = next else {
+            break;
+        };
+        match &mut token {
+            JToken::Array(arr) => {
+                let kids = arr.take_items_for_drop();
+                DROP_QUEUE.with(|q| {
+                    let mut queue = q.borrow_mut();
+                    for item in kids.into_iter().flatten() {
+                        if matches!(item, JToken::Array(_) | JToken::Object(_)) {
+                            queue.push(item);
+                        }
+                    }
+                });
+            }
+            JToken::Object(obj) => {
+                let kids = obj.take_values_for_drop();
+                DROP_QUEUE.with(|q| {
+                    let mut queue = q.borrow_mut();
+                    for item in kids.into_iter().flatten() {
+                        if matches!(item, JToken::Array(_) | JToken::Object(_)) {
+                            queue.push(item);
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}

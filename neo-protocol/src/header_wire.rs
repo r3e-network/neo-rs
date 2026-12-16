@@ -19,16 +19,30 @@ pub(crate) struct UnsignedHeader {
 impl UnsignedHeader {
     pub(crate) const WIRE_SIZE: usize =
         4 + UInt256::LENGTH + UInt256::LENGTH + 8 + 8 + 4 + 1 + UInt160::LENGTH;
+
+    /// Encodes the fixed-width unsigned block header into a stack array without heap allocation.
+    #[inline]
+    pub(crate) fn to_bytes(&self) -> [u8; Self::WIRE_SIZE] {
+        let mut buf = [0u8; Self::WIRE_SIZE];
+        buf[0..4].copy_from_slice(&self.version.to_le_bytes());
+        buf[4..36].copy_from_slice(&self.previous_hash.to_array());
+        buf[36..68].copy_from_slice(&self.merkle_root.to_array());
+        buf[68..76].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[76..84].copy_from_slice(&self.nonce.to_le_bytes());
+        buf[84..88].copy_from_slice(&self.index.to_le_bytes());
+        buf[88] = self.primary_index;
+        buf[89..109].copy_from_slice(&self.next_consensus.to_array());
+        buf
+    }
+
+    /// Computes the single-SHA256 header hash directly from the stack-encoded unsigned layout.
+    #[inline]
+    pub(crate) fn hash(&self) -> UInt256 {
+        UInt256::from(neo_cryptography::Crypto::sha256(&self.to_bytes()))
+    }
+
     pub(crate) fn write(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_u32(self.version)?;
-        writer.write_serializable(&self.previous_hash)?;
-        writer.write_serializable(&self.merkle_root)?;
-        writer.write_u64(self.timestamp)?;
-        writer.write_u64(self.nonce)?;
-        writer.write_u32(self.index)?;
-        writer.write_u8(self.primary_index)?;
-        writer.write_serializable(&self.next_consensus)?;
-        Ok(())
+        writer.write_bytes(&self.to_bytes())
     }
     pub(crate) fn read(reader: &mut MemoryReader) -> IoResult<Self> {
         Ok(Self {

@@ -274,18 +274,13 @@ impl JPathToken {
         let mut results: Vec<Option<&'a JToken>> = Vec::new();
         while !objects.is_empty() {
             for item in objects.iter().flatten() {
-                if let JToken::Object(obj) = item {
-                    for (key, value) in obj.iter() {
-                        if key == target {
-                            results.push(value.as_ref());
-                        }
-                    }
+                if let JToken::Object(obj) = item
+                    && let Some(value) = obj.properties().get(target)
+                {
+                    Self::push_bounded_jpath_object(&mut results, value.as_ref())?;
                 }
             }
             Self::descent_all(objects, max_depth)?;
-            if results.len() > MAX_JPATH_OBJECTS {
-                return Err(JsonError::LimitExceeded("maxObjects".to_string()));
-            }
         }
         *objects = results;
         Ok(())
@@ -373,6 +368,17 @@ impl JPathToken {
         Ok(())
     }
 
+    fn push_bounded_jpath_object<'a>(
+        out: &mut Vec<Option<&'a JToken>>,
+        value: Option<&'a JToken>,
+    ) -> Result<(), JsonError> {
+        if out.len() >= MAX_JPATH_OBJECTS {
+            return Err(JsonError::LimitExceeded("maxObjects".to_string()));
+        }
+        out.push(value);
+        Ok(())
+    }
+
     fn finish_descent<'a>(
         objects: &mut Vec<Option<&'a JToken>>,
         next: Vec<Option<&'a JToken>>,
@@ -394,12 +400,12 @@ impl JPathToken {
             match item {
                 JToken::Array(arr) => {
                     for child in arr.children() {
-                        next.push(child.as_ref());
+                        Self::push_bounded_jpath_object(&mut next, child.as_ref())?;
                     }
                 }
                 JToken::Object(obj) => {
                     for (_, value) in obj.iter() {
-                        next.push(value.as_ref());
+                        Self::push_bounded_jpath_object(&mut next, value.as_ref())?;
                     }
                 }
                 _ => {}
@@ -419,7 +425,7 @@ impl JPathToken {
             if let JToken::Object(obj) = item {
                 for name in names {
                     if let Some(value) = obj.properties().get(name.as_str()) {
-                        next.push(value.as_ref());
+                        Self::push_bounded_jpath_object(&mut next, value.as_ref())?;
                     }
                 }
             }
@@ -444,7 +450,10 @@ impl JPathToken {
                         i64::from(idx) + count
                     };
                     if resolved >= 0 && resolved < count {
-                        next.push(arr.children()[resolved as usize].as_ref());
+                        Self::push_bounded_jpath_object(
+                            &mut next,
+                            arr.children()[resolved as usize].as_ref(),
+                        )?;
                     }
                 }
             }
@@ -478,7 +487,7 @@ impl JPathToken {
                 };
                 let take = (i_end - i_start).max(0) as usize;
                 for child in arr.children().iter().skip(i_start as usize).take(take) {
-                    next.push(child.as_ref());
+                    Self::push_bounded_jpath_object(&mut next, child.as_ref())?;
                 }
             }
         }

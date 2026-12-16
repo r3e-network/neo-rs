@@ -19,9 +19,12 @@
 //! the serial loop here (instead of inside the pipeline body) means the strategy and the
 //! fallback share one implementation of the canonical semantics.
 
-use super::engine_port::{EngineFactory, NativeCacheHandle, SeededNativeContracts};
+use super::engine_port::{
+    ApplicationEnginePort, EngineFactory, NativeCacheHandle, SeededNativeContracts,
+};
 use super::error::{LedgerError, LedgerResult};
 use super::evidence::{FaultCategory, FaultObservation, FaultObservationBuffer};
+use super::profile::StageTimer;
 use super::profile::{PersistenceProfiler, PersistenceStage};
 use super::receipt::ExecutionReceipt;
 use neo_primitives::{UInt256, Verifiable};
@@ -30,8 +33,6 @@ use neo_smart_contract::application_engine::LedgerTransactionStates;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::VmState;
 use std::sync::Arc;
-
-use super::profile::StageTimer;
 
 /// Immutable inputs of step 10.
 ///
@@ -108,6 +109,45 @@ pub trait TransactionLoopStrategy: Send + Sync {
         context: &TransactionLoopContext<'_>,
         transaction_states: LedgerTransactionStates,
     ) -> LedgerResult<TransactionLoopOutcome>;
+
+    /// Notifies the strategy when an empty block reuses the `OnPersist` engine for
+    /// `PostPersist` and skips step 10.
+    fn on_empty_block_skipped(&self) {}
+}
+
+/// Borrowed view over one transaction of an immutable persisted block.
+///
+/// The serial loop hands the engine an `Arc<dyn Verifiable>` per transaction;
+/// this view avoids deep-cloning the transaction's script/witness vectors while
+/// preserving `as_any()` downcasts to `Transaction`.
+struct BlockTransactionView {
+    block: Arc<Block>,
+    index: usize,
+}
+
+impl BlockTransactionView {
+    #[inline]
+    fn transaction(&self) -> &neo_protocol::payloads::Transaction {
+        &self.block.transactions[self.index]
+    }
+}
+
+impl Verifiable for BlockTransactionView {
+    fn verify(&self) -> bool {
+        Verifiable::verify(self.transaction())
+    }
+
+    fn hash(&self) -> neo_primitives::PrimitiveResult<UInt256> {
+        Verifiable::hash(self.transaction())
+    }
+
+    fn hash_data(&self) -> Vec<u8> {
+        Verifiable::hash_data(self.transaction())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.transaction()
+    }
 }
 
 /// The canonical serial loop: one shared child overlay, strictly block order.
@@ -124,48 +164,79 @@ pub fn execute_serially(
     let block = context.block;
     let block_hash = block.hash();
     let block_height = block.index();
-    let mut states = transaction_states;
     let mut outcome = TransactionLoopOutcome::default();
 
     if block.transactions.is_empty() {
-        outcome.transaction_states = states;
+        outcome.transaction_states = transaction_states;
         return Ok(outcome);
+    }
+    if context.detailed {
+        outcome.receipts.reserve(block.transactions.len());
     }
 
     let mut fault_buffer = FaultObservationBuffer::for_available_capacity(context.fault_capacity);
     let tx_overlay = Arc::new(context.base_snapshot.clone_cache_from_arc());
-    for (tx, tx_hash) in block.transactions.iter().zip(context.transaction_hashes) {
-        let container: Arc<dyn Verifiable> = Arc::new(tx.clone());
-        let mut app = engines.open_application(
-            container,
-            Arc::clone(&tx_overlay),
-            Arc::clone(block),
-            tx.system_fee(),
-            context.seeded,
-            context.native_cache,
-        )?;
-        app.set_transaction_states(states);
-        app.load_script(tx.script().to_vec())?;
+    let mut app_slot: Option<Box<dyn ApplicationEnginePort>> = None;
+    let mut states_opt = Some(transaction_states);
+    for (index, (tx, tx_hash)) in block
+        .transactions
+        .iter()
+        .zip(context.transaction_hashes)
+        .enumerate()
+    {
+        let container: Arc<dyn Verifiable> = Arc::new(BlockTransactionView {
+            block: Arc::clone(block),
+            index,
+        });
+        let reused = app_slot.as_mut().is_some_and(|app| {
+            app.try_reset_for_next_transaction(
+                Arc::clone(&container),
+                tx.system_fee(),
+                context.seeded,
+            )
+        });
+        if !reused {
+            if let Some(mut old_app) = app_slot.take() {
+                states_opt = Some(old_app.take_transaction_states());
+            }
+            let mut app = engines.open_application(
+                container,
+                Arc::clone(&tx_overlay),
+                Arc::clone(block),
+                tx.system_fee(),
+                context.seeded,
+                context.native_cache,
+            )?;
+            app.set_transaction_states(states_opt.take().expect("transaction states present"));
+            app_slot = Some(app);
+        }
+        let app = app_slot.as_mut().expect("application engine present");
+        let script = tx.script();
+        app.load_script_ref(script)?;
         let vm_state = {
             let _stage = StageTimer::new(context.profiler, PersistenceStage::TransactionVm);
-            app.execute_allow_fault()
+            app.execute_allow_fault_with_script(script)
         };
         app.verify_execution()?;
-        if app.is_huyao_enabled() && matches!(vm_state, VmState::HALT | VmState::FAULT) {
+        let huyao_enabled = app.is_huyao_enabled();
+        let huyao_persisted = huyao_enabled && matches!(vm_state, VmState::HALT | VmState::FAULT);
+        if huyao_persisted {
             persist_huyao_transaction_vm_state(context.base_snapshot, tx_hash, vm_state)?;
         }
-
         if context.detailed {
-            outcome.receipts.push(app.execution_receipt());
+            let receipt = app.execution_receipt_with_persisted_vm_state(huyao_persisted);
+            outcome.receipts.push(receipt);
+        } else if huyao_persisted {
+            app.record_transaction_vm_state_persisted(tx_hash, vm_state);
         } else {
             // Record the VM state unconditionally even without a detailed receipt.
             app.record_transaction_vm_state(tx_hash, vm_state);
         }
-        states = app.take_transaction_states();
-
         match vm_state {
             // Step 10a — HALT: merge the child overlay into the base snapshot.
-            VmState::HALT => context.base_snapshot.merge_from_child(&tx_overlay),
+            VmState::HALT => {
+                context.base_snapshot.merge_from_child(&tx_overlay);
+            }
             // Step 10b — FAULT: reset the overlay and stage a bounded observation.
             VmState::FAULT => {
                 // C# v3.11.2: `Blockchain.Persist` rethrows
@@ -203,10 +274,14 @@ pub fn execute_serially(
             }
         }
     }
-
-    outcome.transaction_states = states;
+    outcome.transaction_states = app_slot
+        .as_mut()
+        .map(|app| app.take_transaction_states())
+        .or(states_opt)
+        .unwrap_or_else(|| LedgerTransactionStates::new(Vec::new()));
     outcome.faults = fault_buffer.observations;
     outcome.dropped_faults = fault_buffer.dropped;
+    drop(app_slot);
     Ok(outcome)
 }
 
@@ -219,9 +294,10 @@ pub fn persist_huyao_transaction_vm_state(
     tx_hash: &UInt256,
     vm_state: VmState,
 ) -> LedgerResult<()> {
-    neo_native_contracts::LedgerContract::new()
-        .update_transaction_vm_state(snapshot, tx_hash, vm_state)
-        .map_err(|err| LedgerError::Engine {
-            message: err.to_string(),
-        })
+    neo_native_contracts::LedgerContract::update_transaction_vm_state_static(
+        snapshot, tx_hash, vm_state,
+    )
+    .map_err(|err| LedgerError::Engine {
+        message: err.to_string(),
+    })
 }

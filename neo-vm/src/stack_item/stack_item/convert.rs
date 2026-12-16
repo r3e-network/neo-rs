@@ -1,5 +1,7 @@
 use super::*;
-use crate::tree_convert::{Compound, Step, TreeWalk, convert_tree, map_entries};
+use crate::tree_convert::{
+    Compound, Step, TreeWalk, convert_tree, convert_tree_with_max_depth, map_entries,
+};
 
 impl TryFrom<StackValue> for StackItem {
     type Error = VmError;
@@ -62,17 +64,34 @@ impl TryFrom<StackItem> for StackValue {
     type Error = VmError;
 
     fn try_from(value: StackItem) -> VmResult<Self> {
-        convert_tree(value, &mut IntoRuntimeValue { visited_nodes: 0 })
+        convert_tree_with_max_depth(
+            value,
+            &mut IntoRuntimeValue {
+                visited_nodes: 0,
+                total_bytes: 0,
+            },
+            MAX_CONVERT_DEPTH,
+            || {
+                VmError::invalid_operation_msg(
+                    "Compound item exceeds conversion nesting depth limit",
+                )
+            },
+        )
     }
 }
 
 /// Hard node-visit ceiling for [`IntoRuntimeValue`] so cyclic or exponentially
 /// shared compound graphs fail cleanly instead of exhausting memory.
 const MAX_CONVERT_NODES: usize = 65_536;
+/// Hard depth ceiling for [`IntoRuntimeValue`], matching the VM compound nesting bound.
+const MAX_CONVERT_DEPTH: usize = crate::MAX_COMPOUND_NESTING_DEPTH;
+/// Hard cumulative byte ceiling for [`IntoRuntimeValue`] to prevent DAG byte-copy OOM.
+const MAX_CONVERT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The conversion of a stack item into a runtime value.
 struct IntoRuntimeValue {
     visited_nodes: usize,
+    total_bytes: usize,
 }
 
 impl TreeWalk<StackItem, StackValue, Compound> for IntoRuntimeValue {
@@ -83,6 +102,18 @@ impl TreeWalk<StackItem, StackValue, Compound> for IntoRuntimeValue {
         if self.visited_nodes > MAX_CONVERT_NODES {
             return Err(VmError::invalid_operation_msg(
                 "Compound item exceeds conversion node limit",
+            ));
+        }
+        let item_bytes = match &value {
+            StackItem::ByteString(bytes) => bytes.len().saturating_add(16),
+            StackItem::Buffer(buffer) => buffer.len().saturating_add(16),
+            StackItem::Integer(integer) => integer.to_signed_bytes_le().len().saturating_add(16),
+            _ => 32,
+        };
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        if self.total_bytes > MAX_CONVERT_BYTES {
+            return Err(VmError::invalid_operation_msg(
+                "Compound item exceeds conversion byte budget",
             ));
         }
         Ok(match value {

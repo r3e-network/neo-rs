@@ -59,6 +59,9 @@ mod bigint_decimal_string {
         }
 
         fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            if value.len() > 128 {
+                return Err(E::custom("BigInt string exceeds maximum decimal length"));
+            }
             value
                 .parse::<BigInt>()
                 .map_err(|e| E::custom(format!("invalid BigInt string '{value}': {e}")))

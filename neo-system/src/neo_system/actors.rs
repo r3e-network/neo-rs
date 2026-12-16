@@ -30,6 +30,7 @@ struct TransactionRouterEnvelope {
 }
 
 /// Simple transaction router for state-independent verification
+#[derive(Clone)]
 struct TransactionRouter {
     inner: MempoolTransactionRouter,
 }
@@ -151,10 +152,25 @@ async fn run_transaction_router(
             }
         }
 
-        // Parallel verification is confined to pure, state-independent work.
+        // Parallel verification is confined to pure, state-independent work and runs
+        // on the blocking pool so CPU-heavy ECDSA verification never stalls Tokio workers.
         // Delivery remains sequential and in mailbox order; the blockchain actor
         // still performs canonical state-dependent validation and pool admission.
-        for (sender, completed) in router.preverify_batch(envelopes) {
+        let router_clone = router.clone();
+        let Ok(Ok(batch_results)) = tokio::task::spawn_blocking(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                router_clone.preverify_batch(envelopes)
+            }))
+        })
+        .await
+        else {
+            tracing::error!(
+                target: "neo",
+                "transaction router preverify_batch panicked or was cancelled; dropping batch and keeping router alive"
+            );
+            continue;
+        };
+        for (sender, completed) in batch_results {
             if let Err(error) =
                 blockchain.tell_from(BlockchainCommand::PreverifyCompleted(completed), sender)
             {

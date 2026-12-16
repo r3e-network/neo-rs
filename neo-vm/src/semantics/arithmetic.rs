@@ -207,14 +207,32 @@ pub fn dec_value(value: StackValue) -> Result<StackValue, String> {
 /// changes the accepted language (e.g. `1^1000` and `0^1000` must FAULT on the
 /// exponent check, not silently produce a result).
 pub fn pow_values(base: StackValue, exponent: StackValue) -> Result<StackValue, String> {
+    pow_values_with_max_shift(base, exponent, 256)
+}
+
+/// Exponentiation bounded by an explicit `max_shift` limit.
+pub fn pow_values_with_max_shift(
+    base: StackValue,
+    exponent: StackValue,
+    max_shift: i32,
+) -> Result<StackValue, String> {
     let base_big = numeric_bigint(base)?;
     let exp_big = numeric_bigint(exponent)?;
 
     let exponent = exp_big
         .to_i32()
         .ok_or_else(|| "exponent too large for POW".to_string())?;
-    if !(0..=256).contains(&exponent) {
+    if max_shift < 0 || !(0..=max_shift).contains(&exponent) {
         return Err("shift count out of range for POW".to_string());
+    }
+    if base_big.magnitude() >= &num_bigint::BigUint::from(2u32)
+        && base_big
+            .bits()
+            .saturating_sub(1)
+            .saturating_mul(exponent as u64)
+            >= 256
+    {
+        return Err("integer overflow for POW".to_string());
     }
 
     numeric_stack_value(base_big.pow(exponent as u32), "integer overflow for POW")
@@ -265,7 +283,16 @@ pub fn modpow_values(
 /// a zero shift converts the operand to `Integer` instead of preserving its
 /// original stack item type).
 pub fn shl_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
-    if !(0..=256).contains(&shift) {
+    shl_value_with_max_shift(value, shift, 256)
+}
+
+/// Shift left bounded by an explicit `max_shift` limit.
+pub fn shl_value_with_max_shift(
+    value: StackValue,
+    shift: i64,
+    max_shift: i64,
+) -> Result<StackValue, String> {
+    if max_shift < 0 || !(0..=max_shift).contains(&shift) {
         return Err("shift count out of range for SHL".into());
     }
     if let Some(v) = small_i64(&value) {
@@ -289,7 +316,16 @@ pub fn shl_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
 /// semantics: a zero shift converts the operand to `Integer` instead of
 /// preserving its original stack item type).
 pub fn shr_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
-    if !(0..=256).contains(&shift) {
+    shr_value_with_max_shift(value, shift, 256)
+}
+
+/// Arithmetic shift right bounded by an explicit `max_shift` limit.
+pub fn shr_value_with_max_shift(
+    value: StackValue,
+    shift: i64,
+    max_shift: i64,
+) -> Result<StackValue, String> {
+    if max_shift < 0 || !(0..=max_shift).contains(&shift) {
         return Err("shift count out of range for SHR".into());
     }
     if let Some(v) = small_i64(&value) {
@@ -308,7 +344,16 @@ pub fn shr_value(value: StackValue, shift: i64) -> Result<StackValue, String> {
 
 /// Pre-Gorgon shift left: a zero shift preserves the operand's original type.
 pub fn shl_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue, String> {
-    if !(0..=256).contains(&shift) {
+    shl_value_pre_gorgon_with_max_shift(value, shift, 256)
+}
+
+/// Pre-Gorgon shift left bounded by an explicit `max_shift` limit.
+pub fn shl_value_pre_gorgon_with_max_shift(
+    value: StackValue,
+    shift: i64,
+    max_shift: i64,
+) -> Result<StackValue, String> {
+    if max_shift < 0 || !(0..=max_shift).contains(&shift) {
         return Err("shift count out of range for SHL".into());
     }
     if shift == 0 {
@@ -331,7 +376,16 @@ pub fn shl_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue,
 /// Pre-Gorgon arithmetic shift right: a zero shift preserves the operand's
 /// original type.
 pub fn shr_value_pre_gorgon(value: StackValue, shift: i64) -> Result<StackValue, String> {
-    if !(0..=256).contains(&shift) {
+    shr_value_pre_gorgon_with_max_shift(value, shift, 256)
+}
+
+/// Pre-Gorgon arithmetic shift right bounded by an explicit `max_shift` limit.
+pub fn shr_value_pre_gorgon_with_max_shift(
+    value: StackValue,
+    shift: i64,
+    max_shift: i64,
+) -> Result<StackValue, String> {
+    if max_shift < 0 || !(0..=max_shift).contains(&shift) {
         return Err("shift count out of range for SHR".into());
     }
     if shift == 0 {

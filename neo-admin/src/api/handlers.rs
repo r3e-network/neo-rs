@@ -20,15 +20,21 @@ pub(super) async fn get_overview(
 pub(super) async fn get_config(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    match config_api::load_config_view(&state.sources.config.path) {
-        Ok(view) => Ok(json_ok(json!({
-            "path": state.sources.config.path.display().to_string(),
+    let path = state.sources.config.path.clone();
+    let path_display = path.display().to_string();
+    match tokio::task::spawn_blocking(move || config_api::load_config_view(&path)).await {
+        Ok(Ok(view)) => Ok(json_ok(json!({
+            "path": path_display,
             "tree": view.tree,
             "raw_masked": view.raw_masked,
         }))),
-        Err(message) => Ok(json_error(
+        Ok(Err(message)) => Ok(json_error(
             warp::http::StatusCode::INTERNAL_SERVER_ERROR,
             message,
+        )),
+        Err(error) => Ok(json_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("config read task failed: {error}"),
         )),
     }
 }
@@ -37,20 +43,27 @@ pub(super) async fn put_config(
     state: Arc<AdminState>,
     request: ConfigPatchRequest,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    match config_api::apply_config_changes(
-        &state.sources.config.path,
-        &request.changes,
-        state.sources.config.validator.as_ref(),
-    ) {
-        Ok(report) => Ok(json_report(&report)),
-        Err(message) => Ok(json_error(warp::http::StatusCode::BAD_REQUEST, message)),
+    let path = state.sources.config.path.clone();
+    let validator = state.sources.config.validator.clone();
+    match tokio::task::spawn_blocking(move || {
+        config_api::apply_config_changes(&path, &request.changes, validator.as_ref())
+    })
+    .await
+    {
+        Ok(Ok(report)) => Ok(json_report(&report)),
+        Ok(Err(message)) => Ok(json_error(warp::http::StatusCode::BAD_REQUEST, message)),
+        Err(error) => Ok(json_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("config update task failed: {error}"),
+        )),
     }
 }
 
 pub(super) async fn get_keys(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(json_report(&(state.sources.keys)()))
+    let keys = Arc::clone(&state.sources.keys);
+    Ok(spawn_json_report(move || keys()).await)
 }
 
 pub(super) async fn get_signers(
@@ -89,7 +102,10 @@ pub(super) async fn get_logs(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
     match state.sources.logs.as_ref() {
-        Some(logs) => Ok(json_report(&logs())),
+        Some(logs) => {
+            let logs = Arc::clone(logs);
+            Ok(spawn_json_report(move || logs()).await)
+        }
         None => Ok(json_error(
             warp::http::StatusCode::SERVICE_UNAVAILABLE,
             "log tail is not available on this node".to_string(),
@@ -103,15 +119,19 @@ pub(super) async fn get_metrics(
     use warp::reply::Reply;
     match state.sources.metrics.as_ref() {
         Some(metrics) => {
-            let text = metrics();
-            // Same exposition shape as the health endpoint: plain text with
-            // the Prometheus content type.
-            Ok(warp::reply::with_header(
-                text,
-                "content-type",
-                "text/plain; version=0.0.4; charset=utf-8",
-            )
-            .into_response())
+            let metrics = Arc::clone(metrics);
+            match tokio::task::spawn_blocking(move || metrics()).await {
+                Ok(text) => Ok(warp::reply::with_header(
+                    text,
+                    "content-type",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+                .into_response()),
+                Err(error) => Ok(json_error(
+                    warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("metrics collection failed: {error}"),
+                )),
+            }
         }
         None => Ok(json_error(
             warp::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -123,46 +143,31 @@ pub(super) async fn get_metrics(
 pub(super) async fn get_roles(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.roles.as_ref(),
-        "roles report",
-    ))
+    Ok(spawn_optional_report(state.sources.roles.as_ref(), "roles report").await)
 }
 
 pub(super) async fn get_monitoring(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.monitoring.as_ref(),
-        "monitoring report",
-    ))
+    Ok(spawn_optional_report(state.sources.monitoring.as_ref(), "monitoring report").await)
 }
 
 pub(super) async fn get_ai_agent(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.ai_agent.as_ref(),
-        "AI agent report",
-    ))
+    Ok(spawn_optional_report(state.sources.ai_agent.as_ref(), "AI agent report").await)
 }
 
 pub(super) async fn get_backup(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.backup.as_ref(),
-        "storage backup",
-    ))
+    Ok(spawn_optional_report(state.sources.backup.as_ref(), "storage backup").await)
 }
 
 pub(super) async fn get_storage(
     state: Arc<AdminState>,
 ) -> Result<warp::reply::Response, warp::Rejection> {
-    Ok(optional_report(
-        state.sources.storage.as_ref(),
-        "store sizes",
-    ))
+    Ok(spawn_optional_report(state.sources.storage.as_ref(), "store sizes").await)
 }
 
 /// Runs one operator action: an empty body counts as `{}`; the sync closure
@@ -217,14 +222,37 @@ pub(super) fn json_error(status: warp::http::StatusCode, message: String) -> war
     warp::reply::with_status(warp::reply::json(&json!({"error": message})), status).into_response()
 }
 
-/// Serves one embedder-supplied JSON report, or 503 when the embedder does
-/// not provide that source (the console never fabricates data).
-pub(super) fn optional_report(source: Option<&JsonSource>, label: &str) -> warp::reply::Response {
+/// Serves one embedder-supplied JSON report on a blocking worker, or 503 when
+/// not provided.
+async fn spawn_optional_report(source: Option<&JsonSource>, label: &str) -> warp::reply::Response {
     match source {
-        Some(source) => json_ok(source()),
+        Some(source) => {
+            let source = Arc::clone(source);
+            match tokio::task::spawn_blocking(move || source()).await {
+                Ok(value) => json_ok(value),
+                Err(error) => json_error(
+                    warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("report task failed: {error}"),
+                ),
+            }
+        }
         None => json_error(
             warp::http::StatusCode::SERVICE_UNAVAILABLE,
             format!("{label} is not available on this node"),
+        ),
+    }
+}
+
+async fn spawn_json_report<T, F>(f: F) -> warp::reply::Response
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(report) => json_report(&report),
+        Err(error) => json_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("report task failed: {error}"),
         ),
     }
 }

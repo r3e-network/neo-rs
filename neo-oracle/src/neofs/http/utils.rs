@@ -63,7 +63,7 @@ pub(super) async fn read_limited_body(
     max_len: usize,
 ) -> Result<Vec<u8>, OracleResponseCode> {
     if let Some(len) = response.content_length()
-        && len as usize > max_len
+        && usize::try_from(len).unwrap_or(usize::MAX) > max_len
     {
         return Err(OracleResponseCode::ResponseTooLarge);
     }
@@ -83,10 +83,23 @@ pub(super) async fn read_limited_body(
 pub(super) async fn hash_response_body(
     response: reqwest::Response,
 ) -> Result<UInt256, OracleResponseCode> {
+    const MAX_HASH_BODY_BYTES: usize = 64 * 1024 * 1024;
+    if let Some(len) = response.content_length()
+        && usize::try_from(len).unwrap_or(usize::MAX) > MAX_HASH_BODY_BYTES
+    {
+        return Err(OracleResponseCode::ResponseTooLarge);
+    }
     let mut hasher = Sha256Hasher::new();
+    let mut total_read: usize = 0;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| OracleResponseCode::Error)?;
+        total_read = total_read
+            .checked_add(chunk.len())
+            .ok_or(OracleResponseCode::ResponseTooLarge)?;
+        if total_read > MAX_HASH_BODY_BYTES {
+            return Err(OracleResponseCode::ResponseTooLarge);
+        }
         hasher.update(&chunk);
     }
 

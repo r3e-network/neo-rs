@@ -44,7 +44,7 @@ pub fn decode_stack(bytes: &[u8]) -> Result<Vec<StackValue>, &'static str> {
     if len > MAX_COLLECTION_LEN {
         return Err("collection length exceeds maximum");
     }
-    let mut stack = Vec::with_capacity(len);
+    let mut stack = Vec::with_capacity(len.min(64));
 
     for _ in 0..len {
         let (value, consumed) = decode_value_depth(&bytes[pos..], 0)?;
@@ -147,66 +147,67 @@ fn encode_value_into<S: FastEncodeSink>(
     value: &StackValue,
     sink: &mut S,
 ) -> Result<(), &'static str> {
-    match value {
-        StackValue::Integer(i) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_INTEGER, "buffer too small")?;
-            write_i64(sink, *i, "buffer too small")
-        }
-        StackValue::BigInteger(b) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_BIG_INTEGER, "buffer too small")?;
-            write_len_prefixed_bytes(sink, b)
-        }
-        StackValue::ByteString(b) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_BYTESTRING, "buffer too small")?;
-            write_len_prefixed_bytes(sink, b)
-        }
-        StackValue::Buffer(b) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_BUFFER, "buffer too small")?;
-            write_len_prefixed_bytes(sink, b)
-        }
-        StackValue::Boolean(b) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_BOOLEAN, "buffer too small")?;
-            sink.write_u8(u8::from(*b), "buffer too small")
-        }
-        StackValue::Array(items) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_ARRAY, "buffer too small")?;
-            write_u32(sink, items.len() as u32, "buffer too small")?;
-            for item in items {
-                encode_value_into(item, sink)?;
+    let mut work: Vec<&StackValue> = vec![value];
+    while let Some(current) = work.pop() {
+        match current {
+            StackValue::Integer(i) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_INTEGER, "buffer too small")?;
+                write_i64(sink, *i, "buffer too small")?;
             }
-            Ok(())
-        }
-        StackValue::Struct(items) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_STRUCT, "buffer too small")?;
-            write_u32(sink, items.len() as u32, "buffer too small")?;
-            for item in items {
-                encode_value_into(item, sink)?;
+            StackValue::BigInteger(b) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_BIG_INTEGER, "buffer too small")?;
+                write_len_prefixed_bytes(sink, b)?;
             }
-            Ok(())
-        }
-        StackValue::Map(pairs) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_MAP, "buffer too small")?;
-            write_u32(sink, pairs.len() as u32, "buffer too small")?;
-            for (k, v) in pairs {
-                encode_value_into(k, sink)?;
-                encode_value_into(v, sink)?;
+            StackValue::ByteString(b) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_BYTESTRING, "buffer too small")?;
+                write_len_prefixed_bytes(sink, b)?;
             }
-            Ok(())
-        }
-        StackValue::Interop(h) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_INTEROP, "buffer too small")?;
-            write_u64(sink, *h, "buffer too small")
-        }
-        StackValue::Iterator(h) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_ITERATOR, "buffer too small")?;
-            write_u64(sink, *h, "buffer too small")
-        }
-        StackValue::Null => sink.write_u8(STACK_VALUE_CODEC_TAG_NULL, "buffer too small"),
-        StackValue::Pointer(p) => {
-            sink.write_u8(STACK_VALUE_CODEC_TAG_POINTER, "buffer too small")?;
-            write_i64(sink, *p, "buffer too small")
+            StackValue::Buffer(b) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_BUFFER, "buffer too small")?;
+                write_len_prefixed_bytes(sink, b)?;
+            }
+            StackValue::Boolean(b) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_BOOLEAN, "buffer too small")?;
+                sink.write_u8(u8::from(*b), "buffer too small")?;
+            }
+            StackValue::Array(items) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_ARRAY, "buffer too small")?;
+                write_u32(sink, items.len() as u32, "buffer too small")?;
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Struct(items) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_STRUCT, "buffer too small")?;
+                write_u32(sink, items.len() as u32, "buffer too small")?;
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Map(pairs) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_MAP, "buffer too small")?;
+                write_u32(sink, pairs.len() as u32, "buffer too small")?;
+                for (k, v) in pairs.iter().rev() {
+                    work.push(v);
+                    work.push(k);
+                }
+            }
+            StackValue::Interop(h) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_INTEROP, "buffer too small")?;
+                write_u64(sink, *h, "buffer too small")?;
+            }
+            StackValue::Iterator(h) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_ITERATOR, "buffer too small")?;
+                write_u64(sink, *h, "buffer too small")?;
+            }
+            StackValue::Null => sink.write_u8(STACK_VALUE_CODEC_TAG_NULL, "buffer too small")?,
+            StackValue::Pointer(p) => {
+                sink.write_u8(STACK_VALUE_CODEC_TAG_POINTER, "buffer too small")?;
+                write_i64(sink, *p, "buffer too small")?;
+            }
         }
     }
+    Ok(())
 }
 
 fn read_exact<'a>(
@@ -303,7 +304,7 @@ fn decode_value_depth(bytes: &[u8], depth: usize) -> Result<(StackValue, usize),
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum");
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 let (item, consumed) = decode_value_depth(&bytes[pos..], depth + 1)?;
                 items.push(item);
@@ -316,7 +317,7 @@ fn decode_value_depth(bytes: &[u8], depth: usize) -> Result<(StackValue, usize),
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum");
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 let (item, consumed) = decode_value_depth(&bytes[pos..], depth + 1)?;
                 items.push(item);
@@ -329,7 +330,7 @@ fn decode_value_depth(bytes: &[u8], depth: usize) -> Result<(StackValue, usize),
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum");
             }
-            let mut pairs = Vec::with_capacity(len);
+            let mut pairs = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 let (k, k_consumed) = decode_value_depth(&bytes[pos..], depth + 1)?;
                 pos += k_consumed;

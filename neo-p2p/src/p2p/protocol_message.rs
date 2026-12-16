@@ -377,6 +377,11 @@ impl NetworkMessage {
         let payload_raw: &[u8] = if wire_slice.is_empty() {
             &[]
         } else if flags.is_compressed() {
+            if !command.allows_compression() {
+                return Err(P2PMessageError::InvalidMessage(format!(
+                    "compression flag set for non-compressible command {command:?}"
+                )));
+            }
             let max_uncompressed = super::framed_codec::command_max_uncompressed_payload_size(
                 command,
                 handshake_complete,
@@ -650,5 +655,43 @@ mod tests {
         let pre_err = NetworkMessage::from_bytes_with_handshake(&block_wire, false)
             .expect_err("oversized pre-handshake Block must be rejected");
         assert!(matches!(pre_err, P2PMessageError::InvalidMessage(_)));
+
+        // Non-compressible commands (`Unknown`, `Alert`, `Reject`) must reject COMPRESSED frames.
+        for cmd in [
+            MessageCommand::Unknown(0x99),
+            MessageCommand::Alert,
+            MessageCommand::Reject,
+        ] {
+            let mut wire = Vec::new();
+            wire.push(MessageFlags::COMPRESSED.to_byte());
+            wire.push(cmd.to_byte());
+            neo_codec::var_int::write_var_bytes(&compressed, &mut wire);
+            let err = NetworkMessage::from_bytes_with_handshake(&wire, true)
+                .expect_err("compressed non-compressible command must be rejected");
+            assert!(matches!(err, P2PMessageError::InvalidMessage(_)));
+        }
+
+        // Reject / Alert / Unknown budget post-handshake is 4 KiB (reject 8 KiB).
+        let over_4k = vec![0u8; 8 * 1024];
+        let mut raw_alert = Vec::new();
+        raw_alert.push(MessageFlags::NONE.to_byte());
+        raw_alert.push(MessageCommand::Alert.to_byte());
+        neo_codec::var_int::write_var_bytes(&over_4k, &mut raw_alert);
+        // `framed_codec::command_payload_budget` returns 4096 even post-handshake.
+        assert_eq!(
+            crate::p2p::framed_codec::command_max_uncompressed_payload_size(
+                MessageCommand::Alert,
+                true
+            ),
+            4 * 1024
+        );
+        assert_eq!(
+            crate::p2p::framed_codec::command_max_uncompressed_payload_size(
+                MessageCommand::Unknown(0x99),
+                true
+            ),
+            4 * 1024
+        );
+        let _ = raw_alert;
     }
 }

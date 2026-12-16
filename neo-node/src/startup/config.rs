@@ -29,6 +29,8 @@ use tracing::{info, warn};
 use neo_storage::persistence::providers::RocksDBStoreProvider;
 #[cfg(feature = "full")]
 use neo_storage::persistence::providers::rocksdb::BatchCommitConfig;
+#[cfg(feature = "mdbx")]
+use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider, MdbxSyncProfile};
 
 /// Returns a human-readable build/feature summary string.
 pub(crate) fn build_feature_summary() -> String {
@@ -36,6 +38,8 @@ pub(crate) fn build_feature_summary() -> String {
         Some("base"),
         #[cfg(feature = "full")]
         Some("full"),
+        #[cfg(feature = "mdbx")]
+        Some("mdbx"),
         #[cfg(feature = "tee")]
         Some("tee"),
         #[cfg(feature = "hsm")]
@@ -104,6 +108,7 @@ pub(crate) fn build_state_service_settings(
 /// |-----------|---------------------------------|----------|
 /// | `memory`  | always                          | Returns `Ok(None)`, the documented delegation signal: `NeoSystem` construction falls back to its built-in default provider, which is the real `MemoryStoreProvider` registered in the `StoreFactory`. A memory store is ephemeral and needs no data path. |
 /// | `rocksdb` | requires the `full` feature     | Constructs a real `RocksDBStoreProvider` from the supplied [`StorageConfig`] (including the RocksDB write-batch profile selected via `NEO_ROCKSDB_BATCH_PROFILE`). |
+/// | `mdbx` / `hybrid` / `tiered-mdbx` | requires `mdbx` or `full` | Constructs a hybrid tiered [`MdbxStoreProvider`] (`MDBX` hot state + `StaticFileStore` cold segments, sync profile via `NEO_MDBX_SYNC_PROFILE`). |
 /// | `leveldb` | never                           | No LevelDB `StoreProvider` implementation exists in neo-storage, so the option fails closed instead of silently degrading to a memory store. |
 ///
 /// Fail-closed policy: an unavailable backend is a hard error. This function
@@ -124,7 +129,7 @@ pub(crate) fn select_store_provider_with_profile(
     prefer_high_throughput: bool,
 ) -> Result<Option<Box<dyn StoreProvider>>> {
     let backend_name = backend.unwrap_or("memory");
-    #[cfg(not(feature = "full"))]
+    #[cfg(not(any(feature = "full", feature = "mdbx")))]
     let _ = (&storage_config, prefer_high_throughput);
 
     match backend_name.to_ascii_lowercase().as_str() {
@@ -156,18 +161,59 @@ pub(crate) fn select_store_provider_with_profile(
                  silently fall back to an ephemeral memory store"
             );
         }
+        #[cfg(feature = "mdbx")]
+        "mdbx" | "hybrid" | "tiered-mdbx" => {
+            let (sync_profile, profile_name) = mdbx_sync_profile(prefer_high_throughput);
+            info!(
+                path = %storage_config.path.display(),
+                sync_profile = profile_name,
+                "Selected hybrid MDBX + StaticFileStore storage backend; constructing real provider"
+            );
+            let provider = MdbxStoreProvider::new(
+                MdbxConfig::from_storage_config(storage_config).with_sync_profile(sync_profile),
+            );
+            Ok(Some(Box::new(provider)))
+        }
+        #[cfg(not(feature = "mdbx"))]
+        "mdbx" | "hybrid" | "tiered-mdbx" => {
+            anyhow::bail!(
+                "storage backend '{backend_name}' is unavailable: this binary was built without the \
+                 'mdbx' (or 'full') feature. Rebuild with `--features mdbx` or `--features full` or \
+                 select another supported backend; refusing to silently fall back to memory"
+            );
+        }
         "leveldb" => {
             anyhow::bail!(
                 "storage backend 'leveldb' is not supported: neo-storage ships no LevelDB \
-                 StoreProvider implementation. Supported backends: memory, rocksdb \
-                 (requires the 'full' feature)"
+                 StoreProvider implementation. Supported backends: memory, rocksdb (full), \
+                 mdbx/hybrid (mdbx or full)"
             );
         }
         other => {
             anyhow::bail!(
-                "unknown storage backend: '{other}'. Supported backends: memory, rocksdb \
-                 (requires the 'full' feature)"
+                "unknown storage backend: '{other}'. Supported backends: memory, rocksdb (full), \
+                 mdbx/hybrid (mdbx or full)"
             );
+        }
+    }
+}
+
+#[cfg(feature = "mdbx")]
+fn mdbx_sync_profile(prefer_high_throughput: bool) -> (MdbxSyncProfile, &'static str) {
+    match std::env::var("NEO_MDBX_SYNC_PROFILE").as_deref() {
+        Ok("catch_up" | "catch-up" | "balanced") => (MdbxSyncProfile::CatchUp, "catch_up"),
+        Ok("fast_sync" | "fast-sync" | "high_throughput" | "high-throughput") => {
+            (MdbxSyncProfile::FastSync, "fast_sync")
+        }
+        Ok("durable") => (MdbxSyncProfile::Durable, "durable"),
+        Err(_) if prefer_high_throughput => (MdbxSyncProfile::FastSync, "fast_sync"),
+        Err(_) => (MdbxSyncProfile::Durable, "durable"),
+        Ok(other) => {
+            warn!(
+                value = other,
+                "unknown NEO_MDBX_SYNC_PROFILE; falling back to the 'durable' profile"
+            );
+            (MdbxSyncProfile::Durable, "durable")
         }
     }
 }

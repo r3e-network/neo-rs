@@ -4,8 +4,14 @@ use super::rules::{
     BlockValidationError, validate_block_size, validate_block_version, validate_transaction_count,
     validate_wire_transaction_count_raw,
 };
+use super::transaction::{
+    SnapshotValidationCache, verify_transaction_state_independent_classified,
+};
+use super::transaction_context::TransactionVerificationContext;
+use super::transaction_witness::StandardWitnessVerification;
 use neo_cryptography::MerkleTree;
-use neo_primitives::UInt256;
+use neo_native_contracts::{LedgerContract, TransactionPresence};
+use neo_primitives::{UInt256, VerifyResult};
 use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -13,7 +19,8 @@ use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
-const PARALLEL_TX_HASH_THRESHOLD: usize = 16;
+const PARALLEL_TX_HASH_THRESHOLD: usize = 512;
+const PARALLEL_TX_VERIFY_THRESHOLD: usize = 8;
 
 /// Checks that a block body is the one its header commits to, using the rules
 /// C# `Block.Deserialize` enforces on the wire: supported version, at most
@@ -64,10 +71,18 @@ fn verify_body_parts(
     }
     .map_err(|_| BlockValidationError::DuplicateTransactions)?;
 
-    let mut seen = HashSet::with_capacity(tx_hashes.len());
-    for hash in &tx_hashes {
-        if !seen.insert(*hash) {
-            return Err(BlockValidationError::DuplicateTransactions);
+    if tx_hashes.len() <= 8 {
+        for i in 1..tx_hashes.len() {
+            if tx_hashes[..i].contains(&tx_hashes[i]) {
+                return Err(BlockValidationError::DuplicateTransactions);
+            }
+        }
+    } else {
+        let mut seen: HashSet<UInt256> = HashSet::with_capacity(tx_hashes.len());
+        for hash in &tx_hashes {
+            if !seen.insert(*hash) {
+                return Err(BlockValidationError::DuplicateTransactions);
+            }
         }
     }
 
@@ -146,6 +161,87 @@ pub fn verify_block_with_cache(
 ) -> bool {
     verify_block_integrity(block).is_ok()
         && verify_header_with_cache(&block.header, settings, store_cache, header_cache)
+}
+
+/// Verifies all transactions in a block against `snapshot`, running pure
+/// state-independent script and ECDSA witness checks in parallel and then
+/// applying ordered state-dependent checks through a shared
+/// [`SnapshotValidationCache`] and [`TransactionVerificationContext`].
+///
+/// Returns `Ok(())` when every transaction passes, or `Err((index, result))`
+/// for the first failing transaction in block order.
+pub fn verify_block_transactions(
+    transactions: &[Transaction],
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+) -> Result<(), (usize, VerifyResult)> {
+    if transactions.is_empty() {
+        return Ok(());
+    }
+
+    let mut cache = SnapshotValidationCache::new(snapshot, settings);
+    let (ledger_current_index, max_traceable_blocks) = cache.presence_params();
+    let parallel = transactions.len() >= PARALLEL_TX_VERIFY_THRESHOLD;
+    let independent: Vec<(
+        Result<Vec<StandardWitnessVerification>, VerifyResult>,
+        Option<TransactionPresence>,
+    )> = if parallel {
+        transactions
+            .par_iter()
+            .map(|tx| {
+                let independent = verify_transaction_state_independent_classified(tx, settings);
+                // Presence is a pure snapshot lookup; compute it alongside the
+                // heavy witness check and consume it at its original position in the
+                // ordered state-dependent pass. Skip when the independent check
+                // already failed because the result will not be consulted. A hash
+                // failure leaves it unprefetched so the ordered pass reports Invalid.
+                let presence = if independent.is_ok() {
+                    tx.try_hash().ok().map(|tx_hash| {
+                        LedgerContract::new()
+                            .check_transaction_presence_for_signers(
+                                snapshot,
+                                &tx_hash,
+                                tx.signers().iter().map(|signer| &signer.account),
+                                ledger_current_index,
+                                max_traceable_blocks,
+                            )
+                            .unwrap_or(TransactionPresence::Absent)
+                    })
+                } else {
+                    None
+                };
+                (independent, presence)
+            })
+            .collect()
+    } else {
+        transactions
+            .iter()
+            .map(|tx| {
+                (
+                    verify_transaction_state_independent_classified(tx, settings),
+                    None,
+                )
+            })
+            .collect()
+    };
+    let mut vctx = TransactionVerificationContext::new();
+    for (index, (tx, (ind, presence))) in transactions.iter().zip(independent).enumerate() {
+        let classified = ind.map_err(|result| (index, result))?;
+        let prefetched_presence = if parallel { presence } else { None };
+        let vr = cache.verify_state_dependent_with_classified(
+            tx,
+            settings,
+            snapshot,
+            Some(&vctx),
+            &classified,
+            prefetched_presence,
+        );
+        if vr != VerifyResult::Succeed {
+            return Err((index, vr));
+        }
+        vctx.add_transaction(tx);
+    }
+    Ok(())
 }
 
 /// Calculates the total network fee paid by all transactions in `block`.

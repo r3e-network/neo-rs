@@ -33,6 +33,12 @@ impl ConsensusService {
 
     /// Updates the validator set and local validator index.
     pub fn update_validators(&mut self, validators: Vec<ValidatorInfo>, my_index: Option<u8>) {
+        assert!(
+            validators.len() <= crate::context::MAX_VALIDATORS,
+            "validator count {} exceeds MAX_VALIDATORS ({})",
+            validators.len(),
+            crate::context::MAX_VALIDATORS
+        );
         self.context.validators = validators;
         self.context.my_index = my_index;
     }

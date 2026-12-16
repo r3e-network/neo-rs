@@ -84,17 +84,16 @@ pub(super) async fn handle_get_request(
     let (response, unauthorized) = if raw_query.len() as u64 > max_query_len {
         rejected_request(&filters, Some(client_ip), RpcError::bad_request())
     } else {
-        match query_to_request_value(&raw_query) {
-            Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                rejected_request(&filters, Some(client_ip), RpcError::bad_request())
-            }
-            Some(Value::Object(obj)) => {
-                let blocking_filters = filters.clone();
-                let blocking_auth = auth_header.clone();
-                let client_key = crate::client_identity::current_client_key();
-                tokio::task::spawn_blocking(move || {
-                    let _client_key_guard =
-                        crate::client_identity::enter_blocking_client_key(client_key);
+        let blocking_filters = filters.clone();
+        let blocking_auth = auth_header.clone();
+        let client_key = crate::client_identity::current_client_key();
+        tokio::task::spawn_blocking(move || {
+            let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+            match query_to_request_value(&raw_query) {
+                Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
+                    rejected_request(&blocking_filters, Some(client_ip), RpcError::bad_request())
+                }
+                Some(Value::Object(obj)) => {
                     let outcome = process_object(
                         obj,
                         &blocking_filters,
@@ -102,20 +101,22 @@ pub(super) async fn handle_get_request(
                         Some(client_ip),
                     );
                     (outcome.response, outcome.unauthorized)
-                })
-                .await
-                .unwrap_or_else(|err| {
-                    error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
-                    (
-                        Some(error_response(None, RpcError::internal_server_error())),
-                        false,
-                    )
-                })
+                }
+                Some(_) | None => rejected_request(
+                    &blocking_filters,
+                    Some(client_ip),
+                    RpcError::invalid_request(),
+                ),
             }
-            Some(_) | None => {
-                rejected_request(&filters, Some(client_ip), RpcError::invalid_request())
-            }
-        }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
+            (
+                Some(error_response(None, RpcError::internal_server_error())),
+                false,
+            )
+        })
     };
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());

@@ -70,6 +70,13 @@ impl WsResponse {
 /// * `ws` - The WebSocket connection
 /// * `event_rx` - Receiver for blockchain events
 /// * `subscription_mgr` - Shared subscription manager
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const WS_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const WS_RATE_LIMIT_RPS: f64 = 60.0;
+const WS_RATE_LIMIT_BURST: f64 = 120.0;
+
+/// Handle a WebSocket connection.
 pub async fn ws_handler(
     ws: WebSocket,
     mut event_rx: broadcast::Receiver<WsEvent>,
@@ -77,15 +84,55 @@ pub async fn ws_handler(
 ) {
     let (mut tx, mut rx) = ws.split();
     let mut subscription: Option<ConnectionSubscription> = None;
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_PING_INTERVAL,
+        WS_PING_INTERVAL,
+    );
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let session_deadline = tokio::time::Instant::now() + WS_MAX_LIFETIME;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut tokens: f64 = WS_RATE_LIMIT_BURST;
+    let mut last_refill = tokio::time::Instant::now();
 
     info!("WebSocket client connected");
 
     loop {
+        let idle_deadline = last_activity + WS_IDLE_TIMEOUT;
+        let timeout_deadline = idle_deadline.min(session_deadline);
         tokio::select! {
+            _ = tokio::time::sleep_until(timeout_deadline) => {
+                debug!("WebSocket connection closed due to idle or max lifetime");
+                let _ = tx.send(Message::close()).await;
+                break;
+            }
+            _ = ping_interval.tick() => {
+                if let Err(e) = tx.send(Message::ping(Vec::new())).await {
+                    warn!("Failed to send WebSocket ping: {e}");
+                    break;
+                }
+            }
             // Handle incoming WebSocket messages
             msg = rx.next() => {
                 match msg {
+                    Some(Ok(msg)) if msg.is_pong() => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Some(Ok(msg)) if msg.is_text() => {
+                        let now = tokio::time::Instant::now();
+                        last_activity = now;
+                        let elapsed = now.saturating_duration_since(last_refill).as_secs_f64();
+                        tokens = (tokens + elapsed * WS_RATE_LIMIT_RPS).min(WS_RATE_LIMIT_BURST);
+                        last_refill = now;
+                        if tokens < 1.0 {
+                            let response = WsResponse::error(None, -32029, "WebSocket rate limit exceeded");
+                            if let Err(e) = tx.send(Message::text(response.to_json())).await {
+                                warn!("Failed to send WebSocket rate-limit error: {e}");
+                                break;
+                            }
+                            continue;
+                        }
+                        tokens -= 1.0;
+
                         let Ok(text) = msg.to_str() else { continue };
 
                         match serde_json::from_str::<WsRequest>(text) {
@@ -110,6 +157,7 @@ pub async fn ws_handler(
                         break;
                     }
                     Some(Ok(msg)) if msg.is_ping() => {
+                        last_activity = tokio::time::Instant::now();
                         if let Err(e) = tx.send(Message::pong(msg.into_bytes())).await {
                             warn!("Failed to send pong: {e}");
                             break;

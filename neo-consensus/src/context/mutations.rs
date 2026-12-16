@@ -529,6 +529,22 @@ impl ConsensusContext {
     }
 
     pub(super) fn decode_state(encoded: &[u8]) -> ConsensusResult<PersistedConsensusState> {
-        Ok(bincode::deserialize(encoded)?)
+        use bincode::Options;
+
+        const MAX_PERSISTED_CONSENSUS_STATE_BYTES: u64 = 16 * 1024 * 1024;
+        if encoded.len() as u64 > MAX_PERSISTED_CONSENSUS_STATE_BYTES {
+            return Err(ConsensusError::State {
+                message: format!(
+                    "Persisted consensus state size {} exceeds maximum allowed {} bytes",
+                    encoded.len(),
+                    MAX_PERSISTED_CONSENSUS_STATE_BYTES
+                ),
+            });
+        }
+        Ok(bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_PERSISTED_CONSENSUS_STATE_BYTES)
+            .deserialize(encoded)?)
     }
 }

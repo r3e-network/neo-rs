@@ -7,7 +7,7 @@
 
 use super::*;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// Process-wide decode memoization keyed by the complete current storage value.
 ///
@@ -22,6 +22,7 @@ static COMMITTEE_DECODE_CACHE: parking_lot::RwLock<Option<CommitteeDecodeCache>>
 struct CommitteeDecodeCache {
     encoded: Vec<u8>,
     committee: Vec<(ECPoint, BigInt)>,
+    script_hashes: Vec<UInt160>,
 }
 
 /// Serializes cache inspection under test only: the test threads share the
@@ -30,6 +31,12 @@ struct CommitteeDecodeCache {
 #[cfg(test)]
 static COMMITTEE_DECODE_CACHE_TEST_LOCK: parking_lot::ReentrantMutex<()> =
     parking_lot::ReentrantMutex::new(());
+
+fn sorted_validators<I: Iterator<Item = ECPoint>>(validators: I) -> Vec<ECPoint> {
+    let mut validators: Vec<ECPoint> = validators.collect();
+    validators.sort();
+    validators
+}
 
 fn committee_public_key_from_stack_value(value: &StackValue) -> Result<ECPoint, String> {
     let (StackValue::ByteString(bytes) | StackValue::Buffer(bytes)) = value else {
@@ -41,6 +48,24 @@ fn committee_public_key_from_stack_value(value: &StackValue) -> Result<ECPoint, 
 
     ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, bytes)
         .map_err(|e| format!("invalid committee public key: {e}"))
+}
+
+/// Precomputed deterministic committee-refresh writes for empty-block batches.
+#[derive(Debug)]
+pub struct CommitteeRefreshPlan {
+    /// Ordered committee member reward `UInt160` script hashes.
+    pub script_hashes: Vec<UInt160>,
+    /// Canonical `PREFIX_COMMITTEE` storage key in `NeoToken`.
+    pub committee_key: StorageKey,
+    /// Encoded `(ECPoint, votes)` committee vector for `PREFIX_COMMITTEE`.
+    pub encoded_committee: Vec<u8>,
+    /// Per-member `(reward_key, delta)` increments added to `PREFIX_VOTER_REWARD_PER_COMMITTEE`.
+    pub voter_reward_deltas: Vec<(StorageKey, i128)>,
+    /// Whether the ordered public-key list matches the cached committee (so no `CommitteeChanged` event fires).
+    pub committee_unchanged: bool,
+    /// Whether the stored `PREFIX_COMMITTEE` value already equals the recomputed committee
+    /// (so canonical `NeoToken::on_persist` skips the storage write entirely).
+    pub skip_committee_write: bool,
 }
 
 impl NeoToken {
@@ -122,15 +147,268 @@ impl NeoToken {
                 && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
                 && !values.is_empty()
             {
+                let script_hashes: Vec<UInt160> = values
+                    .iter()
+                    .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+                    .collect();
                 let mut cache = COMMITTEE_DECODE_CACHE.write();
                 *cache = Some(CommitteeDecodeCache {
                     encoded: bytes.into_owned(),
                     committee: values.clone(),
+                    script_hashes,
                 });
                 return Ok(values);
             }
         }
         self.compute_committee_members(snapshot, settings)
+    }
+
+    /// Resolves the active committee block-reward `UInt160` script hash without
+    /// cloning all committee `ECPoint`/`BigInt` entries or re-hashing the pubkey.
+    pub(super) fn committee_reward_account_from_cache<S>(
+        &self,
+        snapshot: &S,
+        settings: &ProtocolSettings,
+        reward_index: usize,
+    ) -> CoreResult<Option<UInt160>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        #[cfg(test)]
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(item) = snapshot.try_get(&key) {
+            let bytes = item.value_bytes();
+            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+                && cache.encoded.as_slice() == bytes.as_ref()
+            {
+                return Ok(cache.script_hashes.get(reward_index).copied());
+            }
+            if !bytes.is_empty()
+                && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
+                && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
+                && !values.is_empty()
+            {
+                let script_hashes: Vec<UInt160> = values
+                    .iter()
+                    .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+                    .collect();
+                let target = script_hashes.get(reward_index).copied();
+                let mut cache = COMMITTEE_DECODE_CACHE.write();
+                *cache = Some(CommitteeDecodeCache {
+                    encoded: bytes.into_owned(),
+                    committee: values,
+                    script_hashes,
+                });
+                return Ok(target);
+            }
+        }
+        let computed = self.compute_committee_members(snapshot, settings)?;
+        Ok(computed
+            .get(reward_index)
+            .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash()))
+    }
+
+    /// Resolves the decoded committee and the active block-reward `UInt160`
+    /// script hash together, reusing the decode cache script hashes instead of
+    /// re-hashing a public key on every refresh height.
+    pub(super) fn committee_and_reward_account_from_cache<S>(
+        &self,
+        snapshot: &S,
+        settings: &ProtocolSettings,
+        reward_index: usize,
+    ) -> CoreResult<Option<(Vec<(ECPoint, BigInt)>, UInt160)>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        #[cfg(test)]
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(item) = snapshot.try_get(&key) {
+            let bytes = item.value_bytes();
+            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+                && cache.encoded.as_slice() == bytes.as_ref()
+            {
+                let Some(account) = cache.script_hashes.get(reward_index).copied() else {
+                    return Ok(None);
+                };
+                return Ok(Some((cache.committee.clone(), account)));
+            }
+            if !bytes.is_empty()
+                && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
+                && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
+                && !values.is_empty()
+            {
+                let script_hashes: Vec<UInt160> = values
+                    .iter()
+                    .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+                    .collect();
+                let account = script_hashes.get(reward_index).copied();
+                let mut cache = COMMITTEE_DECODE_CACHE.write();
+                *cache = Some(CommitteeDecodeCache {
+                    encoded: bytes.into_owned(),
+                    committee: values.clone(),
+                    script_hashes,
+                });
+                return Ok(account.map(|account| (values, account)));
+            }
+        }
+        let computed = self.compute_committee_members(snapshot, settings)?;
+        let Some(account) = computed
+            .get(reward_index)
+            .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+        else {
+            return Ok(None);
+        };
+        Ok(Some((computed, account)))
+    }
+
+    /// Resolves all active committee block-reward `UInt160` script hashes using
+    /// the decode cache when available.
+    pub fn committee_script_hashes_snapshot<S>(
+        &self,
+        snapshot: &S,
+        settings: &ProtocolSettings,
+    ) -> CoreResult<Vec<UInt160>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        #[cfg(test)]
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(item) = snapshot.try_get(&key) {
+            let bytes = item.value_bytes();
+            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+                && cache.encoded.as_slice() == bytes.as_ref()
+            {
+                return Ok(cache.script_hashes.clone());
+            }
+            if !bytes.is_empty()
+                && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
+                && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
+                && !values.is_empty()
+            {
+                let script_hashes: Vec<UInt160> = values
+                    .iter()
+                    .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+                    .collect();
+                let mut cache = COMMITTEE_DECODE_CACHE.write();
+                *cache = Some(CommitteeDecodeCache {
+                    encoded: bytes.into_owned(),
+                    committee: values,
+                    script_hashes: script_hashes.clone(),
+                });
+                return Ok(script_hashes);
+            }
+        }
+        let computed = self.compute_committee_members(snapshot, settings)?;
+        Ok(computed
+            .into_iter()
+            .map(|(pk, _)| Contract::create_signature_contract(pk).script_hash())
+            .collect())
+    }
+
+    /// Computes a deterministic batch refresh plan matching `NeoToken::on_persist`
+    /// and `NeoToken::post_persist` for empty blocks where voter state does not change.
+    pub fn committee_refresh_plan_snapshot<S>(
+        &self,
+        snapshot: &S,
+        settings: &ProtocolSettings,
+        gas_per_block: &BigInt,
+        gorgon_enabled: bool,
+    ) -> CoreResult<Option<CommitteeRefreshPlan>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        use crate::native::security_fixes::SafeArithmetic;
+
+        let committee_count = settings.committee_members_count();
+        if committee_count == 0 {
+            return Ok(None);
+        }
+        let validators_count = usize::try_from(settings.validators_count.max(0)).unwrap_or(0);
+        let old_committee = self.committee_from_cache_with_votes(snapshot, settings)?;
+        let new_committee = self.compute_committee_members(snapshot, settings)?;
+        if new_committee.len() != committee_count {
+            return Ok(None);
+        }
+        let committee_unchanged = old_committee.len() == new_committee.len()
+            && old_committee
+                .iter()
+                .zip(&new_committee)
+                .all(|((old_pk, _), (new_pk, _))| old_pk == new_pk);
+
+        let committee_key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        let skip_committee_write = snapshot.try_get(&committee_key).is_some()
+            && old_committee.len() == new_committee.len()
+            && old_committee
+                .iter()
+                .zip(&new_committee)
+                .all(|(old, new)| old == new);
+        let script_hashes: Vec<UInt160> = new_committee
+            .iter()
+            .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+            .collect();
+        let encoded_committee = Self::encode_committee_with_votes(&new_committee)?;
+
+        let m = i64::try_from(committee_count)
+            .map_err(|_| CoreError::native_contract("Committee count exceeds i64 capacity"))?;
+        let n = i64::try_from(validators_count)
+            .map_err(|_| CoreError::native_contract("Validators count exceeds i64 capacity"))?;
+        let mut voter_reward_each =
+            SafeArithmetic::safe_mul(gas_per_block, &BigInt::from(Self::VOTER_REWARD_RATIO))?;
+        voter_reward_each =
+            SafeArithmetic::safe_mul(&voter_reward_each, &BigInt::from(Self::DATOSHI_FACTOR))?;
+        voter_reward_each = SafeArithmetic::safe_mul(&voter_reward_each, &BigInt::from(m))?;
+        voter_reward_each = SafeArithmetic::safe_div(&voter_reward_each, &BigInt::from(m + n))?;
+        voter_reward_each = SafeArithmetic::safe_div(&voter_reward_each, &BigInt::from(100i64))?;
+
+        let mut voter_reward_deltas = Vec::with_capacity(new_committee.len());
+        for (idx, (pubkey, cached_votes)) in new_committee.iter().enumerate() {
+            let votes = if gorgon_enabled {
+                match self.get_candidate_state(snapshot, pubkey) {
+                    Ok(Some(state)) if state.registered => state.votes,
+                    _ => BigInt::zero(),
+                }
+            } else {
+                cached_votes.clone()
+            };
+            if votes.is_zero() || votes.is_negative() {
+                continue;
+            }
+            let factor = if idx < validators_count { 2i64 } else { 1i64 };
+            let scaled = SafeArithmetic::safe_mul(&BigInt::from(factor), &voter_reward_each)?;
+            let per_neo = SafeArithmetic::safe_div(&scaled, &votes)?;
+            let Some(delta_i128) = per_neo.to_i128().filter(|&v| v >= 0) else {
+                return Ok(None);
+            };
+            let reward_key = StorageKey::create_with_bytes(
+                Self::ID,
+                Self::PREFIX_VOTER_REWARD_PER_COMMITTEE,
+                pubkey.as_bytes(),
+            );
+            voter_reward_deltas.push((reward_key, delta_i128));
+        }
+
+        Ok(Some(CommitteeRefreshPlan {
+            script_hashes,
+            committee_key,
+            encoded_committee,
+            voter_reward_deltas,
+            committee_unchanged,
+            skip_committee_write,
+        }))
+    }
+
+    /// Reads a non-negative `i128` integer item from snapshot storage (`0` when absent).
+    pub fn read_non_negative_i128<S>(snapshot: &S, key: &StorageKey) -> Option<i128>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        match snapshot.try_get(key) {
+            Some(item) => item.to_bigint().to_i128().filter(|&v| v >= 0),
+            None => Some(0),
+        }
     }
 
     pub(super) fn decode_committee_with_votes_value(
@@ -294,14 +572,10 @@ impl NeoToken {
             return Ok(Vec::new());
         }
 
-        let mut standby_index: HashMap<Vec<u8>, usize> = HashMap::with_capacity(standby.len());
-        for (index, pk) in standby.iter().enumerate() {
-            standby_index.insert(pk.as_bytes().to_vec(), index);
-        }
-
-        let (blocked_accounts, blocked_ms, scan_started) =
-            PolicyContract::blocked_accounts_profiled(snapshot);
-        let has_blocked_accounts = !blocked_accounts.is_empty();
+        let policy = PolicyContract::new();
+        let scan_started =
+            neo_smart_contract::env_flags::persist_profile_enabled().then(std::time::Instant::now);
+        let mut blocked_count = 0usize;
 
         let mut scanned_candidates = 0usize;
         let mut votes_by_index = vec![BigInt::zero(); standby.len()];
@@ -316,7 +590,7 @@ impl NeoToken {
                 continue;
             }
             let pk_bytes = &suffix[1..];
-            let Some(&index) = standby_index.get(pk_bytes) else {
+            let Some(index) = standby.iter().position(|pk| pk.as_bytes() == pk_bytes) else {
                 continue;
             };
 
@@ -325,17 +599,19 @@ impl NeoToken {
                 continue;
             }
 
-            if has_blocked_accounts {
-                let Ok(pk) = ECPoint::decode_compressed_with_curve(
-                    neo_cryptography::ECCurve::Secp256r1,
-                    pk_bytes,
-                ) else {
-                    continue;
-                };
-                let account = Contract::create_signature_contract(pk).script_hash();
-                if blocked_accounts.contains(&account) {
-                    continue;
-                }
+            let Ok(pk) = ECPoint::decode_compressed_with_curve(
+                neo_cryptography::ECCurve::Secp256r1,
+                pk_bytes,
+            ) else {
+                continue;
+            };
+            let account = Contract::create_signature_contract(pk).script_hash();
+            if policy
+                .is_blocked_snapshot(snapshot, &account)
+                .native_err()?
+            {
+                blocked_count += 1;
+                continue;
             }
 
             votes_by_index[index] = state.votes;
@@ -343,8 +619,7 @@ impl NeoToken {
         if let Some(started) = scan_started {
             tracing::info!(
                 target: "neo",
-                blocked_ms,
-                blocked_count = blocked_accounts.len(),
+                blocked_count,
                 scan_ms = started.elapsed().as_secs_f64() * 1_000.0,
                 scanned_candidates,
                 "neo-token standby committee scan profile"
@@ -390,14 +665,53 @@ impl NeoToken {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let committee = self.committee_from_cache_with_votes(snapshot, settings)?;
-        let mut validators: Vec<ECPoint> = committee
-            .into_iter()
-            .take(validators_count)
-            .map(|(pk, _)| pk)
-            .collect();
-        validators.sort();
-        Ok(validators)
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        #[cfg(test)]
+        let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(item) = snapshot.try_get(&key) {
+            let bytes = item.value_bytes();
+            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+                && cache.encoded.as_slice() == bytes.as_ref()
+            {
+                return Ok(sorted_validators(
+                    cache
+                        .committee
+                        .iter()
+                        .take(validators_count)
+                        .map(|(pk, _)| pk.clone()),
+                ));
+            }
+            if !bytes.is_empty()
+                && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
+                && let Ok(values) = Self::decode_committee_with_votes_value(stack_value)
+                && !values.is_empty()
+            {
+                let validators = sorted_validators(
+                    values
+                        .iter()
+                        .take(validators_count)
+                        .map(|(pk, _)| pk.clone()),
+                );
+                let script_hashes: Vec<UInt160> = values
+                    .iter()
+                    .map(|(pk, _)| Contract::create_signature_contract(pk.clone()).script_hash())
+                    .collect();
+                let mut cache = COMMITTEE_DECODE_CACHE.write();
+                *cache = Some(CommitteeDecodeCache {
+                    encoded: bytes.into_owned(),
+                    committee: values,
+                    script_hashes,
+                });
+                return Ok(validators);
+            }
+        }
+        let committee = self.compute_committee_members(snapshot, settings)?;
+        Ok(sorted_validators(
+            committee
+                .into_iter()
+                .take(validators_count)
+                .map(|(pk, _)| pk),
+        ))
     }
 }
 

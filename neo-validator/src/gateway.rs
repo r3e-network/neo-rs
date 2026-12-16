@@ -333,19 +333,21 @@ impl ProxyGateway {
             Ok(permit) => permit,
             Err(error) => return unavailable(id, &error.to_string()),
         };
-        if let Err(error) = self.pin_upstream(permit).await {
-            return unavailable(id, &error.to_string());
-        }
-        if !self.gates.permit_is_current(self.node.kind(), permit) {
-            return unavailable(id, "validation state changed before forwarding");
-        }
-        let response_bytes = match self.node.send_raw(&canonical_bytes).await {
-            Ok(bytes) => bytes,
-            Err(error) => return unavailable(id, &error.to_string()),
+        let response_bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, async {
+            self.pin_upstream(permit).await?;
+            if !self.gates.permit_is_current(self.node.kind(), permit) {
+                anyhow::bail!("validation state changed before forwarding");
+            }
+            let bytes = self.node.send_raw(&canonical_bytes).await?;
+            self.pin_upstream(permit).await?;
+            Ok::<Vec<u8>, anyhow::Error>(bytes)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return unavailable(id, &error.to_string()),
+            Err(_) => return unavailable(id, "upstream proxy request timed out"),
         };
-        if let Err(error) = self.pin_upstream(permit).await {
-            return unavailable(id, &error.to_string());
-        }
         if !self.gates.permit_is_current(self.node.kind(), permit) {
             return unavailable(
                 id,
@@ -459,16 +461,20 @@ impl AdminApi {
             );
         }
         match (method, path.as_str()) {
-            (hyper::Method::GET, "/status") => match self.executor.height() {
-                Ok(local_height) => json_response(
-                    StatusCode::OK,
-                    json!({
-                        "validator": self.gates.status(),
-                        "local_executor_height": local_height,
-                    }),
-                ),
-                Err(error) => unavailable(Value::Null, &error.to_string()),
-            },
+            (hyper::Method::GET, "/status") => {
+                let executor = Arc::clone(&self.executor);
+                match tokio::task::spawn_blocking(move || executor.height()).await {
+                    Ok(Ok(local_height)) => json_response(
+                        StatusCode::OK,
+                        json!({
+                            "validator": self.gates.status(),
+                            "local_executor_height": local_height,
+                        }),
+                    ),
+                    Ok(Err(error)) => unavailable(Value::Null, &error.to_string()),
+                    Err(error) => unavailable(Value::Null, &error.to_string()),
+                }
+            }
             (hyper::Method::POST, "/resume") => {
                 let bytes = match read_bounded(request.into_body(), self.max_request_bytes).await {
                     Ok(bytes) => bytes,
@@ -508,10 +514,13 @@ impl AdminApi {
                         "invalid baseline block hash",
                     );
                 };
-                let local_height = match self.executor.height() {
-                    Ok(height) => height,
-                    Err(error) => return unavailable(Value::Null, &error.to_string()),
-                };
+                let executor = Arc::clone(&self.executor);
+                let local_height =
+                    match tokio::task::spawn_blocking(move || executor.height()).await {
+                        Ok(Ok(height)) => height,
+                        Ok(Err(error)) => return unavailable(Value::Null, &error.to_string()),
+                        Err(error) => return unavailable(Value::Null, &error.to_string()),
+                    };
                 if let Err(error) = self.gates.validate_resume(
                     &resume.incident_id,
                     resume.height,
@@ -530,8 +539,23 @@ impl AdminApi {
                     "height": resume.height,
                     "block_hash": resume.block_hash,
                 });
-                if let Err(error) = self.audit.append("manual_recovery", &record) {
-                    return unavailable(Value::Null, &format!("recovery audit failed: {error}"));
+                let audit = self.audit.clone();
+                match tokio::task::spawn_blocking(move || audit.append("manual_recovery", &record))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        return unavailable(
+                            Value::Null,
+                            &format!("recovery audit failed: {error}"),
+                        );
+                    }
+                    Err(error) => {
+                        return unavailable(
+                            Value::Null,
+                            &format!("recovery audit failed: {error}"),
+                        );
+                    }
                 }
                 match self
                     .gates

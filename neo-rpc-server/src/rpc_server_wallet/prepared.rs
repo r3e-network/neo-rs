@@ -205,33 +205,8 @@ pub(super) fn authorization_json(
         };
 
         if context.is_complete() {
-            if let Some((_m, points)) = ContractHelper::parse_multi_sig_contract(context.script()) {
-                let mut ordered: Vec<(usize, &[u8])> = context
-                    .collected_signatures()
-                    .into_iter()
-                    .filter_map(|(pk, sig)| {
-                        points
-                            .iter()
-                            .position(|p| p.as_slice() == pk)
-                            .map(|idx| (idx, sig))
-                    })
-                    .collect();
-                // C# OrderByDescending(p => p.Index)
-                ordered.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
-                for (slot, (_, sig)) in ordered.into_iter().enumerate().take(parameters.len()) {
-                    parameters[slot] = json!({
-                        "type": "Signature",
-                        "value": neo_cryptography::Base64::encode(sig),
-                    });
-                }
-            } else if let Some((_, sig)) = context.collected_signatures().first()
-                && !parameters.is_empty()
-            {
-                parameters[0] = json!({
-                    "type": "Signature",
-                    "value": neo_cryptography::Base64::encode(sig),
-                });
-            }
+            let collected = context.collected_signatures();
+            apply_signatures_to_parameters(&mut parameters, context.script(), &collected);
         }
 
         let script_val = if context.script().is_empty() {
@@ -290,4 +265,70 @@ impl PreparedTransaction {
 pub(super) enum WalletAuthorization {
     Signed(Transaction),
     Pending(Value),
+}
+
+fn apply_signatures_to_parameters(
+    parameters: &mut [Value],
+    script: &[u8],
+    collected: &[(&[u8], &[u8])],
+) {
+    let sig_slots: Vec<usize> = parameters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, param)| {
+            (param.get("type").and_then(Value::as_str) == Some("Signature")).then_some(idx)
+        })
+        .collect();
+    if let Some((_m, points)) = ContractHelper::parse_multi_sig_contract(script) {
+        let mut ordered: Vec<(usize, &[u8])> = collected
+            .iter()
+            .filter_map(|&(pk, sig)| {
+                points
+                    .iter()
+                    .position(|p| p.as_slice() == pk)
+                    .map(|idx| (idx, sig))
+            })
+            .collect();
+        // C# OrderByDescending(p => p.Index)
+        ordered.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+        for (slot_idx, (_, sig)) in ordered.into_iter().enumerate().take(sig_slots.len()) {
+            parameters[sig_slots[slot_idx]] = json!({
+                "type": "Signature",
+                "value": neo_cryptography::Base64::encode(sig),
+            });
+        }
+    } else if let Some((_, sig)) = collected.first()
+        && let Some(&slot) = sig_slots.first()
+    {
+        parameters[slot] = json!({
+            "type": "Signature",
+            "value": neo_cryptography::Base64::encode(sig),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_signatures_targets_signature_slots_without_clobbering_non_signature_params() {
+        let mut params = vec![
+            json!({ "type": "Integer" }),
+            json!({ "type": "Signature" }),
+            json!({ "type": "ByteArray" }),
+        ];
+        let pk = [0x02u8; 33];
+        let sig = [0xAAu8; 64];
+        apply_signatures_to_parameters(&mut params, &[0x40], &[(&pk, &sig)]);
+        assert_eq!(params[0], json!({ "type": "Integer" }));
+        assert_eq!(
+            params[1],
+            json!({
+                "type": "Signature",
+                "value": neo_cryptography::Base64::encode(sig),
+            })
+        );
+        assert_eq!(params[2], json!({ "type": "ByteArray" }));
+    }
 }

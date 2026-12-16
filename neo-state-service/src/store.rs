@@ -10,8 +10,9 @@ use super::state_root::CURRENT_VERSION;
 use crate::StateStoreService;
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
+use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::store::Store;
-use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache};
+use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStore, SeekDirection, StoreCache};
 use neo_storage::{StorageItem, StorageKey};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -52,9 +53,10 @@ pub struct StateRootStore {
     local_root_index: AtomicU64,
     validated_root_index: AtomicU64,
     reference_root_fetcher: Mutex<Option<Arc<dyn Fn(u32) -> Option<UInt256> + Send + Sync>>>,
-    /// Roots staged in live block snapshots; entries are consumed on commit or rollback.
-    staged_local_roots: Mutex<HashMap<u32, UInt256>>,
-    write_lock: Mutex<()>,
+    /// Serializes root writers and holds the roots staged in live block
+    /// snapshots; entries are consumed on commit or rollback. Combining both in
+    /// one lock keeps staging and committing to a single acquisition.
+    write_lock: Mutex<HashMap<u32, UInt256>>,
 }
 
 impl std::fmt::Debug for StateRootStore {
@@ -90,26 +92,8 @@ impl StateRootStore {
             local_root_index: AtomicU64::new(encode_root_index(local_index)),
             validated_root_index: AtomicU64::new(encode_root_index(validated_index)),
             reference_root_fetcher: Mutex::new(None),
-            staged_local_roots: Mutex::new(HashMap::new()),
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(HashMap::new()),
         })
-    }
-
-    fn stage_local_root_progress(
-        &self,
-        state_root: &StateRoot,
-        snapshot: &PersistenceDataCache,
-    ) -> bool {
-        if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
-            return false;
-        }
-        if self
-            .local_root_index_opt()
-            .is_some_and(|current| state_root.index <= current)
-        {
-            return true;
-        }
-        stage_progress_in_snapshot(snapshot, PREFIX_LOCAL_ROOT_INDEX, state_root.index).is_ok()
     }
 
     fn accept_local_root(&self, state_root: &StateRoot) -> bool {
@@ -138,7 +122,7 @@ impl StateRootStore {
             .flatten()
             .is_some_and(|index| index >= state_root.index);
         if !cursor_is_committed {
-            let mut cache = StoreCache::new_from_store(self.store.clone(), false);
+            let mut cache = lightweight_store_cache(self.store.clone(), false);
             if stage_progress(&cache, PREFIX_LOCAL_ROOT_INDEX, state_root.index).is_err()
                 || cache.try_commit().is_err()
             {
@@ -160,11 +144,11 @@ impl StateRootStore {
         {
             return false;
         }
-        if let Some(expected) = self
-            .reference_root_fetcher
-            .lock()
-            .as_ref()
-            .and_then(|fetch| fetch(state_root.index))
+        // Invoke external reference_root_fetcher and cryptographic witness verification
+        // without holding `self.write_lock`, avoiding re-entrant deadlocks and stalls
+        // on concurrent block-commit staging.
+        let fetcher = self.reference_root_fetcher.lock().clone();
+        if let Some(expected) = fetcher.and_then(|fetch| fetch(state_root.index))
             && expected != state_root.root_hash
         {
             warn!(
@@ -177,15 +161,23 @@ impl StateRootStore {
             return false;
         }
 
-        let snapshot = StoreCache::new_from_store(self.store.clone(), true)
+        let snapshot = lightweight_store_cache(self.store.clone(), true)
             .data_cache()
             .clone_cache();
         if !state_root.verify(&self.settings, &snapshot) {
             return false;
         }
 
+        let _write_guard = self.write_lock.lock();
+        if self
+            .validated_root_index_opt()
+            .is_some_and(|current| state_root.index <= current)
+        {
+            return false;
+        }
+
         let key = state_root_record_key(state_root.index);
-        let mut cache = StoreCache::new_from_store(self.store.clone(), false);
+        let mut cache = lightweight_store_cache(self.store.clone(), false);
         let existing_item = cache.get(&key);
         if let Some(item) = &existing_item {
             let Some(existing) = deserialize_state_root_record(state_root.index, item.value())
@@ -238,10 +230,10 @@ impl StateRootStore {
 impl StateStoreService for StateRootStore {
     fn on_new_state_root(&self, state_root: StateRoot) -> bool {
         // Root records and monotonic progress share transactions. Serializing
-        // writers prevents an older concurrent notification from overwriting a
-        // newer cursor after the atomic in-memory fetch_max has advanced.
-        let _guard = self.write_lock.lock();
+        // writes under `write_lock` prevents an older concurrent notification from
+        // overwriting a newer cursor; heavy verification runs before locking.
         if state_root.witness.is_none() {
+            let _guard = self.write_lock.lock();
             self.accept_local_root(&state_root)
         } else {
             self.accept_validated_root(state_root)
@@ -249,18 +241,21 @@ impl StateStoreService for StateRootStore {
     }
 
     fn stage_local_root(&self, state_root: &StateRoot, snapshot: &PersistenceDataCache) -> bool {
-        let _guard = self.write_lock.lock();
-        if !self.stage_local_root_progress(state_root, snapshot) {
+        if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
             return false;
         }
+        let mut staged_local_roots = self.write_lock.lock();
         if self
             .local_root_index_opt()
-            .is_none_or(|current| state_root.index > current)
+            .is_some_and(|current| state_root.index <= current)
         {
-            self.staged_local_roots
-                .lock()
-                .insert(state_root.index, state_root.root_hash);
+            return true;
         }
+        if stage_progress_in_snapshot(snapshot, PREFIX_LOCAL_ROOT_INDEX, state_root.index).is_err()
+        {
+            return false;
+        }
+        staged_local_roots.insert(state_root.index, state_root.root_hash);
         true
     }
 
@@ -268,8 +263,8 @@ impl StateStoreService for StateRootStore {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
             return false;
         }
-        let _guard = self.write_lock.lock();
-        if let Some(expected) = self.staged_local_roots.lock().remove(&state_root.index) {
+        let mut staged_local_roots = self.write_lock.lock();
+        if let Some(expected) = staged_local_roots.remove(&state_root.index) {
             if expected != state_root.root_hash {
                 return false;
             }
@@ -283,8 +278,7 @@ impl StateStoreService for StateRootStore {
     }
 
     fn discard_staged_local_root(&self, index: u32) {
-        let _guard = self.write_lock.lock();
-        self.staged_local_roots.lock().remove(&index);
+        self.write_lock.lock().remove(&index);
     }
 
     fn local_root_index(&self) -> u64 {
@@ -348,14 +342,26 @@ fn stage_progress_in_snapshot(
     prefix: u8,
     index: u32,
 ) -> Result<(), String> {
-    let key = progress_key(prefix);
-    let item = StorageItem::from_bytes(u64::from(index).to_be_bytes().to_vec());
-    if snapshot.get(&key).is_some() {
-        snapshot.try_update(key, item)
-    } else {
-        snapshot.try_add(key, item)
-    }
-    .map_err(|error| error.to_string())
+    let mut key = Vec::with_capacity(std::mem::size_of::<i32>() + 1);
+    key.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    key.push(prefix);
+    let value = u64::from(index).to_be_bytes().to_vec();
+    snapshot
+        .stage_bulk_raw_singleton_write(key, value)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn lightweight_store_cache(store: Arc<dyn Store>, read_only: bool) -> StoreCache {
+    StoreCache::new_from_store_with_config(
+        store,
+        read_only,
+        DataCacheConfig {
+            enable_read_cache: false,
+            enable_hot_key_cache: false,
+            track_reads_in_write_cache: false,
+            ..DataCacheConfig::default()
+        },
+    )
 }
 
 fn recover_progress(
@@ -379,32 +385,70 @@ fn recover_progress(
         return Ok(Some(index));
     }
 
-    // Backward-compatible recovery for records written before explicit
-    // progress cursors existed. A signed record proves only validated progress;
-    // an unsigned record proves only local progress.
-    let mut recovered: Option<u32> = None;
+    // If the node has an explicit local cursor (modern format) and is querying validated
+    // progress, there are no legacy pre-cursor validated entries in `PREFIX_STATE_ROOT`:
+    // check `PREFIX_VALIDATED_STATE_ROOT` in O(1) and return None without scanning history.
+    if validated && read_progress(cache, PREFIX_LOCAL_ROOT_INDEX)?.is_some() {
+        let vprefix = StorageKey::new(
+            STATE_ROOT_STORAGE_ID,
+            vec![super::commit_handlers::PREFIX_VALIDATED_STATE_ROOT],
+        );
+        for (key, item) in
+            ReadOnlyStore::seek_limited(cache, Some(&vprefix), None, SeekDirection::Backward, 16)
+        {
+            let raw = key.key();
+            if raw.len() == 5 && raw[0] == super::commit_handlers::PREFIX_VALIDATED_STATE_ROOT {
+                let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                if deserialize_state_root_record(index, item.value())
+                    .is_some_and(|r| r.version == CURRENT_VERSION && r.witness.is_some())
+                {
+                    return Ok(Some(index));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    // Bounded backward seek recovery for legacy databases written before explicit
+    // progress cursors existed.
+    const BATCH: usize = 64;
     let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
-    for (key, item) in cache.find(Some(&prefix), SeekDirection::Forward) {
-        let raw = key.key();
-        if raw.len() != 5 || raw[0] != PREFIX_STATE_ROOT {
-            continue;
+    let mut cursor: Option<StorageKey> = None;
+    loop {
+        let rows = ReadOnlyStore::seek_limited(
+            cache,
+            Some(&prefix),
+            cursor.as_ref(),
+            SeekDirection::Backward,
+            BATCH,
+        );
+        let row_count = rows.len();
+        for (key, item) in rows {
+            let raw = key.key();
+            if raw.len() == 5 && raw[0] == PREFIX_STATE_ROOT {
+                let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                let record =
+                    deserialize_state_root_record(index, item.value()).ok_or_else(|| {
+                        StateServiceError::new(format!(
+                            "malformed persisted state-root record at height {index}"
+                        ))
+                    })?;
+                if record.version != CURRENT_VERSION {
+                    return Err(StateServiceError::new(format!(
+                        "unsupported persisted state-root version at height {index}"
+                    )));
+                }
+                if record.witness.is_some() == validated {
+                    return Ok(Some(index));
+                }
+            }
+            cursor = Some(key);
         }
-        let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-        let record = deserialize_state_root_record(index, item.value()).ok_or_else(|| {
-            StateServiceError::new(format!(
-                "malformed persisted state-root record at height {index}"
-            ))
-        })?;
-        if record.version != CURRENT_VERSION {
-            return Err(StateServiceError::new(format!(
-                "unsupported persisted state-root version at height {index}"
-            )));
-        }
-        if record.witness.is_some() == validated {
-            recovered = Some(recovered.map_or(index, |cur| cur.max(index)));
+        if row_count < BATCH {
+            break;
         }
     }
-    Ok(recovered)
+    Ok(None)
 }
 
 #[cfg(test)]

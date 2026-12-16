@@ -70,6 +70,18 @@ impl TemporaryStorage {
         }
     }
 
+    /// Returns `true` if any temporary-storage expiration metadata entry exists in `snapshot`.
+    pub fn has_any_valid_till_entries<S>(snapshot: &S) -> bool
+    where
+        S: neo_storage::persistence::ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let prefix = StorageKey::new(Self::ID, vec![PREFIX_VALID_TILL]);
+        snapshot
+            .find(Some(&prefix), SeekDirection::Forward)
+            .next()
+            .is_some()
+    }
+
     /// Declares the TemporaryStorage method table in C# declaration order.
     fn native_methods() -> Vec<NativeMethod> {
         neo_native_methods![
@@ -629,7 +641,9 @@ fn persisting_timestamp(engine: &ApplicationEngine) -> CoreResult<u64> {
 
 /// Resolves the ID of the calling contract.
 fn calling_contract_id(engine: &ApplicationEngine) -> CoreResult<i32> {
-    let hash = engine.calling_script_hash();
+    let hash = engine.get_calling_script_hash().ok_or_else(|| {
+        Error::invalid_operation("TemporaryStorage requires a calling contract".to_string())
+    })?;
     contract_id_of_cache(engine.snapshot_cache().as_ref(), &hash)
 }
 

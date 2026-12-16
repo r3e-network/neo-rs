@@ -195,12 +195,23 @@ impl Bls12381Crypto {
                 }
             })
             .collect::<CryptoResult<Vec<_>>>()?;
+        let signature = Self::parse_signature(
+            aggregated_signature,
+            "Invalid signature encoding",
+            "Signature not in G1 subgroup",
+        )?;
         let public_key_refs: Vec<&PublicKey> = public_keys.iter().collect();
         let aggregate = AggregatePublicKey::aggregate(&public_key_refs, false)
             .map_err(|_| CryptoError::invalid_key("Invalid public key in aggregation"))?;
-        let aggregate = aggregate.to_public_key().to_bytes();
+        let agg_pk = aggregate.to_public_key();
+        if agg_pk.validate().is_err() {
+            return Ok(false);
+        }
 
-        Self::verify(message, aggregated_signature, &aggregate)
+        Ok(
+            signature.verify(false, message, NEO_BLS_DST, &[], &agg_pk, false)
+                == BLST_ERROR::BLST_SUCCESS,
+        )
     }
 }
 

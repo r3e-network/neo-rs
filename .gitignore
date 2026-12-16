@@ -207,3 +207,9 @@ Data_MPT_*/
 # Temporary replay data
 state-root-diff-memory/
 
+# Local agent workflows and parity oracle build outputs
+/.agents/
+/tools/parity-oracle/csharp-oracle/bin/
+/tools/parity-oracle/csharp-oracle/obj/
+/tools/parity-oracle/last_report.json
+

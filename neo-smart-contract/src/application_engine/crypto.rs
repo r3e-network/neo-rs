@@ -25,9 +25,12 @@ impl ApplicationEngine {
     /// Pop order matching C# `ApplicationEngine.CheckMultisig(byte[][] pubkeys, byte[][] signatures)`:
     /// pubkeys on top, signatures below.
     pub fn crypto_check_multisig(&mut self) -> Result<bool, String> {
-        // Pop public keys first (top of stack), then signatures below.
-        let public_keys = self.pop_sig_elements()?;
-        let signatures = self.pop_sig_elements()?;
+        // Pop public keys first (top of stack), then signatures below without
+        // eagerly materializing byte buffers until counts and gas succeed.
+        let public_keys = self.pop_sig_element_items()?;
+        let signatures = self.pop_sig_element_items()?;
+        // C# ApplicationEngine.Crypto.cs:68 calls ScriptContainer.GetSignData before m/n checks and AddFee.
+        let message_bytes = self.get_sign_data()?;
         let n = public_keys.len();
         let m = signatures.len();
         if n == 0 {
@@ -48,11 +51,20 @@ impl ApplicationEngine {
             self.add_cpu_fee(CHECK_SIG_PRICE.saturating_mul(n as i64))
                 .map_err(|e| e.to_string())?;
         }
-        let message_bytes = self.get_sign_data()?;
         let mut i = 0;
         let mut j = 0;
         while i < m && j < n {
-            if self.verify_signature(&message_bytes, &public_keys[j], &signatures[i])? {
+            let verified = match (&public_keys[j], &signatures[i]) {
+                (StackItem::ByteString(pk), StackItem::ByteString(sig)) => {
+                    self.verify_signature(&message_bytes, pk, sig)?
+                }
+                (pk_item, sig_item) => {
+                    let pk = pk_item.as_bytes().map_err(|e| e.to_string())?;
+                    let sig = sig_item.as_bytes().map_err(|e| e.to_string())?;
+                    self.verify_signature(&message_bytes, &pk, &sig)?
+                }
+            };
+            if verified {
                 i += 1;
             }
             j += 1;
@@ -73,35 +85,40 @@ impl ApplicationEngine {
         sign_data.extend_from_slice(&hash.as_bytes());
         Ok(sign_data)
     }
-    /// Pop signature elements from stack - handles Array/Struct and N+items format
-    fn pop_sig_elements(&mut self) -> Result<Vec<Vec<u8>>, String> {
+    /// Pop signature element items from stack without copying large byte buffers prematurely.
+    fn pop_sig_element_items(&mut self) -> Result<Vec<StackItem>, String> {
+        fn validate_sig_item(item: &StackItem) -> Result<(), String> {
+            if item.is_null() {
+                return Err("The element can't be null.".to_string());
+            }
+            match item {
+                StackItem::ByteString(_)
+                | StackItem::Buffer(_)
+                | StackItem::Integer(_)
+                | StackItem::Boolean(_) => Ok(()),
+                other => other.as_bytes().map(|_| ()).map_err(|e| e.to_string()),
+            }
+        }
+
         let item = self.pop()?;
-        match &item {
+        match item {
             StackItem::Array(arr) => {
                 let items = arr.items();
-                let mut result = Vec::with_capacity(items.len());
-                for item in items {
-                    if item.is_null() {
-                        return Err("The element can't be null.".to_string());
-                    }
-                    result.push(item.as_bytes().map_err(|e| e.to_string())?);
+                for elem in &items {
+                    validate_sig_item(elem)?;
                 }
-                Ok(result)
+                Ok(items)
             }
             StackItem::Struct(structure) => {
                 let items = structure.items();
-                let mut result = Vec::with_capacity(items.len());
-                for item in items {
-                    if item.is_null() {
-                        return Err("The element can't be null.".to_string());
-                    }
-                    result.push(item.as_bytes().map_err(|e| e.to_string())?);
+                for elem in &items {
+                    validate_sig_item(elem)?;
                 }
-                Ok(result)
+                Ok(items)
             }
-            _ => {
+            other => {
                 // Integer format: pop N items
-                let count = item
+                let count = other
                     .as_int()
                     .map_err(|e| e.to_string())?
                     .try_into()
@@ -118,7 +135,9 @@ impl ApplicationEngine {
                 }
                 let mut result = Vec::with_capacity(count);
                 for _ in 0..count {
-                    result.push(self.pop_bytes()?);
+                    let elem = self.pop()?;
+                    validate_sig_item(&elem)?;
+                    result.push(elem);
                 }
                 Ok(result)
             }

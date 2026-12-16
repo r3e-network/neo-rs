@@ -15,15 +15,301 @@
 
 use super::GasToken;
 use crate::native::fungible_token::PREFIX_ACCOUNT as ACCOUNT_PREFIX;
+use crate::native::security_fixes::{ReentrancyGuardType, SecurityContext};
 use crate::native::{LedgerContract, NativeContract, NativeHelpers, NeoToken, PolicyContract};
 use neo_cryptography::Hex;
+use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_smart_contract::impl_native_contract;
+use neo_smart_contract::storage_context::StorageContext;
 use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
+use neo_vm::StackItem;
 use num_bigint::BigInt;
+
+fn emit_gas_transfer_notification_i128(
+    engine: &mut ApplicationEngine,
+    contract_hash: UInt160,
+    from: Option<&UInt160>,
+    to: Option<&UInt160>,
+    amount: i128,
+) -> CoreResult<()> {
+    // All callers (`GasToken::on_persist`, `try_direct_transfer_plain_i128`, and
+    // the `NeoToken::post_persist` fast mint) are terminal native operations
+    // after which no VM script can observe `System.Runtime.GetNotifications`.
+    // When receipts, event streams, diagnostics, and verification are all
+    // disabled, skip building unused `NotifyEventArgs` payloads.
+    if engine.can_skip_unobserved_terminal_notification() {
+        return Ok(());
+    }
+    let amount_item = if let Ok(small) = i64::try_from(amount) {
+        StackItem::from_i64(small)
+    } else {
+        StackItem::from_int(BigInt::from(amount))
+    };
+    let from_item = from.map_or_else(StackItem::null, |addr| {
+        StackItem::from_byte_string(addr.to_bytes())
+    });
+    let to_item = to.map_or_else(StackItem::null, |addr| {
+        StackItem::from_byte_string(addr.to_bytes())
+    });
+    engine
+        .send_notification(
+            contract_hash,
+            "Transfer".to_string(),
+            vec![from_item, to_item, amount_item],
+        )
+        .map_err(CoreError::native_contract)
+}
+
+impl GasToken {
+    fn flush_pending_sender_burn_fast(
+        &self,
+        context: &StorageContext,
+        engine: &mut ApplicationEngine,
+        pending: &mut Option<(UInt160, i128)>,
+    ) -> CoreResult<()> {
+        let Some((sender, new_balance)) = pending.take() else {
+            return Ok(());
+        };
+        if new_balance == 0 {
+            let mut sender_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+            sender_suffix[0] = ACCOUNT_PREFIX;
+            sender_suffix[1..].copy_from_slice(&sender.as_bytes());
+            engine.delete_storage_item(context, &sender_suffix)?;
+        } else {
+            let sender_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
+            let (buf, len) = Self::encode_account_state_i128_fast(new_balance);
+            engine.put_native_storage_item_with_hint(
+                context,
+                sender_key,
+                buf[..len].to_vec(),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flush_total_supply_burn_fast(
+        &self,
+        context: &StorageContext,
+        engine: &mut ApplicationEngine,
+        total_burned: i128,
+    ) -> CoreResult<()> {
+        if total_burned == 0 {
+            return Ok(());
+        }
+        let snapshot = engine.snapshot_cache();
+        let supply_key = Self::total_supply_key();
+        let (supply_existed, current_opt) = match snapshot.try_get(&supply_key) {
+            Some(item) => (
+                true,
+                Self::decode_i128_signed_le(item.value_bytes().as_ref()),
+            ),
+            None => (false, Some(0)),
+        };
+        drop(snapshot);
+        if let Some(current) = current_opt {
+            if current < total_burned {
+                return Err(CoreError::native_contract(
+                    "Total supply cannot be negative".to_string(),
+                ));
+            }
+            let new_supply = current - total_burned;
+            let (buf, len) = Self::encode_i128_signed_le(new_supply);
+            // Match C# FungibleToken.Burn: keep PREFIX_TOTAL_SUPPLY present with `[]` when zero.
+            engine.put_native_storage_item_with_hint(
+                context,
+                supply_key,
+                buf[..len].to_vec(),
+                supply_existed,
+            )?;
+            return Ok(());
+        }
+        let delta = -BigInt::from(total_burned);
+        self.adjust_total_supply(context, engine, &delta)
+            .map(|_| ())
+    }
+
+    /// Fast canonical-equivalent GAS mint for `OnPersist` network-fee rewards
+    /// and `PostPersist` committee rewards when account/total-supply state is
+    /// canonical `i128` and no account is watched. Returns `Ok(false)` before
+    /// any write on any non-fast condition so the caller falls back to the
+    /// canonical `mint` path.
+    pub(crate) fn try_mint_plain_i128(
+        &self,
+        engine: &mut ApplicationEngine,
+        contract_hash: UInt160,
+        account: &UInt160,
+        amount: i128,
+    ) -> CoreResult<bool> {
+        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasMint)?;
+        if amount <= 0 || Self::has_watched_account() {
+            return Ok(false);
+        }
+        let context = engine.get_native_storage_context(&contract_hash)?;
+        let snapshot = engine.snapshot_cache();
+        let account_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, account);
+        let (account_existed, balance) = match snapshot.try_get(&account_key) {
+            None => (false, 0i128),
+            Some(item) => {
+                let bytes = item.value_bytes();
+                let decoded = if bytes.is_empty() {
+                    Some(0)
+                } else {
+                    Self::decode_account_balance_i128_fast(bytes.as_ref())
+                };
+                match decoded {
+                    Some(value) if value >= 0 => (true, value),
+                    _ => return Ok(false),
+                }
+            }
+        };
+        let Some(new_balance) = balance.checked_add(amount) else {
+            return Ok(false);
+        };
+        let supply_key = Self::total_supply_key();
+        let (supply_existed, supply) = match snapshot.try_get(&supply_key) {
+            None => (false, 0i128),
+            Some(item) => {
+                let bytes = item.value_bytes();
+                let decoded = if bytes.is_empty() {
+                    Some(0)
+                } else {
+                    Self::decode_i128_signed_le(bytes.as_ref())
+                };
+                match decoded {
+                    Some(value) if value >= 0 => (true, value),
+                    _ => return Ok(false),
+                }
+            }
+        };
+        let Some(new_supply) = supply.checked_add(amount) else {
+            return Ok(false);
+        };
+        drop(snapshot);
+
+        let (account_buf, account_len) = Self::encode_account_state_i128_fast(new_balance);
+        let (supply_buf, supply_len) = Self::encode_i128_signed_le(new_supply);
+        engine.put_native_storage_items_batch_with_hints_array(
+            &context,
+            [
+                (
+                    account_key,
+                    account_buf[..account_len].to_vec(),
+                    account_existed,
+                ),
+                (
+                    supply_key,
+                    supply_buf[..supply_len].to_vec(),
+                    supply_existed,
+                ),
+            ],
+        )?;
+        emit_gas_transfer_notification_i128(engine, contract_hash, None, Some(account), amount)?;
+        Ok(true)
+    }
+
+    fn try_direct_transfer_plain_i128_inner(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+        witness_prechecked: bool,
+    ) -> CoreResult<Option<bool>> {
+        if amount < 0 || Self::has_watched_account() {
+            return Ok(None);
+        }
+        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
+        let contract_hash = self.hash();
+        if !witness_prechecked
+            && engine.check_witness_hash_direct_entry(from, &contract_hash) != Some(true)
+        {
+            return Ok(None);
+        }
+        if amount == 0 {
+            emit_gas_transfer_notification_i128(engine, contract_hash, Some(from), Some(to), 0)?;
+            return Ok(Some(true));
+        }
+
+        let snapshot = engine.snapshot_cache();
+        let from_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, from);
+        let Some(from_balance) = snapshot
+            .try_get(&from_key)
+            .map(|item| Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()))
+            .unwrap_or(Some(0))
+        else {
+            return Ok(None);
+        };
+        if from_balance < amount {
+            return Ok(None);
+        }
+
+        if from == to {
+            if from_balance.checked_add(amount).is_none() {
+                return Ok(None);
+            }
+            drop(snapshot);
+            emit_gas_transfer_notification_i128(
+                engine,
+                contract_hash,
+                Some(from),
+                Some(to),
+                amount,
+            )?;
+            return Ok(Some(true));
+        }
+
+        let to_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, to);
+        let (to_existed, Some(to_balance)) = (match snapshot.try_get(&to_key) {
+            Some(item) => (
+                true,
+                Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()),
+            ),
+            None => (false, Some(0)),
+        }) else {
+            return Ok(None);
+        };
+        let new_from = from_balance - amount;
+        let Some(new_to) = to_balance.checked_add(amount) else {
+            return Ok(None);
+        };
+        drop(snapshot);
+
+        let context = StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
+        let (to_buf, to_len) = Self::encode_account_state_i128_fast(new_to);
+        if new_from == 0 {
+            let mut from_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+            from_suffix[0] = ACCOUNT_PREFIX;
+            from_suffix[1..].copy_from_slice(&from.as_bytes());
+            engine.delete_storage_item(&context, &from_suffix)?;
+            engine.put_native_storage_item_with_hint(
+                &context,
+                to_key,
+                to_buf[..to_len].to_vec(),
+                to_existed,
+            )?;
+        } else {
+            let (from_buf, from_len) = Self::encode_account_state_i128_fast(new_from);
+            engine.put_native_storage_items_batch_with_hints_array(
+                &context,
+                [
+                    (from_key, from_buf[..from_len].to_vec(), true),
+                    (to_key, to_buf[..to_len].to_vec(), to_existed),
+                ],
+            )?;
+        }
+
+        emit_gas_transfer_notification_i128(engine, contract_hash, Some(from), Some(to), amount)?;
+        Ok(Some(true))
+    }
+}
 
 impl NativeContract for GasToken {
     impl_native_contract!(
@@ -35,6 +321,26 @@ impl NativeContract for GasToken {
 
     fn id(&self) -> i32 {
         Self::ID
+    }
+
+    fn try_direct_transfer_plain_i128(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+    ) -> CoreResult<Option<bool>> {
+        self.try_direct_transfer_plain_i128_inner(engine, from, to, amount, false)
+    }
+
+    fn try_direct_transfer_plain_i128_preauthorized(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+    ) -> CoreResult<Option<bool>> {
+        self.try_direct_transfer_plain_i128_inner(engine, from, to, amount, true)
     }
 
     fn is_active_with(
@@ -92,9 +398,16 @@ impl NativeContract for GasToken {
         let block = engine
             .persisting_block_arc()
             .ok_or_else(|| CoreError::native_contract("No persisting block available"))?;
-        let block_hash = block.header.hash();
+        let contract_hash = self.hash();
+        let context = StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
+        let watched_enabled = Self::has_watched_account();
 
         let mut total_network_fee: i64 = 0;
+        let mut total_burned_fast: i128 = 0;
+        let mut pending_sender_burn: Option<(UInt160, i128)> = None;
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
         let policy = PolicyContract::new();
@@ -102,75 +415,148 @@ impl NativeContract for GasToken {
         // Burn system fee + network fee from each transaction sender
         for tx in &block.transactions {
             let Some(sender) = tx.sender() else { continue };
-            let total_fee = tx.system_fee() + tx.network_fee();
-            let burn_amount = BigInt::from(total_fee);
-            if Self::is_watched_account(&sender) {
-                let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
-                let sender_balance_key =
-                    StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender).to_array();
-                tracing::info!(
-                    target: "neo",
-                    block_index = block.index(),
-                    block_hash = %block_hash,
-                    tx_hash = %tx.hash(),
-                    sender = %sender,
-                    sender_balance_key = %format!("0x{}", Hex::encode(&sender_balance_key)),
-                    system_fee = tx.system_fee(),
-                    network_fee = tx.network_fee(),
-                    burn_amount = %burn_amount,
-                    pre_balance = %pre_balance,
-                    "watched GAS on_persist sender burn preparation"
-                );
+            let total_fee = i128::from(tx.system_fee()) + i128::from(tx.network_fee());
+
+            if pending_sender_burn
+                .as_ref()
+                .is_some_and(|(pending_sender, _)| *pending_sender != sender)
+            {
+                self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
             }
-            self.burn(engine, &sender, &burn_amount).map_err(|err| {
-                let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
-                if pre_balance < burn_amount {
-                    // Diagnostic: dump key state to understand why sender has insufficient GAS
-                    let total_supply = self.total_supply_snapshot(snapshot_ref);
-                    // Diagnostics only: a configuration without standby validators
-                    // has no BFT address to report, and constructing one would
-                    // panic inside the multi-sig script builder.
-                    let bft_account = {
-                        let validators = engine.protocol_settings().standby_validators();
-                        (!validators.is_empty()).then(|| {
-                            crate::native::helpers::NativeHelpers::get_bft_address(&validators)
-                        })
+
+            let burned_fast = if !watched_enabled && total_fee >= 0 {
+                if total_fee == 0 {
+                    true
+                } else if let Some(next_total) = total_burned_fast.checked_add(total_fee) {
+                    let maybe_balance = match &pending_sender_burn {
+                        Some((_, balance)) => Some(*balance),
+                        None => {
+                            let sender_key =
+                                StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
+                            snapshot_ref
+                                .try_get(&sender_key)
+                                .map(|item| {
+                                    Self::decode_account_balance_i128_fast(
+                                        item.value_bytes().as_ref(),
+                                    )
+                                })
+                                .unwrap_or(Some(0))
+                        }
                     };
-                    let bft_balance =
-                        bft_account.map(|account| self.balance_of_snapshot(snapshot_ref, &account));
-                    let ledger = LedgerContract::new();
-                    let current_idx = ledger.current_index(snapshot_ref).unwrap_or(999999);
-                    tracing::warn!(
+                    if let Some(balance) = maybe_balance
+                        && balance >= total_fee
+                    {
+                        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasBurn)?;
+                        let new_balance = balance - total_fee;
+                        pending_sender_burn = Some((sender, new_balance));
+                        emit_gas_transfer_notification_i128(
+                            engine,
+                            contract_hash,
+                            Some(&sender),
+                            None,
+                            total_fee,
+                        )?;
+                        total_burned_fast = next_total;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !burned_fast {
+                self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
+                self.flush_total_supply_burn_fast(&context, engine, total_burned_fast)?;
+                total_burned_fast = 0;
+                let burn_amount = BigInt::from(total_fee);
+                if Self::is_watched_account(&sender) {
+                    let block_hash = block.header.hash();
+                    let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                    let sender_balance_key =
+                        StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender)
+                            .to_array();
+                    tracing::info!(
                         target: "neo",
                         block_index = block.index(),
                         block_hash = %block_hash,
                         tx_hash = %tx.hash(),
                         sender = %sender,
+                        sender_balance_key = %format!("0x{}", Hex::encode(&sender_balance_key)),
                         system_fee = tx.system_fee(),
                         network_fee = tx.network_fee(),
                         burn_amount = %burn_amount,
                         pre_balance = %pre_balance,
-                        total_supply = %total_supply,
-                        bft_address = ?bft_account,
-                        bft_balance = ?bft_balance,
-                        ledger_current_index = current_idx,
-                        "insufficient sender balance before gas burn"
+                        "watched GAS on_persist sender burn preparation"
                     );
                 }
-                CoreError::native_contract(format!(
-                    "GasToken burn failed at block {} ({block_hash}), tx {} sender {sender} (system_fee={}, network_fee={}, burn={burn_amount}, balance={pre_balance}): {err}",
-                    block.index(),
-                    tx.hash(),
-                    tx.system_fee(),
-                    tx.network_fee()))
-            })?;
+                self.burn(engine, &sender, &burn_amount).map_err(|err| {
+                    let block_hash = block.header.hash();
+                    let pre_balance = self.balance_of_snapshot(snapshot_ref, &sender);
+                    if pre_balance < burn_amount {
+                        // Diagnostic: dump key state to understand why sender has insufficient GAS
+                        let total_supply = self.total_supply_snapshot(snapshot_ref);
+                        // Diagnostics only: a configuration without standby validators
+                        // has no BFT address to report, and constructing one would
+                        // panic inside the multi-sig script builder.
+                        let bft_account = {
+                            let validators = engine.protocol_settings().standby_validators();
+                            (!validators.is_empty()).then(|| {
+                                crate::native::helpers::NativeHelpers::get_bft_address(&validators)
+                            })
+                        };
+                        let bft_balance =
+                            bft_account.map(|account| self.balance_of_snapshot(snapshot_ref, &account));
+                        let ledger = LedgerContract::new();
+                        let current_idx = ledger.current_index(snapshot_ref).unwrap_or(999999);
+                        tracing::warn!(
+                            target: "neo",
+                            block_index = block.index(),
+                            block_hash = %block_hash,
+                            tx_hash = %tx.hash(),
+                            sender = %sender,
+                            system_fee = tx.system_fee(),
+                            network_fee = tx.network_fee(),
+                            burn_amount = %burn_amount,
+                            pre_balance = %pre_balance,
+                            total_supply = %total_supply,
+                            bft_address = ?bft_account,
+                            bft_balance = ?bft_balance,
+                            ledger_current_index = current_idx,
+                            "insufficient sender balance before gas burn"
+                        );
+                    }
+                    CoreError::native_contract(format!(
+                        "GasToken burn failed at block {} ({block_hash}), tx {} sender {sender} (system_fee={}, network_fee={}, burn={burn_amount}, balance={pre_balance}): {err}",
+                        block.index(),
+                        tx.hash(),
+                        tx.system_fee(),
+                        tx.network_fee()
+                    ))
+                })?;
+            }
+
             total_network_fee = total_network_fee.saturating_add(tx.network_fee());
 
-            total_network_fee = total_network_fee.saturating_sub(Self::notary_fee_deduction(
-                &policy,
-                snapshot_ref,
-                tx,
-            )?);
+            if !tx.attributes().is_empty() {
+                total_network_fee = total_network_fee.saturating_sub(Self::notary_fee_deduction(
+                    &policy,
+                    snapshot_ref,
+                    tx,
+                )?);
+            }
+        }
+
+        self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
+        self.flush_total_supply_burn_fast(&context, engine, total_burned_fast)?;
+
+        if total_network_fee < 0 {
+            return Err(CoreError::native_contract(
+                "Total network fee cannot be negative".to_string(),
+            ));
         }
 
         // Mint total network fee to the primary consensus node
@@ -194,8 +580,11 @@ impl NativeContract for GasToken {
                             primary_validator.clone(),
                         )
                         .script_hash();
-                    let mint_amount = BigInt::from(total_network_fee);
-                    self.mint(engine, &primary_account, &mint_amount, false)?;
+                    let amount = i128::from(total_network_fee);
+                    if !self.try_mint_plain_i128(engine, contract_hash, &primary_account, amount)? {
+                        let mint_amount = BigInt::from(total_network_fee);
+                        self.mint(engine, &primary_account, &mint_amount, false)?;
+                    }
                 }
             }
         }

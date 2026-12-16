@@ -58,17 +58,19 @@ where
                     *node = resolved;
                 }
                 NodeType::BranchNode => {
-                    if path.is_empty() {
-                        node = node
-                            .get_child_mut(BRANCH_VALUE_INDEX)
-                            .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
+                    let index = if path.is_empty() {
+                        BRANCH_VALUE_INDEX
                     } else {
-                        let index = path[0] as usize;
+                        let idx = path[0] as usize;
                         path = &path[1..];
-                        node = node.get_child_mut(index).ok_or_else(|| {
-                            MptError::invalid("branch node child index out of bounds")
-                        })?;
+                        idx
+                    };
+                    if node.child(index).is_none() {
+                        return Ok(None);
                     }
+                    node = node.get_child_mut(index).ok_or_else(|| {
+                        MptError::invalid("branch node child index out of bounds")
+                    })?;
                 }
                 NodeType::ExtensionNode => {
                     if path.starts_with(node.key()) {
@@ -128,6 +130,9 @@ where
                     Ok((Vec::new(), Some(node.clone())))
                 } else {
                     let nibble = path[0];
+                    if node.child(nibble as usize).is_none() {
+                        return Ok((Vec::new(), None));
+                    }
                     let child = node
                         .get_child_mut(nibble as usize)
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
@@ -247,10 +252,12 @@ where
                             Ordering::Equal => offset + 1,
                             Ordering::Greater => continue,
                         };
+                        let Some(child_arc) = child_slot.as_ref() else {
+                            continue;
+                        };
                         let mut new_path = path.clone();
                         new_path.push(nibble);
-                        // Use Arc::clone for efficient structural sharing
-                        let child = child_slot.as_ref().clone();
+                        let child = child_arc.as_ref().clone();
                         Self::traverse_inner(
                             cache,
                             Some(child),
@@ -263,25 +270,30 @@ where
                         )?;
                     }
                 } else {
-                    let child = children[BRANCH_VALUE_INDEX].as_ref().clone();
-                    Self::traverse_inner(
-                        cache,
-                        Some(child),
-                        path.clone(),
-                        from,
-                        offset,
-                        max_results,
-                        results,
-                        depth + 1,
-                    )?;
+                    if let Some(child_arc) = children[BRANCH_VALUE_INDEX].as_ref() {
+                        let child = child_arc.as_ref().clone();
+                        Self::traverse_inner(
+                            cache,
+                            Some(child),
+                            path.clone(),
+                            from,
+                            offset,
+                            max_results,
+                            results,
+                            depth + 1,
+                        )?;
+                    }
                     for (i, child_slot) in children.iter().enumerate().take(BRANCH_CHILD_COUNT - 1)
                     {
                         if max_results.is_some_and(|limit| results.len() >= limit) {
                             break;
                         }
+                        let Some(child_arc) = child_slot.as_ref() else {
+                            continue;
+                        };
                         let mut new_path = path.clone();
                         new_path.push(i as u8);
-                        let child = child_slot.as_ref().clone();
+                        let child = child_arc.as_ref().clone();
                         Self::traverse_inner(
                             cache,
                             Some(child),

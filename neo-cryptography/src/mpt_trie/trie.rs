@@ -1,5 +1,7 @@
 use super::MptCache;
-use super::cache::{GlobalNodeCache, MemorySnapshot, MptStoreSnapshot, NODE_KEY_PREFIX, node_key};
+use super::cache::{
+    GlobalNodeCache, MemorySnapshot, MptScratch, MptStoreSnapshot, NODE_KEY_PREFIX, node_key,
+};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 use super::node_type::NodeType;
@@ -29,6 +31,11 @@ where
     root: Node,
     full_state: bool,
     profile: Option<Arc<MptProfile>>,
+    nibble_arena: Vec<u8>,
+    batch_ranges: Vec<(usize, usize)>,
+    prefetch_frontier: Vec<UInt256>,
+    prefetch_active: Vec<usize>,
+    flush_out: Vec<(UInt256, Vec<u8>)>,
 }
 
 impl<S> std::fmt::Debug for Trie<S>
@@ -51,12 +58,19 @@ where
     pub fn new(store: Arc<S>, root: Option<UInt256>, full_state: bool) -> Self {
         let mut cache = MptCache::with_global_cache(store, NODE_KEY_PREFIX, full_state);
         cache.set_full_state(full_state);
-        let root_node = root.map_or_else(Node::new, Node::new_hash);
+        let root_node = root
+            .filter(|r| !r.is_zero())
+            .map_or_else(Node::new, Node::new_hash);
         Self {
             cache,
             root: root_node,
             full_state,
             profile: None,
+            nibble_arena: Vec::new(),
+            batch_ranges: Vec::new(),
+            prefetch_frontier: Vec::new(),
+            prefetch_active: Vec::new(),
+            flush_out: Vec::new(),
         }
     }
 
@@ -67,7 +81,9 @@ where
         full_state: bool,
         node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Self {
-        let root_node = root.map_or_else(Node::new, Node::new_hash);
+        let root_node = root
+            .filter(|r| !r.is_zero())
+            .map_or_else(Node::new, Node::new_hash);
         Self::new_with_root_node(store, root_node, full_state, node_cache)
     }
 
@@ -85,7 +101,64 @@ where
             root: root_node,
             full_state,
             profile: None,
+            nibble_arena: Vec::new(),
+            batch_ranges: Vec::new(),
+            prefetch_frontier: Vec::new(),
+            prefetch_active: Vec::new(),
+            flush_out: Vec::new(),
         }
+    }
+
+    /// Creates a new trie instance starting from a pre-resolved root [`Node`]
+    /// and recycling heap buffers from `scratch`.
+    pub fn new_with_root_node_and_scratch(
+        store: Arc<S>,
+        root_node: Node,
+        full_state: bool,
+        node_cache: Option<Arc<GlobalNodeCache>>,
+        scratch: &mut MptScratch,
+    ) -> Self {
+        let mut cache =
+            MptCache::with_node_cache_and_scratch(store, NODE_KEY_PREFIX, node_cache, scratch);
+        cache.set_full_state(full_state);
+        let mut nibble_arena = std::mem::take(&mut scratch.nibble_arena);
+        nibble_arena.clear();
+        let mut batch_ranges = std::mem::take(&mut scratch.batch_ranges);
+        batch_ranges.clear();
+        let mut prefetch_frontier = std::mem::take(&mut scratch.prefetch_frontier);
+        prefetch_frontier.clear();
+        let mut prefetch_active = std::mem::take(&mut scratch.prefetch_active);
+        prefetch_active.clear();
+        let mut flush_out = std::mem::take(&mut scratch.flush_out);
+        flush_out.clear();
+        Self {
+            cache,
+            root: root_node,
+            full_state,
+            profile: None,
+            nibble_arena,
+            batch_ranges,
+            prefetch_frontier,
+            prefetch_active,
+            flush_out,
+        }
+    }
+
+    /// Consumes this trie, returning its updated root [`Node`] and returning
+    /// cleared internal scratch allocations back into `scratch`.
+    pub fn into_root_node_and_scratch(mut self, scratch: &mut MptScratch) -> Node {
+        self.cache.return_scratch(scratch);
+        self.nibble_arena.clear();
+        self.batch_ranges.clear();
+        self.prefetch_frontier.clear();
+        self.prefetch_active.clear();
+        self.flush_out.clear();
+        scratch.nibble_arena = std::mem::take(&mut self.nibble_arena);
+        scratch.batch_ranges = std::mem::take(&mut self.batch_ranges);
+        scratch.prefetch_frontier = std::mem::take(&mut self.prefetch_frontier);
+        scratch.prefetch_active = std::mem::take(&mut self.prefetch_active);
+        scratch.flush_out = std::mem::take(&mut self.flush_out);
+        std::mem::take(&mut self.root)
     }
 
     /// Attaches an observation-only profiler to this trie and its node cache.

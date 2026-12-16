@@ -8,8 +8,20 @@ use super::parsing::{
     fallible_object_array, parse_base64_token, parse_object_array_lossy, parse_u32_token,
 };
 
+const MAX_STACK_JSON_DEPTH: usize = 64;
+const MAX_DECIMAL_BIGINT_LEN: usize = 128;
+
 /// Converts a `neo-json` representation of an RPC stack item into `neo-vm-rs`.
 pub(super) fn stack_item_from_json(json: &JObject) -> Result<StackValue, String> {
+    stack_item_from_json_with_depth(json, 0)
+}
+
+fn stack_item_from_json_with_depth(json: &JObject, depth: usize) -> Result<StackValue, String> {
+    if depth >= MAX_STACK_JSON_DEPTH {
+        return Err(format!(
+            "StackItem nesting exceeds maximum depth of {MAX_STACK_JSON_DEPTH}"
+        ));
+    }
     let item_type = json
         .get("type")
         .and_then(neo_json::JToken::as_string)
@@ -31,14 +43,17 @@ pub(super) fn stack_item_from_json(json: &JObject) -> Result<StackValue, String>
             let text = value_token
                 .as_string()
                 .ok_or("Integer stack item value must be a string")?;
+            if text.len() > MAX_DECIMAL_BIGINT_LEN {
+                return Err("Integer stack item exceeds maximum decimal length".to_string());
+            }
             let integer = BigInt::parse_bytes(text.as_bytes(), 10)
                 .ok_or("Invalid integer stack item value")?;
             Ok(integer_stack_value(integer))
         }
         "ByteString" => parse_base64_stack_value(json, "ByteString", StackValue::ByteString),
         "Buffer" => parse_base64_stack_value(json, "Buffer", StackValue::Buffer),
-        "Array" => parse_stack_sequence(json, "Array", StackValue::Array),
-        "Struct" => parse_stack_sequence(json, "Struct", StackValue::Struct),
+        "Array" => parse_stack_sequence(json, "Array", StackValue::Array, depth),
+        "Struct" => parse_stack_sequence(json, "Struct", StackValue::Struct, depth),
         "Map" => {
             let values = json
                 .get("value")
@@ -57,8 +72,8 @@ pub(super) fn stack_item_from_json(json: &JObject) -> Result<StackValue, String>
                     .and_then(|token| token.as_object())
                     .ok_or("Map entry missing 'value' object")?;
                 entries.push((
-                    stack_item_from_json(key_obj)?,
-                    stack_item_from_json(value_obj)?,
+                    stack_item_from_json_with_depth(key_obj, depth + 1)?,
+                    stack_item_from_json_with_depth(value_obj, depth + 1)?,
                 ));
             }
             Ok(StackValue::Map(entries))
@@ -79,6 +94,15 @@ pub(super) fn stack_item_from_json(json: &JObject) -> Result<StackValue, String>
 
 /// Converts an RPC stack value into its `neo-json` representation.
 pub(super) fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
+    stack_item_to_json_with_depth(item, 0)
+}
+
+fn stack_item_to_json_with_depth(item: &StackValue, depth: usize) -> Result<JObject, String> {
+    if depth >= MAX_STACK_JSON_DEPTH {
+        return Err(format!(
+            "StackValue nesting exceeds maximum depth of {MAX_STACK_JSON_DEPTH}"
+        ));
+    }
     let mut json = JObject::new();
     json.insert(
         "type".to_string(),
@@ -109,7 +133,10 @@ pub(super) fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
             json.insert("value".to_string(), JToken::Number(*index as f64));
         }
         StackValue::Array(items) | StackValue::Struct(items) => {
-            json.insert("value".to_string(), stack_items_to_json(items)?);
+            json.insert(
+                "value".to_string(),
+                stack_items_to_json_with_depth(items, depth + 1)?,
+            );
         }
         StackValue::Map(entries) => {
             json.insert(
@@ -117,10 +144,13 @@ pub(super) fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
                 fallible_object_array(entries, |entry| {
                     let (key, value) = entry;
                     let mut entry = JObject::new();
-                    entry.insert("key".to_string(), JToken::Object(stack_item_to_json(key)?));
+                    entry.insert(
+                        "key".to_string(),
+                        JToken::Object(stack_item_to_json_with_depth(key, depth + 1)?),
+                    );
                     entry.insert(
                         "value".to_string(),
-                        JToken::Object(stack_item_to_json(value)?),
+                        JToken::Object(stack_item_to_json_with_depth(value, depth + 1)?),
                     );
                     Ok::<_, String>(entry)
                 })?,
@@ -132,7 +162,16 @@ pub(super) fn stack_item_to_json(item: &StackValue) -> Result<JObject, String> {
 }
 
 pub(crate) fn stack_items_to_json(items: &[StackValue]) -> Result<JToken, String> {
-    fallible_object_array(items, stack_item_to_json)
+    stack_items_to_json_with_depth(items, 0)
+}
+
+fn stack_items_to_json_with_depth(items: &[StackValue], depth: usize) -> Result<JToken, String> {
+    if depth >= MAX_STACK_JSON_DEPTH {
+        return Err(format!(
+            "StackValue nesting exceeds maximum depth of {MAX_STACK_JSON_DEPTH}"
+        ));
+    }
+    fallible_object_array(items, |item| stack_item_to_json_with_depth(item, depth))
 }
 
 pub(crate) fn stack_items_from_json_field(json: &JObject, field: &str) -> Vec<StackValue> {
@@ -168,6 +207,7 @@ fn parse_stack_sequence(
     json: &JObject,
     type_name: &str,
     make_value: impl FnOnce(Vec<StackValue>) -> StackValue,
+    depth: usize,
 ) -> Result<StackValue, String> {
     let values = json
         .get("value")
@@ -181,7 +221,7 @@ fn parse_stack_sequence(
         let obj = token
             .as_object()
             .ok_or_else(|| format!("{type_name} entries must be objects"))?;
-        items.push(stack_item_from_json(obj)?);
+        items.push(stack_item_from_json_with_depth(obj, depth + 1)?);
     }
     Ok(make_value(items))
 }

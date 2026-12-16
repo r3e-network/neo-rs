@@ -8,9 +8,7 @@ use super::node_type::NodeType;
 use neo_primitives::UInt256;
 use parking_lot::RwLock;
 use std::mem;
-use std::sync::{Arc, LazyLock};
-
-static EMPTY_NODE_ARC: LazyLock<Arc<Node>> = LazyLock::new(|| Arc::new(Node::new()));
+use std::sync::{Arc, OnceLock};
 
 const MAX_STORAGE_KEY_SIZE: usize = 64;
 /// Maximum MPT leaf value byte length matching C# `Neo.Cryptography.MPTTrie.Node.MaxValueLength`
@@ -30,6 +28,9 @@ pub const MAX_VALUE_LENGTH: usize = MAX_STORAGE_VALUE_SIZE + mem::size_of::<bool
 pub const MAX_NODE_DESERIALIZE_DEPTH: usize = MAX_KEY_LENGTH + 16;
 
 #[derive(Debug)]
+pub(super) struct CachedPreimage(pub(super) Vec<u8>);
+
+#[derive(Debug)]
 pub(super) enum NodeBody {
     Empty,
     Hash(UInt256),
@@ -38,13 +39,7 @@ pub(super) enum NodeBody {
         key: Vec<u8>,
         next: Option<Arc<Node>>,
     },
-    Branch(Box<[Arc<Node>; BRANCH_CHILD_COUNT]>),
-}
-
-#[derive(Debug, Default, Clone)]
-pub(super) struct NodeHashCache {
-    pub(super) hash: Option<UInt256>,
-    pub(super) preimage: Option<Vec<u8>>,
+    Branch(Box<[Option<Arc<Node>>; BRANCH_CHILD_COUNT]>),
 }
 
 /// Merkle Patricia trie node.
@@ -61,11 +56,23 @@ pub struct Node {
     pub(super) dirty: bool,
     /// Reference count tracking how many parents point to this node.
     pub reference: u32,
-    /// Combined cached node hash and serialized preimage (without reference suffix).
-    /// Boxed to keep `Node` compact in memory when hashes are unpopulated (e.g. `Hash`/`Empty` nodes).
-    pub(super) hash_cache: RwLock<Option<Box<NodeHashCache>>>,
+    /// Cached node hash (without reference suffix). Stored inline without extra heap allocation.
+    /// Uses a lock-free [`OnceLock`] because a clean node's hash is write-once and read
+    /// on every clean-child traversal in the MPT flush hot path.
+    pub(super) cached_hash: OnceLock<UInt256>,
+    /// Cached serialized preimage (without reference suffix) for non-fast-commit paths.
+    pub(super) cached_preimage: RwLock<Option<Box<CachedPreimage>>>,
     /// Variant-specific payload.
     pub(super) body: NodeBody,
+}
+
+#[inline]
+fn clone_cached_hash(hash: Option<UInt256>) -> OnceLock<UInt256> {
+    let lock = OnceLock::new();
+    if let Some(hash) = hash {
+        let _ = lock.set(hash);
+    }
+    lock
 }
 
 impl Default for Node {
@@ -86,42 +93,31 @@ impl Clone for Node {
                 node_type: NodeType::HashNode,
                 dirty: false,
                 reference: self.reference,
-                hash_cache: RwLock::new(None),
+                cached_hash: OnceLock::new(),
+                cached_preimage: RwLock::new(None),
                 body: NodeBody::Hash(*hash),
             },
             NodeBody::Branch(children) => {
-                let cloned_cache = self.hash_cache.read().as_ref().and_then(|cache| {
-                    cache.hash.map(|hash| {
-                        Box::new(NodeHashCache {
-                            hash: Some(hash),
-                            preimage: None,
-                        })
-                    })
-                });
+                let cloned_hash = self.cached_hash.get().copied();
                 Self {
                     node_type: self.node_type,
                     dirty: self.dirty,
                     reference: self.reference,
-                    hash_cache: RwLock::new(cloned_cache),
+                    cached_hash: clone_cached_hash(cloned_hash),
+                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Branch(Box::new(std::array::from_fn(|i| {
-                        Arc::clone(&children[i])
+                        children[i].as_ref().map(Arc::clone)
                     }))),
                 }
             }
             NodeBody::Extension { key, next } => {
-                let cloned_cache = self.hash_cache.read().as_ref().and_then(|cache| {
-                    cache.hash.map(|hash| {
-                        Box::new(NodeHashCache {
-                            hash: Some(hash),
-                            preimage: None,
-                        })
-                    })
-                });
+                let cloned_hash = self.cached_hash.get().copied();
                 Self {
                     node_type: self.node_type,
                     dirty: self.dirty,
                     reference: self.reference,
-                    hash_cache: RwLock::new(cloned_cache),
+                    cached_hash: clone_cached_hash(cloned_hash),
+                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Extension {
                         key: key.clone(),
                         next: next.as_ref().map(Arc::clone),
@@ -129,19 +125,13 @@ impl Clone for Node {
                 }
             }
             NodeBody::Leaf(value) => {
-                let cloned_cache = self.hash_cache.read().as_ref().and_then(|cache| {
-                    cache.hash.map(|hash| {
-                        Box::new(NodeHashCache {
-                            hash: Some(hash),
-                            preimage: None,
-                        })
-                    })
-                });
+                let cloned_hash = self.cached_hash.get().copied();
                 Self {
                     node_type: self.node_type,
                     dirty: self.dirty,
                     reference: self.reference,
-                    hash_cache: RwLock::new(cloned_cache),
+                    cached_hash: clone_cached_hash(cloned_hash),
+                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Leaf(value.clone()),
                 }
             }
@@ -157,16 +147,17 @@ impl Node {
             node_type: NodeType::Empty,
             dirty: false,
             reference: 0,
-            hash_cache: RwLock::new(None),
+            cached_hash: OnceLock::new(),
+            cached_preimage: RwLock::new(None),
             body: NodeBody::Empty,
         }
     }
 
-    /// Returns a shared `Arc<Node>` pointing to the immutable empty node sentinel.
+    /// Returns an `Arc<Node>` wrapping a fresh empty node.
     #[inline]
     #[must_use]
     pub fn empty_arc() -> Arc<Self> {
-        Arc::clone(&EMPTY_NODE_ARC)
+        Arc::new(Self::new())
     }
 
     /// Creates a new branch node with default children.
@@ -176,8 +167,9 @@ impl Node {
             node_type: NodeType::BranchNode,
             dirty: true,
             reference: 1,
-            hash_cache: RwLock::new(None),
-            body: NodeBody::Branch(Box::new(std::array::from_fn(|_| Self::empty_arc()))),
+            cached_hash: OnceLock::new(),
+            cached_preimage: RwLock::new(None),
+            body: NodeBody::Branch(Box::new([const { None }; BRANCH_CHILD_COUNT])),
         }
     }
 
@@ -188,7 +180,7 @@ impl Node {
         }
 
         let next_arc = if next.is_empty() {
-            Self::empty_arc()
+            Arc::new(Self::new())
         } else {
             Arc::new(next)
         };
@@ -196,7 +188,8 @@ impl Node {
             node_type: NodeType::ExtensionNode,
             dirty: true,
             reference: 1,
-            hash_cache: RwLock::new(None),
+            cached_hash: OnceLock::new(),
+            cached_preimage: RwLock::new(None),
             body: NodeBody::Extension {
                 key,
                 next: Some(next_arc),
@@ -211,7 +204,8 @@ impl Node {
             node_type: NodeType::LeafNode,
             dirty: true,
             reference: 1,
-            hash_cache: RwLock::new(None),
+            cached_hash: OnceLock::new(),
+            cached_preimage: RwLock::new(None),
             body: NodeBody::Leaf(value),
         }
     }
@@ -223,7 +217,8 @@ impl Node {
             node_type: NodeType::HashNode,
             dirty: false,
             reference: 0,
-            hash_cache: RwLock::new(None),
+            cached_hash: OnceLock::new(),
+            cached_preimage: RwLock::new(None),
             body: NodeBody::Hash(hash),
         }
     }
@@ -231,16 +226,26 @@ impl Node {
     /// Returns the branch children slice, or `&[]` for non-branch nodes.
     #[inline]
     #[must_use]
-    pub fn children(&self) -> &[Arc<Self>] {
+    pub fn children(&self) -> &[Option<Arc<Self>>] {
         match &self.body {
             NodeBody::Branch(children) => children.as_slice(),
             _ => &[],
         }
     }
 
+    /// Returns a specific branch child handle when present and non-empty.
+    #[inline]
+    #[must_use]
+    pub fn child(&self, index: usize) -> Option<&Arc<Self>> {
+        match &self.body {
+            NodeBody::Branch(children) => children.get(index).and_then(Option::as_ref),
+            _ => None,
+        }
+    }
+
     /// Returns a mutable fixed-size array of branch children for branch nodes.
     #[inline]
-    pub fn children_mut(&mut self) -> Option<&mut [Arc<Self>; BRANCH_CHILD_COUNT]> {
+    pub fn children_mut(&mut self) -> Option<&mut [Option<Arc<Self>>; BRANCH_CHILD_COUNT]> {
         match &mut self.body {
             NodeBody::Branch(children) => Some(children),
             _ => None,
@@ -356,14 +361,14 @@ impl Node {
         self.dirty = false;
     }
 
-    /// Gets a mutable reference to a child node, cloning from Arc if necessary.
+    /// Gets a mutable reference to a child node, cloning from Arc or initializing an empty node if necessary.
     ///
     /// This implements copy-on-write semantics for efficient updates.
     pub fn get_child_mut(&mut self, index: usize) -> Option<&mut Self> {
         match &mut self.body {
-            NodeBody::Branch(children) if index < children.len() => {
-                Some(Arc::make_mut(&mut children[index]))
-            }
+            NodeBody::Branch(children) if index < children.len() => Some(Arc::make_mut(
+                children[index].get_or_insert_with(|| Arc::new(Self::new())),
+            )),
             _ => None,
         }
     }
@@ -380,12 +385,16 @@ impl Node {
 
     /// Sets a child node at the given index.
     pub fn set_child(&mut self, index: usize, child: Self) {
-        let child_arc = if child.is_empty() {
-            Self::empty_arc()
-        } else {
-            Arc::new(child)
-        };
-        self.set_child_arc(index, child_arc);
+        if let NodeBody::Branch(children) = &mut self.body
+            && index < children.len()
+        {
+            children[index] = if child.is_empty() {
+                None
+            } else {
+                Some(Arc::new(child))
+            };
+            self.set_dirty();
+        }
     }
 
     /// Sets a child node handle at the given index.
@@ -393,12 +402,37 @@ impl Node {
         if let NodeBody::Branch(children) = &mut self.body
             && index < children.len()
         {
-            children[index] = if child.is_empty() {
-                Self::empty_arc()
-            } else {
-                child
-            };
+            children[index] = if child.is_empty() { None } else { Some(child) };
             self.set_dirty();
+        }
+    }
+
+    /// Clears a branch child slot back to empty (`None`) and marks the node dirty.
+    #[inline]
+    pub(crate) fn clear_child(&mut self, index: usize) {
+        if let NodeBody::Branch(children) = &mut self.body
+            && index < children.len()
+        {
+            children[index] = None;
+            self.set_dirty();
+        }
+    }
+
+    /// Lock-free `&mut self` setter for cached node hash.
+    #[inline]
+    pub(crate) fn set_cached_hash_mut(&mut self, hash: UInt256) {
+        if !matches!(self.body, NodeBody::Hash(_)) {
+            let _ = self.cached_hash.take();
+            let _ = self.cached_hash.set(hash);
+        }
+    }
+
+    /// Lock-free `&mut self` getter for cached node hash.
+    #[inline]
+    pub(crate) fn cached_hash_mut(&mut self) -> Option<UInt256> {
+        match self.body {
+            NodeBody::Hash(hash) => Some(hash),
+            _ => self.cached_hash.get_mut().map(|hash| *hash),
         }
     }
 

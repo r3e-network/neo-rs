@@ -85,6 +85,11 @@ pub(crate) fn required_bigint_string(
     value_name: &str,
 ) -> Result<BigInt, String> {
     let value = required_string(json, field)?;
+    if value.len() > 128 {
+        return Err(format!(
+            "Invalid {value_name}: exceeds maximum decimal length"
+        ));
+    }
     BigInt::from_str(&value).map_err(|_| format!("Invalid {value_name}: {value}"))
 }
 

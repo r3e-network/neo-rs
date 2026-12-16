@@ -290,6 +290,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.3",
+ "shlex 2.0.1",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "bip39"
 version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,6 +683,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -955,6 +981,29 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "derive_more"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
+dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-xid",
+]
 
 [[package]]
 name = "des"
@@ -2068,6 +2117,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmdbx"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3022c15786202637cef2c24fcd296f8455d4b201db65f2bc94823b00d9d1f400"
+dependencies = [
+ "bitflags 2.13.2",
+ "derive_more",
+ "indexmap 2.8.0",
+ "libc",
+ "log",
+ "mdbx-sys",
+ "parking_lot",
+ "sealed",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2082,7 +2148,7 @@ version = "0.11.0+8.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3386f101bcb4bd252d8e9d2fb41ec3b0862a15a62b478c355b2982efa469e3e"
 dependencies = [
- "bindgen",
+ "bindgen 0.65.1",
  "bzip2-sys",
  "cc",
  "glob",
@@ -2198,10 +2264,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdbx-sys"
+version = "14.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f7c4502adb435d9aee303b3675aafa3f2f70465fff32c64c37859ccf340fd48"
+dependencies = [
+ "bindgen 0.73.2",
+ "cc",
+ "libc",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "mimalloc"
@@ -2294,7 +2380,7 @@ checksum = "9252111cf132ba0929b6f8e030cac2a24b507f3a4d6db6fb2896f27b354c714b"
 
 [[package]]
 name = "neo-actors"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2308,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "neo-admin"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2333,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "neo-ai-agent"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2350,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "neo-benches"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "criterion",
  "neo-codec",
@@ -2370,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "neo-codec"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -2391,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "neo-consensus"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -2410,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "neo-cryptography"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "base64 0.22.1",
  "bitvec",
@@ -2453,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "neo-fs"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "neo-cryptography",
  "prost",
@@ -2468,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "neo-hsm"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2492,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "neo-json"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "hashbrown 0.14.5",
  "indexmap 2.8.0",
@@ -2504,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "neo-ledger"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "base64 0.22.1",
  "dashmap",
@@ -2531,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "neo-light-client"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "base64 0.22.1",
  "neo-codec",
@@ -2550,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "neo-mempool"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "neo-ledger",
  "neo-native-contracts",
@@ -2569,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "neo-native-contracts"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "blst",
  "memchr",
@@ -2591,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "neo-node"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2658,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "neo-oracle"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2689,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "neo-p2p"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "bitvec",
@@ -2719,8 +2805,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-parity-oracle"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "neo-codec",
+ "neo-consensus",
+ "neo-cryptography",
+ "neo-ledger",
+ "neo-mempool",
+ "neo-native-contracts",
+ "neo-p2p",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-rpc-server",
+ "neo-smart-contract",
+ "neo-state-service",
+ "neo-storage",
+ "neo-system",
+ "neo-vm",
+ "neo-wallets",
+ "num-bigint",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "neo-primitives"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bitflags 2.13.2",
  "bs58",
@@ -2743,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "neo-probe"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "neo-ai-agent",
@@ -2766,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "neo-protocol"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "neo-codec",
  "neo-cryptography",
@@ -2783,14 +2895,14 @@ dependencies = [
 
 [[package]]
 name = "neo-rpc"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "neo-rpc-server",
 ]
 
 [[package]]
 name = "neo-rpc-client"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2824,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "neo-rpc-server"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2882,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "neo-signer-server"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2913,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "neo-smart-contract"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "dashmap",
  "indexmap 2.8.0",
@@ -2935,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "neo-state-service"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "neo-codec",
@@ -2954,11 +3066,14 @@ dependencies = [
 
 [[package]]
 name = "neo-storage"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "fastbloom",
  "hashbrown 0.14.5",
+ "libmdbx",
  "lru",
+ "mdbx-sys",
+ "memmap2",
  "neo-codec",
  "neo-primitives",
  "num-bigint",
@@ -2976,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "neo-system"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3015,7 +3130,7 @@ dependencies = [
 
 [[package]]
 name = "neo-tee"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3042,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "neo-tests"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "criterion",
  "neo-codec",
@@ -3068,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "neo-validator"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3104,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "neo-vm"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bitflags 2.13.2",
  "neo-codec",
@@ -3123,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "neo-wallets"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3159,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "neo-web"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -4329,6 +4444,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sealed"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b68e2ea526d9fb32f23ca8894fb5da9e743f34c2f41701f0501dc8a25c4b343"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5329,6 +5455,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "universal-hash"

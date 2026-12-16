@@ -92,10 +92,17 @@ impl ExecutionEngine {
     /// on the interop service, so `ApplicationEngine` stays the single owner of
     /// host-service metadata.
     pub fn on_syscall(&mut self, descriptor: u32) -> VmResult<()> {
-        if self.interop_service.is_none() {
+        let Some(service) = self.interop_service.as_ref() else {
             return Err(VmError::invalid_operation_msg(format!(
                 "Syscall {descriptor} not supported"
             )));
+        };
+
+        if !service.has_vm_callbacks()
+            && let Some(host) = self.interop_host
+            && let Some(result) = host.try_invoke_fast_syscall(self, descriptor)
+        {
+            return result;
         }
 
         let prepared = self

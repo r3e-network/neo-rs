@@ -33,12 +33,19 @@ impl ConsensusService {
         // SECURITY: A valid Commit always carries a 64-byte signature (the validator's
         // signature over the block's sign data). Empty data would allow a malicious
         // validator to inject fake commits that count toward the M-of-N threshold.
-        if payload.data.len() != 64 {
+        //
+        // C# v3.11.3 `Commit.Deserialize` reads exactly 64 bytes and ignores any
+        // trailing bytes (`ConsensusMessage.DeserializeFrom` does not check for a
+        // fully consumed buffer). Mirror that: shorter data is rejected, longer data
+        // contributes only its first 64 bytes. The payload witness is still verified
+        // over the original, untruncated bytes.
+        if payload.data.len() < 64 {
             return Err(ConsensusError::InvalidSignatureLength {
                 expected: 64,
                 got: payload.data.len(),
             });
         }
+        let commit_signature = payload.data[..64].to_vec();
 
         // Verify the ExtensiblePayload witness signature for **every** commit,
         // regardless of view. C# authenticates the payload in `OnConsensusPayload`
@@ -56,7 +63,7 @@ impl ConsensusService {
             // this payload. We cannot verify the block-hash signature without
             // that view's proposed block hash, so we store the raw signature for
             // recovery relay and skip the block-hash verification and check_commits.
-            self.record_commit(payload)?;
+            self.record_commit(payload, commit_signature)?;
             return Ok(());
         }
 
@@ -72,7 +79,7 @@ impl ConsensusService {
                 payload.validator_index,
                 (
                     payload.view_number,
-                    payload.data.clone(),
+                    commit_signature,
                     invocation_script_from_signature(&payload.witness),
                 ),
             );
@@ -91,8 +98,7 @@ impl ConsensusService {
         let block_sign_data = self.block_sign_data(&block_hash);
 
         // Verify the commit signature over the block hash.
-        // (payload.data is guaranteed to be exactly 64 bytes by the check above.)
-        if !self.verify_signature(&block_sign_data, &payload.data, payload.validator_index) {
+        if !self.verify_signature(&block_sign_data, &commit_signature, payload.validator_index) {
             warn!(
                 validator = payload.validator_index,
                 "Commit signature verification failed"
@@ -102,7 +108,7 @@ impl ConsensusService {
 
         // Add the commit (signature is in the payload data) and extend the timer
         // only after block-hash signature verification and commit insertion succeed.
-        self.record_commit(payload)?;
+        self.record_commit(payload, commit_signature)?;
         self.context.extend_timer_by_factor(current_timestamp(), 4);
 
         self.check_commits()?;
@@ -113,12 +119,13 @@ impl ConsensusService {
     /// Records a verified commit in the context: the 64-byte block signature
     /// goes into the commit map and the invocation script of the (validated,
     /// non-empty) payload witness beside it.
-    fn record_commit(&mut self, payload: &ConsensusPayload) -> ConsensusResult<()> {
-        self.context.add_commit(
-            payload.validator_index,
-            payload.view_number,
-            payload.data.clone(),
-        )?;
+    fn record_commit(
+        &mut self,
+        payload: &ConsensusPayload,
+        signature: Vec<u8>,
+    ) -> ConsensusResult<()> {
+        self.context
+            .add_commit(payload.validator_index, payload.view_number, signature)?;
         self.context.commit_invocations.insert(
             payload.validator_index,
             invocation_script_from_signature(&payload.witness),

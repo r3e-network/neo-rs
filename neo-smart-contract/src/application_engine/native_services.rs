@@ -42,6 +42,14 @@ pub trait NativeStateReader: Send + Sync {
     ) -> CoreResult<Option<u16>> {
         Ok(None)
     }
+    /// Reads both `id` and `update_counter` of a deployed contract record in one lookup.
+    fn contract_id_and_update_counter(
+        &self,
+        _snapshot: &PersistenceDataCache,
+        _hash: &UInt160,
+    ) -> CoreResult<Option<(i32, u16)>> {
+        Ok(None)
+    }
     /// Reads the persisted ledger height.
     fn current_index(&self, snapshot: &PersistenceDataCache) -> CoreResult<u32>;
     /// Checks the actual policy blocked-account state.
@@ -71,6 +79,21 @@ pub trait NativeStateReader: Send + Sync {
         _snapshot: &PersistenceDataCache,
     ) -> CoreResult<Vec<(Hardfork, u32)>> {
         Ok(Vec::new())
+    }
+
+    /// Reads on-chain Policy hardfork activation heights for `hardforks`.
+    ///
+    /// Default implementations filter [`Self::policy_hardfork_heights`], so
+    /// custom readers preserve their behaviour; implementations backed by
+    /// Policy storage can override this to read only the requested keys.
+    fn policy_hardfork_heights_for(
+        &self,
+        snapshot: &PersistenceDataCache,
+        hardforks: &[Hardfork],
+    ) -> CoreResult<Vec<(Hardfork, u32)>> {
+        let mut heights = self.policy_hardfork_heights(snapshot)?;
+        heights.retain(|(hardfork, _)| hardforks.contains(hardfork));
+        Ok(heights)
     }
 }
 
@@ -123,7 +146,7 @@ impl std::fmt::Debug for EngineNativeServices {
 /// Ordered native interface container, without standard contract construction.
 #[derive(Clone)]
 pub struct NativeRegistry {
-    contracts: IndexMap<UInt160, Arc<dyn NativeContract>>,
+    contracts: Arc<IndexMap<UInt160, Arc<dyn NativeContract>>>,
 }
 
 impl std::fmt::Debug for NativeRegistry {
@@ -143,14 +166,21 @@ impl NativeRegistry {
     /// Creates an empty registry for explicit composition.
     pub fn empty() -> Self {
         Self {
-            contracts: IndexMap::new(),
+            contracts: Arc::new(IndexMap::new()),
+        }
+    }
+
+    /// Creates an empty registry preallocated for `capacity` contracts.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            contracts: Arc::new(IndexMap::with_capacity(capacity)),
         }
     }
 
     /// Registers a native contract.
     pub fn register(&mut self, contract: Arc<dyn NativeContract>) {
         let hash = contract.hash();
-        self.contracts.insert(hash, contract);
+        Arc::make_mut(&mut self.contracts).insert(hash, contract);
     }
 
     /// Gets a native contract by hash.
@@ -176,7 +206,7 @@ impl NativeRegistry {
     /// Removes and returns the registered native contract whose name matches (case-insensitive).
     pub fn take_contract_by_name(&mut self, name: &str) -> Option<Arc<dyn NativeContract>> {
         let hash = self.find_hash_by_name(name)?;
-        self.contracts.shift_remove(&hash)
+        Arc::make_mut(&mut self.contracts).shift_remove(&hash)
     }
 
     /// Checks if a contract hash is a native contract.
@@ -195,6 +225,11 @@ impl NativeRegistry {
     /// as neo-project/neo `NativeContract.Contracts`.
     pub fn contracts(&self) -> impl Iterator<Item = Arc<dyn NativeContract>> + '_ {
         self.contracts.values().cloned()
+    }
+
+    /// Cheap shared handle to the ordered native contract registry map.
+    pub(crate) fn contracts_arc(&self) -> Arc<IndexMap<UInt160, Arc<dyn NativeContract>>> {
+        Arc::clone(&self.contracts)
     }
 }
 

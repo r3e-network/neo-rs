@@ -132,11 +132,45 @@ impl GlobalNodeCache {
             return None;
         };
         let hits = self.counters.record_hit();
-        // Every sixteenth hit refreshes the entry's LRU position.
-        if hits.trailing_zeros() >= 4 {
-            let _ = self.inner.write().get(key);
+        // Every sixteenth hit opportunistically refreshes the entry's LRU position without stalling readers.
+        if hits.trailing_zeros() >= 4
+            && let Some(mut guard) = self.inner.try_write()
+        {
+            let _ = guard.get(key);
         }
         Some(node)
+    }
+
+    /// Batch-fetches cached nodes under a single shared lock acquisition, returning hits in caller order.
+    #[must_use]
+    pub fn get_batch(&self, keys: &[UInt256]) -> Vec<Option<Arc<Node>>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if self.len.load(Ordering::Acquire) == 0 {
+            self.counters.record_misses(keys.len() as u64);
+            return vec![None; keys.len()];
+        }
+        let guard = self.inner.read();
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let results: Vec<Option<Arc<Node>>> = keys
+            .iter()
+            .map(|key| match guard.peek(key) {
+                Some(node) => {
+                    hits += 1;
+                    Some(Arc::clone(node))
+                }
+                None => {
+                    misses += 1;
+                    None
+                }
+            })
+            .collect();
+        drop(guard);
+        self.counters.record_hits(hits);
+        self.counters.record_misses(misses);
+        results
     }
 
     /// Inserts a node into the cache, evicting LRU entries if at capacity.
@@ -146,10 +180,40 @@ impl GlobalNodeCache {
         self.len.store(guard.len(), Ordering::Release);
     }
 
+    /// Batch-inserts nodes into the cache under a single exclusive lock acquisition.
+    pub fn put_batch(&self, items: impl IntoIterator<Item = (UInt256, Arc<Node>)>) {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let mut guard = self.inner.write();
+        for (key, value) in iter {
+            guard.push(key, value);
+        }
+        self.len.store(guard.len(), Ordering::Release);
+    }
+
     /// Removes a node from the cache.
     pub fn remove(&self, key: &UInt256) {
         let mut guard = self.inner.write();
         if guard.pop(key).is_some() {
+            self.len.store(guard.len(), Ordering::Release);
+        }
+    }
+
+    /// Batch-removes nodes from the cache under a single exclusive lock acquisition.
+    pub fn remove_batch<'a>(&self, keys: impl IntoIterator<Item = &'a UInt256>) {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.inner.write();
+        let mut removed = false;
+        for key in keys {
+            if guard.pop(key).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
             self.len.store(guard.len(), Ordering::Release);
         }
     }

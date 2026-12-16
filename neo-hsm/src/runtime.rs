@@ -16,7 +16,53 @@ use crate::{HsmConfig, HsmDeviceInfo, HsmDeviceType, HsmError, HsmKeyInfo, HsmSi
 use anyhow::{Context, Result, anyhow, bail};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::info;
+
+const MAX_CONCURRENT_HSM_THREADS: usize = 16;
+static ACTIVE_HSM_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct HsmThreadPermit;
+
+impl HsmThreadPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_HSM_THREADS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_HSM_THREADS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for HsmThreadPermit {
+    fn drop(&mut self) {
+        ACTIVE_HSM_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
+pub(crate) async fn spawn_hardware_blocking<T, F>(op: F) -> crate::HsmResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> crate::HsmResult<T> + Send + 'static,
+{
+    let permit = HsmThreadPermit::try_acquire().ok_or_else(|| {
+        HsmError::DeviceError("Too many concurrent HSM hardware operations".to_string())
+    })?;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("neo-hsm-hw".to_string())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(op());
+        })
+        .map_err(|e| HsmError::DeviceError(format!("Failed to spawn HSM worker thread: {e}")))?;
+
+    rx.await.map_err(|_| {
+        HsmError::DeviceError("HSM hardware worker terminated without a response".to_string())
+    })?
+}
 
 /// Initialized HSM state shared with the wallet adapter.
 pub struct HsmRuntime {
@@ -217,9 +263,17 @@ where
     F: Future + Send,
     F::Output: Send,
 {
+    let permit = HsmThreadPermit::try_acquire()
+        .ok_or_else(|| anyhow!("Too many concurrent HSM hardware operations"))?;
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| futures::executor::block_on(future))
+        let handle = std::thread::Builder::new()
+            .name("neo-hsm-op".to_string())
+            .spawn_scoped(scope, move || {
+                let _permit = permit;
+                futures::executor::block_on(future)
+            })
+            .map_err(|e| anyhow!("Failed to spawn HSM operation thread: {e}"))?;
+        handle
             .join()
             .map_err(|_| anyhow!("HSM operation thread panicked"))
     })

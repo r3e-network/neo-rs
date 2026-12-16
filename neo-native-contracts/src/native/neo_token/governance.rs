@@ -85,12 +85,10 @@ impl NeoToken {
         }
     }
 
-    /// getCandidates - returns top candidates with votes
+    /// getCandidates - returns registered candidates (up to 256) with votes
     pub(super) fn get_candidates(&self, engine: &mut ApplicationEngine) -> CoreResult<Vec<u8>> {
         let snapshot = engine.snapshot_cache();
-        let candidates = self.get_candidates_internal(snapshot.as_ref())?;
-        // Return as serialized array (limited to 256 candidates per C# spec)
-        let limited: Vec<_> = candidates.into_iter().take(256).collect();
+        let limited = self.get_candidates_snapshot(snapshot.as_ref())?;
         let items: Vec<StackValue> = limited
             .iter()
             .map(|(pk, votes)| {
@@ -243,7 +241,7 @@ impl NeoToken {
         Ok(())
     }
 
-    /// Internal helper to get candidates from storage
+    /// Internal helper to get candidates from storage.
     pub(super) fn get_candidates_internal<S>(
         &self,
         snapshot: &S,
@@ -251,13 +249,28 @@ impl NeoToken {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
+        self.get_candidates_limited(snapshot, None)
+    }
+
+    fn get_candidates_limited<S>(
+        &self,
+        snapshot: &S,
+        max_results: Option<usize>,
+    ) -> CoreResult<Vec<(ECPoint, BigInt)>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_CANDIDATE);
         let mut candidates = Vec::new();
-        let (blocked_accounts, blocked_ms, scan_started) =
-            PolicyContract::blocked_accounts_profiled(snapshot);
-        let has_blocked_accounts = !blocked_accounts.is_empty();
+        let policy = PolicyContract::new();
+        let scan_started =
+            neo_smart_contract::env_flags::persist_profile_enabled().then(std::time::Instant::now);
+        let mut blocked_count = 0usize;
         let mut scanned_entries = 0usize;
         for (key, item) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
+            if max_results.is_some_and(|max| candidates.len() >= max) {
+                break;
+            }
             scanned_entries += 1;
             if key.id != Self::ID {
                 continue;
@@ -280,12 +293,12 @@ impl NeoToken {
                 continue;
             }
 
-            // Only the blocked-account filter needs the account hash, and that
-            // list is empty outside governance attacks; skip the hash otherwise.
-            if has_blocked_accounts
-                && blocked_accounts
-                    .contains(&Contract::create_signature_contract(pk.clone()).script_hash())
+            let account = Contract::create_signature_contract(pk.clone()).script_hash();
+            if policy
+                .is_blocked_snapshot(snapshot, &account)
+                .native_err()?
             {
+                blocked_count += 1;
                 continue;
             }
 
@@ -294,8 +307,7 @@ impl NeoToken {
         if let Some(started) = scan_started {
             tracing::info!(
                 target: "neo",
-                blocked_ms,
-                blocked_count = blocked_accounts.len(),
+                blocked_count,
                 scan_ms = started.elapsed().as_secs_f64() * 1_000.0,
                 scanned_entries,
                 registered_candidates = candidates.len(),
@@ -310,8 +322,7 @@ impl NeoToken {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let candidates = self.get_candidates_internal(snapshot)?;
-        Ok(candidates.into_iter().take(256).collect())
+        self.get_candidates_limited(snapshot, Some(256))
     }
 
     /// getCommittee - returns current committee members

@@ -53,40 +53,34 @@ impl ContractManifest {
 
         // Validate groups (C# ContractManifest.Parse enforces raw byte length <= 65535;
         // post-parse validation must not reject manifests whose internal Size() sum exceeds 65535).
-        let mut group_keys = Vec::new();
+        let mut group_keys = HashSet::with_capacity(self.groups.len());
         for group in &self.groups {
             group.validate()?;
-            if group_keys.iter().any(|key| key == &group.pub_key) {
+            if !group_keys.insert(&group.pub_key) {
                 return Err(Error::invalid_data(
                     "Duplicate group public key in manifest",
                 ));
             }
-            group_keys.push(group.pub_key.clone());
         }
 
         // Validate permissions. Neo N3 allows empty permissions arrays, which
         // means the contract is not allowed to call any external methods.
-        let mut permission_contracts = Vec::new();
+        let mut permission_contracts = HashSet::with_capacity(self.permissions.len());
         for permission in &self.permissions {
             permission.validate()?;
-            if permission_contracts
-                .iter()
-                .any(|contract| contract == &permission.contract)
-            {
+            if !permission_contracts.insert(&permission.contract) {
                 return Err(Error::invalid_data(
                     "Duplicate permission contract in manifest",
                 ));
             }
-            permission_contracts.push(permission.contract.clone());
         }
 
         if let WildCardContainer::List(trusts) = &self.trusts {
-            let mut seen_trusts = Vec::new();
+            let mut seen_trusts = HashSet::with_capacity(trusts.len());
             for trust in trusts {
-                if seen_trusts.iter().any(|existing| existing == trust) {
+                if !seen_trusts.insert(trust) {
                     return Err(Error::invalid_data("Duplicate trust entry in manifest"));
                 }
-                seen_trusts.push(trust.clone());
                 if let ContractPermissionDescriptor::Group(pub_key) = trust
                     && !pub_key.is_valid()
                 {

@@ -18,7 +18,10 @@ use super::store::{
     SigningRequestStatus,
 };
 use super::types::{AuthenticatedContext, KeyInfo, SignRequest, SignResponse};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Maximum retained request records and quota windows in [`SigningState`] before oldest terminal entries are evicted.
+const MAX_SIGNING_STATE_ENTRIES: usize = 65_536;
 
 /// One reserved signing operation and its current result.
 #[derive(Debug, Clone)]
@@ -125,9 +128,11 @@ pub(super) enum BeginCheck {
 #[derive(Debug, Default)]
 pub(super) struct SigningState {
     records: HashMap<String, SigningRecord>,
+    record_order: VecDeque<String>,
     idempotency: HashMap<(String, String), String>,
     nonces: HashMap<(String, String), String>,
     quotas: HashMap<(String, i64), u64>,
+    quota_order: VecDeque<(String, i64)>,
 }
 
 impl SigningState {
@@ -217,23 +222,66 @@ impl SigningState {
 
     /// Records a reservation whose checks already passed.
     pub(super) fn apply_begin(&mut self, request: BeginSigningRequest, plan: BeginPlan) {
+        if !self.quotas.contains_key(&plan.quota_key) {
+            while self.quotas.len() >= MAX_SIGNING_STATE_ENTRIES {
+                let Some(oldest_quota) = self.quota_order.pop_front() else {
+                    break;
+                };
+                self.quotas.remove(&oldest_quota);
+            }
+            self.quota_order.push_back(plan.quota_key.clone());
+        }
         self.quotas.insert(plan.quota_key, plan.quota_value);
+
+        while self.records.len() >= MAX_SIGNING_STATE_ENTRIES {
+            let evict_pos = self
+                .record_order
+                .iter()
+                .position(|id| {
+                    self.records
+                        .get(id)
+                        .is_some_and(|r| r.state != SigningRequestState::Pending)
+                })
+                .unwrap_or(0);
+            let Some(evict_id) = self.record_order.remove(evict_pos) else {
+                break;
+            };
+            if let Some(evicted) = self.records.remove(&evict_id) {
+                let idem_key = (
+                    evicted.context.tenant.clone(),
+                    evicted.request.idempotency.key.clone(),
+                );
+                if self.idempotency.get(&idem_key) == Some(&evict_id) {
+                    self.idempotency.remove(&idem_key);
+                }
+                let nonce_key = (
+                    evicted.context.tenant,
+                    evicted.request.idempotency.replay_nonce,
+                );
+                if self.nonces.get(&nonce_key) == Some(&evict_id) {
+                    self.nonces.remove(&nonce_key);
+                }
+            }
+        }
+
+        let request_id = request.request.request_id.clone();
         self.idempotency.insert(
             (
                 request.context.tenant.clone(),
                 request.request.idempotency.key.clone(),
             ),
-            request.request.request_id.clone(),
+            request_id.clone(),
         );
         self.nonces.insert(
             (
                 request.context.tenant.clone(),
                 request.request.idempotency.replay_nonce.clone(),
             ),
-            request.request.request_id.clone(),
+            request_id.clone(),
         );
+        self.record_order.push_back(request_id.clone());
         self.records.insert(
-            request.request.request_id.clone(),
+            request_id,
             SigningRecord {
                 provider: request.request.key_ref.provider.clone(),
                 request: request.request,

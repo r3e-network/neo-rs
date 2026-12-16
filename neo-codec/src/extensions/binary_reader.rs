@@ -26,17 +26,21 @@ impl<T: Read> BinaryReaderExtensions for T {
     }
 
     fn read_fixed_bytes(&mut self, size: usize) -> Result<Vec<u8>> {
-        let mut data = vec![0u8; size];
-        let mut offset = 0;
-        while offset < size {
-            let read = self.read(&mut data[offset..])?;
+        const CHUNK_CAP: usize = 64 * 1024;
+        let mut data = Vec::with_capacity(size.min(CHUNK_CAP));
+        let mut remaining = size;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            let read = self.read(&mut chunk[..to_read])?;
             if read == 0 {
                 return Err(Error::new(
                     ErrorKind::UnexpectedEof,
                     "Unexpected end of stream",
                 ));
             }
-            offset += read;
+            data.extend_from_slice(&chunk[..read]);
+            remaining -= read;
         }
         Ok(data)
     }
@@ -75,5 +79,21 @@ impl<T: Read> BinaryReaderExtensions for T {
             ));
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_var_bytes_does_not_preallocate_huge_buffer_on_truncated_stream() {
+        // Claims 4 GiB payload (`0xFE` + `0xFFFF_FFFF`) with zero payload bytes following.
+        let mut cursor = Cursor::new(vec![0xFE, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let err = cursor
+            .read_var_bytes(usize::MAX)
+            .expect_err("truncated stream must fail with UnexpectedEof");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 }

@@ -17,6 +17,7 @@ use rand::{seq::IteratorRandom, thread_rng};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{trace, warn};
@@ -89,7 +90,7 @@ impl PeerState {
             unconnected_peers: HashSet::new(),
             connecting_peers: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
-            local_addresses: collect_local_addresses(),
+            local_addresses: HashSet::new(),
             timer: None,
             upnp_configured: false,
             configured: false,
@@ -133,6 +134,7 @@ impl PeerState {
             return;
         }
 
+        self.ensure_local_addresses();
         for endpoint in endpoints {
             let endpoint = normalize_endpoint(endpoint);
 
@@ -176,6 +178,7 @@ impl PeerState {
             return false;
         }
 
+        self.ensure_local_addresses();
         if endpoint.port() == self.listener_tcp_port
             && self.local_addresses.contains(&endpoint.ip())
         {
@@ -421,14 +424,26 @@ impl PeerState {
     /// port when this node should try UPnP, marking it as configured.
     #[cfg(feature = "upnp")]
     pub(crate) fn claim_upnp_setup(&mut self) -> Option<u16> {
-        if self.listener_tcp_port == 0
-            || self.upnp_configured
-            || !upnp_eligible(&self.local_addresses)
-        {
+        if self.listener_tcp_port == 0 || self.upnp_configured {
+            return None;
+        }
+        self.ensure_local_addresses();
+        if !upnp_eligible(&self.local_addresses) {
             return None;
         }
         self.upnp_configured = true;
         Some(self.listener_tcp_port)
+    }
+
+    /// Populates the local-address set on first use.
+    ///
+    /// Interface enumeration costs milliseconds on Windows, so it is deferred
+    /// until a connection check actually needs the set. A set provided by the
+    /// caller (e.g. from UPnP discovery in tests) is left untouched.
+    fn ensure_local_addresses(&mut self) {
+        if self.local_addresses.is_empty() {
+            self.local_addresses = local_addresses_snapshot().clone();
+        }
     }
 
     /// Records an address of this node learned after start-up (UPnP external IP).
@@ -492,19 +507,28 @@ pub enum PeerCommand {
     },
 }
 
-fn collect_local_addresses() -> HashSet<IpAddr> {
-    let mut addresses = HashSet::new();
-    match get_if_addrs() {
-        Ok(iter) => {
-            for iface in iter {
-                addresses.insert(iface.ip());
+/// Process-wide local interface snapshot.
+///
+/// Mirrors C# `LocalNode.LocalAddresses`, which enumerates the host interfaces
+/// once per process. Enumerating them is a system call that costs milliseconds
+/// on Windows, so every `PeerState` shares the same snapshot instead of
+/// repeating it per `NeoSystem` instance.
+fn local_addresses_snapshot() -> &'static HashSet<IpAddr> {
+    static LOCAL_ADDRESSES: OnceLock<HashSet<IpAddr>> = OnceLock::new();
+    LOCAL_ADDRESSES.get_or_init(|| {
+        let mut addresses = HashSet::new();
+        match get_if_addrs() {
+            Ok(iter) => {
+                for iface in iter {
+                    addresses.insert(iface.ip());
+                }
+            }
+            Err(err) => {
+                warn!(target: "neo", error = %err, "failed to enumerate local interfaces");
             }
         }
-        Err(err) => {
-            warn!(target: "neo", error = %err, "failed to enumerate local interfaces");
-        }
-    }
-    addresses
+        addresses
+    })
 }
 
 fn normalize_endpoint(endpoint: SocketAddr) -> SocketAddr {

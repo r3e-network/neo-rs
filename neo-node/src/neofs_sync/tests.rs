@@ -193,3 +193,28 @@ fn container_ids_round_trip_through_the_section() {
     let reparsed = ContainerId::from_base58(&container.to_base58()).expect("canonical base58 form");
     assert_eq!(container, reparsed);
 }
+
+#[test]
+fn index_objects_deduplicates_repeated_block_heights() {
+    let id1 = ObjectId::from_bytes([1u8; 32]);
+    let id2 = ObjectId::from_bytes([2u8; 32]);
+    let id3 = ObjectId::from_bytes([3u8; 32]);
+    let page = vec![
+        SearchResultItem {
+            id: id2,
+            attributes: vec!["5".to_string()],
+        },
+        SearchResultItem {
+            id: id1,
+            attributes: vec!["5".to_string()],
+        },
+        SearchResultItem {
+            id: id3,
+            attributes: vec!["6".to_string()],
+        },
+    ];
+    let targets = index_objects(page, 5, 10);
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].0, 5);
+    assert_eq!(targets[1].0, 6);
+}

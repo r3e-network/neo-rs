@@ -516,6 +516,10 @@ impl AttestationReport {
 
     /// Deserialize report from bytes
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        const MAX_REPORT_BYTES: usize = 1024 * 1024;
+        if data.len() > MAX_REPORT_BYTES {
+            return None;
+        }
         serde_json::from_slice(data).ok()
     }
 

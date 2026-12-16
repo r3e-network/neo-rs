@@ -9,7 +9,22 @@ pub(crate) use registration::InteropRegistration;
 #[cfg(test)]
 mod default_interop_tests;
 
+/// Hardforks that are only ever activated on chain through Policy storage.
+fn policy_only_hardforks() -> &'static [Hardfork] {
+    static FORKS: OnceLock<Vec<Hardfork>> = OnceLock::new();
+    FORKS.get_or_init(|| {
+        Hardfork::ALL
+            .into_iter()
+            .filter(|hardfork| !hardfork.is_config_managed())
+            .collect()
+    })
+}
+
 impl ApplicationEngine {
+    /// ContractManagement native contract id (`-1`) used to invalidate cached
+    /// default-key verification when its storage is written.
+    const CONTRACT_MANAGEMENT_ID: i32 = -1;
+
     /// Returns the current VM execution state.
     pub fn state(&self) -> VMState {
         self.vm_engine.engine().state()
@@ -162,6 +177,154 @@ impl ApplicationEngine {
             self.vm_engine.engine_mut().set_state(VMState::HALT);
         }
     }
+    /// Transitions an empty-block `OnPersist` engine in-place into a clean
+    /// `PostPersist` engine, avoiding a second VM/interop allocation when a block
+    /// executes zero application transactions.
+    pub fn reset_for_post_persist(&mut self) {
+        self.trigger = TriggerType::PostPersist;
+        self.gas_consumed = 0;
+        self.fee_consumed = 0;
+        self.notifications.clear();
+        self.logs.clear();
+        self.fault_exception = None;
+        self.unknown_hardfork_fault = None;
+        self.native_arg_null_mask = None;
+        self.native_any_args = None;
+        self.native_stack_item_override = None;
+        self.storage_iterators.clear();
+        self.iterator_tokens.clear();
+        self.next_iterator_id = 1;
+        self.invocation_counter.clear();
+        self.pending_native_calls.clear();
+        self.pending_native_completions.clear();
+        self.native_callback_depths.clear();
+        self.random_times = 0;
+        self.nonce_data = Self::initialize_nonce_data(
+            self.script_container.as_ref(),
+            self.persisting_block.as_deref(),
+        );
+        self.vm_engine.engine_mut().set_state(VMState::BREAK);
+    }
+
+    /// Releases persisting block and container handles when returning an engine to a pool
+    /// so post-commit runtime caches own the sole remaining block reference cleanly.
+    pub fn detach_persisting_block(&mut self) {
+        self.persisting_block = None;
+        self.script_container = None;
+        self.event_observer = None;
+        self.profiler = None;
+    }
+
+    /// Drops the engine's references to the block's store snapshot when it is
+    /// returned to a pool, so pooled engines do not keep an MVCC snapshot pin
+    /// alive between blocks. Every pooled-engine reset installs a fresh
+    /// snapshot before the engine executes again.
+    pub fn release_snapshot_caches_for_pool(&mut self) {
+        static POOLED_EMPTY_SNAPSHOT: OnceLock<Arc<PersistenceDataCache>> = OnceLock::new();
+        let placeholder = Arc::clone(
+            POOLED_EMPTY_SNAPSHOT.get_or_init(|| Arc::new(PersistenceDataCache::new(true))),
+        );
+        self.snapshot_cache = Arc::clone(&placeholder);
+        self.original_snapshot_cache = placeholder;
+    }
+
+    /// Returns true if this engine carries no per-block VM or diagnostic residue
+    /// and can be reset for another block's `OnPersist`.
+    pub fn can_reuse_for_next_block(&self) -> bool {
+        self.diagnostic.is_none()
+            && self.unknown_hardfork_fault.is_none()
+            && self.fault_exception.is_none()
+            && self.vm_engine.engine().invocation_stack().is_empty()
+    }
+
+    /// Resets a native persist engine in-place for the next contiguous block's
+    /// `OnPersist`, avoiding `ExecutionEngine`, interop-map, and scratch-map
+    /// reallocation. Returns `false` when a hardfork transition changes the
+    /// VM jump table or registered interop surface so the caller opens a fresh
+    /// engine on that boundary block.
+    pub fn try_reset_for_next_on_persist(
+        &mut self,
+        snapshot_cache: Arc<PersistenceDataCache>,
+        persisting_block: Arc<Block>,
+    ) -> bool {
+        if !self.can_reuse_for_next_block() {
+            return false;
+        }
+        let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+
+        self.snapshot_cache = Arc::clone(&snapshot_cache);
+        self.original_snapshot_cache = snapshot_cache;
+        self.persisting_block = Some(persisting_block);
+        self.policy_hardfork_heights = OnceLock::new();
+        self.cached_hardfork_mask = OnceLock::new();
+
+        let new_faun = self.is_hardfork_enabled(Hardfork::HfFaun);
+        let new_huyao = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let new_cfg_huyao = self
+            .protocol_settings
+            .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
+        if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+            return false;
+        }
+        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+
+        self.trigger = TriggerType::OnPersist;
+        self.script_container = None;
+        self.gas_limit = TEST_MODE_GAS;
+        self.fee_amount = i128::from(TEST_MODE_GAS)
+            * i128::from(FEE_FACTOR)
+            * i128::from(OPCODE_PRICE_MULTIPLIER);
+        self.gas_consumed = 0;
+        self.fee_consumed = 0;
+        self.fast_gas_cache = None;
+        self.fee_whitelist_context = 0;
+        self.fee_whitelist_flag = false;
+        self.whitelisted = false;
+        self.call_flags = CallFlags::ALL;
+        self.notifications.clear();
+        self.logs.clear();
+        self.chain_queries = None;
+        self.contracts.clear();
+        self.contracts_dirty = true;
+        self.suppress_unobserved_notifications = false;
+        self.contract_query_results.clear();
+        self.native_fee_whitelist.clear();
+        self.native_blocked_accounts.clear();
+        self.native_fee_cache_dirty = false;
+        self.parsed_contract_scripts.clear();
+        self.storage_iterators.clear();
+        self.iterator_tokens.clear();
+        self.next_iterator_id = 1;
+        self.current_script_hash = None;
+        self.calling_script_hash = None;
+        self.native_calling_override = None;
+        self.entry_script_hash = None;
+        self.invocation_counter.clear();
+        self.pending_native_calls.clear();
+        self.pending_native_completions.clear();
+        self.native_callback_depths.clear();
+        self.nonce_data = Self::initialize_nonce_data(None, self.persisting_block.as_deref());
+        self.random_times = 0;
+        self.fault_exception = None;
+        self.unknown_hardfork_fault = None;
+        self.native_arg_null_mask = None;
+        self.native_any_args = None;
+        self.native_stack_item_override = None;
+        self.states.clear();
+        self.event_observer = None;
+        self.profiler = None;
+        if self.rw_set_tracking.swap(false, Ordering::Relaxed) {
+            *self.rw_set_tracker.lock() = None;
+        }
+        self.vm_engine.engine_mut().reset_for_reuse();
+
+        self.select_hardfork_vm_semantics();
+        self.register_native_contracts();
+        self.refresh_policy_settings();
+        self.fee_consumed = 0;
+        self.gas_consumed = 0;
+        true
+    }
     /// Records the VM state for a transaction in the ledger state tracker.
     pub fn record_transaction_vm_state(&mut self, hash: &UInt256, vm_state: VMState) -> bool {
         if let Some(states) = self.get_state_mut::<LedgerTransactionStates>() {
@@ -169,6 +332,33 @@ impl ApplicationEngine {
         } else {
             false
         }
+    }
+    /// Records the VM state for a transaction and notes that it was already persisted
+    /// into the outer block snapshot (avoiding redundant `post_persist` rewrites).
+    pub fn record_transaction_vm_state_persisted(
+        &mut self,
+        hash: &UInt256,
+        vm_state: VMState,
+    ) -> bool {
+        if let Some(states) = self.get_state_mut::<LedgerTransactionStates>() {
+            states.mark_vm_state_persisted(hash, vm_state)
+        } else {
+            false
+        }
+    }
+    /// Controls whether terminal native paths may omit unused `NotifyEventArgs`
+    /// allocations when receipts, observers, diagnostics, and verification are inactive.
+    #[inline]
+    pub fn set_suppress_unobserved_notifications(&mut self, suppress: bool) {
+        self.suppress_unobserved_notifications = suppress;
+    }
+    /// Returns `true` when terminal native hooks that cannot be followed by
+    /// `System.Runtime.GetNotifications` may skip allocating unused notification payloads.
+    #[inline]
+    pub fn can_skip_unobserved_terminal_notification(&self) -> bool {
+        self.suppress_unobserved_notifications
+            && self.diagnostic.is_none()
+            && self.event_observer.is_none()
     }
     /// Pushes a stack item onto the evaluation stack.
     pub fn push(&mut self, item: StackItem) -> StdResult<()> {
@@ -288,8 +478,42 @@ impl ApplicationEngine {
             .cloned()
             .ok_or_else(|| Error::native_contract("No persisting block available"))
     }
+    /// Computes the active hardfork bitmask at `persisting` using the same
+    /// configuration/Policy resolution as [`Self::is_hardfork_enabled_at`].
+    fn compute_hardfork_mask(&self, persisting: u32) -> u32 {
+        let policy_backed = self.config_hardfork_policy_backed_at(persisting);
+        let mut bits = 0u32;
+        for hf in Hardfork::ALL {
+            let height = if policy_backed || !hf.is_config_managed() {
+                self.policy_hardfork_height(hf)
+            } else {
+                self.configured_hardfork_heights[usize::from(hf.index())]
+            };
+            if height.is_some_and(|height| persisting >= height) {
+                bits |= 1u32 << hf.index();
+            }
+        }
+        bits
+    }
+    /// Returns the cached active hardfork bitmask for the current persisting index.
+    #[inline]
+    pub(super) fn active_hardfork_mask(&self) -> u32 {
+        const _: () = assert!(Hardfork::COUNT <= 32);
+        if self.persisting_block.is_some() {
+            *self
+                .cached_hardfork_mask
+                .get_or_init(|| self.compute_hardfork_mask(self.persisting_index()))
+        } else {
+            self.compute_hardfork_mask(self.persisting_index())
+        }
+    }
     /// Checks if a hardfork is enabled at the current block height.
+    #[inline]
     pub fn is_hardfork_enabled(&self, hardfork: Hardfork) -> bool {
+        if self.persisting_block.is_some() {
+            let mask = self.active_hardfork_mask();
+            return (mask & (1u32 << hardfork.index())) != 0;
+        }
         self.is_hardfork_enabled_at(hardfork, self.persisting_index())
     }
     /// Returns the index of the block this engine executes against.
@@ -314,6 +538,14 @@ impl ApplicationEngine {
     pub(crate) fn vm_reference_count(&self) -> i64 {
         self.vm_engine.engine().reference_counter().signed_count() as i64
     }
+    /// Returns `true` when configuration-managed hardforks resolve through
+    /// Policy storage at `index` (`LastConfigManagedHardfork` enabled before `index`).
+    #[inline]
+    fn config_hardfork_policy_backed_at(&self, index: u32) -> bool {
+        index > 0
+            && self.configured_hardfork_heights[usize::from(Hardfork::LAST_CONFIG_MANAGED.index())]
+                .is_some_and(|height| index > height)
+    }
     /// Checks if a hardfork is enabled at an explicit block height.
     ///
     /// Mirrors C# `PolicyContract.IsHardforkEnabled(settings, snapshot, hf, index)`:
@@ -323,13 +555,10 @@ impl ApplicationEngine {
     /// activated on chain through `Policy.activateHardfork`.
     /// Returns the effective activation height of `hardfork` at an explicit block `index`.
     pub fn hardfork_activation_height_at(&self, hardfork: Hardfork, index: u32) -> Option<u32> {
-        let from_policy = !hardfork.is_config_managed()
-            || (index > 0
-                && self
-                    .protocol_settings
-                    .is_hardfork_enabled(Hardfork::LAST_CONFIG_MANAGED, index - 1));
+        let from_policy =
+            !hardfork.is_config_managed() || self.config_hardfork_policy_backed_at(index);
         if !from_policy {
-            return self.protocol_settings.hardforks.get(&hardfork).copied();
+            return self.configured_hardfork_heights[usize::from(hardfork.index())];
         }
         self.policy_hardfork_height(hardfork)
     }
@@ -337,29 +566,77 @@ impl ApplicationEngine {
     pub fn hardfork_activation_height(&self, hardfork: Hardfork) -> Option<u32> {
         self.hardfork_activation_height_at(hardfork, self.persisting_index())
     }
+    /// Returns `true` if `block_height == 0` or any hardfork activates at `block_height`.
+    #[inline]
+    pub fn has_hardfork_activation_at(&self, block_height: u32) -> bool {
+        if block_height == 0 {
+            return true;
+        }
+        let policy_backed = self.config_hardfork_policy_backed_at(block_height);
+        for hf in Hardfork::ALL {
+            let height = if policy_backed || !hf.is_config_managed() {
+                self.policy_hardfork_height(hf)
+            } else {
+                self.configured_hardfork_heights[usize::from(hf.index())]
+            };
+            if height == Some(block_height) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns `true` if `hardfork` is active at block `index`.
     pub fn is_hardfork_enabled_at(&self, hardfork: Hardfork, index: u32) -> bool {
         self.hardfork_activation_height_at(hardfork, index)
             .is_some_and(|height| index >= height)
     }
-    /// Returns the on-chain Policy activation height of a hardfork.
-    ///
-    /// The whole prefix-25 table is read at most once per engine, so repeated
-    /// hardfork checks on the instruction hot path cost one array index.
-    fn policy_hardfork_height(&self, hardfork: Hardfork) -> Option<u32> {
-        let heights = self.policy_hardfork_heights.get_or_init(|| {
+    /// Returns the Policy hardfork height table, building it at most once per
+    /// engine and sharing it across blocks until a Policy storage write clears
+    /// the shared entry.
+    fn policy_hardfork_heights_table(&self) -> &[Option<u32>; Hardfork::COUNT] {
+        self.policy_hardfork_heights.get_or_init(|| {
+            let policy_id = self.policy_contract_id;
+            let store_generation = self.snapshot_cache.store_generation();
+            let index = self.persisting_index();
+            let policy_backed_config = self.config_hardfork_policy_backed_at(index);
+            let can_cache = store_generation > 0
+                && !self.native_fee_cache_dirty
+                && self.snapshot_cache.has_backing_store()
+                && !self.snapshot_cache.has_pending_contract_writes(policy_id);
+            if can_cache
+                && let Some(cached) = self
+                    .native_contract_cache
+                    .lock()
+                    .policy_hardfork_heights(policy_backed_config)
+            {
+                return cached;
+            }
             let mut heights = [None; Hardfork::COUNT];
+            let hardforks: &[Hardfork] = if policy_backed_config {
+                &Hardfork::ALL
+            } else {
+                policy_only_hardforks()
+            };
             if let Ok(entries) = self
                 .native_state_reader
-                .policy_hardfork_heights(self.snapshot_cache.as_ref())
+                .policy_hardfork_heights_for(self.snapshot_cache.as_ref(), hardforks)
             {
                 for (hardfork, height) in entries {
                     heights[usize::from(hardfork.index())] = Some(height);
                 }
             }
+            if can_cache {
+                self.native_contract_cache
+                    .lock()
+                    .cache_policy_hardfork_heights(policy_backed_config, heights);
+            }
             heights
-        });
-        heights[usize::from(hardfork.index())]
+        })
+    }
+    /// Returns the on-chain Policy activation height of a hardfork.
+    fn policy_hardfork_height(&self, hardfork: Hardfork) -> Option<u32> {
+        self.policy_hardfork_heights_table()[usize::from(hardfork.index())]
     }
     /// Returns the trigger type for this execution.
     pub fn trigger_type(&self) -> TriggerType {
@@ -372,8 +649,12 @@ impl ApplicationEngine {
     /// Returns the total GAS consumed during execution, in datoshi.
     pub fn gas_consumed(&self) -> i64 {
         let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-        (self.gas_consumed.saturating_add(scale - 1) / scale)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        let consumed = self.gas_consumed.saturating_add(scale - 1) / scale;
+        if consumed > i128::from(i64::MAX) {
+            return (self.fee_amount / scale).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
+        }
+        consumed.max(i128::from(i64::MIN)) as i64
     }
     /// Returns the total fee consumed during execution, in datoshi.
     ///
@@ -381,8 +662,12 @@ impl ApplicationEngine {
     /// counter by `FeeFactor * OpcodePriceMultiplier` and rounds up.
     pub fn fee_consumed(&self) -> i64 {
         let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-        (self.fee_consumed.saturating_add(scale - 1) / scale)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        let consumed = self.fee_consumed.saturating_add(scale - 1) / scale;
+        if consumed > i128::from(i64::MAX) {
+            return (self.fee_amount / scale).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
+        }
+        consumed.max(i128::from(i64::MIN)) as i64
     }
     /// Returns the raw execution fee factor (scaled into picoGAS units)
     /// cached from the Policy contract.
@@ -462,11 +747,15 @@ impl ApplicationEngine {
     }
     /// Records a log event and notifies the attached runtime context.
     pub fn push_log(&mut self, event: LogEventArgs) {
+        const MAX_RETAINED_LOGS: usize = 4_096;
+
         if let Some(context) = self.event_observer.as_ref() {
             context.notify_application_log(self, &event);
         }
         self.record_rw_log(&event.script_hash, &event.message);
-        self.logs.push(event);
+        if self.logs.len() < MAX_RETAINED_LOGS {
+            self.logs.push(event);
+        }
     }
     /// Records a notification event and notifies the attached runtime context.
     pub fn push_notification(&mut self, event: NotifyEventArgs) {
@@ -483,6 +772,18 @@ impl ApplicationEngine {
     /// Returns all log events emitted during execution.
     pub fn logs(&self) -> &[LogEventArgs] {
         &self.logs
+    }
+    /// Moves the accumulated notifications out of the engine.
+    pub fn take_notifications(&mut self) -> Vec<NotifyEventArgs> {
+        std::mem::take(&mut self.notifications)
+    }
+    /// Moves the accumulated logs out of the engine.
+    pub fn take_logs(&mut self) -> Vec<LogEventArgs> {
+        std::mem::take(&mut self.logs)
+    }
+    /// Moves the VM result stack items out of the engine.
+    pub fn take_result_stack(&mut self) -> Vec<neo_vm::StackItem> {
+        self.vm_engine.engine_mut().result_stack_mut().take_items()
     }
     /// Sets the event-only observer used for logging/notify callbacks.
     pub fn set_event_observer(&mut self, observer: Option<Arc<dyn EngineEventObserver>>) {
@@ -560,6 +861,20 @@ impl ApplicationEngine {
     }
     pub(super) fn policy_contract(&self) -> Option<Arc<dyn NativeContract>> {
         self.native_registry.get(&self.policy_hash)
+    }
+    /// Invalidates shared native-contract caches whose entries depend on a
+    /// native contract storage write performed through this engine.
+    #[inline]
+    pub(super) fn invalidate_shared_cache_for_native_write(&mut self, contract_id: i32) {
+        if contract_id == self.policy_contract_id {
+            self.native_contract_cache
+                .lock()
+                .invalidate_policy_hardfork_heights();
+        } else if contract_id == Self::CONTRACT_MANAGEMENT_ID {
+            self.native_contract_cache
+                .lock()
+                .invalidate_contract_management_defaults();
+        }
     }
     /// Returns the ordered native interfaces attached to this engine.
     pub fn native_contracts(&self) -> Vec<Arc<dyn NativeContract>> {

@@ -4,6 +4,7 @@ use neo_cryptography::Hex;
 use neo_native_contracts::native::NativeHelpers;
 use neo_native_contracts::{GasToken, NativeContract, NeoToken};
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, WitnessScope};
+use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::{Block, BlockHeader};
 use neo_protocol::payloads::Transaction;
@@ -11,7 +12,7 @@ use neo_protocol::signer::Signer;
 use neo_smart_contract::application_engine::{
     ApplicationEngine, CanonicalVerificationSource, EngineNativeServices, ExecutionMode,
     ExecutionRequest, ExecutionStrategy, NativeStateReader, Nep17Parser, TEST_MODE_GAS,
-    TransferParams, execute_application_script,
+    TransferParams, execute_application_script, parse_trivial_ret_script,
 };
 use neo_smart_contract::{ContractState, CoreError, CoreResult};
 use neo_storage::persistence::PersistenceDataCache;
@@ -758,4 +759,363 @@ fn direct_transfer_requires_allow_call_and_uses_persisting_height_hardforks() {
         engine.direct_transfer_decline_reason(&neo_params),
         Some(DirectTransferDeclineReason::ParticipantKind)
     );
+}
+
+#[test]
+fn deferred_verify_mode_matches_canonical_across_halt_fault_and_fallbacks() {
+    use neo_primitives::{WitnessCondition, WitnessRule, WitnessRuleAction};
+    use neo_smart_contract::application_engine::DirectTransferDeclineReason;
+
+    let gas = GasToken::new();
+    let neo = NeoToken::new();
+    let from = UInt160::from_bytes(&[30; 20]).unwrap();
+    let to = UInt160::from_bytes(&[31; 20]).unwrap();
+
+    // 1. Deferred GAS transfer HALT parity.
+    let gas_script = transfer_script(gas.hash(), from, to, 1_234);
+    let gas_params = Nep17Parser::parse_transfer_script(&gas_script).unwrap();
+    let snapshot = funded_snapshot(&gas, from, 10_000);
+    let source = ForkedCanonicalSource {
+        snapshot: Arc::clone(&snapshot),
+        script: gas_script.clone(),
+        witness: from,
+    };
+    let mut deferred_gas = make_engine(Some(transaction(&gas_script, from)), snapshot);
+    let report = execute_application_script(
+        &mut deferred_gas,
+        &ExecutionRequest::new(ExecutionMode::Verify)
+            .with_transfer(Some(&gas_params))
+            .with_deferred_script(Some(&gas_script))
+            .with_canonical_source(Some(&source)),
+    );
+    assert_eq!(report.state, VmState::HALT);
+    assert_eq!(report.strategy, ExecutionStrategy::DirectTransfer);
+    assert_eq!(report.verification_error, None);
+
+    // 2. Deferred NEO transfer HALT parity.
+    let neo_from = bft_account();
+    let neo_script = transfer_script(neo.hash(), neo_from, to, 5);
+    let neo_params = Nep17Parser::parse_transfer_script(&neo_script).unwrap();
+    let neo_snapshot = neo_funded_snapshot();
+    let neo_source = ForkedCanonicalSource {
+        snapshot: Arc::clone(&neo_snapshot),
+        script: neo_script.clone(),
+        witness: neo_from,
+    };
+    let mut deferred_neo = make_engine(Some(transaction(&neo_script, neo_from)), neo_snapshot);
+    let neo_report = execute_application_script(
+        &mut deferred_neo,
+        &ExecutionRequest::new(ExecutionMode::Verify)
+            .with_transfer(Some(&neo_params))
+            .with_deferred_script(Some(&neo_script))
+            .with_canonical_source(Some(&neo_source)),
+    );
+    assert_eq!(neo_report.state, VmState::HALT);
+    assert_eq!(neo_report.strategy, ExecutionStrategy::DirectTransfer);
+    assert_eq!(neo_report.verification_error, None);
+
+    // 3. Deferred ASSERT failure produces identical fault exception & clean storage.
+    let fail_script = transfer_script(gas.hash(), from, to, 99_999);
+    let fail_params = Nep17Parser::parse_transfer_script(&fail_script).unwrap();
+    let fail_snapshot = funded_snapshot(&gas, from, 100);
+    let fail_source = ForkedCanonicalSource {
+        snapshot: Arc::clone(&fail_snapshot),
+        script: fail_script.clone(),
+        witness: from,
+    };
+    let mut deferred_fail = make_engine(Some(transaction(&fail_script, from)), fail_snapshot);
+    let fail_report = execute_application_script(
+        &mut deferred_fail,
+        &ExecutionRequest::new(ExecutionMode::Verify)
+            .with_transfer(Some(&fail_params))
+            .with_deferred_script(Some(&fail_script))
+            .with_canonical_source(Some(&fail_source)),
+    );
+    assert_eq!(fail_report.state, VmState::FAULT);
+    assert_eq!(fail_report.strategy, ExecutionStrategy::DirectTransfer);
+    assert_eq!(fail_report.verification_error, None);
+    assert!(deferred_fail.fault_exception().is_some());
+
+    // 4. WITNESS_RULES signer declines cleanly and falls back to canonical.
+    let mut rules_tx = Transaction::new();
+    rules_tx.set_script(gas_script.clone());
+    let mut rule_signer = Signer::new(from, WitnessScope::WITNESS_RULES);
+    rule_signer.rules = vec![WitnessRule::new(
+        WitnessRuleAction::Allow,
+        WitnessCondition::CalledByEntry,
+    )];
+    rules_tx.set_signers(vec![rule_signer]);
+    let mut rules_engine = make_engine(
+        Some(Arc::new(rules_tx)),
+        funded_snapshot(&gas, from, 10_000),
+    );
+    assert_eq!(
+        rules_engine.direct_transfer_decline_reason_deferred(&gas_params),
+        Some(DirectTransferDeclineReason::EngineState)
+    );
+    let rules_report = execute_application_script(
+        &mut rules_engine,
+        &ExecutionRequest::new(ExecutionMode::Auto)
+            .with_transfer(Some(&gas_params))
+            .with_deferred_script(Some(&gas_script)),
+    );
+    assert_eq!(rules_report.strategy, ExecutionStrategy::Canonical);
+    assert_eq!(rules_report.state, VmState::HALT);
+
+    // 5. Low remaining gas (pre-SYSCALL OOG) declines cleanly and runs canonical fallback.
+    let mut oog_engine = ApplicationEngine::new_with_shared_block(
+        TriggerType::Application,
+        Some(transaction(&gas_script, from)),
+        funded_snapshot(&gas, from, 10_000),
+        Some(Arc::new(
+            neo_protocol::execution::conversions::convert_ledger_block(block()),
+        )),
+        ProtocolSettings::default(),
+        100,
+        None,
+        neo_native_contracts::composition::default_native_services(),
+    )
+    .expect("oog engine");
+    assert_eq!(
+        oog_engine.direct_transfer_decline_reason_deferred(&gas_params),
+        Some(DirectTransferDeclineReason::EngineState)
+    );
+    let oog_report = execute_application_script(
+        &mut oog_engine,
+        &ExecutionRequest::new(ExecutionMode::Auto)
+            .with_transfer(Some(&gas_params))
+            .with_deferred_script(Some(&gas_script)),
+    );
+    assert_eq!(oog_report.strategy, ExecutionStrategy::Canonical);
+    assert_eq!(oog_report.state, VmState::FAULT);
+}
+
+fn hardfork_settings(include_huyao: bool) -> ProtocolSettings {
+    let mut settings = ProtocolSettings::default();
+    let forks = [
+        Hardfork::HfAspidochelone,
+        Hardfork::HfBasilisk,
+        Hardfork::HfCockatrice,
+        Hardfork::HfDomovoi,
+        Hardfork::HfEchidna,
+        Hardfork::HfFaun,
+        Hardfork::HfGorgon,
+    ];
+    for fork in forks {
+        settings.hardforks.insert(fork, 0);
+    }
+    if include_huyao {
+        settings.hardforks.insert(Hardfork::HfHuyao, 0);
+    }
+    settings
+}
+
+struct SettingsForkedCanonicalSource {
+    snapshot: Arc<PersistenceDataCache>,
+    script: Vec<u8>,
+    tx: Arc<dyn Verifiable>,
+    settings: ProtocolSettings,
+    gas_limit: i64,
+}
+
+impl CanonicalVerificationSource for SettingsForkedCanonicalSource {
+    fn execute_canonical(&self, _script: &[u8]) -> Result<ApplicationEngine, String> {
+        let mut engine = ApplicationEngine::new_with_shared_block(
+            TriggerType::Application,
+            Some(Arc::clone(&self.tx)),
+            Arc::new(self.snapshot.fork_isolated()),
+            Some(Arc::new(
+                neo_protocol::execution::conversions::convert_ledger_block(block()),
+            )),
+            self.settings.clone(),
+            self.gas_limit,
+            None,
+            neo_native_contracts::composition::default_native_services(),
+        )
+        .map_err(|error| error.to_string())?;
+        engine
+            .load_script(self.script.clone(), CallFlags::ALL, None)
+            .map_err(|error| error.to_string())?;
+        engine.execute_allow_fault();
+        Ok(engine)
+    }
+}
+
+fn make_settings_engine(
+    tx: Arc<dyn Verifiable>,
+    snapshot: Arc<PersistenceDataCache>,
+    settings: ProtocolSettings,
+    gas_limit: i64,
+) -> ApplicationEngine {
+    ApplicationEngine::new_with_shared_block(
+        TriggerType::Application,
+        Some(tx),
+        snapshot,
+        Some(Arc::new(
+            neo_protocol::execution::conversions::convert_ledger_block(block()),
+        )),
+        settings,
+        gas_limit,
+        None,
+        neo_native_contracts::composition::default_native_services(),
+    )
+    .expect("application engine")
+}
+
+#[test]
+fn zero_vm_gas_transfer_and_trivial_ret_match_canonical_across_gorgon_and_huyao() {
+    let gas = GasToken::new();
+    let from = UInt160::from_bytes(&[30; 20]).unwrap();
+    let to = UInt160::from_bytes(&[31; 20]).unwrap();
+    let unknown = UInt160::from_bytes(&[32; 20]).unwrap();
+
+    for include_huyao in [false, true] {
+        let settings = hardfork_settings(include_huyao);
+
+        // 1. Normal transfer, 0-amount, self-transfer, and full balance drain (key delete).
+        for (recipient, initial, amount) in [
+            (to, 10_000i64, 1_234i64),
+            (to, 10_000, 0),
+            (from, 10_000, 500),
+            (to, 5_000, 5_000),
+        ] {
+            let script = transfer_script(gas.hash(), from, recipient, amount);
+            let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+            let tx = transaction(&script, from);
+            let snapshot = funded_snapshot(&gas, from, initial);
+            let source = SettingsForkedCanonicalSource {
+                snapshot: Arc::clone(&snapshot),
+                script: script.clone(),
+                tx: Arc::clone(&tx),
+                settings: settings.clone(),
+                gas_limit: TEST_MODE_GAS,
+            };
+            let mut engine = make_settings_engine(tx, snapshot, settings.clone(), TEST_MODE_GAS);
+            let report = execute_application_script(
+                &mut engine,
+                &ExecutionRequest::new(ExecutionMode::Verify)
+                    .with_transfer(Some(&params))
+                    .with_deferred_script(Some(&script))
+                    .with_canonical_source(Some(&source)),
+            );
+            assert_eq!(report.state, VmState::HALT, "huyao={include_huyao}");
+            assert_eq!(report.strategy, ExecutionStrategy::DirectTransfer);
+            assert_eq!(
+                report.verification_error, None,
+                "verify mismatch for huyao={include_huyao} recipient={recipient} amount={amount}"
+            );
+        }
+
+        // 2. CUSTOM_CONTRACTS signer scope allowing GasToken.
+        {
+            let script = transfer_script(gas.hash(), from, to, 250);
+            let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+            let mut signer = Signer::new(from, WitnessScope::CUSTOM_CONTRACTS);
+            signer.allowed_contracts = vec![gas.hash()];
+            let mut custom_tx = Transaction::new();
+            custom_tx.set_script(script.clone());
+            custom_tx.set_signers(vec![signer]);
+            let tx: Arc<dyn Verifiable> = Arc::new(custom_tx);
+            let snapshot = funded_snapshot(&gas, from, 5_000);
+            let source = SettingsForkedCanonicalSource {
+                snapshot: Arc::clone(&snapshot),
+                script: script.clone(),
+                tx: Arc::clone(&tx),
+                settings: settings.clone(),
+                gas_limit: TEST_MODE_GAS,
+            };
+            let mut engine = make_settings_engine(tx, snapshot, settings.clone(), TEST_MODE_GAS);
+            let report = execute_application_script(
+                &mut engine,
+                &ExecutionRequest::new(ExecutionMode::Verify)
+                    .with_transfer(Some(&params))
+                    .with_deferred_script(Some(&script))
+                    .with_canonical_source(Some(&source)),
+            );
+            assert_eq!(report.state, VmState::HALT);
+            assert_eq!(report.verification_error, None);
+        }
+
+        // 3. Insufficient balance fault, unauthorized witness fault, and tight gas limit.
+        for (witness, initial, amount, gas_limit) in [
+            (from, 100i64, 9_999i64, TEST_MODE_GAS),
+            (unknown, 10_000, 100, TEST_MODE_GAS),
+            (from, 10_000, 100, 2_000_000),
+        ] {
+            let script = transfer_script(gas.hash(), from, to, amount);
+            let params = Nep17Parser::parse_transfer_script(&script).unwrap();
+            let tx = transaction(&script, witness);
+            let snapshot = funded_snapshot(&gas, from, initial);
+            let source = SettingsForkedCanonicalSource {
+                snapshot: Arc::clone(&snapshot),
+                script: script.clone(),
+                tx: Arc::clone(&tx),
+                settings: settings.clone(),
+                gas_limit,
+            };
+            let mut engine = make_settings_engine(tx, snapshot, settings.clone(), gas_limit);
+            let report = execute_application_script(
+                &mut engine,
+                &ExecutionRequest::new(ExecutionMode::Verify)
+                    .with_transfer(Some(&params))
+                    .with_deferred_script(Some(&script))
+                    .with_canonical_source(Some(&source)),
+            );
+            assert_eq!(report.state, VmState::FAULT);
+            assert_eq!(report.verification_error, None);
+        }
+
+        // 4. Trivial empty, RET, and NOP*+RET scripts (including tight gas limit fallback).
+        for (script, gas_limit, expected_state, expected_strategy) in [
+            (
+                vec![],
+                TEST_MODE_GAS,
+                VmState::HALT,
+                ExecutionStrategy::DirectTransfer,
+            ),
+            (
+                vec![OpCode::RET.byte()],
+                TEST_MODE_GAS,
+                VmState::HALT,
+                ExecutionStrategy::DirectTransfer,
+            ),
+            (
+                vec![OpCode::NOP.byte(), OpCode::NOP.byte(), OpCode::RET.byte()],
+                TEST_MODE_GAS,
+                VmState::HALT,
+                ExecutionStrategy::DirectTransfer,
+            ),
+            (
+                vec![OpCode::NOP.byte(); 5]
+                    .into_iter()
+                    .chain(std::iter::once(OpCode::RET.byte()))
+                    .collect(),
+                1,
+                VmState::FAULT,
+                ExecutionStrategy::Canonical,
+            ),
+        ] {
+            let trivial = parse_trivial_ret_script(&script).expect("trivial script");
+            let tx = transaction(&script, from);
+            let snapshot = Arc::new(PersistenceDataCache::new(false));
+            let source = SettingsForkedCanonicalSource {
+                snapshot: Arc::clone(&snapshot),
+                script: script.clone(),
+                tx: Arc::clone(&tx),
+                settings: settings.clone(),
+                gas_limit,
+            };
+            let mut engine = make_settings_engine(tx, snapshot, settings.clone(), gas_limit);
+            let report = execute_application_script(
+                &mut engine,
+                &ExecutionRequest::new(ExecutionMode::Verify)
+                    .with_trivial_ret(Some(trivial))
+                    .with_deferred_script(Some(&script))
+                    .with_canonical_source(Some(&source)),
+            );
+            assert_eq!(report.state, expected_state);
+            assert_eq!(report.strategy, expected_strategy);
+            assert_eq!(report.verification_error, None);
+        }
+    }
 }

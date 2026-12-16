@@ -229,10 +229,15 @@ impl BlockCachePolicy {
             .collect()
     }
 
-    /// Stores `entry` in the verified cache, keyed by its hash. An entry
-    /// already stored under that hash is replaced, so the bytes it holds are
-    /// returned unless the new entry shares its reservation.
+    /// Stores `entry` in the verified cache, keyed by its hash. Enforces
+    /// `MAX_BLOCK_CACHE_SIZE` so empty-block floods cannot bypass the byte cap.
     pub fn insert_verified(&self, entry: RetainedBlock) {
+        if !self.verified.contains_key(&entry.hash) && self.verified.len() >= MAX_BLOCK_CACHE_SIZE {
+            let evict_key = self.verified.iter().next().map(|e| *e.key());
+            if let Some(evict_key) = evict_key {
+                self.verified.remove(&evict_key);
+            }
+        }
         self.verified.insert(entry.hash, entry);
     }
 
@@ -665,10 +670,17 @@ impl BlockCachePolicy {
 
     /// Evicts unverified entries above `incoming_index`, highest first, until
     /// `incoming_cost` fits within the block-count and byte caps of the
-    /// unverified cache. Returns false when the incoming block still does not
-    /// fit: entries at or below its height are never evicted for it. Callers
-    /// rule that out with [`Self::unverified_caps_can_take`] first.
+    /// unverified cache. Uses a single snapshot pass + sort (`O(N log N)`)
+    /// rather than scanning `DashMap` on every evicted height.
     fn evict_unverified_for(&self, incoming_index: u32, incoming_cost: usize) -> bool {
+        let mut heights_above: Vec<u32> = self
+            .unverified
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|&cached_index| cached_index > incoming_index)
+            .collect();
+        heights_above.sort_unstable();
+
         loop {
             let bytes = self.unverified_bytes();
             let blocks = self.unverified_block_count();
@@ -678,13 +690,7 @@ impl BlockCachePolicy {
                 return true;
             }
 
-            let Some(max_index) = self
-                .unverified
-                .iter()
-                .map(|entry| *entry.key())
-                .filter(|cached_index| *cached_index > incoming_index)
-                .max()
-            else {
+            let Some(max_index) = heights_above.pop() else {
                 return false;
             };
 

@@ -127,12 +127,25 @@ impl<'a> TrieNodeReader<'a> {
     }
 }
 
+const RAW_NODE_KEY_LEN: usize = std::mem::size_of::<i32>() + 1 + 1 + neo_primitives::UINT256_SIZE;
+
+#[inline]
+fn raw_node_key(prefix: u8, hash: &neo_primitives::UInt256) -> Vec<u8> {
+    let mut key = Vec::with_capacity(RAW_NODE_KEY_LEN);
+    key.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    key.push(PREFIX_TRIE_NODE);
+    key.push(prefix);
+    key.extend_from_slice(hash.as_ref());
+    key
+}
+
 impl MptStoreSnapshot for TrieNodeReader<'_> {
     fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         Ok(self
             .store_cache
-            .get(&TrieNodeStore::namespaced_key(key))
-            .map(|item| item.value().to_vec()))
+            .data_cache()
+            .try_get_uncached(&TrieNodeStore::namespaced_key(key))
+            .map(|item| item.into_bytes()))
     }
 
     fn try_get_node(
@@ -142,8 +155,9 @@ impl MptStoreSnapshot for TrieNodeReader<'_> {
     ) -> MptResult<Option<Vec<u8>>> {
         Ok(self
             .store_cache
-            .get(&TrieNodeStore::namespaced_node_key(prefix, hash))
-            .map(|item| item.value().to_vec()))
+            .data_cache()
+            .try_get_uncached(&TrieNodeStore::namespaced_node_key(prefix, hash))
+            .map(|item| item.into_bytes()))
     }
 
     fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {
@@ -162,12 +176,12 @@ impl MptStoreSnapshot for TrieNodeReader<'_> {
 /// Block-scoped MPT writes. All new nodes are staged in the exact snapshot
 /// committed by the ledger; previously committed nodes remain readable through
 /// the persistent store. No independent cache write can survive a block abort.
-pub(super) struct BlockTrieNodeStore {
-    pub(super) persisted: Arc<TrieNodeStore>,
-    pub(super) snapshot: PersistenceDataCache,
+pub(super) struct BlockTrieNodeStore<'a> {
+    pub(super) persisted: &'a TrieNodeStore,
+    pub(super) snapshot: &'a PersistenceDataCache,
 }
 
-impl BlockTrieNodeStore {
+impl BlockTrieNodeStore<'_> {
     fn get_item(&self, key: &StorageKey) -> Option<StorageItem> {
         // Bypass hot_key_cache so bulk/random MPT node probes never evict hot contract storage keys.
         let item = self.snapshot.try_get_uncached(key);
@@ -209,7 +223,7 @@ impl BlockTrieNodeStore {
     }
 }
 
-impl MptStoreSnapshot for BlockTrieNodeStore {
+impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
     fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         let storage_key = TrieNodeStore::namespaced_key(key);
         Ok(self
@@ -233,6 +247,29 @@ impl MptStoreSnapshot for BlockTrieNodeStore {
         prefix: u8,
         hashes: &[neo_primitives::UInt256],
     ) -> MptResult<Vec<Option<Vec<u8>>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut flat = Vec::with_capacity(hashes.len() * RAW_NODE_KEY_LEN);
+        for hash in hashes {
+            flat.extend_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+            flat.push(PREFIX_TRIE_NODE);
+            flat.push(prefix);
+            flat.extend_from_slice(hash.as_ref());
+        }
+        let raw_slices: Vec<&[u8]> = flat
+            .as_chunks::<RAW_NODE_KEY_LEN>()
+            .0
+            .iter()
+            .map(<[u8; RAW_NODE_KEY_LEN]>::as_slice)
+            .collect();
+        if let Some(results) = self
+            .snapshot
+            .try_multi_get_raw_uncached_for_state_root(&raw_slices)
+        {
+            return Ok(results);
+        }
+
         let keys: Vec<StorageKey> = hashes
             .iter()
             .map(|hash| TrieNodeStore::namespaced_node_key(prefix, hash))
@@ -283,17 +320,26 @@ impl MptStoreSnapshot for BlockTrieNodeStore {
         prefix: u8,
         nodes: Vec<(neo_primitives::UInt256, Vec<u8>)>,
     ) -> MptResult<()> {
-        let batch = nodes
-            .into_iter()
-            .map(|(hash, value)| {
-                (
-                    TrieNodeStore::namespaced_node_key(prefix, &hash),
-                    StorageItem::from_bytes(value),
-                )
-            })
-            .collect();
         self.snapshot
-            .try_update_batch_uncached(batch)
+            .stage_bulk_raw_writes_iter(
+                nodes
+                    .into_iter()
+                    .map(|(hash, value)| (raw_node_key(prefix, &hash), value)),
+            )
+            .map_err(|e| MptError::storage(format!("failed to stage full-state MPT nodes: {e}")))
+    }
+
+    fn put_full_state_nodes_draining(
+        &self,
+        prefix: u8,
+        nodes: &mut Vec<(neo_primitives::UInt256, Vec<u8>)>,
+    ) -> MptResult<()> {
+        self.snapshot
+            .stage_bulk_raw_writes_iter(
+                nodes
+                    .drain(..)
+                    .map(|(hash, value)| (raw_node_key(prefix, &hash), value)),
+            )
             .map_err(|e| MptError::storage(format!("failed to stage full-state MPT nodes: {e}")))
     }
 
@@ -306,7 +352,7 @@ impl MptStoreSnapshot for BlockTrieNodeStore {
     }
 }
 
-impl BlockTrieNodeStore {
+impl BlockTrieNodeStore<'_> {
     fn put_storage_key(&self, storage_key: StorageKey, value: Vec<u8>) -> MptResult<()> {
         let item = StorageItem::from_bytes(value);
         let result = if self.get_item(&storage_key).is_some() {

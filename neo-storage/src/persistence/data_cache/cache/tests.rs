@@ -604,3 +604,183 @@ fn pending_contract_writes_and_store_generation_delegate_to_parent_overlay() {
     assert!(!child.has_pending_contract_writes(-7));
     assert!(!grandchild.has_pending_contract_writes(-7));
 }
+
+#[test]
+fn state_root_dict_prefix_mask_scopes_raw_bypass_and_commit_only_raw_writes_fall_back() {
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut cache = PersistenceDataCache::new(false);
+    {
+        let calls = Arc::clone(&calls);
+        cache.set_store_multi_get_raw(move |keys| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            keys.iter()
+                .map(|raw| Some(vec![raw.last().copied().unwrap_or(0)]))
+                .collect()
+        });
+    }
+
+    let node_key = StorageKey::new(i32::MIN, vec![0xf1, 0x22]);
+    let node_raw = node_key.to_array();
+    // Staging prefix 0xf0 into `dictionary` must not block raw lookups for prefix 0xf1.
+    cache.add(
+        StorageKey::new(i32::MIN, vec![0xf0, 0, 0, 0, 1]),
+        item(b"root1"),
+    );
+    assert_eq!(
+        cache.try_multi_get_raw_uncached_for_state_root(&[node_raw.as_slice()]),
+        Some(vec![Some(vec![0x22])])
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Staging prefix 0xf1 into `dictionary` blocks raw bypass for 0xf1 queries.
+    cache.add(node_key, item(b"dict-node"));
+    assert_eq!(
+        cache.try_multi_get_raw_uncached_for_state_root(&[node_raw.as_slice()]),
+        None
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Without a raw getter (`MemoryStore`-style cache), stage_commit_only_raw_writes falls back cleanly.
+    let no_raw = PersistenceDataCache::new(false);
+    let fallback_key = StorageKey::new(-4, vec![0x09, 0, 0, 0, 7]);
+    no_raw
+        .stage_commit_only_raw_writes(vec![(fallback_key.to_array(), b"block-hash".to_vec())])
+        .unwrap();
+    assert_eq!(no_raw.get(&fallback_key).unwrap().to_value(), b"block-hash");
+}
+
+#[test]
+fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsafe() {
+    let cache = PersistenceDataCache::new(false);
+    let key = StorageKey::new(-5, b"record".to_vec());
+
+    // Missing key: decline so the caller can fall back.
+    assert!(!cache.try_patch_value_in_place(&key, |bytes| {
+        bytes[0] = 0;
+        true
+    }));
+
+    cache.add(key.clone(), item(b"\x01\x00\x00\x00\x00\x00rest"));
+    assert_eq!(state_of(&cache, &key), Some(TrackState::Added));
+    let raw_ptr = cache
+        .state
+        .read()
+        .dictionary
+        .get(&key)
+        .map(|entry| entry.item.value().as_ptr());
+    assert!(cache.try_patch_value_in_place(&key, |bytes| {
+        bytes[5] = 0x41;
+        true
+    }));
+    assert_eq!(state_of(&cache, &key), Some(TrackState::Added));
+    assert_eq!(
+        cache.get(&key).unwrap().to_value(),
+        b"\x01\x00\x00\x00\x00\x41rest"
+    );
+    assert_eq!(
+        raw_ptr,
+        cache
+            .state
+            .read()
+            .dictionary
+            .get(&key)
+            .map(|entry| entry.item.value().as_ptr()),
+        "in-place patch must keep the original value allocation"
+    );
+
+    // A patch closure that declines must leave the value untouched.
+    assert!(!cache.try_patch_value_in_place(&key, |_| false));
+    assert_eq!(
+        cache.get(&key).unwrap().to_value(),
+        b"\x01\x00\x00\x00\x00Arest"
+    );
+
+    // After commit the entry state is None; patching transitions it to Changed.
+    cache.commit();
+    assert_eq!(state_of(&cache, &key), Some(TrackState::None));
+    assert!(cache.try_patch_value_in_place(&key, |bytes| {
+        bytes[5] = 0x46;
+        true
+    }));
+    assert_eq!(state_of(&cache, &key), Some(TrackState::Changed));
+
+    // Shared value buffers, constant items, and read-only caches decline.
+    let shared_key = StorageKey::new(-5, b"shared".to_vec());
+    let shared_value = item(b"\x01\x00\x00\x00\x00\x00shared");
+    cache.add(shared_key.clone(), shared_value.clone());
+    assert!(!cache.try_patch_value_in_place(&shared_key, |bytes| {
+        bytes[5] = 0x41;
+        true
+    }));
+    assert_eq!(shared_value.to_value(), b"\x01\x00\x00\x00\x00\x00shared");
+    drop(shared_value);
+    assert!(cache.try_patch_value_in_place(&shared_key, |bytes| {
+        bytes[5] = 0x41;
+        true
+    }));
+
+    let constant_key = StorageKey::new(-5, b"const".to_vec());
+    cache.add(constant_key.clone(), StorageItem::constant(b"c".to_vec()));
+    assert!(!cache.try_patch_value_in_place(&constant_key, |bytes| {
+        bytes[0] = b'C';
+        true
+    }));
+
+    let read_only = PersistenceDataCache::new(true);
+    read_only.add(key.clone(), item(b"ro"));
+    assert!(!read_only.try_patch_value_in_place(&key, |bytes| {
+        bytes[0] = b'R';
+        true
+    }));
+}
+
+#[test]
+fn isolated_fork_commit_and_drain_is_isolated_and_child_preserves_bulk_raw_writes() {
+    use std::collections::HashMap;
+
+    let backing: Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>> = Arc::new(RwLock::new(HashMap::new()));
+    let getter_map = Arc::clone(&backing);
+    let multi_map = Arc::clone(&backing);
+    let mut parent = PersistenceDataCache::new_with_store(
+        false,
+        Some(Arc::new(move |key| {
+            getter_map
+                .read()
+                .get(&key.to_array())
+                .cloned()
+                .map(StorageItem::from_bytes)
+        })),
+        None,
+    );
+    parent.set_store_multi_get_raw(move |keys| {
+        let guard = multi_map.read();
+        keys.iter().map(|k| guard.get(*k).cloned()).collect()
+    });
+
+    let key = StorageKey::new(1, b"k".to_vec());
+    let raw_key = StorageKey::new(i32::MIN, vec![0xAA, 0x01]).to_array();
+
+    // Isolated fork must never mutate parent even on commit_and_drain().
+    let fork = parent.fork_isolated();
+    fork.add(key.clone(), item(b"fork-val"));
+    fork.commit_and_drain().expect("fork drain");
+    assert!(parent.try_get(&key).is_none());
+
+    // Attached child preserves bulk_raw_writes across both commit_and_drain() and commit().
+    let child_drain = parent.clone_cache();
+    child_drain
+        .stage_commit_only_raw_writes(vec![(raw_key.clone(), b"raw-1".to_vec())])
+        .expect("stage drain raw");
+    child_drain.commit_and_drain().expect("child drain");
+    assert_eq!(parent.state.read().bulk_raw_writes.len(), 1);
+
+    let child_commit = parent.clone_cache();
+    let raw_key2 = StorageKey::new(i32::MIN, vec![0xAB, 0x02]).to_array();
+    child_commit
+        .stage_commit_only_raw_writes(vec![(raw_key2.clone(), b"raw-2".to_vec())])
+        .expect("stage commit raw");
+    child_commit.commit();
+    assert_eq!(parent.state.read().bulk_raw_writes.len(), 2);
+}

@@ -15,7 +15,8 @@ use neo_protocol::ProtocolSettings;
 use neo_smart_contract::application_engine::{
     ApplicationEngine, EngineNativeServices, TEST_MODE_GAS,
 };
-use neo_storage::persistence::PersistenceDataCache;
+use neo_storage::StorageKey;
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
 use std::fmt;
 use std::sync::Arc;
 
@@ -88,6 +89,18 @@ pub fn hydrate_native_contracts(
             .registry
             .get(&hash)
             .ok_or(NativeHydrationError::ContractMissing { hash })?;
+        // `hydrate_from_engine` only reads the storage entries under the
+        // contract's own ID prefix and returns immediately when there are none.
+        // Checking that prefix directly lets a fresh store (no persisted state
+        // yet) skip constructing an ApplicationEngine entirely.
+        let prefix = StorageKey::new(contract.id(), Vec::new());
+        if snapshot
+            .find(Some(&prefix), SeekDirection::Forward)
+            .next()
+            .is_none()
+        {
+            continue;
+        }
         let mut engine = ApplicationEngine::new(
             TriggerType::Application,
             None,

@@ -59,6 +59,8 @@ pub mod mpt_trie;
 /// Murmur3 hash helpers used by Neo runtime and native contracts.
 pub mod murmur;
 pub mod named_curve_hash;
+#[cfg(target_arch = "x86_64")]
+mod sha256_ni;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
 /// SIMD-accelerated BLAKE2b hashing for high-throughput MPT operations.

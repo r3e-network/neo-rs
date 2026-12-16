@@ -44,6 +44,13 @@ impl SealedData {
 
     /// Deserialize from bytes
     pub fn from_bytes(data: &[u8]) -> TeeResult<Self> {
+        const MAX_SEALED_DATA_BYTES: usize = 16 * 1024 * 1024;
+        if data.len() > MAX_SEALED_DATA_BYTES {
+            return Err(TeeError::SerializationError(format!(
+                "sealed data payload ({} bytes) exceeds maximum {MAX_SEALED_DATA_BYTES}",
+                data.len()
+            )));
+        }
         serde_json::from_slice(data).map_err(|e| TeeError::SerializationError(e.to_string()))
     }
 }

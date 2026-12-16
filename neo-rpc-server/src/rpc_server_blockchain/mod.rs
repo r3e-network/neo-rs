@@ -191,25 +191,26 @@ impl RpcServerBlockchain {
         let pool = pool_arc.lock();
         if !include_unverified {
             let hashes: Vec<Value> = pool
-                .verified_transactions_vec()
-                .iter()
-                .map(|tx| Value::String(tx.hash().to_string()))
+                .verified_hashes()
+                .into_iter()
+                .map(|hash| Value::String(hash.to_string()))
                 .collect();
             return Ok(Value::Array(hashes));
         }
 
-        let (verified, unverified) = pool.verified_and_unverified_transactions();
+        let verified = pool.verified_hashes();
+        let unverified = pool.unverified_hashes();
 
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let height = ledger.current_index(&store).map_err(internal_error)?;
         let verified_hashes: Vec<Value> = verified
-            .iter()
-            .map(|tx| Value::String(tx.hash().to_string()))
+            .into_iter()
+            .map(|hash| Value::String(hash.to_string()))
             .collect();
         let unverified_hashes: Vec<Value> = unverified
-            .iter()
-            .map(|tx| Value::String(tx.hash().to_string()))
+            .into_iter()
+            .map(|hash| Value::String(hash.to_string()))
             .collect();
 
         Ok(json!({

@@ -142,8 +142,12 @@ impl DataCache {
         }
 
         // Try backing store and update cache with a single write lock
+        const MAX_CLEAN_CACHE_ENTRIES: usize = 65_536;
         let store_result = self.store_get.as_ref().and_then(|f| f(key));
         let mut dict = self.dictionary.write();
+        if dict.len() >= MAX_CLEAN_CACHE_ENTRIES {
+            dict.retain(|_, trackable| trackable.is_modified());
+        }
         match store_result {
             Some(item) => {
                 dict.insert(key.clone(), Trackable::unchanged(item.clone()));

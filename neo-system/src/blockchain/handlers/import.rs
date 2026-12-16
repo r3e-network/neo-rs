@@ -2,7 +2,7 @@ use super::*;
 use rayon::prelude::*;
 
 impl Blockchain {
-    pub(in crate::blockchain) fn handle_headers(&self, headers: Vec<Arc<Block>>) {
+    pub(in crate::blockchain) async fn handle_headers(&self, headers: Vec<Arc<Block>>) {
         if headers.is_empty() {
             return;
         }
@@ -45,9 +45,8 @@ impl Blockchain {
 
         let started = std::time::Instant::now();
         // Witness verification is one signature check per header and does not
-        // depend on its neighbours, so the run is spread over the thread pool.
-        // The first header is checked against the cached tip (or the store when
-        // the cache is empty), the rest against the header before them.
+        // depend on its neighbours, so the run is spread over the thread pool
+        // outside the async Tokio actor worker.
         let cached_prev = header_cache.last();
         if cached_prev.is_none() {
             tracing::debug!(
@@ -56,34 +55,45 @@ impl Blockchain {
                 "header_cache empty, falling back to full verification"
             );
         }
-        let settings = settings.as_ref();
-        let (fee_height, exec_fee_factor) =
-            neo_ledger::header_witness_fee_params(store_cache.data_cache(), settings);
-        let verified: Vec<bool> = run
-            .par_iter()
-            .enumerate()
-            .map(|(position, header)| match position.checked_sub(1) {
-                Some(previous) => neo_ledger::verify_header_after_with_fee(
-                    &run[previous],
-                    header,
-                    settings,
-                    &store_cache,
-                    fee_height,
-                    exec_fee_factor,
-                ),
-                None => match &cached_prev {
+        let (run, verified) = match tokio::task::spawn_blocking(move || {
+            let settings_ref = settings.as_ref();
+            let (fee_height, exec_fee_factor) =
+                neo_ledger::header_witness_fee_params(store_cache.data_cache(), settings_ref);
+            let verified: Vec<bool> = run
+                .par_iter()
+                .enumerate()
+                .map(|(position, header)| match position.checked_sub(1) {
                     Some(previous) => neo_ledger::verify_header_after_with_fee(
-                        previous,
+                        &run[previous],
                         header,
-                        settings,
+                        settings_ref,
                         &store_cache,
                         fee_height,
                         exec_fee_factor,
                     ),
-                    None => neo_ledger::verify_header(header, settings, &store_cache),
-                },
-            })
-            .collect();
+                    None => match &cached_prev {
+                        Some(previous) => neo_ledger::verify_header_after_with_fee(
+                            previous,
+                            header,
+                            settings_ref,
+                            &store_cache,
+                            fee_height,
+                            exec_fee_factor,
+                        ),
+                        None => neo_ledger::verify_header(header, settings_ref, &store_cache),
+                    },
+                })
+                .collect();
+            (run, verified)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(target: "neo", %error, "header verification task failed");
+                return;
+            }
+        };
         self.pipeline_perf.headers(started.elapsed());
 
         // The chain only grows up to the first header that failed, exactly as
@@ -105,16 +115,18 @@ impl Blockchain {
         };
 
         let settings = context.settings();
-        let store_cache = context.store_cache();
-        let ledger_contract = LedgerContract::new();
-        let mut current_height = ledger_contract
-            .current_index(&store_cache)
-            .unwrap_or_else(|_| context.ledger().current_height());
+        let mut current_height = {
+            let store_cache = context.store_cache();
+            LedgerContract::new()
+                .current_index(&store_cache)
+                .unwrap_or_else(|_| context.ledger().current_height())
+        };
 
         // The reported result must never run ahead of the durable store: a block
         // only becomes the "last committed block" after persistence succeeded.
         let mut last_committed: Option<Arc<Block>> = None;
         let mut failure: Option<ImportError> = None;
+        let mut imported_in_slice = 0usize;
         for block in import.blocks {
             let index = block.index();
             match classify_import_block(current_height, index) {
@@ -122,7 +134,7 @@ impl Blockchain {
                 ImportDisposition::FutureGap => {
                     tracing::warn!(
                         target: "neo",
-                        expected = current_height + 1,
+                        expected = current_height.saturating_add(1),
                         actual = index,
                         "import block out of sequence"
                     );
@@ -135,15 +147,41 @@ impl Blockchain {
                 ImportDisposition::NextExpected => {}
             }
 
-            // Body integrity is enforced for every imported block. A trusted
-            // import (`verify == false`) skips *header* verification, as C#
-            // `Blockchain.OnImport(blocks, verify: false)` does; it does not
-            // skip checking that the supplied body is the one the header
-            // commits to. Import carries already-typed blocks, so nothing else
-            // guarantees they went through the wire decoder.
-            let payload_block = match neo_ledger::verify_execution_block_integrity(&block) {
-                Ok(payload_block) => payload_block,
-                Err(error) => {
+            // Body integrity and optional full verification are CPU/store-heavy;
+            // offload onto Tokio's blocking pool so the actor scheduler stays live.
+            let verify_block = import.verify;
+            let block_for_verify = Arc::clone(&block);
+            let settings_for_verify = Arc::clone(&settings);
+            let context_for_verify = Arc::clone(context);
+            let verify_outcome = tokio::task::spawn_blocking(move || {
+                let payload_block = neo_ledger::verify_execution_block_integrity(&block_for_verify)
+                    .map_err(|error| error.to_string())?;
+                if verify_block {
+                    let store_cache = context_for_verify.store_cache();
+                    if !neo_ledger::verify_block(
+                        &payload_block,
+                        settings_for_verify.as_ref(),
+                        &store_cache,
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                Ok::<bool, String>(true)
+            })
+            .await;
+
+            match verify_outcome {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    tracing::warn!(
+                        target: "neo",
+                        height = index,
+                        "import block failed verification"
+                    );
+                    failure = Some(ImportError::VerificationFailure { index });
+                    break;
+                }
+                Ok(Err(error)) => {
                     tracing::warn!(
                         target: "neo",
                         height = index,
@@ -153,21 +191,19 @@ impl Blockchain {
                     failure = Some(ImportError::VerificationFailure { index });
                     break;
                 }
-            };
-
-            if import.verify
-                && !neo_ledger::verify_block(&payload_block, settings.as_ref(), &store_cache)
-            {
-                tracing::warn!(
-                    target: "neo",
-                    height = index,
-                    "import block failed verification"
-                );
-                failure = Some(ImportError::VerificationFailure { index });
-                break;
+                Err(error) => {
+                    tracing::warn!(
+                        target: "neo",
+                        height = index,
+                        %error,
+                        "import block verification task failed"
+                    );
+                    failure = Some(ImportError::VerificationFailure { index });
+                    break;
+                }
             }
 
-            if !self.persist_block_via_system(&block) {
+            if !self.persist_block_via_system(&block).await {
                 tracing::warn!(
                     target: "neo",
                     height = index,
@@ -184,6 +220,10 @@ impl Blockchain {
             })
             .await;
             current_height = index;
+            imported_in_slice += 1;
+            if imported_in_slice.is_multiple_of(16) {
+                tokio::task::yield_now().await;
+            }
         }
 
         let result = match (last_committed, failure) {

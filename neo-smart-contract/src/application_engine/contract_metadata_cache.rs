@@ -34,10 +34,12 @@ pub const CONTRACT_METADATA_CACHE_CAPACITY: usize = 512;
 /// Environment variable that disables the process-wide contract metadata cache.
 const CONTRACT_METADATA_CACHE_DISABLE_ENV: &str = "NEO_RS_DISABLE_CONTRACT_METADATA_CACHE";
 
-/// Cache key: a contract hash is only meaningful together with the update
-/// counter that produced its NEF and manifest.
+/// Cache key: a contract hash is only meaningful together with the contract ID
+/// and update counter that produced its NEF and manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContractMetadataKey {
+    /// Contract ID (`contract.id >= 0`, monotonic across destroy + redeploy).
+    pub id: i32,
     /// Contract hash being loaded.
     pub hash: UInt160,
     /// `ContractState::update_counter` of the record the entry was built from.
@@ -45,9 +47,10 @@ pub struct ContractMetadataKey {
 }
 
 impl ContractMetadataKey {
-    /// Builds a key from a contract hash and its record update counter.
-    pub fn new(hash: UInt160, update_counter: u16) -> Self {
+    /// Builds a key from a contract ID, hash, and its record update counter.
+    pub fn new(id: i32, hash: UInt160, update_counter: u16) -> Self {
         Self {
+            id,
             hash,
             update_counter,
         }
@@ -109,9 +112,12 @@ impl ContractMetadataCache {
         }
     }
 
-    /// Looks up a record by contract hash and update counter.
-    pub fn get(&self, hash: &UInt160, update_counter: u16) -> Option<Arc<ContractState>> {
-        let key = ContractMetadataKey::new(*hash, update_counter);
+    /// Looks up a record by contract ID, hash, and update counter.
+    pub fn get(&self, id: i32, hash: &UInt160, update_counter: u16) -> Option<Arc<ContractState>> {
+        if id < 0 {
+            return None;
+        }
+        let key = ContractMetadataKey::new(id, *hash, update_counter);
         match self.entries.get(&key) {
             Some(cached) => {
                 let contract = Arc::clone(cached.value());
@@ -126,12 +132,15 @@ impl ContractMetadataCache {
         }
     }
 
-    /// Publishes a record that was read from committed state.
+    /// Publishes a non-native record that was read from committed state.
     ///
-    /// The key comes from the record itself, so a caller cannot accidentally
-    /// stamp an entry with a counter it does not carry.
+    /// The key comes from the record itself (`id`, `hash`, `update_counter`), so a
+    /// caller cannot collide across destroy + redeploy or per-network native configs.
     pub fn insert(&self, contract: Arc<ContractState>) {
-        let key = ContractMetadataKey::new(contract.hash, contract.update_counter);
+        if contract.id < 0 {
+            return;
+        }
+        let key = ContractMetadataKey::new(contract.id, contract.hash, contract.update_counter);
         if self.entries.contains_key(&key) {
             return;
         }
@@ -279,15 +288,15 @@ mod tests {
         let target = hash(1);
         cache.insert(contract(target, 0, "before"));
 
-        let cached = cache.get(&target, 0).expect("counter 0 is cached");
+        let cached = cache.get(0, &target, 0).expect("counter 0 is cached");
         assert_eq!(cached.manifest.name, "before");
 
         // ContractManagement increments update_counter on every upgrade, so the
         // upgraded record is a different key and misses naturally.
-        assert!(cache.get(&target, 1).is_none());
+        assert!(cache.get(1, &target, 1).is_none());
         cache.insert(contract(target, 1, "after"));
-        assert_eq!(cache.get(&target, 1).unwrap().manifest.name, "after");
-        assert_eq!(cache.get(&target, 0).unwrap().manifest.name, "before");
+        assert_eq!(cache.get(1, &target, 1).unwrap().manifest.name, "after");
+        assert_eq!(cache.get(0, &target, 0).unwrap().manifest.name, "before");
 
         let snapshot = cache.stats_snapshot();
         assert_eq!(
@@ -311,9 +320,9 @@ mod tests {
 
         cache.invalidate(&target);
 
-        assert!(cache.get(&target, 0).is_none());
-        assert!(cache.get(&target, 1).is_none());
-        assert!(cache.get(&other, 0).is_some());
+        assert!(cache.get(0, &target, 0).is_none());
+        assert!(cache.get(1, &target, 1).is_none());
+        assert!(cache.get(0, &other, 0).is_some());
         assert_eq!(cache.stats_snapshot().invalidations, 2);
         assert_eq!(cache.len(), 1);
     }
@@ -360,7 +369,7 @@ mod tests {
                     let cache = &cache;
                     scope.spawn(move || {
                         barrier.wait();
-                        cache.get(&target, 0).expect("shared record")
+                        cache.get(0, &target, 0).expect("shared record")
                     })
                 })
                 .collect();

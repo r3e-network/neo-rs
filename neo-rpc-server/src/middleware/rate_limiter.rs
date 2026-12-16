@@ -72,7 +72,11 @@ impl RateLimitTier {
             | "terminatesession"
             | "getunclaimedgas"
             | "calculatenetworkfee"
-            | "getwalletunclaimedgas" => Self::Expensive,
+            | "getwalletunclaimedgas"
+            | "getnep17balances"
+            | "getnep11balances"
+            | "getnep11properties"
+            | "getapplicationlog" => Self::Expensive,
 
             // Write operations
             "sendrawtransaction" | "submitblock" | "sendrawtransactionencrypted" => Self::Write,

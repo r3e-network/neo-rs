@@ -109,7 +109,13 @@ pub struct TaskSession {
     /// peer took before it started the answer that followed.
     dead_gap_sum: Duration,
     dead_gap_count: u32,
+    /// Per-session `NotFound` restart flood budget window.
+    not_found_window_start: Option<Instant>,
+    not_found_window_count: usize,
 }
+
+const NOT_FOUND_RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_NOT_FOUND_RESTARTS_PER_WINDOW: usize = 512;
 
 impl TaskSession {
     /// Upper bound on outstanding tasks. The C# reference uses 100; a larger
@@ -172,7 +178,27 @@ impl TaskSession {
             stream_gap_count: 0,
             dead_gap_sum: Duration::ZERO,
             dead_gap_count: 0,
+            not_found_window_start: None,
+            not_found_window_count: 0,
         }
+    }
+
+    pub(crate) fn allow_not_found_restart(&mut self, count: usize, now: Instant) -> bool {
+        let reset = self
+            .not_found_window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= NOT_FOUND_RESTART_WINDOW);
+        if reset {
+            self.not_found_window_start = Some(now);
+            self.not_found_window_count = 0;
+        }
+        let Some(next) = self.not_found_window_count.checked_add(count) else {
+            return false;
+        };
+        if next > MAX_NOT_FOUND_RESTARTS_PER_WINDOW {
+            return false;
+        }
+        self.not_found_window_count = next;
+        true
     }
 
     /// Whether the peer has a block request it has not started to answer.

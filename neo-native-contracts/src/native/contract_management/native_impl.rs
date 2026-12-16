@@ -14,9 +14,7 @@ use super::*;
 use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::impl_native_contract;
 use neo_smart_contract::storage_context::StorageContext;
-use neo_vm::BinarySerializer;
 use neo_vm::ExecutionEngineLimits;
-use neo_vm::Interoperable;
 
 fn contract_query_cache_enabled() -> bool {
     !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_QUERY_CACHE")
@@ -40,8 +38,8 @@ fn put_storage_if_changed(
 /// Serializes a deployed contract's state for the `getContract`-family
 /// responses.
 fn serialize_contract_state(contract: &ContractState) -> Result<Vec<u8>> {
-    let item = contract.to_stack_item()?;
-    BinarySerializer::serialize(&item, &ExecutionEngineLimits::default())
+    contract
+        .serialize_binary_stack_value(&ExecutionEngineLimits::default())
         .map_err(|e| Error::serialization(format!("Failed to serialize contract state: {e}")))
 }
 
@@ -103,12 +101,7 @@ impl NativeContract for ContractManagement {
 
                 let contract = self.deploy(engine, nef_bytes, manifest_bytes, data)?;
 
-                let item = contract.to_stack_item()?;
-                let bytes = BinarySerializer::serialize(&item, &ExecutionEngineLimits::default())
-                    .map_err(|e| {
-                    Error::serialization(format!("Failed to serialize contract state: {e}"))
-                })?;
-                Ok(bytes)
+                serialize_contract_state(&contract)
             }
             "update" => {
                 if args.len() != 2 && args.len() != 3 {
@@ -175,9 +168,8 @@ impl NativeContract for ContractManagement {
                         "setMinimumDeploymentFee requires 1 argument".to_string(),
                     ));
                 }
-                let value = Self::decode_storage_i64(&args[0])
-                    .ok_or_else(|| Error::invalid_argument("Invalid fee value".to_string()))?;
-                self.set_minimum_deployment_fee(engine, value)?;
+                let value = BigInt::from_signed_bytes_le(&args[0]);
+                self.set_minimum_deployment_fee_bigint(engine, &value)?;
                 Ok(vec![])
             }
             "hasMethod" => {
@@ -188,7 +180,7 @@ impl NativeContract for ContractManagement {
                 }
                 let hash = UInt160::from_bytes(&args[0])
                     .map_err(|e| Error::invalid_argument(format!("Invalid hash: {e}")))?;
-                let method = String::from_utf8(args[1].clone())
+                let method = std::str::from_utf8(&args[1])
                     .map_err(|e| Error::invalid_argument(format!("Invalid method string: {e}")))?;
                 let pcount = Self::decode_storage_i32(&args[2]).ok_or_else(|| {
                     Error::invalid_argument("Invalid parameter count".to_string())
@@ -196,7 +188,7 @@ impl NativeContract for ContractManagement {
                 let result = self.has_method_from_snapshot(
                     engine.snapshot_cache().as_ref(),
                     &hash,
-                    &method,
+                    method,
                     pcount,
                 )?;
                 Ok(vec![u8::from(result)])
@@ -245,91 +237,136 @@ impl NativeContract for ContractManagement {
             .ok_or_else(|| Error::native_contract("No persisting block available"))?;
         let block_height = persisting_block.header.index();
 
-        let context = engine.get_native_storage_context(&self.hash)?;
-        let native_contracts = engine.native_contracts();
-        let mut _contract_count_changed = false;
-
-        for contract in native_contracts {
-            let contract_hash = contract.hash();
-            let (should_initialize, _hardforks_now) = contract.is_initialize_block_with(
-                &|hf| engine.hardfork_activation_height(hf),
-                block_height,
-            );
-            if !should_initialize {
-                continue;
-            }
-
-            let Some(mut contract_state) = contract
-                .contract_state_with(&|hf, h| engine.is_hardfork_enabled_at(hf, h), block_height)
-            else {
-                continue;
-            };
-
-            let existing_state =
-                Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &contract_hash)?;
-
-            let is_new = existing_state.is_none();
-            if let Some(existing) = existing_state {
-                contract_state.update_counter = existing.update_counter.saturating_add(1);
-            }
-
-            if is_new {
-                _contract_count_changed = true;
-            }
-
-            let contract_bytes = Self::serialize_contract_state(&contract_state)?;
-            put_storage_if_changed(
-                engine,
-                &context,
-                &Self::contract_storage_key(&contract_hash),
-                &contract_bytes,
-            )?;
-
-            let contract_hash_bytes = contract_hash.as_bytes();
-            if is_new
-                || engine
-                    .get_storage_item(&context, &Self::contract_id_storage_key(contract_state.id))
-                    .is_none()
-            {
-                put_storage_if_changed(
-                    engine,
-                    &context,
-                    &Self::contract_id_storage_key(contract_state.id),
-                    contract_hash_bytes.as_ref(),
-                )?;
-            }
-
-            if contract_hash != self.hash {
-                contract.initialize(engine)?;
-            }
-
-            engine.emit_notification(
-                &self.hash,
-                if is_new { "Deploy" } else { "Update" },
-                &[contract_hash.to_bytes()],
-            )?;
+        let has_hf_activation = engine.has_hardfork_activation_at(block_height);
+        let snapshot = engine.snapshot_cache();
+        let store_generation = snapshot.store_generation();
+        let can_cache_defaults = store_generation > 0
+            && block_height > 0
+            && snapshot.has_backing_store()
+            && !snapshot.has_pending_contract_writes(self.id);
+        if !has_hf_activation
+            && can_cache_defaults
+            && engine
+                .native_contract_cache_handle()
+                .lock()
+                .contract_management_defaults_verified()
+        {
+            return Ok(());
         }
 
-        let min_fee_bytes = Self::encode_storage_i64(DEFAULT_MINIMUM_DEPLOYMENT_FEE);
-        let next_id_bytes = Self::encode_storage_i32(1);
+        let context = engine.get_native_storage_context(&self.hash)?;
+        let mut _contract_count_changed = false;
 
-        if engine
+        if has_hf_activation {
+            let native_contracts = engine.native_contracts();
+            for contract in native_contracts {
+                let contract_hash = contract.hash();
+                let (should_initialize, _hardforks_now) = contract.is_initialize_block_with(
+                    &|hf| engine.hardfork_activation_height(hf),
+                    block_height,
+                );
+                if !should_initialize {
+                    continue;
+                }
+
+                let Some(mut contract_state) = contract.contract_state_with(
+                    &|hf, h| engine.is_hardfork_enabled_at(hf, h),
+                    block_height,
+                ) else {
+                    continue;
+                };
+
+                let existing_state = Self::get_contract_from_snapshot(
+                    engine.snapshot_cache().as_ref(),
+                    &contract_hash,
+                )?;
+
+                let is_new = existing_state.is_none();
+                if let Some(existing) = existing_state {
+                    contract_state.update_counter = existing.update_counter.saturating_add(1);
+                }
+
+                if is_new {
+                    _contract_count_changed = true;
+                }
+
+                let contract_bytes = Self::serialize_contract_state(&contract_state)?;
+                if is_new {
+                    // `get_contract_from_snapshot` returned `None`, so any existing state
+                    // entry is absent or empty and cannot equal `contract_bytes`.
+                    engine.put_storage_item(
+                        &context,
+                        &Self::contract_storage_key(&contract_hash),
+                        &contract_bytes,
+                    )?;
+                } else {
+                    put_storage_if_changed(
+                        engine,
+                        &context,
+                        &Self::contract_storage_key(&contract_hash),
+                        &contract_bytes,
+                    )?;
+                }
+
+                let contract_hash_bytes = contract_hash.as_bytes();
+                let contract_id_key = Self::contract_id_storage_key(contract_state.id);
+                if is_new {
+                    put_storage_if_changed(
+                        engine,
+                        &context,
+                        &contract_id_key,
+                        contract_hash_bytes.as_ref(),
+                    )?;
+                } else if engine
+                    .get_storage_item(&context, &contract_id_key)
+                    .is_none()
+                {
+                    // The probe above already proved the key absent; avoid a second read.
+                    engine.put_storage_item(
+                        &context,
+                        &contract_id_key,
+                        contract_hash_bytes.as_ref(),
+                    )?;
+                }
+
+                if contract_hash != self.hash {
+                    contract.initialize(engine)?;
+                }
+
+                engine.emit_notification(
+                    &self.hash,
+                    if is_new { "Deploy" } else { "Update" },
+                    &[contract_hash.to_bytes()],
+                )?;
+            }
+        }
+
+        let min_fee_missing = engine
             .get_storage_item(&context, &Self::minimum_deployment_fee_key())
-            .is_none()
-        {
-            put_storage_if_changed(
-                engine,
+            .is_none();
+        if min_fee_missing {
+            let min_fee_bytes = Self::encode_storage_i64(DEFAULT_MINIMUM_DEPLOYMENT_FEE);
+            // The probe above already proved the key absent; avoid a second read.
+            engine.put_storage_item(
                 &context,
                 &Self::minimum_deployment_fee_key(),
                 &min_fee_bytes,
             )?;
         }
 
-        if engine
+        let next_id_missing = engine
             .get_storage_item(&context, &Self::next_id_key())
-            .is_none()
-        {
-            put_storage_if_changed(engine, &context, &Self::next_id_key(), &next_id_bytes)?;
+            .is_none();
+        if next_id_missing {
+            let next_id_bytes = Self::encode_storage_i32(1);
+            engine.put_storage_item(&context, &Self::next_id_key(), &next_id_bytes)?;
+        }
+
+        if can_cache_defaults && !min_fee_missing && !next_id_missing {
+            engine
+                .native_contract_cache_handle()
+                .lock()
+                .mark_contract_management_defaults_verified();
         }
 
         // NOTE: C# ContractManagement does NOT persist a separate contract_count
@@ -343,3 +380,15 @@ impl NativeContract for ContractManagement {
 }
 
 neo_storage::impl_default_via_new!(ContractManagement);
+
+impl ContractManagement {
+    /// Returns `true` when `ContractManagement` already persisted its default fee and next-id keys.
+    pub fn defaults_present_in_snapshot<S>(&self, snapshot: &S) -> bool
+    where
+        S: neo_storage::persistence::ReadOnlyStoreGeneric<StorageKey, neo_storage::StorageItem>,
+    {
+        let min_fee_key = StorageKey::new(self.id, Self::minimum_deployment_fee_key());
+        let next_id_key = StorageKey::new(self.id, Self::next_id_key());
+        snapshot.try_get(&min_fee_key).is_some() && snapshot.try_get(&next_id_key).is_some()
+    }
+}

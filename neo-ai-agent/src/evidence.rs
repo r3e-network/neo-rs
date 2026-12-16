@@ -447,15 +447,24 @@ fn valid_id_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':' | '.')
 }
 
+const MAX_SANITIZE_DEPTH: usize = 64;
+
 fn sanitize_value(key: Option<&str>, value: Value) -> Value {
+    sanitize_value_bounded(key, value, 0)
+}
+
+fn sanitize_value_bounded(key: Option<&str>, value: Value, depth: usize) -> Value {
     if key.is_some_and(is_sensitive_key) {
         return Value::String(REDACTED.to_owned());
+    }
+    if depth >= MAX_SANITIZE_DEPTH {
+        return Value::String("[MAX_DEPTH]".to_owned());
     }
     match value {
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(key, value)| {
-                    let value = sanitize_value(Some(&key), value);
+                    let value = sanitize_value_bounded(Some(&key), value, depth + 1);
                     (key, value)
                 })
                 .collect(),
@@ -463,7 +472,7 @@ fn sanitize_value(key: Option<&str>, value: Value) -> Value {
         Value::Array(values) => Value::Array(
             values
                 .into_iter()
-                .map(|value| sanitize_value(None, value))
+                .map(|value| sanitize_value_bounded(None, value, depth + 1))
                 .collect(),
         ),
         other => other,

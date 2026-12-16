@@ -7,7 +7,7 @@ use crate::types::StorageKey;
 use parking_lot::RwLock;
 use std::any::Any;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Delegate for OnNewSnapshot event
 pub type OnNewSnapshotDelegate = Box<dyn Fn(&dyn Store, Arc<dyn StoreSnapshot>) + Send + Sync>;
@@ -18,18 +18,25 @@ pub type OnNewSnapshotDelegate = Box<dyn Fn(&dyn Store, Arc<dyn StoreSnapshot>) 
 /// Backend clones deliberately start with an empty registry, matching the
 /// previous per-store behavior.
 #[derive(Default)]
-pub(crate) struct SnapshotHandlers(Arc<RwLock<Vec<OnNewSnapshotDelegate>>>);
+pub(crate) struct SnapshotHandlers(OnceLock<RwLock<Vec<Arc<OnNewSnapshotDelegate>>>>);
 
 impl SnapshotHandlers {
     /// Registers a handler invoked on every newly created snapshot.
     pub(crate) fn register(&self, handler: OnNewSnapshotDelegate) {
-        self.0.write().push(handler);
+        self.0
+            .get_or_init(|| RwLock::new(Vec::new()))
+            .write()
+            .push(Arc::new(handler));
     }
 
     /// Invokes every registered handler with the freshly created snapshot.
-    /// The Arc is shared, so each handler receives its own clone.
+    /// Handlers are cloned out of the lock so callbacks never trigger `RwLock` deadlock.
     pub(crate) fn trigger(&self, store: &dyn Store, snapshot: Arc<dyn StoreSnapshot>) {
-        for handler in self.0.read().iter() {
+        let Some(handlers) = self.0.get() else {
+            return;
+        };
+        let snapshot_handlers: Vec<Arc<OnNewSnapshotDelegate>> = handlers.read().clone();
+        for handler in &snapshot_handlers {
             handler(store, Arc::clone(&snapshot));
         }
     }
@@ -210,6 +217,71 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     fn commit_tracked_entries(
         &self,
         _entries: &mut [(&StorageKey, Option<&[u8]>)],
+        _profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        None
+    }
+
+    /// Returns `true` when this store keeps all data in RAM (e.g. `MemoryStore`),
+    /// allowing short-lived read caches to skip redundant LRU/bloom layers.
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when [`Self::commit_tracked_and_raw_entries`] handles commits
+    /// directly without falling back to a snapshot-based commit.
+    fn supports_direct_commit(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when [`Self::commit_tracked_and_owned_raw_entries`] can move
+    /// owned raw puts into the backend instead of cloning borrowed ones.
+    fn supports_owned_raw_commit(&self) -> bool {
+        false
+    }
+
+    /// Commits tracked `(key, value)` entries together with unsorted raw puts
+    /// atomically without opening a point-in-time snapshot. Returns `None` when
+    /// the backend falls back to the standard snapshot commit path.
+    fn commit_tracked_and_raw_entries(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &[(Vec<u8>, Vec<u8>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        if raw_puts.is_empty() {
+            self.commit_tracked_entries(entries, profiler)
+        } else {
+            None
+        }
+    }
+
+    /// Owned variant of [`Self::commit_tracked_and_raw_entries`] used when the
+    /// caller exclusively owns the staged raw puts and can hand them over.
+    fn commit_tracked_and_owned_raw_entries(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: Vec<(Vec<u8>, Vec<u8>)>,
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        self.commit_tracked_and_raw_entries(entries, &raw_puts, profiler)
+    }
+
+    /// Returns `true` when [`Self::commit_owned_entry_changes`] can take
+    /// ownership of drained modified entries and complete the commit without
+    /// fail. Only enabled for backends whose direct commit is infallible.
+    fn supports_owned_entry_commit(&self) -> bool {
+        false
+    }
+
+    /// Commits owned modified dictionary entries together with owned raw puts.
+    /// Returns `None` when the backend does not implement this path. The caller
+    /// drains its staged cache before invoking this and drops it unconditionally,
+    /// so implementations must only return `Some` when the write cannot fail.
+    fn commit_owned_entry_changes(
+        &self,
+        _entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        _raw_puts: Vec<(Vec<u8>, Vec<u8>)>,
         _profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<crate::error::StorageResult<()>> {
         None

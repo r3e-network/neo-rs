@@ -234,7 +234,7 @@ pub struct ExecutionStats {
     profiled_empty_blocks: AtomicU64,
     profiled_transaction_executions: AtomicU64,
     syscall_profile: Mutex<BTreeMap<u32, (u64, u64)>>,
-    contract_call_profile: Mutex<BTreeMap<(String, String, usize), (u64, u64)>>,
+    pub(super) contract_call_profile: Mutex<BTreeMap<(String, String, usize), (u64, u64)>>,
     opcode_profile: [AtomicU64; 256],
     external_instructions: AtomicU64,
 }
@@ -623,8 +623,15 @@ impl neo_smart_contract::application_engine::ApplicationEngineProfiler for Execu
             return;
         }
         let nanos = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        const MAX_SYSCALL_PROFILE_ENTRIES: usize = 4_096;
         let mut profile = self.syscall_profile.lock();
-        let entry = profile.entry(hash).or_default();
+        let entry = if let Some(entry) = profile.get_mut(&hash) {
+            entry
+        } else if profile.len() < MAX_SYSCALL_PROFILE_ENTRIES {
+            profile.entry(hash).or_default()
+        } else {
+            profile.entry(u32::MAX).or_default()
+        };
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(nanos);
     }
@@ -652,9 +659,18 @@ impl neo_smart_contract::application_engine::ApplicationEngineProfiler for Execu
             return;
         }
         let nanos = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        const MAX_CONTRACT_CALL_PROFILE_ENTRIES: usize = 10_000;
         let key = (contract_hash.to_string(), method.to_owned(), argument_count);
         let mut profile = self.contract_call_profile.lock();
-        let entry = profile.entry(key).or_default();
+        let entry = if let Some(entry) = profile.get_mut(&key) {
+            entry
+        } else if profile.len() < MAX_CONTRACT_CALL_PROFILE_ENTRIES {
+            profile.entry(key).or_default()
+        } else {
+            profile
+                .entry(("<overflow>".to_owned(), String::new(), 0))
+                .or_default()
+        };
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(nanos);
     }

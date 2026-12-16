@@ -91,6 +91,7 @@ impl JToken {
     /// Evaluates a JSONPath expression against this token and returns matching elements.
     pub fn json_path(&self, expr: &str) -> Result<JArray, JsonError> {
         if expr.is_empty() {
+            ensure_materialized_budget(&[Some(self)], ParseLimits::default())?;
             return Ok(JArray::from_vec(vec![Some(self.clone())]));
         }
 
@@ -347,17 +348,7 @@ fn write_csharp_json_token(
     indented: bool,
     depth: usize,
 ) -> Result<(), JsonError> {
-    let io_err = |err: std::io::Error| JsonError::Format(err.to_string());
-    match token {
-        JToken::Null => writer.write_all(b"null").map_err(io_err),
-        JToken::Boolean(value) => writer
-            .write_all(if *value { b"true" } else { b"false" })
-            .map_err(io_err),
-        JToken::Number(value) => write_csharp_json_number(writer, *value),
-        JToken::String(value) => write_csharp_json_string(writer, value).map_err(io_err),
-        JToken::Array(array) => write_csharp_json_array(array, writer, indented, depth),
-        JToken::Object(object) => write_csharp_json_object(object, writer, indented, depth),
-    }
+    write_steps_iteratively(WriteStep::Token(Some(token), depth), writer, indented)
 }
 
 pub(crate) fn write_csharp_json_array(
@@ -366,29 +357,7 @@ pub(crate) fn write_csharp_json_array(
     indented: bool,
     depth: usize,
 ) -> Result<(), JsonError> {
-    let io_err = |err: std::io::Error| JsonError::Format(err.to_string());
-    let items = array.children();
-    writer.write_all(b"[").map_err(io_err)?;
-    if !items.is_empty() {
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
-                writer.write_all(b",").map_err(io_err)?;
-            }
-            if indented {
-                writer.write_all(b"\n").map_err(io_err)?;
-                write_indent(writer, depth + 1).map_err(io_err)?;
-            }
-            match item {
-                Some(child) => write_csharp_json_token(child, writer, indented, depth + 1)?,
-                None => writer.write_all(b"null").map_err(io_err)?,
-            }
-        }
-        if indented {
-            writer.write_all(b"\n").map_err(io_err)?;
-            write_indent(writer, depth).map_err(io_err)?;
-        }
-    }
-    writer.write_all(b"]").map_err(io_err)
+    write_steps_iteratively(WriteStep::Array(array, depth), writer, indented)
 }
 
 pub(crate) fn write_csharp_json_object(
@@ -397,30 +366,100 @@ pub(crate) fn write_csharp_json_object(
     indented: bool,
     depth: usize,
 ) -> Result<(), JsonError> {
+    write_steps_iteratively(WriteStep::Object(object, depth), writer, indented)
+}
+
+enum WriteStep<'a> {
+    Raw(&'static [u8]),
+    Token(Option<&'a JToken>, usize),
+    Array(&'a JArray, usize),
+    Object(&'a JObject, usize),
+    Indent(usize),
+    ObjectKey(&'a str),
+}
+
+fn write_steps_iteratively<'a>(
+    initial: WriteStep<'a>,
+    writer: &mut dyn Write,
+    indented: bool,
+) -> Result<(), JsonError> {
     let io_err = |err: std::io::Error| JsonError::Format(err.to_string());
-    writer.write_all(b"{").map_err(io_err)?;
-    if !object.is_empty() {
-        for (idx, (key, value)) in object.iter().enumerate() {
-            if idx > 0 {
-                writer.write_all(b",").map_err(io_err)?;
+    let mut stack = vec![initial];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            WriteStep::Raw(bytes) => writer.write_all(bytes).map_err(io_err)?,
+            WriteStep::Indent(depth) => write_indent(writer, depth).map_err(io_err)?,
+            WriteStep::ObjectKey(key) => {
+                write_csharp_json_string(writer, key).map_err(io_err)?;
+                writer
+                    .write_all(if indented { b": " } else { b":" })
+                    .map_err(io_err)?;
             }
-            if indented {
-                writer.write_all(b"\n").map_err(io_err)?;
-                write_indent(writer, depth + 1).map_err(io_err)?;
+            WriteStep::Token(None, _) | WriteStep::Token(Some(JToken::Null), _) => {
+                writer.write_all(b"null").map_err(io_err)?;
             }
-            write_csharp_json_string(writer, key).map_err(io_err)?;
-            writer
-                .write_all(if indented { b": " } else { b":" })
-                .map_err(io_err)?;
-            match value {
-                Some(child) => write_csharp_json_token(child, writer, indented, depth + 1)?,
-                None => writer.write_all(b"null").map_err(io_err)?,
+            WriteStep::Token(Some(JToken::Boolean(value)), _) => {
+                writer
+                    .write_all(if *value { b"true" } else { b"false" })
+                    .map_err(io_err)?;
             }
-        }
-        if indented {
-            writer.write_all(b"\n").map_err(io_err)?;
-            write_indent(writer, depth).map_err(io_err)?;
+            WriteStep::Token(Some(JToken::Number(value)), _) => {
+                write_csharp_json_number(writer, *value)?;
+            }
+            WriteStep::Token(Some(JToken::String(value)), _) => {
+                write_csharp_json_string(writer, value).map_err(io_err)?;
+            }
+            WriteStep::Token(Some(JToken::Array(array)), depth)
+            | WriteStep::Array(array, depth) => {
+                let items = array.children();
+                writer.write_all(b"[").map_err(io_err)?;
+                if items.is_empty() {
+                    writer.write_all(b"]").map_err(io_err)?;
+                } else {
+                    stack.push(WriteStep::Raw(b"]"));
+                    if indented {
+                        stack.push(WriteStep::Indent(depth));
+                        stack.push(WriteStep::Raw(b"\n"));
+                    }
+                    for (idx, item) in items.iter().enumerate().rev() {
+                        stack.push(WriteStep::Token(item.as_ref(), depth + 1));
+                        if indented {
+                            stack.push(WriteStep::Indent(depth + 1));
+                            stack.push(WriteStep::Raw(b"\n"));
+                        }
+                        if idx > 0 {
+                            stack.push(WriteStep::Raw(b","));
+                        }
+                    }
+                }
+            }
+            WriteStep::Token(Some(JToken::Object(object)), depth)
+            | WriteStep::Object(object, depth) => {
+                writer.write_all(b"{").map_err(io_err)?;
+                if object.is_empty() {
+                    writer.write_all(b"}").map_err(io_err)?;
+                } else {
+                    stack.push(WriteStep::Raw(b"}"));
+                    if indented {
+                        stack.push(WriteStep::Indent(depth));
+                        stack.push(WriteStep::Raw(b"\n"));
+                    }
+                    let entries: Vec<_> = object.iter().enumerate().collect();
+                    for (idx, (key, value)) in entries.into_iter().rev() {
+                        stack.push(WriteStep::Token(value.as_ref(), depth + 1));
+                        stack.push(WriteStep::ObjectKey(key.as_str()));
+                        if indented {
+                            stack.push(WriteStep::Indent(depth + 1));
+                            stack.push(WriteStep::Raw(b"\n"));
+                        }
+                        if idx > 0 {
+                            stack.push(WriteStep::Raw(b","));
+                        }
+                    }
+                }
+            }
         }
     }
-    writer.write_all(b"}").map_err(io_err)
+    Ok(())
 }

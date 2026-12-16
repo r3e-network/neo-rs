@@ -6,7 +6,10 @@ pub mod cache_policy;
 pub mod types;
 
 // Re-export the blockchain-module surface for convenience
-pub use admission::{BlockAdmissionPort, PersistenceAdmission, admit_block_for_persistence};
+pub use admission::{
+    BlockAdmissionPort, PersistenceAdmission, admit_block_for_persistence,
+    admit_contiguous_cached_block,
+};
 pub use cache_policy::{
     BlockCachePolicy, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, PersistedBodyCache, RetainedBlock,

@@ -249,11 +249,23 @@ impl Wallet for Nep6Wallet {
             .accounts
             .write()
             .map_err(|_| WalletError::WalletLocked)?;
-        // Verify across every encrypted account first: a half-applied unlock
-        // would leave the shared flag inconsistent with the key material.
-        for account in accounts.values() {
-            if account.inner.nep2_key().is_some() && !account.inner.verify_password(password)? {
-                return Ok(false);
+        // Decrypt and verify every encrypted account in a single pass so a bad
+        // password aborts before any state mutates and valid unlocks avoid running
+        // scrypt twice per account.
+        let mut unlocked_keys: Vec<(UInt160, KeyPair)> = Vec::new();
+        for (&hash, account) in accounts.iter() {
+            if account.inner.nep2_key().is_some() {
+                let Some(key_pair) = account.inner.decrypt_nep2(password)? else {
+                    return Ok(false);
+                };
+                if !account.lock {
+                    unlocked_keys.push((hash, key_pair));
+                }
+            }
+        }
+        for (hash, key_pair) in unlocked_keys {
+            if let Some(account) = accounts.get_mut(&hash) {
+                account.inner.install_unlocked_key(key_pair);
             }
         }
         for account in accounts.values_mut() {
@@ -263,10 +275,6 @@ impl Wallet for Nep6Wallet {
                 let nep2 = key.to_nep2_with_params(password, version, &self.scrypt)?;
                 account.inner.set_nep2_key(Some(nep2));
                 account.inner.set_scrypt_parameters(self.scrypt);
-            }
-            // An account locked in its wallet file stays locked.
-            if account.inner.nep2_key().is_some() && !account.lock {
-                let _ = account.inner.unlock(password)?;
             }
         }
         drop(accounts);

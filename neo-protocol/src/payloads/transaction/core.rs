@@ -1,137 +1,152 @@
 // Transaction construction, caches, accessors, and hashing.
-use super::{Signer, Transaction, TransactionAttribute, Witness};
-use crate::payloads::{cached_sha256, encode_bytes, encode_hash_data};
+use super::{Signer, Transaction, TransactionAttribute, TransactionInner, Witness};
+use crate::payloads::{cached_sha256, encode_hash_data};
 use neo_codec::{IoResult, MemoryReader, Serializable};
 use neo_primitives::{TransactionAttributeType, UInt160, UInt256, random};
 use parking_lot::Mutex;
+use std::sync::Arc;
 
 impl Transaction {
     /// Creates a transaction with a random little-endian nonce.
     pub fn new() -> Self {
         Self {
-            version: 0,
-            nonce: random::random_u32(),
-            system_fee: 0,
-            network_fee: 0,
-            valid_until_block: 0,
-            signers: Vec::new(),
-            attributes: Vec::new(),
-            script: Vec::new(),
-            witnesses: Vec::new(),
-            _hash: Mutex::new(None),
+            inner: Arc::new(TransactionInner {
+                version: 0,
+                nonce: random::random_u32(),
+                system_fee: 0,
+                network_fee: 0,
+                valid_until_block: 0,
+                signers: Vec::new(),
+                attributes: Vec::new(),
+                script: Vec::new(),
+                witnesses: Vec::new(),
+                _hash: Mutex::new(None),
+                _wire_size: Mutex::new(None),
+            }),
             _size: Mutex::new(None),
-            _wire_size: Mutex::new(None),
         }
     }
     #[inline]
-    fn invalidate_hash(&self) {
-        *self._hash.lock() = None;
+    pub(super) fn inner_mut(&mut self) -> &mut TransactionInner {
+        Arc::make_mut(&mut self.inner)
     }
     #[inline]
     pub(super) fn invalidate_size(&self) {
         *self._size.lock() = None;
-        *self._wire_size.lock() = None;
-    }
-    #[inline]
-    fn invalidate_cache(&self) {
-        self.invalidate_hash();
-        self.invalidate_size();
+        *self.inner._wire_size.lock() = None;
     }
 
     /// Gets the version.
     pub fn version(&self) -> u8 {
-        self.version
+        self.inner.version
     }
     /// Sets the version and invalidates the hash.
     pub fn set_version(&mut self, version: u8) {
-        self.version = version;
-        self.invalidate_hash();
+        let inner = self.inner_mut();
+        inner.version = version;
+        inner.invalidate_hash();
     }
     /// Gets the nonce.
     pub fn nonce(&self) -> u32 {
-        self.nonce
+        self.inner.nonce
     }
     /// Sets the nonce and invalidates the hash.
     pub fn set_nonce(&mut self, nonce: u32) {
-        self.nonce = nonce;
-        self.invalidate_hash();
+        let inner = self.inner_mut();
+        inner.nonce = nonce;
+        inner.invalidate_hash();
     }
     /// Gets the system fee.
     pub fn system_fee(&self) -> i64 {
-        self.system_fee
+        self.inner.system_fee
     }
     /// Sets the system fee and invalidates the hash.
     pub fn set_system_fee(&mut self, system_fee: i64) {
-        self.system_fee = system_fee;
-        self.invalidate_hash();
+        let inner = self.inner_mut();
+        inner.system_fee = system_fee;
+        inner.invalidate_hash();
     }
     /// Gets the network fee.
     pub fn network_fee(&self) -> i64 {
-        self.network_fee
+        self.inner.network_fee
     }
     /// Sets the network fee and invalidates the hash.
     pub fn set_network_fee(&mut self, network_fee: i64) {
-        self.network_fee = network_fee;
-        self.invalidate_hash();
+        let inner = self.inner_mut();
+        inner.network_fee = network_fee;
+        inner.invalidate_hash();
     }
     /// Gets the expiration height.
     pub fn valid_until_block(&self) -> u32 {
-        self.valid_until_block
+        self.inner.valid_until_block
     }
     /// Sets the expiration height and invalidates the hash.
     pub fn set_valid_until_block(&mut self, valid_until_block: u32) {
-        self.valid_until_block = valid_until_block;
-        self.invalidate_hash();
+        let inner = self.inner_mut();
+        inner.valid_until_block = valid_until_block;
+        inner.invalidate_hash();
     }
     /// Gets signers in verification order.
     pub fn signers(&self) -> &[Signer] {
-        &self.signers
+        &self.inner.signers
     }
     /// Replaces signers and invalidates both caches.
     pub fn set_signers(&mut self, signers: Vec<Signer>) {
-        self.signers = signers;
-        self.invalidate_cache();
+        let inner = self.inner_mut();
+        inner.signers = signers;
+        inner.invalidate_hash();
+        self.invalidate_size();
     }
     /// Adds a signer and invalidates both caches.
     pub fn add_signer(&mut self, signer: Signer) {
-        self.signers.push(signer);
-        self.invalidate_cache();
+        let inner = self.inner_mut();
+        inner.signers.push(signer);
+        inner.invalidate_hash();
+        self.invalidate_size();
     }
     /// Gets attributes.
     pub fn attributes(&self) -> &[TransactionAttribute] {
-        &self.attributes
+        &self.inner.attributes
     }
     /// Replaces attributes and invalidates both caches.
     pub fn set_attributes(&mut self, attributes: Vec<TransactionAttribute>) {
-        self.attributes = attributes;
-        self.invalidate_cache();
+        let inner = self.inner_mut();
+        inner.attributes = attributes;
+        inner.invalidate_hash();
+        self.invalidate_size();
     }
     /// Adds an attribute and invalidates both caches.
     pub fn add_attribute(&mut self, attribute: TransactionAttribute) {
-        self.attributes.push(attribute);
-        self.invalidate_cache();
+        let inner = self.inner_mut();
+        inner.attributes.push(attribute);
+        inner.invalidate_hash();
+        self.invalidate_size();
     }
     /// Gets the script.
     pub fn script(&self) -> &[u8] {
-        &self.script
+        &self.inner.script
     }
     /// Replaces the script and invalidates both caches.
     pub fn set_script(&mut self, script: Vec<u8>) {
-        self.script = script;
-        self.invalidate_cache();
+        let inner = self.inner_mut();
+        inner.script = script;
+        inner.invalidate_hash();
+        self.invalidate_size();
     }
     /// Gets witnesses.
     pub fn witnesses(&self) -> &[Witness] {
-        &self.witnesses
+        &self.inner.witnesses
     }
     /// Replaces witnesses and invalidates only the size.
     pub fn set_witnesses(&mut self, witnesses: Vec<Witness>) {
-        self.witnesses = witnesses;
+        let inner = self.inner_mut();
+        inner.witnesses = witnesses;
         self.invalidate_size();
     }
     /// Adds a witness and invalidates only the size.
     pub fn add_witness(&mut self, witness: Witness) {
-        self.witnesses.push(witness);
+        let inner = self.inner_mut();
+        inner.witnesses.push(witness);
         self.invalidate_size();
     }
     /// Returns the transaction hash.
@@ -146,7 +161,15 @@ impl Transaction {
     }
     /// Returns unsigned bytes, preserving low-level wire errors.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
-        encode_bytes(|writer| Self::serialize_unsigned(self, writer))
+        let estimated = super::HEADER_SIZE
+            + neo_codec::serializable::helper::get_var_size_serializable_slice(&self.inner.signers)
+            + neo_codec::serializable::helper::get_var_size_serializable_slice(
+                &self.inner.attributes,
+            )
+            + neo_codec::serializable::helper::get_var_size_bytes(&self.inner.script);
+        let mut writer = neo_codec::BinaryWriter::with_capacity(estimated);
+        Self::serialize_unsigned(self, &mut writer)?;
+        Ok(writer.into_bytes())
     }
     /// Returns serialized bytes, or the historical empty fallback on failure.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -160,7 +183,9 @@ impl Transaction {
     }
     /// Returns serialized bytes, preserving low-level wire errors.
     pub fn try_to_bytes(&self) -> IoResult<Vec<u8>> {
-        encode_bytes(|writer| <Self as Serializable>::serialize(self, writer))
+        let mut out = Vec::with_capacity(Serializable::size(self));
+        self.serialize_wire_into(&mut out)?;
+        Ok(out)
     }
     /// Deserializes from bytes, retaining the legacy trailing-byte behavior.
     pub fn from_bytes(bytes: &[u8]) -> IoResult<Self> {
@@ -173,18 +198,18 @@ impl Transaction {
     }
     /// Gets the single-SHA256 hash; failures do not populate the cache.
     pub fn try_hash(&self) -> IoResult<UInt256> {
-        let mut hash_guard = self._hash.lock();
+        let mut hash_guard = self.inner._hash.lock();
         let hash = cached_sha256(*hash_guard, || self.try_get_hash_data())?;
         *hash_guard = Some(hash);
         Ok(hash)
     }
     /// Gets signer accounts in verification order.
     pub fn signer_accounts(&self) -> Vec<UInt160> {
-        self.signers.iter().map(|s| s.account).collect()
+        self.inner.signers.iter().map(|s| s.account).collect()
     }
     /// Gets the first signer, who pays the fees.
     pub fn sender(&self) -> Option<UInt160> {
-        self.signers.first().map(|s| s.account)
+        self.inner.signers.first().map(|s| s.account)
     }
     /// Gets the integer fee per serialized byte.
     pub fn fee_per_byte(&self) -> i64 {
@@ -192,7 +217,7 @@ impl Transaction {
         if size == 0 {
             0
         } else {
-            self.network_fee / size as i64
+            self.inner.network_fee / size as i64
         }
     }
     /// Gets the first attribute of the specified type.
@@ -200,7 +225,8 @@ impl Transaction {
         &self,
         attr_type: TransactionAttributeType,
     ) -> Option<&TransactionAttribute> {
-        self.attributes
+        self.inner
+            .attributes
             .iter()
             .find(|attr| TransactionAttribute::type_id(attr) == attr_type)
     }
@@ -209,7 +235,8 @@ impl Transaction {
         &self,
         attr_type: TransactionAttributeType,
     ) -> Vec<&TransactionAttribute> {
-        self.attributes
+        self.inner
+            .attributes
             .iter()
             .filter(|attr| TransactionAttribute::type_id(attr) == attr_type)
             .collect()
@@ -238,6 +265,32 @@ mod tests {
         assert!(tx.try_get_hash_data().is_err());
     }
     #[test]
+    fn deserialize_with_hash_matches_canonical_for_standard_and_non_canonical_varint() {
+        let tx = transaction_with_script(vec![0x40]);
+        let expected_hash = tx.try_hash().unwrap();
+        let canonical_bytes = tx.try_to_bytes().unwrap();
+
+        let mut reader = MemoryReader::new(&canonical_bytes);
+        let (decoded, fast_hash) = Transaction::deserialize_with_hash(&mut reader).unwrap();
+        assert_eq!(fast_hash, expected_hash);
+        assert_eq!(decoded.try_hash().unwrap(), expected_hash);
+
+        // Replace the 1-byte `0x00` attribute count with a non-canonical 3-byte varint `0xFD 0x00 0x00`.
+        // Wire length no longer matches canonical length, so `deserialize_with_hash` must fall back
+        // to canonical re-serialization and produce the exact same hash.
+        let attr_offset = super::super::HEADER_SIZE + 1 + 21; // header + 1-byte signer count + (20B account + 1B scope)
+        assert_eq!(canonical_bytes[attr_offset], 0x00);
+        let mut non_canonical = Vec::with_capacity(canonical_bytes.len() + 2);
+        non_canonical.extend_from_slice(&canonical_bytes[..attr_offset]);
+        non_canonical.extend_from_slice(&[0xFD, 0x00, 0x00]);
+        non_canonical.extend_from_slice(&canonical_bytes[attr_offset + 1..]);
+
+        let mut reader = MemoryReader::new(&non_canonical);
+        let (decoded_nc, fallback_hash) = Transaction::deserialize_with_hash(&mut reader).unwrap();
+        assert_eq!(fallback_hash, expected_hash);
+        assert_eq!(decoded_nc.try_hash().unwrap(), expected_hash);
+    }
+    #[test]
     fn try_to_bytes_rejects_oversized_script() {
         let tx = transaction_with_script(vec![0x21; u16::MAX as usize + 1]);
         assert!(tx.try_to_bytes().is_err());
@@ -246,8 +299,8 @@ mod tests {
     fn try_hash_rejects_oversized_script_without_caching_zero_hash() {
         let tx = transaction_with_script(vec![0x21; u16::MAX as usize + 1]);
         assert!(tx.try_hash().is_err());
-        assert!(!matches!(*tx._hash.lock(), Some(hash) if hash == UInt256::zero()));
-        assert!(tx._hash.lock().is_none());
+        assert!(!matches!(*tx.inner._hash.lock(), Some(hash) if hash == UInt256::zero()));
+        assert!(tx.inner._hash.lock().is_none());
     }
     #[test]
     fn verifiable_hash_rejects_oversized_script() {
@@ -277,12 +330,12 @@ mod tests {
     }
 
     fn assert_variable_width_mutation_invalidates_both_caches(tx: &Transaction) {
-        assert!(tx._hash.lock().is_none());
+        assert!(tx.inner._hash.lock().is_none());
         assert!(tx._size.lock().is_none());
     }
 
     fn assert_fixed_width_mutation_invalidates_only_hash(tx: &Transaction) {
-        assert!(tx._hash.lock().is_none());
+        assert!(tx.inner._hash.lock().is_none());
         assert!(tx._size.lock().is_some());
     }
 
@@ -290,7 +343,9 @@ mod tests {
     fn clone_preserves_warm_hash_and_recomputes_size() {
         let tx = warm_transaction();
         let cloned = tx.clone();
-        assert_eq!(*cloned._hash.lock(), *tx._hash.lock());
+        let cloned_hash = *cloned.inner._hash.lock();
+        let original_hash = *tx.inner._hash.lock();
+        assert_eq!(cloned_hash, original_hash);
         assert!(cloned._size.lock().is_none());
         assert_eq!(cloned.try_hash().unwrap(), tx.try_hash().unwrap());
         assert_eq!(
@@ -340,7 +395,7 @@ mod tests {
         let mut tx = warm_transaction_clone();
         let hash = tx.try_hash().unwrap();
         tx.set_witnesses(vec![Witness::empty(), Witness::empty()]);
-        assert_eq!(*tx._hash.lock(), Some(hash));
+        assert_eq!(*tx.inner._hash.lock(), Some(hash));
         assert!(tx._size.lock().is_none());
         assert_eq!(tx.try_hash().unwrap(), hash);
     }

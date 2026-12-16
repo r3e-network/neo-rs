@@ -210,8 +210,6 @@ impl PolicyContract {
 
     const MILLISECONDS_PER_BLOCK_CHANGED_EVENT_NAME: &'static str = "MillisecondsPerBlockChanged";
     const HARDFORK_ACTIVATION_SCHEDULED_EVENT_NAME: &'static str = "HardforkActivationScheduled";
-    const ACCOUNT_BLOCKED_EVENT_NAME: &'static str = "AccountBlocked";
-    const ACCOUNT_UNBLOCKED_EVENT_NAME: &'static str = "AccountUnblocked";
 
     /// Creates a new Policy contract.
     ///

@@ -524,4 +524,34 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn signer_deserialize_rejects_off_curve_uncompressed_group_conditions() {
+        let compressed =
+            Hex::decode("02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70")
+                .unwrap();
+        let mut off_curve = vec![0x04];
+        off_curve.extend_from_slice(&compressed[1..33]);
+        off_curve.extend_from_slice(&[0u8; 32]); // (x, 0) is not on secp256r1
+
+        for cond_type in [
+            neo_primitives::WitnessConditionType::Group,
+            neo_primitives::WitnessConditionType::CalledByGroup,
+        ] {
+            let mut writer = BinaryWriter::new();
+            writer.write_serializable(&UInt160::zero()).unwrap();
+            writer.write_u8(WitnessScope::WITNESS_RULES.bits()).unwrap();
+            writer.write_var_uint(1).unwrap();
+            writer
+                .write_u8(neo_primitives::WitnessRuleAction::Allow.to_byte())
+                .unwrap();
+            writer.write_u8(cond_type.to_byte()).unwrap();
+            writer.write_bytes(&off_curve).unwrap();
+            assert!(
+                <Signer as Serializable>::deserialize(&mut MemoryReader::new(writer.as_bytes()))
+                    .is_err(),
+                "{cond_type:?} must reject off-curve uncompressed point"
+            );
+        }
+    }
 }

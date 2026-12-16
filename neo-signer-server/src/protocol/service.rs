@@ -38,6 +38,7 @@ impl SignerService {
             authorization,
             sessions: Mutex::new(BTreeMap::new()),
             used_challenges: Mutex::new(BTreeMap::new()),
+            in_flight_signing: Mutex::new(HashSet::new()),
             journal: Mutex::new(journal),
             signatures_issued: AtomicUsize::new(0),
             attestation_sessions_issued: AtomicUsize::new(0),
@@ -202,6 +203,19 @@ impl SignerService {
             ));
         }
 
+        // Enforce a bound on active sessions after pruning expired ones
+        // BEFORE burning replay-cache capacity on this request.
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|_, record| now < record.expires_at_unix_ms);
+            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                return Err(SignError::new(
+                    SignErrorCode::ProviderFailure,
+                    "maximum active attestation sessions reached",
+                ));
+            }
+        }
+
         // Challenge nonces are single-use: atomically reserve the nonce while
         // pruning expired entries so concurrent replays cannot race.
         let reservation_expires_at = now.saturating_add(
@@ -219,19 +233,13 @@ impl SignerService {
                     "attestation challenge nonce was already used (replay)",
                 ));
             }
-            used.insert(challenge.challenge, reservation_expires_at);
-        }
-
-        // Enforce a bound on active sessions after pruning expired ones.
-        {
-            let mut sessions = self.sessions.lock();
-            sessions.retain(|_, record| now < record.expires_at_unix_ms);
-            if sessions.len() >= MAX_ACTIVE_SESSIONS {
+            if used.len() >= MAX_USED_CHALLENGES {
                 return Err(SignError::new(
                     SignErrorCode::ProviderFailure,
-                    "maximum active attestation sessions reached",
+                    "attestation challenge cache full",
                 ));
             }
+            used.insert(challenge.challenge, reservation_expires_at);
         }
 
         if self.config.faults.attest_delay_ms > 0 {
@@ -458,8 +466,16 @@ impl SignerService {
             );
         }
 
+        drop(journal);
+        let _signing_guard =
+            SigningInFlightGuard::try_acquire(&self.in_flight_signing, &request.request_id);
+        if _signing_guard.is_none() {
+            return SignOutcome::Ambiguous(
+                "request is still being processed; recover through the query endpoint".to_string(),
+            );
+        }
+
         match self.complete_request(
-            &mut journal,
             request,
             &session,
             slot.as_ref(),
@@ -481,7 +497,7 @@ impl SignerService {
     ) -> SignResult<RemoteOperationStatus> {
         validate_remote_schema(query.schema_version)?;
         self.authorize(Some(identity), &query.key_ref, None)?;
-        let mut journal = self.journal.lock();
+        let journal = self.journal.lock();
         let Some(entry) = journal.get(&query.request_id) else {
             return Ok(RemoteOperationStatus::NotFound);
         };
@@ -523,13 +539,16 @@ impl SignerService {
             }),
             JournalState::InFlight { request } => {
                 let request = request.clone();
-                if let Some(session) = self.valid_session(&request, identity) {
+                drop(journal);
+                if let Some(_guard) =
+                    SigningInFlightGuard::try_acquire(&self.in_flight_signing, &request.request_id)
+                    && let Some(session) = self.valid_session(&request, identity)
+                {
                     // Deferred completion: perform the signing now. This
                     // query still reports Pending because the operation had
                     // not completed when it arrived.
                     let slot = ConsensusSlot::from_request(&request);
                     if let Err(error) = self.complete_request(
-                        &mut journal,
                         &request,
                         &session,
                         slot.as_ref(),
@@ -626,20 +645,34 @@ impl SignerService {
     /// signer with a signature it does not know it produced.
     fn complete_request(
         &self,
-        journal: &mut Journal,
         request: &RemoteSignRequest,
         session: &SessionRecord,
         slot: Option<&ConsensusSlot>,
         client_common_name: Option<&str>,
     ) -> SignResult<RemoteSignResponse> {
-        journal
-            .record_in_flight(request, slot, client_common_name)
-            .map_err(|error| {
-                SignError::new(
-                    SignErrorCode::StorageFailure,
-                    format!("failed to journal the dispatch durably: {error}"),
-                )
-            })?;
+        {
+            let mut journal = self.journal.lock();
+            if let Some(existing) = journal.get(&request.request_id) {
+                match &existing.state {
+                    JournalState::Succeeded(response) => return Ok(response.clone()),
+                    JournalState::Failed(rejection) => {
+                        return Err(SignError::new(
+                            SignErrorCode::PolicyDenied,
+                            rejection.message.clone(),
+                        ));
+                    }
+                    JournalState::InFlight { .. } => {}
+                }
+            }
+            journal
+                .record_in_flight(request, slot, client_common_name)
+                .map_err(|error| {
+                    SignError::new(
+                        SignErrorCode::StorageFailure,
+                        format!("failed to journal the dispatch durably: {error}"),
+                    )
+                })?;
+        }
 
         let payload_digest = request.payload.signing_digest();
         let signature = self.key.sign_prehash(&payload_digest).map_err(|error| {
@@ -671,7 +704,8 @@ impl SignerService {
             "response",
         )?);
 
-        journal
+        self.journal
+            .lock()
             .record_succeeded(request, &response, slot, client_common_name)
             .map_err(|error| {
                 SignError::new(
@@ -714,6 +748,32 @@ impl SignerService {
             "rejection",
         )?);
         Ok(rejection)
+    }
+}
+
+/// RAII guard preventing concurrent deferred `query` execution while a request
+/// id is actively unsealing/signing outside the journal lock.
+struct SigningInFlightGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    request_id: String,
+}
+
+impl<'a> SigningInFlightGuard<'a> {
+    fn try_acquire(set: &'a Mutex<HashSet<String>>, request_id: &str) -> Option<Self> {
+        let mut guard = set.lock();
+        if !guard.insert(request_id.to_owned()) {
+            return None;
+        }
+        Some(Self {
+            set,
+            request_id: request_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for SigningInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.request_id);
     }
 }
 

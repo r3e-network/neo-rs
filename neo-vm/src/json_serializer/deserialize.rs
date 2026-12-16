@@ -142,17 +142,20 @@ impl JsonSerializer {
 
     /// Deserializes a [`JsonValue`] into a stack item.
     pub fn deserialize_from_json(value: &JsonValue, max_depth: usize) -> Result<StackItem, String> {
-        Self::deserialize_internal(value, 0, max_depth)
+        let mut remaining_items = crate::ExecutionEngineLimits::DEFAULT.max_stack_size as usize;
+        Self::deserialize_internal(value, 0, max_depth, &mut remaining_items)
     }
 
     fn deserialize_internal(
         value: &JsonValue,
         depth: usize,
         max_depth: usize,
+        remaining_items: &mut usize,
     ) -> Result<StackItem, String> {
-        if depth >= max_depth {
-            return Err("Maximum JSON depth exceeded".to_string());
+        if *remaining_items == 0 {
+            return Err("Too many items".to_string());
         }
+        *remaining_items -= 1;
 
         match value {
             JsonValue::Null => Ok(StackItem::null()),
@@ -171,19 +174,35 @@ impl JsonSerializer {
             }
             JsonValue::String(s) => Ok(StackItem::from_byte_string(s.as_bytes())),
             JsonValue::Array(arr) => {
-                let mut items = Vec::with_capacity(arr.len());
+                if depth >= max_depth {
+                    return Err("Maximum JSON depth exceeded".to_string());
+                }
+                let mut items = Vec::with_capacity(arr.len().min(*remaining_items));
                 for element in arr {
-                    items.push(Self::deserialize_internal(element, depth + 1, max_depth)?);
+                    items.push(Self::deserialize_internal(
+                        element,
+                        depth + 1,
+                        max_depth,
+                        remaining_items,
+                    )?);
                 }
                 Ok(StackItem::from_array(items))
             }
             JsonValue::Object(obj) => {
+                if depth >= max_depth {
+                    return Err("Maximum JSON depth exceeded".to_string());
+                }
                 // C# parity: JSON object → StackItem::Map preserves insertion order and
                 // enforces `Map::MAX_KEY_SIZE` via `Map::set`.
                 let map_item = crate::stack_item::Map::new(Vec::<(StackItem, StackItem)>::new());
                 for (key, element) in obj {
+                    if *remaining_items == 0 {
+                        return Err("Too many items".to_string());
+                    }
+                    *remaining_items -= 1;
                     let key_item = StackItem::from_byte_string(key.as_bytes());
-                    let value_item = Self::deserialize_internal(element, depth + 1, max_depth)?;
+                    let value_item =
+                        Self::deserialize_internal(element, depth + 1, max_depth, remaining_items)?;
                     map_item
                         .set(key_item, value_item)
                         .map_err(|e| e.to_string())?;

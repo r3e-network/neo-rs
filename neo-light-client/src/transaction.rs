@@ -37,6 +37,9 @@ pub fn build_transfer(
     fees: Fees,
     valid_until_block: u32,
 ) -> Result<Transaction, TransactionError> {
+    if fees.system_fee < 0 || fees.network_fee < 0 {
+        return Err(TransactionError::InvalidFee);
+    }
     let mut builder = ScriptBuilder::new();
     emit_transfer(&mut builder, asset, sender, recipient, amount, None)?;
 

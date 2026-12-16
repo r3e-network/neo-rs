@@ -1,7 +1,7 @@
 use super::curve::ECCurve;
 use super::point::{ECPoint, is_supported_sec1_point};
 use crate::error::{CryptoError, CryptoResult};
-use crate::hash::Crypto;
+use crate::signature::Secp256r1Crypto;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use k256::{
     ecdsa::{
@@ -9,10 +9,8 @@ use k256::{
     },
     elliptic_curve::{Generate, sec1::ToSec1Point as K256ToSec1Point},
 };
-use p256::ecdsa::signature::{Verifier, hazmat::PrehashVerifier};
-use p256::ecdsa::{
-    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
-};
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use rand::{RngCore, rngs::OsRng};
 use std::cmp::Ordering;
 use zeroize::Zeroizing;
@@ -129,28 +127,25 @@ pub fn verify_signature(
 
 /// Verifies a secp256r1 (P-256) signature.
 ///
-/// `message` is SHA-256 hashed before verification, matching Neo N3 C#
-/// `ECDsa.VerifyHash` semantics (the caller passes raw payload; this
-/// function produces the required 32-byte prehash internally).
+/// Supports both raw 64-byte `r || s` signatures and ASN.1 DER signatures,
+/// delegating verification to `ring` via [`Secp256r1Crypto`].
 pub fn verify_signature_secp256r1(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> CryptoResult<bool> {
-    if !is_supported_sec1_point(public_key) {
-        return Err(CryptoError::invalid_key(
-            "Invalid secp256r1 public key: unsupported SEC1 encoding",
-        ));
+    let uncompressed = Secp256r1Crypto::decompress_uncompressed(public_key)?;
+
+    if signature.len() == 64 {
+        let mut raw_sig = [0u8; 64];
+        raw_sig.copy_from_slice(signature);
+        return Secp256r1Crypto::verify_uncompressed(message, &raw_sig, &uncompressed);
     }
-    let verifying_key = P256VerifyingKey::from_sec1_bytes(public_key)
-        .map_err(|e| CryptoError::invalid_key(format!("Invalid secp256r1 public key: {e}")))?;
 
     let sig = P256Signature::from_der(signature)
-        .or_else(|_| P256Signature::from_slice(signature))
         .map_err(|e| CryptoError::invalid_signature(format!("Invalid secp256r1 signature: {e}")))?;
-
-    let digest = Crypto::sha256(message);
-    Ok(verifying_key.verify_prehash(&digest, &sig).is_ok())
+    let raw_sig: [u8; 64] = sig.to_bytes().into();
+    Secp256r1Crypto::verify_uncompressed(message, &raw_sig, &uncompressed)
 }
 
 /// Verifies a secp256k1 signature.
@@ -167,9 +162,12 @@ pub fn verify_signature_secp256k1(
     let verifying_key = K256VerifyingKey::from_sec1_bytes(public_key)
         .map_err(|e| CryptoError::invalid_key(format!("Invalid secp256k1 public key: {e}")))?;
 
-    let sig = K256Signature::from_der(signature)
-        .or_else(|_| K256Signature::from_slice(signature))
-        .map_err(|e| CryptoError::invalid_signature(format!("Invalid secp256k1 signature: {e}")))?;
+    let sig = if signature.len() == 64 {
+        K256Signature::from_slice(signature)
+    } else {
+        K256Signature::from_der(signature)
+    }
+    .map_err(|e| CryptoError::invalid_signature(format!("Invalid secp256k1 signature: {e}")))?;
     let sig = sig.normalize_s();
 
     Ok(verifying_key.verify(message, &sig).is_ok())

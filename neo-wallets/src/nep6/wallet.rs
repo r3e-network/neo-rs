@@ -13,10 +13,16 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
+
+/// Upper bound on NEP-6 JSON file size read from disk (16 MiB).
+const MAX_NEP6_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on accounts in a single NEP-6 wallet document to bound CPU/Scrypt KDF work.
+const MAX_NEP6_ACCOUNTS: usize = 10_000;
 
 /// Password retained by a wallet so key-backed accounts that only hold
 /// transient key material can be NEP-2 encrypted before they are persisted.
@@ -105,6 +111,12 @@ impl Nep6Wallet {
     pub fn from_json(json: &str, settings: Arc<ProtocolSettings>) -> WalletResult<Self> {
         let file: Nep6WalletFile = serde_json::from_str(json)
             .map_err(|e| WalletError::Other(format!("Invalid NEP-6 wallet JSON: {e}")))?;
+        if file.accounts.len() > MAX_NEP6_ACCOUNTS {
+            return Err(WalletError::Other(format!(
+                "NEP-6 wallet account count ({}) exceeds maximum {MAX_NEP6_ACCOUNTS}",
+                file.accounts.len()
+            )));
+        }
         let version = parse_version(&file.version)?;
         let unlock_state = Arc::new(UnlockState::new(false));
         let mut accounts = HashMap::new();
@@ -173,7 +185,22 @@ impl Nep6Wallet {
         if !std::path::Path::new(path).exists() {
             return Err(WalletError::WalletFileNotFound(path.to_string()));
         }
-        let contents = fs::read_to_string(path)?;
+        let file = fs::File::open(path)?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_NEP6_FILE_BYTES as u64
+        {
+            return Err(WalletError::Other(format!(
+                "NEP-6 wallet file exceeds maximum {MAX_NEP6_FILE_BYTES} bytes"
+            )));
+        }
+        let mut contents = String::new();
+        file.take((MAX_NEP6_FILE_BYTES + 1) as u64)
+            .read_to_string(&mut contents)?;
+        if contents.len() > MAX_NEP6_FILE_BYTES {
+            return Err(WalletError::Other(format!(
+                "NEP-6 wallet file exceeds maximum {MAX_NEP6_FILE_BYTES} bytes"
+            )));
+        }
         let mut wallet = Self::from_json(&contents, settings)?;
         wallet.path = Some(path.to_string());
         // Opening with a password authenticates and unlocks this session. The

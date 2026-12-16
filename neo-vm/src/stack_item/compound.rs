@@ -33,6 +33,8 @@ pub(crate) struct CompoundInner {
     pub(crate) read_only_msg: &'static str,
     /// Diagnostic reported when an item is popped from the empty value.
     pub(crate) empty_msg: &'static str,
+    /// ID of the most recent `ReferenceCounter` tracking this compound (deduplicates `UNPACK`).
+    pub(crate) tracked_engine_id: u64,
 }
 
 impl CompoundInner {
@@ -49,6 +51,7 @@ impl CompoundInner {
             is_read_only: false,
             read_only_msg,
             empty_msg,
+            tracked_engine_id: 0,
         }
     }
 
@@ -184,6 +187,73 @@ impl CompoundInner {
             self.stack_references,
             self.is_read_only,
         )
+    }
+}
+
+thread_local! {
+    static DROP_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DROP_QUEUE: std::cell::RefCell<Vec<StackItem>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct DropQueueResetGuard;
+
+impl Drop for DropQueueResetGuard {
+    fn drop(&mut self) {
+        let leftover = DROP_QUEUE
+            .try_with(|q| std::mem::take(&mut *q.borrow_mut()))
+            .unwrap_or_default();
+        let _ = DROP_ACTIVE.try_with(|a| a.set(false));
+        drop(leftover);
+    }
+}
+
+/// Drops compound child items iteratively using a thread-local work queue so
+/// deeply nested `Array`/`Struct`/`Map` graphs never overflow the native call
+/// stack on drop.
+pub(crate) fn drop_compound_children(items: Vec<StackItem>) {
+    let Ok(already_active) = DROP_ACTIVE.try_with(std::cell::Cell::get) else {
+        return;
+    };
+
+    if already_active {
+        let _ = DROP_QUEUE.try_with(|q| {
+            q.borrow_mut()
+                .extend(items.into_iter().filter(StackItem::may_contain_compounds));
+        });
+        return;
+    }
+
+    if DROP_ACTIVE.try_with(|a| a.set(true)).is_err() {
+        return;
+    }
+    let _guard = DropQueueResetGuard;
+
+    let mut local = items;
+    loop {
+        while let Some(item) = local.pop() {
+            drop(item);
+        }
+        let swapped = DROP_QUEUE.try_with(|q| {
+            let mut queue = q.borrow_mut();
+            if queue.is_empty() {
+                false
+            } else {
+                std::mem::swap(&mut local, &mut *queue);
+                true
+            }
+        });
+        if !matches!(swapped, Ok(true)) {
+            break;
+        }
+    }
+}
+
+impl Drop for CompoundInner {
+    fn drop(&mut self) {
+        if self.items.iter().any(StackItem::may_contain_compounds) {
+            drop_compound_children(std::mem::take(&mut self.items));
+        }
     }
 }
 
@@ -328,29 +398,26 @@ impl Compound {
         f(&mut inner.items)
     }
 
-    /// The items of a deep copy of the value.
-    ///
-    /// Snapshot first: cloning a sub item may need this value's lock.
-    pub(crate) fn deep_cloned_items(&self) -> Vec<StackItem> {
-        self.items().iter().map(StackItem::deep_clone).collect()
-    }
-
-    /// A deep copy of the value with the same diagnostics, frozen from stack
-    /// references.
-    pub(crate) fn deep_cloned_read_only(&self) -> Compound {
-        let (read_only, empty) = {
-            let guard = self.inner.lock();
-            (guard.read_only_msg, guard.empty_msg)
-        };
-        let copy = Compound::new(self.deep_cloned_items(), read_only, empty);
-        copy.set_read_only(true);
-        copy
-    }
-
     /// One-lock snapshot of the fields the `Debug` renderer prints, as
     /// `(items, id, stack_references, is_read_only)`.
     pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, usize, isize, bool) {
         self.inner.lock().debug_snapshot()
+    }
+
+    /// Returns a weak handle to the shared compound interior for cycle-breaking
+    /// on engine teardown.
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Mutex<CompoundInner>> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn mark_tracked_for_engine(&self, engine_id: u64) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.tracked_engine_id == engine_id {
+            false
+        } else {
+            inner.tracked_engine_id = engine_id;
+            true
+        }
     }
 }
 
@@ -518,9 +585,10 @@ macro_rules! compound_wrapper {
 
             #[doc = concat!("Creates a deep copy of the ", $doc_kind, ".")]
             pub fn deep_copy(&self) -> VmResult<Self> {
-                Ok(Self {
-                    state: self.state.deep_cloned_read_only(),
-                })
+                match StackItem::$name(self.clone()).deep_clone_with_read_only(true) {
+                    StackItem::$name(copy) => Ok(copy),
+                    _ => unreachable!("deep_clone_with_read_only preserves compound kind"),
+                }
             }
 
             /// Gets the type of the stack item.
@@ -560,6 +628,19 @@ macro_rules! compound_wrapper {
             /// `(items, id, stack_references, is_read_only)`.
             pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, usize, isize, bool) {
                 self.state.debug_snapshot()
+            }
+
+            /// Returns a weak handle to the shared compound interior for
+            /// cycle-breaking on engine teardown.
+            pub(crate) fn downgrade(
+                &self,
+            ) -> std::sync::Weak<parking_lot::Mutex<crate::stack_item::compound::CompoundInner>>
+            {
+                self.state.downgrade()
+            }
+
+            pub(crate) fn mark_tracked_for_engine(&self, engine_id: u64) -> bool {
+                self.state.mark_tracked_for_engine(engine_id)
             }
         }
 

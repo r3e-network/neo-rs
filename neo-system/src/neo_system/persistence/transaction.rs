@@ -1,10 +1,10 @@
-use super::write_back::EmptyBlockWriteBack;
+use super::write_back::BlockWriteBack;
 use super::*;
 
 pub(super) struct SystemStoreTransaction {
     pub(super) transaction: Option<StoreTransaction>,
     pub(super) base_snapshot: Arc<PersistenceDataCache>,
-    pub(super) empty_block_batch: Option<Arc<EmptyBlockWriteBack>>,
+    pub(super) block_batch: Option<Arc<BlockWriteBack>>,
 }
 
 impl StoreTransactionPort for SystemStoreTransaction {
@@ -13,7 +13,7 @@ impl StoreTransactionPort for SystemStoreTransaction {
     }
 
     fn commit(mut self: Box<Self>) -> Result<(), String> {
-        if let Some(batch) = self.empty_block_batch {
+        if let Some(batch) = self.block_batch {
             return batch.commit_logical_block(&self.base_snapshot);
         }
         self.transaction

@@ -24,22 +24,129 @@ type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
 /// [`VALIDATED_P256_POINTS`].
 pub(super) const VALIDATED_P256_POINT_CAP: usize = 16_384;
 
+/// Number of cache-line-aligned shards in [`VALIDATED_P256_POINTS`].
+const VALIDATED_P256_SHARDS: usize = 64;
+
+/// Maximum number of entries retained per shard.
+const VALIDATED_P256_SHARD_CAP: usize = VALIDATED_P256_POINT_CAP / VALIDATED_P256_SHARDS;
+
+fn p256_hash_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher as _};
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    })
+}
+
+/// Fast non-cryptographic hasher for validated 33-byte P-256 compressed keys,
+/// seeded once per process and mixing every input byte.
+pub(super) struct P256KeyHasher(u64);
+
+impl Default for P256KeyHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(p256_hash_seed())
+    }
+}
+
+impl Hasher for P256KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut state = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let v = u64::from_ne_bytes(chunk);
+            state = (state ^ v)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(27);
+        }
+        for &b in remainder {
+            state = (state ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        self.0 = state;
+    }
+}
+
+#[repr(align(64))]
+struct P256CacheShard(
+    parking_lot::RwLock<
+        std::collections::HashMap<[u8; 33], [u8; 65], std::hash::BuildHasherDefault<P256KeyHasher>>,
+    >,
+);
+
+/// 64-shard cache-line-aligned store of validated P-256 `(compressed, uncompressed)` key pairs.
+pub(super) struct ValidatedP256Cache {
+    shards: [P256CacheShard; VALIDATED_P256_SHARDS],
+}
+
+impl ValidatedP256Cache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                P256CacheShard(parking_lot::RwLock::new(
+                    std::collections::HashMap::with_hasher(Default::default()),
+                ))
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, compressed: &[u8; 33]) -> &P256CacheShard {
+        &self.shards[(compressed[32] as usize) & (VALIDATED_P256_SHARDS - 1)]
+    }
+
+    #[inline]
+    pub(super) fn get(&self, compressed: &[u8; 33]) -> Option<[u8; 65]> {
+        self.shard(compressed).0.read().get(compressed).copied()
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, compressed: &[u8; 33]) -> bool {
+        self.shard(compressed).0.read().contains_key(compressed)
+    }
+
+    #[inline]
+    pub(super) fn insert(&self, compressed: [u8; 33], uncompressed: [u8; 65]) {
+        let mut guard = self.shard(&compressed).0.write();
+        if guard.len() >= VALIDATED_P256_SHARD_CAP && !guard.contains_key(&compressed) {
+            guard.clear();
+        }
+        guard.insert(compressed, uncompressed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&self) {
+        for shard in &self.shards {
+            shard.0.write().clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.0.read().len()).sum()
+    }
+}
+
 /// Compressed secp256r1 encodings that already passed the on-curve check,
 /// mapped to their 65-byte uncompressed SEC1 form.
 ///
 /// Decoding or verifying a stored public key (committee candidates, voter targets,
 /// account states, witness keys) is a pure function of its bytes, so a key seen
 /// before skips both the finite-field square-root decompression and curve
-/// membership check. Only positive results are kept, and the map is cleared once
-/// it reaches [`VALIDATED_P256_POINT_CAP`] so that untrusted inputs cannot grow it
+/// membership check. Only positive results are kept, and each shard clears once
+/// it reaches [`VALIDATED_P256_SHARD_CAP`] so that untrusted inputs cannot grow it
 /// without bound.
-static VALIDATED_P256_POINTS: std::sync::OnceLock<
-    parking_lot::RwLock<std::collections::HashMap<[u8; 33], [u8; 65]>>,
-> = std::sync::OnceLock::new();
+static VALIDATED_P256_POINTS: std::sync::OnceLock<ValidatedP256Cache> = std::sync::OnceLock::new();
 
-pub(super) fn validated_p256_points()
--> &'static parking_lot::RwLock<std::collections::HashMap<[u8; 33], [u8; 65]>> {
-    VALIDATED_P256_POINTS.get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+pub(super) fn validated_p256_points() -> &'static ValidatedP256Cache {
+    VALIDATED_P256_POINTS.get_or_init(ValidatedP256Cache::new)
 }
 
 /// Represents a point on an elliptic curve.
@@ -432,7 +539,7 @@ impl ECPoint {
     /// the on-curve check, or `None` when `data` has to be validated.
     fn validated_p256_point(data: &[u8]) -> Option<Self> {
         let compressed: &[u8; 33] = data.try_into().ok()?;
-        if !validated_p256_points().read().contains_key(compressed) {
+        if !validated_p256_points().contains_key(compressed) {
             return None;
         }
         Self::new_unchecked(ECCurve::Secp256r1, data.to_vec()).ok()
@@ -440,11 +547,7 @@ impl ECPoint {
 
     /// Records a validated `(compressed, uncompressed)` secp256r1 key pair.
     pub(super) fn remember_validated_p256_pair(compressed: [u8; 33], uncompressed: [u8; 65]) {
-        let mut validated = validated_p256_points().write();
-        if validated.len() >= VALIDATED_P256_POINT_CAP {
-            validated.clear();
-        }
-        validated.insert(compressed, uncompressed);
+        validated_p256_points().insert(compressed, uncompressed);
     }
 
     pub(super) fn parse_p256_point(data: &[u8]) -> CryptoResult<P256AffinePoint> {
@@ -524,7 +627,7 @@ pub(crate) fn is_supported_sec1_point(data: &[u8]) -> bool {
 /// already-verified points to skip redundant finite-field square-root decompression.
 pub(crate) fn cached_or_decompress_p256_uncompressed(data: &[u8]) -> CryptoResult<[u8; 65]> {
     if let Ok(compressed) = <[u8; 33]>::try_from(data) {
-        if let Some(uncompressed) = validated_p256_points().read().get(&compressed).copied() {
+        if let Some(uncompressed) = validated_p256_points().get(&compressed) {
             return Ok(uncompressed);
         }
         let affine = ECPoint::parse_p256_point(data)

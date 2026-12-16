@@ -55,7 +55,32 @@ pub(crate) enum StackValue {
     Null,
 }
 
+pub(crate) const MAX_MATERIALIZED_NODES: usize = super::state::MAX_STACK_SIZE * 64;
+pub(crate) use counted::MAX_MATERIALIZED_BYTES;
+
 impl StackValue {
+    /// Returns whether this value is a compound collection (`Array`, `Struct`, or `Map`).
+    #[inline]
+    pub(crate) fn is_compound(&self) -> bool {
+        matches!(self, Self::Array(..) | Self::Struct(..) | Self::Map(..))
+    }
+
+    /// Clones this value after verifying in O(unique nodes) time that its
+    /// materialized tree stays within the node and byte budgets.
+    #[inline]
+    pub(crate) fn try_clone_bounded(&self) -> Result<Self, String> {
+        if self.is_compound()
+            && counted::roots_exceed_budget(
+                [core::slice::from_ref(self)],
+                MAX_MATERIALIZED_NODES,
+                MAX_MATERIALIZED_BYTES,
+            )
+        {
+            return Err(ITEM_COUNT_ERROR.to_string());
+        }
+        Ok(self.clone())
+    }
+
     /// Moves the children of `self` out, leaving an empty compound behind.
     ///
     /// Only used by [`Drop`] and by the walkers that consume a value in place,
@@ -274,36 +299,105 @@ pub(crate) fn discard_values(values: Vec<StackValue>) {
 
 /// Returns whether `value` nests more than `limit` compound levels.
 ///
-/// The walk runs on an explicit stack, so a value of any depth costs no more
-/// native stack than one frame does.
+/// Runs on an explicit stack with O(unique nodes) compound-depth memoization,
+/// so both deep linear chains and exponential DAGs stay bounded.
 pub(crate) fn nesting_exceeds(value: &StackValue, limit: usize) -> bool {
-    let mut pending: Vec<(&StackValue, usize)> = vec![(value, limit)];
-    while let Some((value, limit)) = pending.pop() {
-        match value {
-            StackValue::Array(_, items) | StackValue::Struct(_, items) => {
-                let Some(inner) = limit.checked_sub(1) else {
-                    return true;
-                };
-                pending.extend(items.iter().map(|item| (item, inner)));
+    if !value.is_compound() {
+        return false;
+    }
+    if limit == 0 {
+        return true;
+    }
+
+    enum Children<'a> {
+        Items(&'a [StackValue]),
+        Entries(&'a [(StackValue, StackValue)], bool),
+    }
+
+    struct Frame<'a> {
+        id: u64,
+        depth: usize,
+        children: Children<'a>,
+        max_child: usize,
+    }
+
+    fn open_frame<'a>(node: &'a StackValue) -> Option<(u64, Children<'a>)> {
+        match node {
+            StackValue::Array(id, items) | StackValue::Struct(id, items) => {
+                Some((*id, Children::Items(items)))
             }
-            StackValue::Map(_, entries) => {
-                let Some(inner) = limit.checked_sub(1) else {
-                    return true;
-                };
-                for (key, value) in entries {
-                    pending.push((key, inner));
-                    pending.push((value, inner));
+            StackValue::Map(id, entries) => Some((*id, Children::Entries(entries, false))),
+            _ => None,
+        }
+    }
+
+    let Some((root_id, root_children)) = open_frame(value) else {
+        return false;
+    };
+    let mut memo: alloc::collections::BTreeMap<u64, usize> = alloc::collections::BTreeMap::new();
+    let mut frames = vec![Frame {
+        id: root_id,
+        depth: 0,
+        children: root_children,
+        max_child: 0,
+    }];
+
+    while let Some(frame) = frames.last_mut() {
+        let next_child: Option<&StackValue> = match &mut frame.children {
+            Children::Items(slice) => match slice.split_first() {
+                Some((head, tail)) => {
+                    *slice = tail;
+                    Some(head)
+                }
+                None => None,
+            },
+            Children::Entries(slice, second) => {
+                if let Some(((k, v), tail)) = slice.split_first() {
+                    if *second {
+                        *slice = tail;
+                        *second = false;
+                        Some(v)
+                    } else {
+                        *second = true;
+                        Some(k)
+                    }
+                } else {
+                    None
                 }
             }
-            StackValue::Buffer(_, _)
-            | StackValue::Integer(_)
-            | StackValue::BigInteger(_)
-            | StackValue::ByteString(_)
-            | StackValue::Boolean(_)
-            | StackValue::Pointer(_)
-            | StackValue::Interop(_)
-            | StackValue::Iterator(_)
-            | StackValue::Null => {}
+        };
+
+        if let Some(child) = next_child {
+            let child_depth = frame.depth + 1;
+            if child.is_compound() {
+                if child_depth >= limit {
+                    return true;
+                }
+                if let Some((cid, cchildren)) = open_frame(child) {
+                    if let Some(&sub_height) = memo.get(&cid) {
+                        if child_depth + sub_height > limit {
+                            return true;
+                        }
+                        frame.max_child = frame.max_child.max(sub_height);
+                    } else {
+                        frames.push(Frame {
+                            id: cid,
+                            depth: child_depth,
+                            children: cchildren,
+                            max_child: 0,
+                        });
+                    }
+                }
+            }
+        } else {
+            let finished = frames.pop().expect("frame present");
+            let height = 1 + finished.max_child;
+            memo.insert(finished.id, height);
+            if let Some(parent) = frames.last_mut() {
+                parent.max_child = parent.max_child.max(height);
+            } else if height > limit {
+                return true;
+            }
         }
     }
     false
@@ -399,8 +493,9 @@ impl CompoundIds {
         id
     }
 
-    /// Clones a value that APPEND or SETITEM stores into a collection.
-    pub(crate) fn clone_for_mutation(&mut self, value: &StackValue) -> StackValue {
+    /// Clones a value that APPEND or SETITEM stores into a collection,
+    /// enforcing C# `Struct.Clone` stack/item bounds.
+    pub(crate) fn clone_for_mutation(&mut self, value: &StackValue) -> Result<StackValue, String> {
         self.clone_struct_for_storage(value)
     }
 
@@ -417,9 +512,47 @@ impl CompoundIds {
     }
 
     /// Clones a value for storage by APPEND, SETITEM or VALUES: a struct is
-    /// copied, everything else is shared.
-    pub(crate) fn clone_struct_for_storage(&mut self, value: &StackValue) -> StackValue {
-        rebuild_tree(value, self)
+    /// copied up to the stack/materialization limit, everything else is shared.
+    pub(crate) fn clone_struct_for_storage(
+        &mut self,
+        value: &StackValue,
+    ) -> Result<StackValue, String> {
+        struct BoundedStructClone<'a> {
+            ids: &'a mut CompoundIds,
+            remaining: usize,
+        }
+
+        impl<'a> TreeWalk<&'a StackValue, StackValue, u64> for BoundedStructClone<'a> {
+            type Error = String;
+
+            fn enter(
+                &mut self,
+                value: &'a StackValue,
+            ) -> Result<Step<&'a StackValue, StackValue, u64>, String> {
+                if self.remaining == 0 {
+                    return Err(ITEM_COUNT_ERROR.to_string());
+                }
+                self.remaining -= 1;
+                match value {
+                    StackValue::Struct(_, items) => {
+                        Ok(Step::Compound(self.ids.alloc(), items.iter().collect()))
+                    }
+                    shared => Ok(Step::Leaf(shared.try_clone_bounded()?)),
+                }
+            }
+
+            fn close(&mut self, id: u64, children: Vec<StackValue>) -> StackValue {
+                StackValue::Struct(id, children)
+            }
+        }
+
+        crate::tree_convert::convert_tree(
+            value,
+            &mut BoundedStructClone {
+                ids: self,
+                remaining: super::state::MAX_STACK_SIZE,
+            },
+        )
     }
 
     pub(crate) fn deep_clone(&mut self, value: &StackValue) -> StackValue {
@@ -429,30 +562,6 @@ impl CompoundIds {
     /// Imports a value that crossed the host boundary.
     pub(crate) fn import_abi(&mut self, value: AbiStackValue) -> StackValue {
         rebuild_tree(value, self)
-    }
-}
-
-/// The walk behind `clone_struct_for_storage`.
-///
-/// Mirrors C# `Struct.Clone` (neo-vm v3.10.1): a struct is copied because
-/// it is a mutable value type, and the copy copies the structs nested in
-/// it. Every other item, including an Array or a Map held by the copied
-/// struct, is shared with the value that was stored.
-impl<'a> TreeWalk<&'a StackValue, StackValue, u64> for CompoundIds {
-    type Error = std::convert::Infallible;
-
-    fn enter(
-        &mut self,
-        value: &'a StackValue,
-    ) -> Result<Step<&'a StackValue, StackValue, u64>, std::convert::Infallible> {
-        Ok(match value {
-            StackValue::Struct(_, items) => Step::Compound(self.alloc(), items.iter().collect()),
-            shared => Step::Leaf(shared.clone()),
-        })
-    }
-
-    fn close(&mut self, id: u64, children: Vec<StackValue>) -> StackValue {
-        StackValue::Struct(id, children)
     }
 }
 

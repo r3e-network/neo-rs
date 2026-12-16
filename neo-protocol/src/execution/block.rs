@@ -49,6 +49,11 @@ impl Block {
         super::conversions::convert_ledger_block(self.clone())
     }
 
+    /// Consumes this execution block and converts it into a payload block without cloning transactions.
+    pub fn into_payload_block(self) -> crate::payloads::Block {
+        super::conversions::convert_ledger_block(self)
+    }
+
     /// Returns the serialized size of the block.
     /// This is an approximation based on header size plus transaction sizes.
     pub fn size(&self) -> usize {

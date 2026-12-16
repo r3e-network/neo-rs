@@ -309,7 +309,12 @@ impl ConsensusActor {
             .block_hash_at(current_height)
             .unwrap_or_default();
         let prev_timestamp = fetch_block_timestamp(&self.system, current_height).unwrap_or(0);
-        self.start_round(current_height + 1, prev_hash, prev_timestamp, ctx);
+        self.start_round(
+            current_height.saturating_add(1),
+            prev_hash,
+            prev_timestamp,
+            ctx,
+        );
         self.request_recovery_on_start();
     }
 

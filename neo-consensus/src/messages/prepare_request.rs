@@ -94,6 +94,33 @@ impl PrepareRequestMessage {
         writer.into_bytes()
     }
 
+    /// Deserializes the message body while enforcing `max_tx_count` BEFORE reading
+    /// or hashing up to 65,535 transaction hashes.
+    ///
+    /// Returns `Ok(Ok(msg))` on success, `Ok(Err(()))` when the encoded tx count
+    /// exceeds `max_tx_count`, and `Err(...)` when malformed.
+    pub fn deserialize_body_bounded(
+        data: &[u8],
+        block_index: u32,
+        view_number: u8,
+        validator_index: u8,
+        max_tx_count: usize,
+    ) -> ConsensusResult<std::result::Result<Self, ()>> {
+        let mut reader = MemoryReader::new(data);
+        let msg = Self::read_body_with_limit(
+            &mut reader,
+            block_index,
+            view_number,
+            validator_index,
+            max_tx_count,
+        )?;
+        match msg {
+            // C# `ConsensusMessage.DeserializeFrom` ignores bytes after the body.
+            Ok(parsed) => Ok(Ok(parsed)),
+            Err(()) => Ok(Err(())),
+        }
+    }
+
     /// Deserializes the message body (excluding the common header) from bytes.
     pub fn deserialize_body(
         data: &[u8],
@@ -102,13 +129,8 @@ impl PrepareRequestMessage {
         validator_index: u8,
     ) -> ConsensusResult<Self> {
         let mut reader = MemoryReader::new(data);
-        let msg = Self::read_body(&mut reader, block_index, view_number, validator_index)?;
-        if reader.position() != data.len() {
-            return Err(crate::ConsensusError::invalid_proposal(
-                "PrepareRequest trailing bytes",
-            ));
-        }
-        Ok(msg)
+        // C# `ConsensusMessage.DeserializeFrom` ignores bytes after the body.
+        Self::read_body(&mut reader, block_index, view_number, validator_index)
     }
 
     /// Reads the message body (everything after the common header) from `reader`.
@@ -118,8 +140,27 @@ impl PrepareRequestMessage {
         view_number: u8,
         validator_index: u8,
     ) -> ConsensusResult<Self> {
-        use neo_codec::serializable::helper::deserialize_array;
+        match Self::read_body_with_limit(
+            reader,
+            block_index,
+            view_number,
+            validator_index,
+            u16::MAX as usize,
+        )? {
+            Ok(msg) => Ok(msg),
+            Err(()) => Err(crate::ConsensusError::invalid_proposal(
+                "PrepareRequest tx hashes",
+            )),
+        }
+    }
 
+    fn read_body_with_limit(
+        reader: &mut MemoryReader,
+        block_index: u32,
+        view_number: u8,
+        validator_index: u8,
+        max_tx_count: usize,
+    ) -> ConsensusResult<std::result::Result<Self, ()>> {
         let version = reader
             .read_u32()
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest version"))?;
@@ -133,13 +174,24 @@ impl PrepareRequestMessage {
             .read_u64()
             .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest nonce"))?;
 
-        let transaction_hashes = deserialize_array::<UInt256>(reader, u16::MAX as usize)
-            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest tx hashes"))?;
+        let tx_count = reader
+            .read_var_int(u16::MAX as u64)
+            .map_err(|_| crate::ConsensusError::invalid_proposal("PrepareRequest tx hashes"))?
+            as usize;
+        if tx_count > max_tx_count {
+            return Ok(Err(()));
+        }
+        let mut transaction_hashes = Vec::with_capacity(tx_count.min(1024));
+        for _ in 0..tx_count {
+            transaction_hashes.push(<UInt256 as Serializable>::deserialize(reader).map_err(
+                |_| crate::ConsensusError::invalid_proposal("PrepareRequest tx hashes"),
+            )?);
+        }
 
         // C# checks for duplicates.
         ensure_distinct_transaction_hashes(&transaction_hashes)?;
 
-        Ok(Self {
+        Ok(Ok(Self {
             block_index,
             view_number,
             validator_index,
@@ -148,7 +200,7 @@ impl PrepareRequestMessage {
             timestamp,
             nonce,
             transaction_hashes,
-        })
+        }))
     }
 
     /// Deserializes a full `PrepareRequest` message from a `MemoryReader`, including the common header.
@@ -261,10 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_request_deserialize_rejects_trailing_bytes() {
+    fn test_prepare_request_deserialize_ignores_trailing_bytes_like_csharp() {
         let msg = PrepareRequestMessage::new(100, 0, 0, 0, UInt256::zero(), 1000, 1, vec![]);
         let mut data = msg.serialize();
         data.push(0x00);
-        assert!(PrepareRequestMessage::deserialize_body(&data, 100, 0, 0).is_err());
+        let parsed =
+            PrepareRequestMessage::deserialize_body(&data, 100, 0, 0).expect("trailing ignored");
+        assert_eq!(parsed.serialize(), msg.serialize());
     }
 }

@@ -769,3 +769,44 @@ fn stores_without_a_key_space_report_refuse_to_measure() {
         .expect("memory store");
     assert!(store.key_space_sizes(5).is_err());
 }
+
+#[test]
+fn commit_tracked_and_raw_entries_invalidates_read_cache_when_entries_empty() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("rocksdb-raw-invalidation");
+    let provider = RocksDBStoreProvider::new(StorageConfig {
+        path: db_path.clone(),
+        ..Default::default()
+    });
+    let store = provider
+        .get_store(db_path.to_str().expect("utf8 path"))
+        .expect("rocksdb store");
+
+    let key = StorageKey::new(i32::MIN, b"mpt-root".to_vec());
+    let key_bytes = key.to_array();
+
+    // Populate the store and warm the store's internal read cache with `old`.
+    {
+        let mut snapshot = store.snapshot();
+        let snapshot_mut = Arc::get_mut(&mut snapshot).expect("exclusive snapshot");
+        snapshot_mut
+            .put(key_bytes.clone(), b"old".to_vec())
+            .expect("seed");
+        snapshot_mut.commit();
+    }
+    assert_eq!(
+        store.try_get(&key).map(|item| item.to_value()),
+        Some(b"old".to_vec())
+    );
+
+    // Commit only `raw_puts` (no tracked `entries`) directly through the store.
+    store
+        .commit_tracked_and_raw_entries(&mut [], &[(key_bytes, b"new".to_vec())], None)
+        .expect("raw commit supported")
+        .expect("raw commit");
+
+    assert_eq!(
+        store.try_get(&key).map(|item| item.to_value()),
+        Some(b"new".to_vec())
+    );
+}

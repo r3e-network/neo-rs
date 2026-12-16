@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Registers standard contracts with a fresh ContractManagement for every engine.
 pub fn standard_registry() -> NativeRegistry {
-    let mut registry = NativeRegistry::empty();
+    let mut registry = NativeRegistry::with_capacity(1 + shared_stateless_native_contracts().len());
     registry.register(Arc::new(ContractManagement::new()));
     for contract in shared_stateless_native_contracts() {
         registry.register(Arc::clone(contract));
@@ -30,11 +30,13 @@ pub fn standard_registry() -> NativeRegistry {
 pub fn standard_native_services(
     witness_hash_resolver: Arc<dyn WitnessHashResolver>,
 ) -> EngineNativeServices {
+    static STATE_READER: OnceLock<Arc<dyn NativeStateReader>> = OnceLock::new();
+    static POLICY_HASH: OnceLock<UInt160> = OnceLock::new();
     EngineNativeServices {
         registry: standard_registry(),
-        state_reader: Arc::new(StandardNativeStateReader),
+        state_reader: Arc::clone(STATE_READER.get_or_init(|| Arc::new(StandardNativeStateReader))),
         witness_hash_resolver,
-        policy_hash: PolicyContract::new().hash(),
+        policy_hash: *POLICY_HASH.get_or_init(|| PolicyContract::new().hash()),
         default_exec_fee_factor: PolicyContract::DEFAULT_EXEC_FEE_FACTOR,
         default_storage_price: PolicyContract::DEFAULT_STORAGE_PRICE,
     }
@@ -56,7 +58,10 @@ pub fn standard_native_services(
 /// no state reader and resolves no witnesses, which silently breaks oracle
 /// response verification and every other witness-dependent engine.
 pub fn default_native_services() -> EngineNativeServices {
-    standard_native_services(Arc::new(StandardWitnessHashResolver))
+    static RESOLVER: OnceLock<Arc<dyn WitnessHashResolver>> = OnceLock::new();
+    standard_native_services(Arc::clone(
+        RESOLVER.get_or_init(|| Arc::new(StandardWitnessHashResolver)),
+    ))
 }
 
 /// Production [`WitnessHashResolver`] that resolves verifying script hashes by
@@ -147,6 +152,14 @@ impl NativeStateReader for StandardNativeStateReader {
         ContractManagement::get_contract_update_counter_from_snapshot(snapshot, hash)
     }
 
+    fn contract_id_and_update_counter(
+        &self,
+        snapshot: &PersistenceDataCache,
+        hash: &UInt160,
+    ) -> CoreResult<Option<(i32, u16)>> {
+        ContractManagement::get_contract_id_and_update_counter_from_snapshot(snapshot, hash)
+    }
+
     fn current_index(&self, snapshot: &PersistenceDataCache) -> CoreResult<u32> {
         LedgerContract::new().current_index(snapshot)
     }
@@ -183,6 +196,16 @@ impl NativeStateReader for StandardNativeStateReader {
         snapshot: &PersistenceDataCache,
     ) -> CoreResult<Vec<(Hardfork, u32)>> {
         Ok(PolicyContract::all_hardfork_heights(snapshot))
+    }
+
+    fn policy_hardfork_heights_for(
+        &self,
+        snapshot: &PersistenceDataCache,
+        hardforks: &[Hardfork],
+    ) -> CoreResult<Vec<(Hardfork, u32)>> {
+        Ok(PolicyContract::policy_hardfork_heights_for(
+            snapshot, hardforks,
+        ))
     }
 }
 

@@ -155,17 +155,19 @@ where
                 }
                 NodeType::BranchNode => {
                     proof.push(node.to_array_without_reference()?);
-                    if path.is_empty() {
-                        node = node
-                            .get_child_mut(BRANCH_VALUE_INDEX)
-                            .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
+                    let index = if path.is_empty() {
+                        BRANCH_VALUE_INDEX
                     } else {
-                        let index = path[0] as usize;
+                        let idx = path[0] as usize;
                         path = &path[1..];
-                        node = node
-                            .get_child_mut(index)
-                            .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
+                        idx
+                    };
+                    if node.child(index).is_none() {
+                        return Ok(false);
                     }
+                    node = node
+                        .get_child_mut(index)
+                        .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
                 }
                 NodeType::ExtensionNode => {
                     if path.starts_with(node.key()) {

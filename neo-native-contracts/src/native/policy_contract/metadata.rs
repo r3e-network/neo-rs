@@ -42,8 +42,7 @@ macro_rules! policy_method_table {
                 safe "isBlocked", fee = Self::CPU_FEE, flags = [READ_STATES], params = [Hash160], returns = Boolean, names = ["account"] => engine is_blocked;
                 unsafe "blockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, deprecated = HfFaun, names = ["account"] => engine block_account;
                 unsafe "blockAccount", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160], returns = Boolean, active = HfFaun, names = ["account"] => engine block_account;
-                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, deprecated = HfIara, names = ["account"] => engine unblock_account;
-                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160], returns = Boolean, active = HfIara, names = ["account"] => engine unblock_account;
+                unsafe "unblockAccount", fee = Self::CPU_FEE, flags = [STATES], params = [Hash160], returns = Boolean, names = ["account"] => engine unblock_account;
                 safe "getBlockedAccounts", fee = Self::CPU_FEE, flags = [READ_STATES], params = [], returns = InteropInterface, active = HfFaun => engine_only get_blocked_accounts;
                 unsafe "setWhitelistFeeContract", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160, String, Integer, Integer], returns = Void, active = HfFaun, names = ["contractHash", "method", "argCount", "fixedFee"] => engine set_whitelist_fee_contract;
                 unsafe "removeWhitelistFeeContract", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Hash160, String, Integer], returns = Void, active = HfFaun, names = ["contractHash", "method", "argCount"] => engine remove_whitelist_fee_contract;
@@ -107,19 +106,6 @@ impl PolicyContract {
             events.push(event_descriptor!(
                 "HardforkActivationScheduled",
                 ["hardfork" => String, "activationHeight" => Integer]
-            ));
-        }
-
-        if hf_checker(Hardfork::HfIara, block_height) {
-            events.push(event_descriptor!(
-                Self::ACCOUNT_BLOCKED_EVENT_NAME,
-                expect = "AccountBlocked",
-                ["account" => Hash160]
-            ));
-            events.push(event_descriptor!(
-                Self::ACCOUNT_UNBLOCKED_EVENT_NAME,
-                expect = "AccountUnblocked",
-                ["account" => Hash160]
             ));
         }
 

@@ -1,6 +1,6 @@
 [package]
 name = "neo-benches"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 license = "MIT"
 
@@ -8,6 +8,7 @@ license = "MIT"
 # Must forward to neo-storage: the RocksDB provider (and the `rocksdb` crate
 # itself) only exist when neo-storage's own `rocksdb` feature is active.
 rocksdb = ["neo-storage/rocksdb"]
+mdbx = ["neo-storage/mdbx"]
 
 [dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
@@ -79,6 +80,12 @@ name = "rocksdb_persistence"
 path = "benches/rocksdb_persistence.rs"
 harness = false
 required-features = ["rocksdb"]
+
+[[bench]]
+name = "storage_comparison"
+path = "benches/storage_comparison.rs"
+harness = false
+required-features = ["rocksdb", "mdbx"]
 
 [lints]
 workspace = true

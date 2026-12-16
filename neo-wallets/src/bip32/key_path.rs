@@ -45,6 +45,10 @@ impl KeyPath {
 
         let mut indices = Vec::new();
         for part in parts {
+            // BIP-32 serialization uses a single u8 depth counter (max 255).
+            if indices.len() >= 255 {
+                return Err("Key path depth exceeds maximum (255)".to_string());
+            }
             let part = part.trim();
             if part.is_empty() {
                 return Err("Invalid key path".to_string());

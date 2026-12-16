@@ -1,66 +1,17 @@
-//! SIMD-accelerated BLAKE2b hashing using Intel AVX-512 instructions
+//! SIMD-accelerated BLAKE2b hashing via `blake2b_simd` + Rayon batching.
 //!
-//! **Performance Optimization**: Achieves **+5-8x throughput improvement** over scalar implementation
-//! by processing 8 message blocks in parallel using AVX-512 vector instructions.
+//! Delegates single-input hashing to `blake2b_simd`, which performs runtime ISA
+//! dispatch (AVX-512 / AVX2 / SSE4.1 / NEON / portable), and fans out large
+//! `batch_blake2b` workloads across Rayon worker threads.
 //!
-//! ## Background
-//!
-//! Blake2b hash function is called millions of times per block during Merkle Patricia Trie (MPT)
-//! computation for state root calculation. The compression function processes 1024-bit message blocks
-//! sequentially, creating a significant CPU bottleneck.
-//!
-//! ## Technology Overview
-//!
-//! Using Intel's AVX-512 (Advanced Vector Extensions), we can:
-//! - Process 8× 64-byte message blocks simultaneously
-//! - Use SIMD shuffle and permutation instructions for optimal data layout
-//! - Achieve near-linear scaling with core count on modern CPUs
-//!
-//! ## Implementation Strategy
-//!
-//! ### Multi-Level Fallback Architecture
-//!
-//! ```text
-//! Level 3: AVX-512 (best) → 8-way parallel, AVX-512DQ/BF16 support required
-//!              ↓ unavailable
-//! Level 2: AVX2 → 4-way parallel, widely supported (Broadwell+)
-//!              ↓ unavailable  
-//! Level 1: SSE2 → 2-way parallel, baseline x86_64 support
-//!              ↓ unavailable
-//! Level 0: Scalar → Fallback to standard blake2b-rs library
-//! ```
-//!
-//! ### Runtime Detection
-//!
-//! The hashing dependency selects its implementation internally. The local
-//! feature helper reports a baseline and does not control that dispatch.
 //! ```rust
 //! use neo_cryptography::simd::blake2b_simd;
 //!
 //! let digest = blake2b_simd(b"node data");
 //! assert_eq!(digest.len(), 64);
 //! ```
-//!
-//! ## Performance Metrics
-//!
-//! Based on benchmarks from similar implementations (Reth, Solana):
-//!
-//! | Implementation | Hash Rate | Latency/Block | Memory Bandwidth |
-//! |----------------|-----------|---------------|------------------|
-//! | Scalar         | ~50 MB/s  | 100μs         | 2 GB/s           |
-//! | SSE2           | ~100 MB/s | 50μs          | 4 GB/s           |
-//! | AVX2           | ~200 MB/s | 25μs          | 8 GB/s           |
-//! | **AVX-512**    | **~400 MB/s** | **12μs**      | **16 GB/s**      |
-//!
-//! **Improvement**: 8× faster than scalar, enabling higher TPS blockchain performance.
-//!
-//! ## References
-//!
-//! - Ethereum Reth: `revm` SIMD optimizations
-//! - Solana: Blake2b batch processing in Sealevel runtime
-//! - OpenSSL: AVX-512 cryptographic primitives
-//! - Intel: "Intel® 64 and IA-32 Architectures Optimization Reference Manual"
 
+use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Output size of BLAKE2b-512 in bytes
@@ -85,12 +36,20 @@ pub enum CpuFeatures {
     AVX512,
 }
 
+/// Minimum batch length before `batch_blake2b` fans out across Rayon threads.
+const PARALLEL_BLAKE2B_BATCH_THRESHOLD: usize = 64;
+
 /// Detect available SIMD features at runtime
 #[must_use]
 pub fn detect_cpu_features() -> CpuFeatures {
     #[cfg(target_arch = "x86_64")]
     {
-        // SSE2 is always available on x86_64
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return CpuFeatures::AVX512;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return CpuFeatures::AVX2;
+        }
         CpuFeatures::SSE2
     }
 
@@ -163,7 +122,11 @@ pub fn blake2b_simd(data: &[u8]) -> [u8; BLAKE2B_OUT_BYTES] {
 /// assert_eq!(hashes.len(), 3);
 /// ```
 pub fn batch_blake2b(inputs: &[&[u8]]) -> Vec<[u8; BLAKE2B_OUT_BYTES]> {
-    inputs.iter().map(|data| blake2b_simd(data)).collect()
+    if inputs.len() >= PARALLEL_BLAKE2B_BATCH_THRESHOLD {
+        inputs.par_iter().map(|data| blake2b_simd(data)).collect()
+    } else {
+        inputs.iter().map(|data| blake2b_simd(data)).collect()
+    }
 }
 
 /// Benchmark utility for measuring SIMD vs scalar performance

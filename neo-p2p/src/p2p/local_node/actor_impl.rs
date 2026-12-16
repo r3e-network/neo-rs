@@ -42,4 +42,13 @@ impl Actor for LocalNodeActor {
         self.stop_background_tasks().await;
         Ok(())
     }
+
+    async fn on_failure(
+        &mut self,
+        _ctx: &mut ActorContext,
+        error: &neo_actors::ActorRuntimeError,
+    ) -> neo_actors::SupervisorDirective {
+        warn!(target: "neo", error = %error, "local node actor failed; restarting");
+        neo_actors::SupervisorDirective::Restart
+    }
 }

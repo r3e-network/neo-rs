@@ -181,9 +181,6 @@ where
         let now = SystemTime::now();
         let mut dedup = self.dedup.lock();
 
-        // Clean up expired entries
-        dedup.prune_expired_completed(now);
-
         // Check if request_id is currently being processed
         if dedup.in_flight.contains(&request_id) {
             tracing::debug!(
@@ -194,8 +191,8 @@ where
             return true;
         }
 
-        // Check if we've seen this request_id recently
-        if dedup.is_recent_completed(request_id, now) {
+        // Check if we've seen this request_id recently (O(1) single-entry expiry eviction)
+        if dedup.check_recent_completed_or_evict(request_id, now) {
             tracing::debug!(
                 target: "neo::oracle",
                 request_id,
@@ -208,6 +205,11 @@ where
         dedup.start(request_id);
 
         false
+    }
+
+    /// Cleans up expired dedup entries outside the hot request check path.
+    pub(crate) fn prune_dedup_expired(&self, now: SystemTime) {
+        self.dedup.lock().prune_expired_completed(now);
     }
 
     /// Marks a request ID as completed and removes it from in-flight.

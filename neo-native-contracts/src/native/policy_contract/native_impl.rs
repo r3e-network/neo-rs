@@ -181,6 +181,48 @@ impl NativeContract for PolicyContract {
 
         Ok(())
     }
+
+    fn direct_policy_fee_settings(
+        &self,
+        engine: &ApplicationEngine,
+        faun_enabled: bool,
+        on_persist_transition: bool,
+    ) -> Option<(Option<u32>, Option<u32>)> {
+        use neo_smart_contract::application_engine::FEE_FACTOR;
+        use neo_smart_contract::application_engine::storage_context::StorageContext;
+
+        let context = StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
+        let stored_exec = engine
+            .get_storage_item(&context, &[Self::PREFIX_EXEC_FEE_FACTOR])
+            .and_then(|bytes| super::helpers::decode_signed_le_u32(&bytes));
+        let fee_factor = FEE_FACTOR as u32;
+        let exec_fee_factor = if faun_enabled {
+            match stored_exec {
+                Some(value) if value != 0 => Some(if on_persist_transition {
+                    value.saturating_mul(fee_factor)
+                } else {
+                    value
+                }),
+                Some(_) => None,
+                None => Some(Self::DEFAULT_EXEC_FEE_FACTOR * fee_factor),
+            }
+        } else {
+            stored_exec
+                .or(Some(Self::DEFAULT_EXEC_FEE_FACTOR))
+                .filter(|&value| value != 0)
+                .map(|value| value * fee_factor)
+        };
+        let storage_price =
+            match engine.get_storage_item(&context, &[Self::PREFIX_STORAGE_PRICE]) {
+                None => Some(Self::DEFAULT_STORAGE_PRICE),
+                Some(bytes) => super::helpers::decode_signed_le_u32(&bytes),
+            }
+            .filter(|&value| value != 0);
+        Some((exec_fee_factor, storage_price))
+    }
 }
 
 neo_storage::impl_default_via_new!(PolicyContract);

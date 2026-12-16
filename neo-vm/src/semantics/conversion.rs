@@ -5,8 +5,9 @@ use alloc::{format, string::String};
 use crate::semantics::{arithmetic, comparison, numeric};
 use crate::{
     COMPACT_TAG_ARRAY, COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_BOOLEAN, COMPACT_TAG_BUFFER,
-    COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_POINTER, COMPACT_TAG_STRUCT,
-    StackValue, normalize_stack_item_type_tag,
+    COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_INTEROP, COMPACT_TAG_ITERATOR,
+    COMPACT_TAG_MAP, COMPACT_TAG_POINTER, COMPACT_TAG_STRUCT, StackValue,
+    normalize_stack_item_type_tag,
 };
 
 /// Return whether a value has the requested compact or NeoVM stack item type.
@@ -17,6 +18,7 @@ pub fn is_type(value: &StackValue, type_tag: u8) -> bool {
         normalize_stack_item_type_tag(type_tag),
     ) {
         (COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_INTEGER) => true,
+        (COMPACT_TAG_ITERATOR, COMPACT_TAG_INTEROP) => true,
         (actual, expected) => actual == expected,
     }
 }
@@ -31,7 +33,9 @@ pub fn convert_value(value: StackValue, target_type: u8) -> Result<StackValue, S
             | COMPACT_TAG_BYTESTRING
             | COMPACT_TAG_BUFFER
             | COMPACT_TAG_ARRAY
-            | COMPACT_TAG_STRUCT => return Ok(StackValue::Null),
+            | COMPACT_TAG_STRUCT
+            | COMPACT_TAG_MAP
+            | COMPACT_TAG_INTEROP => return Ok(StackValue::Null),
             other => return Err(format!("CONVERT: unsupported target type {other}")),
         }
     }
@@ -61,6 +65,14 @@ pub fn convert_value(value: StackValue, target_type: u8) -> Result<StackValue, S
             StackValue::Array(items) => Ok(StackValue::Struct(items)),
             _ => Err("CONVERT: cannot convert to Struct".into()),
         },
+        COMPACT_TAG_MAP => match value {
+            StackValue::Map(_) => Ok(value),
+            _ => Err("CONVERT: cannot convert to Map".into()),
+        },
+        COMPACT_TAG_INTEROP => match value {
+            StackValue::Interop(_) | StackValue::Iterator(_) => Ok(value),
+            _ => Err("CONVERT: cannot convert to Interop".into()),
+        },
         other => Err(format!("CONVERT: unsupported target type {other}")),
     }
 }
@@ -82,5 +94,19 @@ fn convert_to_integer(value: &StackValue) -> Result<StackValue, String> {
         | StackValue::Map(_)
         | StackValue::Interop(_)
         | StackValue::Iterator(_) => Err("CONVERT: cannot convert to Integer".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StackItemType;
+
+    #[test]
+    fn iterator_matches_interop_interface_type_tag() {
+        assert!(is_type(
+            &StackValue::Iterator(7),
+            StackItemType::InteropInterface as u8
+        ));
     }
 }

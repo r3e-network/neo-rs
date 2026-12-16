@@ -388,7 +388,7 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
     for required in [
         "pub fn create_response_tx(",
         "let m = required_signatures(n);",
-        "while use_current_height && valid_until_block <= height",
+        "try_compute_response_vub(",
         "Contract::create_multi_sig_contract(m, oracle_nodes)",
         "get_fixed_script()",
         "MAX_RESULT_SIZE",

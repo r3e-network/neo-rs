@@ -1,7 +1,7 @@
 //! Concrete adapters between `NeoSystem` and the canonical ledger persistence pipeline.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -47,7 +47,10 @@ use neo_vm::VmState;
 use parking_lot::Mutex;
 
 mod block_flow;
+mod empty_fast_path;
+mod engine_port;
 mod profile;
+mod simple_tx_fast_path;
 mod snapshot_store;
 #[cfg(test)]
 mod tests;
@@ -55,10 +58,12 @@ mod transaction;
 mod write_back;
 
 pub(crate) use block_flow::install_state_root_profile_sink;
+pub(crate) use empty_fast_path::SingleEmptyFastCache;
 pub use profile::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     ParallelExecutionSnapshot,
 };
+pub(crate) use simple_tx_fast_path::SingleSimpleTxFastCache;
 
 const PROFILE_SNAPSHOT_OPEN: usize = 0;
 const PROFILE_TRANSACTION_HASH: usize = 1;
@@ -120,12 +125,19 @@ fn engine_error(error: impl std::fmt::Display) -> LedgerError {
 
 struct SystemRuntimeCache {
     context: Arc<NeoSystemContext>,
+    payload_block: Arc<Mutex<Option<Arc<neo_protocol::payloads::Block>>>>,
 }
 
 impl RuntimeCacheSink for SystemRuntimeCache {
     fn record_block(&self, block: &Block) -> Result<(), String> {
+        let payload = self
+            .payload_block
+            .lock()
+            .take()
+            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone()))
+            .unwrap_or_else(|| block.to_payload_block());
         self.context
-            .record_block(block.to_payload_block())
+            .record_block(payload)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -191,7 +203,7 @@ struct RecorderState {
 
 struct ExecutionRecorder {
     state: Mutex<RecorderState>,
-    event_stream: Mutex<Option<EventStreamHandle>>,
+    event_stream: Option<EventStreamHandle>,
     materialize_executed: std::sync::atomic::AtomicBool,
 }
 
@@ -199,7 +211,7 @@ impl Default for ExecutionRecorder {
     fn default() -> Self {
         Self {
             state: Mutex::new(RecorderState::default()),
-            event_stream: Mutex::new(None),
+            event_stream: None,
             materialize_executed: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -209,7 +221,7 @@ impl ExecutionRecorder {
     fn with_event_stream(event_stream: EventStreamHandle) -> Self {
         Self {
             state: Mutex::new(RecorderState::default()),
-            event_stream: Mutex::new(Some(event_stream)),
+            event_stream: Some(event_stream),
             materialize_executed: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -224,9 +236,20 @@ impl ExecutionRecorder {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Reserves room for the executions of one persisted block.
+    ///
+    /// A block contributes one record per transaction plus the optional
+    /// OnPersist/PostPersist records. Callers that take the executions vector
+    /// after every block (per-block receipt capture) would otherwise start from
+    /// an empty allocation and grow it several times while moving large
+    /// records through the publish path.
+    fn reserve_executions(&self, additional: usize) {
+        let mut state = self.state.lock();
+        state.executions.reserve(additional);
+    }
+
     fn has_event_subscribers(&self) -> bool {
         self.event_stream
-            .lock()
             .as_ref()
             .is_some_and(|stream| stream.subscriber_count::<ApplicationExecuted>() > 0)
     }
@@ -257,34 +280,57 @@ impl ExecutionRecorder {
     /// The returned record is *not* published; callers either [`Self::publish`] it
     /// immediately (serial path) or hold it until the ordered validation releases it
     /// (speculative path), which is what keeps observation order equal to block order.
-    fn project(&self, engine: &mut ApplicationEngine) -> (ApplicationExecuted, ExecutionReceipt) {
-        let receipt = Self::receipt(engine);
-        if let Some(hash) = receipt.transaction_hash {
-            let state = engine.state();
-            engine.record_transaction_vm_state(&hash, state);
-        }
+    fn project(
+        &self,
+        engine: &mut ApplicationEngine,
+        mark_persisted: bool,
+    ) -> (ApplicationExecuted, ExecutionReceipt) {
         let transaction = engine.script_container().and_then(|container| {
             container
                 .as_any()
                 .downcast_ref::<neo_protocol::payloads::Transaction>()
-                .cloned()
         });
+        let transaction_hash = transaction.map(neo_protocol::payloads::Transaction::hash);
+        let receipt = ExecutionReceipt {
+            trigger: engine.trigger(),
+            transaction_hash,
+            vm_state: engine.state(),
+            gas_consumed: engine.fee_consumed(),
+            exception: engine.fault_exception().map(str::to_owned),
+        };
+        let transaction = transaction.cloned();
+        if let Some(hash) = receipt.transaction_hash {
+            let state = receipt.vm_state;
+            if mark_persisted {
+                engine.record_transaction_vm_state_persisted(&hash, state);
+            } else {
+                engine.record_transaction_vm_state(&hash, state);
+            }
+        }
+        // Application engines are reset before reuse, so their result stack can
+        // be moved out; native OnPersist engines may be reused for PostPersist
+        // in place, which keeps the native result stack carry-over intact.
+        let result_stack = if receipt.trigger == TriggerType::Application {
+            engine.take_result_stack()
+        } else {
+            engine.result_stack().to_vec()
+        };
         let executed = ApplicationExecuted::new(
             transaction,
             receipt.trigger,
             receipt.vm_state,
             receipt.exception.clone(),
             receipt.gas_consumed,
-            engine.result_stack().to_vec(),
-            engine.notifications().to_vec(),
-            engine.logs().to_vec(),
+            result_stack,
+            engine.take_notifications(),
+            engine.take_logs(),
         );
         (executed, receipt)
     }
 
     /// Releases one observation record to the event stream and the block snapshot.
     fn publish(&self, executed: ApplicationExecuted) {
-        if let Some(event_stream) = self.event_stream.lock().as_ref()
+        if let Some(event_stream) = self.event_stream.as_ref()
             && event_stream.subscriber_count::<ApplicationExecuted>() > 0
         {
             event_stream.publish(executed.clone());
@@ -295,15 +341,27 @@ impl ExecutionRecorder {
     }
 
     fn capture(&self, engine: &mut ApplicationEngine) -> ExecutionReceipt {
+        self.capture_with_persisted(engine, false)
+    }
+
+    fn capture_with_persisted(
+        &self,
+        engine: &mut ApplicationEngine,
+        mark_persisted: bool,
+    ) -> ExecutionReceipt {
         if !self.should_materialize_executed() {
             let receipt = Self::receipt(engine);
             if let Some(hash) = receipt.transaction_hash {
                 let state = engine.state();
-                engine.record_transaction_vm_state(&hash, state);
+                if mark_persisted {
+                    engine.record_transaction_vm_state_persisted(&hash, state);
+                } else {
+                    engine.record_transaction_vm_state(&hash, state);
+                }
             }
             return receipt;
         }
-        let (executed, receipt) = self.project(engine);
+        let (executed, receipt) = self.project(engine, mark_persisted);
         self.publish(executed);
         receipt
     }
@@ -323,374 +381,12 @@ impl ExecutionRecorder {
         state.cached_snapshot = None;
         std::mem::take(&mut state.executions)
     }
-}
 
-struct SystemEngineFactory {
-    settings: Arc<neo_protocol::ProtocolSettings>,
-    native_services: EngineNativeServices,
-    native_method_cache: NativeCacheHandle,
-    recorder: Arc<ExecutionRecorder>,
-    execution_mode: ExecutionMode,
-    stats: Arc<ExecutionStats>,
-    // A factory is constructed for exactly one persist_block_internal call.
-    // All engines for that block share one immutable payload projection.
-    payload_block: std::sync::OnceLock<Arc<neo_protocol::payloads::Block>>,
-}
-
-impl SystemEngineFactory {
-    fn payload_block(&self, block: &Block) -> Arc<neo_protocol::payloads::Block> {
-        Arc::clone(
-            self.payload_block
-                .get_or_init(|| Arc::new(block.to_payload_block())),
-        )
-    }
-
-    fn engine_port(&self, mut engine: ApplicationEngine) -> SystemEnginePort {
-        if self
-            .stats
-            .profiling_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            engine.set_profiler(Some(Arc::clone(&self.stats)
-                as Arc<
-                    dyn neo_smart_contract::application_engine::ApplicationEngineProfiler,
-                >));
-        }
-        SystemEnginePort {
-            engine,
-            recorder: Arc::clone(&self.recorder),
-            execution_mode: self.execution_mode,
-            stats: Arc::clone(&self.stats),
-            script: None,
-            transfer: None,
-            verification: None,
-            verification_error: None,
-            pending_capture: None,
-        }
+    fn reset_for_next_block(&self) {
+        let mut state = self.state.lock();
+        state.executions.clear();
+        state.cached_snapshot = None;
     }
 }
 
-impl EngineFactory for SystemEngineFactory {
-    fn open_on_persist(
-        &self,
-        snapshot: Arc<PersistenceDataCache>,
-        block: Arc<Block>,
-    ) -> Result<Box<dyn NativeEnginePort>, LedgerError> {
-        let engine = ApplicationEngine::new_with_shared_block(
-            TriggerType::OnPersist,
-            None,
-            snapshot,
-            Some(self.payload_block(&block)),
-            Arc::clone(&self.settings),
-            TEST_MODE_GAS,
-            None,
-            self.native_services.clone(),
-        )
-        .map_err(engine_error)?
-        .with_native_contract_cache_handle(Arc::clone(&self.native_method_cache));
-        Ok(Box::new(self.engine_port(engine)))
-    }
-
-    fn open_application(
-        &self,
-        container: Arc<dyn Verifiable>,
-        snapshot: Arc<PersistenceDataCache>,
-        block: Arc<Block>,
-        system_fee: i64,
-        seeded: &SeededNativeContracts,
-        cache: &NativeCacheHandle,
-    ) -> Result<Box<dyn ApplicationEnginePort>, LedgerError> {
-        let payload_block = self.payload_block(&block);
-        // Only `verify` dual-executes, so only it pays for an isolated source.
-        let verification =
-            self.execution_mode
-                .requires_isolated_source()
-                .then(|| VerificationContext {
-                    container: Arc::clone(&container),
-                    snapshot: Arc::clone(&snapshot),
-                    payload_block: Arc::clone(&payload_block),
-                    system_fee,
-                    seeded: seeded.clone(),
-                    cache: Arc::clone(cache),
-                    settings: Arc::clone(&self.settings),
-                    native_services: self.native_services.clone(),
-                });
-        let engine = ApplicationEngine::new_with_preloaded_native_shared(
-            TriggerType::Application,
-            Some(container),
-            snapshot,
-            Some(payload_block),
-            Arc::clone(&self.settings),
-            system_fee,
-            seeded.clone(),
-            Arc::clone(cache),
-            None,
-            self.native_services.clone(),
-        )
-        .map_err(engine_error)?;
-        let mut port = self.engine_port(engine);
-        port.verification = verification;
-        Ok(Box::new(port))
-    }
-
-    fn open_post_persist(
-        &self,
-        snapshot: Arc<PersistenceDataCache>,
-        block: Arc<Block>,
-        seeded: &SeededNativeContracts,
-        cache: &NativeCacheHandle,
-    ) -> Result<Box<dyn NativeEnginePort>, LedgerError> {
-        let engine = ApplicationEngine::new_with_preloaded_native_shared(
-            TriggerType::PostPersist,
-            None,
-            snapshot,
-            Some(self.payload_block(&block)),
-            Arc::clone(&self.settings),
-            TEST_MODE_GAS,
-            seeded.clone(),
-            Arc::clone(cache),
-            None,
-            self.native_services.clone(),
-        )
-        .map_err(engine_error)?;
-        Ok(Box::new(self.engine_port(engine)))
-    }
-}
-
-#[derive(Clone)]
-struct VerificationContext {
-    container: Arc<dyn Verifiable>,
-    snapshot: Arc<PersistenceDataCache>,
-    payload_block: Arc<neo_protocol::payloads::Block>,
-    system_fee: i64,
-    seeded: SeededNativeContracts,
-    cache: NativeCacheHandle,
-    settings: Arc<neo_protocol::ProtocolSettings>,
-    native_services: EngineNativeServices,
-}
-
-impl CanonicalVerificationSource for VerificationContext {
-    fn execute_canonical(&self, script: &[u8]) -> Result<ApplicationEngine, String> {
-        let isolated = Arc::new(self.snapshot.fork_isolated());
-        let mut engine = ApplicationEngine::new_with_preloaded_native_shared(
-            TriggerType::Application,
-            Some(Arc::clone(&self.container)),
-            isolated,
-            Some(Arc::clone(&self.payload_block)),
-            Arc::clone(&self.settings),
-            self.system_fee,
-            self.seeded.clone(),
-            Arc::clone(&self.cache),
-            None,
-            self.native_services.clone(),
-        )
-        .map_err(|error| error.to_string())?;
-        engine
-            .load_script(script.to_vec(), CallFlags::ALL, None)
-            .map_err(|error| error.to_string())?;
-        engine.execute_allow_fault();
-        Ok(engine)
-    }
-}
-
-struct SystemEnginePort {
-    engine: ApplicationEngine,
-    recorder: Arc<ExecutionRecorder>,
-    execution_mode: ExecutionMode,
-    stats: Arc<ExecutionStats>,
-    script: Option<Vec<u8>>,
-    transfer: Option<TransferParams>,
-    verification: Option<VerificationContext>,
-    verification_error: Option<String>,
-    /// Observation record produced by a speculative run and held back until the
-    /// ordered validation decides the transaction's position in commit order.
-    pending_capture: Option<ApplicationExecuted>,
-}
-
-impl SystemEnginePort {
-    fn take_transaction_states(&mut self) -> LedgerTransactionStates {
-        self.engine
-            .take_state::<LedgerTransactionStates>()
-            .unwrap_or_else(|| LedgerTransactionStates::new(Vec::new()))
-    }
-
-    /// Delegates the execution-strategy decision to the smart-contract layer
-    /// and retains only the failure surfaced by dual execution.
-    fn execute_application(&mut self) -> VmState {
-        let request = ExecutionRequest {
-            mode: self.execution_mode,
-            transfer: self.transfer.as_ref(),
-            script: self.script.as_deref(),
-            canonical_source: self
-                .verification
-                .as_ref()
-                .map(|source| source as &dyn CanonicalVerificationSource),
-            observer: Some(self.stats.as_ref() as &dyn ExecutionStrategyObserver),
-        };
-        let ExecutionReport {
-            state,
-            strategy,
-            verification_error,
-        } = execute_application_script(&mut self.engine, &request);
-        self.stats
-            .record_strategy_outcome(strategy, state, verification_error.as_deref());
-        if let Some(message) = verification_error {
-            self.verification_error = Some(message);
-        }
-        state
-    }
-}
-
-impl NativeEnginePort for SystemEnginePort {
-    fn native_on_persist(&mut self) -> Result<(), LedgerError> {
-        self.engine.native_on_persist().map_err(engine_error)
-    }
-
-    fn native_post_persist(&mut self) -> Result<(), LedgerError> {
-        self.engine.native_post_persist().map_err(engine_error)
-    }
-
-    fn record_native_persist_success(&mut self) {
-        self.engine.record_native_persist_success();
-    }
-
-    fn set_transaction_states(&mut self, states: LedgerTransactionStates) {
-        self.engine.set_state(states);
-    }
-
-    fn take_transaction_states(&mut self) -> LedgerTransactionStates {
-        SystemEnginePort::take_transaction_states(self)
-    }
-
-    fn seed_native_contracts(&self) -> SeededNativeContracts {
-        let native_hashes: HashSet<_> = self
-            .engine
-            .native_contracts()
-            .into_iter()
-            .map(|contract| contract.hash())
-            .collect();
-        let mut seeded = self.engine.contracts_shared_snapshot();
-        seeded.retain(|hash, _| native_hashes.contains(hash));
-        seeded
-    }
-
-    fn native_cache_handle(&self) -> NativeCacheHandle {
-        self.engine.native_contract_cache_handle()
-    }
-
-    fn execution_receipt(&mut self) -> ExecutionReceipt {
-        self.recorder.capture(&mut self.engine)
-    }
-}
-
-impl ApplicationEnginePort for SystemEnginePort {
-    fn load_script(&mut self, script: Vec<u8>) -> Result<(), LedgerError> {
-        // Only the accelerated strategies consume the parsed transfer candidate,
-        // and only Verify re-reads the script bytes for its isolated canonical
-        // run, so Canonical mode skips both materializations entirely.
-        match self.execution_mode {
-            ExecutionMode::Canonical => {
-                self.transfer = None;
-                self.script = None;
-            }
-            ExecutionMode::Auto => {
-                self.transfer = parse_fast_path_candidate(&script);
-                self.script = None;
-            }
-            ExecutionMode::Verify => {
-                self.transfer = parse_fast_path_candidate(&script);
-                self.script = Some(script.clone());
-            }
-        }
-        self.verification_error = None;
-        self.engine
-            .load_script(script, CallFlags::ALL, None)
-            .map_err(engine_error)
-    }
-
-    fn execute_allow_fault(&mut self) -> VmState {
-        self.execute_application()
-    }
-
-    fn verify_execution(&self) -> Result<(), LedgerError> {
-        match &self.verification_error {
-            Some(message) => Err(LedgerError::Engine {
-                message: message.clone(),
-            }),
-            None => Ok(()),
-        }
-    }
-
-    fn record_transaction_vm_state(&mut self, transaction_hash: &UInt256, vm_state: VmState) {
-        self.engine
-            .record_transaction_vm_state(transaction_hash, vm_state);
-    }
-
-    fn set_transaction_states(&mut self, states: LedgerTransactionStates) {
-        self.engine.set_state(states);
-    }
-
-    fn take_transaction_states(&mut self) -> LedgerTransactionStates {
-        SystemEnginePort::take_transaction_states(self)
-    }
-
-    fn is_huyao_enabled(&self) -> bool {
-        self.engine
-            .is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
-    }
-
-    fn fee_consumed(&self) -> i64 {
-        self.engine.fee_consumed()
-    }
-
-    fn fault_exception(&self) -> Option<String> {
-        self.engine.fault_exception().map(str::to_owned)
-    }
-
-    fn fault_unknown_hardfork_name(&self) -> Option<String> {
-        self.engine.fault_unknown_hardfork_name().map(str::to_owned)
-    }
-
-    fn execution_receipt(&mut self) -> ExecutionReceipt {
-        self.recorder.capture(&mut self.engine)
-    }
-
-    fn enable_rw_set_tracking_at_generation(&mut self, generation: u64) {
-        self.engine.enable_rw_set_tracking_at_generation(generation);
-    }
-
-    fn enable_rw_set_tracking_conflict_only(&mut self, generation: u64) {
-        self.engine.enable_rw_set_tracking_conflict_only(generation);
-    }
-
-    fn record_policy_init_reads(&self) {
-        self.engine.record_policy_init_reads();
-    }
-
-    fn capture_speculative(&mut self, detailed: bool) -> Option<SpeculativeExecution> {
-        let rw_set = self.engine.take_rw_set()?;
-        let receipt = if detailed {
-            if self.recorder.should_materialize_executed() {
-                let (executed, receipt) = self.recorder.project(&mut self.engine);
-                self.pending_capture = Some(executed);
-                receipt
-            } else {
-                let receipt = ExecutionRecorder::receipt(&mut self.engine);
-                if let Some(hash) = receipt.transaction_hash {
-                    let state = self.engine.state();
-                    self.engine.record_transaction_vm_state(&hash, state);
-                }
-                receipt
-            }
-        } else {
-            ExecutionRecorder::receipt(&mut self.engine)
-        };
-        Some(SpeculativeExecution { receipt, rw_set })
-    }
-
-    fn publish_capture(&mut self) {
-        if let Some(executed) = self.pending_capture.take() {
-            self.recorder.publish(executed);
-        }
-    }
-}
+use engine_port::{NativeEnginePool, SystemEngineFactory};

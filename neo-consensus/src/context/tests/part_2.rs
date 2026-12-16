@@ -496,3 +496,10 @@ fn add_commit_rejects_cross_view_overwrite_at_same_height() {
     );
     assert_eq!(ctx.commit_view_numbers.get(&0).copied(), Some(0));
 }
+
+#[test]
+fn decode_state_rejects_oversized_recovery_payload() {
+    let validators = create_test_validators(4);
+    let oversized = vec![0u8; 16 * 1024 * 1024 + 1];
+    assert!(ConsensusContext::from_bytes(&oversized, validators, Some(0)).is_err());
+}

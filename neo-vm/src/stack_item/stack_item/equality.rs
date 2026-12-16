@@ -455,26 +455,48 @@ impl StackItem {
         }
 
         let mut frames: Vec<Frame> = Vec::new();
+        let mut equal_memo: std::collections::HashSet<(CompoundIdentity, CompoundIdentity)> =
+            std::collections::HashSet::new();
+        let mut hit_cycle: Vec<bool> = Vec::new();
         let mut pending = Some((self.clone(), other.clone()));
         let mut result: VmResult<bool> = Ok(true);
 
         loop {
             if let Some((left, right)) = pending.take() {
-                match compare_pair(&left, &right, visited) {
-                    Outcome::Decided {
-                        value,
-                        release,
-                        key,
-                    } => {
-                        if release && let Some(key) = key {
-                            visited.remove(&key);
+                if let (Some(left_id), Some(right_id)) =
+                    (compound_identity(&left), compound_identity(&right))
+                    && (equal_memo.contains(&(left_id, right_id))
+                        || equal_memo.contains(&(right_id, left_id)))
+                {
+                    result = Ok(true);
+                } else {
+                    match compare_pair(&left, &right, visited) {
+                        Outcome::Decided {
+                            value,
+                            release,
+                            key,
+                        } => {
+                            if let Some(key) = key {
+                                if release {
+                                    visited.remove(&key);
+                                }
+                            } else if value
+                                && compound_identity(&left).is_some()
+                                && compound_identity(&right).is_some()
+                            {
+                                // Hit an active ancestor cycle in `visited`.
+                                if let Some(top) = hit_cycle.last_mut() {
+                                    *top = true;
+                                }
+                            }
+                            result = Ok(value);
                         }
-                        result = Ok(value);
-                    }
-                    Outcome::Descend { frame, first } => {
-                        frames.push(*frame);
-                        pending = Some(first);
-                        continue;
+                        Outcome::Descend { frame, first } => {
+                            frames.push(*frame);
+                            hit_cycle.push(false);
+                            pending = Some(first);
+                            continue;
+                        }
                     }
                 }
             }
@@ -486,8 +508,17 @@ impl StackItem {
                 Advance::Request(left, right) => pending = Some((left, right)),
                 Advance::Done { release } => {
                     let frame = frames.pop().expect("open frame");
-                    if release && let Some(key) = frame_key(&frame) {
+                    let cycled = hit_cycle.pop().unwrap_or(false);
+                    if cycled && let Some(top) = hit_cycle.last_mut() {
+                        *top = true;
+                    }
+                    if let Some(key) = frame_key(&frame)
+                        && release
+                    {
                         visited.remove(&key);
+                        if !cycled && matches!(result, Ok(true)) {
+                            equal_memo.insert(key);
+                        }
                     }
                 }
             }

@@ -1,6 +1,6 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use super::{cached_sha256, codec_hash, single_witness_script};
+use super::{codec_hash, single_witness_script};
 use crate::witness::{Witness, WitnessData};
 use neo_codec::IoResult;
 use neo_primitives::PrimitiveResult;
@@ -42,6 +42,34 @@ impl Clone for Header {
     }
 }
 impl Header {
+    /// Creates a header from explicit field values and an optional precomputed hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        version: u32,
+        prev_hash: UInt256,
+        merkle_root: UInt256,
+        timestamp: u64,
+        nonce: u64,
+        index: u32,
+        primary_index: u8,
+        next_consensus: UInt160,
+        witness: Witness,
+        cached_hash: Option<UInt256>,
+    ) -> Self {
+        Self {
+            version,
+            prev_hash,
+            merkle_root,
+            timestamp,
+            nonce,
+            index,
+            primary_index,
+            next_consensus,
+            witness,
+            _hash: Mutex::new(cached_hash),
+        }
+    }
+
     /// Creates a default header.
     pub fn new() -> Self {
         Self {
@@ -139,7 +167,10 @@ impl Header {
     /// Gets the cached single-SHA256 hash.
     pub fn try_hash(&self) -> IoResult<UInt256> {
         let mut guard = self._hash.lock();
-        let hash = cached_sha256(*guard, || self.try_get_hash_data())?;
+        if let Some(hash) = *guard {
+            return Ok(hash);
+        }
+        let hash = self.unsigned().hash();
         *guard = Some(hash);
         Ok(hash)
     }

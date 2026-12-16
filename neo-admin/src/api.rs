@@ -81,8 +81,11 @@ fn body_limit() -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
         .untuple_one()
 }
 
+const MAX_ADMIN_BODY_READ_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_ADMIN_BODY_CHUNK_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Reads a streamed request body up to [`MAX_BODY_BYTES`], rejecting chunked
-/// or un-sized uploads before buffering past the cap.
+/// or un-sized uploads before buffering past the cap or stalling.
 async fn read_limited_body<S, B>(stream: S) -> Result<bytes::Bytes, warp::Rejection>
 where
     S: futures::Stream<Item = Result<B, warp::Error>>,
@@ -90,7 +93,19 @@ where
 {
     tokio::pin!(stream);
     let mut body = bytes::BytesMut::new();
-    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+    let deadline = tokio::time::Instant::now() + MAX_ADMIN_BODY_READ_DURATION;
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining_budget) = deadline.checked_duration_since(now) else {
+            return Err(warp::reject());
+        };
+        let step_timeout = remaining_budget.min(MAX_ADMIN_BODY_CHUNK_IDLE);
+        let next = tokio::time::timeout(step_timeout, futures::StreamExt::next(&mut stream))
+            .await
+            .map_err(|_| warp::reject())?;
+        let Some(chunk) = next else {
+            break;
+        };
         let mut buf = chunk.map_err(|_| warp::reject())?;
         let remaining = buf.remaining();
         let new_len = body

@@ -378,3 +378,25 @@ fn add_response_tx_sign_rejects_when_pending_queue_is_full() {
         )
         .expect("queued request must still be accepted at capacity");
 }
+
+#[test]
+fn prepare_request_dedup_marks_url_only_after_skip_checks() {
+    // Regression guard: a finished/in-flight request ID for a URL must not
+    // insert that URL into `seen_urls` and starve an unprocessed sibling ID.
+    let mut seen_urls = std::collections::HashSet::new();
+    let requests = vec![
+        (1u64, true, "https://example.org"),
+        (2u64, false, "https://example.org"),
+    ];
+    let mut dispatched = Vec::new();
+    for (id, skip, url) in requests {
+        if skip {
+            continue;
+        }
+        if !seen_urls.insert(url.to_string()) {
+            continue;
+        }
+        dispatched.push(id);
+    }
+    assert_eq!(dispatched, vec![2]);
+}

@@ -127,29 +127,9 @@ impl CryptoLib {
             ));
         }
 
-        match x.kind().group() {
-            Bls12381Group::G1 => {
-                let p1 = self.deserialize_g1(x.bytes())?;
-                let p2 = self.deserialize_g1(y.bytes())?;
-                // SAFETY: p1, p2 are valid G1 affine points from `deserialize_g1`.
-                let equal = unsafe { blst::blst_p1_affine_is_equal(&p1, &p2) };
-                Ok(vec![u8::from(equal)])
-            }
-            Bls12381Group::G2 => {
-                let p1 = self.deserialize_g2(x.bytes())?;
-                let p2 = self.deserialize_g2(y.bytes())?;
-                // SAFETY: p1, p2 are valid G2 affine points from `deserialize_g2`.
-                let equal = unsafe { blst::blst_p2_affine_is_equal(&p1, &p2) };
-                Ok(vec![u8::from(equal)])
-            }
-            Bls12381Group::Gt => {
-                let p1 = self.deserialize_gt(x.bytes())?;
-                let p2 = self.deserialize_gt(y.bytes())?;
-                // SAFETY: p1, p2 are valid Fp12 values from `deserialize_gt`.
-                let equal = unsafe { blst::blst_fp12_is_equal(&p1, &p2) };
-                Ok(vec![u8::from(equal)])
-            }
-        }
+        // Validated Bls12381Interop payloads carry canonical compressed G1/G2
+        // or canonical Fp12 byte encodings of matching kind, so equality is O(1).
+        Ok(vec![u8::from(x.bytes() == y.bytes())])
     }
 
     /// BLS12-381 scalar multiplication
@@ -676,5 +656,26 @@ mod tests {
                 "G2 malformed infinity 0x{bad_tag:02x} must fail"
             );
         }
+    }
+
+    #[test]
+    fn phase2c_bls12381_equal_uses_canonical_byte_equality() {
+        let crypto = CryptoLib::new();
+        let mut g1_inf = vec![0u8; 48];
+        g1_inf[0] = 0xC0;
+        let a = super::Bls12381Interop::new(super::Bls12381Kind::G1Affine, g1_inf.clone())
+            .unwrap()
+            .to_encoded_bytes();
+        let b = super::Bls12381Interop::new(super::Bls12381Kind::G1Affine, g1_inf)
+            .unwrap()
+            .to_encoded_bytes();
+        assert_eq!(crypto.bls12381_equal(&[a.clone(), b]).unwrap(), vec![1]);
+
+        let mut g2_inf = vec![0u8; 96];
+        g2_inf[0] = 0xC0;
+        let g2 = super::Bls12381Interop::new(super::Bls12381Kind::G2Affine, g2_inf)
+            .unwrap()
+            .to_encoded_bytes();
+        assert!(crypto.bls12381_equal(&[a, g2]).is_err());
     }
 }

@@ -19,6 +19,8 @@ use crate::network::p2p::payloads::{
     extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction,
 };
 
+const MAX_LEDGER_QUERY_COUNT: usize = 65_536;
+
 impl NeoSystemContext {
     /// Retrieves the first registered service assignable to `T`.
     pub fn get_service<T>(&self) -> CoreResult<Option<Arc<T>>>
@@ -76,6 +78,7 @@ impl NeoSystemContext {
 
     /// Returns block hashes starting at the provided hash, limited by `count`.
     pub fn block_hashes_from(&self, hash_start: &UInt256, count: usize) -> Vec<UInt256> {
+        let count = count.min(MAX_LEDGER_QUERY_COUNT);
         let mut hashes = self.ledger.block_hashes_from(hash_start, count);
         if count == 0 {
             return hashes;
@@ -90,13 +93,24 @@ impl NeoSystemContext {
         if let Ok(Some(block)) =
             ledger_contract.get_block(&store_cache, HashOrIndex::Hash(*hash_start))
         {
-            let mut next_index = block.index().saturating_add(1 + hashes.len() as u32);
+            let Some(delta) = u32::try_from(hashes.len())
+                .ok()
+                .and_then(|len| 1u32.checked_add(len))
+            else {
+                return hashes;
+            };
+            let Some(mut next_index) = block.index().checked_add(delta) else {
+                return hashes;
+            };
             while hashes.len() < count {
                 match ledger_contract.get_block_hash_by_index(&store_cache, next_index) {
                     Ok(Some(hash)) => hashes.push(hash),
                     _ => break,
                 }
-                next_index = next_index.saturating_add(1);
+                let Some(next) = next_index.checked_add(1) else {
+                    break;
+                };
+                next_index = next;
             }
         }
 
@@ -211,6 +225,7 @@ impl NeoSystemContext {
 
     /// Returns headers starting from the supplied index.
     pub fn headers_from_index(&self, index_start: u32, count: usize) -> Vec<Header> {
+        let count = count.min(MAX_LEDGER_QUERY_COUNT);
         if count == 0 {
             return Vec::new();
         }
@@ -226,12 +241,20 @@ impl NeoSystemContext {
 
         let ledger_contract = LedgerContract::new();
         let store_cache = self.store_cache();
-        let mut next_index = index_start.saturating_add(headers.len() as u32);
+        let Some(delta) = u32::try_from(headers.len()).ok() else {
+            return headers;
+        };
+        let Some(mut next_index) = index_start.checked_add(delta) else {
+            return headers;
+        };
 
         while headers.len() < count {
             if let Some(cached) = self.header_cache.get(next_index) {
                 headers.push(cached);
-                next_index = next_index.saturating_add(1);
+                let Some(next) = next_index.checked_add(1) else {
+                    break;
+                };
+                next_index = next;
                 continue;
             }
             let Ok(Some(hash)) = ledger_contract.get_block_hash_by_index(&store_cache, next_index)
@@ -242,7 +265,10 @@ impl NeoSystemContext {
                 break;
             };
             headers.push(convert_ledger_header(trimmed.header));
-            next_index = next_index.saturating_add(1);
+            let Some(next) = next_index.checked_add(1) else {
+                break;
+            };
+            next_index = next;
         }
 
         headers
@@ -264,6 +290,11 @@ impl NeoSystemContext {
                 "Failed to insert block: {e}"
             ))
         })
+    }
+
+    /// Registers a batch of persisted `(hash, block)` entries in the ledger cache.
+    pub fn record_blocks_batch(&self, blocks: Vec<(UInt256, neo_ledger::Block)>) {
+        self.ledger.insert_blocks_batch(blocks);
     }
 
     /// Registers an extensible payload with the in-memory ledger cache.

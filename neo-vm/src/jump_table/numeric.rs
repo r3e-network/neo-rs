@@ -149,7 +149,6 @@ fn pow(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let ctx = require_context(engine)?;
     let mut stack = ctx.evaluation_stack_mut();
     let exponent_item = stack.pop()?;
-    let base = value_from_stack_item(stack.pop()?)?;
     let exponent_i32 = match exponent_item.try_to_i64() {
         Some(v) => {
             i32::try_from(v).map_err(|_| VmError::invalid_operation_msg("Exponent too large"))?
@@ -162,32 +161,34 @@ fn pow(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     limits
         .assert_shift(exponent_i32)
         .map_err(VmError::invalid_operation_msg)?;
+    let base = value_from_stack_item(stack.pop()?)?;
     let exponent = value_from_stack_item(exponent_item)?;
-    let result = arithmetic::pow_values(base, exponent).map_err(semantics_error)?;
+    let result = arithmetic::pow_values_with_max_shift(base, exponent, limits.max_shift)
+        .map_err(semantics_error)?;
     push_stack_value_to_stack(&mut stack, result)
 }
 
 fn shl(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let op = if engine.limits().zero_shift_converts_to_integer {
-        arithmetic::shl_value
+        arithmetic::shl_value_with_max_shift
     } else {
-        arithmetic::shl_value_pre_gorgon
+        arithmetic::shl_value_pre_gorgon_with_max_shift
     };
     shift(engine, op, "Shift amount too large")
 }
 
 fn shr(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
     let op = if engine.limits().zero_shift_converts_to_integer {
-        arithmetic::shr_value
+        arithmetic::shr_value_with_max_shift
     } else {
-        arithmetic::shr_value_pre_gorgon
+        arithmetic::shr_value_pre_gorgon_with_max_shift
     };
     shift(engine, op, "Shift amount too large")
 }
 
 fn shift(
     engine: &mut ExecutionEngine,
-    op: fn(StackValue, i64) -> Result<StackValue, String>,
+    op: fn(StackValue, i64, i64) -> Result<StackValue, String>,
     overflow_message: &'static str,
 ) -> VmResult<()> {
     let limits = *engine.limits();
@@ -210,7 +211,8 @@ fn shift(
         return Ok(());
     }
     let value = value_from_stack_item(stack.pop()?)?;
-    let result = op(value, i64::from(shift_i32)).map_err(semantics_error)?;
+    let result =
+        op(value, i64::from(shift_i32), i64::from(limits.max_shift)).map_err(semantics_error)?;
     push_stack_value_to_stack(&mut stack, result)
 }
 
@@ -633,5 +635,71 @@ mod tests {
         ]);
         within(&mut engine, &instruction(OpCode::WITHIN)).expect("within upper exclusive");
         assert_eq!(pop(&mut engine), StackItem::Boolean(false));
+    }
+
+    #[test]
+    fn pow_and_shifts_respect_custom_max_shift_and_pow_checks_exponent_first() {
+        use crate::ExecutionEngineLimits;
+        use crate::stack_item::Array;
+
+        let mut custom = ExecutionEngineLimits::default();
+        custom.max_shift = 512;
+
+        let mut pow_engine = ExecutionEngine::new_with_limits(
+            None,
+            crate::reference_counter::ReferenceCounter::new(),
+            custom,
+        );
+        let ctx = pow_engine
+            .load_script(
+                crate::Script::new_from_bytes(vec![OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        {
+            let mut stack = ctx.evaluation_stack_mut();
+            stack.push(StackItem::from_i64(1)).unwrap();
+            stack.push(StackItem::from_i64(300)).unwrap();
+        }
+        pow(&mut pow_engine, &instruction(OpCode::POW)).expect("1^300 under max_shift=512");
+        assert_eq!(pop(&mut pow_engine), StackItem::from_i64(1));
+
+        let mut shl_engine = ExecutionEngine::new_with_limits(
+            None,
+            crate::reference_counter::ReferenceCounter::new(),
+            custom,
+        );
+        let ctx = shl_engine
+            .load_script(
+                crate::Script::new_from_bytes(vec![OpCode::RET.byte()]),
+                -1,
+                0,
+            )
+            .unwrap();
+        {
+            let mut stack = ctx.evaluation_stack_mut();
+            stack.push(StackItem::from_i64(0)).unwrap();
+            stack.push(StackItem::from_i64(300)).unwrap();
+        }
+        shl(&mut shl_engine, &instruction(OpCode::SHL)).expect("0<<300 under max_shift=512");
+        assert_eq!(pop(&mut shl_engine), StackItem::from_i64(0));
+
+        // C# Pop order: POW pops exponent and validates shift BEFORE popping base.
+        let mut order_engine = engine_with_stack(vec![
+            StackItem::Array(Array::new(Vec::new())),
+            StackItem::from_i64(-1),
+        ]);
+        let err = pow(&mut order_engine, &instruction(OpCode::POW))
+            .expect_err("negative shift should fault before base conversion");
+        assert!(err.to_string().contains("Invalid shift value"));
+        assert_eq!(
+            order_engine
+                .current_context()
+                .unwrap()
+                .evaluation_stack()
+                .len(),
+            1
+        );
     }
 }

@@ -149,8 +149,10 @@ pub fn block_size_with_transactions(
     transaction_bytes: usize,
 ) -> usize {
     block_overhead_size
-        + neo_codec::serializable::helper::get_var_size_usize(transaction_count)
-        + transaction_bytes
+        .saturating_add(neo_codec::serializable::helper::get_var_size_usize(
+            transaction_count,
+        ))
+        .saturating_add(transaction_bytes)
 }
 
 /// Selects the transactions that may enter a `PrepareRequest`.
@@ -180,8 +182,8 @@ pub fn select_proposal_transactions(
 
         let size_with_candidate = block_size_with_transactions(
             block_overhead_size,
-            selection.selected.len() + 1,
-            selection.total_size + candidate.size,
+            selection.selected.len().saturating_add(1),
+            selection.total_size.saturating_add(candidate.size),
         );
         if size_with_candidate > limits.max_block_size {
             selection.stop = Some(ProposalStop::BlockSize);
@@ -196,7 +198,7 @@ pub fn select_proposal_transactions(
             break;
         }
 
-        selection.total_size += candidate.size;
+        selection.total_size = selection.total_size.saturating_add(candidate.size);
         selection.total_system_fee = fee_with_candidate;
         selection.selected.push(candidate);
     }

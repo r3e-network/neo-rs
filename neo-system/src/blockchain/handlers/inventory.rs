@@ -18,8 +18,9 @@ impl Blockchain {
         // never set by any producer and would have skipped state-dependent
         // validation on the persistence path.
         let persist_failures_before = self.local_persist_failures();
+        let sender_id = ctx.sender().map(|sender| sender.path().to_string());
         let mut result = self
-            .on_new_block_with_relay(Arc::clone(&block), true, relay)
+            .on_new_block_from_sender(Arc::clone(&block), true, relay, sender_id)
             .await;
 
         // `on_new_block` reports a failed store commit as `Invalid`, which would

@@ -1,4 +1,13 @@
 use super::*;
+/// Maximum cached operation deadlines before expired or oldest entries are evicted.
+const MAX_CACHED_DEADLINES: usize = 65_536;
+
+#[derive(Debug, Default)]
+struct DeadlineTable {
+    entries: HashMap<String, i64>,
+    order: std::collections::VecDeque<String>,
+}
+
 /// Process-local registry that preserves the first deadline assigned to an operation.
 ///
 /// The durable signing store still binds the deadline in the request digest, so a
@@ -6,7 +15,7 @@ use super::*;
 /// idempotency conflict.
 #[derive(Debug, Clone, Default)]
 pub struct SigningDeadlineRegistry {
-    deadlines: Arc<Mutex<HashMap<String, i64>>>,
+    deadlines: Arc<Mutex<DeadlineTable>>,
 }
 
 impl SigningDeadlineRegistry {
@@ -23,12 +32,26 @@ impl SigningDeadlineRegistry {
                 "stable signing deadline requires an operation id and positive timeout",
             ));
         }
-        let mut deadlines = self.deadlines.lock();
-        if let Some(deadline) = deadlines.get(operation_id) {
+        let mut table = self.deadlines.lock();
+        if let Some(deadline) = table.entries.get(operation_id) {
             return Ok(*deadline);
         }
+        if table.entries.len() >= MAX_CACHED_DEADLINES {
+            let table = &mut *table;
+            table.entries.retain(|_, deadline| *deadline > now_unix_ms);
+            let entries = &table.entries;
+            table.order.retain(|id| entries.contains_key(id));
+            while table.entries.len() >= MAX_CACHED_DEADLINES {
+                let Some(oldest) = table.order.pop_front() else {
+                    break;
+                };
+                table.entries.remove(&oldest);
+            }
+        }
         let deadline = now_unix_ms.saturating_add(timeout.as_millis().min(i64::MAX as u128) as i64);
-        deadlines.insert(operation_id.to_string(), deadline);
+        let key = operation_id.to_string();
+        table.entries.insert(key.clone(), deadline);
+        table.order.push_back(key);
         Ok(deadline)
     }
 }

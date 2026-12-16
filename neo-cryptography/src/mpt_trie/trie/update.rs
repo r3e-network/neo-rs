@@ -1,6 +1,8 @@
 use super::*;
 
+mod batch;
 mod delete;
+mod flush;
 /// Minimum number of dirty nodes before dirty-subtree hashing is spread over
 /// the rayon pool. A typical per-block change set dirties a few dozen nodes
 /// (one hash each), which is cheaper to hash on the calling thread than the
@@ -19,6 +21,15 @@ where
 
     fn flush_dirty_with_parallelism(&mut self, parallel_hash: bool) -> MptResult<()> {
         if !self.root.is_dirty() {
+            return Ok(());
+        }
+        if self.cache.use_fast_full_state_commit() {
+            let batch = Self::flush_fast_full_state(
+                &mut self.root,
+                parallel_hash,
+                self.profile.as_deref(),
+            )?;
+            self.cache.extend_fast_commit_nodes(batch);
             return Ok(());
         }
         if parallel_hash
@@ -52,7 +63,7 @@ where
                 }
             }
             NodeType::BranchNode => {
-                for child in node.children() {
+                for child in node.children().iter().flatten() {
                     if count >= limit {
                         break;
                     }
@@ -81,12 +92,22 @@ where
     pub fn commit_with_parallelism(&mut self, parallel_hash: bool) -> MptResult<()> {
         let profile = self.profile.clone();
         let _timer = MptProfileTimer::new(profile.as_deref(), MptProfileStage::Commit);
-        self.flush_dirty_with_parallelism(parallel_hash)?;
+        if self.root.is_dirty() && self.cache.use_fast_full_state_commit() {
+            Self::flush_fast_full_state_into(
+                &mut self.root,
+                parallel_hash,
+                self.profile.as_deref(),
+                &mut self.flush_out,
+            )?;
+        } else {
+            self.flush_dirty_with_parallelism(parallel_hash)?;
+            self.flush_out.clear();
+        }
 
         #[cfg(debug_assertions)]
         let expected_root = self.root_hash();
 
-        self.cache.commit()?;
+        self.cache.commit_with_fast_batch(&mut self.flush_out)?;
 
         #[cfg(debug_assertions)]
         {
@@ -121,46 +142,75 @@ where
         if total_nibbles == 0 {
             return Ok(());
         }
-        let mut path_arena = Vec::with_capacity(total_nibbles);
-        let mut path_ranges = Vec::with_capacity(keys.len());
+        self.nibble_arena.clear();
+        self.nibble_arena.reserve(total_nibbles);
+        self.batch_ranges.clear();
+        self.batch_ranges.reserve(keys.len());
         for &key in keys {
             let nibble_len = key.len().saturating_mul(2);
             if !key.is_empty() && nibble_len <= MAX_KEY_LENGTH {
-                let start = path_arena.len();
+                let start = self.nibble_arena.len();
                 for &byte in key {
-                    path_arena.push(byte >> 4);
-                    path_arena.push(byte & 0x0F);
+                    self.nibble_arena.push(byte >> 4);
+                    self.nibble_arena.push(byte & 0x0F);
                 }
-                path_ranges.push((start, path_arena.len()));
+                self.batch_ranges.push((start, self.nibble_arena.len()));
             }
         }
-        if path_ranges.len() < 2 {
+        if self.batch_ranges.len() < 2 {
             return Ok(());
         }
 
-        let mut frontier = Vec::new();
-        let mut active: Vec<usize> = (0..path_ranges.len()).collect();
+        Self::prefetch_arena_ranges(
+            &mut self.cache,
+            &mut self.root,
+            self.profile.as_deref(),
+            &self.nibble_arena,
+            &self.batch_ranges,
+            &mut self.prefetch_frontier,
+            &mut self.prefetch_active,
+        )
+    }
+
+    pub(super) fn prefetch_arena_ranges(
+        cache: &mut MptCache<S>,
+        root: &mut Node,
+        profile: Option<&MptProfile>,
+        arena: &[u8],
+        ranges: &[(usize, usize)],
+        frontier: &mut Vec<UInt256>,
+        active: &mut Vec<usize>,
+    ) -> MptResult<()> {
+        if ranges.len() < 2 || root.is_empty() {
+            return Ok(());
+        }
+        // Wave 0 fast path: scan ranges without touching `active`. When the warm
+        // root resolves every updated path in RAM, no allocation or DB probe occurs.
+        frontier.clear();
+        for &(start, end) in ranges {
+            let _ = Self::collect_frontier_hash(root, &arena[start..end], frontier);
+        }
+        if frontier.is_empty() {
+            return Ok(());
+        }
+
+        active.clear();
+        active.extend(0..ranges.len());
         for _ in 0..MAX_KEY_LENGTH {
             frontier.clear();
             active.retain(|&idx| {
-                let (start, end) = path_ranges[idx];
-                Self::collect_frontier_hash(&self.root, &path_arena[start..end], &mut frontier)
+                let (start, end) = ranges[idx];
+                Self::collect_frontier_hash(root, &arena[start..end], frontier)
             });
             if frontier.is_empty() {
                 break;
             }
 
-            let prefetched = self
-                .cache
-                .prefetch_nodes(&frontier, self.profile.as_deref())?;
+            let prefetched = cache.prefetch_nodes(frontier, profile)?;
             let mut resolved_any = false;
-            for &idx in &active {
-                let (start, end) = path_ranges[idx];
-                if Self::resolve_frontier_hash(
-                    &mut self.cache,
-                    &mut self.root,
-                    &path_arena[start..end],
-                )? {
+            for &idx in active.iter() {
+                let (start, end) = ranges[idx];
+                if Self::resolve_frontier_hash(cache, root, &arena[start..end])? {
                     resolved_any = true;
                 }
             }
@@ -183,7 +233,7 @@ where
                 } else {
                     path[0] as usize
                 };
-                node.children().get(child_idx).is_some_and(|child| {
+                node.child(child_idx).is_some_and(|child| {
                     let next_path = if path.is_empty() { path } else { &path[1..] };
                     Self::collect_frontier_hash(child, next_path, out)
                 })
@@ -220,8 +270,7 @@ where
                 };
                 let next_path = if path.is_empty() { path } else { &path[1..] };
                 if node
-                    .children()
-                    .get(child_idx)
+                    .child(child_idx)
                     .is_none_or(|c| matches!(c.node_type, NodeType::Empty | NodeType::LeafNode))
                 {
                     return Ok(false);
@@ -254,10 +303,19 @@ where
 
     /// Inserts or updates the value stored under `key` without cloning `value`.
     pub fn put_owned(&mut self, key: &[u8], value: Vec<u8>) -> MptResult<()> {
-        let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Update);
+        let profile = self.profile.clone();
+        let _timer = MptProfileTimer::new(profile.as_deref(), MptProfileStage::Update);
         let mut path_buf = [0u8; MAX_KEY_LENGTH];
         let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
         Self::ensure_value_length(&value)?;
+        self.put_validated_nibbles_owned(path, value)
+    }
+
+    pub(super) fn put_validated_nibbles_owned(
+        &mut self,
+        path: &[u8],
+        value: Vec<u8>,
+    ) -> MptResult<()> {
         let leaf = Node::new_leaf(value);
         Self::put_internal(
             &mut self.cache,
@@ -276,9 +334,14 @@ where
 
     /// Deletes the entry stored under `key`. Returns `true` if an entry was removed.
     pub fn delete(&mut self, key: &[u8]) -> MptResult<bool> {
-        let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Update);
+        let profile = self.profile.clone();
+        let _timer = MptProfileTimer::new(profile.as_deref(), MptProfileStage::Update);
         let mut path_buf = [0u8; MAX_KEY_LENGTH];
         let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
+        self.delete_validated_nibbles(path)
+    }
+
+    pub(super) fn delete_validated_nibbles(&mut self, path: &[u8]) -> MptResult<bool> {
         Self::try_delete_node(
             &mut self.cache,
             self.full_state,
@@ -286,152 +349,6 @@ where
             &mut self.root,
             path,
         )
-    }
-
-    pub(super) fn serial_hash_subtrees(node: &Node, profile: Option<&MptProfile>) -> MptResult<()> {
-        let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
-        Self::serial_hash_subtrees_depth(node, profile)
-    }
-
-    fn serial_hash_subtrees_depth(node: &Node, profile: Option<&MptProfile>) -> MptResult<()> {
-        if !node.is_dirty() {
-            return Ok(());
-        }
-        match node.node_type {
-            NodeType::ExtensionNode => {
-                if let Some(next) = node.next() {
-                    Self::serial_hash_subtrees_depth(next, profile)?;
-                }
-            }
-            NodeType::BranchNode => {
-                for child in node.children() {
-                    if child.is_dirty() {
-                        Self::serial_hash_subtrees_depth(child, profile)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-        let _ = node.try_hash_profiled(profile)?;
-        Ok(())
-    }
-
-    pub(super) fn parallel_hash_subtrees(
-        node: &Node,
-        profile: Option<&MptProfile>,
-    ) -> MptResult<()> {
-        let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
-        Self::parallel_hash_subtrees_depth(node, 0, profile)
-    }
-
-    fn parallel_hash_subtrees_depth(
-        node: &Node,
-        fanout_depth: usize,
-        profile: Option<&MptProfile>,
-    ) -> MptResult<()> {
-        if !node.is_dirty() {
-            return Ok(());
-        }
-        match node.node_type {
-            NodeType::ExtensionNode => {
-                if let Some(next) = node.next() {
-                    Self::parallel_hash_subtrees_depth(next, fanout_depth, profile)?;
-                }
-                let _ = node.try_hash_profiled(profile)?;
-                Ok(())
-            }
-            NodeType::BranchNode if fanout_depth < 2 => {
-                let children = node.children();
-                let dirty_count = children.iter().filter(|c| c.is_dirty()).count();
-                if dirty_count >= 2 {
-                    use rayon::prelude::*;
-                    children
-                        .par_iter()
-                        .filter(|c| c.is_dirty())
-                        .try_for_each(|child| {
-                            Self::parallel_hash_subtrees_depth(child, fanout_depth + 1, profile)
-                        })?;
-                } else {
-                    for child in children {
-                        if child.is_dirty() {
-                            Self::parallel_hash_subtrees_depth(child, fanout_depth, profile)?;
-                        }
-                    }
-                }
-                let _ = node.try_hash_profiled(profile)?;
-                Ok(())
-            }
-            _ => {
-                let _ = node.try_hash_profiled(profile)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn cache_flushed_node(
-        cache: &mut MptCache<S>,
-        node: &mut Node,
-        known_absent_in_store: bool,
-    ) -> MptResult<bool> {
-        if cache.use_fast_full_state_commit() {
-            node.clear_dirty();
-            let hash = node.try_hash_mut_profiled(None)?;
-            if !cache.has_entry(&hash) {
-                return cache.stage_fast_full_state_node_encoded(hash, node);
-            }
-        }
-        let preimage = node.take_hash_preimage_mut();
-        node.clear_dirty();
-        let mut cached = node.clone();
-        if let Some(preimage) = preimage {
-            cached.set_hash_preimage_mut(preimage);
-        }
-        cache.put_node_with_hint(cached, known_absent_in_store)
-    }
-
-    fn flush_dirty_node(
-        cache: &mut MptCache<S>,
-        node: &mut Node,
-        profile: Option<&MptProfile>,
-    ) -> MptResult<bool> {
-        if !node.is_dirty() {
-            return Ok(false);
-        }
-        match node.node_type {
-            NodeType::Empty | NodeType::HashNode => {
-                node.clear_dirty();
-                Ok(false)
-            }
-            NodeType::LeafNode => {
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, false)
-            }
-            NodeType::ExtensionNode => {
-                let mut child_absent = false;
-                if node.next().is_some_and(|next| next.is_dirty())
-                    && let Some(next) = node.get_next_mut()
-                {
-                    child_absent = Self::flush_dirty_node(cache, next, profile)?;
-                }
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, child_absent)
-            }
-            NodeType::BranchNode => {
-                let mut any_child_absent = false;
-                if let Some(children) = node.children_mut() {
-                    for child_arc in children.iter_mut() {
-                        if child_arc.is_dirty() {
-                            let child = Arc::make_mut(child_arc);
-                            if Self::flush_dirty_node(cache, child, profile)? {
-                                any_child_absent = true;
-                            }
-                        }
-                    }
-                }
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, any_child_absent)
-            }
-        }
     }
 
     fn put_internal(
@@ -581,21 +498,22 @@ where
                 } else {
                     None
                 };
-                if path.is_empty() {
-                    let child = node
-                        .get_child_mut(BRANCH_VALUE_INDEX)
-                        .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
-                    Self::put_internal_inner(
-                        cache,
-                        full_state,
-                        profile,
-                        child,
-                        path,
-                        val,
-                        depth + 1,
-                    )?;
+                let (index, sub_path) = if path.is_empty() {
+                    (BRANCH_VALUE_INDEX, path)
                 } else {
-                    let index = path[0] as usize;
+                    (path[0] as usize, &path[1..])
+                };
+                if node.child(index).is_none() {
+                    if depth + 1 > MAX_MPT_DEPTH {
+                        return Err(MptError::invalid("MPT put depth limit exceeded"));
+                    }
+                    let new_child = if sub_path.is_empty() {
+                        val
+                    } else {
+                        Node::new_extension(sub_path.to_vec(), val)?
+                    };
+                    node.set_child(index, new_child);
+                } else {
                     let child = node
                         .get_child_mut(index)
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
@@ -604,15 +522,15 @@ where
                         full_state,
                         profile,
                         child,
-                        &path[1..],
+                        sub_path,
                         val,
                         depth + 1,
                     )?;
+                    node.set_dirty();
                 }
                 if let Some(old_hash) = old_hash {
                     cache.delete_node(old_hash)?;
                 }
-                node.set_dirty();
             }
             NodeType::Empty => {
                 if path.is_empty() {

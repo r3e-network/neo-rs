@@ -102,4 +102,7 @@ pub enum TransactionError {
     /// The transaction could not be signed.
     #[error("{0}")]
     Signing(String),
+    /// A transaction fee supplied by an untrusted source was negative.
+    #[error("transaction fees must be non-negative")]
+    InvalidFee,
 }

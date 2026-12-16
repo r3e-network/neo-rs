@@ -43,7 +43,7 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -61,6 +61,14 @@ use outbound_queue::{CommandBitSet, OutboundQueues};
 use pending_known_hashes::PendingKnownHashes;
 
 const READER_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_INBOUND_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const PEER_QUERY_BURST: f64 = 256.0;
+const PEER_QUERY_REFILL_PER_SEC: f64 = 64.0;
+
+pub(super) fn inbound_message_weight(message: &NetworkMessage) -> usize {
+    let wire_len = message.wire_payload().map_or(0, <[u8]>::len);
+    message.payload.wire_payload_size().max(wire_len).max(256)
+}
 
 /// Remote node actor responsible for protocol negotiation and message relay.
 pub struct RemoteNode {
@@ -112,6 +120,16 @@ pub struct RemoteNode {
     last_received: Instant,
     /// Command of the most recent message read from the peer.
     last_received_command: Option<MessageCommand>,
+    /// Approximate decompressed bytes of inbound messages waiting in this actor's mailbox.
+    inbound_queued_bytes: Arc<AtomicUsize>,
+    /// Notifies the reader task when queued inbound bytes drop below the budget.
+    inbound_budget_notify: Arc<Notify>,
+    /// Per-peer query rate-limiter tokens for expensive read/sync requests.
+    query_tokens: f64,
+    /// Last refill timestamp for [`Self::query_tokens`].
+    query_last_refill: Instant,
+    /// Highest contiguous height re-forwarded from a known-hash frontier retry burst.
+    pub(super) reprocess_frontier: u32,
 }
 
 impl std::fmt::Debug for RemoteNode {
@@ -128,6 +146,22 @@ impl std::fmt::Debug for RemoteNode {
 }
 
 impl RemoteNode {
+    pub(super) fn allow_peer_query(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(self.query_last_refill)
+            .as_secs_f64();
+        self.query_tokens =
+            (self.query_tokens + elapsed * PEER_QUERY_REFILL_PER_SEC).min(PEER_QUERY_BURST);
+        self.query_last_refill = now;
+        if self.query_tokens >= 1.0 {
+            self.query_tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
     fn should_skip_inventory(&self, hash: &UInt256) -> bool {
         self.pending_known_hashes.contains(hash)
             || self.known_hashes.contains(hash)
@@ -237,6 +271,11 @@ impl RemoteNode {
             messages_received: 0,
             last_received: Instant::now(),
             last_received_command: None,
+            inbound_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            inbound_budget_notify: Arc::new(Notify::new()),
+            query_tokens: PEER_QUERY_BURST,
+            query_last_refill: Instant::now(),
+            reprocess_frontier: 0,
         }
     }
 
@@ -275,6 +314,14 @@ impl RemoteNode {
     }
 
     async fn on_inbound(&mut self, message: NetworkMessage, ctx: &mut ActorContext) -> ActorResult {
+        let weight = inbound_message_weight(&message);
+        let _ = self
+            .inbound_queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(weight))
+            });
+        self.inbound_budget_notify.notify_one();
+
         let command = message.command();
         self.messages_received += 1;
         self.last_received = Instant::now();
@@ -634,7 +681,11 @@ fn relay_fault(inventory_type: InventoryType, result: VerifyResult) -> Option<Pe
             | VerifyResult::OverSize
             | VerifyResult::PolicyFail
     );
-    (content_rejected && inventory_type == InventoryType::Block).then_some(PeerFault::InvalidBlock)
+    match inventory_type {
+        InventoryType::Block if content_rejected => Some(PeerFault::InvalidBlock),
+        InventoryType::Extensible if content_rejected => Some(PeerFault::InvalidMessage),
+        _ => None,
+    }
 }
 
 /// Maps a verification verdict to the contribution its sender made, if any.

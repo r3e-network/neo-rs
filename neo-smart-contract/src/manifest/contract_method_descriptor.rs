@@ -62,11 +62,22 @@ impl ContractMethodDescriptor {
             return Err("Offset cannot be negative".to_string());
         }
 
-        // Check for duplicate parameter names
-        let mut names = std::collections::HashSet::new();
-        for param in &parameters {
-            if !names.insert(&param.name) {
-                return Err(format!("Duplicate parameter name: {}", param.name));
+        // Check for duplicate parameter names; avoid HashSet allocation on tiny parameter lists.
+        if parameters.len() <= 8 {
+            for (index, param) in parameters.iter().enumerate() {
+                if parameters[..index]
+                    .iter()
+                    .any(|previous| previous.name == param.name)
+                {
+                    return Err(format!("Duplicate parameter name: {}", param.name));
+                }
+            }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(parameters.len());
+            for param in &parameters {
+                if !seen.insert(param.name.as_str()) {
+                    return Err(format!("Duplicate parameter name: {}", param.name));
+                }
             }
         }
 

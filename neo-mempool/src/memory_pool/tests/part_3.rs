@@ -665,3 +665,117 @@ fn reverify_top_returns_false_with_header_backlog_and_throttles_above_max_block_
     assert_eq!(pool.verified_count(), 4);
     assert_eq!(pool.unverified_count(), 2);
 }
+
+#[test]
+fn snapshot_validation_cache_matches_mixed_reverify_outcomes() {
+    use neo_native_contracts::LedgerContract;
+
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 1000,
+        max_transactions_per_block: 512,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let ledger = LedgerContract::new();
+    ledger
+        .set_current_block_state(&snapshot, &UInt256::from([0x11; 32]), 5)
+        .expect("set block height");
+
+    let mut pool = MemoryPool::new(&settings);
+    let alice = KeyPair::from_private_key(&[0x21u8; 32])
+        .unwrap()
+        .get_script_hash();
+    let bob = KeyPair::from_private_key(&[0x22u8; 32])
+        .unwrap()
+        .get_script_hash();
+    let blocked = KeyPair::from_private_key(&[0x23u8; 32])
+        .unwrap()
+        .get_script_hash();
+    set_gas_balance(&snapshot, alice, 300_000_000);
+    set_gas_balance(&snapshot, bob, 200_000_000);
+    set_gas_balance(&snapshot, blocked, 500_000_000);
+
+    // Block `blocked` via PolicyContract storage layout (prefix 15 + account).
+    let policy_id = PolicyContract::new().id();
+    snapshot.update(
+        StorageKey::create_with_uint160(policy_id, 15, &blocked),
+        StorageItem::from_bytes(vec![]),
+    );
+
+    // 1. Two valid transactions from the same sender (Alice): together fit in 3.0 GAS.
+    let valid_1 = build_signed_transaction_with_valid_until(
+        &settings,
+        [0x21u8; 32],
+        100_000_000,
+        0,
+        Vec::new(),
+        20,
+    );
+    let mut valid_2 = build_signed_transaction_with_valid_until(
+        &settings,
+        [0x21u8; 32],
+        110_000_000,
+        0,
+        Vec::new(),
+        20,
+    );
+    valid_2.set_nonce(2);
+    // Re-sign valid_2 after changing nonce.
+    let valid_2 = {
+        let kp = KeyPair::from_private_key(&[0x21u8; 32]).unwrap();
+        let mut tx = valid_2;
+        let sd = get_sign_data_vec(&tx, settings.network).unwrap();
+        let sig = kp.sign(&sd).unwrap();
+        let mut inv = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        inv.extend_from_slice(&sig);
+        tx.set_witnesses(vec![Witness::new_with_scripts(
+            inv,
+            kp.get_verification_script(),
+        )]);
+        tx
+    };
+    // 2. Third Alice tx exceeds remaining GAS balance (cumulative > 3.0 GAS -> insufficient funds).
+    let over_budget = build_signed_transaction_with_valid_until(
+        &settings,
+        [0x21u8; 32],
+        95_000_000,
+        0,
+        Vec::new(),
+        21,
+    );
+    // 3. Expired at height 5 (valid_until_block = 5).
+    let expired = build_signed_transaction_with_valid_until(
+        &settings,
+        [0x22u8; 32],
+        100_000_000,
+        0,
+        Vec::new(),
+        5,
+    );
+    // 4. Blocked sender.
+    let blocked_tx = build_signed_transaction_with_valid_until(
+        &settings,
+        [0x23u8; 32],
+        150_000_000,
+        0,
+        Vec::new(),
+        20,
+    );
+
+    for tx in [
+        valid_1.clone(),
+        valid_2.clone(),
+        over_budget.clone(),
+        expired,
+        blocked_tx,
+    ] {
+        assert!(pool.insert_unverified(tx));
+    }
+
+    assert!(!pool.reverify_unverified_transactions(10, &snapshot, &settings, None));
+    assert_eq!(pool.verified_count(), 2);
+    assert_eq!(pool.unverified_count(), 0);
+    assert!(pool.contains_key(&valid_1.hash()));
+    assert!(pool.contains_key(&valid_2.hash()));
+    assert!(!pool.contains_key(&over_budget.hash()));
+}

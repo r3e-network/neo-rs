@@ -25,6 +25,13 @@ pub struct ChangeViewMessage {
     /// those messages undecodable by the reference node.
     #[serde(default)]
     pub rejected_hashes: Vec<UInt256>,
+    /// Raw reason byte when it is not a defined `ChangeViewReason`.
+    ///
+    /// C# casts the wire byte to the enum without validation and re-serializes
+    /// it verbatim; such a reason carries no `RejectedHashes`. `reason` is then
+    /// `Timeout` for processing purposes.
+    #[serde(default)]
+    pub raw_reason: Option<u8>,
 }
 
 impl ChangeViewMessage {
@@ -44,6 +51,7 @@ impl ChangeViewMessage {
             timestamp,
             reason,
             rejected_hashes: Vec::new(),
+            raw_reason: None,
         }
     }
 
@@ -76,12 +84,14 @@ impl ChangeViewMessage {
             .write_u64(self.timestamp)
             .expect("infallible: in-memory write");
         writer
-            .write_u8(self.reason.to_byte())
+            .write_u8(self.raw_reason.unwrap_or_else(|| self.reason.to_byte()))
             .expect("infallible: in-memory write");
-        if matches!(
-            self.reason,
-            ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
-        ) {
+        if self.raw_reason.is_none()
+            && matches!(
+                self.reason,
+                ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
+            )
+        {
             writer
                 .write_serializable_vec(&self.rejected_hashes)
                 .expect("infallible: in-memory write");
@@ -103,31 +113,25 @@ impl ChangeViewMessage {
         }
 
         let timestamp = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0u8; 8]));
-        let reason = ChangeViewReason::from_byte(data[8])
-            .ok_or_else(|| crate::ConsensusError::invalid_proposal("Invalid ChangeView reason"))?;
+        // C# `(ChangeViewReason)reader.ReadByte()` accepts any byte; bytes after the
+        // body are ignored (`ConsensusMessage.DeserializeFrom` does not require the
+        // buffer to be fully consumed).
+        let (reason, raw_reason) = match ChangeViewReason::from_byte(data[8]) {
+            Some(reason) => (reason, None),
+            None => (ChangeViewReason::Timeout, Some(data[8])),
+        };
 
-        let rejected_hashes = if matches!(
-            reason,
-            ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
-        ) {
+        let rejected_hashes = if raw_reason.is_none()
+            && matches!(
+                reason,
+                ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
+            ) {
             use neo_codec::serializable::helper::deserialize_array;
             let mut reader = MemoryReader::new(&data[9..]);
-            let hashes =
-                deserialize_array::<UInt256>(&mut reader, u16::MAX as usize).map_err(|_| {
-                    crate::ConsensusError::invalid_proposal("ChangeView rejected hashes")
-                })?;
-            if reader.position() != data[9..].len() {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "ChangeView trailing bytes",
-                ));
-            }
-            hashes
+            deserialize_array::<UInt256>(&mut reader, u16::MAX as usize).map_err(|_| {
+                crate::ConsensusError::invalid_proposal("ChangeView rejected hashes")
+            })?
         } else {
-            if data.len() != 9 {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "ChangeView trailing bytes",
-                ));
-            }
             Vec::new()
         };
 
@@ -138,6 +142,7 @@ impl ChangeViewMessage {
             timestamp,
             reason,
             rejected_hashes,
+            raw_reason,
         })
     }
 
@@ -237,16 +242,30 @@ mod tests {
     }
 
     #[test]
-    fn test_change_view_deserialize_rejects_trailing_bytes() {
+    fn test_change_view_deserialize_ignores_trailing_bytes_like_csharp() {
         let msg = ChangeViewMessage::new(100, 0, 1, 12345678, ChangeViewReason::Timeout);
         let mut data = msg.serialize();
         data.push(0x00);
-        assert!(ChangeViewMessage::deserialize(&data, 100, 0, 1).is_err());
+        let parsed = ChangeViewMessage::deserialize(&data, 100, 0, 1).expect("trailing ignored");
+        assert_eq!(parsed.serialize(), msg.serialize());
 
         let with_tx = ChangeViewMessage::new(100, 0, 1, 12345678, ChangeViewReason::TxInvalid)
             .with_rejected_hashes(vec![UInt256::from([1u8; 32])]);
         let mut tx_data = with_tx.serialize();
         tx_data.push(0x00);
-        assert!(ChangeViewMessage::deserialize(&tx_data, 100, 0, 1).is_err());
+        let parsed = ChangeViewMessage::deserialize(&tx_data, 100, 0, 1).expect("trailing ignored");
+        assert_eq!(parsed.serialize(), with_tx.serialize());
+    }
+
+    #[test]
+    fn test_change_view_unknown_reason_roundtrips_like_csharp() {
+        let mut data = 7u64.to_le_bytes().to_vec();
+        data.push(0x77);
+        data.extend_from_slice(&[0xAA, 0xBB]);
+        let parsed =
+            ChangeViewMessage::deserialize(&data, 1, 0, 0).expect("unknown reason accepted");
+        assert_eq!(parsed.raw_reason, Some(0x77));
+        assert!(parsed.rejected_hashes.is_empty());
+        assert_eq!(parsed.serialize(), data[..9].to_vec());
     }
 }

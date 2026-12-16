@@ -27,8 +27,9 @@ fn empty_snapshot() -> PersistenceDataCache {
 
 fn pending_root(handlers: &StateServiceCommitHandlers) -> UInt256 {
     handlers
-        .pending_state_root
+        .trie_state
         .lock()
+        .pending_state_root
         .as_ref()
         .expect("pending state root")
         .root_hash

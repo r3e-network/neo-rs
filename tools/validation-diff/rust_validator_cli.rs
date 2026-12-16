@@ -68,6 +68,30 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn read_bounded_json(path: &std::path::Path) -> Result<String> {
+    use std::io::Read as _;
+    const MAX_VECTOR_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let file = fs::File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_VECTOR_FILE_BYTES
+    {
+        anyhow::bail!(
+            "input vector file exceeds maximum {} bytes",
+            MAX_VECTOR_FILE_BYTES
+        );
+    }
+    let mut text = String::new();
+    file.take(MAX_VECTOR_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_VECTOR_FILE_BYTES {
+        anyhow::bail!(
+            "input vector file exceeds maximum {} bytes",
+            MAX_VECTOR_FILE_BYTES
+        );
+    }
+    Ok(text)
+}
+
 fn validate_blocks(input: PathBuf, output: PathBuf, network: &str) -> Result<()> {
     // 1. 加载协议设置
     let protocol_settings = match network {
@@ -80,7 +104,7 @@ fn validate_blocks(input: PathBuf, output: PathBuf, network: &str) -> Result<()>
     let validator = RustValidator::new(protocol_settings);
 
     // 3. 加载测试向量
-    let input_json = fs::read_to_string(input)?;
+    let input_json = read_bounded_json(&input)?;
     let tests: Vec<BlockValidationTest> = serde_json::from_str(&input_json)?;
 
     println!("Loaded {} block validation tests", tests.len());
@@ -112,7 +136,7 @@ fn validate_transactions(input: PathBuf, output: PathBuf, network: &str) -> Resu
     let validator = RustValidator::new(protocol_settings);
 
     // 3. 加载测试向量
-    let input_json = fs::read_to_string(input)?;
+    let input_json = read_bounded_json(&input)?;
     let tests: Vec<TransactionValidationTest> = serde_json::from_str(&input_json)?;
 
     println!("Loaded {} transaction validation tests", tests.len());

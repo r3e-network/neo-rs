@@ -8,7 +8,7 @@ use tracing::instrument;
 /// Maximum blocks to persist in a single drain pass.
 /// After this many, the actor yields to process queued messages and
 /// self-schedules another DrainUnverified to continue the sequence.
-const DRAIN_BATCH_SIZE: usize = 50;
+const DRAIN_BATCH_SIZE: usize = 512;
 
 impl Blockchain {
     #[cfg(test)]
@@ -17,12 +17,25 @@ impl Blockchain {
         self.on_new_block_with_relay(block, verify, false).await
     }
 
+    #[cfg(test)]
     #[instrument(name = "blockchain_process_block", skip(self, block), fields(height = block.index(), hash = tracing::field::Empty))]
     pub(super) async fn on_new_block_with_relay(
         &self,
         block: Arc<Block>,
         verify: bool,
         explicit_relay: bool,
+    ) -> VerifyResult {
+        self.on_new_block_from_sender(block, verify, explicit_relay, None)
+            .await
+    }
+
+    #[instrument(name = "blockchain_process_block", skip(self, block, sender_id), fields(height = block.index(), hash = tracing::field::Empty))]
+    pub(super) async fn on_new_block_from_sender(
+        &self,
+        block: Arc<Block>,
+        verify: bool,
+        explicit_relay: bool,
+        sender_id: Option<String>,
     ) -> VerifyResult {
         let span = tracing::Span::current();
         let Some(context) = &self.system_context else {
@@ -97,13 +110,17 @@ impl Blockchain {
             }
         };
 
-        if block_index > header_height + 1 {
-            self.add_unverified_block(Arc::clone(&block)).await;
+        if match header_height.checked_add(1) {
+            Some(next_header_height) => block_index > next_header_height,
+            None => false,
+        } {
+            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref())
+                .await;
             return VerifyResult::UnableToVerify;
         }
 
         if verify {
-            if block_index == header_height + 1 {
+            if header_height.checked_add(1) == Some(block_index) {
                 // Convert to payload block for validation
                 if !neo_ledger::verify_block_with_cache(
                     &payload_block,
@@ -154,7 +171,7 @@ impl Blockchain {
             return VerifyResult::AlreadyExists;
         }
 
-        if block_index == current_height + 1 {
+        if current_height.checked_add(1) == Some(block_index) {
             // The chain needs this block now. It is persisted whether or not
             // the cache budget has room for it; nothing is evicted to keep an
             // entry that only marks the tip once the block is persisted.
@@ -179,7 +196,8 @@ impl Blockchain {
             // Park it in the unverified cache so persist_block_sequence
             // can pick it up later, and return OutOfMemory (not Invalid)
             // so the task manager does not disconnect the peer.
-            self.add_unverified_block(Arc::clone(&block)).await;
+            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref())
+                .await;
             return VerifyResult::OutOfMemory;
         }
 
@@ -201,7 +219,7 @@ impl Blockchain {
         };
         self.cache.insert_verified(retained.clone());
 
-        if block_index == header_height + 1 {
+        if header_height.checked_add(1) == Some(block_index) {
             header_cache.add(payload_block.header);
         }
         // Parked under the reservation the verified cache entry already
@@ -217,7 +235,16 @@ impl Blockchain {
         VerifyResult::Succeed
     }
 
+    #[cfg(test)]
     pub(super) async fn add_unverified_block(&self, block: Arc<Block>) {
+        self.add_unverified_block_from_sender(block, None).await;
+    }
+
+    pub(super) async fn add_unverified_block_from_sender(
+        &self,
+        block: Arc<Block>,
+        sender_id: Option<&str>,
+    ) {
         let block_hash = match Self::try_block_hash(block.as_ref()) {
             Ok(hash) => hash,
             Err(error) => {
@@ -230,8 +257,43 @@ impl Blockchain {
                 return;
             }
         };
-        self.cache
-            .admit_unverified(block, block_hash, None, self.ledger.as_ref());
+        if let Some(sender) = sender_id {
+            let height = block.index();
+            let mut senders = self.unverified_senders.lock();
+            if !self.cache.contains_unverified_height(height) {
+                senders.remove(&height);
+            }
+            if let Some(height_senders) = senders.get(&height) {
+                if height_senders.contains(sender)
+                    || height_senders.len()
+                        >= neo_ledger::MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT.saturating_mul(4)
+                {
+                    return;
+                }
+            } else if senders.len() >= neo_ledger::MAX_UNVERIFIED_CACHE_SIZE
+                && let Some(&highest) = senders.keys().next_back()
+                && height >= highest
+            {
+                return;
+            }
+        }
+        let admitted =
+            self.cache
+                .admit_unverified(block.clone(), block_hash, None, self.ledger.as_ref());
+        if admitted && let Some(sender) = sender_id {
+            let height = block.index();
+            let mut senders = self.unverified_senders.lock();
+            if senders.len() >= neo_ledger::MAX_UNVERIFIED_CACHE_SIZE
+                && !senders.contains_key(&height)
+                && let Some(&highest) = senders.keys().next_back()
+            {
+                if height >= highest {
+                    return;
+                }
+                senders.remove(&highest);
+            }
+            senders.entry(height).or_default().insert(sender.to_owned());
+        }
     }
 
     fn relay_persisted_blocks_if_near_tip(
@@ -284,7 +346,7 @@ impl Blockchain {
 
         // Process the first block. It was verified by `on_new_block` immediately
         // before this call when it was the next height.
-        let first_succeeded = self.persist_block_via_system(&block);
+        let first_succeeded = self.persist_block_via_system(&block).await;
         if first_succeeded {
             persisted_blocks.push(Arc::clone(&block));
             self.handle_persist_completed(PersistCompleted { block })
@@ -308,6 +370,23 @@ impl Blockchain {
                 break;
             }
 
+            let remaining = DRAIN_BATCH_SIZE.saturating_sub(persisted_count);
+            if let Some(batch) = self
+                .try_persist_cached_batch(next_index, remaining, context, header_height, false)
+                .await
+            {
+                let count = batch.len();
+                if count == 0 {
+                    // Candidate at `next_index` failed validation and was dropped; retry same index.
+                    continue;
+                }
+                persisted_count = persisted_count.saturating_add(count);
+                next_index = next_index.saturating_add(count as u32);
+                persisted_blocks.extend(batch);
+                tokio::task::yield_now().await;
+                continue;
+            }
+
             let Some(next) = self.cache.pop_unverified(next_index) else {
                 break;
             };
@@ -326,7 +405,7 @@ impl Blockchain {
                 continue;
             }
 
-            let succeeded = self.persist_block_via_system(&next_block);
+            let succeeded = self.persist_block_via_system(&next_block).await;
             if succeeded {
                 // The new tip keeps the charge the block was parked with.
                 if !self.cache.contains_verified(&next.hash) {
@@ -338,6 +417,9 @@ impl Blockchain {
                 })
                 .await;
                 persisted_count += 1;
+                if persisted_count.is_multiple_of(16) {
+                    tokio::task::yield_now().await;
+                }
             } else {
                 warn!(
                     target: "neo",
@@ -376,6 +458,22 @@ impl Blockchain {
 
         while persisted < DRAIN_BATCH_SIZE {
             let next_index = current_height.saturating_add(1);
+            let remaining = DRAIN_BATCH_SIZE.saturating_sub(persisted);
+            if let Some(batch) = self
+                .try_persist_cached_batch(next_index, remaining, context, header_height, true)
+                .await
+            {
+                let count = batch.len();
+                if count == 0 {
+                    continue;
+                }
+                current_height = next_index.saturating_add(count as u32 - 1);
+                persisted = persisted.saturating_add(count);
+                persisted_blocks.extend(batch);
+                tokio::task::yield_now().await;
+                continue;
+            }
+
             // Try unverified cache first, then fall back to block cache.
             // Blocks may land in block_cache but miss the unverified cache
             // if they arrived as current_height+1 but persistence was busy.
@@ -405,7 +503,7 @@ impl Blockchain {
             let hash = next.hash;
             self.cache.insert_verified(next);
 
-            let succeeded = self.persist_block_via_system(&block);
+            let succeeded = self.persist_block_via_system(&block).await;
             if succeeded {
                 persisted_blocks.push(Arc::clone(&block));
                 self.handle_persist_completed(PersistCompleted {
@@ -414,6 +512,9 @@ impl Blockchain {
                 .await;
                 current_height = next_index;
                 persisted += 1;
+                if persisted.is_multiple_of(16) {
+                    tokio::task::yield_now().await;
+                }
             } else {
                 // Allow the block to be retried when it arrives again.
                 self.cache.remove_verified(&hash);

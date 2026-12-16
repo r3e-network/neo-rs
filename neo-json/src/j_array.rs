@@ -127,7 +127,12 @@ impl JArray {
 
     /// Clears the array.
     pub fn clear(&mut self) {
-        self.items.clear();
+        let items = std::mem::take(&mut self.items);
+        crate::j_token::drop_jtoken_children_iteratively(items);
+    }
+
+    pub(crate) fn take_items_for_drop(&mut self) -> Vec<Option<JToken>> {
+        std::mem::take(&mut self.items)
     }
 
     /// Returns `true` if the array contains `item`.
@@ -193,7 +198,16 @@ impl IntoIterator for JArray {
     type Item = Option<JToken>;
     type IntoIter = std::vec::IntoIter<Option<JToken>>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.items).into_iter()
+    }
+}
+
+impl Drop for JArray {
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            let items = std::mem::take(&mut self.items);
+            crate::j_token::drop_jtoken_children_iteratively(items);
+        }
     }
 }

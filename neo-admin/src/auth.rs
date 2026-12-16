@@ -157,7 +157,10 @@ impl AdminAuth {
 
         // Per-source backoff window.
         let throttled_until = {
-            let sources = self.sources.lock().expect("admin auth state poisoned");
+            let sources = self
+                .sources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sources
                 .get(&source)
                 .filter(|state| now < state.retry_not_before_ms)
@@ -169,7 +172,10 @@ impl AdminAuth {
         }
 
         if self.check(presented) {
-            let mut sources = self.sources.lock().expect("admin auth state poisoned");
+            let mut sources = self
+                .sources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sources.remove(&source);
             return AuthDecision::Authorized;
         }
@@ -195,9 +201,25 @@ impl AdminAuth {
         );
 
         let (per_source, recent_sources) = {
-            let mut sources = self.sources.lock().expect("admin auth state poisoned");
+            let mut sources = self
+                .sources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if sources.len() >= MAX_TRACKED_SOURCES {
-                sources.clear();
+                sources.retain(|_, state| {
+                    now.saturating_sub(state.last_failure_ms) < GLOBAL_SOURCE_WINDOW_MS
+                        || now < state.retry_not_before_ms
+                });
+                while sources.len() >= MAX_TRACKED_SOURCES {
+                    let Some(oldest_key) = sources
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_failure_ms)
+                        .map(|(&key, _)| key)
+                    else {
+                        break;
+                    };
+                    sources.remove(&oldest_key);
+                }
             }
             let state = sources.entry(source).or_default();
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);

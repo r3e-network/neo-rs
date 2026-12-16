@@ -133,6 +133,7 @@ impl RocksDbSnapshot {
         options.set_snapshot(snapshot);
         options.set_verify_checksums(read_ahead_config.verify_checksums);
         options.fill_cache(read_ahead_config.fill_cache);
+        options.set_pin_data(true);
         options
     }
 
@@ -501,17 +502,134 @@ impl StoreSnapshot for RocksDbSnapshot {
             return Vec::new();
         }
 
-        if let Some(merged) = self.merged_entries(key_prefix, None, direction) {
-            return merged
-                .into_iter()
-                .filter(|(key, _)| {
-                    start.is_none_or(|cursor| match direction {
-                        SeekDirection::Forward => key.as_slice() > cursor,
-                        SeekDirection::Backward => key.as_slice() < cursor,
-                    })
-                })
-                .take(limit)
-                .collect();
+        // Bounded merge path when overlay pending changes exist: avoid scanning the
+        // entire prefix in `merged_entries`; fetch only up to `limit + delete_count`
+        // matching rows from RocksDB and merge with filtered pending changes.
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            let mut pending_filtered: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let mut matching_deletes = 0usize;
+            {
+                let pending = self.pending_changes.lock();
+                for (key, value) in pending.iter() {
+                    if let Some(prefix) = key_prefix
+                        && !key.starts_with(prefix)
+                    {
+                        continue;
+                    }
+                    if let Some(cursor) = start {
+                        let outside = match direction {
+                            SeekDirection::Forward => key.as_slice() <= cursor,
+                            SeekDirection::Backward => key.as_slice() >= cursor,
+                        };
+                        if outside {
+                            continue;
+                        }
+                    }
+                    if value.is_none() {
+                        matching_deletes = matching_deletes.saturating_add(1);
+                    }
+                    pending_filtered.insert(key.clone(), value.clone());
+                }
+            }
+            if !pending_filtered.is_empty() {
+                let db_limit = limit.saturating_add(matching_deletes);
+                let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                match direction {
+                    SeekDirection::Forward => {
+                        let out_of_range = key_prefix.zip(start).is_some_and(|(prefix, cursor)| {
+                            provider::prefix_successor(prefix)
+                                .is_some_and(|upper| cursor >= upper.as_slice())
+                        });
+                        if !out_of_range {
+                            let seek = match (key_prefix, start) {
+                                (Some(prefix), Some(cursor)) if cursor > prefix => cursor,
+                                (Some(prefix), _) => prefix,
+                                (None, Some(cursor)) => cursor,
+                                (None, None) => &[],
+                            };
+                            for res in provider::iterator_from(
+                                self.db.as_ref(),
+                                Some(self.read_options()),
+                                seek,
+                                SeekDirection::Forward,
+                                &self.read_ahead_config,
+                            ) {
+                                let (key, value) = match res {
+                                    Ok(entry) => entry,
+                                    Err(err) => fail_fast_read("snapshot iterator", &err),
+                                };
+                                if let Some(prefix) = key_prefix
+                                    && !key.starts_with(prefix)
+                                {
+                                    break;
+                                }
+                                if let Some(cursor) = start
+                                    && key.as_ref() <= cursor
+                                {
+                                    continue;
+                                }
+                                merged.insert(key.to_vec(), value.to_vec());
+                                if merged.len() >= db_limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    SeekDirection::Backward => {
+                        let out_of_range = key_prefix
+                            .zip(start)
+                            .is_some_and(|(prefix, cursor)| cursor <= prefix);
+                        if !out_of_range {
+                            let from = match (key_prefix, start) {
+                                (Some(prefix), Some(cursor))
+                                    if provider::prefix_successor(prefix)
+                                        .is_some_and(|upper| cursor >= upper.as_slice()) =>
+                                {
+                                    None
+                                }
+                                (_, cursor) => cursor,
+                            };
+                            for res in provider::reverse_prefix_iterator_from(
+                                self.db.as_ref(),
+                                Some(self.read_options()),
+                                key_prefix.unwrap_or(&[]),
+                                from,
+                                &self.read_ahead_config,
+                            ) {
+                                let (key, value) = match res {
+                                    Ok(entry) => entry,
+                                    Err(err) => fail_fast_read("snapshot iterator", &err),
+                                };
+                                if let Some(prefix) = key_prefix
+                                    && !key.starts_with(prefix)
+                                {
+                                    break;
+                                }
+                                if let Some(cursor) = start
+                                    && key.as_ref() >= cursor
+                                {
+                                    continue;
+                                }
+                                merged.insert(key.to_vec(), value.to_vec());
+                                if merged.len() >= db_limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (key, value) in pending_filtered {
+                    if let Some(value) = value {
+                        merged.insert(key, value);
+                    } else {
+                        merged.remove(&key);
+                    }
+                }
+                return match direction {
+                    SeekDirection::Forward => merged.into_iter().take(limit).collect(),
+                    SeekDirection::Backward => merged.into_iter().rev().take(limit).collect(),
+                };
+            }
         }
 
         let mut entries = Vec::with_capacity(limit.min(64));
@@ -637,12 +755,31 @@ impl StoreSnapshot for RocksDbSnapshot {
             return results;
         }
 
-        let fetched = self.db.multi_get_opt(miss_keys, &self.point_read_options.0);
-        for (idx, res) in miss_indices.into_iter().zip(fetched) {
-            results[idx] = match res {
-                Ok(value) => value,
-                Err(err) => fail_fast_read("snapshot multi_get", &err),
-            };
+        if let Some(cf) = self.db.cf_handle(rocksdb::DEFAULT_COLUMN_FAMILY_NAME) {
+            let mut order: Vec<usize> = (0..miss_keys.len()).collect();
+            order.sort_unstable_by(|&a, &b| miss_keys[a].cmp(miss_keys[b]));
+            let fetched = self.db.batched_multi_get_cf_opt(
+                &cf,
+                order.iter().map(|&pos| miss_keys[pos]),
+                true,
+                &self.point_read_options.0,
+            );
+            for (pos, res) in order.into_iter().zip(fetched) {
+                let idx = miss_indices[pos];
+                results[idx] = match res {
+                    Ok(Some(value)) => Some(value.as_ref().to_vec()),
+                    Ok(None) => None,
+                    Err(err) => fail_fast_read("snapshot multi_get", &err),
+                };
+            }
+        } else {
+            let fetched = self.db.multi_get_opt(miss_keys, &self.point_read_options.0);
+            for (idx, res) in miss_indices.into_iter().zip(fetched) {
+                results[idx] = match res {
+                    Ok(value) => value,
+                    Err(err) => fail_fast_read("snapshot multi_get", &err),
+                };
+            }
         }
 
         results

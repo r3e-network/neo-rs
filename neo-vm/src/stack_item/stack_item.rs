@@ -192,6 +192,17 @@ impl StackItem {
         Self::InteropInterface(Arc::new(value))
     }
 
+    /// Returns `true` if dropping this item could transitively drop nested
+    /// compound items (`Array`, `Struct`, `Map`, or an `InteropInterface` that
+    /// may wrap VM values). Pure primitive leaf values return `false`.
+    #[inline]
+    pub(crate) const fn may_contain_compounds(&self) -> bool {
+        matches!(
+            self,
+            Self::Array(_) | Self::Struct(_) | Self::Map(_) | Self::InteropInterface(_)
+        )
+    }
+
     /// Returns the type of the stack item.
     #[inline]
     #[must_use]
@@ -442,16 +453,24 @@ impl StackItem {
     /// PERF: Zero-allocation for same-type conversions - returns borrowed clone.
     /// For different types, conversion may allocate as required by protocol.
     pub fn convert_to(&self, item_type: StackItemType) -> VmResult<Self> {
+        if item_type == StackItemType::Any {
+            return Err(VmError::invalid_type_simple(format!(
+                "Cannot convert {:?} to Any",
+                self.stack_item_type()
+            )));
+        }
+
+        // Null remains Null for every other valid target type (matches C# Null.ConvertTo).
+        if matches!(self, Self::Null) {
+            return Ok(Self::Null);
+        }
+
         // PERF: Fast path - same type, just clone (cheap for primitives)
         if self.stack_item_type() == item_type {
             return Ok(self.clone());
         }
 
         match (self, item_type) {
-            // PROTOCOL: Null converts to Boolean as Null (not Boolean(false))
-            (Self::Null, StackItemType::Boolean) => {
-                return Ok(Self::Null);
-            }
             (item, target_type @ StackItemType::Boolean) => {
                 if let Self::ByteString(bytes) = item
                     && bytes.len() > VM_INTEGER_MAX_SIZE
@@ -480,12 +499,6 @@ impl StackItem {
                 return StackItem::try_from(converted)
                     .map_err(|_| VmError::invalid_type_simple("Invalid converted stack item"));
             }
-            (Self::Null, StackItemType::ByteString) => {
-                return Ok(Self::ByteString(Vec::new()));
-            }
-            (Self::Null, StackItemType::Buffer) => {
-                return Ok(Self::Buffer(BufferItem::new(Vec::new())));
-            }
             (Self::Buffer(buf), StackItemType::Integer) => {
                 if buf.len() > VM_INTEGER_MAX_SIZE {
                     return Err(VmError::invalid_type_simple(
@@ -498,6 +511,12 @@ impl StackItem {
                     buf.with_data(Self::bytes_to_bigint)
                 };
                 return Ok(Self::Integer(VmInteger::from_bigint(integer)));
+            }
+            (Self::Array(items), StackItemType::Struct) => {
+                return Ok(Self::Struct(StructItem::new(items.clone().into())));
+            }
+            (Self::Struct(items), StackItemType::Array) => {
+                return Ok(Self::Array(ArrayItem::new(items.clone().into())));
             }
             _ => {}
         }

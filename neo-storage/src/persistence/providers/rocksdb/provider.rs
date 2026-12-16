@@ -8,8 +8,8 @@ use crate::persistence::{
 };
 use parking_lot::Mutex;
 use rocksdb::{
-    BlockBasedOptions, Cache, DB, DBIteratorWithThreadMode, DataBlockIndexType, Direction,
-    IteratorMode, Options, ReadOptions, Snapshot as DbSnapshot,
+    BlockBasedIndexType, BlockBasedOptions, Cache, DB, DBIteratorWithThreadMode,
+    DataBlockIndexType, Direction, IteratorMode, Options, ReadOptions, Snapshot as DbSnapshot,
 };
 use std::{
     fs,
@@ -444,6 +444,7 @@ pub(crate) fn build_read_options(
 
     options.set_verify_checksums(read_ahead_config.verify_checksums);
     options.fill_cache(read_ahead_config.fill_cache);
+    options.set_pin_data(true);
 
     options
 }
@@ -600,9 +601,9 @@ pub(crate) fn build_db_options_with_caches(
     }
 
     if let Some(max_open) = config.max_open_files {
-        options.set_max_open_files(max_open as i32);
+        options.set_max_open_files(i32::try_from(max_open).unwrap_or(i32::MAX));
     } else {
-        options.set_max_open_files(4000);
+        options.set_max_open_files(-1);
     }
 
     if let Ok(parallelism) = std::thread::available_parallelism() {
@@ -611,9 +612,9 @@ pub(crate) fn build_db_options_with_caches(
         options.set_max_background_jobs(16);
     }
     options.set_bytes_per_sync(1048576); // 1MB — smooth I/O instead of bursty
-    // Enable optimize_filters_for_hits when bloom filters are enabled
-    // This reduces filter block size at the cost of slightly more disk seeks on negative lookups
-    options.set_optimize_filters_for_hits(enable_bloom_filters);
+    // Keep Bloom filters on Lmax (~90% of DB size) so negative point lookups
+    // (new accounts, Storage.Put checks, state roots) avoid SST disk reads.
+    options.set_optimize_filters_for_hits(false);
 
     if let Some(write_buffer) = config.write_buffer_size {
         options.set_write_buffer_size(write_buffer);
@@ -674,16 +675,18 @@ pub(crate) fn build_db_options_with_caches(
     table_options.set_data_block_hash_ratio(0.75);
 
     if enable_bloom_filters {
-        // Enable bloom filters with 10 bits per key for ~1% false positive rate
+        // Format v5 enables modern partitioned index & Ribbon-compatible filter encoding.
+        table_options.set_format_version(5);
+        // Enable bloom filters with 10 bits per key for ~1% false positive rate.
         table_options.set_bloom_filter(10.0, false);
-        // Cache index and filter blocks in block cache
+        // Use two-level partitioned index + partitioned filters so
+        // `set_pin_top_level_index_and_filter(true)` pins compact top-level metadata
+        // instead of forcing monolithic SST filter/index blocks.
+        table_options.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+        table_options.set_partition_filters(true);
+        // Cache index and filter blocks in block cache.
         table_options.set_cache_index_and_filter_blocks(true);
         table_options.set_pin_l0_filter_and_index_blocks_in_cache(true);
-        // `rocksdb` 0.21 has no binding for
-        // `cache_index_and_filter_blocks_with_high_priority`, so index and
-        // filter blocks cannot be marked high priority in the cache. Pinning
-        // the top-level index and filter instead keeps the per-table metadata
-        // every lookup needs resident, so data-block pressure cannot evict it.
         table_options.set_pin_top_level_index_and_filter(true);
     }
 

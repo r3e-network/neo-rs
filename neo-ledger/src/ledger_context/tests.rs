@@ -362,3 +362,70 @@ fn contexts_sharing_a_budget_stay_within_it_under_concurrent_inserts() {
     drop(contexts);
     assert_eq!(budget.retained(), 0);
 }
+
+#[test]
+fn insert_blocks_batch_matches_single_block_inserts() {
+    let single = LedgerContext::with_capacities(16, 4);
+    let batched = LedgerContext::with_capacities(16, 4);
+
+    let mut batch = Vec::new();
+    for index in 0..10u32 {
+        let block = block_with_body(index, 128);
+        let hash = block.try_hash().expect("block hash");
+        single.insert_block(block.clone()).expect("single insert");
+        batch.push((hash, block));
+    }
+    batched.insert_blocks_batch(batch);
+
+    assert_eq!(batched.current_height(), single.current_height());
+    for index in 0..10u32 {
+        let hash = single.block_hash_at(index).expect("single hash");
+        assert_eq!(batched.block_hash_at(index), Some(hash));
+        assert!(batched.get_block(&hash).is_some());
+    }
+    assert_eq!(
+        batched.headers_from_index(0, 10).len(),
+        single.headers_from_index(0, 10).len()
+    );
+}
+
+#[test]
+fn rolling_window_eviction_across_three_capacities_preserves_recent_window() {
+    let capacity = 16usize;
+    let total = (capacity * 3) as u32;
+    let context = LedgerContext::with_capacities(capacity, 4);
+
+    let mut all_hashes = Vec::with_capacity(total as usize);
+    let mut chunk = Vec::with_capacity(12);
+    for index in 0..total {
+        let block = block_with_body(index, 64);
+        let hash = block.try_hash().expect("block hash");
+        all_hashes.push(hash);
+        chunk.push((hash, block));
+        if chunk.len() == 12 || index + 1 == total {
+            context.insert_blocks_batch(std::mem::take(&mut chunk));
+        }
+    }
+
+    assert_eq!(context.current_height(), total - 1);
+    assert_eq!(context.cached_block_count(), capacity);
+
+    let window_start = total - capacity as u32;
+    for index in 0..window_start {
+        assert_eq!(context.block_hash_at(index), None);
+        assert!(context.headers_from_index(index, 1).is_empty());
+    }
+    for index in window_start..total {
+        assert_eq!(
+            context.block_hash_at(index),
+            Some(all_hashes[index as usize])
+        );
+    }
+    let retained_headers = context.headers_from_index(window_start, capacity + 4);
+    assert_eq!(retained_headers.len(), capacity);
+    assert_eq!(retained_headers.first().unwrap().index(), window_start);
+    assert_eq!(retained_headers.last().unwrap().index(), total - 1);
+
+    let next_hashes = context.block_hashes_from(&all_hashes[window_start as usize], capacity);
+    assert_eq!(next_hashes, all_hashes[(window_start as usize + 1)..]);
+}

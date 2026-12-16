@@ -1,6 +1,6 @@
 use super::resolver::LedgerWitnessHashResolver;
 use super::witness::load_contract_verification;
-use neo_cryptography::Secp256r1Crypto;
+use neo_cryptography::{CryptoError, Secp256r1Crypto};
 use neo_native_contracts::composition::standard_native_services;
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, VerifyResult};
 use neo_protocol::payloads::Transaction;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 /// derived by the state-dependent caller from the captured contract shape via
 /// `Helper::signature_contract_cost` / `Helper::multi_signature_contract_cost`,
 /// which need the protocol settings and the verification index.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandardWitnessVerification {
     /// Witness does not match a standard signature or multi-signature template and requires VM execution.
     NonStandard,
@@ -54,57 +54,75 @@ fn evaluate_standard_witness(
     witness: &Witness,
     sign_data: Option<&[u8]>,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
+    // C# v3.11.3 `Transaction.VerifyStateIndependent` checks the witness script hash
+    // only for witnesses that match BOTH a standard verification template AND its
+    // quick invocation layout. Every other witness, including one whose verification
+    // script hashes to a different account, passes this stage and is rejected by the
+    // state-dependent VM path (`verify_transaction_witness` -> hash mismatch -> false).
+    // Rejecting such witnesses here would surface `Invalid` where C# reports an
+    // earlier state-dependent result (`Expired`, `PolicyFail`, `InsufficientFunds`, ...).
     if let Some(public_key) = parse_single_signature_contract(witness.verification_script()) {
-        if witness.script_hash() != *hash {
-            return Err(VerifyResult::Invalid);
-        }
         let Some(signature) = parse_single_signature_invocation(witness.invocation_script()) else {
             // R04: a standard contract with a non-quick-format invocation must use the VM path.
             return Ok(StandardWitnessVerification::NonStandard);
         };
+        if witness.script_hash() != *hash {
+            return Err(VerifyResult::Invalid);
+        }
         if let Some(sign_data) = sign_data {
             let mut signature_bytes = [0u8; 64];
             signature_bytes.copy_from_slice(signature);
-            let verified = Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key)
-                .map_err(|_| VerifyResult::Invalid)?;
+            let verified = match Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key) {
+                Ok(verified) => verified,
+                // C# `ECDsa.VerifyData` returns false for out-of-range r/s (e.g. all-zero
+                // signatures): that is a signature mismatch (`InvalidSignature`), not a
+                // malformed witness. Key decoding failures still map to `Invalid`.
+                Err(CryptoError::InvalidSignature { .. }) => false,
+                Err(_) => return Err(VerifyResult::Invalid),
+            };
             if !verified {
                 return Err(VerifyResult::InvalidSignature);
             }
         }
         return Ok(StandardWitnessVerification::Signature);
     }
-    let Some((parameters, public_keys)) =
-        Helper::parse_multi_sig_contract_full(witness.verification_script())
-    else {
+    let Some((parameters, uncompressed_keys)) = Helper::parse_multi_sig_contract_uncompressed(
+        witness.verification_script(),
+        sign_data.is_some(),
+    ) else {
         return Ok(StandardWitnessVerification::NonStandard);
     };
+    let m = parameters.m as usize;
+    let invocation = witness.invocation_script();
+    if !Helper::is_valid_multi_sig_invocation(invocation, m) {
+        // R04: invocation formats outside the quick checker defer to full VM execution.
+        return Ok(StandardWitnessVerification::NonStandard);
+    }
     if witness.script_hash() != *hash {
         return Err(VerifyResult::Invalid);
     }
-    let m = parameters.m as usize;
-    let Some(signatures) = Helper::parse_multi_sig_invocation(witness.invocation_script(), m)
-    else {
-        // R04: invocation formats outside the quick checker defer to full VM execution.
-        return Ok(StandardWitnessVerification::NonStandard);
-    };
-    if public_keys.is_empty() || signatures.len() != m {
-        return Err(VerifyResult::Invalid);
-    }
     if let Some(sign_data) = sign_data {
-        let total_keys = public_keys.len();
+        let total_keys = uncompressed_keys.len();
+        if total_keys == 0 {
+            return Err(VerifyResult::Invalid);
+        }
         // Every ordered slot is checked against the same signing bytes.
         let mut sig_index = 0usize;
         let mut key_index = 0usize;
         while sig_index < m && key_index < total_keys {
-            let signature = &signatures[sig_index];
-            if signature.len() != 64 {
-                return Err(VerifyResult::Invalid);
-            }
+            let sig_start = sig_index * 66 + 2;
             let mut signature_bytes = [0u8; 64];
-            signature_bytes.copy_from_slice(signature);
-            let verified =
-                Secp256r1Crypto::verify(sign_data, &signature_bytes, &public_keys[key_index])
-                    .map_err(|_| VerifyResult::Invalid)?;
+            signature_bytes.copy_from_slice(&invocation[sig_start..sig_start + 64]);
+            let verified = match Secp256r1Crypto::verify_uncompressed(
+                sign_data,
+                &signature_bytes,
+                &uncompressed_keys[key_index],
+            ) {
+                Ok(verified) => verified,
+                // Out-of-range r/s is a non-matching signature in C# (`VerifyData` -> false).
+                Err(CryptoError::InvalidSignature { .. }) => false,
+                Err(_) => return Err(VerifyResult::Invalid),
+            };
             if verified {
                 sig_index += 1;
             }
@@ -115,12 +133,6 @@ fn evaluate_standard_witness(
         }
         if sig_index != m {
             return Err(VerifyResult::InvalidSignature);
-        }
-    } else {
-        for signature in &signatures {
-            if signature.len() != 64 {
-                return Err(VerifyResult::Invalid);
-            }
         }
     }
     Ok(StandardWitnessVerification::MultiSignature(parameters))
@@ -277,6 +289,63 @@ mod tests {
         let verification_script = Helper::multi_sig_redeem_script(2, &public_keys);
         let hash = UInt160::from_script(&verification_script);
         (pairs, verification_script, hash)
+    }
+
+    #[test]
+    fn out_of_range_signature_scalars_are_invalid_signature_not_invalid_like_csharp() {
+        let (_, verification_script, hash) = two_of_three();
+        let sign_data = b"neo-ledger zero signature";
+        let zero = Witness::new_with_scripts(
+            multi_sig_invocation(&[[0u8; 64], [0u8; 64]]),
+            verification_script,
+        );
+        assert_eq!(
+            verify_standard_witness(&hash, &zero, sign_data),
+            Err(VerifyResult::InvalidSignature)
+        );
+
+        let pairs = ordered_key_pairs(1);
+        let single_script = Helper::signature_redeem_script(&pairs[0].1);
+        let single_hash = UInt160::from_script(&single_script);
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), 64];
+        invocation.extend_from_slice(&[0u8; 64]);
+        let single = Witness::new_with_scripts(invocation, single_script);
+        assert_eq!(
+            verify_standard_witness(&single_hash, &single, sign_data),
+            Err(VerifyResult::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn mismatched_non_quick_witnesses_defer_to_state_dependent_path_like_csharp() {
+        let (_, verification_script, _) = two_of_three();
+        let other = UInt160::from_bytes(&[0x42; 20]).expect("account");
+        let sign_data = b"neo-ledger mismatch sign data";
+
+        // Non-standard verification script hashing to a different account.
+        let custom = Witness::new_with_scripts(Vec::new(), vec![OpCode::PUSHT.byte()]);
+        assert_eq!(
+            verify_standard_witness(&other, &custom, sign_data),
+            Ok(StandardWitnessVerification::NonStandard)
+        );
+
+        // Standard multi-sig template with a non-quick invocation: C# skips it too.
+        let non_quick =
+            Witness::new_with_scripts(vec![OpCode::PUSHT.byte()], verification_script.clone());
+        assert_eq!(
+            verify_standard_witness(&other, &non_quick, sign_data),
+            Ok(StandardWitnessVerification::NonStandard)
+        );
+
+        // Standard template + quick invocation with a mismatched hash is still rejected.
+        let quick = Witness::new_with_scripts(
+            multi_sig_invocation(&[[0u8; 64], [0u8; 64]]),
+            verification_script,
+        );
+        assert_eq!(
+            verify_standard_witness(&other, &quick, sign_data),
+            Err(VerifyResult::Invalid)
+        );
     }
 
     #[test]

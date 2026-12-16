@@ -22,7 +22,8 @@ path = "src/main.rs"
 # Opt-in at runtime via --admin-port; compiling it in by default keeps the
 # console one flag away for operators and under default CI gates.
 default = ["admin"]
-full = ["neo-storage/rocksdb", "neofs-sync"]
+full = ["neo-storage/rocksdb", "mdbx", "neofs-sync"]
+mdbx = ["neo-storage/mdbx"]
 admin = ["dep:neo-admin"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic

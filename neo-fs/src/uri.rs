@@ -64,6 +64,10 @@ pub struct ParsedUri {
 /// variants, and ID validation failures wrap the neofs-sdk-go decode
 /// error text.
 pub fn parse_neofs_uri(raw: &str) -> Result<ParsedUri, NeoFsError> {
+    const MAX_NEOFS_URI_LEN: usize = 4096;
+    if raw.len() > MAX_NEOFS_URI_LEN {
+        return Err(NeoFsError::MissingObject);
+    }
     let url = go_url_parse(raw).map_err(NeoFsError::Parse)?;
 
     if url.scheme != URI_SCHEME {
@@ -457,9 +461,19 @@ fn unhex(b: u8) -> u8 {
 /// characters, private use, noncharacters), in which case they escape as
 /// `\uXXXX` / `\UXXXXXXXX` with lowercase hex digits.
 fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    const MAX_QUOTE_LEN: usize = 512;
+    let truncated = if s.len() > MAX_QUOTE_LEN {
+        let mut end = MAX_QUOTE_LEN;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    } else {
+        s
+    };
+    let mut out = String::with_capacity(truncated.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    for c in truncated.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -520,6 +534,8 @@ fn is_non_printable_rune(c: char) -> bool {
 /// Quotes raw bytes like Go's `strconv.Quote` over an arbitrary Go
 /// string: valid UTF-8 is quoted as text, invalid bytes as `\xNN`.
 fn go_quote_bytes(bytes: &[u8]) -> String {
+    const MAX_QUOTE_LEN: usize = 512;
+    let bytes = &bytes[..bytes.len().min(MAX_QUOTE_LEN)];
     match std::str::from_utf8(bytes) {
         Ok(s) => go_quote(s),
         Err(_) => {

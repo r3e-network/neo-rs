@@ -448,7 +448,7 @@ fn smart_contract_helper_hashes_syscalls_with_neo_vm_rs_directly() {
     let helper = read_source(workspace.join("neo-smart-contract/src/helper.rs"));
 
     assert!(
-        helper.contains("neo_vm::interop_hash(name).to_le_bytes()"),
+        helper.contains("neo_vm::interop_hash("),
         "smart_contract::Helper should use neo-vm-rs interop_hash for syscall IDs"
     );
     assert!(

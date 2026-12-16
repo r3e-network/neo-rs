@@ -120,6 +120,9 @@ impl Default for RuntimeLimits {
     }
 }
 
+/// Upper bound on circuit-breaker open duration (24 hours) so `Instant::checked_add` never overflows.
+const MAX_CIRCUIT_BREAKER_OPEN_MS: u64 = 24 * 60 * 60 * 1000;
+
 impl RuntimeLimits {
     fn validate(self) -> Result<Self, ProviderError> {
         if self.request_timeout_ms == 0
@@ -132,6 +135,11 @@ impl RuntimeLimits {
             return Err(ProviderError::InvalidConfig(
                 "runtime limits and circuit-breaker values must be non-zero".to_owned(),
             ));
+        }
+        if self.circuit_breaker.open_for_ms > MAX_CIRCUIT_BREAKER_OPEN_MS {
+            return Err(ProviderError::InvalidConfig(format!(
+                "circuit_breaker.open_for_ms must not exceed {MAX_CIRCUIT_BREAKER_OPEN_MS}"
+            )));
         }
         if self.max_retries > 5 {
             return Err(ProviderError::InvalidConfig(
@@ -315,7 +323,7 @@ impl<P> GovernedProvider<P> {
     }
 
     fn reserve(&self, request: &ModelRequest) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().expect("provider runtime mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.open_until.is_some_and(|until| until > Instant::now()) {
             return Err(ProviderError::CircuitOpen);
         }
@@ -343,16 +351,17 @@ impl<P> GovernedProvider<P> {
     }
 
     fn record_result(&self, result: &Result<ModelResponse, ProviderError>) {
-        let mut state = self.state.lock().expect("provider runtime mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(_) => state.consecutive_failures = 0,
             Err(error) if error.is_retryable() => {
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 if state.consecutive_failures >= self.limits.circuit_breaker.failure_threshold {
-                    state.open_until = Some(
-                        Instant::now()
-                            + Duration::from_millis(self.limits.circuit_breaker.open_for_ms),
-                    );
+                    state.open_until = Instant::now()
+                        .checked_add(Duration::from_millis(
+                            self.limits.circuit_breaker.open_for_ms,
+                        ))
+                        .or(Some(Instant::now()));
                 }
             }
             Err(_) => {}
@@ -411,6 +420,8 @@ impl HttpTransport {
         config.validate(kind != ProviderKind::Ollama)?;
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_millis(config.limits.request_timeout_ms))
             .build()
             .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
         Ok(Self {

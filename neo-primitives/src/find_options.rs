@@ -40,25 +40,77 @@ bitflags! {
 }
 
 impl FindOptions {
-    /// Validates FindOptions for conflicting flags (matches C# validation)
+    /// Validates FindOptions for conflicting flags (matches C# `ApplicationEngine.ValidateFindOptions`).
     pub fn validate(self) -> Result<(), String> {
-        // KeysOnly and ValuesOnly are mutually exclusive
-        if self.contains(Self::KeysOnly) && self.contains(Self::ValuesOnly) {
+        if self.bits() & !Self::All.bits() != 0 {
+            return Err(format!("Invalid FindOptions value: {self:?}"));
+        }
+
+        let keys_only = self.contains(Self::KeysOnly);
+        let values_only = self.contains(Self::ValuesOnly);
+        let deserialize = self.contains(Self::DeserializeValues);
+        let pick_field0 = self.contains(Self::PickField0);
+        let pick_field1 = self.contains(Self::PickField1);
+
+        if keys_only && values_only {
             return Err("KeysOnly and ValuesOnly cannot be used together".to_string());
         }
 
-        // PickField0 and PickField1 require DeserializeValues
-        if (self.contains(Self::PickField0) || self.contains(Self::PickField1))
-            && !self.contains(Self::DeserializeValues)
-        {
-            return Err("PickField0/PickField1 require DeserializeValues".to_string());
+        if keys_only && (deserialize || pick_field0 || pick_field1) {
+            return Err(
+                "KeysOnly cannot be used with ValuesOnly, DeserializeValues, PickField0, or PickField1"
+                    .to_string(),
+            );
         }
 
-        // PickField0 and PickField1 are mutually exclusive
-        if self.contains(Self::PickField0) && self.contains(Self::PickField1) {
+        if values_only && (keys_only || self.contains(Self::RemovePrefix)) {
+            return Err("ValuesOnly cannot be used with KeysOnly or RemovePrefix".to_string());
+        }
+
+        if pick_field0 && pick_field1 {
             return Err("PickField0 and PickField1 cannot be used together".to_string());
         }
 
+        if (pick_field0 || pick_field1) && !deserialize {
+            return Err("PickField0 and PickField1 require DeserializeValues".to_string());
+        }
+
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_matches_csharp_find_options_matrix() {
+        for valid in [
+            FindOptions::None,
+            FindOptions::KeysOnly,
+            FindOptions::KeysOnly | FindOptions::RemovePrefix,
+            FindOptions::KeysOnly | FindOptions::Backwards,
+            FindOptions::ValuesOnly,
+            FindOptions::ValuesOnly | FindOptions::DeserializeValues,
+            FindOptions::ValuesOnly | FindOptions::DeserializeValues | FindOptions::PickField0,
+            FindOptions::ValuesOnly | FindOptions::DeserializeValues | FindOptions::PickField1,
+            FindOptions::ValuesOnly | FindOptions::Backwards,
+            FindOptions::RemovePrefix | FindOptions::DeserializeValues | FindOptions::PickField0,
+        ] {
+            assert!(valid.validate().is_ok(), "expected valid: {valid:?}");
+        }
+
+        for invalid in [
+            FindOptions::ValuesOnly | FindOptions::RemovePrefix, // 0x06
+            FindOptions::ValuesOnly | FindOptions::RemovePrefix | FindOptions::DeserializeValues, // 0x0E
+            FindOptions::KeysOnly | FindOptions::ValuesOnly, // 0x05
+            FindOptions::KeysOnly | FindOptions::DeserializeValues, // 0x09
+            FindOptions::KeysOnly | FindOptions::DeserializeValues | FindOptions::PickField0, // 0x19
+            FindOptions::PickField0,
+            FindOptions::PickField1,
+            FindOptions::DeserializeValues | FindOptions::PickField0 | FindOptions::PickField1,
+        ] {
+            assert!(invalid.validate().is_err(), "expected invalid: {invalid:?}");
+        }
     }
 }

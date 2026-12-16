@@ -311,20 +311,19 @@ impl RecoveryMessage {
             let req = super::PrepareRequestMessage::deserialize_from_reader(&mut reader)?;
             (Some(req), None)
         } else {
+            // C# reads `ReadVarInt(32)`: a value above 32 fails to decode; exactly 32
+            // is followed by the hash; any other value (0..=31) means "no hash"
+            // and consumes nothing further.
             let len = reader.read_var_int(UInt256::LENGTH as u64).map_err(|_| {
                 crate::ConsensusError::invalid_proposal("RecoveryMessage PreparationHash length")
             })? as usize;
-            if len == 0 {
-                (None, None)
-            } else if len == UInt256::LENGTH {
+            if len == UInt256::LENGTH {
                 let hash = <UInt256 as Serializable>::deserialize(&mut reader).map_err(|_| {
                     crate::ConsensusError::invalid_proposal("RecoveryMessage PreparationHash")
                 })?;
                 (None, Some(hash))
             } else {
-                return Err(crate::ConsensusError::invalid_proposal(
-                    "RecoveryMessage PreparationHash length invalid",
-                ));
+                (None, None)
             }
         };
 
@@ -336,11 +335,7 @@ impl RecoveryMessage {
             deserialize_array::<CommitPayloadCompact>(&mut reader, u8::MAX as usize)
                 .map_err(|_| crate::ConsensusError::invalid_proposal("RecoveryMessage commits"))?;
 
-        if reader.position() != data.len() {
-            return Err(crate::ConsensusError::invalid_proposal(
-                "RecoveryMessage trailing bytes",
-            ));
-        }
+        // C# `ConsensusMessage.DeserializeFrom` ignores bytes after the body.
 
         Ok(Self {
             block_index,
@@ -371,6 +366,32 @@ impl RecoveryMessage {
                 .iter()
                 .map(|message| message.validator_index),
         )
+    }
+    /// C# v3.11.3 `RecoveryMessage.Verify`: the whole message is discarded when
+    /// any embedded validator index is out of range or the embedded
+    /// `PrepareRequest` fails its own `Verify` (index and transaction count).
+    #[must_use]
+    pub fn verify_against(
+        &self,
+        validator_count: usize,
+        max_transactions_per_block: usize,
+    ) -> bool {
+        let in_range = |index: u8| usize::from(index) < validator_count;
+        self.prepare_request_message.as_ref().is_none_or(|req| {
+            in_range(req.validator_index)
+                && req.transaction_hashes.len() <= max_transactions_per_block
+        }) && self
+            .change_view_messages
+            .iter()
+            .all(|p| in_range(p.validator_index))
+            && self
+                .preparation_messages
+                .iter()
+                .all(|p| in_range(p.validator_index))
+            && self
+                .commit_messages
+                .iter()
+                .all(|p| in_range(p.validator_index))
     }
 }
 
@@ -470,11 +491,34 @@ mod tests {
     }
 
     #[test]
-    fn test_recovery_deserialize_rejects_trailing_bytes() {
+    fn test_recovery_deserialize_ignores_trailing_bytes_like_csharp() {
         let msg = RecoveryMessage::new(100, 0, 1);
         let mut bytes = msg.serialize();
         bytes.push(0x00);
-        assert!(RecoveryMessage::deserialize(&bytes, 100, 0, 1).is_err());
+        let parsed = RecoveryMessage::deserialize(&bytes, 100, 0, 1).expect("trailing ignored");
+        assert_eq!(parsed.serialize(), msg.serialize());
+    }
+
+    #[test]
+    fn test_recovery_preparation_hash_varint_follows_csharp() {
+        // varint 5 (!= 32): no hash, nothing else consumed.
+        let mut bytes = vec![0x00, 0x00, 0x05, 0x00, 0x00];
+        let parsed = RecoveryMessage::deserialize(&bytes, 1, 0, 0).expect("short varint = no hash");
+        assert!(parsed.preparation_hash.is_none());
+        // varint 33 (> 32) fails like C# `ReadVarInt(32)`.
+        bytes[2] = 33;
+        assert!(RecoveryMessage::deserialize(&bytes, 1, 0, 0).is_err());
+    }
+
+    #[test]
+    fn test_recovery_verify_against_rejects_out_of_range_indices() {
+        let mut msg = RecoveryMessage::new(100, 0, 1);
+        msg.preparation_messages.push(PreparationPayloadCompact {
+            validator_index: 6,
+            invocation_script: vec![0x0C, 0x40, 0xAA],
+        });
+        assert!(msg.verify_against(7, 512));
+        assert!(!msg.verify_against(4, 512));
     }
 
     #[test]

@@ -298,6 +298,10 @@ impl ContractBatchScheduler {
 
     /// Add a single transaction to the scheduler for manual management
     pub fn add_transaction(&self, tx: TeeMempoolEntry) {
+        const MAX_QUEUED_TXS: usize = 65_536;
+        if self.len() >= MAX_QUEUED_TXS {
+            return;
+        }
         if let Some(contract_hash) = self.extract_contract_hash(&tx.data) {
             self.contract_queues
                 .write()
@@ -354,6 +358,7 @@ fn greedy_pack(
     max_count: usize,
     max_gas: u64,
 ) -> Vec<ExecBatch> {
+    let max_count = max_count.max(1);
     let mut batches: Vec<ExecBatch> = Vec::new();
     let mut current_batch = ExecBatch::with_capacity(max_count.min(16)); // Preallocate reasonable size
 

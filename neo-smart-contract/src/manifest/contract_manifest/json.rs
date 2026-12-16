@@ -189,14 +189,75 @@ pub(super) fn parse_extra_bytes(bytes: &[u8]) -> Option<Value> {
     if text == "null" {
         None
     } else {
-        match serde_json::from_str(text) {
-            Ok(value) => Some(value),
+        match JToken::parse_bytes(bytes, 64) {
+            Ok(token) => Some(jtoken_to_serde_value(&token)),
             Err(e) => {
                 tracing::error!("Invalid JSON in manifest extra: {e}");
                 None
             }
         }
     }
+}
+
+pub(crate) fn encode_extra_csharp_compatible(value: &Value) -> Vec<u8> {
+    if let Ok(token) = serde_value_to_jtoken(value)
+        && let Ok(bytes) = token.to_byte_array(false)
+    {
+        return bytes;
+    }
+    neo_vm::JsonSerializer::encode_value_csharp_compatible(value)
+}
+
+fn serde_value_to_jtoken(value: &Value) -> std::result::Result<JToken, ()> {
+    enum Step<'a> {
+        Value(&'a Value),
+        FinishArray(usize),
+        FinishObject(Vec<String>),
+    }
+
+    let mut stack = vec![Step::Value(value)];
+    let mut built: Vec<Option<JToken>> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Value(v) => match v {
+                Value::Null => built.push(None),
+                Value::Bool(b) => built.push(Some(JToken::Boolean(*b))),
+                Value::Number(n) => {
+                    let f = n.as_f64().ok_or(())?;
+                    built.push(Some(JToken::Number(f)));
+                }
+                Value::String(s) => built.push(Some(JToken::String(s.clone()))),
+                Value::Array(arr) => {
+                    stack.push(Step::FinishArray(arr.len()));
+                    for elem in arr.iter().rev() {
+                        stack.push(Step::Value(elem));
+                    }
+                }
+                Value::Object(map) => {
+                    let keys: Vec<String> = map.keys().cloned().collect();
+                    stack.push(Step::FinishObject(keys));
+                    for (_, elem) in map.iter().rev() {
+                        stack.push(Step::Value(elem));
+                    }
+                }
+            },
+            Step::FinishArray(len) => {
+                let start = built.len().saturating_sub(len);
+                let items: Vec<Option<JToken>> = built.drain(start..).collect();
+                built.push(Some(JToken::Array(neo_json::JArray::from_vec(items))));
+            }
+            Step::FinishObject(keys) => {
+                let start = built.len().saturating_sub(keys.len());
+                let vals: Vec<Option<JToken>> = built.drain(start..).collect();
+                let mut obj = JObject::new();
+                for (k, v) in keys.into_iter().zip(vals) {
+                    obj.set(k, v);
+                }
+                built.push(Some(JToken::Object(obj)));
+            }
+        }
+    }
+    Ok(built.pop().flatten().unwrap_or(JToken::Null))
 }
 
 fn required_jstring(obj: &JObject, key: &str) -> Result<String> {
@@ -447,7 +508,11 @@ fn jtoken_to_serde_value(token: &JToken) -> Value {
         JToken::Null => Value::Null,
         JToken::Boolean(b) => Value::Bool(*b),
         JToken::Number(n) => {
-            if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+            if n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && *n >= (i64::MIN as f64)
+                && *n < 9_223_372_036_854_775_808.0
+            {
                 Value::from(*n as i64)
             } else {
                 serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)

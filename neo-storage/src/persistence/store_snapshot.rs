@@ -64,6 +64,12 @@ pub trait StoreSnapshot:
         entries
     }
 
+    /// Releases any MVCC read-view pin held solely by this snapshot once the
+    /// owning write transaction is ready to commit and no further reads will
+    /// observe this snapshot. Backends without MVCC undo-log pinning keep this
+    /// as a no-op.
+    fn release_read_pin(&self) {}
+
     /// Commits all changes in the snapshot to the database.
     ///
     /// DEPRECATED: Use `try_commit()` instead to properly handle errors.

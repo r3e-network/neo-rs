@@ -4,7 +4,10 @@
 use super::{Signer, TransactionAttribute, Witness};
 use neo_primitives::UInt256;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::sync::Arc;
 
 /// Maximum transaction size.
 pub const MAX_TRANSACTION_SIZE: usize = 102400;
@@ -13,28 +16,36 @@ pub const MAX_TRANSACTION_ATTRIBUTES: usize = 16;
 /// Version, nonce, system fee, network fee, and valid-until height widths.
 pub const HEADER_SIZE: usize = 1 + 4 + 8 + 8 + 4;
 
-/// Normative transaction data, without VM projection or snapshot verification.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Transaction {
-    version: u8,
-    nonce: u32,
-    system_fee: i64,
-    network_fee: i64,
-    valid_until_block: u32,
-    signers: Vec<Signer>,
-    attributes: Vec<TransactionAttribute>,
-    script: Vec<u8>,
-    witnesses: Vec<Witness>,
-    #[serde(skip)]
-    _hash: Mutex<Option<UInt256>>,
-    #[serde(skip)]
-    _size: Mutex<Option<usize>>,
-    /// Exact serialized byte count captured during deserialization (may exceed
-    /// canonical recomputed size when uncompressed ECPoints appeared in signers).
-    #[serde(skip)]
-    _wire_size: Mutex<Option<usize>>,
+/// Shared immutable payload backing one or more `Transaction` handles.
+///
+/// Every field except the lazily-computed `_size` cache is logically shared
+/// between clones, so block conversions and receipt projection can clone a
+/// transaction with a single reference-count bump instead of duplicating its
+/// signer, attribute, script, and witness buffers. Any mutation goes through
+/// `Arc::make_mut`, which restores the historical deep-copy behaviour.
+#[derive(Debug)]
+pub(super) struct TransactionInner {
+    pub(super) version: u8,
+    pub(super) nonce: u32,
+    pub(super) system_fee: i64,
+    pub(super) network_fee: i64,
+    pub(super) valid_until_block: u32,
+    pub(super) signers: Vec<Signer>,
+    pub(super) attributes: Vec<TransactionAttribute>,
+    pub(super) script: Vec<u8>,
+    pub(super) witnesses: Vec<Witness>,
+    pub(super) _hash: Mutex<Option<UInt256>>,
+    pub(super) _wire_size: Mutex<Option<usize>>,
 }
-impl Clone for Transaction {
+
+impl TransactionInner {
+    #[inline]
+    pub(super) fn invalidate_hash(&self) {
+        *self._hash.lock() = None;
+    }
+}
+
+impl Clone for TransactionInner {
     fn clone(&self) -> Self {
         Self {
             version: self.version,
@@ -47,9 +58,89 @@ impl Clone for Transaction {
             script: self.script.clone(),
             witnesses: self.witnesses.clone(),
             _hash: Mutex::new(*self._hash.lock()),
-            _size: Mutex::new(None),
             _wire_size: Mutex::new(*self._wire_size.lock()),
         }
+    }
+}
+
+/// Normative transaction data, without VM projection or snapshot verification.
+pub struct Transaction {
+    pub(super) inner: Arc<TransactionInner>,
+    pub(super) _size: Mutex<Option<usize>>,
+}
+impl Clone for Transaction {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            _size: Mutex::new(None),
+        }
+    }
+}
+impl fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction")
+            .field("version", &self.inner.version)
+            .field("nonce", &self.inner.nonce)
+            .field("system_fee", &self.inner.system_fee)
+            .field("network_fee", &self.inner.network_fee)
+            .field("valid_until_block", &self.inner.valid_until_block)
+            .field("signers", &self.inner.signers)
+            .field("attributes", &self.inner.attributes)
+            .field("script", &self.inner.script)
+            .field("witnesses", &self.inner.witnesses)
+            .field("_hash", &self.inner._hash)
+            .field("_size", &self._size)
+            .field("_wire_size", &self.inner._wire_size)
+            .finish()
+    }
+}
+impl Serialize for Transaction {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Transaction", 9)?;
+        state.serialize_field("version", &self.inner.version)?;
+        state.serialize_field("nonce", &self.inner.nonce)?;
+        state.serialize_field("system_fee", &self.inner.system_fee)?;
+        state.serialize_field("network_fee", &self.inner.network_fee)?;
+        state.serialize_field("valid_until_block", &self.inner.valid_until_block)?;
+        state.serialize_field("signers", &self.inner.signers)?;
+        state.serialize_field("attributes", &self.inner.attributes)?;
+        state.serialize_field("script", &self.inner.script)?;
+        state.serialize_field("witnesses", &self.inner.witnesses)?;
+        state.end()
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename = "Transaction")]
+struct TransactionData {
+    version: u8,
+    nonce: u32,
+    system_fee: i64,
+    network_fee: i64,
+    valid_until_block: u32,
+    signers: Vec<Signer>,
+    attributes: Vec<TransactionAttribute>,
+    script: Vec<u8>,
+    witnesses: Vec<Witness>,
+}
+impl<'de> Deserialize<'de> for Transaction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = TransactionData::deserialize(deserializer)?;
+        Ok(Self {
+            inner: Arc::new(TransactionInner {
+                version: data.version,
+                nonce: data.nonce,
+                system_fee: data.system_fee,
+                network_fee: data.network_fee,
+                valid_until_block: data.valid_until_block,
+                signers: data.signers,
+                attributes: data.attributes,
+                script: data.script,
+                witnesses: data.witnesses,
+                _hash: Mutex::new(None),
+                _wire_size: Mutex::new(None),
+            }),
+            _size: Mutex::new(None),
+        })
     }
 }
 mod core;

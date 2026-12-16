@@ -16,6 +16,7 @@
 //! - `crate::{UInt160, UInt256}` → `neo_primitives::{UInt160, UInt256}`
 //! - `crate::impl_default_via_new!` → `neo_storage::impl_default_via_new!`
 
+use super::state::serialize_transaction_state_direct;
 use super::{
     HashOrIndex, LedgerContract, LedgerTransactionStates, PersistedTransactionState,
     storage::max_traceable_blocks_from_snapshot,
@@ -36,6 +37,7 @@ use neo_vm::BinarySerializer;
 use neo_vm::ExecutionEngineLimits;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
+use neo_vm::VmState;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
@@ -55,49 +57,80 @@ impl NativeContract for LedgerContract {
         let block = engine
             .persisting_block_arc()
             .ok_or_else(|| Error::native_contract("No current block available for persistence"))?;
-        let tx_states: Vec<PersistedTransactionState> = block
-            .transactions
-            .iter()
-            .map(|tx| PersistedTransactionState::new(tx, block.index()))
-            .collect();
-        let exec_block = neo_protocol::execution::Block::from(block.as_ref());
-        let tx_records = self.prepare_transaction_records(&tx_states)?;
-        self.store_block_headers_and_trimmed(snapshot.as_ref(), &exec_block)?;
-
+        let tx_count = block.transactions.len();
+        let mut tx_hashes = Vec::with_capacity(tx_count);
+        for tx in &block.transactions {
+            tx_hashes.push(
+                tx.try_hash()
+                    .map_err(|e| Error::serialization(e.to_string()))?,
+            );
+        }
         // Match C# LedgerContract.OnPersistAsync single-loop order: for each
         // transaction, persist its full TransactionState before writing its
         // Conflicts stubs so a later transaction in the same block overwrites
-        // an earlier Conflicts stub targeting it.
-        for (tx, (tx_hash, tx_bytes)) in block.transactions.iter().zip(tx_records) {
-            let tx_key = self.transaction_storage_key(&tx_hash);
-            snapshot.update(tx_key, StorageItem::from_bytes(tx_bytes));
-
-            let conflicts: Vec<UInt256> = tx
-                .attributes()
+        // an earlier Conflicts stub targeting it. When no transaction declares a
+        // `Conflicts` attribute, keys are distinct and the header entries and all
+        // transaction records stage together in one batch under a single lock.
+        let has_any_conflicts = block.transactions.iter().any(|tx| {
+            tx.attributes()
                 .iter()
-                .filter_map(|attr| match attr {
-                    TransactionAttribute::Conflicts(conflict) => Some(conflict.hash),
-                    _ => None,
-                })
-                .collect();
-
-            if conflicts.is_empty() {
-                continue;
+                .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
+        });
+        let initial_state = VmState::NONE.to_byte();
+        let block_index = block.index();
+        if !has_any_conflicts {
+            let header_entries =
+                self.encode_payload_block_headers_and_trimmed(&block.header, &tx_hashes)?;
+            let mut batch = Vec::with_capacity(2 + tx_count);
+            batch.extend(header_entries);
+            for (tx, tx_hash) in block.transactions.iter().zip(tx_hashes.iter()) {
+                let tx_bytes = serialize_transaction_state_direct(tx, block_index, initial_state)?;
+                batch.push((
+                    self.transaction_storage_key(tx_hash),
+                    StorageItem::from_bytes(tx_bytes),
+                ));
             }
+            snapshot.try_update_batch_uncached(batch).map_err(|err| {
+                Error::native_contract(format!("failed to stage block state: {err}"))
+            })?;
+        } else {
+            self.store_payload_block_headers_and_trimmed(
+                snapshot.as_ref(),
+                &block.header,
+                &tx_hashes,
+            )?;
+            for (tx, tx_hash) in block.transactions.iter().zip(tx_hashes.iter()) {
+                let tx_bytes = serialize_transaction_state_direct(tx, block_index, initial_state)?;
+                let tx_key = self.transaction_storage_key(tx_hash);
+                snapshot.update(tx_key, StorageItem::from_bytes(tx_bytes));
 
-            let signer_accounts: Vec<UInt160> =
-                tx.signers().iter().map(|signer| signer.account).collect();
+                let conflicts: Vec<UInt256> = tx
+                    .attributes()
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        TransactionAttribute::Conflicts(conflict) => Some(conflict.hash),
+                        _ => None,
+                    })
+                    .collect();
 
-            for conflict_hash in conflicts {
-                self.persist_conflict_stub(
-                    snapshot.as_ref(),
-                    &conflict_hash,
-                    block.index(),
-                    &signer_accounts,
-                )?;
+                if conflicts.is_empty() {
+                    continue;
+                }
+
+                let signer_accounts: Vec<UInt160> =
+                    tx.signers().iter().map(|signer| signer.account).collect();
+
+                for conflict_hash in conflicts {
+                    self.persist_conflict_stub(
+                        snapshot.as_ref(),
+                        &conflict_hash,
+                        block_index,
+                        &signer_accounts,
+                    )?;
+                }
             }
         }
-        engine.set_state(LedgerTransactionStates::new(tx_states));
+        engine.set_state(LedgerTransactionStates::from_hashes(tx_hashes));
 
         Ok(())
     }
@@ -114,7 +147,7 @@ impl NativeContract for LedgerContract {
         if let Some(state_cache) = engine.take_state::<LedgerTransactionStates>()
             && engine.is_hardfork_enabled(neo_protocol::Hardfork::HfHuyao)
         {
-            let updates = state_cache.try_into_updates()?;
+            let updates = state_cache.try_into_unpersisted_updates()?;
             if !updates.is_empty() {
                 self.update_transaction_vm_states(snapshot.as_ref(), &updates)?;
             }

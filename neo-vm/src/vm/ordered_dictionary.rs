@@ -79,6 +79,25 @@ where
         self.entries.iter().position(|(k, _)| k == key)
     }
 
+    /// Returns the entry at `index`, if present.
+    pub fn get_at(&self, index: usize) -> Option<(&K, &V)> {
+        self.entries.get(index).map(|(k, v)| (k, v))
+    }
+
+    /// Replaces the value at `index`, returning the displaced value.
+    pub fn replace_at(&mut self, index: usize, value: V) -> Option<V> {
+        self.entries
+            .get_mut(index)
+            .map(|(_, existing)| mem::replace(existing, value))
+    }
+
+    /// Appends a new `(key, value)` entry and returns its insertion index.
+    pub fn push_entry(&mut self, key: K, value: V) -> usize {
+        let index = self.entries.len();
+        self.entries.push((key, value));
+        index
+    }
+
     /// Removes and returns the entry at `index`.
     pub fn remove_at(&mut self, index: usize) -> Option<(K, V)> {
         (index < self.entries.len()).then(|| self.entries.remove(index))

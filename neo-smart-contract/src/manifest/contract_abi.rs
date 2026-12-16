@@ -69,6 +69,14 @@ impl ContractAbi {
         None
     }
 
+    /// Returns whether the ABI declares a method matching `name` and `pcount` (`-1` for any arity)
+    /// without cloning or mutating the ABI descriptor table.
+    pub fn has_method(&self, name: &str, pcount: i32) -> bool {
+        self.methods.iter().any(|method| {
+            method.name == name && (pcount == -1 || method.parameters.len() as i32 == pcount)
+        })
+    }
+
     /// Gets the method with the specified name and parameter count without modifying the ABI cache.
     pub fn get_method_ref(
         &self,

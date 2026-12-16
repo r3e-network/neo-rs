@@ -183,8 +183,31 @@ impl Args {
         if !path.exists() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let text = {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            const MAX_PROGRESS_TAIL_BYTES: u64 = 1024 * 1024;
+            let mut file = std::fs::File::open(&path)
+                .with_context(|| format!("failed to open {}", path.display()))?;
+            let len = file
+                .metadata()
+                .with_context(|| format!("failed to stat {}", path.display()))?
+                .len();
+            if len == 0 {
+                return Ok(None);
+            }
+            let seek_from = len.saturating_sub(MAX_PROGRESS_TAIL_BYTES);
+            file.seek(SeekFrom::Start(seek_from))?;
+            let mut buf = Vec::new();
+            file.take(MAX_PROGRESS_TAIL_BYTES + 1)
+                .read_to_end(&mut buf)?;
+            let slice = if seek_from > 0 {
+                let start = buf.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
+                &buf[start..]
+            } else {
+                &buf[..]
+            };
+            String::from_utf8_lossy(slice).into_owned()
+        };
         // A run that never reached a cadence boundary leaves the side-car it
         // created empty: nothing to continue from, so start from scratch.
         if text.is_empty() {

@@ -21,6 +21,33 @@ use serde::Deserialize;
 use super::reference_index::HeightHashIndex;
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
+const MAX_REFERENCE_LINE_BYTES: usize = 64 * 1024;
+const MAX_OPEN_ENDED_REFERENCE_HEIGHT: u32 = 100_000_000;
+
+fn read_bounded_line(reader: &mut BufReader<File>, out: &mut Vec<u8>) -> Result<usize> {
+    out.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(out.len());
+        }
+        if let Some(newline_pos) = available.iter().position(|&byte| byte == b'\n') {
+            let take = newline_pos + 1;
+            if out.len() + take > MAX_REFERENCE_LINE_BYTES {
+                anyhow::bail!("reference line exceeds {MAX_REFERENCE_LINE_BYTES} bytes");
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(out.len());
+        }
+        if out.len() + available.len() > MAX_REFERENCE_LINE_BYTES {
+            anyhow::bail!("reference line exceeds {MAX_REFERENCE_LINE_BYTES} bytes");
+        }
+        let len = available.len();
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct Row {
@@ -68,7 +95,7 @@ pub(crate) fn build(
     let file = File::open(path)
         .with_context(|| format!("failed to open reference file {}", path.display()))?;
     let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     let mut stats = ScanStats {
         observed_ascending: true,
         ..ScanStats::default()
@@ -76,13 +103,18 @@ pub(crate) fn build(
     let mut previous: Option<u32> = None;
 
     loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
+        let read = read_bounded_line(&mut reader, &mut raw_line)
             .with_context(|| format!("failed to read {}", path.display()))?;
         if read == 0 {
             break;
         }
+        let line = std::str::from_utf8(&raw_line).with_context(|| {
+            format!(
+                "{}:{}: reference line is not valid UTF-8",
+                path.display(),
+                stats.lines + 1
+            )
+        })?;
         stats.lines += 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -95,6 +127,14 @@ pub(crate) fn build(
                 stats.lines
             )
         })?;
+        if end.is_none() && row.height > MAX_OPEN_ENDED_REFERENCE_HEIGHT {
+            anyhow::bail!(
+                "{}:{}: reference height {} exceeds open-ended safety limit {MAX_OPEN_ENDED_REFERENCE_HEIGHT}; specify --end-height explicitly",
+                path.display(),
+                stats.lines,
+                row.height
+            );
+        }
         stats.rows_read += 1;
         if previous.is_some_and(|height| row.height < height) {
             stats.observed_ascending = false;

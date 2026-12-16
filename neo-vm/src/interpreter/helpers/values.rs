@@ -91,6 +91,28 @@ pub(crate) fn vm_equal_with(
     )
 }
 
+pub(crate) fn canonical_bigint_bytes(bytes: &[u8]) -> &[u8] {
+    let mut len = bytes.len();
+    while len > 1 {
+        let last = bytes[len - 1];
+        let prev_sign = bytes[len - 2] & 0x80;
+        if (last == 0x00 && prev_sign == 0) || (last == 0xFF && prev_sign != 0) {
+            len -= 1;
+        } else {
+            break;
+        }
+    }
+    if len == 1 && bytes[0] == 0 {
+        &[]
+    } else {
+        &bytes[..len]
+    }
+}
+
+fn canonical_bigint_eq(left: &[u8], right: &[u8]) -> bool {
+    canonical_bigint_bytes(left) == canonical_bigint_bytes(right)
+}
+
 fn vm_equal_with_budget(
     left: &StackValue,
     right: &StackValue,
@@ -120,9 +142,11 @@ fn vm_equal_with_budget(
         (StackValue::Integer(l), StackValue::Integer(r)) => return Ok(l == r),
         (StackValue::Integer(l), StackValue::BigInteger(r))
         | (StackValue::BigInteger(r), StackValue::Integer(l)) => {
-            return Ok(crate::abi::encode_integer(*l) == *r);
+            return Ok(canonical_bigint_eq(&crate::abi::encode_integer(*l), r));
         }
-        (StackValue::BigInteger(l), StackValue::BigInteger(r)) => return Ok(l == r),
+        (StackValue::BigInteger(l), StackValue::BigInteger(r)) => {
+            return Ok(canonical_bigint_eq(l, r));
+        }
         (StackValue::ByteString(l), StackValue::ByteString(r)) => {
             return compare_byte_strings(l, r, remaining_comparable);
         }
@@ -183,8 +207,9 @@ fn vm_equal_with_budget(
             (StackValue::Integer(l), StackValue::Integer(r)) if l == r => {}
             (StackValue::Integer(l), StackValue::BigInteger(r))
             | (StackValue::BigInteger(r), StackValue::Integer(l))
-                if crate::abi::encode_integer(*l) == *r => {}
-            (StackValue::BigInteger(l), StackValue::BigInteger(r)) if l == r => {}
+                if canonical_bigint_eq(&crate::abi::encode_integer(*l), r) => {}
+            (StackValue::BigInteger(l), StackValue::BigInteger(r)) if canonical_bigint_eq(l, r) => {
+            }
             (StackValue::Boolean(l), StackValue::Boolean(r)) if l == r => {}
             (StackValue::Pointer(l), StackValue::Pointer(r)) if l == r => {}
             (StackValue::Interop(l), StackValue::Interop(r)) if interop_eq(*l, *r) => {}
@@ -440,5 +465,67 @@ mod tests {
                 .equals_with_limits(&canonical_right, &crate::ExecutionEngineLimits::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn non_minimal_bigint_equals_canonical_integer() {
+        let non_minimal_one = StackValue::BigInteger(vec![0x01, 0x00]);
+        let non_minimal_zero = StackValue::BigInteger(vec![0x00, 0x00]);
+        assert_eq!(
+            vm_equal(&StackValue::Integer(1), &non_minimal_one),
+            Ok(true)
+        );
+        assert_eq!(
+            vm_equal(&StackValue::Integer(0), &non_minimal_zero),
+            Ok(true)
+        );
+        assert_eq!(
+            vm_equal(&non_minimal_one, &StackValue::BigInteger(vec![0x01])),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn interpreter_pickitem_error_messages_and_single_frame_mutations_match_csharp() {
+        use crate::{OpCode, ScriptBuilder, VmState, interpret};
+
+        // 1. Catchable PICKITEM exception text matches C# v3.11.3
+        let mut sb = ScriptBuilder::new();
+        sb.emit_instruction(OpCode::TRY, &[8, 0]);
+        sb.emit_opcode(OpCode::NEWARRAY0);
+        sb.emit_opcode(OpCode::PUSH0);
+        sb.emit_opcode(OpCode::PICKITEM);
+        sb.emit_instruction(OpCode::ENDTRY, &[3]);
+        sb.emit_opcode(OpCode::RET);
+        sb.emit_opcode(OpCode::RET);
+        let res = interpret(&sb.to_array()).expect("catchable PICKITEM");
+        assert_eq!(res.state, VmState::HALT);
+        assert_eq!(
+            res.stack,
+            vec![crate::StackValue::ByteString(
+                b"The index of VMArray is out of range, 0/[0, 0).".to_vec()
+            )]
+        );
+
+        // 2. Single-frame loop with >2048 temporary buffer mutations must HALT
+        let mut loop_sb = ScriptBuilder::new();
+        loop_sb.emit_instruction(OpCode::INITSLOT, &[1, 0]);
+        loop_sb.emit_opcode(OpCode::PUSH0);
+        loop_sb.emit_opcode(OpCode::STLOC0);
+        let loop_start = loop_sb.to_array().len();
+        loop_sb.emit_opcode(OpCode::PUSH1);
+        loop_sb.emit_opcode(OpCode::NEWBUFFER);
+        loop_sb.emit_opcode(OpCode::REVERSEITEMS);
+        loop_sb.emit_opcode(OpCode::LDLOC0);
+        loop_sb.emit_opcode(OpCode::INC);
+        loop_sb.emit_opcode(OpCode::DUP);
+        loop_sb.emit_opcode(OpCode::STLOC0);
+        loop_sb.emit_instruction(OpCode::PUSHINT16, &2050u16.to_le_bytes());
+        let jmplt_ip = loop_sb.to_array().len();
+        let rel = i8::try_from(loop_start as isize - jmplt_ip as isize).unwrap();
+        loop_sb.emit_instruction(OpCode::JMPLT, &[rel as u8]);
+        loop_sb.emit_opcode(OpCode::RET);
+        let loop_res = interpret(&loop_sb.to_array()).expect("2050 buffers");
+        assert_eq!(loop_res.state, VmState::HALT);
     }
 }

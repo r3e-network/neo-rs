@@ -213,9 +213,12 @@ impl ExternalVmHost<'_> {
         &mut self,
         item: StackItem,
     ) -> std::result::Result<VmStackValue, String> {
+        const MAX_CONVERT_NODES: usize = 65_536;
+
         // Same shape as `external_to_canonical`, in the other direction.
         enum Step {
             Enter(StackItem),
+            Leave((u8, usize)),
             Array(usize),
             Struct(usize),
             Map(usize),
@@ -223,46 +226,86 @@ impl ExternalVmHost<'_> {
 
         let mut steps = vec![Step::Enter(item)];
         let mut built: Vec<VmStackValue> = Vec::new();
+        let mut active: std::collections::HashSet<(u8, usize)> = std::collections::HashSet::new();
+        let mut converted_nodes = 0usize;
+
         while let Some(step) = steps.pop() {
             match step {
-                Step::Enter(item) => match item {
-                    StackItem::Null => built.push(VmStackValue::Null),
-                    StackItem::Boolean(value) => built.push(VmStackValue::Boolean(value)),
-                    StackItem::Integer(value) => built.push(match value.to_i64() {
-                        Some(value) => VmStackValue::Integer(value),
-                        None => VmStackValue::BigInteger(value.to_signed_bytes_le()),
-                    }),
-                    StackItem::ByteString(bytes) => built.push(VmStackValue::ByteString(bytes)),
-                    StackItem::Buffer(buffer) => built.push(VmStackValue::Buffer(buffer.data())),
-                    StackItem::Array(array) => {
-                        steps.push(Step::Array(array.len()));
-                        steps.extend(array.items().into_iter().rev().map(Step::Enter));
+                Step::Leave(identity) => {
+                    active.remove(&identity);
+                }
+                Step::Enter(item) => {
+                    converted_nodes += 1;
+                    if converted_nodes > MAX_CONVERT_NODES {
+                        return Err(
+                            "canonical value exceeds external VM conversion limit".to_string()
+                        );
                     }
-                    StackItem::Struct(structure) => {
-                        steps.push(Step::Struct(structure.len()));
-                        steps.extend(structure.items().into_iter().rev().map(Step::Enter));
-                    }
-                    StackItem::Map(map) => {
-                        steps.push(Step::Map(map.len()));
-                        let mut flat = Vec::with_capacity(map.len().saturating_mul(2));
-                        for (key, value) in map.iter() {
-                            flat.push(key);
-                            flat.push(value);
+                    match item {
+                        StackItem::Null => built.push(VmStackValue::Null),
+                        StackItem::Boolean(value) => built.push(VmStackValue::Boolean(value)),
+                        StackItem::Integer(value) => built.push(match value.to_i64() {
+                            Some(value) => VmStackValue::Integer(value),
+                            None => VmStackValue::BigInteger(value.to_signed_bytes_le()),
+                        }),
+                        StackItem::ByteString(bytes) => built.push(VmStackValue::ByteString(bytes)),
+                        StackItem::Buffer(buffer) => {
+                            built.push(VmStackValue::Buffer(buffer.data()))
                         }
-                        steps.extend(flat.into_iter().rev().map(Step::Enter));
+                        StackItem::Array(array) => {
+                            let identity = (0u8, array.id());
+                            if !active.insert(identity) {
+                                return Err(
+                                    "cyclic compound reference cannot cross external VM boundary"
+                                        .to_string(),
+                                );
+                            }
+                            steps.push(Step::Leave(identity));
+                            steps.push(Step::Array(array.len()));
+                            steps.extend(array.items().into_iter().rev().map(Step::Enter));
+                        }
+                        StackItem::Struct(structure) => {
+                            let identity = (1u8, structure.id());
+                            if !active.insert(identity) {
+                                return Err(
+                                    "cyclic compound reference cannot cross external VM boundary"
+                                        .to_string(),
+                                );
+                            }
+                            steps.push(Step::Leave(identity));
+                            steps.push(Step::Struct(structure.len()));
+                            steps.extend(structure.items().into_iter().rev().map(Step::Enter));
+                        }
+                        StackItem::Map(map) => {
+                            let identity = (2u8, map.id());
+                            if !active.insert(identity) {
+                                return Err(
+                                    "cyclic compound reference cannot cross external VM boundary"
+                                        .to_string(),
+                                );
+                            }
+                            steps.push(Step::Leave(identity));
+                            steps.push(Step::Map(map.len()));
+                            let mut flat = Vec::with_capacity(map.len().saturating_mul(2));
+                            for (key, value) in map.iter() {
+                                flat.push(key);
+                                flat.push(value);
+                            }
+                            steps.extend(flat.into_iter().rev().map(Step::Enter));
+                        }
+                        StackItem::Pointer(pointer) => built.push(VmStackValue::Pointer(
+                            i64::try_from(pointer.position()).map_err(|_| {
+                                "canonical pointer does not fit external VM i64".to_string()
+                            })?,
+                        )),
+                        StackItem::InteropInterface(interface) => {
+                            let handle = Arc::as_ptr(&interface).cast::<()>() as usize as u64;
+                            self.runtime_items
+                                .insert(handle, StackItem::InteropInterface(interface));
+                            built.push(VmStackValue::Interop(handle));
+                        }
                     }
-                    StackItem::Pointer(pointer) => built.push(VmStackValue::Pointer(
-                        i64::try_from(pointer.position()).map_err(|_| {
-                            "canonical pointer does not fit external VM i64".to_string()
-                        })?,
-                    )),
-                    StackItem::InteropInterface(interface) => {
-                        let handle = Arc::as_ptr(&interface).cast::<()>() as usize as u64;
-                        self.runtime_items
-                            .insert(handle, StackItem::InteropInterface(interface));
-                        built.push(VmStackValue::Interop(handle));
-                    }
-                },
+                }
                 Step::Array(len) => {
                     let items = take_tail(&mut built, len);
                     built.push(VmStackValue::Array(items));

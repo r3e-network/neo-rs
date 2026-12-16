@@ -224,8 +224,8 @@ pub(super) fn execute(
 fn load_slot(slots: &[StackValue], index: usize, kind: &str) -> Result<StackValue, String> {
     slots
         .get(index)
-        .cloned()
-        .ok_or_else(|| format!("invalid {kind} index"))
+        .ok_or_else(|| format!("invalid {kind} index"))?
+        .try_clone_bounded()
 }
 
 /// Value about to be stored into a local or argument slot.

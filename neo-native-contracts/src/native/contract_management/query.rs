@@ -12,7 +12,6 @@ use super::*;
 use neo_primitives::{ContractBasicMethod, ContractParameterType, FindOptions};
 use neo_smart_contract::iterators::storage_iterator::StorageIterator;
 use neo_smart_contract::manifest::contract_method_descriptor::ContractMethodDescriptor;
-use neo_storage::StorageItem;
 use neo_storage::persistence::{ReadOnlyStoreGeneric, SeekDirection};
 use std::collections::HashMap;
 
@@ -49,7 +48,63 @@ impl ContractManagement {
     /// callers that only need the ID (e.g. the `TemporaryStorage` contract) do
     /// not pay for NEF checksum verification and manifest parsing.
     pub fn get_contract_id(snapshot: &PersistenceDataCache, hash: &UInt160) -> Result<Option<i32>> {
-        Ok(Self::get_contract_from_snapshot(snapshot, hash)?.map(|contract| contract.id))
+        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let Some(item) = snapshot.get(&storage_key) else {
+            return Ok(None);
+        };
+        let bytes = item.value_bytes();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
+            BinarySerializer::deserialize_stack_value(&bytes)
+            && let Some(id_field) = fields.first()
+        {
+            return Ok(id_field.to_bigint().and_then(|v| v.to_i32()));
+        }
+        if bytes.len() < 4 {
+            return Ok(None);
+        }
+        Ok(Some(i32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))
+    }
+
+    /// Gets the `(id, update_counter)` pair of a deployed contract record in a single read.
+    pub fn get_contract_id_and_update_counter_from_snapshot(
+        snapshot: &PersistenceDataCache,
+        hash: &UInt160,
+    ) -> Result<Option<(i32, u16)>> {
+        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let Some(item) = snapshot.get(&storage_key) else {
+            return Ok(None);
+        };
+        let bytes = item.value_bytes();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
+            BinarySerializer::deserialize_stack_value(&bytes)
+            && let (Some(id), Some(counter)) = (
+                fields
+                    .first()
+                    .and_then(|v| v.to_bigint())
+                    .and_then(|v| v.to_i32()),
+                fields
+                    .get(1)
+                    .and_then(|v| v.to_bigint())
+                    .and_then(|v| v.to_u16()),
+            )
+        {
+            return Ok(Some((id, counter)));
+        }
+        if bytes.len() < 6 {
+            return Ok(None);
+        }
+        Ok(Some((
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            u16::from_le_bytes([bytes[4], bytes[5]]),
+        )))
     }
 
     /// Gets only the `update_counter` of a deployed contract record.
@@ -64,24 +119,10 @@ impl ContractManagement {
         snapshot: &PersistenceDataCache,
         hash: &UInt160,
     ) -> Result<Option<u16>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
-        let Some(item) = snapshot.get(&storage_key) else {
-            return Ok(None);
-        };
-        let bytes = item.value_bytes();
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
-            BinarySerializer::deserialize_stack_value(&bytes)
-            && let Some(counter) = fields.get(1)
-        {
-            return Ok(counter.to_bigint().and_then(|v| v.to_u16()));
-        }
-        if bytes.len() < 6 {
-            return Ok(None);
-        }
-        Ok(Some(u16::from_le_bytes([bytes[4], bytes[5]])))
+        Ok(
+            Self::get_contract_id_and_update_counter_from_snapshot(snapshot, hash)?
+                .map(|(_, counter)| counter),
+        )
     }
 
     /// Gets a contract by ID directly from the snapshot (single key lookup).
@@ -144,11 +185,7 @@ impl ContractManagement {
         id: i32,
     ) -> Result<Option<UInt160>> {
         let storage_key = StorageKey::new(Self::ID, Self::contract_id_storage_key(id));
-        let item = store_cache.get(&storage_key).or_else(|| {
-            let legacy = StorageKey::new(Self::ID, Self::contract_id_storage_key_legacy(id));
-            store_cache.get(&legacy)
-        });
-        let Some(item) = item else {
+        let Some(item) = store_cache.get(&storage_key) else {
             return Ok(None);
         };
 
@@ -195,8 +232,7 @@ impl ContractManagement {
                 "Parameter count is out of range".to_string(),
             ));
         }
-        let mut abi = contract.manifest.abi.clone();
-        Ok(abi.get_method(method, parameter_count).is_some())
+        Ok(contract.manifest.abi.has_method(method, parameter_count))
     }
 
     /// Gets all contract hashes
@@ -215,28 +251,27 @@ impl ContractManagement {
     /// and returns the iterator id (C# ContractManagement contract-hash iterator).
     pub fn get_contract_hashes_iterator(&self, engine: &mut ApplicationEngine) -> Result<u32> {
         let context = engine.get_native_storage_context(&self.hash)?;
-        let search_key = StorageKey::new(context.id, vec![PREFIX_CONTRACT_HASH]);
-
-        let mut entries: Vec<(StorageKey, StorageItem)> = engine
-            .snapshot_cache()
-            .find(Some(&search_key), SeekDirection::Forward)
-            .collect();
-        entries.sort_by(|a, b| a.0.suffix().cmp(b.0.suffix()));
-
-        let filtered: Vec<(StorageKey, StorageItem)> = entries
-            .into_iter()
-            .filter(|(key, _)| {
+        let iterator = StorageIterator::new_lazy_mapped(
+            engine.snapshot_cache().clone(),
+            context.id,
+            vec![PREFIX_CONTRACT_HASH],
+            1,
+            SeekDirection::Forward,
+            FindOptions::RemovePrefix,
+            |key, item| {
                 let suffix = key.suffix();
                 if suffix.len() < 1 + 4 {
-                    return false;
+                    return Ok(None);
                 }
                 let mut id_bytes = [0u8; 4];
                 id_bytes.copy_from_slice(&suffix[1..5]);
-                i32::from_be_bytes(id_bytes) >= 0
-            })
-            .collect();
-
-        let iterator = StorageIterator::new(filtered, 1, FindOptions::RemovePrefix);
+                if i32::from_be_bytes(id_bytes) >= 0 {
+                    Ok(Some((key, item)))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
         let iterator_id = engine.store_storage_iterator(iterator).native_err()?;
         Ok(iterator_id)
     }
@@ -295,6 +330,9 @@ impl ContractManagement {
 
     /// Gets the minimum deployment fee from the provided snapshot cache,
     /// defaulting to `DEFAULT_MINIMUM_DEPLOYMENT_FEE` when uninitialized.
+    ///
+    /// Matches C# `(long)(BigInteger)snapshot[Prefix_MinimumDeploymentFee]`:
+    /// faults when the persisted integer overflows `i64`.
     pub fn get_minimum_deployment_fee_from_snapshot(
         &self,
         snapshot: &PersistenceDataCache,
@@ -302,20 +340,22 @@ impl ContractManagement {
         let key = StorageKey::new(Self::ID, Self::minimum_deployment_fee_key());
         if let Some(item) = snapshot.get(&key) {
             let value = item.value_bytes();
-            if let Some(fee) = Self::decode_storage_i64(&value) {
-                return Ok(fee);
-            }
+            let fee = BigInt::from_signed_bytes_le(&value);
+            return fee.to_i64().ok_or_else(|| {
+                Error::invalid_operation("Minimum deployment fee overflow".to_string())
+            });
         }
         Ok(DEFAULT_MINIMUM_DEPLOYMENT_FEE)
     }
 
-    /// Sets the minimum deployment fee (committee only)
-    pub fn set_minimum_deployment_fee(
+    /// Sets the minimum deployment fee (committee only), accepting arbitrary
+    /// non-negative `BigInt` values matching C# `SetMinimumDeploymentFee(BigInteger)`.
+    pub fn set_minimum_deployment_fee_bigint(
         &self,
         engine: &mut ApplicationEngine,
-        value: i64,
+        value: &BigInt,
     ) -> Result<()> {
-        if value < 0 {
+        if value.sign() == num_bigint::Sign::Minus {
             return Err(Error::invalid_argument(
                 "Deployment fee cannot be negative".to_string(),
             ));
@@ -328,7 +368,7 @@ impl ContractManagement {
             ));
         }
 
-        let min_fee_bytes = Self::encode_storage_i64(value);
+        let min_fee_bytes = encode_bigint(value);
         let context = engine.get_native_storage_context(&self.hash)?;
         engine.put_storage_item(
             &context,
@@ -337,6 +377,15 @@ impl ContractManagement {
         )?;
 
         Ok(())
+    }
+
+    /// Sets the minimum deployment fee (committee only)
+    pub fn set_minimum_deployment_fee(
+        &self,
+        engine: &mut ApplicationEngine,
+        value: i64,
+    ) -> Result<()> {
+        self.set_minimum_deployment_fee_bigint(engine, &BigInt::from(value))
     }
 }
 

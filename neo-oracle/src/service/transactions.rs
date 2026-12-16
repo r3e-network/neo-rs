@@ -62,18 +62,37 @@ where
         backup_tx: Option<Transaction>,
         backup_sign: Option<Vec<u8>>,
     ) -> Result<(), OracleServiceError> {
-        // Validate queue size to prevent memory exhaustion
-        {
-            let queue = self.pending_queue.lock();
+        let now = SystemTime::now();
+        let needs_lookup = {
+            let mut queue = self.pending_queue.lock();
             if queue.len() >= MAX_PENDING_QUEUE_SIZE && !queue.contains_key(&request_id) {
-                return Err(OracleServiceError::Processing(
-                    "Pending queue is full".to_string(),
-                ));
+                let max_timeout = self.settings.max_task_timeout;
+                queue.retain(|_, task| {
+                    now.duration_since(task.timestamp)
+                        .is_ok_and(|elapsed| elapsed <= max_timeout)
+                });
+                if queue.len() >= MAX_PENDING_QUEUE_SIZE
+                    && let Some(oldest_stalled) = queue
+                        .iter()
+                        .filter(|(_, task)| {
+                            now.duration_since(task.timestamp)
+                                .is_ok_and(|elapsed| elapsed > super::MAX_TASK_PENDING_TIME)
+                        })
+                        .min_by_key(|(_, task)| task.timestamp)
+                        .map(|(&id, _)| id)
+                {
+                    queue.remove(&oldest_stalled);
+                }
+                if queue.len() >= MAX_PENDING_QUEUE_SIZE {
+                    return Err(OracleServiceError::Processing(
+                        "Pending queue is full".to_string(),
+                    ));
+                }
             }
-        }
+            !queue.contains_key(&request_id)
+        };
 
-        let mut queue = self.pending_queue.lock();
-        if let std::collections::hash_map::Entry::Vacant(e) = queue.entry(request_id) {
+        if needs_lookup {
             let request = snapshot
                 .get_request(request_id)
                 .map_err(|err| OracleServiceError::Processing(err.to_string()))?
@@ -85,80 +104,89 @@ where
             {
                 return Err(OracleServiceError::RequestTransactionNotFound);
             }
+        }
 
-            // Do not reject disallowed/malformed URLs here: designated oracles
-            // still co-sign and relay `OracleResponseCode::Forbidden`/`Error`
-            // transactions so on-chain requests settle cleanly instead of stalling.
-            e.insert(OracleTask {
+        let relay_candidates = {
+            let mut queue = self.pending_queue.lock();
+            let task = queue.entry(request_id).or_insert_with(|| OracleTask {
                 tx: None,
                 backup_tx: None,
                 signs: BTreeMap::new(),
                 backup_signs: BTreeMap::new(),
-                timestamp: SystemTime::now(),
+                timestamp: now,
             });
-        }
-        let task = queue.get_mut(&request_id).expect("oracle task inserted");
 
-        // Check if task has been pending for too long
-        if let Ok(elapsed) = SystemTime::now().duration_since(task.timestamp)
-            && elapsed > self.settings.max_task_timeout
-        {
-            return Err(OracleServiceError::Processing(
-                "Task has been pending for too long".to_string(),
-            ));
-        }
-
-        if let Some(tx) = response_tx {
-            task.tx = Some(tx.clone());
-            let data = get_sign_data_vec(&tx, self.settings.network)
-                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
-            task.signs
-                .retain(|key, value| self.verify_oracle_signature(key, &data, value));
-        }
-
-        if let Some(tx) = backup_tx {
-            task.backup_tx = Some(tx.clone());
-            let data = get_sign_data_vec(&tx, self.settings.network)
-                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
-            task.backup_signs
-                .retain(|key, value| self.verify_oracle_signature(key, &data, value));
-            if let Some(backup_sign) = backup_sign {
-                task.backup_signs.insert(oracle_pub.clone(), backup_sign);
+            if let Ok(elapsed) = now.duration_since(task.timestamp)
+                && elapsed > self.settings.max_task_timeout
+            {
+                return Err(OracleServiceError::Processing(
+                    "Task has been pending for too long".to_string(),
+                ));
             }
-        }
 
-        if task.tx.is_none() {
-            task.signs.insert(oracle_pub.clone(), sign.clone());
-            task.backup_signs.insert(oracle_pub, sign);
-            return Ok(());
-        }
+            if let Some(tx) = response_tx {
+                task.tx = Some(tx.clone());
+                let data = get_sign_data_vec(&tx, self.settings.network)
+                    .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+                task.signs
+                    .retain(|key, value| self.verify_oracle_signature(key, &data, value));
+            }
 
-        let tx = task.tx.as_ref().expect("oracle tx available");
-        let backup_tx = task.backup_tx.as_ref().expect("oracle backup tx available");
+            if let Some(tx) = backup_tx {
+                task.backup_tx = Some(tx.clone());
+                let data = get_sign_data_vec(&tx, self.settings.network)
+                    .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+                task.backup_signs
+                    .retain(|key, value| self.verify_oracle_signature(key, &data, value));
+                if let Some(backup_sign) = backup_sign {
+                    task.backup_signs.insert(oracle_pub.clone(), backup_sign);
+                }
+            }
 
-        let tx_data = get_sign_data_vec(tx, self.settings.network)
-            .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
-        let backup_data = get_sign_data_vec(backup_tx, self.settings.network)
-            .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+            if task.tx.is_none() {
+                task.signs.insert(oracle_pub.clone(), sign.clone());
+                task.backup_signs.insert(oracle_pub, sign);
+                return Ok(());
+            }
 
-        if self.verify_oracle_signature(&oracle_pub, &tx_data, &sign) {
-            task.signs.insert(oracle_pub.clone(), sign);
-        } else if self.verify_oracle_signature(&oracle_pub, &backup_data, &sign) {
-            task.backup_signs.insert(oracle_pub.clone(), sign);
-        } else {
-            return Err(OracleServiceError::InvalidSignature(format!(
-                "Invalid oracle response transaction signature from '{oracle_pub}'."
-            )));
-        }
+            let (Some(tx), Some(backup_tx)) = (task.tx.as_ref(), task.backup_tx.as_ref()) else {
+                return Err(OracleServiceError::Processing(
+                    "oracle task missing transaction templates".to_string(),
+                ));
+            };
 
-        if self.check_tx_sign(snapshot, tx, &task.signs)
-            || self.check_tx_sign(snapshot, backup_tx, &task.backup_signs)
+            let tx_data = get_sign_data_vec(tx, self.settings.network)
+                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+            let backup_data = get_sign_data_vec(backup_tx, self.settings.network)
+                .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
+
+            if self.verify_oracle_signature(&oracle_pub, &tx_data, &sign) {
+                task.signs.insert(oracle_pub.clone(), sign);
+            } else if self.verify_oracle_signature(&oracle_pub, &backup_data, &sign) {
+                task.backup_signs.insert(oracle_pub.clone(), sign);
+            } else {
+                return Err(OracleServiceError::InvalidSignature(format!(
+                    "Invalid oracle response transaction signature from '{oracle_pub}'."
+                )));
+            }
+
+            (
+                tx.clone(),
+                task.signs.clone(),
+                backup_tx.clone(),
+                task.backup_signs.clone(),
+            )
+        };
+
+        let (tx, signs, backup_tx, backup_signs) = relay_candidates;
+        if self.check_tx_sign(snapshot, &tx, &signs)
+            || self.check_tx_sign(snapshot, &backup_tx, &backup_signs)
         {
             // Match C# plugin behavior: finished cache records completion timestamp.
             self.finished_cache
                 .lock()
                 .insert_at(request_id, SystemTime::now());
-            queue.remove(&request_id);
+            self.pending_queue.lock().remove(&request_id);
         }
 
         Ok(())

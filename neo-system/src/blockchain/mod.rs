@@ -103,8 +103,12 @@ const _: () = assert!(
 pub struct Blockchain {
     ledger: Arc<LedgerContext>,
     system_context: Option<Arc<NeoSystemContext>>,
+    /// Shared attachment slot so an actor supervisor restart preserves `AttachSystem`.
+    shared_system_context: Arc<parking_lot::RwLock<Option<Arc<NeoSystemContext>>>>,
     /// Ledger-owned retention policy of the verified and unverified caches.
     cache: BlockCachePolicy,
+    /// Tracks which peer/sender actors have already submitted an unverified candidate per height.
+    unverified_senders: parking_lot::Mutex<std::collections::BTreeMap<u32, HashSet<String>>>,
     _extensible_witness_white_list: Arc<RwLock<HashSet<UInt160>>>,
     _inventory_cache: Arc<RwLock<LruCache<InventoryCacheKey, InventoryPayload>>>,
     /// Number of times a local persistence attempt failed since actor start.
@@ -137,11 +141,21 @@ impl std::fmt::Debug for Blockchain {
 impl Blockchain {
     /// Creates the blockchain actor over the given ledger context.
     pub fn new(ledger: Arc<LedgerContext>) -> Self {
+        Self::new_with_shared_context(ledger, Arc::new(parking_lot::RwLock::new(None)))
+    }
+
+    fn new_with_shared_context(
+        ledger: Arc<LedgerContext>,
+        shared_system_context: Arc<parking_lot::RwLock<Option<Arc<NeoSystemContext>>>>,
+    ) -> Self {
         let block_cache_budget = ledger.block_cache_budget();
+        let system_context = shared_system_context.read().clone();
         Self {
             ledger,
-            system_context: None,
+            system_context,
+            shared_system_context,
             cache: BlockCachePolicy::new(block_cache_budget),
+            unverified_senders: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             _extensible_witness_white_list: Arc::new(RwLock::new(HashSet::new())),
             _inventory_cache: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(MAX_REVERIFY_INVENTORY_CACHE)
@@ -155,7 +169,10 @@ impl Blockchain {
 
     /// Builds actor `Props` that spawn a `Blockchain` over `ledger`.
     pub fn props(ledger: Arc<LedgerContext>) -> Props {
-        Props::new(move || Self::new(ledger.clone()))
+        let shared_system_context = Arc::new(parking_lot::RwLock::new(None));
+        Props::new(move || {
+            Self::new_with_shared_context(ledger.clone(), Arc::clone(&shared_system_context))
+        })
     }
 
     fn try_block_hash(block: &Block) -> CoreResult<UInt256> {
@@ -211,7 +228,7 @@ impl Blockchain {
         false
     }
 
-    fn persist_block_via_system(&self, block: &Arc<Block>) -> bool {
+    pub(super) async fn persist_block_via_system(&self, block: &Arc<Block>) -> bool {
         let Some(context) = &self.system_context else {
             return false;
         };
@@ -234,7 +251,18 @@ impl Blockchain {
         };
 
         let started = std::time::Instant::now();
-        let outcome = system.persist_block((**block).clone());
+        let exec_block = (**block).clone();
+        let outcome = if exec_block.transactions.is_empty() {
+            system.persist_block(exec_block)
+        } else {
+            match tokio::task::spawn_blocking(move || system.persist_block(exec_block)).await {
+                Ok(result) => result,
+                Err(join_err) => Err(format!("block persistence task failed: {join_err}")),
+            }
+        };
+        let poisoned = context
+            .neo_system()
+            .is_some_and(|sys| sys.is_persistence_poisoned());
         self.pipeline_perf.persisted(started.elapsed());
         match outcome {
             Ok(()) => {
@@ -252,18 +280,22 @@ impl Blockchain {
                     %error,
                     index = block.index(),
                     hash = %hash,
+                    poisoned,
                     "failed to persist block via NeoSystem"
                 );
                 // Record that the failure was local (storage/pipeline), not a
                 // verdict about the block itself. Inventory handlers use this to
                 // report a transient local failure to the peer-facing caller.
                 self._local_persist_failures.fetch_add(1, Ordering::Relaxed);
-                // Let the task manager release this height for a retry. This is
-                // a local commit failure, not evidence that the peer is invalid.
-                context.actor_system.event_stream().publish(PersistFailed {
-                    block: Arc::clone(block),
-                    error: error.clone(),
-                });
+                // Let the task manager release this height for a retry when
+                // persistence is still healthy; when poisoned, avoid a futile
+                // retry storm across the same poisoned instance.
+                if !poisoned {
+                    context.actor_system.event_stream().publish(PersistFailed {
+                        block: Arc::clone(block),
+                        error: error.clone(),
+                    });
+                }
                 false
             }
         }

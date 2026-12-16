@@ -34,6 +34,9 @@ pub struct ExecutionContextState {
     /// Cloned snapshot cache for the context
     pub snapshot_cache: Option<Arc<PersistenceDataCache>>,
 
+    /// Whether this context owns a writable overlay cache that must commit/drain on unload.
+    pub owns_snapshot_overlay: bool,
+
     /// Notification count emitted by this context
     pub notification_count: usize,
 
@@ -91,6 +94,7 @@ impl ExecutionContextState {
             contract: None,
             call_flags: CallFlags::ALL,
             snapshot_cache: None,
+            owns_snapshot_overlay: true,
             notification_count: 0,
             is_dynamic_call: false,
             whitelisted: false,

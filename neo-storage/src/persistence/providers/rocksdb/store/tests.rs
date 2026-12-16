@@ -430,3 +430,25 @@ fn seek_limited_with_prefix_intersects_out_of_prefix_cursors_across_backends_and
         mem_snap.seek_limited(None, Some(&start_pos), SeekDirection::Forward, 10)
     );
 }
+
+#[test]
+fn stage_commit_only_raw_writes_commits_to_rocksdb() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("commit-only-raw"),
+        ..StorageConfig::default()
+    };
+    let store: Arc<dyn Store> = Arc::new(
+        RocksDbStore::open(&config, WriteBatchConfig::default(), &None, false, false).unwrap(),
+    );
+
+    let key = StorageKey::new(-4, vec![0x09, 0, 0, 0, 1]);
+    let tx = crate::persistence::StoreTransaction::from_store(Arc::clone(&store), false);
+    tx.cache()
+        .data_cache()
+        .stage_commit_only_raw_writes(vec![(key.to_array(), b"raw-hash".to_vec())])
+        .unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(store.try_get(&key).unwrap().to_value(), b"raw-hash");
+}

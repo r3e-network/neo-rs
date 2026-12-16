@@ -10,6 +10,10 @@ impl StackItem {
     /// reached a second time resolves to the copy that is still being filled.
     #[must_use]
     pub fn deep_clone(&self) -> Self {
+        self.deep_clone_with_read_only(false)
+    }
+
+    pub(crate) fn deep_clone_with_read_only(&self, set_read_only: bool) -> Self {
         /// The compound that a frame is filling.
         enum Sink {
             /// An `Array` under construction.
@@ -29,18 +33,34 @@ impl StackItem {
         struct Frame {
             sink: Sink,
             target: StackItem,
+            preserve_read_only: bool,
             source: std::vec::IntoIter<StackItem>,
         }
 
-        /// Copies an item that has no children of its own.
-        fn clone_leaf(item: &StackItem) -> Option<StackItem> {
+        /// Copies an item that has no children of its own, preserving `Buffer`
+        /// aliasing and converting `Buffer` -> `ByteString` when `set_read_only`.
+        fn clone_leaf(
+            item: &StackItem,
+            set_read_only: bool,
+            buffer_refs: &mut std::collections::HashMap<usize, StackItem>,
+        ) -> Option<StackItem> {
             match item {
                 StackItem::Null => Some(StackItem::Null),
                 StackItem::Boolean(value) => Some(StackItem::Boolean(*value)),
                 StackItem::Integer(value) => Some(StackItem::Integer(value.clone())),
                 StackItem::ByteString(value) => Some(StackItem::ByteString(value.clone())),
                 StackItem::Buffer(buffer) => {
-                    Some(StackItem::Buffer(BufferItem::new(buffer.data())))
+                    if let Some(known) = buffer_refs.get(&buffer.id()) {
+                        Some(known.clone())
+                    } else {
+                        let copy = if set_read_only {
+                            StackItem::ByteString(buffer.data())
+                        } else {
+                            StackItem::Buffer(BufferItem::new(buffer.data()))
+                        };
+                        buffer_refs.insert(buffer.id(), copy.clone());
+                        Some(copy)
+                    }
                 }
                 StackItem::Pointer(pointer) => Some(StackItem::Pointer(pointer.clone())),
                 StackItem::InteropInterface(interface) => {
@@ -58,6 +78,7 @@ impl StackItem {
         ) -> Frame {
             match item {
                 StackItem::Array(array) => {
+                    let preserve_read_only = array.is_read_only();
                     let copy = ArrayItem::new(Vec::new());
                     let target = StackItem::Array(copy.clone());
                     refs.insert(
@@ -67,10 +88,12 @@ impl StackItem {
                     Frame {
                         sink: Sink::Array(copy),
                         target,
+                        preserve_read_only,
                         source: array.items().into_iter(),
                     }
                 }
                 StackItem::Struct(structure) => {
+                    let preserve_read_only = structure.is_read_only();
                     let copy = StructItem::new(Vec::new());
                     let target = StackItem::Struct(copy.clone());
                     refs.insert(
@@ -80,10 +103,12 @@ impl StackItem {
                     Frame {
                         sink: Sink::Struct(copy),
                         target,
+                        preserve_read_only,
                         source: structure.items().into_iter(),
                     }
                 }
                 StackItem::Map(map) => {
+                    let preserve_read_only = map.is_read_only();
                     let copy = MapItem::new(VmOrderedDictionary::new());
                     let target = StackItem::Map(copy.clone());
                     refs.insert(
@@ -101,6 +126,7 @@ impl StackItem {
                             pending_key: None,
                         },
                         target,
+                        preserve_read_only,
                         source: source.into_iter(),
                     }
                 }
@@ -127,7 +153,25 @@ impl StackItem {
             }
         }
 
+        fn finish_frame(
+            target: StackItem,
+            preserve_read_only: bool,
+            set_read_only: bool,
+        ) -> StackItem {
+            if preserve_read_only || set_read_only {
+                match &target {
+                    StackItem::Array(array) => array.set_read_only(true),
+                    StackItem::Struct(structure) => structure.set_read_only(true),
+                    StackItem::Map(map) => map.set_read_only(true),
+                    _ => {}
+                }
+            }
+            target
+        }
+
         let mut refs: std::collections::HashMap<CompoundIdentity, StackItem> =
+            std::collections::HashMap::new();
+        let mut buffer_refs: std::collections::HashMap<usize, StackItem> =
             std::collections::HashMap::new();
         let mut frames: Vec<Frame> = Vec::new();
         let mut pending = Some(self.clone());
@@ -139,7 +183,7 @@ impl StackItem {
                     compound_identity(&item).and_then(|identity| refs.get(&identity))
                 {
                     cloned = known.clone();
-                } else if let Some(leaf) = clone_leaf(&item) {
+                } else if let Some(leaf) = clone_leaf(&item, set_read_only, &mut buffer_refs) {
                     cloned = leaf;
                 } else {
                     let mut frame = open(&item, &mut refs);
@@ -149,7 +193,8 @@ impl StackItem {
                         Some(child) => pending = Some(child),
                         None => {
                             let frame = frames.pop().expect("open frame");
-                            cloned = frame.target;
+                            cloned =
+                                finish_frame(frame.target, frame.preserve_read_only, set_read_only);
                         }
                     }
                     continue;
@@ -167,7 +212,7 @@ impl StackItem {
                 Some(child) => pending = Some(child),
                 None => {
                     let frame = frames.pop().expect("open frame");
-                    cloned = frame.target;
+                    cloned = finish_frame(frame.target, frame.preserve_read_only, set_read_only);
                 }
             }
         }
@@ -225,6 +270,8 @@ impl StackItem {
             },
         }
 
+        const MAX_HASH_STEPS: usize = 131_072;
+
         fn leaf_hash(item: &StackItem) -> Option<i32> {
             match item {
                 StackItem::Null => Some(0),
@@ -254,6 +301,10 @@ impl StackItem {
         let mut tasks = vec![Task::Item(self.clone())];
         let mut hashes: Vec<i32> = Vec::new();
         let mut visited = std::collections::HashSet::new();
+        let mut memo: std::collections::HashMap<CompoundIdentity, i32> =
+            std::collections::HashMap::new();
+        let mut cycled_stack: Vec<bool> = Vec::new();
+        let mut steps = 0usize;
 
         while let Some(task) = tasks.pop() {
             match task {
@@ -265,7 +316,23 @@ impl StackItem {
                     let Some(identity) = compound_identity(&item) else {
                         continue;
                     };
+                    if let Some(&cached) = memo.get(&identity) {
+                        hashes.push(cached);
+                        continue;
+                    }
                     if !visited.insert(identity) {
+                        if let Some(parent_cycled) = cycled_stack.last_mut() {
+                            *parent_cycled = true;
+                        }
+                        hashes.push(0);
+                        continue;
+                    }
+                    steps += 1;
+                    if steps > MAX_HASH_STEPS {
+                        visited.remove(&identity);
+                        if let Some(parent_cycled) = cycled_stack.last_mut() {
+                            *parent_cycled = true;
+                        }
                         hashes.push(0);
                         continue;
                     }
@@ -281,6 +348,7 @@ impl StackItem {
                         }
                         _ => Vec::new(),
                     };
+                    cycled_stack.push(false);
                     tasks.push(Task::Finish {
                         identity,
                         children: children.len(),
@@ -291,12 +359,19 @@ impl StackItem {
                 }
                 Task::Finish { identity, children } => {
                     visited.remove(&identity);
+                    let cycled = cycled_stack.pop().unwrap_or(false);
+                    if cycled && let Some(parent_cycled) = cycled_stack.last_mut() {
+                        *parent_cycled = true;
+                    }
                     let start = hashes.len() - children;
                     let mut hash = combine_hash(17, children as i32);
                     for child in &hashes[start..] {
                         hash = combine_hash(hash, *child);
                     }
                     hashes.truncate(start);
+                    if !cycled {
+                        memo.insert(identity, hash);
+                    }
                     hashes.push(hash);
                 }
             }

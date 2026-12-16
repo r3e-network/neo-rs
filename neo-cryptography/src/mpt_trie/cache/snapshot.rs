@@ -83,6 +83,17 @@ pub trait MptStoreSnapshot: Send + Sync {
         Ok(())
     }
 
+    /// Persists a batch of content-addressed full-state nodes under `prefix`,
+    /// consuming the batch while leaving its outer vector allocation available
+    /// for reuse by the caller.
+    fn put_full_state_nodes_draining(
+        &self,
+        prefix: u8,
+        nodes: &mut Vec<(UInt256, Vec<u8>)>,
+    ) -> MptResult<()> {
+        self.put_full_state_nodes(prefix, std::mem::take(nodes))
+    }
+
     /// Removes the node identified by `(prefix, hash)`.
     fn delete_node(&self, prefix: u8, hash: &UInt256) -> MptResult<()> {
         self.delete(key_with_prefix(prefix, hash))

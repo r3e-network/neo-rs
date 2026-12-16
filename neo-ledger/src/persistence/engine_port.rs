@@ -64,6 +64,10 @@ pub struct SpeculativeExecution {
     pub receipt: ExecutionReceipt,
     /// Storage reads/writes, range reads and event keys recorded by the run.
     pub rw_set: RwSetTracker,
+    /// Whether `HF_Huyao` is active for the persisting block.
+    pub huyao_enabled: bool,
+    /// Unknown hardfork name if `Policy.activateHardfork` raised an unknown-hardfork fault.
+    pub unknown_hardfork_fault: Option<String>,
 }
 
 /// `OnPersist`/`PostPersist` native execution port (steps 6, 11).
@@ -95,6 +99,16 @@ pub trait NativeEnginePort: Send {
 
     /// Projects the pure execution receipt for this native engine (steps 7, 11).
     fn execution_receipt(&mut self) -> ExecutionReceipt;
+
+    /// Optionally reuses this `OnPersist` engine directly for `PostPersist` when a block has
+    /// zero transactions. Implementations that do not support reuse return `Some(states)` so the
+    /// caller opens a dedicated `PostPersist` engine as usual.
+    fn try_transition_to_post_persist(
+        &mut self,
+        states: LedgerTransactionStates,
+    ) -> Option<LedgerTransactionStates> {
+        Some(states)
+    }
 }
 
 /// Per-transaction application execution port (step 10).
@@ -102,8 +116,20 @@ pub trait ApplicationEnginePort: Send {
     /// Loads the transaction script with `CallFlags::ALL` (step 10).
     fn load_script(&mut self, script: Vec<u8>) -> Result<(), LedgerError>;
 
+    /// Loads the transaction script from a borrowed slice, allowing fast-path
+    /// ports to avoid cloning the script buffer unless canonical fallback runs.
+    fn load_script_ref(&mut self, script: &[u8]) -> Result<(), LedgerError> {
+        self.load_script(script.to_vec())
+    }
+
     /// Executes the loaded script, tolerating a VM fault (step 10).
     fn execute_allow_fault(&mut self) -> VmState;
+
+    /// Executes a script previously prepared via [`Self::load_script_ref`],
+    /// passing the borrowed script bytes for deferred canonical fallback.
+    fn execute_allow_fault_with_script(&mut self, _script: &[u8]) -> VmState {
+        self.execute_allow_fault()
+    }
 
     /// Checks any optional dual-execution verification before overlay merge.
     /// Implementations without a verification engine retain the canonical no-op.
@@ -115,12 +141,45 @@ pub trait ApplicationEnginePort: Send {
     /// are suppressed during fast-sync/import (step 10).
     fn record_transaction_vm_state(&mut self, transaction_hash: &UInt256, vm_state: VmState);
 
+    /// Records the transaction's VM state and notes it was already persisted to the
+    /// outer block snapshot under `HF_Huyao`.
+    fn record_transaction_vm_state_persisted(
+        &mut self,
+        transaction_hash: &UInt256,
+        vm_state: VmState,
+    ) {
+        self.record_transaction_vm_state(transaction_hash, vm_state);
+    }
+
     /// Installs the carried ledger transaction state set (step 10).
     fn set_transaction_states(&mut self, states: LedgerTransactionStates);
 
     /// Takes the ledger transaction state set, defaulting to empty when absent
     /// (step 10).
     fn take_transaction_states(&mut self) -> LedgerTransactionStates;
+
+    /// Optionally resets this engine port in place for the next transaction in the same
+    /// persisting block, retaining `LedgerTransactionStates` when successful.
+    fn try_reset_for_next_transaction(
+        &mut self,
+        _container: Arc<dyn Verifiable>,
+        _system_fee: i64,
+        _seeded: &SeededNativeContracts,
+    ) -> bool {
+        false
+    }
+
+    /// Optionally resets a worker-local engine port in place for the next speculative
+    /// transaction in the same wave, swapping to a fresh isolated `snapshot` overlay.
+    fn try_reset_for_next_speculation(
+        &mut self,
+        _container: Arc<dyn Verifiable>,
+        _snapshot: Arc<PersistenceDataCache>,
+        _system_fee: i64,
+        _seeded: &SeededNativeContracts,
+    ) -> bool {
+        false
+    }
 
     /// Returns whether `HF_Huyao` is active for the persisting block (step 10).
     ///
@@ -147,6 +206,18 @@ pub trait ApplicationEnginePort: Send {
 
     /// Projects the pure execution receipt for this transaction engine (step 10).
     fn execution_receipt(&mut self) -> ExecutionReceipt;
+
+    /// Projects the execution receipt and records the transaction VM state in the
+    /// same step, marking it persisted into the outer block snapshot when
+    /// `persisted` is true. Ports that materialize receipts through a recorder
+    /// override this to avoid recording the state twice.
+    fn execution_receipt_with_persisted_vm_state(&mut self, persisted: bool) -> ExecutionReceipt {
+        let receipt = self.execution_receipt();
+        if persisted && let Some(hash) = receipt.transaction_hash {
+            self.record_transaction_vm_state_persisted(&hash, receipt.vm_state);
+        }
+        receipt
+    }
 
     /// Enables read-write set recording positioned at `generation`.
     ///
@@ -179,6 +250,19 @@ pub trait ApplicationEnginePort: Send {
     /// Called exactly once per successful capture, during ordered validation, so an
     /// out-of-order speculative run never leaks an out-of-order observation.
     fn publish_capture(&mut self) {}
+
+    /// Returns whether this port retained an unpublished `ApplicationExecuted`
+    /// record from [`Self::capture_speculative`] and therefore must be kept
+    /// alive until ordered validation calls [`Self::publish_capture`].
+    fn has_pending_capture(&self) -> bool {
+        false
+    }
+
+    /// Takes ownership of the unpublished capture publisher closure so the
+    /// engine port itself can be recycled immediately across worker threads.
+    fn take_pending_capture_publisher(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
 }
 
 /// Opens the native and application engine ports over a supplied snapshot.

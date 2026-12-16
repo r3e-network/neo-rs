@@ -325,4 +325,19 @@ mod manifest_extra_escape_tests {
         let decoded2 = <ContractManifest as Serializable>::deserialize(&mut reader2).unwrap();
         assert_eq!(decoded2.trusts, WildCardContainer::Wildcard);
     }
+
+    #[test]
+    fn manifest_extra_number_serialization_matches_csharp_double_format() {
+        let raw = r#"{"name":"Sample","groups":[],"features":{},"supportedstandards":[],"abi":{"methods":[{"name":"main","parameters":[],"returntype":"Void","offset":0,"safe":true}],"events":[]},"permissions":[{"contract":"*","methods":"*"}],"trusts":"*","extra":{"a":9223372036854775808,"b":100000000000000000,"c":-0,"d":0.00001,"e":1e20}}"#;
+        let manifest = ContractManifest::parse_bytes(raw.as_bytes()).expect("parse manifest");
+        let StackValue::Struct(items) = manifest.to_stack_value() else {
+            panic!("expected struct");
+        };
+        let extra_bytes = items[7].to_byte_string_bytes().expect("extra bytestring");
+        let extra_str = std::str::from_utf8(&extra_bytes).expect("utf8");
+        assert_eq!(
+            extra_str,
+            r#"{"a":9.223372036854776E+18,"b":1E+17,"c":-0,"d":1E-05,"e":1E+20}"#
+        );
+    }
 }

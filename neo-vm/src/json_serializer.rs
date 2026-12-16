@@ -138,10 +138,8 @@ impl JsonSerializer {
                         }
                         let mut encoded_entries = Vec::with_capacity(entries.len());
                         for (k, v) in entries {
-                            let key_bytes = match k {
-                                StackItem::ByteString(bytes) => bytes,
-                                StackItem::Buffer(buffer) => buffer.data(),
-                                _ => return Err("Map key must be a byte string".to_string()),
+                            let StackItem::ByteString(key_bytes) = k else {
+                                return Err("Map key must be a byte string".to_string());
                             };
                             let key_str = String::from_utf8(key_bytes)
                                 .map_err(|_| "Invalid UTF-8 in map key".to_string())?;
@@ -401,10 +399,8 @@ impl JsonSerializer {
                     let Some((key, value)) = source.next() else {
                         return Ok(None);
                     };
-                    let key_bytes = match key {
-                        StackItem::ByteString(bytes) => bytes,
-                        StackItem::Buffer(buffer) => buffer.data(),
-                        _ => return Err("Map key must be a byte string".to_string()),
+                    let StackItem::ByteString(key_bytes) = key else {
+                        return Err("Map key must be a byte string".to_string());
                     };
                     *pending_key = Some(
                         String::from_utf8(key_bytes)
@@ -447,12 +443,29 @@ impl JsonSerializer {
             }
         }
 
+        const MAX_JSON_SERIALIZE_NODES: usize = 65_536;
+        const MAX_JSON_SERIALIZE_BYTES: usize = 16 * 1024 * 1024;
         let mut frames: Vec<Frame> = Vec::new();
         let mut pending = Some(item.clone());
         let mut converted = JsonValue::Null;
+        let mut visited_nodes = 0usize;
+        let mut total_bytes = 0usize;
 
         loop {
             if let Some(item) = pending.take() {
+                visited_nodes += 1;
+                if visited_nodes > MAX_JSON_SERIALIZE_NODES {
+                    return Err("JSON output too large".to_string());
+                }
+                let est_bytes = match &item {
+                    StackItem::ByteString(bytes) => (bytes.len() * 4).div_ceil(3).saturating_add(4),
+                    StackItem::Buffer(buffer) => (buffer.len() * 4).div_ceil(3).saturating_add(4),
+                    _ => 16,
+                };
+                total_bytes = total_bytes.saturating_add(est_bytes);
+                if total_bytes > MAX_JSON_SERIALIZE_BYTES {
+                    return Err("JSON output too large".to_string());
+                }
                 if let Some(leaf) = leaf(&item)? {
                     converted = leaf;
                 } else {

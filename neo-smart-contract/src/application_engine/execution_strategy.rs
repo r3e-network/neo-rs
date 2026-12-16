@@ -25,13 +25,13 @@
 use super::ApplicationEngine;
 use super::DirectTransferDeclineReason;
 use super::fast_path::Nep17Parser;
-use neo_primitives::UInt160;
+use neo_primitives::{CallFlags, UInt160};
 use neo_vm::StackItem;
 use neo_vm::VmState;
 use std::fmt;
 use std::str::FromStr;
 
-pub use super::fast_path::TransferParams;
+pub use super::fast_path::{TransferParams, TrivialRetParams, parse_trivial_ret_script};
 
 /// Parses the strict NEP-17 transfer template out of `script`.
 ///
@@ -244,8 +244,13 @@ pub struct ExecutionRequest<'a> {
     pub mode: ExecutionMode,
     /// Parsed strict NEP-17 transfer, when the loaded script matched the template.
     pub transfer: Option<&'a TransferParams>,
+    /// Parsed trivial `[]` / `RET` / `NOP* [RET]` script, when eligible.
+    pub trivial_ret: Option<TrivialRetParams>,
     /// Loaded script bytes; read only by [`ExecutionMode::Verify`].
     pub script: Option<&'a [u8]>,
+    /// Entry script bytes held out of `engine.load_script(...)` until canonical
+    /// fallback or fault diagnostic formatting is actually required.
+    pub deferred_script: Option<&'a [u8]>,
     /// Isolated canonical engine source; read only by [`ExecutionMode::Verify`].
     pub canonical_source: Option<&'a dyn CanonicalVerificationSource>,
     /// Counter sink for direct-dispatch attempts.
@@ -257,7 +262,12 @@ impl std::fmt::Debug for ExecutionRequest<'_> {
         f.debug_struct("ExecutionRequest")
             .field("mode", &self.mode)
             .field("transfer", &self.transfer)
+            .field("trivial_ret", &self.trivial_ret)
             .field("script_len", &self.script.map(<[u8]>::len))
+            .field(
+                "deferred_script_len",
+                &self.deferred_script.map(<[u8]>::len),
+            )
             .field("has_canonical_source", &self.canonical_source.is_some())
             .field("has_observer", &self.observer.is_some())
             .finish_non_exhaustive()
@@ -270,7 +280,9 @@ impl<'a> ExecutionRequest<'a> {
         Self {
             mode,
             transfer: None,
+            trivial_ret: None,
             script: None,
+            deferred_script: None,
             canonical_source: None,
             observer: None,
         }
@@ -282,9 +294,21 @@ impl<'a> ExecutionRequest<'a> {
         self
     }
 
+    /// Attaches parsed trivial `[]` / `RET` / `NOP* [RET]` parameters.
+    pub const fn with_trivial_ret(mut self, trivial_ret: Option<TrivialRetParams>) -> Self {
+        self.trivial_ret = trivial_ret;
+        self
+    }
+
     /// Attaches the loaded script bytes.
     pub const fn with_script(mut self, script: Option<&'a [u8]>) -> Self {
         self.script = script;
+        self
+    }
+
+    /// Attaches an entry script whose `load_script` is deferred until fallback.
+    pub const fn with_deferred_script(mut self, deferred_script: Option<&'a [u8]>) -> Self {
+        self.deferred_script = deferred_script;
         self
     }
 
@@ -338,9 +362,25 @@ pub fn execute_application_script(
     request: &ExecutionRequest<'_>,
 ) -> ExecutionReport {
     match request.mode {
-        ExecutionMode::Canonical => canonical_only(engine),
+        ExecutionMode::Canonical => {
+            ensure_deferred_script_loaded(engine, request);
+            canonical_only(engine)
+        }
         ExecutionMode::Auto => run_direct_or_canonical(engine, request),
         ExecutionMode::Verify => run_verified(engine, request),
+    }
+}
+
+fn ensure_deferred_script_loaded(engine: &mut ApplicationEngine, request: &ExecutionRequest<'_>) {
+    if let Some(script) = request.deferred_script
+        && engine.vm_engine.engine().invocation_stack().is_empty()
+        && let Err(error) = engine.load_script(script.to_vec(), CallFlags::ALL, None)
+    {
+        engine
+            .vm_engine
+            .engine_mut()
+            .fault(neo_vm::VmError::invalid_operation_msg(error.to_string()));
+        engine.capture_fault_exception_from_vm();
     }
 }
 
@@ -356,8 +396,10 @@ fn canonical_only(engine: &mut ApplicationEngine) -> ExecutionReport {
 /// Falls back to the canonical interpreter while reporting why.
 fn canonical_fallback(
     engine: &mut ApplicationEngine,
+    request: &ExecutionRequest<'_>,
     message: impl Into<String>,
 ) -> ExecutionReport {
+    ensure_deferred_script_loaded(engine, request);
     ExecutionReport {
         state: engine.execute_allow_fault(),
         strategy: ExecutionStrategy::Canonical,
@@ -374,7 +416,12 @@ fn eligible_transfer<'a>(
     request: &'a ExecutionRequest<'_>,
 ) -> Option<&'a TransferParams> {
     let params = request.transfer?;
-    match engine.direct_transfer_decline_reason(params) {
+    let reason = if request.deferred_script.is_some() {
+        engine.direct_transfer_decline_reason_deferred(params)
+    } else {
+        engine.direct_transfer_decline_reason(params)
+    };
+    match reason {
         None => Some(params),
         Some(reason) => {
             if let Some(observer) = request.observer {
@@ -385,15 +432,15 @@ fn eligible_transfer<'a>(
     }
 }
 
-/// `ExecutionMode::Auto`: direct dispatch when eligible, canonical otherwise.
-fn run_direct_or_canonical(
+fn execute_eligible_direct(
     engine: &mut ApplicationEngine,
     request: &ExecutionRequest<'_>,
+    params: &TransferParams,
 ) -> ExecutionReport {
-    let Some(params) = eligible_transfer(engine, request) else {
-        return canonical_only(engine);
+    let state = match request.deferred_script {
+        Some(deferred) => engine.execute_direct_nep17_transfer_deferred(params, deferred),
+        None => engine.execute_direct_nep17_transfer(params),
     };
-    let state = engine.execute_direct_nep17_transfer(params);
     // Recorded after the dispatch finishes, so the counter reports attempts that
     // actually ran rather than attempts that were about to start.
     if let Some(observer) = request.observer {
@@ -406,27 +453,106 @@ fn run_direct_or_canonical(
     }
 }
 
+/// `ExecutionMode::Auto`: direct dispatch when eligible, canonical otherwise.
+fn run_direct_or_canonical(
+    engine: &mut ApplicationEngine,
+    request: &ExecutionRequest<'_>,
+) -> ExecutionReport {
+    if let Some(params) = request.trivial_ret
+        && let Some(state) = engine.execute_trivial_ret_deferred(params)
+    {
+        return ExecutionReport {
+            state,
+            strategy: ExecutionStrategy::DirectTransfer,
+            verification_error: None,
+        };
+    }
+    if let (Some(params), Some(deferred)) = (request.transfer, request.deferred_script) {
+        match engine.prepare_direct_transfer_deferred(params) {
+            Ok(prepared) => {
+                let state = engine
+                    .execute_prepared_direct_nep17_transfer_deferred(params, &prepared, deferred);
+                if let Some(observer) = request.observer {
+                    observer.record_direct_transfer_attempt();
+                }
+                return ExecutionReport {
+                    state,
+                    strategy: ExecutionStrategy::DirectTransfer,
+                    verification_error: None,
+                };
+            }
+            Err(reason) => {
+                if let Some(observer) = request.observer {
+                    observer.record_fast_path_decline(reason);
+                }
+                ensure_deferred_script_loaded(engine, request);
+                return canonical_only(engine);
+            }
+        }
+    }
+    let Some(params) = eligible_transfer(engine, request) else {
+        ensure_deferred_script_loaded(engine, request);
+        return canonical_only(engine);
+    };
+    execute_eligible_direct(engine, request, params)
+}
+
 /// `ExecutionMode::Verify`: dual execution with mandatory fingerprint equality.
 fn run_verified(engine: &mut ApplicationEngine, request: &ExecutionRequest<'_>) -> ExecutionReport {
-    if eligible_transfer(engine, request).is_none() {
-        return canonical_only(engine);
+    if let Some(params) = request.trivial_ret
+        && engine.can_execute_trivial_ret(params)
+    {
+        let Some(source) = request.canonical_source else {
+            return canonical_fallback(engine, request, "missing isolated verification context");
+        };
+        let Some(script) = request.script.or(request.deferred_script) else {
+            return canonical_fallback(engine, request, "missing script for isolated verification");
+        };
+        let canonical = match source.execute_canonical(script) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                return canonical_fallback(
+                    engine,
+                    request,
+                    format!("failed to construct isolated canonical verification: {error}"),
+                );
+            }
+        };
+        let Some(state) = engine.execute_trivial_ret_deferred(params) else {
+            drop(canonical);
+            ensure_deferred_script_loaded(engine, request);
+            return canonical_only(engine);
+        };
+        let expected = ExecutionFingerprint::capture(&canonical);
+        let actual = ExecutionFingerprint::capture(engine);
+        drop(canonical);
+        return ExecutionReport {
+            state,
+            strategy: ExecutionStrategy::DirectTransfer,
+            verification_error: ExecutionFingerprint::divergence(&expected, &actual),
+        };
     }
-    let Some(source) = request.canonical_source else {
-        return canonical_fallback(engine, "missing isolated verification context");
+    let Some(params) = eligible_transfer(engine, request) else {
+        ensure_deferred_script_loaded(engine, request);
+        return canonical_only(engine);
     };
-    let Some(script) = request.script else {
-        return canonical_fallback(engine, "missing script for isolated verification");
+    let Some(source) = request.canonical_source else {
+        return canonical_fallback(engine, request, "missing isolated verification context");
+    };
+    let Some(script) = request.script.or(request.deferred_script) else {
+        return canonical_fallback(engine, request, "missing script for isolated verification");
     };
     let canonical = match source.execute_canonical(script) {
         Ok(canonical) => canonical,
         Err(error) => {
             return canonical_fallback(
                 engine,
+                request,
                 format!("failed to construct isolated canonical verification: {error}"),
             );
         }
     };
-    let direct = run_direct_or_canonical(engine, request);
+    let direct = execute_eligible_direct(engine, request, params);
     let expected = ExecutionFingerprint::capture(&canonical);
     let actual = ExecutionFingerprint::capture(engine);
     // Keep the canonical engine alive through fingerprint capture; its isolated

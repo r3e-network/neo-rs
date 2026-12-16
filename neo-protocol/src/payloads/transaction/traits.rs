@@ -12,16 +12,18 @@ impl SerializablePayload for Transaction {
         Transaction::hash_data(self)
     }
     fn witness_count(&self) -> usize {
-        self.witnesses.len()
+        self.inner.witnesses.len()
     }
     fn invocation_script(&self, index: usize) -> &[u8] {
-        self.witnesses
+        self.inner
+            .witnesses
             .get(index)
             .map(|w| w.invocation_script())
             .unwrap_or_default()
     }
     fn verification_script(&self, index: usize) -> &[u8] {
-        self.witnesses
+        self.inner
+            .witnesses
             .get(index)
             .map(|w| w.verification_script())
             .unwrap_or_default()
@@ -35,22 +37,23 @@ impl Inventory for Transaction {
 impl neo_primitives::Verifiable for Transaction {
     // Only the existing structural check, not VM/cryptographic validation.
     fn verify(&self) -> bool {
-        if self.signers.is_empty() {
+        let inner = &self.inner;
+        if inner.signers.is_empty() {
             return false;
         }
-        if self.witnesses.len() != self.signers.len() {
+        if inner.witnesses.len() != inner.signers.len() {
             return false;
         }
-        if self.script.is_empty() {
+        if inner.script.is_empty() {
             return false;
         }
-        if self.system_fee < 0 {
+        if inner.system_fee < 0 {
             return false;
         }
-        if self.network_fee < 0 {
+        if inner.network_fee < 0 {
             return false;
         }
-        if self.valid_until_block == 0 {
+        if inner.valid_until_block == 0 {
             return false;
         }
         true
@@ -68,10 +71,14 @@ impl neo_primitives::Verifiable for Transaction {
 }
 impl WitnessData for Transaction {
     fn witnesses(&self) -> Vec<&Witness> {
-        self.witnesses.iter().collect()
+        self.inner.witnesses.iter().collect()
     }
     fn witnesses_mut(&mut self) -> Vec<&mut Witness> {
-        self.witnesses.iter_mut().collect()
+        // Invalidate cached wire/computed sizes before yielding mutable witness refs.
+        *self._size.lock() = None;
+        let inner = self.inner_mut();
+        *inner._wire_size.lock() = None;
+        inner.witnesses.iter_mut().collect()
     }
 }
 impl Default for Transaction {

@@ -71,7 +71,10 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
     let started = Instant::now();
     let mut executed = 0_u64;
     let mut replay_profile = ReplayProfile::default();
-    let next = initial_height.map_or(source.start, |height| height + 1);
+    let next = match initial_height {
+        Some(height) => height.checked_add(1).context("initial height overflow")?,
+        None => source.start,
+    };
     let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
     let result = replay_offline_range(
         &executor,

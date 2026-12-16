@@ -1,7 +1,8 @@
 use super::*;
 
 use super::policy::{
-    build_proposal_policy, conflicts_with_context, extract_signature, signer_accounts,
+    build_proposal_policy, conflicts_with_context_indexed, extend_conflict_hashes,
+    extract_signature, signer_accounts,
 };
 use super::recovery::apply_proposal_verdict;
 
@@ -281,6 +282,7 @@ impl ConsensusActor {
 
         let mut verification_context = TransactionVerificationContext::new();
         let proposed_hash_set: HashSet<UInt256> = proposed_hashes.iter().copied().collect();
+        let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let mut transactions = HashMap::new();
         let mut missing = HashSet::new();
 
@@ -313,10 +315,10 @@ impl ConsensusActor {
                     .system
                     .context()
                     .contains_conflict_hash(&hash, &signer_accounts(tx)),
-                conflicts_with_proposal: conflicts_with_context(
+                conflicts_with_proposal: conflicts_with_context_indexed(
                     tx,
                     &proposed_hash_set,
-                    &transactions,
+                    &accepted_conflicts,
                 ),
                 system_fee: tx.system_fee(),
                 verification: VerificationOutcome::Succeeded,
@@ -370,6 +372,7 @@ impl ConsensusActor {
                 }
             }
 
+            extend_conflict_hashes(tx, &mut accepted_conflicts);
             transactions.insert(hash, tx.clone());
             verification_context.add_transaction(tx);
         }
@@ -554,11 +557,27 @@ impl ConsensusActor {
     }
 
     pub(super) fn on_relay_result(&mut self, result: neo_p2p::p2p::ports::RelayOutcome) {
-        if result.result != VerifyResult::Succeed {
-            return;
-        }
-
         if result.inventory_type == InventoryType::Transaction {
+            if result.result != VerifyResult::Succeed {
+                if self
+                    .missing_transactions
+                    .as_ref()
+                    .is_some_and(|missing| missing.contains(&result.hash))
+                    && !self.proposal_rejected
+                    && let Some(service) = self.service.as_mut()
+                {
+                    let reason = if result.result == VerifyResult::PolicyFail {
+                        ChangeViewReason::TxRejectedByPolicy
+                    } else {
+                        ChangeViewReason::TxInvalid
+                    };
+                    let now = Self::current_time_ms();
+                    service.record_rejected_transaction(result.hash);
+                    let _ = service.request_change_view(reason, now);
+                    self.proposal_rejected = true;
+                }
+                return;
+            }
             let waiting_on_tx = self
                 .missing_transactions
                 .as_ref()

@@ -259,4 +259,22 @@ mod integration_tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn commit_with_fast_batch_invalidates_stale_global_cache_entries() {
+        let store = Arc::new(MemorySnapshot::new());
+        let node_cache = Arc::new(GlobalNodeCache::test_new());
+        let leaf = Node::new_leaf(b"cached-leaf".to_vec());
+        let hash = leaf.hash();
+        node_cache.put(hash, Arc::new(leaf.clone()));
+        assert!(node_cache.get(&hash).is_some());
+
+        let mut cache =
+            MptCache::with_node_cache(store, NODE_KEY_PREFIX, Some(Arc::clone(&node_cache)));
+        cache.set_full_state(true);
+        let bytes = leaf.stored_bytes().unwrap();
+        let mut batch = vec![(hash, bytes)];
+        cache.commit_with_fast_batch(&mut batch).unwrap();
+        assert!(node_cache.get(&hash).is_none());
+    }
 }

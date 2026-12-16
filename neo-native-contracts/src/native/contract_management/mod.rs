@@ -21,8 +21,9 @@ use neo_smart_contract::manifest::ContractManifest;
 use neo_storage::StorageKey;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use neo_vm::BinarySerializer;
+use neo_vm::ExecutionEngineLimits;
 use neo_vm::StackItem;
-use neo_vm::{ExecutionEngineLimits, StackValue};
+use neo_vm::StackValue;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use parking_lot::RwLock;
@@ -68,7 +69,8 @@ pub struct ContractManagement {
 }
 
 impl ContractManagement {
-    const ID: i32 = -1;
+    /// Native contract identifier for ContractManagement (-1).
+    pub const ID: i32 = -1;
 
     /// Returns the well-known script hash of the ContractManagement native contract.
     pub fn contract_hash() -> UInt160 {
@@ -92,12 +94,6 @@ impl ContractManagement {
     #[inline]
     fn contract_id_storage_key(id: i32) -> Vec<u8> {
         let bytes = id.to_be_bytes();
-        Self::storage_key(PREFIX_CONTRACT_HASH, bytes.as_ref())
-    }
-
-    #[inline]
-    fn contract_id_storage_key_legacy(id: i32) -> Vec<u8> {
-        let bytes = id.to_le_bytes();
         Self::storage_key(PREFIX_CONTRACT_HASH, bytes.as_ref())
     }
 
@@ -152,8 +148,8 @@ impl ContractManagement {
     }
 
     pub(super) fn serialize_contract_state(contract: &ContractState) -> Result<Vec<u8>> {
-        let value: StackValue = contract.to_stack_value();
-        BinarySerializer::serialize_stack_value(&value, &ExecutionEngineLimits::default())
+        contract
+            .serialize_binary_stack_value(&ExecutionEngineLimits::default())
             .map_err(|e| Error::serialization(format!("Failed to serialize contract state: {e}")))
     }
 

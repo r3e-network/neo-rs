@@ -5,7 +5,7 @@
 //! Represents the manifest of a smart contract which declares the features
 //! and permissions it will use when deployed.
 
-mod json;
+pub(crate) mod json;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -414,7 +414,7 @@ impl ContractManifest {
         };
 
         let extra_bytes = match &self.extra {
-            Some(extra) => neo_vm::JsonSerializer::encode_value_csharp_compatible(extra),
+            Some(extra) => json::encode_extra_csharp_compatible(extra),
             None => b"null".to_vec(),
         };
 

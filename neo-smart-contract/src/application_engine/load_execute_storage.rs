@@ -57,6 +57,7 @@ impl ApplicationEngine {
     pub(super) fn capture_fault_exception_from_vm(&mut self) {
         // C# `ApplicationEngine.OnFault` clears all accumulated notifications.
         self.notifications.clear();
+        self.logs.clear();
         if self.fault_exception.is_some() {
             return;
         }
@@ -208,17 +209,18 @@ impl ApplicationEngine {
     /// Clears all storage items belonging to `contract_id`.
     pub fn clear_contract_storage_by_id(&mut self, contract_id: i32) -> Result<()> {
         let search_prefix = StorageKey::new(contract_id, Vec::new());
-        let keys: Vec<_> = self
-            .snapshot_cache
-            .find(Some(&search_prefix), SeekDirection::Forward)
-            .map(|(key, _)| key)
-            .collect();
         // Wiping a contract range both scans it and writes every entry inside,
         // so record the range as well as the keys that existed right now.
         self.record_rw_prefix_read(contract_id, &[]);
-        for key in keys {
+        let snapshot = Arc::clone(&self.snapshot_cache);
+        let mut had_keys = false;
+        for (key, _) in snapshot.find(Some(&search_prefix), SeekDirection::Forward) {
+            had_keys = true;
             self.record_rw_storage_write_key(&key);
-            self.snapshot_cache.delete(&key);
+            snapshot.delete(&key);
+        }
+        if had_keys {
+            self.invalidate_shared_cache_for_native_write(contract_id);
         }
         Ok(())
     }
@@ -323,10 +325,12 @@ impl ApplicationEngine {
         self.storage_price as usize
     }
     /// Returns remaining gas in datoshi (matches C# `GasLeft`).
-    pub(crate) fn gas_left(&self) -> i64 {
+    pub fn gas_left(&self) -> i64 {
+        if self.fee_consumed >= self.fee_amount {
+            return 0;
+        }
         let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-        (self.fee_amount.saturating_sub(self.fee_consumed) / scale)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        ((self.fee_amount - self.fee_consumed) / scale).min(i128::from(i64::MAX)) as i64
     }
     pub(crate) fn nonce_bytes(&self) -> &[u8; 16] {
         &self.nonce_data

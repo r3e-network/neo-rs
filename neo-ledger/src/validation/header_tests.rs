@@ -493,4 +493,22 @@ fn header_multisig_witness_fast_path_checks_signature_hash_and_gas_budget() {
         &bad_witness,
         HEADER_VERIFY_GAS,
     ));
+
+    // Native contract target must reject a non-empty verification script even if
+    // the script hash happens to match.
+    let services = neo_native_contracts::composition::default_native_services();
+    let native_hash = services
+        .registry
+        .all_hashes()
+        .into_iter()
+        .next()
+        .expect("native hash");
+    assert!(!verify_header_witness_against_hash(
+        &header,
+        &settings,
+        store_cache.data_cache(),
+        &native_hash,
+        &header.witness,
+        HEADER_VERIFY_GAS,
+    ));
 }

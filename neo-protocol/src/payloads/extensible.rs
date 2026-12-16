@@ -128,10 +128,16 @@ impl Extensible {
         self.ensure_hash()
     }
 
+    /// Gets the hash of the payload without requiring mutable access or cloning `self.data`,
+    /// failing closed if unsigned serialization fails.
+    pub fn compute_hash(&self) -> IoResult<UInt256> {
+        cached_sha256(self._hash, || self.try_get_hash_data())
+    }
+
     /// Gets the hash of the payload, failing closed if unsigned serialization
     /// fails.
     pub fn try_hash(&mut self) -> IoResult<UInt256> {
-        let hash = cached_sha256(self._hash, || self.try_get_hash_data())?;
+        let hash = self.compute_hash()?;
         self._hash = Some(hash);
         Ok(hash)
     }
@@ -222,7 +228,7 @@ impl neo_primitives::Verifiable for Extensible {
     }
 
     fn hash(&self) -> PrimitiveResult<UInt256> {
-        codec_hash(self.clone().try_hash())
+        codec_hash(self.compute_hash())
     }
 
     fn hash_data(&self) -> Vec<u8> {
@@ -429,5 +435,19 @@ mod tests {
         noncanonical.extend_from_slice(&good_bytes[count_offset + 1..]);
         let mut reader = MemoryReader::new(&noncanonical);
         assert!(<Extensible as Serializable>::deserialize(&mut reader).is_err());
+    }
+
+    #[test]
+    fn phase2c_extensible_compute_hash_matches_try_hash() {
+        let mut payload = Extensible::new();
+        payload.category = "dBFT".to_string();
+        payload.valid_block_start = 1;
+        payload.valid_block_end = 5;
+        payload.sender = UInt160::from_bytes(&[0x22; 20]).expect("sender");
+        payload.data = vec![0x42; 128];
+        let direct = payload.compute_hash().expect("compute_hash");
+        let cached = payload.try_hash().expect("try_hash");
+        assert_eq!(direct, cached);
+        assert_eq!(neo_primitives::Verifiable::hash(&payload).unwrap(), cached);
     }
 }

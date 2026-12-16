@@ -33,7 +33,8 @@ pub(super) async fn worker_loop(
             () = shutdown.cancelled() => {
                 receiver.close();
                 while let Ok(item) = receiver.try_recv() {
-                    close_queued_item(&action_log, item);
+                    let action_log = Arc::clone(&action_log);
+                    let _ = tokio::task::spawn_blocking(move || close_queued_item(&action_log, item)).await;
                 }
                 break;
             }
@@ -73,7 +74,7 @@ fn close_queued_item(action_log: &DurableActionStore, item: WorkItem) {
 
 async fn execute_item(
     config: &ProbeControllerConfig,
-    action_log: &DurableActionStore,
+    action_log: &Arc<DurableActionStore>,
     launcher: &dyn ProcessLauncher,
     context_rechecker: &dyn ProbeContextRechecker,
     shutdown: &CancellationToken,
@@ -85,27 +86,26 @@ async fn execute_item(
         run_id: job.run_id.clone(),
         verdict: ProbeVerdict::Uncertain(reason),
     };
-    // Failing a run also records the uncertain trace in the durable action
-    // store so the log never keeps a dangling running operation.
-    let fail = |reason| {
-        mark_uncertain(action_log, &job.operation_id);
-        uncertain(reason)
-    };
 
     if !context_rechecker.is_current(job) {
         return uncertain(ProbeUncertainReason::ContextChanged);
     }
-    if begin_action(action_log, job).is_err() {
+    if begin_action_async(action_log, job).await.is_err() {
         return uncertain(ProbeUncertainReason::ActionStore);
     }
 
     let Ok(framed) = encode_frame(&item.request) else {
-        return fail(ProbeUncertainReason::Protocol);
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::Protocol);
     };
     if framed.len() > config.frame_limit_bytes.saturating_add(4) {
-        return fail(ProbeUncertainReason::Protocol);
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::Protocol);
     }
-    let suite_deadline = Instant::now() + config.suite_timeout;
+    let Some(suite_deadline) = Instant::now().checked_add(config.suite_timeout) else {
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::Protocol);
+    };
     let cancellation = RunCancellation {
         controller: shutdown.clone(),
         job: item.cancellation.clone(),
@@ -126,29 +126,36 @@ async fn execute_item(
         {
             Ok(output) => output,
             Err(error) => {
-                return fail(error.reason());
+                mark_uncertain_async(action_log, &job.operation_id).await;
+                return uncertain(error.reason());
             }
         };
         if oom_indicator(&output.stderr) {
-            return fail(ProbeUncertainReason::OutOfMemory);
+            mark_uncertain_async(action_log, &job.operation_id).await;
+            return uncertain(ProbeUncertainReason::OutOfMemory);
         }
         if !output.success {
-            return fail(ProbeUncertainReason::ProcessFailed);
+            mark_uncertain_async(action_log, &job.operation_id).await;
+            return uncertain(ProbeUncertainReason::ProcessFailed);
         }
         let Ok(outcome) = decode_frame::<ProbeOutcome>(&output.stdout) else {
-            return fail(ProbeUncertainReason::Protocol);
+            mark_uncertain_async(action_log, &job.operation_id).await;
+            return uncertain(ProbeUncertainReason::Protocol);
         };
         if outcome.status != ProbeOutcomeStatus::Succeeded {
-            return fail(ProbeUncertainReason::WorkerRejected);
+            mark_uncertain_async(action_log, &job.operation_id).await;
+            return uncertain(ProbeUncertainReason::WorkerRejected);
         }
         outcomes.push(outcome);
     }
 
     if outcomes[0] != outcomes[1] {
-        return fail(ProbeUncertainReason::ReplayMismatch);
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::ReplayMismatch);
     }
     let Ok(identity) = TrustedLocalDiagnosticsIdentity::from_job(job) else {
-        return fail(ProbeUncertainReason::BindingMismatch);
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::BindingMismatch);
     };
     let Ok(validated) = ProbeResultValidator.validate_double_replay(
         &identity,
@@ -157,9 +164,13 @@ async fn execute_item(
         outcomes.remove(0),
         unix_time_ms(),
     ) else {
-        return fail(ProbeUncertainReason::BindingMismatch);
+        mark_uncertain_async(action_log, &job.operation_id).await;
+        return uncertain(ProbeUncertainReason::BindingMismatch);
     };
-    if complete_action(action_log, &job.operation_id).is_err() {
+    if complete_action_async(action_log, &job.operation_id)
+        .await
+        .is_err()
+    {
         return uncertain(ProbeUncertainReason::ActionStore);
     }
     ProbeControllerResult {
@@ -167,6 +178,34 @@ async fn execute_item(
         run_id: job.run_id.clone(),
         verdict: ProbeVerdict::Completed(validated),
     }
+}
+
+async fn begin_action_async(
+    action_log: &Arc<DurableActionStore>,
+    job: &ProbeJob,
+) -> Result<(), ()> {
+    let store = Arc::clone(action_log);
+    let job = job.clone();
+    tokio::task::spawn_blocking(move || begin_action(&store, &job))
+        .await
+        .map_err(|_| ())?
+}
+
+async fn complete_action_async(
+    action_log: &Arc<DurableActionStore>,
+    operation_id: &OperationId,
+) -> Result<(), ()> {
+    let store = Arc::clone(action_log);
+    let operation_id = operation_id.clone();
+    tokio::task::spawn_blocking(move || complete_action(&store, &operation_id))
+        .await
+        .map_err(|_| ())?
+}
+
+async fn mark_uncertain_async(action_log: &Arc<DurableActionStore>, operation_id: &OperationId) {
+    let store = Arc::clone(action_log);
+    let operation_id = operation_id.clone();
+    let _ = tokio::task::spawn_blocking(move || mark_uncertain(&store, &operation_id)).await;
 }
 fn begin_action(action_log: &DurableActionStore, job: &ProbeJob) -> Result<(), ()> {
     let binding_hash = job.binding_hash().map_err(|_| ())?;

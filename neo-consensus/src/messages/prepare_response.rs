@@ -53,12 +53,14 @@ impl PrepareResponseMessage {
         view_number: u8,
         validator_index: u8,
     ) -> ConsensusResult<Self> {
-        if data.len() != 32 {
+        // C# `PrepareResponse.Deserialize` reads a 32-byte UInt256 and ignores any
+        // trailing bytes; only shorter data fails to decode.
+        if data.len() < 32 {
             return Err(crate::ConsensusError::invalid_proposal(
                 "PrepareResponse invalid hash length",
             ));
         }
-        let preparation_hash = UInt256::from_bytes(data).map_err(|_| {
+        let preparation_hash = UInt256::from_bytes(&data[..32]).map_err(|_| {
             crate::ConsensusError::invalid_proposal("PrepareResponse invalid hash bytes")
         })?;
         Ok(Self {

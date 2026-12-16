@@ -59,6 +59,13 @@ impl EvaluationStack {
         std::mem::take(&mut self.stack)
     }
 
+    /// Provides raw mutable access to the underlying item vector for the VM burst loop,
+    /// which accounts reference-counter deltas cleanly before exiting.
+    #[inline(always)]
+    pub(crate) fn items_mut(&mut self) -> &mut Vec<StackItem> {
+        &mut self.stack
+    }
+
     /// Returns the allocated element capacity of the backing buffer.
     #[inline]
     #[must_use]
@@ -122,6 +129,7 @@ impl EvaluationStack {
     /// accounted for it.
     #[inline(always)]
     pub fn push_item_counted(&mut self, item: StackItem, count: i64) {
+        self.reference_counter.track_compound(&item);
         self.stack.push(item);
         self.reference_counter.inc(count);
     }
@@ -281,6 +289,16 @@ impl EvaluationStack {
     /// Mutable iterator over the stack items from bottom to top.
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, StackItem> {
         self.stack.iter_mut()
+    }
+
+    /// Moves every item out of the stack in bottom-to-top order, releasing each
+    /// item's stack reference from this stack's reference counter.
+    #[must_use]
+    pub fn take_items(&mut self) -> Vec<StackItem> {
+        for item in &self.stack {
+            self.reference_counter.remove_stack_reference(item);
+        }
+        std::mem::take(&mut self.stack)
     }
 
     /// Returns a cloned vector of the stack contents in bottom-to-top order.

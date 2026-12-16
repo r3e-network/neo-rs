@@ -8,7 +8,7 @@ impl ApplicationEngine {
     /// contracts alike, so it is also where read-write set instrumentation
     /// records the observed key.
     pub fn get_storage_item(&self, context: &StorageContext, key: &[u8]) -> Option<Vec<u8>> {
-        self.get_storage_item_owned(context, key.to_vec())
+        self.get_storage_item_with_key(context, &StorageKey::from_slice(context.id, key))
     }
     /// Owned-key variant of [`get_storage_item`](Self::get_storage_item) that moves `key`
     /// directly into the lookup [`StorageKey`] without copying.
@@ -17,33 +17,21 @@ impl ApplicationEngine {
         context: &StorageContext,
         key: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        let storage_key = StorageKey::new(context.id, key);
-        let item = self.snapshot_cache.get_tracked(&storage_key);
+        self.get_storage_item_with_key(context, &StorageKey::new(context.id, key))
+    }
+
+    #[inline]
+    fn get_storage_item_with_key(
+        &self,
+        context: &StorageContext,
+        storage_key: &StorageKey,
+    ) -> Option<Vec<u8>> {
+        let item = self.snapshot_cache.get_tracked(storage_key);
         self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
         item.map(StorageItem::into_bytes)
     }
     pub(super) fn validate_find_options(&self, options: FindOptions) -> Result<(), String> {
-        if options.bits() & !FindOptions::All.bits() != 0 {
-            return Err(format!("Invalid FindOptions value: {options:?}"));
-        }
-        let keys_only = options.contains(FindOptions::KeysOnly);
-        let values_only = options.contains(FindOptions::ValuesOnly);
-        let deserialize = options.contains(FindOptions::DeserializeValues);
-        let pick_field0 = options.contains(FindOptions::PickField0);
-        let pick_field1 = options.contains(FindOptions::PickField1);
-        if keys_only && (values_only || deserialize || pick_field0 || pick_field1) {
-            return Err("KeysOnly cannot be used with ValuesOnly, DeserializeValues, PickField0, or PickField1".to_string());
-        }
-        if values_only && (keys_only || options.contains(FindOptions::RemovePrefix)) {
-            return Err("ValuesOnly cannot be used with KeysOnly or RemovePrefix".to_string());
-        }
-        if pick_field0 && pick_field1 {
-            return Err("PickField0 and PickField1 cannot be used together".to_string());
-        }
-        if (pick_field0 || pick_field1) && !deserialize {
-            return Err("PickField0 or PickField1 requires DeserializeValues".to_string());
-        }
-        Ok(())
+        options.validate()
     }
     /// Puts a value, charging dynamic storage fees for the added bytes
     /// (matching the C# `ApplicationEngine` storage accounting).
@@ -53,7 +41,11 @@ impl ApplicationEngine {
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        self.put_storage_item_owned(context, key.to_vec(), value.to_vec())
+        self.put_storage_item_with_key(
+            context,
+            StorageKey::from_slice(context.id, key),
+            value.to_vec(),
+        )
     }
     /// Owned-buffer variant of [`put_storage_item`](Self::put_storage_item) that moves
     /// `key` and `value` directly into storage without re-cloning.
@@ -63,8 +55,102 @@ impl ApplicationEngine {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<()> {
-        let key_len = key.len();
-        let storage_key = StorageKey::new(context.id, key);
+        self.put_storage_item_with_key(context, StorageKey::new(context.id, key), value)
+    }
+
+    /// Native-only write variant when the caller already knows whether `storage_key`
+    /// currently exists in the snapshot, avoiding a redundant `get_value_len_unobserved`
+    /// lookup while preserving exact `Added` vs `Changed` track state and RW-set recording.
+    pub fn put_native_storage_item_with_hint(
+        &mut self,
+        context: &StorageContext,
+        storage_key: StorageKey,
+        value: Vec<u8>,
+        existed: bool,
+    ) -> Result<()> {
+        debug_assert!(
+            context.id < 0,
+            "put_native_storage_item_with_hint is only valid for native contracts"
+        );
+        if context.id >= 0 {
+            return self.put_storage_item_with_key(context, storage_key, value);
+        }
+        self.record_rw_storage_write(context.id, storage_key.key());
+        let item = StorageItem::from_bytes(value);
+        if existed {
+            self.snapshot_cache.update(storage_key, item);
+        } else {
+            self.snapshot_cache.add(storage_key, item);
+        }
+        self.invalidate_shared_cache_for_native_write(context.id);
+        Ok(())
+    }
+
+    /// Batched native-only variant of [`put_native_storage_item_with_hint`](Self::put_native_storage_item_with_hint)
+    /// that stages every write under one snapshot write lock while preserving
+    /// per-key `Added`/`Changed` track state and RW-set write recording.
+    pub fn put_native_storage_items_batch_with_hints(
+        &mut self,
+        context: &StorageContext,
+        entries: Vec<(StorageKey, Vec<u8>, bool)>,
+    ) -> Result<()> {
+        debug_assert!(
+            context.id < 0,
+            "put_native_storage_items_batch_with_hints is only valid for native contracts"
+        );
+        if context.id >= 0 {
+            for (storage_key, value, _) in entries {
+                self.put_storage_item_with_key(context, storage_key, value)?;
+            }
+            return Ok(());
+        }
+        let mut staged = Vec::with_capacity(entries.len());
+        for (storage_key, value, existed) in entries {
+            self.record_rw_storage_write(context.id, storage_key.key());
+            staged.push((storage_key, StorageItem::from_bytes(value), existed));
+        }
+        self.snapshot_cache
+            .try_stage_batch_with_hints(staged)
+            .map_err(|error| Error::invalid_operation(error.to_string()))?;
+        self.invalidate_shared_cache_for_native_write(context.id);
+        Ok(())
+    }
+
+    /// Stack-array variant of [`put_native_storage_items_batch_with_hints`](Self::put_native_storage_items_batch_with_hints)
+    /// that avoids allocating the caller entry vector for fixed-size native write
+    /// batches (e.g. the two account/supply writes of a GAS transfer or mint).
+    pub fn put_native_storage_items_batch_with_hints_array<const N: usize>(
+        &mut self,
+        context: &StorageContext,
+        entries: [(StorageKey, Vec<u8>, bool); N],
+    ) -> Result<()> {
+        debug_assert!(
+            context.id < 0,
+            "put_native_storage_items_batch_with_hints_array is only valid for native contracts"
+        );
+        if context.id >= 0 {
+            for (storage_key, value, _) in entries {
+                self.put_storage_item_with_key(context, storage_key, value)?;
+            }
+            return Ok(());
+        }
+        for (storage_key, _, _) in &entries {
+            self.record_rw_storage_write(context.id, storage_key.key());
+        }
+        self.snapshot_cache
+            .try_stage_array_with_hints(entries)
+            .map_err(|error| Error::invalid_operation(error.to_string()))?;
+        self.invalidate_shared_cache_for_native_write(context.id);
+        Ok(())
+    }
+
+    fn put_storage_item_with_key(
+        &mut self,
+        context: &StorageContext,
+        storage_key: StorageKey,
+        value: Vec<u8>,
+    ) -> Result<()> {
+        let key_len = storage_key.key().len();
         let existing_len = self.snapshot_cache.get_value_len_unobserved(&storage_key);
         let value_len = value.len();
         let new_data_size = if let Some(old_len) = existing_len {
@@ -97,8 +183,6 @@ impl ApplicationEngine {
                 return Err(err);
             }
         }
-        let rw_key_len = storage_key.key().len();
-        debug_assert_eq!(rw_key_len, key_len);
         self.record_rw_storage_write(context.id, storage_key.key());
         let item = StorageItem::from_bytes(value);
         if existing_len.is_some() {
@@ -106,11 +190,12 @@ impl ApplicationEngine {
         } else {
             self.snapshot_cache.add(storage_key, item);
         }
+        self.invalidate_shared_cache_for_native_write(context.id);
         Ok(())
     }
     /// Deletes the storage entry for the given key from the context's storage.
     pub fn delete_storage_item(&mut self, context: &StorageContext, key: &[u8]) -> Result<()> {
-        self.delete_storage_item_owned(context, key.to_vec())
+        self.delete_storage_item_with_key(context, StorageKey::from_slice(context.id, key))
     }
     /// Owned-key variant of [`delete_storage_item`](Self::delete_storage_item) that moves
     /// `key` directly into [`StorageKey`] without copying.
@@ -119,9 +204,18 @@ impl ApplicationEngine {
         context: &StorageContext,
         key: Vec<u8>,
     ) -> Result<()> {
-        let storage_key = StorageKey::new(context.id, key);
+        self.delete_storage_item_with_key(context, StorageKey::new(context.id, key))
+    }
+
+    #[inline]
+    fn delete_storage_item_with_key(
+        &mut self,
+        context: &StorageContext,
+        storage_key: StorageKey,
+    ) -> Result<()> {
         self.record_rw_storage_write(context.id, storage_key.key());
         self.snapshot_cache.delete(&storage_key);
+        self.invalidate_shared_cache_for_native_write(context.id);
         Ok(())
     }
     /// Pushes a verifiable script container onto the VM stack as an interop
@@ -243,18 +337,27 @@ impl ApplicationEngine {
     {
         // Ensure the VM has a valid host pointer in case the engine has moved since creation.
         self.attach_host();
-        {
+        let (call_flags, script_hash, calling_script_hash, context_snapshot, new_context) = {
+            let parent_snapshot = Arc::clone(&self.snapshot_cache);
             let engine = self.vm_engine.engine_mut();
             let context =
                 engine.create_context_with_shared_script(script, rvcount, initial_position);
             let state_arc = context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            let (call_flags, script_hash) = {
+            let (call_flags, script_hash, calling_script_hash, context_snapshot) = {
                 let mut state = state_arc.lock();
-                // Match Neo C#: each loaded context receives an isolated clone of
-                // the current snapshot cache and commits into its parent on unload.
-                state.snapshot_cache = Some(Arc::new(self.snapshot_cache.clone_cache_from_arc()));
                 configure(&mut state);
+                let owns_overlay = state.call_flags.contains(CallFlags::WRITE_STATES)
+                    || Arc::ptr_eq(&parent_snapshot, &self.original_snapshot_cache);
+                state.owns_snapshot_overlay = owns_overlay;
+                // Read-only calls cannot mutate storage, so they share the caller's
+                // snapshot directly instead of allocating a transient overlay cache.
+                let snapshot_cache = if owns_overlay {
+                    Arc::new(parent_snapshot.clone_cache_from_arc())
+                } else {
+                    parent_snapshot
+                };
+                state.snapshot_cache = Some(Arc::clone(&snapshot_cache));
                 let hash = if let Some(existing) = state.script_hash {
                     existing
                 } else {
@@ -266,22 +369,46 @@ impl ApplicationEngine {
                     state.script_hash = Some(script_hash);
                     script_hash
                 };
-                (state.call_flags, hash)
+                let calling_hash = state
+                    .native_calling_script_hash
+                    .or(state.calling_script_hash)
+                    .or_else(|| {
+                        state.calling_context.as_ref().and_then(|ctx| {
+                            let ctx_state = ctx.get_state_with_factory::<ExecutionContextState, _>(
+                                ExecutionContextState::new,
+                            );
+                            let ctx_state = ctx_state.lock();
+                            ctx_state
+                                .script_hash
+                                .or_else(|| UInt160::from_bytes(&ctx.script_hash()).ok())
+                        })
+                    });
+                (state.call_flags, hash, calling_hash, snapshot_cache)
             };
             engine
                 .load_context(context)
                 .map_err(|e| Error::invalid_operation(e.to_string()))?;
-            engine.set_call_flags(call_flags);
-            // Match C# ApplicationEngine.LoadContext: `invocationCounter.TryAdd(state.ScriptHash, 1)`.
-            self.invocation_counter.entry(script_hash).or_insert(1);
+            let new_context = engine
+                .current_context()
+                .cloned()
+                .ok_or_else(|| Error::invalid_operation("Failed to load execution context"))?;
+            (
+                call_flags,
+                script_hash,
+                calling_script_hash,
+                context_snapshot,
+                new_context,
+            )
+        };
+        // Match C# ApplicationEngine.LoadContext: `invocationCounter.TryAdd(state.ScriptHash, 1)`.
+        self.invocation_counter.entry(script_hash).or_insert(1);
+        self.current_script_hash = Some(script_hash);
+        if self.entry_script_hash.is_none() {
+            self.entry_script_hash = Some(script_hash);
         }
-        let new_context = self
-            .vm_engine
-            .engine()
-            .current_context()
-            .cloned()
-            .ok_or_else(|| Error::invalid_operation("Failed to load execution context"))?;
-        self.refresh_context_tracking()?;
+        self.call_flags = call_flags;
+        self.calling_script_hash = calling_script_hash;
+        self.snapshot_cache = context_snapshot;
         Ok(new_context)
     }
 }

@@ -158,10 +158,18 @@ impl MemoryPool {
     /// 30-second ceiling. Active labels cannot be renewed or replaced.
     pub fn quarantine_transaction(
         &mut self,
-        mut metadata: QuarantineMetadata,
+        metadata: QuarantineMetadata,
         now_unix_ms: u64,
     ) -> Result<(), QuarantineError> {
         self.purge_expired_quarantine(now_unix_ms);
+        self.quarantine_transaction_unpurged(metadata, now_unix_ms)
+    }
+
+    fn quarantine_transaction_unpurged(
+        &mut self,
+        mut metadata: QuarantineMetadata,
+        now_unix_ms: u64,
+    ) -> Result<(), QuarantineError> {
         if !self.quarantine_config.automatic_enabled {
             return Err(QuarantineError::Disabled);
         }
@@ -238,6 +246,7 @@ impl MemoryPool {
         ttl_ms: u64,
         now_unix_ms: u64,
     ) -> Vec<UInt256> {
+        self.purge_expired_quarantine(now_unix_ms);
         let candidates = self
             .verified
             .by_priority_descending()
@@ -257,7 +266,7 @@ impl MemoryPool {
                 episode: 0,
                 cumulative_active_ms: 0,
             };
-            match self.quarantine_transaction(metadata, now_unix_ms) {
+            match self.quarantine_transaction_unpurged(metadata, now_unix_ms) {
                 Ok(()) => quarantined.push(hash),
                 Err(QuarantineError::AlreadyActive | QuarantineError::LifetimeExhausted) => {}
                 Err(_) => break,

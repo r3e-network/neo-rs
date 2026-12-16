@@ -164,7 +164,13 @@ fn calculate_network_fee_impl(
 
             let invocation_script = invocation_script.unwrap_or_default();
             let has_invocation_script = !invocation_script.is_empty();
-            size += (get_var_size_bytes(&[]) + get_var_size_bytes(&invocation_script)) as i64;
+            let added_size = i64::try_from(
+                get_var_size_bytes(&[]).saturating_add(get_var_size_bytes(&invocation_script)),
+            )
+            .map_err(|_| "Transaction size overflowed i64".to_string())?;
+            size = size
+                .checked_add(added_size)
+                .ok_or_else(|| "Transaction size overflowed i64".to_string())?;
 
             let snapshot_clone = Arc::new(snapshot.clone_cache());
             let mut engine = ApplicationEngine::new(

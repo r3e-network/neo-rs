@@ -201,9 +201,13 @@ fn run(args: &Args) -> Result<Report> {
         )
     })?;
 
-    let effective_start = resume_point
-        .as_ref()
-        .map_or(args.start_height, |point| point.height + 1);
+    let effective_start = match &resume_point {
+        None => args.start_height,
+        Some(point) => point
+            .height
+            .checked_add(1)
+            .context("resume height exceeds u32::MAX")?,
+    };
     let scan_started = Instant::now();
     let mut reference_progress = Reporter::new("reference", args.progress_every);
     let scan = reference::build(

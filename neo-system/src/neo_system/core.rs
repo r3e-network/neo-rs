@@ -150,7 +150,12 @@ pub struct NeoSystem {
     /// behaviour every existing deployment observes.
     parallel_execution: AtomicBool,
     pub(crate) execution_stats: Arc<super::ExecutionStats>,
-    native_method_cache: Arc<Mutex<neo_smart_contract::application_engine::NativeContractsCache>>,
+    pub(crate) native_method_cache:
+        Arc<Mutex<neo_smart_contract::application_engine::NativeContractsCache>>,
+    pub(crate) native_engine_pool:
+        Arc<Mutex<Vec<neo_smart_contract::application_engine::ApplicationEngine>>>,
+    pub(crate) empty_fast_cache: Mutex<Option<super::persistence::SingleEmptyFastCache>>,
+    pub(crate) simple_tx_fast_cache: Mutex<Option<super::persistence::SingleSimpleTxFastCache>>,
     pub(crate) self_ref: Mutex<Weak<NeoSystem>>,
     /// Set once a persistence call failed after process-local state may already
     /// have advanced ahead of durable storage. A poisoned instance is
@@ -431,7 +436,6 @@ impl NeoSystem {
     ) -> CoreResult<Arc<Self>> {
         #[cfg(test)]
         let _test_guard = TEST_SYSTEM_MUTEX.lock();
-
         let actor_system = ActorSystem::new("neo").map_err(to_core_error)?;
         let settings_arc = Arc::new(settings.clone());
         let genesis_payload = neo_ledger::create_genesis_block(&settings);
@@ -541,7 +545,6 @@ impl NeoSystem {
             local_node_state.clone(),
             settings_arc.clone(),
         )?;
-
         let context = Arc::new(NeoSystemContext {
             actor_system: actor_system.handle(),
             blockchain: blockchain.clone(),
@@ -622,6 +625,9 @@ impl NeoSystem {
             parallel_execution: AtomicBool::new(false),
             execution_stats: Arc::new(super::ExecutionStats::default()),
             native_method_cache: Arc::new(Mutex::new(Default::default())),
+            native_engine_pool: Arc::new(Mutex::new(Vec::with_capacity(32))),
+            empty_fast_cache: Mutex::new(None),
+            simple_tx_fast_cache: Mutex::new(None),
             self_ref: Mutex::new(Weak::new()),
             persistence_poisoned: AtomicBool::new(false),
         });
@@ -655,11 +661,17 @@ impl NeoSystem {
     /// the configured genesis is absent from it, and persisting it would replace
     /// the block every other block builds on.
     pub fn persist_genesis_if_absent(&self) -> CoreResult<()> {
-        let genesis_payload = neo_ledger::create_genesis_block(self.settings());
-        let genesis_hash = genesis_payload.hash();
+        let genesis_hash = self.genesis_block.hash();
         let store = self.store();
         let snapshot = store.snapshot();
-        let store_cache = StoreCache::new_from_snapshot(snapshot);
+        let store_cache = StoreCache::new_from_snapshot_with_config(
+            snapshot,
+            DataCacheConfig {
+                enable_read_cache: false,
+                enable_hot_key_cache: false,
+                ..DataCacheConfig::default()
+            },
+        );
         let ledger_contract = LedgerContract::new();
         if let Some(first) = ledger_contract
             .get_block_hash_by_index(&store_cache, 0)

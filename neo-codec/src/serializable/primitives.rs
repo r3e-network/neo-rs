@@ -18,13 +18,12 @@ impl Serializable for UInt160 {
     }
 
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_bytes(&self.to_bytes())
+        writer.write_bytes(&self.to_array())
     }
 
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
-        let bytes = reader.read_bytes(UINT160_SIZE)?;
-        Self::from_bytes(&bytes)
-            .map_err(|e| crate::IoError::invalid_data(format!("Invalid UInt160: {e}")))
+        let bytes = reader.read_array::<UINT160_SIZE>()?;
+        Ok(Self::from(bytes))
     }
 }
 
@@ -34,13 +33,12 @@ impl Serializable for UInt256 {
     }
 
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_bytes(&self.to_bytes())
+        writer.write_bytes(&self.to_array())
     }
 
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
-        let bytes = reader.read_bytes(UINT256_SIZE)?;
-        Self::from_bytes(&bytes)
-            .map_err(|e| crate::IoError::invalid_data(format!("Invalid UInt256: {e}")))
+        let bytes = reader.read_array::<UINT256_SIZE>()?;
+        Ok(Self::from(bytes))
     }
 }
 

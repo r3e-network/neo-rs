@@ -16,11 +16,14 @@ pub(crate) fn drop_top<T>(stack: &mut Vec<T>) -> Result<(), String> {
         .ok_or_else(|| "stack underflow: DROP".to_string())
 }
 
-pub(crate) fn dup<T: Clone>(stack: &mut Vec<T>) -> Result<(), String> {
-    let value = stack
+pub(crate) fn dup_with<T>(
+    stack: &mut Vec<T>,
+    clone_fn: impl FnOnce(&T) -> Result<T, String>,
+) -> Result<(), String> {
+    let top = stack
         .last()
-        .cloned()
         .ok_or_else(|| "stack underflow: DUP".to_string())?;
+    let value = clone_fn(top)?;
     stack.push(value);
     Ok(())
 }
@@ -53,34 +56,43 @@ pub(crate) fn xdrop<T>(stack: &mut Vec<T>, index: i64) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn over<T: Clone>(stack: &mut Vec<T>) -> Result<(), String> {
+pub(crate) fn over_with<T>(
+    stack: &mut Vec<T>,
+    clone_fn: impl FnOnce(&T) -> Result<T, String>,
+) -> Result<(), String> {
     let len = stack.len();
     if len < 2 {
         return Err("stack underflow: OVER requires at least 2 items".to_string());
     }
-    stack.push(stack[len - 2].clone());
+    let value = clone_fn(&stack[len - 2])?;
+    stack.push(value);
     Ok(())
 }
 
-pub(crate) fn pick<T: Clone>(stack: &mut Vec<T>, index: i64) -> Result<(), String> {
-    pick_n(stack, non_negative_index("PICK", index)?)
-}
-
-pub(crate) fn pick_n<T: Clone>(stack: &mut Vec<T>, index: usize) -> Result<(), String> {
+pub(crate) fn pick_with<T>(
+    stack: &mut Vec<T>,
+    index: i64,
+    clone_fn: impl FnOnce(&T) -> Result<T, String>,
+) -> Result<(), String> {
+    let index = non_negative_index("PICK", index)?;
     let len = stack.len();
     if index >= len {
         return Err(alloc::format!("PICK: index {index} out of range"));
     }
-    stack.push(stack[len - 1 - index].clone());
+    let value = clone_fn(&stack[len - 1 - index])?;
+    stack.push(value);
     Ok(())
 }
 
-pub(crate) fn tuck<T: Clone>(stack: &mut Vec<T>) -> Result<(), String> {
+pub(crate) fn tuck_with<T>(
+    stack: &mut Vec<T>,
+    clone_fn: impl FnOnce(&T) -> Result<T, String>,
+) -> Result<(), String> {
     let len = stack.len();
     if len < 2 {
         return Err("stack underflow: TUCK requires at least 2 items".to_string());
     }
-    let top = stack[len - 1].clone();
+    let top = clone_fn(&stack[len - 1])?;
     stack.insert(len - 2, top);
     Ok(())
 }

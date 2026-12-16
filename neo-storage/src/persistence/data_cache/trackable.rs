@@ -21,14 +21,33 @@ pub fn live_storage_item(item: StorageItem) -> LiveStorageItem {
     Arc::new(RwLock::new(item))
 }
 
-/// Fast SwissTable hasher mixing integer fields and `xxh3_64` byte slices without
-/// allocating a large streaming buffer on each lookup.
+/// Fast SwissTable hasher mixing integer fields and `xxh3_64_with_seed` byte slices
+/// using a per-process random seed so attacker-controlled keys cannot cause HashDoS.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FastStorageHashBuilder;
 
-#[derive(Default)]
+#[inline]
+fn process_storage_hash_seed() -> u64 {
+    use std::hash::BuildHasher as _;
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    })
+}
+
 pub(crate) struct FastStorageHasher {
     hash: u64,
+    seed: u64,
+}
+
+impl Default for FastStorageHasher {
+    #[inline]
+    fn default() -> Self {
+        let seed = process_storage_hash_seed();
+        Self { hash: seed, seed }
+    }
 }
 
 impl FastStorageHasher {
@@ -55,7 +74,7 @@ impl Hasher for FastStorageHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        self.mix(xxhash_rust::xxh3::xxh3_64(bytes));
+        self.mix(xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.seed));
     }
 
     #[inline]
@@ -112,6 +131,11 @@ impl BuildHasher for FastStorageHashBuilder {
 pub(crate) struct InnerState {
     pub(crate) dictionary: HashMap<StorageKey, Trackable, FastStorageHashBuilder>,
     pub(crate) live_cells: HashMap<StorageKey, LiveStorageItem, FastStorageHashBuilder>,
+    /// Pre-serialized raw `(key, value)` writes that bypass `StorageKey`/`StorageItem`
+    /// and `HashMap` indexing (used for immutable content-addressed MPT full-state nodes).
+    pub(crate) bulk_raw_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Bitmask of `STATE_ROOT_STORAGE_ID` (`i32::MIN`) prefix bytes present in `dictionary`.
+    pub(crate) state_root_dict_prefix_mask: u64,
 }
 
 impl InnerState {
@@ -119,6 +143,8 @@ impl InnerState {
         Self {
             dictionary: HashMap::with_hasher(FastStorageHashBuilder),
             live_cells: HashMap::with_hasher(FastStorageHashBuilder),
+            bulk_raw_writes: Vec::new(),
+            state_root_dict_prefix_mask: 0,
         }
     }
 }

@@ -129,6 +129,13 @@ impl Crypto {
     /// ```
     #[must_use]
     pub fn sha256(data: &[u8]) -> [u8; 32] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::sha256_ni::is_available() {
+                // SAFETY: `is_available` checks the required CPU features.
+                return unsafe { crate::sha256_ni::sha256(data) };
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let digest = ring::digest::digest(&ring::digest::SHA256, data);
@@ -407,14 +414,14 @@ pub fn ct_hash_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
 /// `true` if the slices have the same length and content, `false` otherwise.
 #[must_use]
 pub fn ct_hash_slice_eq(a: &[u8], b: &[u8]) -> bool {
-    let width = a.len().max(b.len()).saturating_add(8);
-    let mut left = vec![0u8; width];
-    let mut right = vec![0u8; width];
-    left[..a.len()].copy_from_slice(a);
-    right[..b.len()].copy_from_slice(b);
-    left[width - 8..].copy_from_slice(&(a.len() as u64).to_le_bytes());
-    right[width - 8..].copy_from_slice(&(b.len() as u64).to_le_bytes());
-    left.ct_eq(right.as_slice()).into()
+    fn digest_len_prefixed(slice: &[u8]) -> [u8; 32] {
+        let mut hasher = Blake2s256::new();
+        hasher.update((slice.len() as u64).to_le_bytes());
+        hasher.update(slice);
+        hasher.finalize().into()
+    }
+
+    digest_len_prefixed(a).ct_eq(&digest_len_prefixed(b)).into()
 }
 
 #[cfg(test)]
@@ -629,5 +636,13 @@ mod tests {
             hex::encode(Crypto::sha512(b"abc")),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
+    }
+
+    #[test]
+    fn ct_hash_slice_eq_compares_lengths_and_contents_in_constant_space() {
+        assert!(ct_hash_slice_eq(b"", b""));
+        assert!(ct_hash_slice_eq(b"secret", b"secret"));
+        assert!(!ct_hash_slice_eq(b"secret", b"secret\0"));
+        assert!(!ct_hash_slice_eq(b"secret1", b"secret2"));
     }
 }

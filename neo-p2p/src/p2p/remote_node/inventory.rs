@@ -352,14 +352,17 @@ impl RemoteNode {
             return Ok(());
         }
 
-        if !self.known_hashes.try_add(hash)
-            && !should_reprocess_known_block(block_idx, current_height)
-        {
-            // The payload was already forwarded by this session. Release only
-            // this peer's local task so it can keep requesting, without
-            // cancelling other sessions' active requests for this height.
-            self.notify_inventory_duplicate(hash, block.index(), ctx);
-            return Ok(());
+        if !self.known_hashes.try_add(hash) {
+            let contiguous_frontier = self.reprocess_frontier > current_height
+                && should_reprocess_known_block(block_idx, self.reprocess_frontier);
+            if !should_reprocess_known_block(block_idx, current_height) && !contiguous_frontier {
+                // The payload was already forwarded by this session. Release only
+                // this peer's local task so it can keep requesting, without
+                // cancelling other sessions' active requests for this height.
+                self.notify_inventory_duplicate(hash, block.index(), ctx);
+                return Ok(());
+            }
+            self.reprocess_frontier = block_idx;
         }
         self.pending_known_hashes.remove(&hash);
         self.update_last_block_index(block.index(), ctx);
@@ -425,6 +428,9 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_mempool(&mut self) -> neo_actors::ActorResult {
+        if !self.allow_peer_query() {
+            return Ok(());
+        }
         let hashes = self.system.mempool_transaction_hashes();
         if hashes.is_empty() {
             return Ok(());
@@ -443,7 +449,7 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_get_data(&mut self, payload: &InvPayload) -> neo_actors::ActorResult {
-        if payload.is_empty() {
+        if payload.is_empty() || !self.allow_peer_query() {
             return Ok(());
         }
 
@@ -531,8 +537,11 @@ impl RemoteNode {
         &mut self,
         payload: GetBlocksPayload,
     ) -> neo_actors::ActorResult {
+        if !self.allow_peer_query() {
+            return Ok(());
+        }
         // Validate that the start hash exists in the ledger (matches C# behavior)
-        if self.system.try_get_block(&payload.hash_start).is_none() {
+        if !self.system.contains_block(&payload.hash_start) {
             return Ok(());
         }
 
@@ -556,6 +565,9 @@ impl RemoteNode {
         &mut self,
         payload: GetBlockByIndexPayload,
     ) -> neo_actors::ActorResult {
+        if !self.allow_peer_query() {
+            return Ok(());
+        }
         let count = Self::normalize_request(payload.count, MAX_HASHES_COUNT);
         if count == 0 {
             return Ok(());

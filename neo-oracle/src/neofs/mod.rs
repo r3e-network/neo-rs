@@ -69,14 +69,19 @@ impl Default for OracleNeoFsProtocol {
 }
 
 impl OracleNeoFsProtocol {
-    /// Builds a NeoFS client with the standard oracle user agent.
-    pub fn new() -> Self {
+    /// Fallibly builds a NeoFS client with the standard oracle user agent.
+    pub fn try_new() -> Result<Self, String> {
         let version = env!("CARGO_PKG_VERSION");
         let client = reqwest::Client::builder()
             .user_agent(format!("NeoOracleService/{version}"))
             .build()
-            .expect("failed to build neofs http client");
-        Self { client }
+            .map_err(|err| format!("failed to build neofs http client: {err}"))?;
+        Ok(Self { client })
+    }
+
+    /// Builds a NeoFS client with the standard oracle user agent.
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to build neofs http client")
     }
 
     /// Resolves a `neofs://` oracle request against the configured endpoint.

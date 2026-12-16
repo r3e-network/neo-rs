@@ -83,8 +83,7 @@ async fn main() -> Result<()> {
     }
     let input_path = PathBuf::from(&args[1]);
     let output_path = PathBuf::from(&args[2]);
-    let blocks_json = fs::read_to_string(&input_path)
-        .with_context(|| format!("failed to read {}", input_path.display()))?;
+    let blocks_json = read_bounded_blocks_json(&input_path)?;
     let blocks_file: BlocksFile = serde_json::from_str(&blocks_json)
         .with_context(|| format!("invalid block fixture {}", input_path.display()))?;
     let provider: Arc<dyn StoreProvider> = Arc::new(MemoryStoreProvider::new());
@@ -118,6 +117,34 @@ async fn main() -> Result<()> {
         output_path.display()
     );
     Ok(())
+}
+
+fn read_bounded_blocks_json(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    const MAX_BLOCKS_JSON_BYTES: u64 = 256 * 1024 * 1024;
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_BLOCKS_JSON_BYTES
+    {
+        bail!(
+            "blocks fixture {} exceeds maximum {} bytes",
+            path.display(),
+            MAX_BLOCKS_JSON_BYTES
+        );
+    }
+    let mut text = String::new();
+    file.take(MAX_BLOCKS_JSON_BYTES + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if text.len() as u64 > MAX_BLOCKS_JSON_BYTES {
+        bail!(
+            "blocks fixture {} exceeds maximum {} bytes",
+            path.display(),
+            MAX_BLOCKS_JSON_BYTES
+        );
+    }
+    Ok(text)
 }
 
 fn protocol_settings(network: &str) -> Result<ProtocolSettings> {

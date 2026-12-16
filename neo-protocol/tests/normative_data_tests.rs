@@ -316,9 +316,10 @@ fn transaction_hash_and_size_caches_keep_mutation_contract() {
     assert_ne!(tx.hash(), hash);
     let cached_size = tx.size();
     WitnessData::witnesses_mut(&mut tx)[0].set_invocation_script(vec![2; 200]);
-    assert_eq!(tx.size(), cached_size); // Do not strengthen historical trait mutation.
+    assert!(tx.size() > cached_size);
+    assert_eq!(tx.size(), tx.to_bytes().len());
     let clone = tx.clone();
-    assert_eq!(clone.size(), clone.to_bytes().len());
+    assert_eq!(clone.size(), tx.size());
     assert_ne!(clone.size(), cached_size);
 }
 #[test]

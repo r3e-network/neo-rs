@@ -228,6 +228,27 @@ impl ExecutionContext {
         self.shared_states.evaluation_stack_mut()
     }
 
+    /// Splits disjoint mutable fields (`ip`, `script`, locked `EvaluationStack`,
+    /// `local_variables`, `arguments`) in one borrow for the VM burst loop.
+    #[inline(always)]
+    pub(crate) fn split_fast_mut(
+        &mut self,
+    ) -> (
+        &mut usize,
+        &Script,
+        parking_lot::MutexGuard<'_, EvaluationStack>,
+        &mut Option<Slot>,
+        &mut Option<Slot>,
+    ) {
+        (
+            &mut self.instruction_pointer,
+            self.shared_states.script(),
+            self.shared_states.evaluation_stack_mut(),
+            &mut self.local_variables,
+            &mut self.arguments,
+        )
+    }
+
     /// Returns true when static fields are initialized for this context.
     #[must_use]
     pub fn has_static_fields(&self) -> bool {

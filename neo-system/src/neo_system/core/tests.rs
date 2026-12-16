@@ -614,3 +614,644 @@ async fn headers_from_index_checks_current_index_then_header_cache_and_trimmed_s
     let indices: Vec<u32> = headers.iter().map(PayloadHeader::index).collect();
     assert_eq!(indices, vec![0, 1, 2, 3]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_matches_single_block_state_and_mpt_roots() {
+    assert_mixed_batch_matches_single(8).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_16_mixed_blocks_with_pooled_engine_matches_single() {
+    assert_mixed_batch_matches_single(16).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_64_mixed_blocks_matches_single_block_state_and_mpt_roots() {
+    let tx_heights = [5u32, 22, 43];
+    assert_mixed_batch_parity(64, false, true, &tx_heights).await;
+    assert_mixed_batch_parity(64, true, true, &tx_heights).await;
+    assert_mixed_batch_parity(64, true, false, &tx_heights).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_64_empty_blocks_with_state_service_matches_single_and_current_block() {
+    assert_mixed_batch_parity(64, true, true, &[]).await;
+    assert_mixed_batch_parity(64, true, false, &[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_committee_refresh_with_active_voters_matches_single() {
+    use neo_native_contracts::{NativeContract, NeoToken};
+    use neo_protocol::execution::Block as ExecutionBlock;
+    use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Witness};
+    use neo_storage::persistence::{SeekDirection, StoreTransaction};
+    use neo_storage::{StorageItem, StorageKey};
+    use neo_vm::{BinarySerializer, ExecutionEngineLimits, StackValue};
+
+    let settings = ProtocolSettings::testnet();
+    let state_settings = crate::state_service::StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+    };
+    let single_system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        None,
+        None,
+        Some(state_settings.clone()),
+    )
+    .expect("single system");
+    let batch_system =
+        NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_settings))
+            .expect("batch system");
+
+    let candidate_pk = settings.standby_committee[0].clone();
+    let votes_le = 30_000_000i32.to_le_bytes().to_vec();
+    let candidate_bytes = BinarySerializer::serialize_stack_value(
+        &StackValue::Struct(vec![
+            StackValue::Boolean(true),
+            StackValue::BigInteger(votes_le.clone()),
+        ]),
+        &ExecutionEngineLimits::default(),
+    )
+    .expect("serialize candidate state");
+    let voters_key = StorageKey::create(NeoToken::new().id(), 1);
+    let candidate_key =
+        StorageKey::create_with_bytes(NeoToken::new().id(), 33, candidate_pk.as_bytes());
+
+    for system in [&single_system, &batch_system] {
+        let mut tx = StoreTransaction::from_store(system.store(), false);
+        tx.cache_mut().update(
+            voters_key.clone(),
+            StorageItem::from_bytes(votes_le.clone()),
+        );
+        tx.cache_mut().update(
+            candidate_key.clone(),
+            StorageItem::from_bytes(candidate_bytes.clone()),
+        );
+        tx.commit().expect("seed candidate & voters");
+    }
+
+    let block_count = 48u32;
+    let mut prev_hash = single_system.genesis_block().hash();
+    let mut blocks = Vec::with_capacity(block_count as usize);
+    for height in 1..=block_count {
+        let mut header = PayloadHeader::new();
+        header.set_index(height);
+        header.set_prev_hash(prev_hash);
+        header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
+        header.witness = Witness::new();
+        let mut block = PayloadBlock {
+            header,
+            transactions: Vec::new(),
+        };
+        block.rebuild_merkle_root();
+        prev_hash = block.hash();
+        blocks.push(ExecutionBlock::from(&block));
+    }
+
+    for block in blocks.clone() {
+        single_system
+            .persist_block(block)
+            .expect("persist single block");
+    }
+    batch_system
+        .persist_block_batch(blocks)
+        .expect("persist batch blocks");
+
+    let single_entries: Vec<(Vec<u8>, Vec<u8>)> = single_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.to_value()))
+        .collect();
+    let batch_entries: Vec<(Vec<u8>, Vec<u8>)> = batch_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.to_value()))
+        .collect();
+    assert_eq!(batch_entries, single_entries);
+
+    let single_handlers = single_system
+        .state_commit_handlers()
+        .expect("single handlers");
+    let batch_handlers = batch_system
+        .state_commit_handlers()
+        .expect("batch handlers");
+    for height in 0..=block_count {
+        assert_eq!(
+            batch_handlers
+                .get_state_root(height)
+                .expect("batch root")
+                .root_hash,
+            single_handlers
+                .get_state_root(height)
+                .expect("single root")
+                .root_hash,
+            "MPT root mismatch at height {height}"
+        );
+    }
+}
+
+async fn assert_mixed_batch_matches_single(block_count: u32) {
+    let tx_heights: Vec<u32> = (1..=block_count).filter(|h| h % 2 == 0).collect();
+    assert_mixed_batch_parity(block_count, true, true, &tx_heights).await;
+}
+
+async fn assert_mixed_batch_parity(
+    block_count: u32,
+    with_state_service: bool,
+    enable_node_cache: bool,
+    tx_heights: &[u32],
+) {
+    use neo_native_contracts::{GasToken, NativeContract, NativeHelpers};
+    use neo_primitives::{CallFlags, WitnessScope};
+    use neo_protocol::execution::Block as ExecutionBlock;
+    use neo_protocol::payloads::{
+        Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, Witness,
+    };
+    use neo_storage::persistence::SeekDirection;
+    use neo_vm::{OpCode, ScriptBuilder};
+
+    let settings = ProtocolSettings::testnet();
+    let bft = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x55; 20]).unwrap();
+    let gas_hash = GasToken::new().hash();
+
+    let (single_system, batch_system) = if with_state_service {
+        let state_settings = crate::state_service::StateServiceSettings {
+            full_state: true,
+            path: String::new(),
+            network: settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+        };
+        let s = NeoSystem::new_with_state_service(
+            settings.clone(),
+            None,
+            None,
+            Some(state_settings.clone()),
+        )
+        .expect("single system");
+        let b = NeoSystem::new_with_state_service(settings, None, None, Some(state_settings))
+            .expect("batch system");
+        s.state_commit_handlers()
+            .expect("single handlers")
+            .set_node_cache_enabled(enable_node_cache);
+        b.state_commit_handlers()
+            .expect("batch handlers")
+            .set_node_cache_enabled(enable_node_cache);
+        (s, b)
+    } else {
+        (
+            NeoSystem::new(settings.clone(), None, None).expect("single system"),
+            NeoSystem::new(settings, None, None).expect("batch system"),
+        )
+    };
+
+    let mut prev_hash = single_system.genesis_block().hash();
+    let mut blocks = Vec::with_capacity(block_count as usize);
+    for height in 1..=block_count {
+        let mut txs = Vec::new();
+        if tx_heights.contains(&height) {
+            let mut builder = ScriptBuilder::new();
+            builder.emit_opcode(OpCode::PUSHNULL);
+            builder.emit_push_int(1_000_000);
+            builder.emit_push(&recipient.to_bytes());
+            builder.emit_push(&bft.to_bytes());
+            builder.emit_push_int(4);
+            builder.emit_opcode(OpCode::PACK);
+            builder.emit_push_int(CallFlags::ALL.bits() as i64);
+            builder.emit_push(b"transfer");
+            builder.emit_push(&gas_hash.to_bytes());
+            builder
+                .emit_syscall("System.Contract.Call")
+                .expect("syscall");
+            builder.emit_opcode(OpCode::ASSERT);
+
+            let mut tx = Transaction::new();
+            tx.set_nonce(height);
+            tx.set_system_fee(50_000_000);
+            tx.set_network_fee(0);
+            tx.set_valid_until_block(100);
+            tx.set_signers(vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)]);
+            tx.set_witnesses(vec![Witness::new()]);
+            tx.set_script(builder.to_array());
+            txs.push(tx);
+        }
+        let mut header = PayloadHeader::new();
+        header.set_index(height);
+        header.set_prev_hash(prev_hash);
+        header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
+        header.witness = Witness::new();
+        let mut block = PayloadBlock {
+            header,
+            transactions: txs,
+        };
+        block.rebuild_merkle_root();
+        prev_hash = block.hash();
+        blocks.push(ExecutionBlock::from(&block));
+    }
+
+    for block in blocks.clone() {
+        single_system
+            .persist_block(block)
+            .expect("persist single block");
+    }
+    let persisted = batch_system
+        .persist_block_batch(blocks)
+        .expect("persist batch blocks");
+    assert_eq!(persisted, block_count as usize);
+    assert_eq!(batch_system.current_block_index(), block_count);
+
+    let single_entries: Vec<(Vec<u8>, Vec<u8>)> = single_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.to_value()))
+        .collect();
+    let batch_entries: Vec<(Vec<u8>, Vec<u8>)> = batch_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.to_value()))
+        .collect();
+    assert_eq!(
+        batch_entries, single_entries,
+        "group-commit persist_block_batch must match single-block persistence byte-for-byte"
+    );
+
+    let single_ledger = single_system.context().ledger();
+    let batch_ledger = batch_system.context().ledger();
+    assert_eq!(
+        batch_ledger.current_height(),
+        single_ledger.current_height()
+    );
+    for height in 0..=block_count {
+        let single_hash = single_ledger.block_hash_at(height).expect("single hash");
+        assert_eq!(batch_ledger.block_hash_at(height), Some(single_hash));
+        assert_eq!(
+            batch_ledger.get_block(&single_hash).map(|b| b.index()),
+            single_ledger.get_block(&single_hash).map(|b| b.index()),
+        );
+    }
+    assert_eq!(
+        batch_ledger
+            .headers_from_index(0, (block_count + 1) as usize)
+            .len(),
+        single_ledger
+            .headers_from_index(0, (block_count + 1) as usize)
+            .len(),
+    );
+
+    if with_state_service {
+        let single_handlers = single_system
+            .state_commit_handlers()
+            .expect("single state commit handlers");
+        let batch_handlers = batch_system
+            .state_commit_handlers()
+            .expect("batch state commit handlers");
+        for height in 0..=block_count {
+            let single_root = single_handlers
+                .get_state_root(height)
+                .expect("single state root");
+            let batch_root = batch_handlers
+                .get_state_root(height)
+                .expect("batch state root");
+            assert_eq!(
+                batch_root.root_hash, single_root.root_hash,
+                "MPT state root mismatch at height {height}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
+    use neo_native_contracts::{GasToken, NativeContract, NativeHelpers, NeoToken};
+    use neo_primitives::{CallFlags, WitnessScope};
+    use neo_protocol::Hardfork;
+    use neo_protocol::execution::Block as ExecutionBlock;
+    use neo_protocol::payloads::{
+        Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, TransactionAttribute,
+        Witness,
+    };
+    use neo_smart_contract::application_engine::ExecutionMode;
+    use neo_storage::persistence::SeekDirection;
+    use neo_vm::{OpCode, ScriptBuilder, VmState};
+
+    fn gas_transfer_script(gas_hash: UInt160, from: UInt160, to: UInt160, amount: i64) -> Vec<u8> {
+        let mut builder = ScriptBuilder::new();
+        builder.emit_opcode(OpCode::PUSHNULL);
+        builder.emit_push_int(amount);
+        builder.emit_push(&to.to_bytes());
+        builder.emit_push(&from.to_bytes());
+        builder.emit_push_int(4);
+        builder.emit_opcode(OpCode::PACK);
+        builder.emit_push_int(CallFlags::ALL.bits() as i64);
+        builder.emit_push(b"transfer");
+        builder.emit_push(&gas_hash.to_bytes());
+        builder
+            .emit_syscall("System.Contract.Call")
+            .expect("syscall");
+        builder.emit_opcode(OpCode::ASSERT);
+        builder.to_array()
+    }
+
+    fn make_tx(
+        nonce: u32,
+        system_fee: i64,
+        network_fee: i64,
+        signers: Vec<Signer>,
+        script: Vec<u8>,
+        attributes: Vec<TransactionAttribute>,
+    ) -> Transaction {
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_system_fee(system_fee);
+        tx.set_network_fee(network_fee);
+        tx.set_valid_until_block(200);
+        tx.set_signers(signers);
+        tx.set_attributes(attributes);
+        tx.set_witnesses(vec![Witness::new(); tx.signers().len()]);
+        tx.set_script(script);
+        tx
+    }
+
+    async fn run_matrix(huyao_active: bool, with_state_service: bool) {
+        let mut settings = ProtocolSettings::testnet();
+        if huyao_active {
+            settings.hardforks.insert(Hardfork::HfFaun, 0);
+            settings.hardforks.insert(Hardfork::HfHuyao, 0);
+        }
+        let bft = NativeHelpers::get_bft_address(&settings.standby_validators());
+        let addr1 = UInt160::from_bytes(&[0x55; 20]).unwrap();
+        let addr2 = UInt160::from_bytes(&[0x66; 20]).unwrap();
+        let gas_hash = GasToken::new().hash();
+        let neo_hash = NeoToken::new().hash();
+
+        let make_system = |mode: ExecutionMode| {
+            let sys = if with_state_service {
+                let state_settings = crate::state_service::StateServiceSettings {
+                    full_state: true,
+                    path: String::new(),
+                    network: settings.network,
+                    auto_verify: false,
+                    max_find_result_items: 100,
+                    exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+                };
+                NeoSystem::new_with_state_service(
+                    settings.clone(),
+                    None,
+                    None,
+                    Some(state_settings),
+                )
+                .expect("state system")
+            } else {
+                NeoSystem::new(settings.clone(), None, None).expect("system")
+            };
+            sys.set_execution_mode(mode);
+            sys
+        };
+
+        let canonical = make_system(ExecutionMode::Canonical);
+        let auto_single = make_system(ExecutionMode::Auto);
+        let auto_batch = make_system(ExecutionMode::Auto);
+
+        let block_count = 44u32;
+        let mut prev_hash = canonical.genesis_block().hash();
+        let mut blocks = Vec::with_capacity(block_count as usize);
+
+        for height in 1..=block_count {
+            let mut txs = Vec::new();
+            let base_nonce = height * 100;
+            if height == 1 {
+                // Fund addr1 with exact amount for upcoming chained transfers + net_fee > 0
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    25_000_000,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, addr1, 500_000_000),
+                    vec![],
+                ));
+                // Trivial NOP+RET mixed into same block
+                txs.push(make_tx(
+                    base_nonce + 2,
+                    50_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::NONE)],
+                    vec![OpCode::NOP.byte(), OpCode::NOP.byte(), OpCode::RET.byte()],
+                    vec![],
+                ));
+            } else if height == 2 {
+                // Inter-block funded chained transfers: addr1 -> addr2 (300_000_000), plus
+                // same-sender intra-block chained transfers & zero-amount self/normal transfers.
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(addr1, WitnessScope::GLOBAL)],
+                    gas_transfer_script(gas_hash, addr1, addr2, 200_000_000),
+                    vec![],
+                ));
+                txs.push(make_tx(
+                    base_nonce + 2,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(addr1, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, addr1, addr2, 100_000_000),
+                    vec![],
+                ));
+                // Self-transfer (same from/to) & zero amount
+                txs.push(make_tx(
+                    base_nonce + 3,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, bft, 42_000),
+                    vec![],
+                ));
+                txs.push(make_tx(
+                    base_nonce + 4,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, addr2, 0),
+                    vec![],
+                ));
+            } else if height == 3 {
+                // Exact zero-balance drain for addr2 (has 300_000_000 from block 2):
+                // burns sys=150_000_000 + net=30_000_000 (180_000_000) in OnPersist, then
+                // transfers remaining 120_000_000 -> balance == 0 => key deleted!
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    30_000_000,
+                    vec![Signer::new(addr2, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, addr2, addr1, 120_000_000),
+                    vec![],
+                ));
+            } else if height == 25 {
+                // Fallback case A: insufficient balance (faults on canonical)
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, addr2, bft, 999_999_999_999),
+                    vec![],
+                ));
+            } else if height == 26 {
+                // Fallback case B: contract recipient (NeoToken native hash)
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    200_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, neo_hash, 1_000),
+                    vec![],
+                ));
+            } else if height == 27 {
+                // Fallback case C: transaction with non-empty attribute + trivial empty script
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, addr1, 1_000_000),
+                    vec![TransactionAttribute::HighPriority],
+                ));
+                txs.push(make_tx(
+                    base_nonce + 2,
+                    50_000_000,
+                    0,
+                    vec![Signer::new(bft, WitnessScope::NONE)],
+                    vec![],
+                    vec![],
+                ));
+            } else {
+                // Regular fast-path GasToken transfer across committee refreshes (21, 42)
+                txs.push(make_tx(
+                    base_nonce + 1,
+                    150_000_000,
+                    if height % 2 == 0 { 10_000_000 } else { 0 },
+                    vec![Signer::new(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    gas_transfer_script(gas_hash, bft, addr1, 1_000_000),
+                    vec![],
+                ));
+            }
+
+            let mut header = PayloadHeader::new();
+            header.set_index(height);
+            header.set_prev_hash(prev_hash);
+            header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
+            header.witness = Witness::new();
+            let mut block = PayloadBlock {
+                header,
+                transactions: txs,
+            };
+            block.rebuild_merkle_root();
+            prev_hash = block.hash();
+            blocks.push(ExecutionBlock::from(&block));
+        }
+
+        for block in blocks.clone() {
+            let c_receipts = canonical
+                .persist_block_with_receipts_and_execution_mode(
+                    block.clone(),
+                    ExecutionMode::Canonical,
+                )
+                .expect("canonical single");
+            let a_receipts = auto_single
+                .persist_block_with_receipts_and_execution_mode(block, ExecutionMode::Auto)
+                .expect("auto single");
+            assert_eq!(a_receipts.len(), c_receipts.len());
+            for (idx, (a, c)) in a_receipts.iter().zip(c_receipts.iter()).enumerate() {
+                assert_eq!(
+                    a.vm_state, c.vm_state,
+                    "receipt {idx} vm_state mismatch (huyao={huyao_active})"
+                );
+                assert_eq!(
+                    a.gas_consumed, c.gas_consumed,
+                    "receipt {idx} gas_consumed mismatch (huyao={huyao_active})"
+                );
+                assert_eq!(
+                    a.notifications.len(),
+                    c.notifications.len(),
+                    "receipt {idx} notification count mismatch"
+                );
+                for (na, nc) in a.notifications.iter().zip(c.notifications.iter()) {
+                    assert_eq!(na.script_hash, nc.script_hash);
+                    assert_eq!(na.event_name, nc.event_name);
+                    assert_eq!(na.state, nc.state);
+                }
+            }
+            assert!(a_receipts.iter().all(|r| r.vm_state != VmState::NONE));
+        }
+
+        let persisted = auto_batch
+            .persist_block_batch(blocks)
+            .expect("auto batch persist");
+        assert_eq!(persisted, block_count as usize);
+
+        assert!(
+            auto_single.execution_stats().direct_transfer_count() >= 38,
+            "single Auto must take direct fast path on eligible blocks"
+        );
+        assert!(
+            auto_batch.execution_stats().direct_transfer_count() >= 38,
+            "batch Auto must take direct fast path on eligible blocks"
+        );
+
+        let canonical_entries: Vec<(Vec<u8>, Vec<u8>)> = canonical
+            .store()
+            .find(None, SeekDirection::Forward)
+            .map(|(k, v)| (k.to_array(), v.to_value()))
+            .collect();
+        let auto_single_entries: Vec<(Vec<u8>, Vec<u8>)> = auto_single
+            .store()
+            .find(None, SeekDirection::Forward)
+            .map(|(k, v)| (k.to_array(), v.to_value()))
+            .collect();
+        let auto_batch_entries: Vec<(Vec<u8>, Vec<u8>)> = auto_batch
+            .store()
+            .find(None, SeekDirection::Forward)
+            .map(|(k, v)| (k.to_array(), v.to_value()))
+            .collect();
+
+        assert_eq!(
+            auto_single_entries, canonical_entries,
+            "auto_single KV entries must match canonical byte-for-byte (huyao={huyao_active}, ss={with_state_service})"
+        );
+        assert_eq!(
+            auto_batch_entries, canonical_entries,
+            "auto_batch KV entries must match canonical byte-for-byte (huyao={huyao_active}, ss={with_state_service})"
+        );
+
+        if with_state_service {
+            let c_ss = canonical.state_commit_handlers().unwrap();
+            let s_ss = auto_single.state_commit_handlers().unwrap();
+            let b_ss = auto_batch.state_commit_handlers().unwrap();
+            for h in 0..=block_count {
+                let c_root = c_ss.get_state_root(h).unwrap().root_hash;
+                assert_eq!(
+                    s_ss.get_state_root(h).unwrap().root_hash,
+                    c_root,
+                    "auto_single MPT StateRoot mismatch at {h}"
+                );
+                assert_eq!(
+                    b_ss.get_state_root(h).unwrap().root_hash,
+                    c_root,
+                    "auto_batch MPT StateRoot mismatch at {h}"
+                );
+            }
+        }
+    }
+
+    run_matrix(false, false).await;
+    run_matrix(false, true).await;
+    run_matrix(true, false).await;
+    run_matrix(true, true).await;
+}

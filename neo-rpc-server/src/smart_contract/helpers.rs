@@ -433,19 +433,29 @@ pub(super) struct DiagnosticStorageEntry {
     pub(super) value: String,
 }
 
-pub(super) fn snapshot_diagnostic_storage_changes(
+pub(super) fn snapshot_diagnostic_storage_changes_budgeted(
     engine: &ApplicationEngine,
-) -> Vec<DiagnosticStorageEntry> {
-    engine
-        .snapshot_cache()
-        .tracked_items()
-        .into_iter()
-        .map(|(key, trackable)| DiagnosticStorageEntry {
-            state: format!("{:?}", trackable.state),
-            key: Base64::encode(key.to_array()),
-            value: Base64::encode(&*trackable.item.value_bytes()),
-        })
-        .collect()
+    remaining_budget: &mut usize,
+) -> Result<Vec<DiagnosticStorageEntry>, RpcException> {
+    let tracked = engine.snapshot_cache().tracked_items();
+    let mut entries = Vec::with_capacity(tracked.len().min(1024));
+    for (key, trackable) in tracked {
+        let state = format!("{:?}", trackable.state);
+        let key_encoded = Base64::encode(key.to_array());
+        let val_encoded = Base64::encode(&*trackable.item.value_bytes());
+        let cost = state
+            .len()
+            .saturating_add(key_encoded.len())
+            .saturating_add(val_encoded.len())
+            .saturating_add(40);
+        charge_budget_bytes(cost, remaining_budget)?;
+        entries.push(DiagnosticStorageEntry {
+            state,
+            key: key_encoded,
+            value: val_encoded,
+        });
+    }
+    Ok(entries)
 }
 
 pub(super) fn diagnostic_storage_changes_to_json(entries: Vec<DiagnosticStorageEntry>) -> Value {
@@ -463,7 +473,7 @@ pub(super) fn diagnostic_storage_changes_to_json(entries: Vec<DiagnosticStorageE
     )
 }
 
-pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocation>) -> Value {
+pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocation>) -> Value {
     let Some(root) = root else {
         return Value::Null;
     };
@@ -472,6 +482,7 @@ pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
         Enter(DiagnosticInvocation),
         Finish {
             hash: UInt160,
+            has_calls: bool,
             truncated: bool,
             child_count: usize,
         },
@@ -486,6 +497,7 @@ pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
                 let child_count = node.children.len();
                 stack.push(WorkItem::Finish {
                     hash: node.hash,
+                    has_calls: node.has_calls,
                     truncated: node.truncated,
                     child_count,
                 });
@@ -495,6 +507,7 @@ pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
             }
             WorkItem::Finish {
                 hash,
+                has_calls,
                 truncated,
                 child_count,
             } => {
@@ -503,7 +516,7 @@ pub(super) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
                 if truncated {
                     obj.insert("truncated".to_string(), Value::Bool(true));
                 }
-                if child_count > 0 {
+                if has_calls || child_count > 0 {
                     let split_at = results.len().saturating_sub(child_count);
                     let children = results.split_off(split_at);
                     obj.insert("call".to_string(), Value::Array(children));

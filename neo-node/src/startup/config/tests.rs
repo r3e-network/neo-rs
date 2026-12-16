@@ -185,6 +185,25 @@ fn rocksdb_backend_constructs_real_persistent_provider() {
     // which is required on Windows to release the database files.
 }
 
+#[cfg(feature = "mdbx")]
+#[test]
+fn mdbx_and_hybrid_backends_construct_real_persistent_provider() {
+    for backend in ["mdbx", "hybrid", "tiered-mdbx"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = test_storage_config(dir.path().to_path_buf());
+        let store = {
+            let provider = select_store_provider(Some(backend), config)
+                .expect("mdbx backend must select with the mdbx feature")
+                .expect("mdbx backend must construct a concrete provider");
+            assert_eq!(provider.name(), "MdbxStore");
+            provider
+                .get_store(dir.path().to_str().expect("utf-8 temp path"))
+                .expect("mdbx store construction must succeed")
+        };
+        assert_store_roundtrip(store);
+    }
+}
+
 #[cfg(feature = "full")]
 #[tokio::test(flavor = "multi_thread")]
 async fn rocksdb_system_persists_and_rehydrates_genesis_across_restart() {
@@ -398,4 +417,151 @@ fn select_store_provider_accepts_case_insensitive_backend_names() {
         select_store_provider(Some("MEMORY"), test_storage_config(PathBuf::from("./m")))
             .expect("uppercase MEMORY backend should be accepted");
     assert!(memory_upper.is_none());
+}
+
+#[cfg(feature = "full")]
+#[tokio::test(flavor = "multi_thread")]
+async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen() {
+    use neo_primitives::{UInt160, UInt256};
+    use neo_protocol::execution::Block as ExecutionBlock;
+    use neo_protocol::payloads::block::Block;
+    use neo_state_service::record_schema::{decode_state_root_record, state_root_record_key};
+    use neo_storage::persistence::{ReadOnlyStoreGeneric, StoreCache};
+    use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
+    use std::sync::Arc;
+
+    let settings = ProtocolSettings::testnet();
+    let state_settings = StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: UnhandledExceptionPolicy::StopPlugin,
+    };
+
+    let rocks_dir = tempfile::tempdir().expect("rocks dir");
+    let mdbx_dir = tempfile::tempdir().expect("mdbx dir");
+    let rocks_path = rocks_dir.path().to_str().expect("utf8").to_string();
+    let mdbx_path = mdbx_dir.path().to_str().expect("utf8").to_string();
+
+    let rocks_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
+        select_store_provider(
+            Some("rocksdb"),
+            test_storage_config(rocks_dir.path().to_path_buf()),
+        )
+        .expect("rocksdb select")
+        .expect("rocksdb provider"),
+    );
+    let mdbx_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
+        select_store_provider(
+            Some("mdbx"),
+            test_storage_config(mdbx_dir.path().to_path_buf()),
+        )
+        .expect("mdbx select")
+        .expect("mdbx provider"),
+    );
+
+    let rocks_sys = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(rocks_provider),
+        Some(rocks_path.clone()),
+        Some(state_settings.clone()),
+    )
+    .expect("rocksdb neo system");
+    let mdbx_sys = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(mdbx_provider),
+        Some(mdbx_path.clone()),
+        Some(state_settings.clone()),
+    )
+    .expect("mdbx neo system");
+
+    let mut prev_hash = rocks_sys.genesis_block().hash();
+    assert_eq!(prev_hash, mdbx_sys.genesis_block().hash());
+    let mut timestamp = 1_700_000_000_000u64;
+
+    let build_empty = |height: u32, prev: UInt256, ts: u64| {
+        let mut block = Block::new();
+        block.header.set_index(height);
+        block.header.set_prev_hash(prev);
+        block.header.set_merkle_root(UInt256::zero());
+        block.header.set_timestamp(ts);
+        block.header.set_next_consensus(UInt160::zero());
+        block
+    };
+
+    // Persist 16 single blocks, then 16 batch blocks (heights 1..=32).
+    for h in 1..=16u32 {
+        timestamp += 15_000;
+        let block = build_empty(h, prev_hash, timestamp);
+        prev_hash = block.hash();
+        let exec = ExecutionBlock::from(&block);
+        rocks_sys
+            .persist_block(exec.clone())
+            .expect("rocks persist single");
+        mdbx_sys.persist_block(exec).expect("mdbx persist single");
+    }
+
+    let mut batch = Vec::with_capacity(16);
+    for h in 17..=32u32 {
+        timestamp += 15_000;
+        let block = build_empty(h, prev_hash, timestamp);
+        prev_hash = block.hash();
+        batch.push(ExecutionBlock::from(&block));
+    }
+    rocks_sys
+        .persist_block_batch(batch.clone())
+        .expect("rocks batch");
+    mdbx_sys.persist_block_batch(batch).expect("mdbx batch");
+
+    assert_eq!(rocks_sys.current_block_index(), 32);
+    assert_eq!(mdbx_sys.current_block_index(), 32);
+
+    let read_root = |sys: &Arc<NeoSystem>, index: u32| -> UInt256 {
+        let cache = StoreCache::new_from_snapshot(sys.store().snapshot());
+        let key = state_root_record_key(index);
+        let item = cache.try_get(&key).expect("state root record must exist");
+        decode_state_root_record(index, item.value())
+            .expect("valid state root record")
+            .root_hash
+    };
+
+    let mut expected_roots = Vec::with_capacity(33);
+    for h in 0..=32u32 {
+        assert_eq!(
+            rocks_sys.block_hash_at(h),
+            mdbx_sys.block_hash_at(h),
+            "block hash mismatch at height {h}"
+        );
+        let r_root = read_root(&rocks_sys, h);
+        let m_root = read_root(&mdbx_sys, h);
+        assert_eq!(r_root, m_root, "MPT StateRoot mismatch at height {h}");
+        expected_roots.push(m_root);
+    }
+
+    rocks_sys.shutdown().await.expect("rocks shutdown");
+    mdbx_sys.shutdown().await.expect("mdbx shutdown");
+
+    // Reopen MDBX system from disk and confirm height, block hashes, and StateRoots match.
+    let reopened_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
+        select_store_provider(
+            Some("mdbx"),
+            test_storage_config(mdbx_dir.path().to_path_buf()),
+        )
+        .expect("mdbx reselect")
+        .expect("mdbx provider"),
+    );
+    let reopened = NeoSystem::new_with_state_service(
+        settings,
+        Some(reopened_provider),
+        Some(mdbx_path),
+        Some(state_settings),
+    )
+    .expect("reopen mdbx neo system");
+    assert_eq!(reopened.current_block_index(), 32);
+    for h in 0..=32u32 {
+        assert_eq!(read_root(&reopened, h), expected_roots[h as usize]);
+    }
+    reopened.shutdown().await.expect("reopened shutdown");
 }

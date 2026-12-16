@@ -369,25 +369,75 @@ impl ApplicationEngine {
 /// `limit` is the canonical engine's own nesting bound, which a legal value can
 /// reach, and one native frame per level would not fit on a thread stack.
 fn canonical_nesting_exceeds(item: &StackItem, limit: usize) -> bool {
-    let mut pending: Vec<(StackItem, usize)> = vec![(item.clone(), limit)];
-    while let Some((item, remaining)) = pending.pop() {
-        let Some(room) = remaining.checked_sub(1) else {
-            return matches!(
-                item,
-                StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
-            );
-        };
-        match item {
-            StackItem::Array(array) => {
-                pending.extend(array.items().into_iter().map(|child| (child, room)));
+    const MAX_NESTING_CHECK_STEPS: usize = 65_536;
+
+    enum Step {
+        Enter(StackItem, usize),
+        Leave((u8, usize), usize),
+    }
+
+    let mut stack: Vec<Step> = vec![Step::Enter(item.clone(), limit)];
+    let mut active: std::collections::HashSet<(u8, usize)> = std::collections::HashSet::new();
+    let mut proven_room: HashMap<(u8, usize), usize> = HashMap::new();
+    let mut steps = 0usize;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(item, remaining) => {
+                let key = match &item {
+                    StackItem::Array(array) => (0u8, array.id()),
+                    StackItem::Struct(structure) => (1u8, structure.id()),
+                    StackItem::Map(map) => (2u8, map.id()),
+                    _ => continue,
+                };
+                let Some(room) = remaining.checked_sub(1) else {
+                    return true;
+                };
+                if active.contains(&key) {
+                    return true;
+                }
+                if proven_room
+                    .get(&key)
+                    .is_some_and(|&best_room| best_room >= remaining)
+                {
+                    continue;
+                }
+                steps += 1;
+                if steps > MAX_NESTING_CHECK_STEPS {
+                    return true;
+                }
+                active.insert(key);
+                stack.push(Step::Leave(key, remaining));
+                match item {
+                    StackItem::Array(array) => {
+                        stack.extend(
+                            array
+                                .items()
+                                .into_iter()
+                                .map(|child| Step::Enter(child, room)),
+                        );
+                    }
+                    StackItem::Struct(structure) => {
+                        stack.extend(
+                            structure
+                                .items()
+                                .into_iter()
+                                .map(|child| Step::Enter(child, room)),
+                        );
+                    }
+                    StackItem::Map(map) => {
+                        stack.extend(map.iter().map(|(_, value)| Step::Enter(value, room)));
+                    }
+                    _ => {}
+                }
             }
-            StackItem::Struct(structure) => {
-                pending.extend(structure.items().into_iter().map(|child| (child, room)));
+            Step::Leave(key, remaining) => {
+                active.remove(&key);
+                proven_room
+                    .entry(key)
+                    .and_modify(|best| *best = (*best).max(remaining))
+                    .or_insert(remaining);
             }
-            StackItem::Map(map) => {
-                pending.extend(map.iter().map(|(_, value)| (value, room)));
-            }
-            _ => {}
         }
     }
     false
@@ -492,6 +542,10 @@ fn script_uses_application_engine_host(script: &[u8]) -> bool {
     let mut has_non_runtime_host_call = false;
     let mut has_pusha = false;
     let mut has_compound_op = false;
+    let mut has_large_bytes_op = false;
+    let mut has_dup_op = false;
+    let mut pack_count = 0usize;
+    let mut has_backward_jump = false;
     for instruction in instructions {
         let opcode = instruction.opcode();
         // Static fields are canonical contract state. Until their object identity
@@ -502,6 +556,40 @@ fn script_uses_application_engine_host(script: &[u8]) -> bool {
             OpCode::INITSSLOT | OpCode::CALLA | OpCode::APPEND | OpCode::SETITEM
         ) {
             return true;
+        }
+        if matches!(opcode, OpCode::PACK | OpCode::PACKSTRUCT | OpCode::PACKMAP) {
+            pack_count = pack_count.saturating_add(1);
+            if pack_count > 4 || has_backward_jump {
+                return true;
+            }
+        }
+        let is_back_jump = match opcode {
+            OpCode::JMP
+            | OpCode::JMPIF
+            | OpCode::JMPIFNOT
+            | OpCode::JMPEQ
+            | OpCode::JMPNE
+            | OpCode::JMPGT
+            | OpCode::JMPGE
+            | OpCode::JMPLT
+            | OpCode::JMPLE => instruction.token_i8() < 0,
+            OpCode::JMP_L
+            | OpCode::JMPIF_L
+            | OpCode::JMPIFNOT_L
+            | OpCode::JMPEQ_L
+            | OpCode::JMPNE_L
+            | OpCode::JMPGT_L
+            | OpCode::JMPGE_L
+            | OpCode::JMPLT_L
+            | OpCode::JMPLE_L => instruction.token_i32() < 0,
+            OpCode::CALL | OpCode::CALL_L => true,
+            _ => false,
+        };
+        if is_back_jump {
+            has_backward_jump = true;
+            if pack_count > 0 {
+                return true;
+            }
         }
         if opcode == OpCode::PUSHA {
             has_pusha = true;
@@ -549,9 +637,23 @@ fn script_uses_application_engine_host(script: &[u8]) -> bool {
         ) {
             has_compound_op = true;
         }
+        if matches!(
+            opcode,
+            OpCode::PUSHDATA2 | OpCode::PUSHDATA4 | OpCode::CAT | OpCode::NEWBUFFER
+        ) {
+            has_large_bytes_op = true;
+        }
+        if matches!(
+            opcode,
+            OpCode::DUP | OpCode::OVER | OpCode::TUCK | OpCode::PICK | OpCode::XDROP
+        ) {
+            has_dup_op = true;
+        }
         if (has_try && has_host_call)
             || (has_pusha && has_host_call)
             || (has_non_runtime_host_call && has_compound_op)
+            || (has_compound_op && has_backward_jump)
+            || (has_large_bytes_op && (has_dup_op || has_backward_jump))
         {
             return true;
         }

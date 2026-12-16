@@ -29,7 +29,7 @@ pub(crate) struct NodeCli {
     )]
     pub storage: Option<PathBuf>,
 
-    /// Overrides the storage backend (memory, rocksdb).
+    /// Overrides the storage backend (memory, rocksdb, mdbx, hybrid).
     #[arg(
         long,
         value_name = "BACKEND",

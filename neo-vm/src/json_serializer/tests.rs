@@ -169,4 +169,25 @@ fn deserialize_basilisk_uses_decimal_bigint_and_skips_comments() {
         )
         .is_err()
     );
+
+    // Property keys in JsonValue::Object must also consume item budget like C#.
+    let big_obj: serde_json::Map<String, serde_json::Value> = (0..1025)
+        .map(|i| (format!("k{i}"), serde_json::Value::Null))
+        .collect();
+    assert!(
+        JsonSerializer::deserialize_from_json(&serde_json::Value::Object(big_obj), 10).is_err()
+    );
+}
+
+#[test]
+fn deserialize_from_json_allows_depth_10_primitive_rejects_depth_11() {
+    let mut depth10 = serde_json::json!(1);
+    for _ in 0..10 {
+        depth10 = serde_json::Value::Array(vec![depth10]);
+    }
+    JsonSerializer::deserialize_from_json(&depth10, 10)
+        .expect("10 nested arrays around a primitive must pass at max_depth=10");
+
+    let depth11 = serde_json::Value::Array(vec![depth10]);
+    assert!(JsonSerializer::deserialize_from_json(&depth11, 10).is_err());
 }

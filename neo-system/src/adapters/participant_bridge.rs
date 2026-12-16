@@ -89,6 +89,8 @@ pub struct HandlerParticipantBridge {
     rollback: Option<Box<DiscardHandler>>,
     fast_sync: bool,
     needs_receipts: bool,
+    requires_ledger_writes: bool,
+    needs_runtime_block_cache: bool,
 }
 
 impl HandlerParticipantBridge {
@@ -110,6 +112,8 @@ impl HandlerParticipantBridge {
             rollback: None,
             fast_sync: false,
             needs_receipts: true,
+            requires_ledger_writes: true,
+            needs_runtime_block_cache: true,
         }
     }
 
@@ -145,6 +149,26 @@ impl HandlerParticipantBridge {
         self
     }
 
+    /// Sets whether this participant requires pending `LedgerContract` writes
+    /// to be visible in `snapshot` reads during [`CommitParticipant::precommit`].
+    pub fn with_requires_ledger_writes_visible_in_snapshot(
+        mut self,
+        requires_ledger_writes: bool,
+    ) -> Self {
+        self.requires_ledger_writes = requires_ledger_writes;
+        self
+    }
+
+    /// Sets whether this participant reads the runtime committed-block cache
+    /// inside [`CommitParticipant::committed`].
+    pub fn with_needs_runtime_block_cache_on_commit(
+        mut self,
+        needs_runtime_block_cache: bool,
+    ) -> Self {
+        self.needs_runtime_block_cache = needs_runtime_block_cache;
+        self
+    }
+
     /// Returns `true` when a rollback body is attached (i.e. `discard` is not a
     /// no-op).
     pub fn has_rollback(&self) -> bool {
@@ -159,6 +183,14 @@ impl CommitParticipant for HandlerParticipantBridge {
 
     fn needs_execution_receipts(&self) -> bool {
         self.needs_receipts
+    }
+
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        self.requires_ledger_writes
+    }
+
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        self.needs_runtime_block_cache
     }
 
     fn precommit(&self, context: &StageContext<'_>) -> Result<(), String> {

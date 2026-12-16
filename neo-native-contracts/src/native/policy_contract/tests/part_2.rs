@@ -578,7 +578,7 @@ fn get_hardfork_activation_height_distinguishes_zero_from_null_over_vm_call() {
 }
 
 #[test]
-fn hf_iara_on_chain_activation_updates_manifest_methods_and_emits_block_events() {
+fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
     use neo_vm::{OpCode, ScriptBuilder};
 
     let mut settings = ProtocolSettings::mainnet();
@@ -608,97 +608,15 @@ fn hf_iara_on_chain_activation_updates_manifest_methods_and_emits_block_events()
             &[b"Iara".to_vec(), 2u32.to_le_bytes().to_vec()],
         )
         .expect("schedule HfIara at height 3");
-
-    // Block 2 (pre-Iara): no AccountBlocked/AccountUnblocked events, and unblockAccount
-    // succeeds with CallFlags::STATES (without ALLOW_NOTIFY) and emits no events.
-    let block2 = make_block(2, 3_000);
-    let mut on_persist_2 = ApplicationEngine::new(
-        TriggerType::OnPersist,
-        None,
-        Arc::clone(&snapshot),
-        Some(convert_ledger_block(block2.clone())),
-        settings.clone(),
-        TEST_GAS_LIMIT,
-        None,
-        crate::native::composition::default_native_services(),
-    )
-    .expect("on persist block 2");
-    on_persist_2
-        .native_on_persist()
-        .expect("native on persist 2");
     assert!(
-        !on_persist_2
+        activate_engine
             .notifications()
             .iter()
-            .any(|n| n.event_name == "Update"
-                && n.state == vec![StackItem::ByteString(policy.hash().to_bytes())]),
-        "PolicyContract must not re-initialize before Iara activation"
+            .any(|n| n.event_name == "HardforkActivationScheduled")
     );
 
-    let pre_state =
-        ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &policy.hash())
-            .expect("read policy state")
-            .expect("policy contract state");
-    assert!(
-        !pre_state
-            .manifest
-            .abi
-            .events
-            .iter()
-            .any(|e| e.name == "AccountBlocked" || e.name == "AccountUnblocked")
-    );
-
-    // Call blockAccount/unblockAccount via VM before HfIara: unblockAccount only requires STATES.
-    let mut pre_block_engine = make_engine(
-        Arc::clone(&snapshot),
-        settings.clone(),
-        vec![Signer::new(committee, WitnessScope::GLOBAL)],
-        Some(block2.clone()),
-    );
-    assert_eq!(
-        policy
-            .block_account(&mut pre_block_engine, &[target_account.to_bytes()])
-            .expect("pre-Iara blockAccount"),
-        vec![1]
-    );
-    assert!(
-        !pre_block_engine
-            .notifications()
-            .iter()
-            .any(|n| n.event_name == "AccountBlocked")
-    );
-
-    let mut unblock_sb = ScriptBuilder::new();
-    unblock_sb.emit_push(&target_account.to_bytes());
-    unblock_sb.emit_push_int(1);
-    unblock_sb.emit_pack();
-    unblock_sb.emit_push_int(i64::from(CallFlags::STATES.bits()));
-    unblock_sb.emit_push_string("unblockAccount");
-    unblock_sb.emit_push(&policy.hash().to_bytes());
-    unblock_sb.emit_syscall("System.Contract.Call").unwrap();
-    unblock_sb.emit_opcode(OpCode::RET);
-
-    let mut pre_unblock_vm = make_engine_with_script(
-        Arc::clone(&snapshot),
-        settings.clone(),
-        vec![Signer::new(committee, WitnessScope::GLOBAL)],
-        Some(block2),
-        unblock_sb.to_array(),
-    );
-    assert_eq!(pre_unblock_vm.execute_allow_fault(), neo_vm::VmState::HALT);
-    assert_eq!(
-        pre_unblock_vm.result_stack().peek(0).unwrap(),
-        &StackItem::from_bool(true)
-    );
-    assert!(
-        !pre_unblock_vm
-            .notifications()
-            .iter()
-            .any(|n| n.event_name == "AccountUnblocked")
-    );
-
-    // Block 3 (at Iara activation height): ContractManagement.OnPersist updates PolicyContract
-    // manifest to expose AccountBlocked/AccountUnblocked events and requires ALLOW_NOTIFY on unblockAccount.
+    // Block 3 (at Iara activation height): v3.11.3 PolicyContract does not expose
+    // AccountBlocked/AccountUnblocked events, and unblockAccount keeps CallFlags::STATES.
     let block3 = make_block(3, 4_000);
     let mut on_persist_3 = ApplicationEngine::new(
         TriggerType::OnPersist,
@@ -714,14 +632,6 @@ fn hf_iara_on_chain_activation_updates_manifest_methods_and_emits_block_events()
     on_persist_3
         .native_on_persist()
         .expect("native on persist 3");
-    assert!(
-        on_persist_3
-            .notifications()
-            .iter()
-            .any(|n| n.event_name == "Update"
-                && n.state == vec![StackItem::ByteString(policy.hash().to_bytes())]),
-        "PolicyContract must update at on-chain HfIara activation height"
-    );
 
     let post_state =
         ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &policy.hash())
@@ -734,69 +644,56 @@ fn hf_iara_on_chain_activation_updates_manifest_methods_and_emits_block_events()
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    assert!(event_names.contains(&"AccountBlocked"));
-    assert!(event_names.contains(&"AccountUnblocked"));
+    assert!(!event_names.contains(&"AccountBlocked"));
+    assert!(!event_names.contains(&"AccountUnblocked"));
 
-    // STATES alone is no longer enough for unblockAccount under HfIara.
-    let mut missing_notify_vm = make_engine_with_script(
+    let mut post_engine = make_engine(
         Arc::clone(&snapshot),
         settings.clone(),
         vec![Signer::new(committee, WitnessScope::GLOBAL)],
         Some(block3.clone()),
-        unblock_sb.to_array(),
     );
+    assert!(post_engine.is_hardfork_enabled(Hardfork::HfIara));
     assert_eq!(
-        missing_notify_vm.execute_allow_fault(),
-        neo_vm::VmState::FAULT
+        policy
+            .block_account(&mut post_engine, &[target_account.to_bytes()])
+            .expect("blockAccount under v3.11.3"),
+        vec![1]
+    );
+    assert!(
+        !post_engine
+            .notifications()
+            .iter()
+            .any(|n| n.event_name == "AccountBlocked")
     );
 
-    // Blocking and then unblocking emit AccountBlocked and AccountUnblocked, respectively;
-    // unblocking an unblocked account returns false without emitting AccountUnblocked.
-    let mut post_engine = make_engine(
+    let mut unblock_sb = ScriptBuilder::new();
+    unblock_sb.emit_push(&target_account.to_bytes());
+    unblock_sb.emit_push_int(1);
+    unblock_sb.emit_pack();
+    unblock_sb.emit_push_int(i64::from(CallFlags::STATES.bits()));
+    unblock_sb.emit_push_string("unblockAccount");
+    unblock_sb.emit_push(&policy.hash().to_bytes());
+    unblock_sb.emit_syscall("System.Contract.Call").unwrap();
+    unblock_sb.emit_opcode(OpCode::RET);
+
+    let mut unblock_vm = make_engine_with_script(
         Arc::clone(&snapshot),
         settings,
         vec![Signer::new(committee, WitnessScope::GLOBAL)],
         Some(block3),
+        unblock_sb.to_array(),
     );
+    assert_eq!(unblock_vm.execute_allow_fault(), neo_vm::VmState::HALT);
     assert_eq!(
-        policy
-            .block_account(&mut post_engine, &[target_account.to_bytes()])
-            .expect("post-Iara blockAccount"),
-        vec![1]
+        unblock_vm.result_stack().peek(0).unwrap(),
+        &StackItem::from_bool(true)
     );
-    assert_eq!(post_engine.notifications().len(), 1);
-    assert_eq!(post_engine.notifications()[0].event_name, "AccountBlocked");
-    assert_eq!(
-        post_engine.notifications()[0].state,
-        vec![StackItem::ByteString(target_account.to_bytes())]
-    );
-
-    assert_eq!(
-        policy
-            .unblock_account(&mut post_engine, &[target_account.to_bytes()])
-            .expect("post-Iara unblockAccount"),
-        vec![1]
-    );
-    assert_eq!(post_engine.notifications().len(), 2);
-    assert_eq!(
-        post_engine.notifications()[1].event_name,
-        "AccountUnblocked"
-    );
-    assert_eq!(
-        post_engine.notifications()[1].state,
-        vec![StackItem::ByteString(target_account.to_bytes())]
-    );
-
-    assert_eq!(
-        policy
-            .unblock_account(&mut post_engine, &[target_account.to_bytes()])
-            .expect("unblockAccount on non-blocked account"),
-        vec![0]
-    );
-    assert_eq!(
-        post_engine.notifications().len(),
-        2,
-        "unblocking an unblocked account must not emit AccountUnblocked"
+    assert!(
+        !unblock_vm
+            .notifications()
+            .iter()
+            .any(|n| n.event_name == "AccountUnblocked")
     );
 }
 

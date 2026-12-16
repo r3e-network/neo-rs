@@ -210,8 +210,28 @@ impl UpstreamConfig {
 impl ValidatorConfig {
     /// Loads and validates a [`ValidatorConfig`] from the TOML file at `path`.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        use std::io::Read as _;
+        const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+        let file = std::fs::File::open(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_CONFIG_BYTES as u64
+        {
+            bail!(
+                "validator config {} exceeds maximum {MAX_CONFIG_BYTES} bytes",
+                path.display()
+            );
+        }
+        let mut text = String::new();
+        file.take((MAX_CONFIG_BYTES + 1) as u64)
+            .read_to_string(&mut text)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if text.len() > MAX_CONFIG_BYTES {
+            bail!(
+                "validator config {} exceeds maximum {MAX_CONFIG_BYTES} bytes",
+                path.display()
+            );
+        }
         let config: Self = toml::from_str(&text).context("invalid validator TOML")?;
         config.validate()?;
         Ok(config)

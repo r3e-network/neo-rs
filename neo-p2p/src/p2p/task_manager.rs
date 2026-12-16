@@ -33,8 +33,8 @@ use super::sessions::task_session::TaskSession;
 use crate::p2p::P2PContext;
 use async_trait::async_trait;
 use neo_actors::{
-    Actor, ActorContext, ActorRef, ActorResult, EventStreamHandle, Props, ScheduleHandle,
-    Terminated,
+    Actor, ActorContext, ActorRef, ActorResult, ActorRuntimeError, EventStreamHandle, Props,
+    ScheduleHandle, SupervisorDirective, Terminated,
 };
 use neo_codec::HashSetCache;
 use neo_ledger::{PersistCompleted, PersistFailed};
@@ -472,6 +472,15 @@ impl Actor for TaskManagerActor {
             stream.unsubscribe_all(&ctx.self_ref());
         }
         Ok(())
+    }
+
+    async fn on_failure(
+        &mut self,
+        _ctx: &mut ActorContext,
+        error: &ActorRuntimeError,
+    ) -> SupervisorDirective {
+        warn!(target: "neo", error = %error, "task manager actor failed; restarting");
+        SupervisorDirective::Restart
     }
 }
 

@@ -136,6 +136,17 @@ pub fn decompress(
 fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResult<Vec<u8>> {
     let mut decoder = zstd::stream::Decoder::new(Cursor::new(compressed_data))
         .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?;
+    // Bound Zstd's internal backreference window allocation to match `max_output_bytes`
+    // while permitting standard streaming presets (`windowLog <= 23`, 8 MiB) and capping
+    // high-window frames (`windowLog = 27`, 128 MiB) unless the caller's budget allows it.
+    let window_log = max_output_bytes
+        .max(1 << 23)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(23, 27);
+    decoder
+        .window_log_max(window_log)
+        .map_err(|e| CodecError::io(format!("ZSTD window configuration failed: {e}")))?;
     let limit = u64::try_from(max_output_bytes).unwrap_or(u64::MAX);
     let mut output = Vec::new();
     decoder
@@ -468,5 +479,14 @@ mod tests {
             Err(e) => assert!(e.to_string().contains("missing length prefix")),
             other => panic!("expected error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decompress_zstd_rejects_oversized_window_header_for_small_budget() {
+        // 9-byte Zstd frame header requesting windowLog = 27 (128 MiB: FHD=0x00, WD=0x88).
+        let crafted = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00];
+        let err = decompress(&crafted, CompressionAlgorithm::Zstd, 512)
+            .expect_err("small output budget must reject 128 MiB Zstd window header");
+        assert!(err.to_string().contains("ZSTD"));
     }
 }

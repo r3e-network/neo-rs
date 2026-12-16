@@ -109,6 +109,18 @@ pub trait CommitParticipant: Send + Sync + 'static {
         true
     }
 
+    /// Whether this participant requires pending `LedgerContract` writes to be
+    /// visible through snapshot reads during [`CommitParticipant::precommit`].
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        true
+    }
+
+    /// Whether this participant reads the runtime committed-block cache
+    /// inside [`CommitParticipant::committed`].
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        true
+    }
+
     /// Registration-order stage + precommit vote (step 12).
     ///
     /// `Err(message)` aborts persistence before the store commit and triggers reverse

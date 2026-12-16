@@ -108,6 +108,9 @@ pub(crate) fn decode_id_base58(value: &str) -> Result<[u8; ID_SIZE], String> {
     if value.is_empty() {
         return Err(base58_error(value));
     }
+    if value.len() > 64 {
+        return Err(format!("invalid length {}", value.len()));
+    }
     let decoded = Base58::decode(value).map_err(|_| base58_error(value))?;
     let decoded: [u8; ID_SIZE] = decoded
         .as_slice()

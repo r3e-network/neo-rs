@@ -40,6 +40,7 @@ impl PersistenceDataCache {
                 let InnerState {
                     dictionary,
                     live_cells,
+                    ..
                 } = &mut *state;
                 let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> = Vec::new();
                 for (key, trackable) in dictionary.iter() {
@@ -96,6 +97,7 @@ impl PersistenceDataCache {
             let InnerState {
                 dictionary,
                 live_cells,
+                ..
             } = &mut *state;
             dictionary
                 .iter()
@@ -113,7 +115,7 @@ impl PersistenceDataCache {
                 .collect()
         };
 
-        if prefix_bytes.is_none() {
+        if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
             entries.sort_unstable_by(|(a, _), (b, _)| a.compare_serialized(b));
         } else {
             entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -221,7 +223,7 @@ impl PersistenceDataCache {
             }
         }
 
-        let result: Vec<_> = if prefix_bytes.is_none() {
+        let result: Vec<_> = if prefix_bytes.is_none_or(|p| p.len() < 4) {
             let mut entries: Vec<_> = merged.into_iter().collect();
             entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
             match direction {
@@ -249,7 +251,15 @@ impl PersistenceDataCache {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.store_find.is_some() || self.commit_parent.is_some() {
-            let overlays = {
+            let skip_dictionary_scan = !self.dictionary_non_empty.load(Ordering::Acquire)
+                || key_prefix
+                    .and_then(|prefix| Self::native_contract_bit(prefix.id))
+                    .is_some_and(|bit| {
+                        (self.pending_native_writes_mask.load(Ordering::Acquire) & bit) == 0
+                    });
+            let overlays = if skip_dictionary_scan {
+                Vec::new()
+            } else {
                 let state = self.state.read();
                 let mut overlays: Vec<(StorageKey, Option<StorageItem>)> = Vec::new();
                 for (key, trackable) in &state.dictionary {
@@ -322,8 +332,8 @@ impl PersistenceDataCache {
                 .collect()
         };
 
-        // Unprefixed scans must follow C# byte order like the merged path.
-        if prefix_bytes.is_none() {
+        // Unprefixed and short-prefix (< 4B) scans must follow C# byte order like the merged path.
+        if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
             entries.sort_unstable_by(|(a, _), (b, _)| a.compare_serialized(b));
         } else {
             entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));

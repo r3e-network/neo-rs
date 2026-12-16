@@ -186,8 +186,9 @@ fn contract_management_persisted_contract_state_uses_neo_vm_rs_stack_value() {
         "ContractManagement persisted ContractState storage should import neo_vm::StackValue"
     );
     assert!(
-        storage_write_section.contains("contract.to_stack_value()")
-            && storage_write_section.contains("BinarySerializer::serialize_stack_value"),
+        (storage_write_section.contains("contract.to_stack_value()")
+            && storage_write_section.contains("BinarySerializer::serialize_stack_value"))
+            || storage_write_section.contains(".serialize_binary_stack_value("),
         "ContractManagement persisted ContractState writes should serialize direct StackValue"
     );
     assert!(

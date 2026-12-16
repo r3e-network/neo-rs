@@ -137,6 +137,19 @@ fn find_rejects_options_above_u8_and_put_get_enforce_size_bounds_and_empty_value
             )
             .is_err()
     );
+    // Conflicting FindOptions combinations (`ValuesOnly | RemovePrefix`, `KeysOnly | DeserializeValues`) must fault identically to Storage.Find / C#.
+    for bad_opts in [0x06i32, 0x0e, 0x09, 0x19] {
+        assert!(
+            engine
+                .call_native_contract(
+                    temp.hash(),
+                    "find",
+                    &[b"p".to_vec(), BigInt::from(bad_opts).to_signed_bytes_le(),],
+                )
+                .is_err(),
+            "expected TemporaryStorage.find to reject options {bad_opts:#x}"
+        );
+    }
     // Key > 64 bytes and Value > 65535 bytes must fault.
     assert!(
         engine

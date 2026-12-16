@@ -77,7 +77,10 @@ impl NeoFsClient {
         let (uri, tls) = normalize_grpc_address(address)?;
         let mut builder = Endpoint::from_shared(uri)
             .map_err(|err| NeoFsError::Client(format!("invalid neofs endpoint: {err}")))?
-            .connect_timeout(dial_timeout);
+            .connect_timeout(dial_timeout)
+            .timeout(DEFAULT_TIMEOUT)
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10));
         if tls {
             builder = builder
                 .tls_config(ClientTlsConfig::new().with_enabled_roots())
@@ -127,7 +130,33 @@ impl NeoFsClient {
             payload: Vec::new(),
         };
         let mut expected_payload_len: Option<usize> = None;
-        while let Some(response) = stream.message().await.map_err(grpc_error)? {
+        const GET_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+        const MAX_GET_FRAMES: usize = 65_536;
+        let overall_deadline = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
+        let mut frame_count: usize = 0;
+        loop {
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NeoFsError::Client(
+                    "neofs GET stream exceeded overall deadline".to_string(),
+                ));
+            }
+            let frame_timeout = remaining.min(GET_FRAME_IDLE_TIMEOUT);
+            let next = tokio::time::timeout(frame_timeout, stream.message())
+                .await
+                .map_err(|_| {
+                    NeoFsError::Client("neofs GET stream timed out awaiting next frame".to_string())
+                })?
+                .map_err(grpc_error)?;
+            let Some(response) = next else {
+                break;
+            };
+            frame_count += 1;
+            if frame_count > MAX_GET_FRAMES {
+                return Err(NeoFsError::Client(
+                    "neofs GET response exceeded maximum frame count".to_string(),
+                ));
+            }
             check_status(response.meta_header.as_ref())?;
             match response.body.and_then(|body| body.object_part) {
                 Some(object::get_response::body::ObjectPart::Init(init)) => {
@@ -165,6 +194,11 @@ impl NeoFsClient {
                             "neofs GET received Chunk before Init frame".to_string(),
                         ));
                     };
+                    if chunk.is_empty() {
+                        return Err(NeoFsError::Client(
+                            "neofs GET received empty Chunk frame".to_string(),
+                        ));
+                    }
                     let next_len =
                         result
                             .payload
@@ -183,7 +217,11 @@ impl NeoFsClient {
                 Some(object::get_response::body::ObjectPart::SplitInfo(info)) => {
                     return Err(split_object_error(address, &info));
                 }
-                None => {}
+                None => {
+                    return Err(NeoFsError::Client(
+                        "neofs GET response carried empty object_part frame".to_string(),
+                    ));
+                }
             }
         }
         let Some(declared_len) = expected_payload_len else {
@@ -237,9 +275,9 @@ impl NeoFsClient {
                     meta_header: Some(meta.clone()),
                     verify_header: Some(verify.clone()),
                 });
-                request.set_timeout(DEFAULT_STREAM_TIMEOUT);
+                request.set_timeout(DEFAULT_STREAM_TIMEOUT.min(Duration::from_secs(30)));
                 let mut client = base_client.clone();
-                async move { run_search_page(&mut client, request).await }
+                async move { run_search_page(&mut client, request, page_size as usize).await }
             },
             || false,
         )
@@ -385,6 +423,7 @@ pub fn number_ge_filter(key: &str, value: &str) -> object::SearchFilter {
 async fn run_search_page(
     client: &mut object::object_service_client::ObjectServiceClient<Channel>,
     request: Request<object::SearchV2Request>,
+    max_items: usize,
 ) -> Result<(Vec<SearchResultItem>, String), NeoFsError> {
     let response = client
         .search_v2(request)
@@ -395,6 +434,12 @@ async fn run_search_page(
     let mut items = Vec::new();
     let mut cursor = String::new();
     if let Some(body) = response.body {
+        if body.result.len() > max_items {
+            return Err(NeoFsError::Client(format!(
+                "neofs SearchV2 returned {} rows, exceeding page size {max_items}",
+                body.result.len()
+            )));
+        }
         cursor = body.cursor;
         for row in body.result {
             items.push(SearchResultItem {

@@ -116,8 +116,16 @@ pub(super) fn read_last_audit_record(file: &mut File) -> Result<AuditRecord> {
     let length = file.metadata()?.len();
     let tail_length = length.min(8192);
     file.seek(SeekFrom::End(-(tail_length as i64)))?;
-    let mut tail = String::new();
-    file.read_to_string(&mut tail)?;
+    let mut raw = Vec::with_capacity(tail_length as usize);
+    file.take(tail_length).read_to_end(&mut raw)?;
+    // When seeking into the middle of a file, skip the potentially split first UTF-8 line.
+    let slice = if length > tail_length {
+        let start = raw.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
+        &raw[start..]
+    } else {
+        &raw[..]
+    };
+    let tail = String::from_utf8_lossy(slice);
     let line = tail
         .lines()
         .rfind(|line| !line.trim().is_empty())
@@ -243,8 +251,12 @@ pub(super) fn repair_offline_audit(args: &Args, package: &Path) -> Result<()> {
             last.offline_next_offset
                 .context("offline anchor has no next offset")?,
         ))?;
-        source.next_height = last.height + 1;
-        for height in (last.height + 1)..=checkpoint.height {
+        let repair_start = last
+            .height
+            .checked_add(1)
+            .context("audit anchor height overflow")?;
+        source.next_height = repair_start;
+        for height in repair_start..=checkpoint.height {
             let item = source.read_one()?;
             let block = decode_block(&item.raw, height)?;
             let point = read_direct_point(&cache, height)?;

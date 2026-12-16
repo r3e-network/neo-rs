@@ -332,6 +332,29 @@ impl StandardWalletAccount {
         self.secrets.read().key_pair.clone()
     }
 
+    /// Decrypts the stored NEP-2 payload with `password` without mutating state.
+    pub(crate) fn decrypt_nep2(&self, password: &str) -> WalletResult<Option<KeyPair>> {
+        let (nep2, params) = {
+            let secret = self.secrets.read();
+            (secret.nep2_key.clone(), secret.scrypt)
+        };
+        let Some(nep2) = nep2 else {
+            return Ok(None);
+        };
+        let version = self.protocol_settings.address_version;
+        match KeyPair::from_nep2_string_with_params(&nep2, password, version, &params) {
+            Ok(key_pair) => Ok(Some(key_pair)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Installs an already-decrypted key pair onto this account.
+    pub(crate) fn install_unlocked_key(&mut self, key_pair: KeyPair) {
+        let mut secret = self.secrets.write();
+        secret.key_pair = Some(key_pair);
+        secret.is_locked = false;
+    }
+
     /// Fails closed when the owning wallet has been locked.
     fn ensure_unlocked(&self) -> WalletResult<()> {
         if self.unlock_state.is_unlocked() {

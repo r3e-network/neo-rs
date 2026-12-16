@@ -1,8 +1,9 @@
 use super::*;
+use crate::services::StateStoreService;
 impl StateServiceCommitHandlers {
     /// Returns the root hash of the most recently persisted state trie.
     pub fn current_root_hash(&self) -> Option<UInt256> {
-        *self.current_root.lock()
+        self.trie_state.lock().current_root
     }
 
     /// Returns the persisted state-root record for `index`, if any.
@@ -35,6 +36,12 @@ impl StateServiceCommitHandlers {
     /// local records exist.
     pub fn recover_from_storage(&self) -> Result<Option<u32>, StateServiceError> {
         let Some(index) = self.recoverable_local_root_index()? else {
+            let highest = Self::scan_highest_persisted_root_index(&self.store_cache);
+            {
+                let mut trie_state = self.trie_state.lock();
+                trie_state.highest_persisted_root_index = highest;
+                trie_state.root_horizon_initialized = true;
+            }
             debug!(
                 target: "neo::state_service",
                 "no locally committed state roots found; starting from an empty trie"
@@ -58,12 +65,19 @@ impl StateServiceCommitHandlers {
         }
 
         self.ensure_root_node_is_durable(&root.root_hash, index)?;
+        let highest = Self::scan_highest_persisted_root_index(&self.store_cache)
+            .map_or(index, |cur| cur.max(index));
 
-        *self.current_root.lock() = Some(root.root_hash);
-        // Recovery deliberately starts from a HashNode. Only a root whose nodes
-        // are known durable may become a warm baseline.
-        *self.current_root_node.lock() = None;
-        *self.pending_root_node.lock() = None;
+        {
+            let mut trie_state = self.trie_state.lock();
+            trie_state.current_root = Some(root.root_hash);
+            // Recovery deliberately starts from a HashNode. Only a root whose nodes
+            // are known durable may become a warm baseline.
+            trie_state.current_root_node = None;
+            trie_state.pending_root_node = None;
+            trie_state.highest_persisted_root_index = Some(highest);
+            trie_state.root_horizon_initialized = true;
+        }
         debug!(
             target: "neo::state_service",
             index,
@@ -73,48 +87,78 @@ impl StateServiceCommitHandlers {
         Ok(Some(index))
     }
 
+    pub(super) fn scan_highest_persisted_root_index(store_cache: &StoreCache) -> Option<u32> {
+        const BATCH: usize = 64;
+        let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
+        let mut cursor: Option<StorageKey> = None;
+        loop {
+            let rows = neo_storage::persistence::ReadOnlyStore::seek_limited(
+                store_cache,
+                Some(&prefix),
+                cursor.as_ref(),
+                SeekDirection::Backward,
+                BATCH,
+            );
+            let row_count = rows.len();
+            for (key, _) in rows {
+                let raw = key.key();
+                if raw.len() == 5 && raw[0] == PREFIX_STATE_ROOT {
+                    return Some(u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]));
+                }
+                cursor = Some(key);
+            }
+            if row_count < BATCH {
+                break;
+            }
+        }
+        None
+    }
+
     /// Returns the height whose root may be adopted at startup.
     ///
     /// The local cursor wins unconditionally: it is the only durable proof that
-    /// the block backing the root was committed here. The legacy scan is a
-    /// fallback for databases without a cursor and considers unsigned records
-    /// only, since a signed record may describe a network height this node has
-    /// not reached.
+    /// the block backing the root was committed here. The legacy scan uses bounded
+    /// backward seeks and considers unsigned records only.
     fn recoverable_local_root_index(&self) -> Result<Option<u32>, StateServiceError> {
         if let Some(index) = read_local_root_cursor(&self.store_cache)? {
             return Ok(Some(index));
         }
 
+        const BATCH: usize = 64;
         let prefix_key = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
-        let mut highest: Option<u32> = None;
-        for (key, item) in self
-            .store_cache
-            .find(Some(&prefix_key), SeekDirection::Forward)
-        {
-            let raw = key.key();
-            if raw.len() != 5 || raw[0] != PREFIX_STATE_ROOT {
-                // Unrelated entry inside the state-service namespace; skip it.
-                continue;
+        let mut cursor: Option<StorageKey> = None;
+        loop {
+            let rows = neo_storage::persistence::ReadOnlyStore::seek_limited(
+                self.store_cache.as_ref(),
+                Some(&prefix_key),
+                cursor.as_ref(),
+                SeekDirection::Backward,
+                BATCH,
+            );
+            let row_count = rows.len();
+            for (key, item) in rows {
+                let raw = key.key();
+                if raw.len() == 5 && raw[0] == PREFIX_STATE_ROOT {
+                    let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                    match deserialize_state_root_record(index, item.value()) {
+                        None => {
+                            warn!(
+                                target: "neo::state_service",
+                                index,
+                                "skipping malformed persisted state root record"
+                            );
+                        }
+                        Some(record) if record.witness.is_none() => return Ok(Some(index)),
+                        Some(_) => {}
+                    }
+                }
+                cursor = Some(key);
             }
-            let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-            let Some(record) = deserialize_state_root_record(index, item.value()) else {
-                warn!(
-                    target: "neo::state_service",
-                    index,
-                    "skipping malformed persisted state root record"
-                );
-                continue;
-            };
-            if record.witness.is_some() {
-                // Quorum-validated network root: it proves nothing about local
-                // block progress and must never seed the local trie.
-                continue;
-            }
-            if highest.is_none_or(|current| index > current) {
-                highest = Some(index);
+            if row_count < BATCH {
+                break;
             }
         }
-        Ok(highest)
+        Ok(None)
     }
 
     /// Fails unless the root node of `root_hash` is present in the local store.
@@ -167,9 +211,14 @@ impl StateServiceCommitHandlers {
 
         // Discard every representation of the speculative block. The committed
         // hash and warm root remain untouched and still describe durable state.
-        *self.pending_state_root.lock() = None;
-        *self.pending_root_node.lock() = None;
-        *self.pending_changes.lock() = None;
+        {
+            let mut trie_state = self.trie_state.lock();
+            trie_state.pending_state_root = None;
+            trie_state.pending_root_node = None;
+        }
+        if self.has_pending_changes.swap(false, Ordering::AcqRel) {
+            *self.pending_changes.lock() = None;
+        }
 
         Ok(())
     }
@@ -183,46 +232,86 @@ impl StateServiceCommitHandlers {
         &self,
         index: u32,
     ) -> Result<Option<StateRoot>, StateServiceError> {
-        let state_root = {
-            let mut pending = self.pending_state_root.lock();
-            pending.take()
+        let (state_root, root_node, dehydrate_cache) = {
+            let mut trie_state = self.trie_state.lock();
+            let state_root = trie_state.pending_state_root.take();
+            let root_node = trie_state.pending_root_node.take();
+            let Some(state_root) = state_root else {
+                return Ok(None);
+            };
+            if state_root.index != index {
+                warn!(
+                    target: "neo::state_service",
+                    expected_index = index,
+                    actual_index = state_root.index,
+                    "state root index mismatch, skipping committed notification"
+                );
+                return Ok(None);
+            }
+
+            // Keep warm-root memory bounded on long syncs by collapsing deep cold
+            // subtrees into HashNodes whenever resolved count or periodic check triggers.
+            let should_check_dehydration =
+                index & 63 == 0 || trie_state.blocks_since_dehydration >= 8;
+            let needs_dehydration = should_check_dehydration
+                && root_node.as_ref().is_some_and(|node| {
+                    node.exceeds_resolved_nodes(super::trie_stores::STATE_ROOT_NODE_CACHE_CAPACITY)
+                });
+            if should_check_dehydration {
+                trie_state.blocks_since_dehydration = 0;
+            } else {
+                trie_state.blocks_since_dehydration += 1;
+            }
+            if needs_dehydration {
+                // Advance the committed root horizon under the lock BEFORE releasing it
+                // for dehydration so concurrent block commits or recovery never read a stale root.
+                trie_state.current_root = Some(state_root.root_hash);
+                trie_state.current_root_node = None;
+                trie_state.highest_persisted_root_index = Some(
+                    trie_state
+                        .highest_persisted_root_index
+                        .map_or(state_root.index, |cur| cur.max(state_root.index)),
+                );
+                trie_state.root_horizon_initialized = true;
+                let cache = if self.node_cache_enabled.load(Ordering::Relaxed) {
+                    trie_state.node_cache.clone()
+                } else {
+                    None
+                };
+                (state_root, root_node, cache)
+            } else {
+                // Fast path: no dehydration, so the committed baseline advances
+                // under the same lock that consumed the pending root.
+                trie_state.current_root = Some(state_root.root_hash);
+                trie_state.current_root_node = root_node;
+                trie_state.highest_persisted_root_index = Some(
+                    trie_state
+                        .highest_persisted_root_index
+                        .map_or(state_root.index, |cur| cur.max(state_root.index)),
+                );
+                trie_state.root_horizon_initialized = true;
+                (state_root, None, None)
+            }
         };
-        let root_node = self.pending_root_node.lock().take();
 
-        let Some(state_root) = state_root else {
-            return Ok(None);
-        };
-
-        if state_root.index != index {
-            warn!(
-                target: "neo::state_service",
-                expected_index = index,
-                actual_index = state_root.index,
-                "state root index mismatch, skipping committed notification"
-            );
-            return Ok(None);
-        }
-
-        let active_cache = self.active_node_cache();
-        let root_node = root_node.map(|mut node| {
-            // Keep warm-root memory bounded on long syncs by periodically collapsing
-            // deep cold subtrees into HashNodes while seeding GlobalNodeCache so
-            // subsequent blocks still serve lower subtrees from RAM without disk reads.
-            if index & 63 == 0
-                && node.exceeds_resolved_nodes(super::trie_stores::STATE_ROOT_NODE_CACHE_CAPACITY)
-            {
-                if let Some(ref cache) = active_cache {
+        if root_node.is_some() {
+            let root_node = root_node.map(|mut node| {
+                if let Some(ref cache) = dehydrate_cache {
+                    let mut collapsed_nodes = Vec::new();
                     node.dehydrate_beyond_depth_with_visitor(4, &mut |hash, collapsed| {
-                        cache.put(hash, Arc::new(collapsed.to_cached_node(hash)));
+                        collapsed_nodes.push((hash, Arc::new(collapsed.to_cached_node(hash))));
                     });
+                    cache.put_batch(collapsed_nodes);
                 } else {
                     node.dehydrate_beyond_depth(4);
                 }
+                node
+            });
+            let mut trie_state = self.trie_state.lock();
+            if trie_state.current_root == Some(state_root.root_hash) {
+                trie_state.current_root_node = root_node;
             }
-            node
-        });
-        *self.current_root.lock() = Some(state_root.root_hash);
-        *self.current_root_node.lock() = root_node;
+        }
 
         debug!(
             target: "neo::state_service",
@@ -237,23 +326,19 @@ impl StateServiceCommitHandlers {
     /// Stages the local-root cursor in the same snapshot as the block and root record.
     pub(super) fn stage_local_root_progress(
         &self,
-        context: Option<&dyn StateCommitContext>,
+        state_store: Option<&Arc<dyn StateStoreService>>,
         snapshot: &PersistenceDataCache,
+        root: Option<(u32, UInt256)>,
     ) -> Result<(), StateServiceError> {
-        let Some(context) = context else {
-            // Direct embedders without a system context retain the post-commit
-            // fallback in StateRootStore::accept_local_root.
+        let Some(state_store) = state_store else {
+            // Direct embedders without a system context (or without a
+            // registered state store) retain the post-commit fallback in
+            // StateRootStore::accept_local_root.
             return Ok(());
         };
-        let Some(state_store) = context.state_store()? else {
-            return Ok(());
-        };
-        let state_root = self
-            .pending_state_root
-            .lock()
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| StateServiceError::new("missing pending local state root"))?;
+        let (index, root_hash) =
+            root.ok_or_else(|| StateServiceError::new("missing pending local state root"))?;
+        let state_root = StateRoot::new_current(index, root_hash);
         if state_store.stage_local_root(&state_root, snapshot) {
             Ok(())
         } else {

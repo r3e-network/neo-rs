@@ -28,14 +28,15 @@ fn backed_block_snapshot_is_authoritative_for_mpt_absence() {
 
     let empty_backing = StoreCache::new(Arc::new(MemoryStore::new()));
     let backed = BlockTrieNodeStore {
-        persisted: Arc::clone(&persisted),
-        snapshot: empty_backing.data_cache().clone(),
+        persisted: persisted.as_ref(),
+        snapshot: empty_backing.data_cache(),
     };
     assert_eq!(backed.try_get(mpt_key).unwrap(), None);
 
+    let detached_snapshot = PersistenceDataCache::new(false);
     let detached = BlockTrieNodeStore {
-        persisted,
-        snapshot: PersistenceDataCache::new(false),
+        persisted: persisted.as_ref(),
+        snapshot: &detached_snapshot,
     };
     assert_eq!(detached.try_get(mpt_key).unwrap(), Some(stored_value));
 }
@@ -59,8 +60,8 @@ fn test_commit_handlers_disabled() {
     assert!(handlers.commit_block(0, &empty_snapshot()).is_ok());
 
     // Pending state root should remain None
-    let pending = handlers.pending_state_root.lock();
-    assert!(pending.is_none());
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_none());
 }
 
 #[test]
@@ -73,10 +74,10 @@ fn test_commit_block_computes_real_state_root() {
     assert!(handlers.commit_block(100, &snapshot).is_ok());
 
     // Should have pending state root
-    let pending = handlers.pending_state_root.lock();
-    assert!(pending.is_some());
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_some());
 
-    let state_root = pending.as_ref().unwrap();
+    let state_root = state.pending_state_root.as_ref().unwrap();
     assert_eq!(state_root.index, 100);
     assert_eq!(
         state_root.version,
@@ -85,7 +86,7 @@ fn test_commit_block_computes_real_state_root() {
     // The root is a real MPT hash over the storage changes: non-zero and
     // nothing is persisted before the committed handler runs.
     assert!(!state_root.root_hash.is_zero());
-    drop(pending);
+    drop(state);
     assert!(handlers.get_state_root(100).is_none());
 }
 
@@ -204,7 +205,7 @@ fn store_scoped_node_cache_matches_uncached_and_cold_restart_roots() {
         finish_commit(&uncached, height, &uncached_snapshot);
     }
 
-    let node_cache = cached.node_cache.lock().clone().unwrap();
+    let node_cache = cached.trie_state.lock().node_cache.clone().unwrap();
     // Warm blocks reuse the committed root directly and need not consult
     // this fallback cache. The recovered handler below must still be cold.
     assert!(node_cache.len() <= STATE_ROOT_NODE_CACHE_CAPACITY);
@@ -222,7 +223,15 @@ fn store_scoped_node_cache_matches_uncached_and_cold_restart_roots() {
     writer.try_commit().unwrap();
     let recovered =
         StateServiceCommitHandlers::new(Arc::new(StoreCache::new(cached_store)), true).unwrap();
-    assert!(recovered.node_cache.lock().clone().unwrap().is_empty());
+    assert!(
+        recovered
+            .trie_state
+            .lock()
+            .node_cache
+            .clone()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(recovered.recover_from_storage().unwrap(), Some(3));
 
     let changes = [(1, b"account".to_vec(), b"four".to_vec())];
@@ -231,7 +240,13 @@ fn store_scoped_node_cache_matches_uncached_and_cold_restart_roots() {
     cached.commit_block(4, &cached_snapshot).unwrap();
     recovered.commit_block(4, &recovered_snapshot).unwrap();
     assert_eq!(pending_root(&cached), pending_root(&recovered));
-    let (_, misses, _) = recovered.node_cache.lock().clone().unwrap().stats();
+    let (_, misses, _) = recovered
+        .trie_state
+        .lock()
+        .node_cache
+        .clone()
+        .unwrap()
+        .stats();
     assert!(misses > 0, "a restart must begin with a cold cache");
 }
 
@@ -245,7 +260,7 @@ fn test_empty_block_without_prior_root_is_rejected() {
     let result = handlers.commit_block(1, &empty_snapshot());
     assert!(result.is_err());
     assert!(result.unwrap_err().message.contains("empty"));
-    assert!(handlers.pending_state_root.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
 }
 
 #[test]
@@ -317,12 +332,13 @@ fn test_rollback_clears_pending() {
     // Commit and verify pending state root exists
     let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"v1".to_vec())]);
     assert!(handlers.commit_block(50, &snapshot).is_ok());
-    assert!(handlers.pending_state_root.lock().is_some());
+    assert!(handlers.trie_state.lock().pending_state_root.is_some());
 
     // Rollback should clear it
     assert!(handlers.rollback().is_ok());
-    assert!(handlers.pending_state_root.lock().is_none());
-    assert!(handlers.pending_root_node.lock().is_none());
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_none());
+    assert!(state.pending_root_node.is_none());
 }
 
 #[test]
@@ -347,7 +363,7 @@ fn warm_root_matches_cold_reload_and_rollback_preserves_committed_baseline() {
     finish_commit(&warm, 1, &warm_snapshot);
     finish_commit(&cold, 1, &cold_snapshot);
     let committed_root = warm.current_root_hash();
-    *cold.current_root_node.lock() = None;
+    cold.trie_state.lock().current_root_node = None;
 
     // This candidate mutates the shared path but is never made durable.
     let aborted = [(1, b"account".to_vec(), b"aborted".to_vec())];
@@ -367,7 +383,7 @@ fn warm_root_matches_cold_reload_and_rollback_preserves_committed_baseline() {
     assert_eq!(pending_root(&warm), pending_root(&cold));
     finish_commit(&warm, 2, &warm_snapshot);
     finish_commit(&cold, 2, &cold_snapshot);
-    *cold.current_root_node.lock() = None;
+    cold.trie_state.lock().current_root_node = None;
 
     let third = [
         (1, b"account".to_vec(), b"v3".to_vec()),
@@ -402,7 +418,7 @@ fn test_persist_pending_state_root() {
         handlers.persist_pending_state_root(200),
         Ok(Some(ref persisted)) if persisted.root_hash == expected_root
     ));
-    assert!(handlers.pending_state_root.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
     assert_eq!(handlers.current_root_hash(), Some(expected_root));
 
     let record = handlers.get_state_root(200).expect("persisted record");
@@ -422,7 +438,7 @@ fn test_persist_index_mismatch() {
 
     // Try to finalize with the wrong index without committing the snapshot.
     assert!(handlers.persist_pending_state_root(301).unwrap().is_none());
-    assert!(handlers.pending_state_root.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
     assert!(handlers.get_state_root(300).is_none());
     assert!(handlers.get_state_root(301).is_none());
 }

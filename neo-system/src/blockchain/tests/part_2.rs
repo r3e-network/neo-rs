@@ -622,3 +622,67 @@ async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
         "only the trailing 2 persisted near-tip blocks should be relayed in 15s mode"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_with_shared_context_preserves_attachment_across_restarts() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let context = system.context();
+    let shared = Arc::new(parking_lot::RwLock::new(None));
+
+    let first = Blockchain::new_with_shared_context(system.ledger_context(), Arc::clone(&shared));
+    assert!(first.system_context.is_none());
+
+    *shared.write() = Some(Arc::clone(&context));
+    let restarted =
+        Blockchain::new_with_shared_context(system.ledger_context(), Arc::clone(&shared));
+    assert!(
+        restarted.system_context.is_some(),
+        "restarted actor constructed from shared context must retain AttachSystem state"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
+    let settings = ProtocolSettings::mainnet();
+    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
+    let blockchain = Blockchain::new(system.ledger_context());
+
+    let mut block_a1 = neo_protocol::execution::Block::default();
+    block_a1.header.index = 10;
+    block_a1.header.nonce = 1;
+    let mut block_a2 = neo_protocol::execution::Block::default();
+    block_a2.header.index = 10;
+    block_a2.header.nonce = 2;
+    let mut block_b1 = neo_protocol::execution::Block::default();
+    block_b1.header.index = 10;
+    block_b1.header.nonce = 3;
+
+    blockchain
+        .add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"))
+        .await;
+    blockchain
+        .add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"))
+        .await;
+    assert_eq!(
+        blockchain.cache.unverified_block_count(),
+        1,
+        "same sender must be limited to one unverified candidate per height"
+    );
+
+    blockchain
+        .add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"))
+        .await;
+    assert_eq!(
+        blockchain.cache.unverified_block_count(),
+        2,
+        "distinct sender at same height should still be admitted"
+    );
+
+    blockchain.cache.remove_unverified_index(10);
+    blockchain.prune_unverified_senders_up_to(10);
+    assert!(
+        !blockchain.unverified_senders.lock().contains_key(&10),
+        "pruning persisted height must release sender dedup state"
+    );
+}

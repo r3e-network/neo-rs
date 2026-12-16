@@ -589,3 +589,16 @@ fn batch_flush_reasons_classify_thresholds_and_render_stable_labels() {
     assert_eq!(BatchFlushReason::Urgent.as_str(), "urgent");
     assert_eq!(BatchFlushReason::Shutdown.as_str(), "shutdown");
 }
+
+#[test]
+fn command_bit_set_tracks_multiple_in_flight_get_headers() {
+    let mut sent = CommandBitSet::default();
+    sent.insert(MessageCommand::GetHeaders);
+    sent.insert(MessageCommand::GetHeaders);
+    assert!(sent.contains(MessageCommand::GetHeaders));
+    assert!(sent.take(MessageCommand::GetHeaders));
+    assert!(sent.contains(MessageCommand::GetHeaders));
+    assert!(sent.take(MessageCommand::GetHeaders));
+    assert!(!sent.contains(MessageCommand::GetHeaders));
+    assert!(!sent.take(MessageCommand::GetHeaders));
+}

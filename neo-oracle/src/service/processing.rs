@@ -48,12 +48,17 @@ where
 {
     /// Main request processing loop.
     pub(crate) async fn process_requests_loop(self: Arc<Self>) {
+        use futures::stream::{self, StreamExt};
+
+        const MAX_CONCURRENT_ORACLE_REQUESTS: usize = 8;
+
         while !self.cancel.load(Ordering::SeqCst) {
             let snapshot = self.snapshots.snapshot();
-            self.sync_pending_queue(&snapshot);
-
             let requests = snapshot.get_requests().unwrap_or_default();
+            self.sync_pending_queue_with_requests(&requests);
 
+            let mut seen_urls = HashSet::new();
+            let mut dispatch = Vec::new();
             for (request_id, request) in requests {
                 if self.cancel.load(Ordering::SeqCst) {
                     break;
@@ -63,6 +68,10 @@ where
                     continue;
                 }
 
+                // Multiple pending requests sharing the same URL are resolved
+                // together inside `process_request` via `get_requests_by_url`.
+                // Check queue/dedup state first so skipped requests never block
+                // another pending request for the same URL.
                 let should_process = {
                     let queue = self.pending_queue.lock();
                     queue.get(&request_id).is_none_or(|task| task.tx.is_none())
@@ -71,7 +80,6 @@ where
                     continue;
                 }
 
-                // Check for duplicate requests
                 if self.settings.enable_deduplication && self.is_duplicate_request(request_id) {
                     tracing::debug!(
                         target: "neo::oracle",
@@ -82,21 +90,44 @@ where
                     continue;
                 }
 
-                let mut in_flight_guard = self
-                    .settings
-                    .enable_deduplication
-                    .then(|| InFlightCleanupGuard(&self.dedup, Some(request_id)));
-                if let Err(err) = self.process_request(&snapshot, request_id, request).await {
-                    self.handle_error(&err);
-                    // Clean up in-flight on error immediately (also guarded on drop/abort).
-                    drop(in_flight_guard);
-                } else {
-                    // Mark as completed on success (consumes in_flight inside dedup.complete).
-                    if let Some(guard) = in_flight_guard.as_mut() {
-                        guard.disarm();
-                    }
-                    self.mark_request_completed(request_id);
+                if !seen_urls.insert(request.url.clone()) {
+                    continue;
                 }
+
+                dispatch.push((request_id, request));
+            }
+
+            if !dispatch.is_empty() {
+                let this = Arc::clone(&self);
+                let snapshot_ref = &snapshot;
+                stream::iter(dispatch)
+                    .for_each_concurrent(MAX_CONCURRENT_ORACLE_REQUESTS, |(request_id, request)| {
+                        let this = Arc::clone(&this);
+                        async move {
+                            let mut in_flight_guard = this
+                                .settings
+                                .enable_deduplication
+                                .then(|| InFlightCleanupGuard(&this.dedup, Some(request_id)));
+                            match this
+                                .process_request(snapshot_ref, request_id, request)
+                                .await
+                            {
+                                Ok(processed_ids) => {
+                                    if let Some(guard) = in_flight_guard.as_mut() {
+                                        guard.disarm();
+                                    }
+                                    for id in processed_ids {
+                                        this.mark_request_completed(id);
+                                    }
+                                }
+                                Err(err) => {
+                                    this.handle_error(&err);
+                                    drop(in_flight_guard);
+                                }
+                            }
+                        }
+                    })
+                    .await;
             }
 
             if self.cancel.load(Ordering::SeqCst) {
@@ -172,6 +203,7 @@ where
             }
 
             self.cleanup_finished_cache(now);
+            self.prune_dedup_expired(now);
 
             // Periodically clean up stale in-flight requests (safety measure)
             if self.settings.enable_deduplication {
@@ -196,13 +228,8 @@ where
     }
 
     /// Drops pending-queue entries whose request is no longer on-chain.
-    pub(crate) fn sync_pending_queue(&self, snapshot: &S::Snapshot) {
-        let offchain = snapshot
-            .get_requests()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<HashSet<_>>();
+    pub(crate) fn sync_pending_queue_with_requests(&self, requests: &[(u64, OracleRequest)]) {
+        let offchain = requests.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
 
         let mut queue = self.pending_queue.lock();
         queue.retain(|id, _| offchain.contains(id));
@@ -379,13 +406,13 @@ where
         .await
     }
 
-    /// Processes a single oracle request.
+    /// Processes a single oracle URL batch and returns all matching processed request IDs.
     pub(crate) async fn process_request(
         &self,
         snapshot: &S::Snapshot,
         request_id: u64,
         request: OracleRequest,
-    ) -> Result<(), OracleServiceError> {
+    ) -> Result<Vec<u64>, OracleServiceError> {
         tracing::debug!(
             target: "neo::oracle",
             request_id,
@@ -409,92 +436,114 @@ where
             .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
 
         let mut tasks = Vec::new();
+        let mut processed_ids = Vec::with_capacity(response_pairs.len());
         for (pending_id, pending_request) in response_pairs {
-            let (response_code, response_result) =
-                apply_oracle_filter(code, &data, pending_request.filter.as_deref(), request_id);
+            let outcome: Result<Vec<_>, OracleServiceError> = async {
+                let (response_code, response_result) =
+                    apply_oracle_filter(code, &data, pending_request.filter.as_deref(), request_id);
 
-            // The builder reports the effective code, which may have been
-            // downgraded to `ResponseTooLarge` or `InsufficientFunds`.
-            let (response_tx, response_code) = self.tx_builder.build_response_tx(
-                snapshot,
-                &pending_request,
-                pending_id,
-                response_code,
-                response_result,
-                &oracle_nodes,
-                self.settings.network,
-                false,
-            )?;
-
-            let (backup_tx, _) = self.tx_builder.build_response_tx(
-                snapshot,
-                &pending_request,
-                pending_id,
-                OracleResponseCode::ConsensusUnreachable,
-                Vec::new(),
-                &oracle_nodes,
-                self.settings.network,
-                true,
-            )?;
-
-            tracing::debug!(
-                target: "neo::oracle",
-                request_id,
-                pending_id,
-                response_hash = %response_tx.hash(),
-                backup_hash = %backup_tx.hash(),
-                code = ?response_code,
-                "oracle response transactions built"
-            );
-
-            let wallet = self.wallet.read().clone().ok_or_else(|| {
-                OracleServiceError::Processing("wallet not available".to_string())
-            })?;
-            let accounts = wallet.oracle_accounts(&oracle_nodes);
-            if accounts.is_empty() {
-                return Err(OracleServiceError::Processing(
-                    "wallet has no unlocked designated oracle account".to_string(),
-                ));
-            }
-            let tx_data = get_sign_data_vec(&response_tx, self.settings.network)
-                .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
-            let backup_data = get_sign_data_vec(&backup_tx, self.settings.network)
-                .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
-
-            for (account, oracle_pub) in accounts {
-                let tx_sign = self
-                    .sign_response_transaction(
-                        pending_id,
-                        account,
-                        &response_tx,
-                        tx_data.clone(),
-                        false,
-                    )
-                    .await?;
-                let backup_sign = self
-                    .sign_response_transaction(
-                        pending_id,
-                        account,
-                        &backup_tx,
-                        backup_data.clone(),
-                        true,
-                    )
-                    .await?;
-
-                self.add_response_tx_sign(
+                // The builder reports the effective code, which may have been
+                // downgraded to `ResponseTooLarge` or `InsufficientFunds`.
+                let (response_tx, response_code) = self.tx_builder.build_response_tx(
                     snapshot,
+                    &pending_request,
                     pending_id,
-                    oracle_pub.clone(),
-                    tx_sign.clone(),
-                    Some(response_tx.clone()),
-                    Some(backup_tx.clone()),
-                    Some(backup_sign),
+                    response_code,
+                    response_result,
+                    &oracle_nodes,
+                    self.settings.network,
+                    false,
                 )?;
 
-                tasks.push(
-                    self.send_response_signature(pending_id, tx_sign, account, oracle_pub)
-                        .await?,
+                let (backup_tx, _) = self.tx_builder.build_response_tx(
+                    snapshot,
+                    &pending_request,
+                    pending_id,
+                    OracleResponseCode::ConsensusUnreachable,
+                    Vec::new(),
+                    &oracle_nodes,
+                    self.settings.network,
+                    true,
+                )?;
+
+                tracing::debug!(
+                    target: "neo::oracle",
+                    request_id,
+                    pending_id,
+                    response_hash = %response_tx.hash(),
+                    backup_hash = %backup_tx.hash(),
+                    code = ?response_code,
+                    "oracle response transactions built"
                 );
+
+                let wallet = self.wallet.read().clone().ok_or_else(|| {
+                    OracleServiceError::Processing("wallet not available".to_string())
+                })?;
+                let accounts = wallet.oracle_accounts(&oracle_nodes);
+                if accounts.is_empty() {
+                    return Err(OracleServiceError::Processing(
+                        "wallet has no unlocked designated oracle account".to_string(),
+                    ));
+                }
+                let tx_data = get_sign_data_vec(&response_tx, self.settings.network)
+                    .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
+                let backup_data = get_sign_data_vec(&backup_tx, self.settings.network)
+                    .map_err(|error| OracleServiceError::Processing(error.to_string()))?;
+
+                let mut item_tasks = Vec::with_capacity(accounts.len());
+                for (account, oracle_pub) in accounts {
+                    let tx_sign = self
+                        .sign_response_transaction(
+                            pending_id,
+                            account,
+                            &response_tx,
+                            tx_data.clone(),
+                            false,
+                        )
+                        .await?;
+                    let backup_sign = self
+                        .sign_response_transaction(
+                            pending_id,
+                            account,
+                            &backup_tx,
+                            backup_data.clone(),
+                            true,
+                        )
+                        .await?;
+
+                    self.add_response_tx_sign(
+                        snapshot,
+                        pending_id,
+                        oracle_pub.clone(),
+                        tx_sign.clone(),
+                        Some(response_tx.clone()),
+                        Some(backup_tx.clone()),
+                        Some(backup_sign),
+                    )?;
+
+                    item_tasks.push(
+                        self.send_response_signature(pending_id, tx_sign, account, oracle_pub)
+                            .await?,
+                    );
+                }
+                Ok(item_tasks)
+            }
+            .await;
+
+            match outcome {
+                Ok(mut item_tasks) => {
+                    tasks.append(&mut item_tasks);
+                    processed_ids.push(pending_id);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "neo::oracle",
+                        request_id,
+                        pending_id,
+                        %error,
+                        "oracle response processing failed for request; skipping"
+                    );
+                }
             }
         }
 
@@ -503,7 +552,7 @@ where
         }
 
         tracing::debug!(target: "neo::oracle", request_id, "oracle request processed");
-        Ok(())
+        Ok(processed_ids)
     }
 }
 

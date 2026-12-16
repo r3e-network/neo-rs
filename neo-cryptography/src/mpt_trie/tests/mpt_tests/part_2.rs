@@ -519,8 +519,12 @@ fn branch_hash_preimage_matches_canonical_child_writer() {
     let actual = branch.to_array_without_reference().unwrap();
     let mut writer = BinaryWriter::new();
     writer.write_u8(NodeType::BranchNode.to_byte()).unwrap();
-    for child in branch.children() {
-        child.serialize_as_child(&mut writer).unwrap();
+    for slot in branch.children() {
+        if let Some(child) = slot.as_deref() {
+            child.serialize_as_child(&mut writer).unwrap();
+        } else {
+            writer.write_u8(NodeType::Empty.to_byte()).unwrap();
+        }
     }
     assert_eq!(actual, writer.into_bytes());
 }

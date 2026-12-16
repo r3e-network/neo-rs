@@ -2,6 +2,7 @@ use super::{Block, Header, Transaction};
 use neo_codec::serializable::helper::{get_var_size_serializable_slice, serialize_array};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::MerkleTree;
+use neo_primitives::UInt256;
 use std::collections::HashSet;
 
 /// Wire transaction-count cap, distinct from runtime consensus limits.
@@ -22,14 +23,11 @@ impl Serializable for Block {
         let header = <Header as Serializable>::deserialize(reader)?;
         // Count-only wire cap: there is deliberately no 2 MiB byte-size cap.
         let count = reader.read_var_int(BLOCK_MAX_TX_WIRE_LIMIT as u64)? as usize;
-        let mut seen = HashSet::with_capacity(count.min(1024));
+        let mut seen: HashSet<UInt256> = HashSet::with_capacity(count.min(1024));
         let mut hashes = Vec::with_capacity(count.min(512));
         let mut transactions = Vec::with_capacity(count.min(512));
         for _ in 0..count {
-            let tx = <Transaction as Serializable>::deserialize(reader)?;
-            let hash = tx.try_hash().map_err(|e| {
-                IoError::invalid_data(format!("Invalid transaction in block: Codec error: {e}"))
-            })?;
+            let (tx, hash) = Transaction::deserialize_with_hash(reader)?;
             if !seen.insert(hash) {
                 return Err(IoError::invalid_data(format!(
                     "Duplicate transactions on a block: {hash}"

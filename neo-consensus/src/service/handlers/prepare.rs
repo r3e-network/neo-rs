@@ -55,12 +55,22 @@ impl ConsensusService {
         );
 
         let expected_primary = self.context.primary_index();
-        let prepare_request = PrepareRequestMessage::deserialize_body(
+        let Ok(prepare_request) = PrepareRequestMessage::deserialize_body_bounded(
             &payload.data,
             payload.block_index,
             payload.view_number,
             payload.validator_index,
-        )?;
+            self.context.max_transactions_per_block,
+        )?
+        else {
+            warn!(
+                validator = payload.validator_index,
+                limit = self.context.max_transactions_per_block,
+                "PrepareRequest rejected: exceeds MaxTransactionsPerBlock"
+            );
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            return Ok(());
+        };
         prepare_request.validate(expected_primary)?;
 
         // C# `OnPrepareRequestReceived` rejects a proposal that disagrees with the

@@ -48,6 +48,8 @@ pub struct StorageIterator {
     current_mapped: Option<(StorageKey, StorageItem)>,
     /// Current position
     current: Option<usize>,
+    /// Final yielded entry retained when `try_next()` reaches end-of-stream (C# `Current`).
+    last_entry: Option<(StorageKey, LiveStorageItem)>,
     /// Prefix length to remove
     prefix_length: usize,
     /// Find options
@@ -74,6 +76,7 @@ impl StorageIterator {
             transform: None,
             current_mapped: None,
             current: None,
+            last_entry: None,
             prefix_length,
             options,
             exhausted: false,
@@ -104,6 +107,7 @@ impl StorageIterator {
             transform: None,
             current_mapped: None,
             current: None,
+            last_entry: None,
             prefix_length,
             options,
             exhausted: false,
@@ -140,6 +144,7 @@ impl StorageIterator {
             transform: None,
             current_mapped: None,
             current: None,
+            last_entry: None,
             prefix_length: strip_prefix_len,
             options,
             exhausted: false,
@@ -203,39 +208,44 @@ impl StorageIterator {
         &self,
         limits: &ExecutionEngineLimits,
     ) -> Result<(StackItem, i64), String> {
-        if self.exhausted {
-            return Err("Iterator has already ended".to_string());
-        }
-        let Some(idx) = self.current else {
-            return Err("Iterator is not positioned at a valid element".to_string());
+        let (key, cell, owned_raw) = if self.exhausted {
+            if let Some((mapped_key, mapped_item)) = &self.current_mapped {
+                (mapped_key, None, Some(mapped_item.value_bytes().to_vec()))
+            } else if let Some((last_key, last_cell)) = &self.last_entry {
+                (last_key, Some(last_cell), None)
+            } else {
+                return Err("Iterator has already ended".to_string());
+            }
+        } else {
+            let Some(idx) = self.current else {
+                return Err("Iterator is not positioned at a valid element".to_string());
+            };
+            let Some((item_key, item_cell)) = self.items.get(idx) else {
+                return Err("Iterator is out of range".to_string());
+            };
+            if let Some((mapped_key, mapped_item)) = &self.current_mapped {
+                (mapped_key, None, Some(mapped_item.value_bytes().to_vec()))
+            } else {
+                (item_key, Some(item_cell), None)
+            }
         };
-        if idx >= self.items.len() {
-            return Err("Iterator is out of range".to_string());
-        }
-        self.value_with_bytes_at(idx, limits)
+        self.value_with_bytes_for_entry(key, cell, owned_raw, limits)
     }
 
     /// Returns the current value together with the number of bytes deserialized
     /// to produce it (C# v3.11.2 `StorageIterator.Value(out int bytesDeserialized)`).
     pub(crate) fn value_with_bytes(&self) -> (StackItem, i64) {
-        let Some(idx) = self.current.filter(|&i| i < self.items.len()) else {
-            return (StackItem::Null, 0);
-        };
-        self.value_with_bytes_at(idx, &ExecutionEngineLimits::default())
+        self.try_value_with_bytes(&ExecutionEngineLimits::default())
             .unwrap_or((StackItem::Null, 0))
     }
 
-    fn value_with_bytes_at(
+    fn value_with_bytes_for_entry(
         &self,
-        idx: usize,
+        key: &StorageKey,
+        cell: Option<&LiveStorageItem>,
+        owned_raw: Option<Vec<u8>>,
         limits: &ExecutionEngineLimits,
     ) -> Result<(StackItem, i64), String> {
-        let (key, owned_raw) = if let Some((mapped_key, mapped_item)) = &self.current_mapped {
-            (mapped_key, Some(mapped_item.value_bytes().to_vec()))
-        } else {
-            (&self.items[idx].0, None)
-        };
-
         // Get key bytes
         let mut key_bytes = key.suffix().to_vec();
 
@@ -245,10 +255,28 @@ impl StorageIterator {
             key_bytes = key_bytes[self.prefix_length..].to_vec();
         }
 
+        // Fast path for KeysOnly without value-transform options: avoid cloning raw storage values.
+        if self.options.contains(FindOptions::KeysOnly)
+            && !self.options.intersects(
+                FindOptions::ValuesOnly
+                    | FindOptions::DeserializeValues
+                    | FindOptions::PickField0
+                    | FindOptions::PickField1,
+            )
+        {
+            return Ok((StackItem::from_byte_string(key_bytes), 0));
+        }
+
         // Read the StorageItem cell captured at Seek time: updated in-place on Put
         // for keys that were in `_dictionary`, untouched by Delete or newly added keys.
-        let raw_value =
-            owned_raw.unwrap_or_else(|| self.items[idx].1.read().value_bytes().to_vec());
+        let raw_value = match owned_raw {
+            Some(bytes) => bytes,
+            None => cell
+                .expect("cell must be present when owned_raw is None")
+                .read()
+                .value_bytes()
+                .to_vec(),
+        };
         let mut bytes_deserialized = 0i64;
         let mut value_item = if self.options.contains(FindOptions::DeserializeValues) {
             let (item, bytes_read) =
@@ -256,7 +284,7 @@ impl StorageIterator {
             bytes_deserialized = bytes_read;
             item
         } else {
-            StackItem::from_byte_string(raw_value.clone())
+            StackItem::from_byte_string(raw_value)
         };
 
         // Pick field if requested
@@ -320,9 +348,11 @@ impl StorageIterator {
                 }
                 next_idx += 1;
             }
-            self.current = None;
-            self.current_mapped = None;
-            self.exhausted = true;
+            let last_entry = self.current.and_then(|idx| self.items.get(idx).cloned());
+            let last_mapped = self.current_mapped.take();
+            self.dispose();
+            self.last_entry = last_entry;
+            self.current_mapped = last_mapped;
             return Ok(false);
         }
         Ok(match self.current {
@@ -331,7 +361,7 @@ impl StorageIterator {
                     self.current = Some(0);
                     true
                 } else {
-                    self.exhausted = true;
+                    self.dispose();
                     false
                 }
             }
@@ -340,8 +370,9 @@ impl StorageIterator {
                     self.current = Some(idx + 1);
                     true
                 } else {
-                    self.current = None;
-                    self.exhausted = true;
+                    let last_entry = self.items.get(idx).cloned();
+                    self.dispose();
+                    self.last_entry = last_entry;
                     false
                 }
             }
@@ -360,11 +391,13 @@ impl Iter for StorageIterator {
 
     fn dispose(&mut self) {
         self.items.clear();
+        self.items.shrink_to_fit();
         self.lazy_query = None;
         self.snapshot = None;
         self.transform = None;
         self.current_mapped = None;
         self.current = None;
+        self.last_entry = None;
         self.exhausted = true;
     }
 }
@@ -613,20 +646,35 @@ mod tests {
     }
 
     #[test]
-    fn try_value_with_bytes_rejects_unpositioned_exhausted_and_disposed_iterators() {
+    fn try_value_with_bytes_matches_csharp_before_first_exhausted_and_disposed_iterators() {
         let items = create_test_items(1);
         let mut iter = StorageIterator::new(items, 0, FindOptions::None);
 
         let limits = ExecutionEngineLimits::default();
         assert!(iter.try_value_with_bytes(&limits).is_err());
         assert!(iter.next());
-        assert!(iter.try_value_with_bytes(&limits).is_ok());
+        let current_val = iter
+            .try_value_with_bytes(&limits)
+            .expect("positioned item")
+            .0;
         assert!(!iter.next());
         assert!(!iter.next());
-        assert!(iter.try_value_with_bytes(&limits).is_err());
+        // Non-empty iterator retains the last yielded element after Next() returns false.
+        assert_eq!(
+            iter.try_value_with_bytes(&limits)
+                .expect("exhausted non-empty iterator retains last entry")
+                .0,
+            current_val
+        );
 
         iter.dispose();
         assert!(iter.try_value_with_bytes(&limits).is_err());
+
+        // Empty iterator has no last yielded entry after Next() returns false.
+        let mut empty = StorageIterator::new(Vec::new(), 0, FindOptions::None);
+        assert!(empty.try_value_with_bytes(&limits).is_err());
+        assert!(!empty.next());
+        assert!(empty.try_value_with_bytes(&limits).is_err());
     }
 
     #[test]
@@ -734,5 +782,46 @@ mod tests {
         // Uncached backing entry retains its Seek-time value despite subsequent Update.
         assert!(iter.next());
         assert_eq!(iter.value(), StackItem::from_byte_string(b"old2"));
+    }
+
+    #[test]
+    fn exhausted_iterator_releases_backing_items() {
+        let rows = vec![(
+            StorageKey::new(1, b"k1".to_vec()),
+            StorageItem::from_bytes(b"v1".to_vec()),
+        )];
+        let mut iter = StorageIterator::new(rows, 0, FindOptions::None);
+        assert_eq!(iter.items.len(), 1);
+        assert!(iter.next());
+        assert_eq!(iter.items.len(), 1);
+        assert!(!iter.next());
+        assert!(iter.items.is_empty());
+        assert!(iter.snapshot.is_none());
+        assert!(iter.lazy_query.is_none());
+        // Non-empty iterator retains the last yielded element after Next() -> false,
+        // matching C# StorageIterator / IEnumerator.Current.
+        assert_eq!(
+            iter.try_value_with_bytes(&ExecutionEngineLimits::default())
+                .expect("last yielded entry retained after exhaustion")
+                .0,
+            StackItem::from_struct(vec![
+                StackItem::from_byte_string(b"k1"),
+                StackItem::from_byte_string(b"v1"),
+            ])
+        );
+
+        // Empty iterator returns false and errs on Value().
+        let mut empty = StorageIterator::new(Vec::new(), 0, FindOptions::None);
+        assert!(
+            empty
+                .try_value_with_bytes(&ExecutionEngineLimits::default())
+                .is_err()
+        );
+        assert!(!empty.next());
+        assert!(
+            empty
+                .try_value_with_bytes(&ExecutionEngineLimits::default())
+                .is_err()
+        );
     }
 }

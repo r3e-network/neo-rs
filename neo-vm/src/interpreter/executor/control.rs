@@ -133,7 +133,11 @@ fn optional_branch_target(ip: usize, offset: i32, mnemonic: &str) -> Result<Opti
     if offset == 0 {
         return Ok(None);
     }
-    Ok(Some(raw_branch_target(ip, offset, mnemonic)?))
+    let target = raw_branch_target(ip, offset, mnemonic)?;
+    if target < 0 {
+        return Ok(None);
+    }
+    Ok(Some(target))
 }
 
 fn raw_branch_target(ip: usize, offset: i32, mnemonic: &str) -> Result<isize, String> {

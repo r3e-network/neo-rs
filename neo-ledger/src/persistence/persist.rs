@@ -1,4 +1,5 @@
 use super::*;
+
 /// Persists one canonical block through the pure 15-step pipeline.
 ///
 /// See the module documentation for the immutable step order. This function performs no
@@ -87,12 +88,12 @@ pub fn persist_block_with_loop_strategy(
     let base_snapshot = transaction.base_snapshot();
 
     // Step 5 — pre-compute transaction hashes (fail-closed before any engine work).
-    // Hashing is pure and order-independent. Indexed parallel collection preserves
-    // transaction order, including which error is returned first.
+    // Hashing is pure and order-independent. Only dispatch to rayon for large
+    // blocks (512+ txs) where parallel SHA-256 outweighs thread-pool wakeup cost.
     use rayon::prelude::*;
     let transaction_hashes = {
         let _stage = StageTimer::new(profiler, PersistenceStage::TransactionHash);
-        let hashes = if persisting_block.transactions.len() >= 16 {
+        let hashes = if persisting_block.transactions.len() >= 512 {
             persisting_block
                 .transactions
                 .par_iter()
@@ -114,7 +115,11 @@ pub fn persist_block_with_loop_strategy(
     };
 
     // Steps 6/7 — OnPersist native execution and receipt.
-    let mut receipts = Vec::with_capacity(persisting_block.transactions.len() + 2);
+    let mut receipts = if detailed {
+        Vec::with_capacity(persisting_block.transactions.len() + 2)
+    } else {
+        Vec::new()
+    };
     let mut on_persist = {
         let _stage = StageTimer::new(profiler, PersistenceStage::OnPersist);
         let mut engine =
@@ -127,56 +132,88 @@ pub fn persist_block_with_loop_strategy(
         engine
     };
 
-    // Step 8 — seed native-only contract states + shared native cache handle.
-    let seeded = on_persist.seed_native_contracts();
-    let native_cache = on_persist.native_cache_handle();
+    // Step 9 — take the ledger transaction state token from the OnPersist engine
+    // before transitioning (for empty blocks) or seeding children.
+    let tx_states: LedgerTransactionStates = on_persist.take_transaction_states();
 
-    // Step 9 — take the ledger transaction state token from the OnPersist engine.
-    let mut tx_states: LedgerTransactionStates = on_persist.take_transaction_states();
+    // Step 8–11 — For transaction-free blocks whose engine port supports in-place reuse,
+    // transition the OnPersist engine straight to PostPersist without seeding child state
+    // or opening a second VM instance.
+    let mut transition_states = if persisting_block.transactions.is_empty() {
+        on_persist.try_transition_to_post_persist(tx_states)
+    } else {
+        Some(tx_states)
+    };
 
-    // Step 10 — per-transaction application loop.
-    //
-    // The canonical serial loop over one shared child overlay is [`execute_serially`];
-    // a caller-supplied strategy may replace it. Either way the outcome is folded back
-    // in block order so steps 11-15 see exactly what the serial loop would have produced.
-    {
-        let _stage = StageTimer::new(profiler, PersistenceStage::TransactionLoop);
-        let context = TransactionLoopContext {
-            block: &persisting_block,
-            transaction_hashes: &transaction_hashes,
-            base_snapshot: &base_snapshot,
-            seeded: &seeded,
-            native_cache: &native_cache,
-            detailed,
-            fault_capacity,
-            profiler,
-        };
-        let outcome = match strategy {
-            Some(strategy) => strategy.execute(engines, &context, tx_states)?,
-            None => execute_serially(engines, &context, tx_states)?,
-        };
-        tx_states = outcome.transaction_states;
-        receipts.extend(outcome.receipts);
-        for observation in outcome.faults {
-            fault_buffer.push(observation);
+    if let Some(mut tx_states) = transition_states.take() {
+        // Step 8 — seed native-only contract states + shared native cache handle.
+        let seeded = on_persist.seed_native_contracts();
+        let native_cache = on_persist.native_cache_handle();
+        // The OnPersist engine is no longer needed for non-empty blocks: release
+        // it before the transaction loop so its pooled instance can be reused
+        // immediately and no handle keeps the shared payload block Arc alive
+        // until the runtime cache records the block.
+        drop(on_persist);
+
+        // Step 10 — per-transaction application loop.
+        //
+        // The canonical serial loop over one shared child overlay is [`execute_serially`];
+        // a caller-supplied strategy may replace it. Either way the outcome is folded back
+        // in block order so steps 11-15 see exactly what the serial loop would have produced.
+        {
+            let _stage = StageTimer::new(profiler, PersistenceStage::TransactionLoop);
+            let context = TransactionLoopContext {
+                block: &persisting_block,
+                transaction_hashes: &transaction_hashes,
+                base_snapshot: &base_snapshot,
+                seeded: &seeded,
+                native_cache: &native_cache,
+                detailed,
+                fault_capacity,
+                profiler,
+            };
+            let outcome = match strategy {
+                Some(strategy) => strategy.execute(engines, &context, tx_states)?,
+                None => execute_serially(engines, &context, tx_states)?,
+            };
+            tx_states = outcome.transaction_states;
+            receipts.extend(outcome.receipts);
+            for observation in outcome.faults {
+                fault_buffer.push(observation);
+            }
+            fault_buffer.dropped = fault_buffer.dropped.saturating_add(outcome.dropped_faults);
         }
-        fault_buffer.dropped = fault_buffer.dropped.saturating_add(outcome.dropped_faults);
-    }
 
-    // Step 11 — PostPersist native execution over the merged base snapshot.
-    {
-        let _stage = StageTimer::new(profiler, PersistenceStage::PostPersist);
-        let mut post_persist = engines.open_post_persist(
-            Arc::clone(&base_snapshot),
-            Arc::clone(&persisting_block),
-            &seeded,
-            &native_cache,
-        )?;
-        post_persist.set_transaction_states(tx_states);
-        post_persist.native_post_persist()?;
-        post_persist.record_native_persist_success();
-        if detailed {
-            receipts.push(post_persist.execution_receipt());
+        // Step 11 — PostPersist native execution over the merged base snapshot.
+        {
+            let _stage = StageTimer::new(profiler, PersistenceStage::PostPersist);
+            let mut post_persist = engines.open_post_persist(
+                Arc::clone(&base_snapshot),
+                Arc::clone(&persisting_block),
+                &seeded,
+                &native_cache,
+            )?;
+            post_persist.set_transaction_states(tx_states);
+            post_persist.native_post_persist()?;
+            post_persist.record_native_persist_success();
+            if detailed {
+                receipts.push(post_persist.execution_receipt());
+            }
+        }
+    } else {
+        {
+            let _stage = StageTimer::new(profiler, PersistenceStage::TransactionLoop);
+            if let Some(strategy) = strategy {
+                strategy.on_empty_block_skipped();
+            }
+        }
+        {
+            let _stage = StageTimer::new(profiler, PersistenceStage::PostPersist);
+            on_persist.native_post_persist()?;
+            on_persist.record_native_persist_success();
+            if detailed {
+                receipts.push(on_persist.execution_receipt());
+            }
         }
     }
 

@@ -64,6 +64,9 @@ impl BanEntry {
     }
 }
 
+/// Upper bound on tracked banned IP entries (bounds memory under IPv6 `/64` churn).
+pub(super) const MAX_BAN_ENTRIES: usize = 16_384;
+
 /// Manages a list of banned peers with automatic expiration.
 #[derive(Debug, Clone, Default)]
 pub struct BanList {
@@ -99,6 +102,25 @@ impl BanList {
         };
         let entry = BanEntry::new(ip, duration, reason);
         self.bans.insert(ip, entry);
+        self.enforce_capacity();
+    }
+
+    fn enforce_capacity(&mut self) {
+        if self.bans.len() <= MAX_BAN_ENTRIES {
+            return;
+        }
+        self.cleanup_expired();
+        while self.bans.len() > MAX_BAN_ENTRIES {
+            let Some(oldest_ip) = self
+                .bans
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at_unix())
+                .map(|(ip, _)| *ip)
+            else {
+                break;
+            };
+            self.bans.remove(&oldest_ip);
+        }
     }
 
     /// Unbans a peer.
@@ -120,7 +142,9 @@ impl BanList {
                 }
             }
         }
-        Self { bans }
+        let mut list = Self { bans };
+        list.enforce_capacity();
+        list
     }
 
     /// Returns true if the IP address is currently banned.
@@ -349,5 +373,16 @@ mod ban_list_tests {
         bans.ban(v4_mapped, Duration::from_secs(120), "mapped ban");
         assert!(bans.is_banned(&v4));
         assert_eq!(bans.get_ban(&v4).expect("v4 lookup").ip, v4);
+    }
+
+    #[test]
+    fn ban_list_enforces_max_entries_capacity() {
+        let mut bans = BanList::new();
+        for i in 0..=(super::MAX_BAN_ENTRIES + 64) {
+            let octets = (i as u32).to_be_bytes();
+            let ip = IpAddr::V4(Ipv4Addr::new(10, octets[1], octets[2], octets[3]));
+            bans.ban(ip, Duration::from_secs(600), "churn");
+        }
+        assert!(bans.bans.len() <= super::MAX_BAN_ENTRIES);
     }
 }

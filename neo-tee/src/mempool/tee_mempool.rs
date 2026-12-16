@@ -116,6 +116,101 @@ pub struct ResolveSummary {
     pub rejected: usize,
 }
 
+/// Upper bound on raw transaction payload size admitted into [`TeeMempool`] (1 MiB).
+const MAX_TEE_TX_DATA_BYTES: usize = 1024 * 1024;
+
+/// Incremental O(log N) fee multiset maintaining exact `fees.select_nth_unstable(len / 2)` semantics.
+#[derive(Debug, Default)]
+pub(super) struct FeeMedianTracker {
+    lower: BTreeMap<i64, usize>,
+    lower_len: usize,
+    upper: BTreeMap<i64, usize>,
+    upper_len: usize,
+}
+
+impl FeeMedianTracker {
+    pub(super) fn insert(&mut self, fee: i64) {
+        if self
+            .lower
+            .keys()
+            .next_back()
+            .is_some_and(|&max_lower| fee <= max_lower)
+        {
+            *self.lower.entry(fee).or_insert(0) += 1;
+            self.lower_len += 1;
+        } else {
+            *self.upper.entry(fee).or_insert(0) += 1;
+            self.upper_len += 1;
+        }
+        self.rebalance();
+    }
+
+    pub(super) fn remove(&mut self, fee: i64) {
+        if Self::decrement(&mut self.lower, fee) {
+            self.lower_len -= 1;
+            self.rebalance();
+        } else if Self::decrement(&mut self.upper, fee) {
+            self.upper_len -= 1;
+            self.rebalance();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.lower.clear();
+        self.upper.clear();
+        self.lower_len = 0;
+        self.upper_len = 0;
+    }
+
+    pub(super) fn median(&self) -> i64 {
+        self.upper.keys().next().copied().unwrap_or(0)
+    }
+
+    fn decrement(map: &mut BTreeMap<i64, usize>, key: i64) -> bool {
+        if let Some(count) = map.get_mut(&key) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                map.remove(&key);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_last(map: &mut BTreeMap<i64, usize>) -> Option<i64> {
+        let (&key, _) = map.iter().next_back()?;
+        Self::decrement(map, key);
+        Some(key)
+    }
+
+    fn pop_first(map: &mut BTreeMap<i64, usize>) -> Option<i64> {
+        let (&key, _) = map.iter().next()?;
+        Self::decrement(map, key);
+        Some(key)
+    }
+
+    fn rebalance(&mut self) {
+        while self.lower_len > self.upper_len {
+            let Some(val) = Self::pop_last(&mut self.lower) else {
+                break;
+            };
+            self.lower_len -= 1;
+            *self.upper.entry(val).or_insert(0) += 1;
+            self.upper_len += 1;
+        }
+        while self.upper_len > self.lower_len + 1 {
+            let Some(val) = Self::pop_first(&mut self.upper) else {
+                break;
+            };
+            self.upper_len -= 1;
+            *self.lower.entry(val).or_insert(0) += 1;
+            self.lower_len += 1;
+        }
+    }
+}
+
 /// A transaction in the TEE mempool
 #[derive(Debug, Clone)]
 pub struct TeeMempoolEntry {
@@ -146,6 +241,15 @@ pub struct TeeMempoolEntry {
     /// once resolved; production keeps resolved payloads inside the enclave
     /// boundary only.
     pub resolved_data: Option<Vec<u8>>,
+}
+
+impl Drop for TeeMempoolEntry {
+    fn drop(&mut self) {
+        self.data.zeroize();
+        if let Some(resolved) = &mut self.resolved_data {
+            resolved.zeroize();
+        }
+    }
 }
 
 /// Internal content-encryption engine handle for an encrypted mempool.
@@ -189,6 +293,8 @@ pub struct TeeMempool {
     transactions: RwLock<HashMap<[u8; 32], TeeMempoolEntry>>,
     /// Transactions sorted by ordering key
     ordered: RwLock<BTreeMap<OrderingKey, [u8; 32]>>,
+    /// Incremental fee distribution tracker for O(log N) reference-fee median lookup
+    fee_tracker: RwLock<FeeMedianTracker>,
     /// Current sequence number (monotonic)
     sequence_counter: RwLock<u64>,
     /// Current batch ID
@@ -247,6 +353,7 @@ impl TeeMempool {
     pub fn clear(&self) {
         self.transactions.write().clear();
         self.ordered.write().clear();
+        self.fee_tracker.write().clear();
         info!("TEE mempool cleared");
     }
 
@@ -279,8 +386,8 @@ impl TeeMempool {
 
 fn derive_secp256r1_key_from_sealing_key(sealing_key: &[u8; 32]) -> TeeResult<[u8; 32]> {
     // Derive a stable signing key from the sealing key.
-    // The `p256` backend rejects invalid scalar values, so probe a few domain-separated hashes.
-    for counter in 0u8..16u8 {
+    // The `p256` backend rejects invalid scalar values, so probe up to 256 domain-separated hashes.
+    for counter in 0u8..=u8::MAX {
         let mut hasher = Sha256Hasher::new();
         hasher.update(b"neo-tee-ordering-proof-key-v1");
         hasher.update(sealing_key);

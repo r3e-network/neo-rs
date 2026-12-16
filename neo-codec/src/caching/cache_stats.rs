@@ -39,6 +39,22 @@ impl CacheCounters {
         self.misses.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records `count` lookups served from the cache in a single atomic update.
+    #[inline]
+    pub fn record_hits(&self, count: u64) {
+        if count > 0 {
+            self.hits.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` lookups the cache could not serve in a single atomic update.
+    #[inline]
+    pub fn record_misses(&self, count: u64) {
+        if count > 0 {
+            self.misses.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Records one entry dropped to honour a bound.
     #[inline]
     pub fn record_eviction(&self) {

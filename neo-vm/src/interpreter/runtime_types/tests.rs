@@ -136,3 +136,39 @@ fn counted_items_counts_suspended_slot_entries_too() {
         3 + 2
     );
 }
+
+#[test]
+fn try_with_negative_target_pointer_is_treated_as_absent() {
+    use crate::OpCode;
+
+    // 1. Negative catch pointer => HasCatch == false, so THROW propagates after finally and faults.
+    // 0: TRY(-5, 5), 3: PUSH0, 4: THROW, 5: NOP, 6: ENDFINALLY, 7: RET
+    let unhandled_script = vec![
+        OpCode::TRY.byte(),
+        (-5i8) as u8,
+        5i8 as u8,
+        OpCode::PUSH0.byte(),
+        OpCode::THROW.byte(),
+        OpCode::NOP.byte(),
+        OpCode::ENDFINALLY.byte(),
+        OpCode::RET.byte(),
+    ];
+    assert!(crate::interpret(&unhandled_script).is_err());
+
+    // 2. Positive catch pointer + negative finally pointer => HasFinally == false, catch catches & cleans up.
+    // 0: TRY(5, -5), 3: PUSH0, 4: THROW, 5: DROP, 6: PUSH1, 7: ENDTRY(2), 9: RET
+    let handled_script = vec![
+        OpCode::TRY.byte(),
+        5i8 as u8,
+        (-5i8) as u8,
+        OpCode::PUSH0.byte(),
+        OpCode::THROW.byte(),
+        OpCode::DROP.byte(),
+        OpCode::PUSH1.byte(),
+        OpCode::ENDTRY.byte(),
+        2i8 as u8,
+        OpCode::RET.byte(),
+    ];
+    let ok = crate::interpret(&handled_script).expect("negative finally ignored");
+    assert_eq!(ok.stack, vec![crate::StackValue::Integer(1)]);
+}

@@ -1,35 +1,70 @@
 use crate::hash_utils::{default_xx_hash3_seed, hash_code_combine_i32, xx_hash3_32};
 use neo_primitives::{UInt160, UInt256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use smallvec::SmallVec;
 use std::fmt;
 
 /// Storage key for Neo blockchain.
 ///
 /// Represents the keys in contract storage, matching C# Neo.SmartContract.StorageKey exactly.
 /// Combines a contract ID with a key suffix to form a unique storage key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Suffixes up to 36 bytes (`UInt160`, `UInt256`, MPT node hashes) are stored inline
+/// without heap allocation.
+#[derive(Clone, Debug)]
 pub struct StorageKey {
     /// Contract ID (native contracts use negative IDs).
     pub id: i32,
-    /// Key suffix (variable length).
-    key: Vec<u8>,
-    /// Cached full key (optional).
-    #[serde(skip)]
-    cache: Option<Vec<u8>>,
+    /// Key suffix (inline up to 36 bytes).
+    key: SmallVec<[u8; 36]>,
+    /// True only when constructed from raw bytes shorter than 4 bytes (`from_bytes` / `From<Vec<u8>>`).
+    is_short_raw: bool,
+}
+
+impl Serialize for StorageKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct StorageKeySer<'a> {
+            id: i32,
+            key: &'a [u8],
+        }
+        StorageKeySer {
+            id: self.id,
+            key: &self.key,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StorageKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct StorageKeyDe {
+            id: i32,
+            key: Vec<u8>,
+        }
+        let raw = StorageKeyDe::deserialize(deserializer)?;
+        Ok(Self::new(raw.id, raw.key))
+    }
 }
 
 impl PartialEq for StorageKey {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.key == other.key
+        self.is_short_raw == other.is_short_raw
+            && self.id == other.id
+            && self.key.as_slice() == other.key.as_slice()
     }
 }
 
 impl Eq for StorageKey {}
 
 impl std::hash::Hash for StorageKey {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.is_short_raw.hash(state);
         self.id.hash(state);
-        self.key.hash(state);
+        self.key.as_slice().hash(state);
     }
 }
 
@@ -39,28 +74,46 @@ impl StorageKey {
 
     /// Creates a new storage key.
     #[must_use]
-    pub const fn new(id: i32, key: Vec<u8>) -> Self {
+    #[inline]
+    pub fn new(id: i32, key: Vec<u8>) -> Self {
         Self {
             id,
-            key,
-            cache: None,
+            key: SmallVec::from_vec(key),
+            is_short_raw: false,
         }
     }
 
-    /// Helper to construct key bytes with prefix.
+    /// Creates a new storage key by copying `key` (inline for `<= 36` bytes).
+    #[must_use]
     #[inline]
-    fn storage_key(prefix: u8, suffix: &[u8]) -> Vec<u8> {
-        let mut key = Vec::with_capacity(1 + suffix.len());
+    pub fn from_slice(id: i32, key: &[u8]) -> Self {
+        Self {
+            id,
+            key: SmallVec::from_slice(key),
+            is_short_raw: false,
+        }
+    }
+
+    /// Builds a key from `id`, `prefix`, and `suffix` directly in inline storage.
+    #[must_use]
+    #[inline]
+    pub fn from_prefix_and_suffix(id: i32, prefix: u8, suffix: &[u8]) -> Self {
+        let mut key = SmallVec::with_capacity(1 + suffix.len());
         key.push(prefix);
         key.extend_from_slice(suffix);
-        key
+        Self {
+            id,
+            key,
+            is_short_raw: false,
+        }
     }
 
     /// Returns the total length of the serialized key.
     #[must_use]
+    #[inline]
     pub fn length(&self) -> usize {
-        if let Some(ref cache) = self.cache {
-            cache.len()
+        if self.is_short_raw {
+            self.key.len()
         } else {
             std::mem::size_of::<i32>() + self.key.len()
         }
@@ -68,80 +121,85 @@ impl StorageKey {
 
     /// Creates a storage key with a single-byte prefix.
     #[must_use]
+    #[inline]
     pub fn create(id: i32, prefix: u8) -> Self {
-        let key = Self::storage_key(prefix, &[]);
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &[])
     }
 
     /// Creates a storage key with prefix and single byte content.
     #[must_use]
+    #[inline]
     pub fn create_with_byte(id: i32, prefix: u8, content: u8) -> Self {
-        let key = Self::storage_key(prefix, &[content]);
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &[content])
     }
 
     /// Creates a storage key with prefix and `UInt160` hash.
     #[must_use]
+    #[inline]
     pub fn create_with_uint160(id: i32, prefix: u8, hash: &UInt160) -> Self {
-        let key = Self::storage_key(prefix, &hash.as_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &hash.as_bytes())
     }
 
     /// Creates a storage key with prefix and `UInt256` hash.
     #[must_use]
+    #[inline]
     pub fn create_with_uint256(id: i32, prefix: u8, hash: &UInt256) -> Self {
-        let key = Self::storage_key(prefix, &hash.as_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &hash.as_bytes())
     }
 
     /// Creates a storage key with prefix, `UInt256` hash, and `UInt160` signer.
     #[must_use]
+    #[inline]
     pub fn create_with_uint256_uint160(
         id: i32,
         prefix: u8,
         hash: &UInt256,
         signer: &UInt160,
     ) -> Self {
-        let mut suffix = Vec::with_capacity(32 + 20);
-        suffix.extend_from_slice(&hash.as_bytes());
-        suffix.extend_from_slice(&signer.as_bytes());
-        let key = Self::storage_key(prefix, &suffix);
-        Self::new(id, key)
+        let mut key = SmallVec::with_capacity(1 + 32 + 20);
+        key.push(prefix);
+        key.extend_from_slice(&hash.as_bytes());
+        key.extend_from_slice(&signer.as_bytes());
+        Self {
+            id,
+            key,
+            is_short_raw: false,
+        }
     }
 
     /// Creates a storage key with prefix and i32 value (big endian).
     #[must_use]
+    #[inline]
     pub fn create_with_int32(id: i32, prefix: u8, big_endian: i32) -> Self {
-        let key = Self::storage_key(prefix, &big_endian.to_be_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &big_endian.to_be_bytes())
     }
 
     /// Creates a storage key with prefix and u32 value (big endian).
     #[must_use]
+    #[inline]
     pub fn create_with_uint32(id: i32, prefix: u8, big_endian: u32) -> Self {
-        let key = Self::storage_key(prefix, &big_endian.to_be_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &big_endian.to_be_bytes())
     }
 
     /// Creates a storage key with prefix and i64 value (big endian).
     #[must_use]
+    #[inline]
     pub fn create_with_int64(id: i32, prefix: u8, big_endian: i64) -> Self {
-        let key = Self::storage_key(prefix, &big_endian.to_be_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &big_endian.to_be_bytes())
     }
 
     /// Creates a storage key with prefix and u64 value (big endian).
     #[must_use]
+    #[inline]
     pub fn create_with_uint64(id: i32, prefix: u8, big_endian: u64) -> Self {
-        let key = Self::storage_key(prefix, &big_endian.to_be_bytes());
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, &big_endian.to_be_bytes())
     }
 
     /// Creates a storage key with prefix and byte content.
     #[must_use]
+    #[inline]
     pub fn create_with_bytes(id: i32, prefix: u8, content: &[u8]) -> Self {
-        let key = Self::storage_key(prefix, content);
-        Self::new(id, key)
+        Self::from_prefix_and_suffix(id, prefix, content)
     }
 
     /// Creates a search prefix for iterating contract storage.
@@ -155,41 +213,44 @@ impl StorageKey {
 
     /// Returns the contract ID.
     #[must_use]
+    #[inline]
     pub const fn id(&self) -> i32 {
         self.id
     }
 
     /// Returns the key suffix.
     #[must_use]
+    #[inline]
     pub fn key(&self) -> &[u8] {
         &self.key
     }
 
     /// Alias for `key()` - returns the suffix portion (excluding contract ID).
     #[must_use]
+    #[inline]
     pub fn suffix(&self) -> &[u8] {
         &self.key
     }
 
-    /// Returns the full key bytes as a slice (zero-copy when cache is populated).
+    /// Returns the full key bytes as a slice (zero-copy for short raw keys).
     ///
-    /// Callers that only need to read the bytes should prefer this over `to_array()`
-    /// to avoid an allocation.
+    /// Callers that only need to read the bytes without an owned `Vec` should
+    /// prefer [`Self::with_serialized_bytes`].
     #[must_use]
     pub fn as_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
-        if let Some(ref cache) = self.cache {
-            std::borrow::Cow::Borrowed(cache)
+        if self.is_short_raw {
+            std::borrow::Cow::Borrowed(&self.key)
         } else {
             std::borrow::Cow::Owned(self.build())
         }
     }
 
     /// Passes the full serialized key bytes (`contract_id_le || suffix`) to `f`
-    /// without heap allocation when cached or when the key fits in 128 bytes.
+    /// without heap allocation when the key fits in 128 bytes.
     #[inline]
     pub fn with_serialized_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        if let Some(ref cache) = self.cache {
-            return f(cache);
+        if self.is_short_raw {
+            return f(&self.key);
         }
         let total_len = std::mem::size_of::<i32>() + self.key.len();
         if total_len <= 128 {
@@ -206,8 +267,8 @@ impl StorageKey {
     /// Converts the storage key to an owned byte array for storage.
     #[must_use]
     pub fn to_array(&self) -> Vec<u8> {
-        if let Some(ref cache) = self.cache {
-            cache.clone()
+        if self.is_short_raw {
+            self.key.to_vec()
         } else {
             self.build()
         }
@@ -231,31 +292,30 @@ impl StorageKey {
 
     /// Creates a storage key from raw bytes.
     #[must_use]
-    pub fn from_bytes(cache: &[u8]) -> Self {
-        if cache.len() < 4 {
+    #[inline]
+    pub fn from_bytes(raw: &[u8]) -> Self {
+        if raw.len() < 4 {
             return Self {
                 id: 0,
-                key: cache.to_vec(),
-                cache: Some(cache.to_vec()),
+                key: SmallVec::from_slice(raw),
+                is_short_raw: true,
             };
         }
-        let id = i32::from_le_bytes([cache[0], cache[1], cache[2], cache[3]]);
-        let key = cache[4..].to_vec();
+        let id = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
         Self {
             id,
-            key,
-            cache: Some(cache.to_vec()),
+            key: SmallVec::from_slice(&raw[4..]),
+            is_short_raw: false,
         }
     }
 
     /// Determines whether the serialized key bytes start with the given prefix.
     ///
-    /// Mirrors C# v3.11.2 `StorageKey.StartsWith(ReadOnlySpan<byte>)`, which
-    /// compares against the cached serialized buffer.
+    /// Mirrors C# v3.11.2 `StorageKey.StartsWith(ReadOnlySpan<byte>)`.
     #[must_use]
     pub fn starts_with_serialized(&self, prefix: &[u8]) -> bool {
-        if let Some(cached) = &self.cache {
-            return cached.starts_with(prefix);
+        if self.is_short_raw {
+            return self.key.starts_with(prefix);
         }
         let id_bytes = self.id.to_le_bytes();
         if prefix.len() <= id_bytes.len() {
@@ -270,12 +330,12 @@ impl StorageKey {
     /// Mirrors C# v3.11.2 `StorageKey.SequenceEqual(ReadOnlySpan<byte>)`.
     #[must_use]
     pub fn serialized_equals(&self, other: &[u8]) -> bool {
-        if let Some(cached) = &self.cache {
-            return cached.as_slice() == other;
+        if self.is_short_raw {
+            return self.key.as_slice() == other;
         }
         other.len() == 4 + self.key.len()
             && other[..4] == self.id.to_le_bytes()
-            && other[4..] == self.key
+            && other[4..] == self.key[..]
     }
 
     /// Compares two keys in serialized byte order (C# `StorageKeyComparer`).
@@ -287,12 +347,12 @@ impl StorageKey {
     /// single contract id must use this comparison to match C# seek order.
     #[must_use]
     pub fn compare_serialized(&self, other: &StorageKey) -> std::cmp::Ordering {
-        if self.cache.is_none() && other.cache.is_none() {
+        if !self.is_short_raw && !other.is_short_raw {
             return self
                 .id
                 .to_le_bytes()
                 .cmp(&other.id.to_le_bytes())
-                .then_with(|| self.key.cmp(&other.key));
+                .then_with(|| self.key.as_slice().cmp(other.key.as_slice()));
         }
         self.with_serialized_bytes(|lhs| other.with_serialized_bytes(|rhs| lhs.cmp(rhs)))
     }
@@ -304,8 +364,8 @@ impl StorageKey {
     /// serialized buffer (e.g. a range end in `FindRange`).
     #[must_use]
     pub fn compare_serialized_bytes(&self, other: &[u8]) -> std::cmp::Ordering {
-        if let Some(cached) = &self.cache {
-            return cached.as_slice().cmp(other);
+        if self.is_short_raw {
+            return self.key.as_slice().cmp(other);
         }
         if other.len() >= 4 {
             return self
@@ -320,36 +380,26 @@ impl StorageKey {
 }
 
 impl PartialOrd for StorageKey {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for StorageKey {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.id.cmp(&other.id) {
-            std::cmp::Ordering::Equal => self.key.cmp(&other.key),
+            std::cmp::Ordering::Equal => self.key.as_slice().cmp(other.key.as_slice()),
             other => other,
         }
     }
 }
 
 impl From<Vec<u8>> for StorageKey {
+    #[inline]
     fn from(value: Vec<u8>) -> Self {
-        if value.len() < 4 {
-            return Self {
-                id: 0,
-                key: value.clone(),
-                cache: Some(value),
-            };
-        }
-        let id = i32::from_le_bytes([value[0], value[1], value[2], value[3]]);
-        let key = value[4..].to_vec();
-        Self {
-            id,
-            key,
-            cache: Some(value),
-        }
+        Self::from_bytes(&value)
     }
 }
 

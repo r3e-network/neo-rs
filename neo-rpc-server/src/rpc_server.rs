@@ -650,6 +650,41 @@ impl RpcServer {
         self.handler_lookup.read()
     }
 
+    /// Dispatches a JSON-RPC call directly against the registered handlers
+    /// without starting an HTTP listener, returning the standard JSON-RPC 2.0
+    /// response object (`jsonrpc`, `id`, `result` or `error`).
+    #[must_use]
+    pub fn dispatch_jsonrpc_call(
+        &self,
+        id: Option<serde_json::Value>,
+        method: &str,
+        params: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let method_key = method.to_ascii_lowercase();
+        if self
+            .settings
+            .disabled_methods
+            .iter()
+            .any(|disabled| disabled.eq_ignore_ascii_case(&method_key))
+        {
+            return super::routes::error_response(id, RpcError::access_denied());
+        }
+
+        let handler = self.handler_lookup.read().get(&method_key).cloned();
+        let Some(handler) = handler else {
+            return super::routes::error_response(
+                id,
+                RpcError::method_not_found()
+                    .with_data(format!("The method '{method}' doesn't exists.")),
+            );
+        };
+
+        match handler.callback()(self, params) {
+            Ok(result) => super::routes::success_response(id, result),
+            Err(err) => super::routes::error_response(id, RpcError::from(err)),
+        }
+    }
+
     /// Whether a method with this exact name (case-insensitive) is currently
     /// registered. Used to assert opt-in endpoints stay absent by default.
     #[must_use]

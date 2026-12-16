@@ -359,6 +359,11 @@ fn contract_call_native_handler(
         } else {
             None
         };
+        if let Some(ref item) = return_item
+            && let Ok(interop) = item.as_interface::<IteratorInterop>()
+        {
+            app.track_iterator_token(interop.id(), interop.weak_token());
+        }
         if app.pending_native_calls.is_empty() {
             for _ in 0..total_pops {
                 let _ = engine.pop().map_err(|e| e.to_string())?;

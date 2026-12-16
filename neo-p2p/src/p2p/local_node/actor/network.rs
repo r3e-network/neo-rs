@@ -167,14 +167,17 @@ impl LocalNodeActor {
                 continue;
             }
 
-            match lookup_host(seed).await {
-                Ok(iter) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), lookup_host(seed)).await {
+                Ok(Ok(iter)) => {
                     for addr in iter {
                         endpoints.push(addr);
                     }
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     warn!(target: "neo", seed = %entry, error = %error, "failed to resolve seed");
+                }
+                Err(_) => {
+                    warn!(target: "neo", seed = %entry, "timed out resolving seed endpoint");
                 }
             }
         }

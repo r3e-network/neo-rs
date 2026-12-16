@@ -40,6 +40,19 @@ impl Actor for Blockchain {
         self.pipeline_perf.report_due(self.ledger.current_height());
         result
     }
+
+    async fn on_failure(
+        &mut self,
+        _ctx: &mut ActorContext,
+        error: &neo_actors::ActorRuntimeError,
+    ) -> neo_actors::SupervisorDirective {
+        tracing::error!(
+            target: "neo",
+            %error,
+            "blockchain actor failed while handling message; restarting actor to preserve pipeline"
+        );
+        neo_actors::SupervisorDirective::Restart
+    }
 }
 
 impl Blockchain {
@@ -74,7 +87,7 @@ impl Blockchain {
                         self.handle_preverify_completed(preverify, ctx).await;
                     }
                     BlockchainCommand::Headers(headers) => {
-                        self.handle_headers(headers);
+                        self.handle_headers(headers).await;
                     }
                     BlockchainCommand::Idle => self.handle_idle(ctx).await,
                     BlockchainCommand::DrainUnverified => self.handle_drain_unverified(ctx).await,
@@ -93,6 +106,7 @@ impl Blockchain {
                 Ok(message) => {
                     match *message {
                         BlockchainSystemCommand::AttachSystem(context) => {
+                            *self.shared_system_context.write() = Some(Arc::clone(&context));
                             self.system_context = Some(context);
                         }
                     }

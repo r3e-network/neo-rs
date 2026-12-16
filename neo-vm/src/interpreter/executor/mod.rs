@@ -2,6 +2,7 @@ use super::api::SyscallProvider;
 mod byte_ops;
 mod compound_ops;
 mod control;
+mod fast_ops;
 mod numeric_ops;
 mod push_ops;
 mod result_ops;
@@ -38,6 +39,9 @@ fn may_add_several_items(opcode: u8) -> bool {
             | RET
             | INITSSLOT
             | INITSLOT
+            | PACKMAP
+            | PACKSTRUCT
+            | PACK
             | UNPACK
             | NEWARRAY
             | NEWARRAY_T
@@ -301,21 +305,30 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         // when the budget is left over: the script can end right after the
         // instruction that exceeds the limit.
         if item_budget == 0 || ip >= script.len() {
-            #[cfg(not(target_arch = "riscv32"))]
-            let saved_frame_values: Vec<&[StackValue]> = call_stack.saved_values();
-            #[cfg(target_arch = "riscv32")]
-            let saved_frame_values: Vec<Vec<StackValue>> = call_stack.saved_values()?;
-            let counted = counted_items(
-                [&stack[..], &locals[..], &args[..], &static_fields[..]]
-                    .into_iter()
-                    .chain(saved_frame_values.iter().map(|values| &values[..])),
-                MAX_STACK_SIZE,
-            );
-            #[cfg(target_arch = "riscv32")]
-            for values in saved_frame_values {
-                release_values(values);
-            }
+            let counted = if call_stack.len() == 0 {
+                counted_items(
+                    [&stack[..], &locals[..], &args[..], &static_fields[..]],
+                    MAX_STACK_SIZE,
+                )
+            } else {
+                #[cfg(not(target_arch = "riscv32"))]
+                let saved_frame_values: Vec<&[StackValue]> = call_stack.saved_values();
+                #[cfg(target_arch = "riscv32")]
+                let saved_frame_values: Vec<Vec<StackValue>> = call_stack.saved_values()?;
+                let counted = counted_items(
+                    [&stack[..], &locals[..], &args[..], &static_fields[..]]
+                        .into_iter()
+                        .chain(saved_frame_values.iter().map(|values| &values[..])),
+                    MAX_STACK_SIZE,
+                );
+                #[cfg(target_arch = "riscv32")]
+                for values in saved_frame_values {
+                    release_values(values);
+                }
+                counted
+            };
             if counted > MAX_STACK_SIZE {
+                record_interpreter_ip(ip);
                 return Err(ITEM_COUNT_ERROR.to_string());
             }
             item_budget = MAX_STACK_SIZE - counted;
@@ -329,8 +342,10 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         }
 
         let opcode = script[ip];
-        record_interpreter_ip(ip);
-        host.on_instruction(opcode)?;
+        if let Err(err) = host.on_instruction(opcode) {
+            record_interpreter_ip(ip);
+            return Err(err);
+        }
         item_budget = if may_add_several_items(opcode) {
             0
         } else {
@@ -338,6 +353,16 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         };
         let callt_result_pending_store = previous_opcode_was_callt;
         previous_opcode_was_callt = false;
+        if let Some(advance) = fast_ops::try_fast_push(opcode, script, ip, &mut stack) {
+            ip += advance;
+            continue;
+        }
+        if fast_ops::try_fast_stack(opcode, &mut stack)
+            || fast_ops::try_fast_numeric(opcode, &mut stack)
+        {
+            ip += 1;
+            continue;
+        }
         match opcode {
             PUSHINT8
             | PUSHINT16
@@ -367,6 +392,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 pop_jump_comparison(&mut stack, comparison_rules::num_equal_values)?
             ),
             ABORT => {
+                record_interpreter_ip(ip);
                 // ABORT is uncatchable — always FAULT. Return via the Ok(Fault) channel
                 // so we can attribute the faulting IP; the host converts this back to an
                 // Err(String) at the FFI boundary (lib.rs fault-message override).
@@ -380,6 +406,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             ASSERT => {
                 let value = pop_boolean(&mut stack)?;
                 if !value {
+                    record_interpreter_ip(ip);
                     // ASSERT is uncatchable — always FAULT. Same Ok(Fault) channel as ABORT
                     // so the faulting IP is preserved.
                     return Ok(result_ops::fault_result(
@@ -391,6 +418,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 }
             }
             SYSCALL => {
+                record_interpreter_ip(ip);
                 if ip + 5 > script.len() {
                     return Err("truncated SYSCALL operand".to_string());
                 }
@@ -425,6 +453,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 continue;
             }
             CALLT => {
+                record_interpreter_ip(ip);
                 if ip + 3 > script.len() {
                     return Err("truncated CALLT operand".to_string());
                 }
@@ -456,7 +485,11 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             NOP => {}
             DEPTH | DROP | DUP | SWAP | NIP | OVER | PICK | ROT | ROLL | REVERSE3 | REVERSE4
             | REVERSEN | TUCK | XDROP | CLEAR => {
-                apply_dispatch!(stack_ops::execute(opcode, &mut stack, semantics)?);
+                let dispatch = stack_ops::execute(opcode, &mut stack, semantics)?;
+                if matches!(opcode, DUP | OVER | PICK | TUCK) {
+                    item_budget = 0;
+                }
+                apply_dispatch!(dispatch);
             }
             // Slots: static fields, locals and arguments.
             INITSSLOT
@@ -473,7 +506,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             | LDARG
             | STARG0..=STARG6
             | STARG => {
-                apply_dispatch!(slot_ops::execute(
+                let dispatch = slot_ops::execute(
                     opcode,
                     script,
                     &mut ip,
@@ -485,7 +518,15 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut static_fields_initialized,
                     &mut ids,
                     callt_result_pending_store,
-                )?);
+                )?;
+                if matches!(
+                    opcode,
+                    LDSFLD0..=LDSFLD6 | LDSFLD | LDLOC0..=LDLOC6 | LDLOC | LDARG0..=LDARG6 | LDARG
+                ) && stack.last().is_some_and(StackValue::is_compound)
+                {
+                    item_budget = 0;
+                }
+                apply_dispatch!(dispatch);
             }
             CAT | LEFT | NEWBUFFER | RIGHT | SUBSTR | MEMCPY => {
                 apply_dispatch!(byte_ops::execute(
@@ -496,6 +537,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut args,
                     &mut static_fields,
                     &mut consumed_mutations,
+                    call_stack.len() > 0,
                 )?);
             }
             INVERT | AND | OR | XOR | NUMEQUAL | NUMNOTEQUAL | EQUAL | NOTEQUAL | LT | LE | GT
@@ -522,6 +564,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                     &mut args,
                     &mut static_fields,
                     &mut consumed_mutations,
+                    call_stack.len() > 0,
                     &mut try_frames,
                     &mut pending_error,
                     &mut unwinding,
@@ -530,6 +573,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             }
             // EXCEPTION HANDLING OPCODES
             THROW => {
+                record_interpreter_ip(ip);
                 let msg = pop_item(&mut stack)?;
                 let err_msg = match &msg {
                     StackValue::ByteString(bytes) | StackValue::Buffer(_, bytes) => {
@@ -572,6 +616,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 continue;
             }
             ABORTMSG => {
+                record_interpreter_ip(ip);
                 let msg_str = pop_abort_or_assert_message(&mut stack)?;
                 let err_msg = format!("ABORTMSG is executed. Reason: {msg_str}");
                 // ABORTMSG is uncatchable — always FAULT
@@ -581,6 +626,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 let msg_str = pop_abort_or_assert_message(&mut stack)?;
                 let condition = pop_boolean(&mut stack)?;
                 if !condition {
+                    record_interpreter_ip(ip);
                     let err_msg =
                         format!("ASSERTMSG is executed with false result. Reason: {msg_str}");
                     // ASSERTMSG is uncatchable — always FAULT

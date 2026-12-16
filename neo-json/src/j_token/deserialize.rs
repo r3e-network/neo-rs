@@ -55,7 +55,9 @@ impl JToken {
 
         let clean_bytes = strip_json_comments(bytes)?;
         // C# Utf8JsonReader treats MaxDepth == 0 as its default of 64.
-        let effective_depth = if max_nest == 0 { 64 } else { max_nest };
+        // Cap effective nesting to prevent native stack overflow during recursive descent.
+        const MAX_SAFE_JSON_NEST: usize = 512;
+        let effective_depth = if max_nest == 0 { 64 } else { max_nest }.min(MAX_SAFE_JSON_NEST);
         let mut deserializer = serde_json::Deserializer::from_slice(&clean_bytes);
         // Disable serde_json's hardcoded 128-level limit so `effective_depth`
         // (`max_nest`) is the sole nesting gate, matching C# `MaxDepth`.
@@ -140,13 +142,11 @@ impl<'de> serde::Deserialize<'de> for JToken {
     where
         D: Deserializer<'de>,
     {
-        // Parsing a `serde_json::Value` back into a `JToken` operates on data the
-        // caller already materialised and validated, so no extra budget is
-        // applied here; use `parse_with_limits` for untrusted byte input.
+        // Enforce bounded depth and allocation limits on untrusted deserializers.
         let seed = TokenSeed {
-            remaining_depth: usize::MAX,
-            max_depth: usize::MAX,
-            limits: ParseLimits::unbounded(),
+            remaining_depth: 128,
+            max_depth: 128,
+            limits: ParseLimits::default(),
             nodes: Arc::new(AtomicUsize::new(0)),
         };
         seed.deserialize(deserializer)

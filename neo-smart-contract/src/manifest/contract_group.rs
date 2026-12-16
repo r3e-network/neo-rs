@@ -5,8 +5,7 @@
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
 use neo_cryptography::Base64;
-use neo_cryptography::Crypto;
-use neo_cryptography::{ECCurve, ECPoint, Hex};
+use neo_cryptography::{ECCurve, ECPoint, Hex, Secp256r1Crypto};
 use neo_primitives::constants::ADDRESS_SIZE;
 use neo_vm::Interoperable;
 use neo_vm::StackItem;
@@ -68,11 +67,7 @@ impl ContractGroup {
         let signature_array: [u8; 64] = <[u8; 64]>::try_from(self.signature.as_slice())
             .map_err(|_| Error::invalid_data("Invalid signature length"))?;
 
-        match neo_cryptography::crypto_utils::Secp256r1Crypto::verify_prehash(
-            &Crypto::sha256(contract_hash),
-            &signature_array,
-            &public_key_bytes,
-        ) {
+        match Secp256r1Crypto::verify(contract_hash, &signature_array, &public_key_bytes) {
             Ok(is_valid) => Ok(is_valid),
             Err(e) => {
                 tracing::info!("Error verifying contract group signature: {e}");

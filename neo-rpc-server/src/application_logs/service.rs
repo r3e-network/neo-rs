@@ -557,6 +557,8 @@ impl ApplicationLogsService {
     }
 
     fn execution_to_json(&self, exec: &ApplicationExecuted, include_exception: bool) -> Value {
+        const MAX_APPLICATION_LOG_JSON_BYTES: usize = 2 * 1024 * 1024;
+        let mut remaining_budget = MAX_APPLICATION_LOG_JSON_BYTES;
         let mut trigger = Map::new();
         trigger.insert(
             "trigger".to_string(),
@@ -572,14 +574,23 @@ impl ApplicationLogsService {
         );
 
         let mut exception = include_exception.then(|| exec.exception.clone()).flatten();
-        let stack = exec
-            .stack
-            .iter()
-            .map(|item| {
-                stack_item_rpc_json(item, Some(self.settings.max_stack_size))
-                    .unwrap_or_else(|err| Value::String(format!("error: {err}")))
-            })
-            .collect::<Vec<_>>();
+        let mut stack = Vec::new();
+        for item in &exec.stack {
+            if remaining_budget == 0 {
+                stack.push(Value::String(
+                    "error: application log budget exceeded".to_string(),
+                ));
+                break;
+            }
+            let rendered = stack_item_rpc_json(item, Some(self.settings.max_stack_size))
+                .unwrap_or_else(|err| Value::String(format!("error: {err}")));
+            let cost = serde_json::to_string(&rendered)
+                .map(|s| s.len())
+                .unwrap_or(128)
+                .max(1);
+            remaining_budget = remaining_budget.saturating_sub(cost);
+            stack.push(rendered);
+        }
         trigger.insert("stack".to_string(), Value::Array(stack));
         if let Some(message) = exception.as_mut() {
             let normalized = csharp_fault_exception_message(message);
@@ -595,27 +606,38 @@ impl ApplicationLogsService {
             );
         }
 
-        let notifications = exec
-            .notifications
-            .iter()
-            .map(|event| notification_to_json(event, usize::from(u16::MAX) * 4))
-            .collect::<Vec<_>>();
+        let mut notifications = Vec::new();
+        for event in &exec.notifications {
+            if remaining_budget == 0 {
+                break;
+            }
+            let rendered =
+                notification_to_json(event, remaining_budget.min(usize::from(u16::MAX) * 4));
+            let cost = serde_json::to_string(&rendered)
+                .map(|s| s.len())
+                .unwrap_or(128)
+                .max(1);
+            remaining_budget = remaining_budget.saturating_sub(cost);
+            notifications.push(rendered);
+        }
         trigger.insert("notifications".to_string(), Value::Array(notifications));
 
         if self.settings.debug {
-            let logs = exec
-                .logs
-                .iter()
-                .map(|log| {
-                    let mut obj = Map::new();
-                    obj.insert(
-                        "contract".to_string(),
-                        Value::String(log.script_hash.to_string()),
-                    );
-                    obj.insert("message".to_string(), Value::String(log.message.clone()));
-                    Value::Object(obj)
-                })
-                .collect();
+            let mut logs = Vec::new();
+            for log in &exec.logs {
+                if remaining_budget == 0 {
+                    break;
+                }
+                let mut obj = Map::new();
+                obj.insert(
+                    "contract".to_string(),
+                    Value::String(log.script_hash.to_string()),
+                );
+                obj.insert("message".to_string(), Value::String(log.message.clone()));
+                remaining_budget =
+                    remaining_budget.saturating_sub(log.message.len().saturating_add(64));
+                logs.push(Value::Object(obj));
+            }
             trigger.insert("logs".to_string(), Value::Array(logs));
         }
 

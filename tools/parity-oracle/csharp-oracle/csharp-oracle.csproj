@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>csharp-oracle</AssemblyName>
+    <RootNamespace>CSharpParityOracle</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <NeoCoreSrc Condition="'$(NeoCoreSrc)' == ''">d:\Git\neo-core-v3.11.3</NeoCoreSrc>
+    <NeoNodeSrc Condition="'$(NeoNodeSrc)' == ''">d:\Git\neo-node-v3.11.3</NeoNodeSrc>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="$(NeoCoreSrc)\src\Neo\Neo.csproj" />
+    <ProjectReference Include="$(NeoNodeSrc)\src\Neo.ConsoleService\Neo.ConsoleService.csproj" />
+    <PackageReference Include="Neo.VM" Version="3.11.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="$(NeoNodeSrc)\plugins\MPTTrie\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\MPTTrie\obj\**;$(NeoNodeSrc)\plugins\MPTTrie\bin\**" LinkBase="MPTTrie" />
+    <Compile Include="$(NeoNodeSrc)\plugins\DBFTPlugin\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\DBFTPlugin\obj\**;$(NeoNodeSrc)\plugins\DBFTPlugin\bin\**" LinkBase="DBFTPlugin" />
+    <Compile Include="$(NeoNodeSrc)\plugins\PluginHelper\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\PluginHelper\obj\**;$(NeoNodeSrc)\plugins\PluginHelper\bin\**" LinkBase="PluginHelper" />
+    <Compile Include="$(NeoNodeSrc)\plugins\RpcServer\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\RpcServer\obj\**;$(NeoNodeSrc)\plugins\RpcServer\bin\**" LinkBase="RpcServer" />
+  </ItemGroup>
+
+</Project>

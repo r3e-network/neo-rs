@@ -1,28 +1,251 @@
-use super::memory_store::{MemoryStore, bounded_reverse_range, prefix_bounds};
+use super::memory_store::{MemoryStore, MemoryStoreState, bounded_reverse_range, prefix_bounds};
 use crate::persistence::{
     read_only_store::ReadOnlyStoreGeneric, seek_direction::SeekDirection, store::Store,
     store_snapshot::StoreSnapshot, write_store::WriteStore,
 };
 use parking_lot::RwLock;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 /// On-chain write operations on a snapshot cannot be concurrent.
-type WriteBatch = Arc<RwLock<BTreeMap<Vec<u8>, Option<Vec<u8>>>>>;
+type WriteBatch = RwLock<BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
+
+#[inline]
+fn bound_contains_key(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    let ok_low = match lower {
+        Bound::Included(l) => key >= l.as_slice(),
+        Bound::Excluded(l) => key > l.as_slice(),
+        Bound::Unbounded => true,
+    };
+    if !ok_low {
+        return false;
+    }
+    match upper {
+        Bound::Included(u) => key <= u.as_slice(),
+        Bound::Excluded(u) => key < u.as_slice(),
+        Bound::Unbounded => true,
+    }
+}
+
+#[inline]
+fn is_empty_range_bounds(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(l), Bound::Excluded(u))
+        | (Bound::Excluded(l), Bound::Excluded(u))
+        | (Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
+        (Bound::Included(l), Bound::Included(u)) => u.as_slice() < l.as_slice(),
+        _ => false,
+    }
+}
+
+fn collect_sorted_range(
+    state: &MemoryStoreState,
+    snap_version: u64,
+    batch: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    lower: Bound<Vec<u8>>,
+    upper: Bound<Vec<u8>>,
+    direction: SeekDirection,
+    limit: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if limit == 0 || is_empty_range_bounds(&lower, &upper) {
+        return Vec::new();
+    }
+
+    let precedes = |a: &[u8], b: &[u8]| match direction {
+        SeekDirection::Forward => a.cmp(b),
+        SeekDirection::Backward => b.cmp(a),
+    };
+
+    // Fast path: snapshot is at the head version (no undo entries needed)
+    if snap_version >= state.version {
+        if batch.is_empty() {
+            let range = state.data.range((lower, upper));
+            let cap = if limit == usize::MAX {
+                0
+            } else {
+                limit.min(64)
+            };
+            let mut entries = Vec::with_capacity(cap);
+            match direction {
+                SeekDirection::Forward => {
+                    for (k, v) in range.take(limit) {
+                        entries.push((k.clone(), v.clone()));
+                    }
+                }
+                SeekDirection::Backward => {
+                    for (k, v) in range.rev().take(limit) {
+                        entries.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+            return entries;
+        }
+
+        let mut imm_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = match direction {
+            SeekDirection::Forward => Box::new(state.data.range((lower.clone(), upper.clone()))),
+            SeekDirection::Backward => {
+                Box::new(state.data.range((lower.clone(), upper.clone())).rev())
+            }
+        };
+        let mut batch_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)>> = match direction
+        {
+            SeekDirection::Forward => Box::new(batch.range((lower, upper))),
+            SeekDirection::Backward => Box::new(batch.range((lower, upper)).rev()),
+        };
+
+        let mut next_imm = imm_iter.next();
+        let mut next_batch = batch_iter.next();
+        let mut entries = Vec::with_capacity(limit.min(64));
+
+        while entries.len() < limit {
+            match (next_imm, next_batch) {
+                (Some((ik, iv)), Some((bk, bv))) => match precedes(ik.as_slice(), bk.as_slice()) {
+                    Ordering::Less => {
+                        entries.push((ik.clone(), iv.clone()));
+                        next_imm = imm_iter.next();
+                    }
+                    Ordering::Greater => {
+                        if let Some(val) = bv {
+                            entries.push((bk.clone(), val.clone()));
+                        }
+                        next_batch = batch_iter.next();
+                    }
+                    Ordering::Equal => {
+                        if let Some(val) = bv {
+                            entries.push((bk.clone(), val.clone()));
+                        }
+                        next_imm = imm_iter.next();
+                        next_batch = batch_iter.next();
+                    }
+                },
+                (Some((ik, iv)), None) => {
+                    entries.push((ik.clone(), iv.clone()));
+                    next_imm = imm_iter.next();
+                }
+                (None, Some((bk, bv))) => {
+                    if let Some(val) = bv {
+                        entries.push((bk.clone(), val.clone()));
+                    }
+                    next_batch = batch_iter.next();
+                }
+                (None, None) => break,
+            }
+        }
+        return entries;
+    }
+
+    // Historical MVCC path: collect earliest pre-mutation state per touched key in (lower, upper).
+    let start = state.undo_start_index(snap_version);
+    let mut hist_overlay: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
+    for (_, deltas) in state.undo_log.iter().skip(start) {
+        for (k, prev) in deltas {
+            if bound_contains_key(&lower, &upper, k.as_slice()) {
+                hist_overlay.entry(k.as_slice()).or_insert(prev.as_deref());
+            }
+        }
+    }
+
+    let mut data_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = match direction {
+        SeekDirection::Forward => Box::new(state.data.range((lower.clone(), upper.clone()))),
+        SeekDirection::Backward => Box::new(state.data.range((lower.clone(), upper.clone())).rev()),
+    };
+    let mut hist_iter: Box<dyn Iterator<Item = (&&[u8], &Option<&[u8]>)>> = match direction {
+        SeekDirection::Forward => Box::new(hist_overlay.iter()),
+        SeekDirection::Backward => Box::new(hist_overlay.iter().rev()),
+    };
+    let mut batch_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)>> = match direction {
+        SeekDirection::Forward => Box::new(batch.range((lower, upper))),
+        SeekDirection::Backward => Box::new(batch.range((lower, upper)).rev()),
+    };
+
+    let mut next_data = data_iter.next();
+    let mut next_hist = hist_iter.next();
+    let mut next_batch = batch_iter.next();
+    let mut entries = Vec::with_capacity(limit.min(64));
+
+    while entries.len() < limit {
+        let mut min_key: Option<&[u8]> = None;
+        if let Some((dk, _)) = next_data {
+            min_key = Some(dk.as_slice());
+        }
+        if let Some((hk, _)) = next_hist {
+            min_key = Some(match min_key {
+                Some(mk) if precedes(hk, mk) == Ordering::Less => *hk,
+                Some(mk) => mk,
+                None => *hk,
+            });
+        }
+        if let Some((bk, _)) = next_batch {
+            min_key = Some(match min_key {
+                Some(mk) if precedes(bk.as_slice(), mk) == Ordering::Less => bk.as_slice(),
+                Some(mk) => mk,
+                None => bk.as_slice(),
+            });
+        }
+        let Some(k) = min_key else {
+            break;
+        };
+
+        let batch_val = if let Some((bk, bv)) = next_batch
+            && bk.as_slice() == k
+        {
+            next_batch = batch_iter.next();
+            Some(bv.as_deref())
+        } else {
+            None
+        };
+        let hist_val = if let Some((hk, hv)) = next_hist
+            && *hk == k
+        {
+            next_hist = hist_iter.next();
+            Some(*hv)
+        } else {
+            None
+        };
+        let data_val = if let Some((dk, dv)) = next_data
+            && dk.as_slice() == k
+        {
+            next_data = data_iter.next();
+            Some(dv.as_slice())
+        } else {
+            None
+        };
+
+        let resolved = match batch_val {
+            Some(bv) => bv,
+            None => match hist_val {
+                Some(hv) => hv,
+                None => data_val,
+            },
+        };
+        if let Some(val) = resolved {
+            entries.push((k.to_vec(), val.to_vec()));
+        }
+    }
+
+    entries
+}
 
 /// Point-in-time writable snapshot over a [`MemoryStore`].
 pub struct MemorySnapshot {
     store: Arc<dyn Store>,
-    immutable_data: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+    state: Arc<RwLock<MemoryStoreState>>,
+    version: u64,
+    pin_released: AtomicBool,
     write_batch: WriteBatch,
 }
 
 impl std::fmt::Debug for MemorySnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemorySnapshot")
-            .field("immutable_entries", &self.immutable_data.len())
+            .field("version", &self.version)
+            .field(
+                "immutable_entries",
+                &self.state.try_read().map(|s| s.data.len()),
+            )
             .field(
                 "pending_writes",
                 &self.write_batch.try_read().map(|batch| batch.len()),
@@ -31,13 +254,25 @@ impl std::fmt::Debug for MemorySnapshot {
     }
 }
 
+impl Drop for MemorySnapshot {
+    fn drop(&mut self) {
+        self.release_read_pin();
+    }
+}
+
 impl MemorySnapshot {
-    /// Creates a new MemorySnapshot from a shared immutable map.
-    pub fn new(store: Arc<dyn Store>, inner_data: Arc<BTreeMap<Vec<u8>, Vec<u8>>>) -> Self {
+    /// Creates a new MemorySnapshot pinned at `version`.
+    pub(super) fn new(
+        store: Arc<dyn Store>,
+        state: Arc<RwLock<MemoryStoreState>>,
+        version: u64,
+    ) -> Self {
         Self {
             store,
-            immutable_data: inner_data,
-            write_batch: Arc::new(RwLock::new(BTreeMap::new())),
+            state,
+            version,
+            pin_released: AtomicBool::new(false),
+            write_batch: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -49,12 +284,7 @@ impl MemorySnapshot {
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MemorySnapshot {
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
-        // Check write batch first
-        if let Some(batch_value) = self.write_batch.read().get(key) {
-            return batch_value.clone();
-        }
-        // Then check immutable data
-        self.immutable_data.get(key).cloned()
+        self.try_get_bytes(key.as_slice())
     }
 
     fn find(
@@ -62,43 +292,19 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MemorySnapshot {
         key_prefix: Option<&Vec<u8>>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        let (lower, upper) =
+            key_prefix.map_or((Bound::Unbounded, Bound::Unbounded), |p| prefix_bounds(p));
+        let state = self.state.read();
         let batch = self.write_batch.read();
-
-        // Collect keys from the immutable prefix range and overlay only the
-        // matching write-batch keys. This avoids cloning the entire store for
-        // every prefix scan.
-        let mut keys = BTreeSet::new();
-        match key_prefix {
-            Some(prefix) => {
-                let (start, end) = prefix_bounds(prefix);
-                for (key, _) in self.immutable_data.range((start, end)) {
-                    keys.insert(key.clone());
-                }
-            }
-            None => keys.extend(self.immutable_data.keys().cloned()),
-        }
-        for key in batch.keys() {
-            if key_prefix.is_none_or(|prefix| key.starts_with(prefix)) {
-                keys.insert(key.clone());
-            }
-        }
-
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in keys {
-            let value = match batch.get(&key) {
-                Some(Some(value)) => Some(value.clone()),
-                Some(None) => None,
-                None => self.immutable_data.get(&key).cloned(),
-            };
-            if let Some(value) = value {
-                entries.push((key, value));
-            }
-        }
-
-        if direction == SeekDirection::Backward {
-            entries.reverse();
-        }
-
+        let entries = collect_sorted_range(
+            &state,
+            self.version,
+            &batch,
+            lower,
+            upper,
+            direction,
+            usize::MAX,
+        );
         Box::new(entries.into_iter())
     }
 
@@ -112,28 +318,17 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MemorySnapshot {
         else {
             return Box::new(std::iter::empty());
         };
+        let state = self.state.read();
         let batch = self.write_batch.read();
-
-        let mut keys = BTreeSet::new();
-        for (key, _) in self.immutable_data.range((lower.clone(), upper.clone())) {
-            keys.insert(key.clone());
-        }
-        for (key, _) in batch.range((lower, upper)) {
-            keys.insert(key.clone());
-        }
-
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in keys.into_iter().rev() {
-            let value = match batch.get(&key) {
-                Some(Some(value)) => Some(value.clone()),
-                Some(None) => None,
-                None => self.immutable_data.get(&key).cloned(),
-            };
-            if let Some(value) = value {
-                entries.push((key, value));
-            }
-        }
-
+        let entries = collect_sorted_range(
+            &state,
+            self.version,
+            &batch,
+            lower,
+            upper,
+            SeekDirection::Backward,
+            usize::MAX,
+        );
         Box::new(entries.into_iter())
     }
 }
@@ -155,7 +350,12 @@ impl StoreSnapshot for MemorySnapshot {
         if let Some(batch_value) = self.write_batch.read().get(key) {
             return batch_value.clone();
         }
-        self.immutable_data.get(key).cloned()
+        let state = self.state.read();
+        if self.version >= state.version {
+            state.data.get(key).cloned()
+        } else {
+            state.get_at_version(self.version, key)
+        }
     }
 
     fn seek_limited_bytes(
@@ -194,116 +394,29 @@ impl StoreSnapshot for MemorySnapshot {
             }
         };
 
-        let is_empty_range = match (&lower, &upper) {
-            (Bound::Included(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
-            (Bound::Excluded(l), Bound::Excluded(u)) => u.as_slice() <= l.as_slice(),
-            (Bound::Included(l), Bound::Included(u)) => u.as_slice() < l.as_slice(),
-            (Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
-            _ => false,
-        };
-        if is_empty_range {
-            return Vec::new();
-        }
-
+        let state = self.state.read();
         let batch = self.write_batch.read();
-        if batch.is_empty() {
-            let range = self.immutable_data.range((lower, upper));
-            return match direction {
-                SeekDirection::Forward => range
-                    .take(limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                SeekDirection::Backward => range
-                    .rev()
-                    .take(limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            };
-        }
-
-        // Two-way ordered merge over `immutable_data` and `batch`, stopping as
-        // soon as `limit` non-deleted entries are collected.
-        let mut imm_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> = match direction {
-            SeekDirection::Forward => {
-                Box::new(self.immutable_data.range((lower.clone(), upper.clone())))
-            }
-            SeekDirection::Backward => Box::new(
-                self.immutable_data
-                    .range((lower.clone(), upper.clone()))
-                    .rev(),
-            ),
-        };
-        let mut batch_iter: Box<dyn Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)>> = match direction
-        {
-            SeekDirection::Forward => Box::new(batch.range((lower, upper))),
-            SeekDirection::Backward => Box::new(batch.range((lower, upper)).rev()),
-        };
-
-        let mut next_imm = imm_iter.next();
-        let mut next_batch = batch_iter.next();
-        let mut entries = Vec::with_capacity(limit.min(64));
-
-        let precedes = |a: &[u8], b: &[u8]| match direction {
-            SeekDirection::Forward => a.cmp(b),
-            SeekDirection::Backward => b.cmp(a),
-        };
-
-        while entries.len() < limit {
-            match (next_imm, next_batch) {
-                (Some((ik, iv)), Some((bk, bv))) => match precedes(ik.as_slice(), bk.as_slice()) {
-                    Ordering::Less => {
-                        entries.push((ik.clone(), iv.clone()));
-                        next_imm = imm_iter.next();
-                    }
-                    Ordering::Greater => {
-                        if let Some(val) = bv {
-                            entries.push((bk.clone(), val.clone()));
-                        }
-                        next_batch = batch_iter.next();
-                    }
-                    Ordering::Equal => {
-                        if let Some(val) = bv {
-                            entries.push((bk.clone(), val.clone()));
-                        }
-                        next_imm = imm_iter.next();
-                        next_batch = batch_iter.next();
-                    }
-                },
-                (Some((ik, iv)), None) => {
-                    entries.push((ik.clone(), iv.clone()));
-                    next_imm = imm_iter.next();
-                }
-                (None, Some((bk, bv))) => {
-                    if let Some(val) = bv {
-                        entries.push((bk.clone(), val.clone()));
-                    }
-                    next_batch = batch_iter.next();
-                }
-                (None, None) => break,
-            }
-        }
-
-        entries
+        collect_sorted_range(&state, self.version, &batch, lower, upper, direction, limit)
     }
 
     fn store(&self) -> Arc<dyn Store> {
         self.store.clone()
     }
 
+    fn release_read_pin(&self) {
+        if !self.pin_released.swap(true, AtomicOrdering::AcqRel) {
+            self.state.write().release_snapshot(self.version);
+        }
+    }
+
     fn try_commit(&mut self) -> crate::persistence::store_snapshot::SnapshotCommitResult {
         {
-            // Apply write batch to the store
             let batch = self.write_batch.read();
-            // If the underlying store is a MemoryStore, apply batch directly.
             if let Some(mem) = self.store.as_any().downcast_ref::<MemoryStore>() {
                 mem.apply_batch(&batch);
             }
-            // drop read guard before acquiring write lock
         }
-
-        // Clear the write batch
         self.write_batch.write().clear();
-
         Ok(())
     }
 }

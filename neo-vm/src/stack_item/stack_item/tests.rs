@@ -183,3 +183,73 @@ fn array_and_struct_ordering_compare_length_then_items() {
         StackItem::from_struct(vec![StackItem::from_int(1), StackItem::from_int(3)]);
     assert_eq!(lower_struct.cmp(&higher_struct), std::cmp::Ordering::Less);
 }
+
+#[test]
+fn deep_clone_with_read_only_converts_buffers_aliases_and_preserves_readonly() {
+    use crate::stack_item::{Array, Buffer};
+
+    let raw_buf = Buffer::new(vec![1, 2, 3]);
+    let orig_buf_id = raw_buf.id();
+    let buf = StackItem::Buffer(raw_buf);
+    let inner_ro = Array::new(vec![StackItem::from_int(7)]);
+    inner_ro.set_read_only(true);
+    let root = Array::new(vec![buf.clone(), buf.clone(), StackItem::Array(inner_ro)]);
+    let root_item = StackItem::Array(root);
+
+    // deep_clone() (asImmutable=false): aliases Buffer copy & preserves inner is_read_only.
+    let cloned = root_item.deep_clone();
+    let StackItem::Array(cloned_arr) = cloned else {
+        panic!("expected cloned Array");
+    };
+    assert!(!cloned_arr.is_read_only());
+    let cloned_items = cloned_arr.items();
+    let (StackItem::Buffer(b0), StackItem::Buffer(b1)) = (&cloned_items[0], &cloned_items[1])
+    else {
+        panic!("expected cloned Buffers");
+    };
+    assert_eq!(
+        b0.id(),
+        b1.id(),
+        "aliased buffer copies must share identity"
+    );
+    assert_ne!(b0.id(), orig_buf_id);
+    let StackItem::Array(cloned_inner_ro) = &cloned_items[2] else {
+        panic!("expected inner Array");
+    };
+    assert!(cloned_inner_ro.is_read_only());
+
+    // deep_clone_with_read_only(true) (asImmutable=true): Buffer becomes ByteString & root is read-only.
+    let immutable = root_item.deep_clone_with_read_only(true);
+    let StackItem::Array(imm_arr) = immutable else {
+        panic!("expected immutable Array");
+    };
+    assert!(imm_arr.is_read_only());
+    let imm_items = imm_arr.items();
+    assert_eq!(imm_items[0].stack_item_type(), StackItemType::ByteString);
+    assert_eq!(imm_items[0].as_bytes().unwrap(), vec![1, 2, 3]);
+    assert_eq!(imm_items[1].stack_item_type(), StackItemType::ByteString);
+}
+
+#[test]
+fn convert_to_matches_csharp_null_any_and_array_struct_rules() {
+    assert!(StackItem::Null.convert_to(StackItemType::Any).is_err());
+    for target in [
+        StackItemType::Boolean,
+        StackItemType::Integer,
+        StackItemType::ByteString,
+        StackItemType::Buffer,
+        StackItemType::Array,
+        StackItemType::Struct,
+        StackItemType::Map,
+        StackItemType::Pointer,
+        StackItemType::InteropInterface,
+    ] {
+        assert_eq!(StackItem::Null.convert_to(target).unwrap(), StackItem::Null);
+    }
+
+    let arr = StackItem::from_array(vec![StackItem::from_i64(7)]);
+    let as_struct = arr.convert_to(StackItemType::Struct).unwrap();
+    assert_eq!(as_struct.stack_item_type(), StackItemType::Struct);
+    let back_to_arr = as_struct.convert_to(StackItemType::Array).unwrap();
+    assert_eq!(back_to_arr.stack_item_type(), StackItemType::Array);
+}

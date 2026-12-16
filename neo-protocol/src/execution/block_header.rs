@@ -1,6 +1,5 @@
 // List-witness execution header; shares only unsigned bytes with payload Header.
 use crate::header_wire::UnsignedHeader;
-use crate::payloads::{cached_sha256, encode_bytes};
 use crate::witness::Witness;
 use neo_codec::serializable::helper::{deserialize_array, get_var_size, serialize_array};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
@@ -130,12 +129,18 @@ impl BlockHeader {
         self.try_hash()
             .unwrap_or_else(|err| panic!("BlockHeader unsigned serialization failed: {err}"))
     }
+
+    /// Returns the already-cached hash without triggering serialization.
+    pub(crate) fn cached_hash(&self) -> Option<UInt256> {
+        *self._hash.lock()
+    }
     /// Gets the cached single-SHA256 hash with low-level wire errors.
     pub fn try_hash(&self) -> IoResult<UInt256> {
         let mut hash_guard = self._hash.lock();
-        let hash = cached_sha256(*hash_guard, || {
-            encode_bytes(|writer| self.serialize_unsigned(writer))
-        })?;
+        if let Some(hash) = *hash_guard {
+            return Ok(hash);
+        }
+        let hash = self.unsigned().hash();
         *hash_guard = Some(hash);
         Ok(hash)
     }

@@ -30,8 +30,8 @@ impl NeoToken {
         )?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash
-        let caller = engine.calling_script_hash();
-        if from != caller {
+        // (None never matches UInt160::zero()).
+        if engine.get_calling_script_hash() != Some(from) {
             let witnessed = engine.check_witness_hash(&from)?;
             if !witnessed {
                 return Ok(vec![0]);

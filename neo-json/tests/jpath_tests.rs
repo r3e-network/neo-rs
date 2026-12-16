@@ -313,3 +313,65 @@ fn csharp_ut_jpath_test_oom_max_depth_and_invalid_format() {
         );
     }
 }
+
+#[test]
+fn jpath_fanout_bomb_rejects_early_and_recursive_descent_is_indexed() {
+    // 1. Fan-out bomb: 1,000 duplicate references to a 10,000-element array followed by `.*`
+    // must fail cleanly at MAX_JPATH_OBJECTS (1024) without materializing 10M entries.
+    let inner = JToken::Array(
+        (0..10_000)
+            .map(|i| JToken::Number(f64::from(i)))
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    let doc = JToken::Array(
+        vec![Some(JToken::Array(
+            vec![Some(JToken::Array(vec![Some(inner)].into()))].into(),
+        ))]
+        .into(),
+    );
+    let filter = format!("${}.*", "[0,0,0,0,0,0,0,0,0,0]".repeat(3));
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        doc.json_path(&filter),
+        Err(neo_json::JsonError::LimitExceeded(_))
+    ));
+    assert!(started.elapsed().as_millis() < 500);
+
+    // 2. Recursive descent `..target` on a 1,000-key object runs via O(1) property lookup.
+    let mut big_obj = neo_json::JObject::new();
+    for i in 0..1_000 {
+        big_obj.insert(format!("k{i}"), JToken::Number(f64::from(i)));
+    }
+    big_obj.insert("needle".to_string(), JToken::Number(42.0));
+    let big_doc = JToken::Array(vec![Some(JToken::Object(big_obj))].into());
+    let found = big_doc.json_path("$..needle").expect("recursive descent");
+    assert_eq!(found.to_string(), "[42]");
+}
+
+#[test]
+fn deep_jtoken_drop_format_and_parse_cap_do_not_overflow_stack() {
+    // Parsing beyond safe nest limit fails cleanly instead of blowing the native stack.
+    let too_deep = format!("{}{}", "[".repeat(600), "]".repeat(600));
+    assert!(JToken::parse(&too_deep, usize::MAX).is_err());
+
+    // serde_json::from_str::<JToken> also enforces depth bounds.
+    let over_128 = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert!(serde_json::from_str::<JToken>(&over_128).is_err());
+
+    // Programmatic 50,000-deep nesting formats & drops cleanly on a 1 MiB stack.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut deep = JToken::Null;
+            for _ in 0..50_000 {
+                deep = JToken::Array(vec![Some(deep)].into());
+            }
+            let rendered = deep.to_string();
+            assert_eq!(rendered.len(), 50_000 * 2 + 4);
+            drop(deep);
+        })
+        .expect("spawn")
+        .join()
+        .expect("50k deep JToken format and drop should not overflow 1 MiB stack");
+}

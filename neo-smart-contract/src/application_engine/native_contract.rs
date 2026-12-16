@@ -97,17 +97,31 @@ pub trait NativeContract: Any + Send + Sync {
         activation_height: &dyn Fn(Hardfork) -> Option<u32>,
         index: u32,
     ) -> (bool, Vec<Hardfork>) {
-        let mut hits = Vec::new();
-        for hardfork in self.used_hardforks() {
-            if let Some(height) = activation_height(hardfork)
-                && height == index
-            {
-                hits.push(hardfork);
+        let is_hit = |hardfork: Hardfork| activation_height(hardfork) == Some(index);
+        let mut any_hit = self.active_in().is_some_and(is_hit);
+        if !any_hit {
+            for method in self.methods() {
+                if method.active_in.is_some_and(is_hit) || method.deprecated_in.is_some_and(is_hit)
+                {
+                    any_hit = true;
+                    break;
+                }
             }
         }
+        if !any_hit {
+            any_hit = self.activations().into_iter().any(is_hit);
+        }
 
-        if !hits.is_empty() {
-            return (true, hits);
+        if any_hit {
+            let mut hits = Vec::new();
+            for hardfork in self.used_hardforks() {
+                if is_hit(hardfork) {
+                    hits.push(hardfork);
+                }
+            }
+            if !hits.is_empty() {
+                return (true, hits);
+            }
         }
 
         if index == 0 && self.active_in().is_none() {
@@ -192,6 +206,52 @@ pub trait NativeContract: Any + Send + Sync {
         method: &str,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>>;
+
+    /// Executes a plain-account NEP-17 transfer directly in Rust without
+    /// spawning VM frames or allocating `BigInt`/`Vec` buffers when eligible.
+    ///
+    /// Returns `Ok(Some(true))` on completion, `Ok(None)` when any precondition
+    /// requires canonical dispatch before mutating state, and `Err(...)` only if
+    /// storage/notification emission fails.
+    fn try_direct_transfer_plain_i128(
+        &self,
+        _engine: &mut ApplicationEngine,
+        _from: &UInt160,
+        _to: &UInt160,
+        _amount: i128,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Variant of [`Self::try_direct_transfer_plain_i128`] used by the prepared
+    /// deferred path, which has already verified that `from`'s entry witness
+    /// authorizes this contract at the current transaction's entry scope.
+    fn try_direct_transfer_plain_i128_preauthorized(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+    ) -> Result<Option<bool>> {
+        self.try_direct_transfer_plain_i128(engine, from, to, amount)
+    }
+
+    /// Reads the Policy execution fee factor and storage price directly from
+    /// storage for engine initialization, bypassing canonical method dispatch.
+    ///
+    /// Each `Option<u32>` mirrors whether the corresponding getter would return
+    /// a non-empty encoded value: `Some(value)` assigns the engine field and
+    /// `None` leaves it untouched. Returning `None` from the hook falls back to
+    /// canonical method invocation. Implementations must observe the reads
+    /// through the engine storage access path so read-write tracking is kept.
+    fn direct_policy_fee_settings(
+        &self,
+        _engine: &ApplicationEngine,
+        _faun_enabled: bool,
+        _on_persist_transition: bool,
+    ) -> Option<(Option<u32>, Option<u32>)> {
+        None
+    }
 
     /// Computes the committee witness address when this contract provides it.
     fn committee_address(

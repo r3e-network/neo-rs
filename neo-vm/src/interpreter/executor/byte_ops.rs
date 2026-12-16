@@ -15,6 +15,7 @@ pub(super) fn execute(
     args: &mut [StackValue],
     static_fields: &mut [StackValue],
     consumed_mutations: &mut Vec<StackValue>,
+    has_callers: bool,
 ) -> Result<Dispatch, String> {
     match opcode {
         // SPLICE OPERATIONS (0x88-0x8e)
@@ -74,6 +75,7 @@ pub(super) fn execute(
                 args,
                 static_fields,
                 consumed_mutations,
+                has_callers,
             )?;
         }
         _ => unreachable!("opcode routed to byte_ops: 0x{opcode:02x}"),

@@ -22,6 +22,7 @@
 //! - An overlay clone, which owns speculative writes its parent can never
 //!   invalidate, runs without a hot-key cache at all.
 
+use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
 use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
@@ -76,7 +77,7 @@ impl HotKeyCacheStatsSnapshot {
 
 /// Bounded, sharded LRU of committed storage items.
 pub struct HotKeyCache {
-    shards: Box<[Mutex<LruCache<StorageKey, StorageItem>>]>,
+    shards: Box<[Mutex<LruCache<StorageKey, StorageItem, FastStorageHashBuilder>>]>,
     stats: HotKeyCacheStats,
     retained_entries: AtomicUsize,
     capacity: usize,
@@ -117,8 +118,9 @@ impl HotKeyCache {
         let shard_capacity = (capacity / shard_count).max(1);
         let shards = (0..shard_count)
             .map(|_| {
-                Mutex::new(LruCache::new(
+                Mutex::new(LruCache::with_hasher(
                     NonZeroUsize::new(shard_capacity).expect("shard capacity is at least one"),
+                    FastStorageHashBuilder,
                 ))
             })
             .collect::<Vec<_>>();
@@ -221,9 +223,12 @@ impl HotKeyCache {
 
     #[inline]
     fn shard_index(&self, key: &StorageKey) -> usize {
-        // `hash_code` is the same cheap xxhash3 the key already computes for
-        // hash-map placement, so shard selection costs one extra mask.
-        (key.hash_code() as u32 as usize) % self.shards.len()
+        let h = key.with_serialized_bytes(xxhash_rust::xxh3::xxh3_64) as usize;
+        if self.shards.len().is_power_of_two() {
+            h & (self.shards.len() - 1)
+        } else {
+            h % self.shards.len()
+        }
     }
 
     #[inline]

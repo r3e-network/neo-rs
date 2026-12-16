@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_QUOTE_TIMEOUT_MS: u64 = 2_000;
 /// Default sidecar poll interval while waiting for a fresh quote.
 const DEFAULT_QUOTE_POLL_MS: u64 = 50;
+/// Maximum SGX quote file size read from disk (1 MiB).
+const MAX_QUOTE_FILE_BYTES: usize = 1024 * 1024;
 
 /// Quote request file name inside the sealed-data directory.
 pub(crate) const QUOTE_REQUEST_FILE: &str = "sgx.quote_request";
@@ -98,9 +100,11 @@ pub(crate) fn poll_for_matching_quote(
     expected_report_data: &[u8; 64],
     previous_quote: Option<&[u8]>,
 ) -> TeeResult<Vec<u8>> {
-    let deadline = Instant::now() + config.timeout;
+    let deadline = Instant::now().checked_add(config.timeout).ok_or_else(|| {
+        TeeError::AttestationFailed("SGX quote service timeout overflow".to_string())
+    })?;
     loop {
-        if let Ok(bytes) = std::fs::read(&config.quote_path) {
+        if let Ok(bytes) = read_bounded_quote(&config.quote_path) {
             let is_previous = previous_quote.is_some_and(|previous| previous == bytes.as_slice());
             if !is_previous
                 && Quote::from_bytes(&bytes)
@@ -122,6 +126,29 @@ pub(crate) fn poll_for_matching_quote(
 
         std::thread::sleep(config.poll_interval);
     }
+}
+
+fn read_bounded_quote(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_QUOTE_FILE_BYTES as u64
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "SGX quote file exceeds maximum size",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_QUOTE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_QUOTE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "SGX quote file exceeds maximum size",
+        ));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]

@@ -20,7 +20,6 @@ use super::RemoteNode;
 use crate::p2p::MessageCommand;
 use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
-use bitvec::{array::BitArray, order::Lsb0};
 use neo_actors::{ActorContext, ActorResult, ActorRuntimeResult};
 use neo_codec::Serializable;
 use std::collections::VecDeque;
@@ -38,26 +37,36 @@ pub(super) const MAX_BATCH_BYTES: usize = 64 * 1024;
 /// Longest a sparse batch may wait for company before it is written (5 ms).
 pub(super) const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
 
-#[derive(Default)]
-pub(super) struct CommandBitSet(BitArray<[u8; 32], Lsb0>);
+pub(super) struct CommandBitSet([u8; MESSAGE_COMMAND_DOMAIN_BITS]);
+
+impl Default for CommandBitSet {
+    fn default() -> Self {
+        Self([0; MESSAGE_COMMAND_DOMAIN_BITS])
+    }
+}
 
 impl CommandBitSet {
     pub(super) fn contains(&self, command: MessageCommand) -> bool {
-        self.0.get(Self::slot(command)).is_some_and(|bit| *bit)
+        self.0[Self::slot(command)] > 0
     }
 
     pub(super) fn insert(&mut self, command: MessageCommand) {
-        self.0.set(Self::slot(command), true);
+        let slot = Self::slot(command);
+        self.0[slot] = self.0[slot].saturating_add(1);
     }
 
     pub(super) fn remove(&mut self, command: MessageCommand) {
-        self.0.set(Self::slot(command), false);
+        self.0[Self::slot(command)] = 0;
     }
 
     pub(super) fn take(&mut self, command: MessageCommand) -> bool {
-        let was_present = self.contains(command);
-        self.remove(command);
-        was_present
+        let slot = Self::slot(command);
+        if self.0[slot] > 0 {
+            self.0[slot] -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn slot(command: MessageCommand) -> usize {

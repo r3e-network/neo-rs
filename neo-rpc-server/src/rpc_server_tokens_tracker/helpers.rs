@@ -295,13 +295,19 @@ fn asset_head(
     snapshot: &neo_storage::persistence::PersistenceDataCache,
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
+    remaining_vm_gas: &mut i64,
 ) -> Result<Option<Map<String, Value>>, RpcException> {
+    if *remaining_vm_gas <= 0 {
+        return Ok(None);
+    }
     let Some(contract) = ContractManagement::get_contract_from_snapshot(snapshot, asset)
         .map_err(|err| internal_error(err.to_string()))?
     else {
         return Ok(None);
     };
-    let Some((symbol, decimals)) = query_asset_metadata(snapshot, settings, asset) else {
+    let Some((symbol, decimals)) =
+        query_asset_metadata_budgeted(snapshot, settings, asset, remaining_vm_gas)
+    else {
         return Ok(None);
     };
 
@@ -348,6 +354,9 @@ pub(super) fn asset_balances<K: BalanceKey>(
     let system = server.system();
     let settings = system.settings();
     let mut assets: HashMap<UInt160, AssetBalances> = HashMap::new();
+    // Cap aggregate VM GAS spent across distinct asset metadata invocations in one RPC call
+    // so spamming 1,000 malicious 50-GAS tokens cannot amplify into 50,000 GAS of execution.
+    let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
     for (key, value) in balances {
         let mut entry = Map::from_iter([
             (
@@ -366,7 +375,9 @@ pub(super) fn asset_balances<K: BalanceKey>(
         match assets.entry(key.asset()) {
             Entry::Occupied(row) => row.into_mut(),
             Entry::Vacant(row) => {
-                let Some(head) = asset_head(&snapshot, settings, &key.asset())? else {
+                let Some(head) =
+                    asset_head(&snapshot, settings, &key.asset(), &mut remaining_vm_gas)?
+                else {
                     continue;
                 };
                 row.insert(AssetBalances {
@@ -382,11 +393,26 @@ pub(super) fn asset_balances<K: BalanceKey>(
     Ok((script_hash, assets.into_values().collect()))
 }
 
+#[cfg(test)]
 pub(super) fn query_asset_metadata(
     snapshot: &neo_storage::persistence::PersistenceDataCache,
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
 ) -> Option<(String, u32)> {
+    let mut budget = TEST_MODE_GAS;
+    query_asset_metadata_budgeted(snapshot, settings, asset, &mut budget)
+}
+
+pub(super) fn query_asset_metadata_budgeted(
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    settings: &neo_protocol::ProtocolSettings,
+    asset: &UInt160,
+    remaining_vm_gas: &mut i64,
+) -> Option<(String, u32)> {
+    let per_call_gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
+    if per_call_gas <= 0 {
+        return None;
+    }
     let mut script = ScriptBuilder::new();
     emit_contract_call(&mut script, asset, "decimals").ok()?;
     emit_contract_call(&mut script, asset, "symbol").ok()?;
@@ -395,11 +421,12 @@ pub(super) fn query_asset_metadata(
         snapshot,
         None,
         settings,
-        TEST_MODE_GAS,
+        per_call_gas,
         &script.to_array(),
         None,
     )
     .ok()?;
+    *remaining_vm_gas = remaining_vm_gas.saturating_sub(engine.fee_consumed().max(0));
     if engine.state() != VMState::HALT {
         return None;
     }

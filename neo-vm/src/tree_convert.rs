@@ -52,6 +52,24 @@ pub(crate) fn convert_tree<T, U, K, W: TreeWalk<T, U, K>>(
     root: T,
     walk: &mut W,
 ) -> Result<U, W::Error> {
+    convert_tree_bounded(root, walk, None, || unreachable!("unbounded depth"))
+}
+
+pub(crate) fn convert_tree_with_max_depth<T, U, K, W: TreeWalk<T, U, K>>(
+    root: T,
+    walk: &mut W,
+    max_depth: usize,
+    on_depth_exceeded: impl FnOnce() -> W::Error,
+) -> Result<U, W::Error> {
+    convert_tree_bounded(root, walk, Some(max_depth), on_depth_exceeded)
+}
+
+fn convert_tree_bounded<T, U, K, W: TreeWalk<T, U, K>>(
+    root: T,
+    walk: &mut W,
+    max_depth: Option<usize>,
+    on_depth_exceeded: impl FnOnce() -> W::Error,
+) -> Result<U, W::Error> {
     let mut frames: Vec<Frame<T, U, K>> = Vec::new();
     let mut pending = Some(root);
     // Set once a value is converted and not yet attached to its parent.
@@ -61,6 +79,11 @@ pub(crate) fn convert_tree<T, U, K, W: TreeWalk<T, U, K>>(
             Some(value) => match walk.enter(value)? {
                 Step::Leaf(item) => item,
                 Step::Compound(kind, children) => {
+                    if let Some(limit) = max_depth
+                        && frames.len().saturating_add(1) > limit
+                    {
+                        return Err(on_depth_exceeded());
+                    }
                     let mut frame = Frame {
                         kind,
                         items: Vec::with_capacity(children.len()),

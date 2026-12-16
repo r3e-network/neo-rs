@@ -36,10 +36,25 @@ pub(crate) fn emit_json_args_array(
     Ok(())
 }
 
+const MAX_JSON_ARG_DEPTH: usize = 64;
+
 pub(crate) fn emit_json_argument(
     sb: &mut ScriptBuilder,
     arg: &serde_json::Value,
 ) -> Result<(), RpcError> {
+    emit_json_argument_with_depth(sb, arg, 0)
+}
+
+fn emit_json_argument_with_depth(
+    sb: &mut ScriptBuilder,
+    arg: &serde_json::Value,
+    depth: usize,
+) -> Result<(), RpcError> {
+    if depth >= MAX_JSON_ARG_DEPTH {
+        return Err(RpcError::invalid_params(format!(
+            "Script argument nesting exceeds maximum depth of {MAX_JSON_ARG_DEPTH}"
+        )));
+    }
     match arg {
         serde_json::Value::Null => {
             sb.emit_opcode(OpCode::PUSHNULL);
@@ -67,7 +82,7 @@ pub(crate) fn emit_json_argument(
         }
         serde_json::Value::Array(values) => {
             for value in values.iter().rev() {
-                emit_json_argument(sb, value)?;
+                emit_json_argument_with_depth(sb, value, depth + 1)?;
             }
             sb.emit_push_int(values.len() as i64);
             sb.emit_pack();

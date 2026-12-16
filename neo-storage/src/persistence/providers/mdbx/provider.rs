@@ -1,0 +1,229 @@
+//! [`StoreProvider`] implementation for the hybrid `MDBX` + `StaticFileStore` engine.
+
+use super::{MdbxConfig, MdbxSyncProfile, TieringPolicy, store::MdbxStore};
+use crate::error::{StorageError, StorageResult};
+use crate::persistence::{
+    storage::StorageConfig,
+    store::Store,
+    store_provider::{StoreCheckpoint, StoreProvider, StoreSizes},
+};
+use parking_lot::Mutex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+
+/// Persistent storage provider backed by a hot `MDBX` B+Tree and cold [`StaticFileStore`](super::super::static_file::StaticFileStore) segments.
+#[derive(Clone)]
+pub struct MdbxStoreProvider {
+    config: MdbxConfig,
+    opened: Arc<Mutex<Vec<(PathBuf, Weak<MdbxStore>)>>>,
+}
+
+impl std::fmt::Debug for MdbxStoreProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MdbxStoreProvider")
+            .field("config", &self.config)
+            .field(
+                "open_stores",
+                &self.opened.try_lock().map(|guard| guard.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl MdbxStoreProvider {
+    /// Creates a provider from an explicit [`MdbxConfig`].
+    #[must_use]
+    pub fn new(config: MdbxConfig) -> Self {
+        Self {
+            config,
+            opened: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Creates a provider from shared node [`StorageConfig`] using the hybrid default tiering policy.
+    #[must_use]
+    pub fn from_storage_config(storage_config: StorageConfig) -> Self {
+        Self::new(MdbxConfig::from_storage_config(storage_config))
+    }
+
+    /// Overrides the initial durability sync profile.
+    #[must_use]
+    pub const fn with_sync_profile(mut self, profile: MdbxSyncProfile) -> Self {
+        self.config.sync_profile = profile;
+        self
+    }
+
+    /// Overrides the hot/cold tier routing policy.
+    #[must_use]
+    pub const fn with_tiering(mut self, tiering: TieringPolicy) -> Self {
+        self.config.tiering = tiering;
+        self
+    }
+
+    fn resolved_path(&self, override_path: &str) -> PathBuf {
+        if override_path.is_empty() {
+            self.config.storage.path.clone()
+        } else {
+            PathBuf::from(override_path)
+        }
+    }
+
+    /// Opens a concrete [`MdbxStore`] handle for callers or tests inspecting tiering telemetry.
+    pub fn open_mdbx_store(&self, path: &str) -> StorageResult<Arc<MdbxStore>> {
+        let resolved = self.resolved_path(path);
+        let store_config = MdbxConfig {
+            storage: StorageConfig {
+                path: resolved.clone(),
+                ..self.config.storage.clone()
+            },
+            ..self.config.clone()
+        };
+        let store = Arc::new(MdbxStore::open(&store_config)?);
+        let source = absolute_normalized(&resolved);
+        self.opened.lock().push((source, Arc::downgrade(&store)));
+        Ok(store)
+    }
+
+    fn live_stores(&self) -> Vec<(PathBuf, Arc<MdbxStore>)> {
+        let mut opened = self.opened.lock();
+        opened.retain(|(_, store)| store.strong_count() > 0);
+        opened
+            .iter()
+            .filter_map(|(path, store)| store.upgrade().map(|s| (path.clone(), s)))
+            .collect()
+    }
+}
+
+impl StoreProvider for MdbxStoreProvider {
+    fn name(&self) -> &str {
+        "MdbxStore"
+    }
+
+    fn get_store(&self, path: &str) -> StorageResult<Arc<dyn Store>> {
+        let store = self.open_mdbx_store(path)?;
+        Ok(store)
+    }
+
+    fn checkpoint_all(&self, target: &Path) -> StorageResult<Vec<StoreCheckpoint>> {
+        let live = self.live_stores();
+        if live.is_empty() {
+            return Err(StorageError::invalid_operation(
+                "MDBX provider has no open store to checkpoint",
+            ));
+        }
+        if target.exists() {
+            return Err(StorageError::invalid_operation(format!(
+                "checkpoint directory {} already exists",
+                target.display()
+            )));
+        }
+        if let Some((source, _)) = live
+            .iter()
+            .find(|(source, _)| paths_overlap(target, source))
+        {
+            return Err(StorageError::invalid_operation(format!(
+                "checkpoint directory {} overlaps the open store {}",
+                target.display(),
+                source.display()
+            )));
+        }
+
+        fs::create_dir_all(target).map_err(|err| {
+            StorageError::io(format!(
+                "failed to create checkpoint directory {}: {err}",
+                target.display()
+            ))
+        })?;
+
+        let mut taken = vec!["backup_manifest".to_string()];
+        let mut checkpoints = Vec::with_capacity(live.len());
+        for (source, store) in live {
+            let name = unique_store_name(&source, &mut taken);
+            let checkpoint_path = target.join(&name);
+            store.checkpoint(&checkpoint_path)?;
+            checkpoints.push(StoreCheckpoint {
+                name,
+                source_path: source,
+                checkpoint_path,
+            });
+        }
+        Ok(checkpoints)
+    }
+
+    fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<Vec<StoreSizes>> {
+        let live = self.live_stores();
+        if live.is_empty() {
+            return Err(StorageError::invalid_operation(
+                "MDBX provider has no open store to measure",
+            ));
+        }
+        live.into_iter()
+            .map(|(source_path, store)| {
+                let report = store.key_space_sizes(prefix_len)?;
+                Ok(StoreSizes {
+                    source_path,
+                    report,
+                })
+            })
+            .collect()
+    }
+}
+
+fn unique_store_name(source: &Path, taken: &mut Vec<String>) -> String {
+    let base = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("store");
+    let mut candidate = base.to_string();
+    let mut suffix = 2;
+    while taken
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    taken.push(candidate.clone());
+    candidate
+}
+
+fn absolute_normalized(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+fn paths_overlap(target: &Path, store: &Path) -> bool {
+    fn components(path: &Path) -> Vec<String> {
+        absolute_normalized(path)
+            .components()
+            .map(|component| {
+                let text = component.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) {
+                    text.to_lowercase()
+                } else {
+                    text
+                }
+            })
+            .collect()
+    }
+    fn contains(outer: &[String], inner: &[String]) -> bool {
+        inner.len() >= outer.len() && inner[..outer.len()] == *outer
+    }
+
+    let target = components(target);
+    let store = components(store);
+    contains(&target, &store) || contains(&store, &target)
+}

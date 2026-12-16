@@ -13,13 +13,16 @@
 //! - `crate::{UInt160, UInt256}` → `neo_primitives::{UInt160, UInt256}`
 
 use super::keys::{
-    block_hash_storage_key, block_storage_key, current_block_storage_key,
-    transaction_conflict_storage_key, transaction_storage_key,
+    block_hash_storage_key, block_storage_key, current_block_storage_key, raw_block_hash_key,
+    raw_block_key, raw_current_block_key, raw_transaction_key, transaction_conflict_storage_key,
+    transaction_storage_key,
 };
 use super::state::{
-    TransactionStateRecord, deserialize_hash_index_state, deserialize_transaction_record,
-    deserialize_trimmed_block, serialize_hash_index_state, serialize_transaction_record,
-    serialize_trimmed_block,
+    TransactionStateRecord, TransactionVmStatePatch, deserialize_hash_index_state,
+    deserialize_transaction_record, deserialize_trimmed_block, patch_transaction_record_vm_state,
+    patch_transaction_record_vm_state_in_place, serialize_hash_index_state,
+    serialize_payload_trimmed_block, serialize_transaction_record,
+    serialize_transaction_state_direct, serialize_trimmed_block,
 };
 use super::{HashOrIndex, LedgerContract, PersistedTransactionState};
 use crate::native::{policy_contract::PolicyContract, trimmed_block::TrimmedBlock};
@@ -32,6 +35,17 @@ use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};
 use neo_storage::persistence::{PersistenceDataCache, read_only_store::ReadOnlyStoreGeneric};
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::VmState as VMState;
+
+/// Single-lookup status of a transaction hash in [`LedgerContract`] storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionPresence {
+    /// Neither a persisted transaction nor an active signer conflict stub exists.
+    Absent,
+    /// A full transaction record exists in ledger storage.
+    Exists,
+    /// An active conflict stub within `MaxTraceableBlocks` matches one of the queried signers.
+    Conflicts,
+}
 
 impl LedgerContract {
     /// Gets the current block hash from the persisted state.
@@ -111,30 +125,79 @@ impl LedgerContract {
         }
 
         let current_index = self.current_index(snapshot)?;
+        Ok(matches!(
+            self.check_transaction_presence(
+                snapshot,
+                hash,
+                signers,
+                current_index,
+                max_traceable_blocks,
+            )?,
+            TransactionPresence::Conflicts
+        ))
+    }
+
+    /// Checks whether `hash` exists as a persisted transaction or matches a traceable
+    /// conflict stub for any of `signers` with a single base storage lookup.
+    pub fn check_transaction_presence<S>(
+        &self,
+        snapshot: &S,
+        hash: &UInt256,
+        signers: &[UInt160],
+        current_index: u32,
+        max_traceable_blocks: u32,
+    ) -> Result<TransactionPresence>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        self.check_transaction_presence_for_signers(
+            snapshot,
+            hash,
+            signers.iter(),
+            current_index,
+            max_traceable_blocks,
+        )
+    }
+
+    /// Iterator variant of [`Self::check_transaction_presence`] avoiding caller `Vec` allocation.
+    pub fn check_transaction_presence_for_signers<'a, S, I>(
+        &self,
+        snapshot: &S,
+        hash: &UInt256,
+        signers: I,
+        current_index: u32,
+        max_traceable_blocks: u32,
+    ) -> Result<TransactionPresence>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+        I: IntoIterator<Item = &'a UInt160>,
+    {
         let key = transaction_storage_key(self.id, hash);
-
-        let Some(TransactionStateRecord::ConflictStub {
-            block_index: stub_index,
-        }) = self.read_transaction_record(snapshot, &key)?
-        else {
-            return Ok(false);
-        };
-
-        if !Self::is_traceable_block(current_index, stub_index, max_traceable_blocks) {
-            return Ok(false);
-        }
-
-        for signer in signers {
-            let signer_key = transaction_conflict_storage_key(self.id, hash, signer);
-            if let Some(TransactionStateRecord::ConflictStub { block_index }) =
-                self.read_transaction_record(snapshot, &signer_key)?
-                && Self::is_traceable_block(current_index, block_index, max_traceable_blocks)
-            {
-                return Ok(true);
+        match self.read_transaction_record(snapshot, &key)? {
+            None => Ok(TransactionPresence::Absent),
+            Some(TransactionStateRecord::Full(_)) => Ok(TransactionPresence::Exists),
+            Some(TransactionStateRecord::ConflictStub {
+                block_index: stub_index,
+            }) => {
+                if !Self::is_traceable_block(current_index, stub_index, max_traceable_blocks) {
+                    return Ok(TransactionPresence::Absent);
+                }
+                for signer in signers {
+                    let signer_key = transaction_conflict_storage_key(self.id, hash, signer);
+                    if let Some(TransactionStateRecord::ConflictStub { block_index }) =
+                        self.read_transaction_record(snapshot, &signer_key)?
+                        && Self::is_traceable_block(
+                            current_index,
+                            block_index,
+                            max_traceable_blocks,
+                        )
+                    {
+                        return Ok(TransactionPresence::Conflicts);
+                    }
+                }
+                Ok(TransactionPresence::Absent)
             }
         }
-
-        Ok(false)
     }
 
     /// Returns the effective `MaxTraceableBlocks` limit for the current height,
@@ -267,6 +330,55 @@ impl LedgerContract {
         self.try_read_transaction_state(snapshot, hash)
     }
 
+    /// Encodes the two storage entries (`height -> hash`, `hash -> trimmed block`) for a
+    /// payload header and its transaction hashes without staging them.
+    pub(super) fn encode_payload_block_headers_and_trimmed(
+        &self,
+        header: &neo_protocol::payloads::Header,
+        tx_hashes: &[UInt256],
+    ) -> Result<[(StorageKey, StorageItem); 2]> {
+        let block_hash = header.hash();
+        let index = header.index();
+        let block_bytes = serialize_payload_trimmed_block(header, tx_hashes)?;
+        Ok([
+            (
+                block_hash_storage_key(self.id, index),
+                StorageItem::from_bytes(block_hash.as_ref().to_vec()),
+            ),
+            (
+                block_storage_key(self.id, &block_hash),
+                StorageItem::from_bytes(block_bytes),
+            ),
+        ])
+    }
+
+    /// Stores a trimmed block and its height index without deep-cloning a full `Block`.
+    pub(super) fn store_payload_block_headers_and_trimmed(
+        &self,
+        snapshot: &PersistenceDataCache,
+        header: &neo_protocol::payloads::Header,
+        tx_hashes: &[UInt256],
+    ) -> Result<()> {
+        let block_hash = header.hash();
+        let [(hash_key, hash_item), (block_key, block_item)] =
+            self.encode_payload_block_headers_and_trimmed(header, tx_hashes)?;
+        put_item(snapshot, hash_key, hash_item);
+
+        tracing::debug!(
+            contract_id = self.id,
+            block_hash = %block_hash,
+            storage_key = %Hex::encode(block_key.to_array()),
+            "persisting trimmed block to storage"
+        );
+        put_item(snapshot, block_key, block_item);
+        tracing::debug!(
+            contract_id = self.id,
+            block_hash = %block_hash,
+            "trimmed block persisted to storage"
+        );
+        Ok(())
+    }
+
     /// Stores a trimmed block and its height index without transaction records.
     pub(super) fn store_block_headers_and_trimmed(
         &self,
@@ -298,6 +410,161 @@ impl LedgerContract {
             block_hash = %block_hash,
             "trimmed block persisted to storage"
         );
+        Ok(())
+    }
+
+    fn encode_block_trimmed_bytes(
+        header: &neo_protocol::execution::BlockHeader,
+        tx_hashes: &[UInt256],
+    ) -> Result<Vec<u8>> {
+        use neo_codec::{BinaryWriter, Serializable};
+        if tx_hashes.len() > u16::MAX as usize {
+            return Err(Error::serialization(
+                "trimmed block exceeds max transaction count".to_string(),
+            ));
+        }
+        let mut writer = BinaryWriter::with_capacity(144 + tx_hashes.len().saturating_mul(32));
+        <neo_protocol::execution::BlockHeader as Serializable>::serialize(header, &mut writer)
+            .map_err(|e| Error::serialization(e.to_string()))?;
+        writer
+            .write_var_uint(tx_hashes.len() as u64)
+            .map_err(|e| Error::serialization(e.to_string()))?;
+        for hash in tx_hashes {
+            writer
+                .write_bytes(hash.as_ref())
+                .map_err(|e| Error::serialization(e.to_string()))?;
+        }
+        Ok(writer.into_bytes())
+    }
+
+    /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for an empty block
+    /// without touching the cache lock.
+    pub fn encode_empty_block_entries(
+        &self,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+    ) -> Result<((StorageKey, StorageItem), (StorageKey, StorageItem))> {
+        self.encode_block_entries(header, block_hash, &[])
+    }
+
+    /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for any block
+    /// without touching the cache lock or converting to a payload block.
+    pub fn encode_block_entries(
+        &self,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> Result<((StorageKey, StorageItem), (StorageKey, StorageItem))> {
+        let block_bytes = Self::encode_block_trimmed_bytes(header, tx_hashes)?;
+        let index = header.index();
+        Ok((
+            (
+                block_hash_storage_key(self.id, index),
+                StorageItem::from_bytes(block_hash.as_ref().to_vec()),
+            ),
+            (
+                block_storage_key(self.id, block_hash),
+                StorageItem::from_bytes(block_bytes),
+            ),
+        ))
+    }
+
+    /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for an empty block
+    /// directly as raw serialized store `(key, value)` pairs without wrapping `StorageKey`/`StorageItem`.
+    pub fn encode_empty_block_raw_entries(
+        &self,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+    ) -> Result<((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>))> {
+        self.encode_block_raw_entries(header, block_hash, &[])
+    }
+
+    /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for any block
+    /// directly as raw serialized store `(key, value)` pairs without wrapping `StorageKey`/`StorageItem`.
+    pub fn encode_block_raw_entries(
+        &self,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> Result<((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>))> {
+        let block_bytes = Self::encode_block_trimmed_bytes(header, tx_hashes)?;
+        let index = header.index();
+        Ok((
+            (
+                raw_block_hash_key(self.id, index),
+                block_hash.as_ref().to_vec(),
+            ),
+            (raw_block_key(self.id, block_hash), block_bytes),
+        ))
+    }
+
+    /// Encodes a transaction storage entry directly from payload transaction + final VM state.
+    pub fn encode_transaction_entry(
+        &self,
+        tx: &neo_protocol::payloads::Transaction,
+        tx_hash: &UInt256,
+        block_index: u32,
+        vm_state: VMState,
+    ) -> Result<(StorageKey, StorageItem)> {
+        let tx_bytes = serialize_transaction_state_direct(tx, block_index, vm_state.to_byte())?;
+        Ok((
+            transaction_storage_key(self.id, tx_hash),
+            StorageItem::from_bytes(tx_bytes),
+        ))
+    }
+
+    /// Encodes a transaction storage entry as raw serialized store `(key, value)` bytes.
+    pub fn encode_transaction_raw_entry(
+        &self,
+        tx: &neo_protocol::payloads::Transaction,
+        tx_hash: &UInt256,
+        block_index: u32,
+        vm_state: VMState,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let tx_bytes = serialize_transaction_state_direct(tx, block_index, vm_state.to_byte())?;
+        Ok((raw_transaction_key(self.id, tx_hash), tx_bytes))
+    }
+
+    /// Encodes the `current_block` pointer entry (`hash + height`) without acquiring cache locks.
+    pub fn encode_current_block_entry(
+        &self,
+        block_hash: &UInt256,
+        index: u32,
+    ) -> Result<(StorageKey, StorageItem)> {
+        Ok((
+            current_block_storage_key(self.id),
+            StorageItem::from_bytes(serialize_hash_index_state(block_hash, index)?),
+        ))
+    }
+
+    /// Encodes the `current_block` pointer entry directly as a raw serialized store
+    /// `(key, value)` pair without wrapping `StorageKey`/`StorageItem`.
+    pub fn encode_current_block_raw_entry(
+        &self,
+        block_hash: &UInt256,
+        index: u32,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            raw_current_block_key(self.id),
+            serialize_hash_index_state(block_hash, index)?,
+        ))
+    }
+
+    /// Persists an empty block directly from an execution header without cloning the header,
+    /// allocating a `TrimmedBlock`, or converting to a payload block.
+    pub fn persist_empty_block_fast(
+        &self,
+        snapshot: &PersistenceDataCache,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+    ) -> Result<()> {
+        let ((hash_key, hash_item), (block_key, block_item)) =
+            self.encode_empty_block_entries(header, block_hash)?;
+        let (current_key, current_item) =
+            self.encode_current_block_entry(block_hash, header.index())?;
+        put_item(snapshot, hash_key, hash_item);
+        put_item(snapshot, block_key, block_item);
+        put_item(snapshot, current_key, current_item);
         Ok(())
     }
 
@@ -348,7 +615,11 @@ impl LedgerContract {
     ) -> Result<()> {
         let tx_hash = state.try_transaction_hash()?;
         let tx_key = transaction_storage_key(self.id, &tx_hash);
-        let tx_bytes = serialize_transaction_record(&TransactionStateRecord::Full(state.clone()))?;
+        let tx_bytes = serialize_transaction_state_direct(
+            state.transaction(),
+            state.block_index(),
+            state.vm_state_raw(),
+        )?;
         put_item(snapshot, tx_key, StorageItem::from_bytes(tx_bytes));
         Ok(())
     }
@@ -361,8 +632,11 @@ impl LedgerContract {
             .iter()
             .map(|state| {
                 let hash = state.try_transaction_hash()?;
-                let bytes =
-                    serialize_transaction_record(&TransactionStateRecord::Full(state.clone()))?;
+                let bytes = serialize_transaction_state_direct(
+                    state.transaction(),
+                    state.block_index(),
+                    state.vm_state_raw(),
+                )?;
                 Ok((hash, bytes))
             })
             .collect()
@@ -379,9 +653,61 @@ impl LedgerContract {
         }
     }
 
+    /// Returns the storage key holding a transaction's persisted state record without instantiating `LedgerContract`.
+    #[inline]
+    pub fn transaction_storage_key_static(hash: &UInt256) -> StorageKey {
+        transaction_storage_key(Self::ID, hash)
+    }
+
     /// Returns the storage key holding a transaction's persisted state record.
     pub fn transaction_storage_key(&self, hash: &UInt256) -> StorageKey {
         transaction_storage_key(self.id, hash)
+    }
+
+    /// Rewrites the stored VM execution state (`HALT`/`FAULT`) of a transaction
+    /// after its application without constructing a `LedgerContract` instance.
+    pub fn update_transaction_vm_state_static(
+        snapshot: &PersistenceDataCache,
+        hash: &UInt256,
+        vm_state: VMState,
+    ) -> Result<()> {
+        let key = transaction_storage_key(Self::ID, hash);
+        let mut unchanged = false;
+        let patched = snapshot.try_patch_value_in_place(&key, |bytes| {
+            match patch_transaction_record_vm_state_in_place(bytes.as_mut_slice(), vm_state) {
+                TransactionVmStatePatch::Patched => true,
+                TransactionVmStatePatch::Unchanged => {
+                    unchanged = true;
+                    false
+                }
+                TransactionVmStatePatch::Fallback => false,
+            }
+        });
+        if patched || unchanged {
+            return Ok(());
+        }
+        let Some(item) = snapshot.try_get(&key) else {
+            return Ok(());
+        };
+        let bytes = item.value_bytes();
+        if let Some(patch) = patch_transaction_record_vm_state(bytes.as_ref(), vm_state) {
+            if let Some(updated) = patch {
+                put_item(snapshot, key, StorageItem::from_bytes(updated));
+            }
+            return Ok(());
+        }
+        if let TransactionStateRecord::Full(mut state) =
+            deserialize_transaction_record(bytes.as_ref())?
+        {
+            state.set_vm_state(vm_state);
+            let updated = serialize_transaction_state_direct(
+                state.transaction(),
+                state.block_index(),
+                state.vm_state_raw(),
+            )?;
+            put_item(snapshot, key, StorageItem::from_bytes(updated));
+        }
+        Ok(())
     }
 
     /// Rewrites the stored VM execution state (`HALT`/`FAULT`) of a transaction
@@ -392,15 +718,7 @@ impl LedgerContract {
         hash: &UInt256,
         vm_state: VMState,
     ) -> Result<()> {
-        let key = transaction_storage_key(self.id, hash);
-        if let Some(TransactionStateRecord::Full(mut state)) =
-            self.read_transaction_record(snapshot, &key)?
-        {
-            state.set_vm_state(vm_state);
-            let updated = serialize_transaction_record(&TransactionStateRecord::Full(state))?;
-            put_item(snapshot, key, StorageItem::from_bytes(updated));
-        }
-        Ok(())
+        Self::update_transaction_vm_state_static(snapshot, hash, vm_state)
     }
 
     pub(super) fn persist_conflict_stub(
@@ -451,4 +769,147 @@ where
     PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
         .filter(|&value| value > 0)
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod fast_persist_tests {
+    use super::*;
+    use neo_primitives::{UInt160, UInt256};
+    use neo_protocol::execution::BlockHeader;
+    use neo_protocol::payloads::Witness;
+
+    #[test]
+    fn persist_empty_block_fast_matches_canonical_storage_items() {
+        let header = BlockHeader::new(
+            0,
+            UInt256::from([7u8; 32]),
+            UInt256::from([8u8; 32]),
+            1_700_000_000_000,
+            42,
+            19,
+            2,
+            UInt160::from([9u8; 20]),
+            vec![Witness::new_with_scripts(vec![1, 2], vec![3, 4])],
+        );
+        let payload_header =
+            neo_protocol::execution::conversions::convert_ledger_header(header.clone());
+        let block_hash = header.hash();
+        let ledger = LedgerContract::new();
+
+        let canonical = PersistenceDataCache::new(false);
+        ledger
+            .store_payload_block_headers_and_trimmed(&canonical, &payload_header, &[])
+            .expect("canonical trimmed");
+        ledger
+            .update_current_block_state(&canonical, &block_hash, header.index())
+            .expect("canonical current");
+
+        let fast = PersistenceDataCache::new(false);
+        ledger
+            .persist_empty_block_fast(&fast, &header, &block_hash)
+            .expect("fast persist");
+
+        assert_eq!(
+            fast.extract_raw_changes().len(),
+            canonical.extract_raw_changes().len()
+        );
+        let mut fast_entries = fast.extract_raw_changes();
+        let mut canonical_entries = canonical.extract_raw_changes();
+        fast_entries.sort();
+        canonical_entries.sort();
+        assert_eq!(fast_entries, canonical_entries);
+
+        let ((k1, v1), (k2, v2)) = ledger
+            .encode_empty_block_entries(&header, &block_hash)
+            .expect("wrapped");
+        let ((rk1, rv1), (rk2, rv2)) = ledger
+            .encode_empty_block_raw_entries(&header, &block_hash)
+            .expect("raw");
+        assert_eq!((rk1, rv1), (k1.to_array(), v1.to_value()));
+        assert_eq!((rk2, rv2), (k2.to_array(), v2.to_value()));
+    }
+
+    #[test]
+    fn payload_trimmed_block_and_vm_state_patch_match_canonical_encoding() {
+        let header = BlockHeader::new(
+            0,
+            UInt256::from([3u8; 32]),
+            UInt256::from([4u8; 32]),
+            1_700_000_000_000,
+            7,
+            12,
+            0,
+            UInt160::from([5u8; 20]),
+            vec![Witness::new_with_scripts(vec![1, 2], vec![3, 4])],
+        );
+        let payload_header =
+            neo_protocol::execution::conversions::convert_ledger_header(header.clone());
+        let hashes = vec![UInt256::from([11u8; 32]), UInt256::from([22u8; 32])];
+        let trimmed = TrimmedBlock::create(header, hashes.clone());
+        let canonical_bytes = serialize_trimmed_block(&trimmed).expect("canonical trimmed");
+        let direct_bytes =
+            serialize_payload_trimmed_block(&payload_header, &hashes).expect("direct trimmed");
+        assert_eq!(direct_bytes, canonical_bytes);
+
+        let mut tx = neo_protocol::payloads::Transaction::new();
+        tx.set_nonce(99);
+        tx.set_script(vec![0x40]);
+        let mut full = PersistedTransactionState::new(&tx, 12);
+        let initial =
+            serialize_transaction_state_direct(&tx, 12, VMState::NONE.to_byte()).expect("initial");
+        let patched_halt = patch_transaction_record_vm_state(&initial, VMState::HALT)
+            .expect("recognized")
+            .expect("changed");
+        full.set_vm_state(VMState::HALT);
+        let canonical_halt =
+            serialize_transaction_record(&TransactionStateRecord::Full(full)).expect("halt");
+        assert_eq!(patched_halt, canonical_halt);
+        assert_eq!(
+            patch_transaction_record_vm_state(&patched_halt, VMState::HALT),
+            Some(None)
+        );
+        let stub =
+            serialize_transaction_record(&TransactionStateRecord::ConflictStub { block_index: 12 })
+                .expect("stub");
+        assert_eq!(
+            patch_transaction_record_vm_state(&stub, VMState::FAULT),
+            None
+        );
+    }
+
+    #[test]
+    fn update_transaction_vm_state_static_patches_canonical_record_in_place() {
+        let mut tx = neo_protocol::payloads::Transaction::new();
+        tx.set_nonce(7);
+        tx.set_script(vec![0x40]);
+        let hash = tx.try_hash().expect("hash");
+        let key = LedgerContract::transaction_storage_key_static(&hash);
+        let initial = serialize_transaction_state_direct(&tx, 3, VMState::NONE.to_byte())
+            .expect("initial record");
+        let cache = PersistenceDataCache::new(false);
+        cache.add(key.clone(), StorageItem::from_bytes(initial));
+
+        let mut expected_halt = PersistedTransactionState::new(&tx, 3);
+        expected_halt.set_vm_state(VMState::HALT);
+        let canonical_halt =
+            serialize_transaction_record(&TransactionStateRecord::Full(expected_halt))
+                .expect("canonical halt");
+        LedgerContract::update_transaction_vm_state_static(&cache, &hash, VMState::HALT)
+            .expect("patch halt");
+        assert_eq!(cache.get(&key).unwrap().to_value(), canonical_halt);
+
+        // Re-applying the same state is a no-op that keeps the patched bytes.
+        LedgerContract::update_transaction_vm_state_static(&cache, &hash, VMState::HALT)
+            .expect("patch halt again");
+        assert_eq!(cache.get(&key).unwrap().to_value(), canonical_halt);
+
+        let mut expected_fault = PersistedTransactionState::new(&tx, 3);
+        expected_fault.set_vm_state(VMState::FAULT);
+        let canonical_fault =
+            serialize_transaction_record(&TransactionStateRecord::Full(expected_fault))
+                .expect("canonical fault");
+        LedgerContract::update_transaction_vm_state_static(&cache, &hash, VMState::FAULT)
+            .expect("patch fault");
+        assert_eq!(cache.get(&key).unwrap().to_value(), canonical_fault);
+    }
 }

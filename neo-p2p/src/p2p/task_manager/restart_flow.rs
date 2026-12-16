@@ -42,6 +42,8 @@ impl TaskManager {
         // decrementing unconditionally stole that session's task slot and let
         // more than MAX_CONCURRENT_TASKS peers request the same inventory.
         let mut owned_hashes = Vec::new();
+        let mut restart_allowed = false;
+        let now = std::time::Instant::now();
         self.with_session_mut(&path, |entry, this| {
             for hash in &hashes {
                 if entry.session.complete_inv_task(hash) {
@@ -49,16 +51,26 @@ impl TaskManager {
                     owned_hashes.push(*hash);
                 }
             }
+            if !owned_hashes.is_empty() {
+                restart_allowed = entry
+                    .session
+                    .allow_not_found_restart(owned_hashes.len(), now);
+            }
         });
         for hash in &owned_hashes {
             self.forget_hash(hash);
         }
-        if !owned_hashes.is_empty() {
+        if !owned_hashes.is_empty() && restart_allowed {
+            let max_headroom =
+                crate::p2p::sessions::task_session::TaskSession::MAX_PENDING_TASKS / 2;
             let other_paths: Vec<String> = self
                 .sessions
-                .keys()
-                .filter(|other| other.as_str() != path.as_str())
-                .cloned()
+                .iter()
+                .filter(|(other, entry)| {
+                    other.as_str() != path.as_str() && entry.session.inv_tasks.len() < max_headroom
+                })
+                .map(|(other, _)| other.clone())
+                .take(super::MAX_CONCURRENT_TASKS as usize)
                 .collect();
             for other in other_paths {
                 self.restart_tasks_for_session(&other, inventory_type, &owned_hashes);

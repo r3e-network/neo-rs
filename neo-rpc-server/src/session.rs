@@ -225,6 +225,12 @@ impl Session {
         self.engine.lock()
     }
 
+    /// Drops retained diagnostic trace state so long-lived iterator sessions do
+    /// not pin invocation trace trees in memory.
+    pub fn clear_diagnostic(&self) {
+        *self.diagnostic.lock() = None;
+    }
+
     /// Locks and returns mutable access to the session's [`ApplicationEngine`].
     pub fn engine_mut(&self) -> MutexGuard<'_, ApplicationEngine> {
         self.engine()

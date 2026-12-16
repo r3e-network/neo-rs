@@ -6,8 +6,10 @@ use crate::signer::{
     DeviceState, HsmKeyInfo, HsmSigner, normalize_public_key, script_hash_from_public_key,
 };
 use async_trait::async_trait;
-
 use hidapi::HidApi;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Ledger USB Vendor ID
 const LEDGER_VENDOR_ID: u16 = 0x2c97;
@@ -26,8 +28,12 @@ enum NeoInstruction {
 
 /// Ledger hardware wallet signer
 pub struct LedgerSigner {
+    inner: Arc<LedgerInner>,
+}
+
+struct LedgerInner {
     device_info: HsmDeviceInfo,
-    hid_api: HidApi,
+    hid_api: Mutex<HidApi>,
     device_index: u32,
     timeout_ms: i32,
     state: DeviceState,
@@ -36,9 +42,9 @@ pub struct LedgerSigner {
 impl std::fmt::Debug for LedgerSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LedgerSigner")
-            .field("device_info", &self.device_info)
-            .field("device_index", &self.device_index)
-            .field("timeout_ms", &self.timeout_ms)
+            .field("device_info", &self.inner.device_info)
+            .field("device_index", &self.inner.device_index)
+            .field("timeout_ms", &self.inner.timeout_ms)
             .finish_non_exhaustive()
     }
 }
@@ -60,11 +66,13 @@ impl LedgerSigner {
         let device_info = Self::find_ledger_device(&hid_api, device_index)?;
 
         Ok(Self {
-            device_info,
-            hid_api,
-            device_index,
-            timeout_ms,
-            state: DeviceState::new(),
+            inner: Arc::new(LedgerInner {
+                device_info,
+                hid_api: Mutex::new(hid_api),
+                device_index,
+                timeout_ms,
+                state: DeviceState::new(),
+            }),
         })
     }
 
@@ -102,7 +110,9 @@ impl LedgerSigner {
             requires_pin: true,
         })
     }
+}
 
+impl LedgerInner {
     /// Send an APDU command to the Ledger.
     ///
     /// Implements the Ledger HID chunked transport: requests longer than one
@@ -131,8 +141,14 @@ impl LedgerSigner {
             )));
         }
 
-        let devices: Vec<_> = self
-            .hid_api
+        // Serialize HID transport framing across concurrent callers and cap the
+        // entire APDU exchange by a single wall-clock deadline.
+        let hid_api = self.hid_api.lock();
+        let overall_deadline = Instant::now()
+            .checked_add(Duration::from_millis(self.timeout_ms as u64))
+            .ok_or_else(|| HsmError::DeviceError("Ledger HID timeout overflow".to_string()))?;
+
+        let devices: Vec<_> = hid_api
             .device_list()
             .filter(|d| d.vendor_id() == LEDGER_VENDOR_ID)
             .collect();
@@ -142,7 +158,7 @@ impl LedgerSigner {
             .ok_or_else(|| HsmError::DeviceNotFound("Ledger device disconnected".to_string()))?;
 
         let device = device_info
-            .open_device(&self.hid_api)
+            .open_device(&hid_api)
             .map_err(|e| HsmError::DeviceError(format!("Failed to open device: {e}")))?;
 
         // Build APDU
@@ -184,8 +200,14 @@ impl LedgerSigner {
         let mut expected_sequence: u16 = 0;
         let mut buf = [0u8; 65];
         loop {
+            let Some(remaining) = overall_deadline.checked_duration_since(Instant::now()) else {
+                return Err(HsmError::DeviceError(
+                    "Timed out reading Ledger HID response".to_string(),
+                ));
+            };
+            let step_timeout_ms = remaining.as_millis().min(self.timeout_ms as u128).max(1) as i32;
             let read_len = device
-                .read_timeout(&mut buf, self.timeout_ms)
+                .read_timeout(&mut buf, step_timeout_ms)
                 .map_err(|e| HsmError::DeviceError(format!("Read failed: {e}")))?;
             if read_len == 0 {
                 return Err(HsmError::DeviceError(
@@ -328,21 +350,22 @@ impl LedgerSigner {
 #[async_trait]
 impl HsmSigner for LedgerSigner {
     fn device_info(&self) -> &HsmDeviceInfo {
-        &self.device_info
+        &self.inner.device_info
     }
 
     fn is_ready(&self) -> bool {
-        self.state.is_ready()
+        self.inner.state.is_ready()
     }
 
     async fn unlock(&self, _pin: &str) -> HsmResult<()> {
-        // Ledger handles PIN on-device
-        // We just verify the Neo app is open by getting version
-        let _ = self.send_apdu(NEO_CLA, NeoInstruction::GetVersion as u8, 0, 0, &[])?;
-
-        self.state.activated("Ledger", &self.device_info);
-
-        Ok(())
+        let inner = Arc::clone(&self.inner);
+        crate::runtime::spawn_hardware_blocking(move || {
+            // Ledger handles PIN on-device; verify Neo app is open via GetVersion.
+            let _ = inner.send_apdu(NEO_CLA, NeoInstruction::GetVersion as u8, 0, 0, &[])?;
+            inner.state.activated("Ledger", &inner.device_info);
+            Ok(())
+        })
+        .await
     }
 
     async fn verify_pin(&self, _pin: &str) -> HsmResult<()> {
@@ -352,11 +375,11 @@ impl HsmSigner for LedgerSigner {
     }
 
     fn lock(&self) {
-        self.state.lock();
+        self.inner.state.lock();
     }
 
     fn is_locked(&self) -> bool {
-        self.state.is_locked()
+        self.inner.state.is_locked()
     }
 
     async fn list_keys(&self) -> HsmResult<Vec<HsmKeyInfo>> {
@@ -371,10 +394,14 @@ impl HsmSigner for LedgerSigner {
     }
 
     async fn get_key(&self, key_id: &str) -> HsmResult<HsmKeyInfo> {
-        let public_key = self.get_public_key_internal(key_id)?;
-        let script_hash = script_hash_from_public_key(&public_key)?;
-
-        Ok(HsmKeyInfo::new(key_id, public_key, script_hash).with_derivation_path(key_id))
+        let inner = Arc::clone(&self.inner);
+        let key_id = key_id.to_string();
+        crate::runtime::spawn_hardware_blocking(move || {
+            let public_key = inner.get_public_key_internal(&key_id)?;
+            let script_hash = script_hash_from_public_key(&public_key)?;
+            Ok(HsmKeyInfo::new(&key_id, public_key, script_hash).with_derivation_path(&key_id))
+        })
+        .await
     }
 
     async fn sign(&self, key_id: &str, data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -382,36 +409,46 @@ impl HsmSigner for LedgerSigner {
             return Err(HsmError::PinRequired);
         }
 
-        let path_bytes = self.encode_derivation_path(key_id)?;
+        let inner = Arc::clone(&self.inner);
+        let key_id = key_id.to_string();
+        let data = data.to_vec();
+        crate::runtime::spawn_hardware_blocking(move || {
+            let path_bytes = inner.encode_derivation_path(&key_id)?;
 
-        // Build sign request: path + data
-        let mut payload = path_bytes;
-        payload.extend_from_slice(data);
+            // Build sign request: path + data
+            let mut payload = path_bytes;
+            payload.extend_from_slice(&data);
 
-        let signature = self.send_apdu(
-            NEO_CLA,
-            NeoInstruction::SignTransaction as u8,
-            0x00,
-            0x00,
-            &payload,
-        )?;
+            let signature = inner.send_apdu(
+                NEO_CLA,
+                NeoInstruction::SignTransaction as u8,
+                0x00,
+                0x00,
+                &payload,
+            )?;
 
-        // Ledger returns a DER signature; Neo uses the 64-byte r || s form.
-        let raw_sig = crate::der::signature_to_raw(&signature)?;
-
-        Ok(raw_sig)
+            // Ledger returns a DER signature; Neo uses the 64-byte r || s form.
+            crate::der::signature_to_raw(&signature)
+        })
+        .await
     }
 
     async fn get_public_key(&self, key_id: &str) -> HsmResult<Vec<u8>> {
-        self.get_public_key_internal(key_id)
+        let inner = Arc::clone(&self.inner);
+        let key_id = key_id.to_string();
+        crate::runtime::spawn_hardware_blocking(move || inner.get_public_key_internal(&key_id))
+            .await
     }
 
     async fn verify_device(&self) -> HsmResult<bool> {
-        // Try to get version to verify device is genuine
-        match self.send_apdu(NEO_CLA, NeoInstruction::GetVersion as u8, 0, 0, &[]) {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        let inner = Arc::clone(&self.inner);
+        crate::runtime::spawn_hardware_blocking(move || {
+            match inner.send_apdu(NEO_CLA, NeoInstruction::GetVersion as u8, 0, 0, &[]) {
+                Ok(_) => Ok(true),
+                Err(_) => Ok(false),
+            }
+        })
+        .await
     }
 }
 
@@ -425,19 +462,21 @@ mod tests {
             return;
         };
         let signer = LedgerSigner {
-            device_info: HsmDeviceInfo {
-                device_type: HsmDeviceType::Ledger,
-                manufacturer: "Ledger".to_string(),
-                model: "Nano".to_string(),
-                serial_number: None,
-                firmware_version: None,
-                is_connected: true,
-                requires_pin: true,
-            },
-            hid_api,
-            device_index: 0,
-            timeout_ms: 1_000,
-            state: DeviceState::new(),
+            inner: Arc::new(LedgerInner {
+                device_info: HsmDeviceInfo {
+                    device_type: HsmDeviceType::Ledger,
+                    manufacturer: "Ledger".to_string(),
+                    model: "Nano".to_string(),
+                    serial_number: None,
+                    firmware_version: None,
+                    is_connected: true,
+                    requires_pin: true,
+                },
+                hid_api: Mutex::new(hid_api),
+                device_index: 0,
+                timeout_ms: 1_000,
+                state: DeviceState::new(),
+            }),
         };
         let err = signer
             .verify_pin("1234")

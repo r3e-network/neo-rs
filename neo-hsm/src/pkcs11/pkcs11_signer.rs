@@ -8,6 +8,8 @@ use crate::signer::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::path::Path;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 use cryptoki::{
     context::{CInitializeArgs, Pkcs11},
@@ -41,6 +43,10 @@ unsafe impl Sync for ThreadSafeSession {}
 
 /// PKCS#11 HSM signer
 pub struct Pkcs11Signer {
+    inner: Arc<Pkcs11Inner>,
+}
+
+struct Pkcs11Inner {
     device_info: HsmDeviceInfo,
     ctx: ThreadSafePkcs11,
     slot_index: u64,
@@ -64,8 +70,8 @@ pub struct Pkcs11Signer {
 impl std::fmt::Debug for Pkcs11Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pkcs11Signer")
-            .field("device_info", &self.device_info)
-            .field("slot_index", &self.slot_index)
+            .field("device_info", &self.inner.device_info)
+            .field("slot_index", &self.inner.slot_index)
             .finish_non_exhaustive()
     }
 }
@@ -113,14 +119,18 @@ impl Pkcs11Signer {
         };
 
         Ok(Self {
-            device_info,
-            ctx: ThreadSafePkcs11(ctx),
-            slot_index: slot,
-            session: Mutex::new(None),
-            state: DeviceState::new(),
+            inner: Arc::new(Pkcs11Inner {
+                device_info,
+                ctx: ThreadSafePkcs11(ctx),
+                slot_index: slot,
+                session: Mutex::new(None),
+                state: DeviceState::new(),
+            }),
         })
     }
+}
 
+impl Pkcs11Inner {
     /// Get the slot object for the configured slot index
     fn get_slot(&self) -> HsmResult<cryptoki::slot::Slot> {
         let slots = self
@@ -352,87 +362,106 @@ impl Pkcs11Signer {
 #[async_trait]
 impl HsmSigner for Pkcs11Signer {
     fn device_info(&self) -> &HsmDeviceInfo {
-        &self.device_info
+        &self.inner.device_info
     }
 
     fn is_ready(&self) -> bool {
-        self.state.is_ready()
+        self.inner.state.is_ready()
     }
 
     async fn unlock(&self, pin: &str) -> HsmResult<()> {
-        let mut guard = self.session.lock();
-        if let Some(prev) = guard.take() {
-            let _ = prev.0.logout();
-            drop(prev);
-        }
-        let session = match self.open_and_login_session(pin) {
-            Ok(session) => session,
-            Err(err) => {
-                self.state.lock();
-                return Err(err);
+        let inner = Arc::clone(&self.inner);
+        let pin = Zeroizing::new(pin.to_string());
+        crate::runtime::spawn_hardware_blocking(move || {
+            let mut guard = inner.session.lock();
+            if let Some(prev) = guard.take() {
+                let _ = prev.0.logout();
+                drop(prev);
             }
-        };
+            let session = match inner.open_and_login_session(&pin) {
+                Ok(session) => session,
+                Err(err) => {
+                    inner.state.lock();
+                    return Err(err);
+                }
+            };
 
-        *guard = Some(ThreadSafeSession(session));
-        self.state.activated("PKCS#11", &self.device_info);
+            *guard = Some(ThreadSafeSession(session));
+            inner.state.activated("PKCS#11", &inner.device_info);
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn verify_pin(&self, pin: &str) -> HsmResult<()> {
-        let _guard = self.session.lock();
-        if !self.is_locked() {
-            return Err(HsmError::DeviceError(
-                "Cannot verify PKCS#11 PIN while session is already unlocked".to_string(),
-            ));
-        }
-        // Authenticate on a disposable local session while holding `self.session`
-        // so concurrent callers never observe a transient unlocked session or
-        // race between the lock check and logout.
-        let session = self.open_and_login_session(pin)?;
-        let _ = session.logout();
-        Ok(())
+        let inner = Arc::clone(&self.inner);
+        let pin = Zeroizing::new(pin.to_string());
+        crate::runtime::spawn_hardware_blocking(move || {
+            let _guard = inner.session.lock();
+            if !inner.state.is_locked() {
+                return Err(HsmError::DeviceError(
+                    "Cannot verify PKCS#11 PIN while session is already unlocked".to_string(),
+                ));
+            }
+            // Authenticate on a disposable local session while holding `inner.session`
+            // so concurrent callers never observe a transient unlocked session or
+            // race between the lock check and logout.
+            let session = inner.open_and_login_session(&pin)?;
+            let _ = session.logout();
+            Ok(())
+        })
+        .await
     }
 
     fn lock(&self) {
-        let mut guard = self.session.lock();
+        let mut guard = self.inner.session.lock();
         if let Some(session) = guard.take() {
             let _ = session.0.logout();
         }
-        self.state.lock();
+        self.inner.state.lock();
     }
 
     fn is_locked(&self) -> bool {
-        self.state.is_locked()
+        self.inner.state.is_locked()
     }
 
     async fn list_keys(&self) -> HsmResult<Vec<HsmKeyInfo>> {
-        // Exclusive access: object enumeration walks the session's object list.
-        self.with_session(|session| {
-            // Find all EC public keys (easier to enumerate than private keys)
-            let template = vec![Attribute::Class(ObjectClass::PUBLIC_KEY)];
+        let inner = Arc::clone(&self.inner);
+        crate::runtime::spawn_hardware_blocking(move || {
+            // Exclusive access: object enumeration walks the session's object list.
+            inner.with_session(|session| {
+                // Find all EC public keys (easier to enumerate than private keys)
+                let template = vec![Attribute::Class(ObjectClass::PUBLIC_KEY)];
 
-            let objects = session
-                .find_objects(&template)
-                .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
+                let objects = session
+                    .find_objects(&template)
+                    .map_err(|e| HsmError::Pkcs11Error(e.to_string()))?;
 
-            let mut keys = Vec::new();
-            for obj in objects {
-                if let Ok(key_info) = self.get_key_info_from_handle(session, obj) {
-                    keys.push(key_info);
+                let mut keys = Vec::new();
+                for obj in objects {
+                    if let Ok(key_info) = inner.get_key_info_from_handle(session, obj) {
+                        keys.push(key_info);
+                    }
                 }
-            }
 
-            Ok(keys)
+                Ok(keys)
+            })
         })
+        .await
     }
 
     async fn get_key(&self, key_id: &str) -> HsmResult<HsmKeyInfo> {
-        // Exclusive access: object lookup and attribute reads share the session.
-        self.with_session(|session| {
-            let handle = self.find_key(session, ObjectClass::PUBLIC_KEY, key_id)?;
-            self.get_key_info_from_handle(session, handle)
+        let inner = Arc::clone(&self.inner);
+        let key_id = key_id.to_string();
+        crate::runtime::spawn_hardware_blocking(move || {
+            // Exclusive access: object lookup and attribute reads share the session.
+            inner.with_session(|session| {
+                let handle = inner.find_key(session, ObjectClass::PUBLIC_KEY, &key_id)?;
+                inner.get_key_info_from_handle(session, handle)
+            })
         })
+        .await
     }
 
     async fn sign(&self, key_id: &str, data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -440,29 +469,35 @@ impl HsmSigner for Pkcs11Signer {
             return Err(HsmError::PinRequired);
         }
 
-        // The guard is held across both the private-key lookup and the signing
-        // call: two callers must never operate on the same session handle at the
-        // same time.
-        self.with_session(|session| {
-            let key_handle = self.find_key(session, ObjectClass::PRIVATE_KEY, key_id)?;
+        let inner = Arc::clone(&self.inner);
+        let key_id = key_id.to_string();
+        let data = data.to_vec();
+        crate::runtime::spawn_hardware_blocking(move || {
+            // The guard is held across both the private-key lookup and the signing
+            // call: two callers must never operate on the same session handle at the
+            // same time.
+            inner.with_session(|session| {
+                let key_handle = inner.find_key(session, ObjectClass::PRIVATE_KEY, &key_id)?;
 
-            // Use ECDSA mechanism for secp256r1
-            let mechanism = Mechanism::Ecdsa;
+                // Use ECDSA mechanism for secp256r1
+                let mechanism = Mechanism::Ecdsa;
 
-            let digest = Crypto::sha256(data);
-            // PKCS#11 CKM_ECDSA normally returns 64-byte raw `r || s`, while some
-            // tokens return ASN.1 DER. Validate scalars and normalize to low-S.
-            let signature = session
-                .sign(&mechanism, key_handle, &digest)
-                .map_err(|e| HsmError::SigningFailed(e.to_string()))?;
-            if signature.len() == 64 {
-                Secp256r1Crypto::normalize_signature(&signature)
-                    .map(|raw| raw.to_vec())
-                    .map_err(|e| HsmError::SigningFailed(e.to_string()))
-            } else {
-                crate::der::signature_to_raw(&signature)
-            }
+                let digest = Crypto::sha256(&data);
+                // PKCS#11 CKM_ECDSA normally returns 64-byte raw `r || s`, while some
+                // tokens return ASN.1 DER. Validate scalars and normalize to low-S.
+                let signature = session
+                    .sign(&mechanism, key_handle, &digest)
+                    .map_err(|e| HsmError::SigningFailed(e.to_string()))?;
+                if signature.len() == 64 {
+                    Secp256r1Crypto::normalize_signature(&signature)
+                        .map(|raw| raw.to_vec())
+                        .map_err(|e| HsmError::SigningFailed(e.to_string()))
+                } else {
+                    crate::der::signature_to_raw(&signature)
+                }
+            })
         })
+        .await
     }
 
     async fn get_public_key(&self, key_id: &str) -> HsmResult<Vec<u8>> {

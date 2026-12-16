@@ -115,14 +115,24 @@ wire_serde!(
 );
 
 fn normalize_numeric_json(value: JsonValue) -> JsonValue {
+    normalize_numeric_json_with_depth(value, 0)
+}
+
+fn normalize_numeric_json_with_depth(value: JsonValue, depth: usize) -> JsonValue {
+    if depth >= 64 {
+        return value;
+    }
     match value {
-        JsonValue::Array(entries) => {
-            JsonValue::Array(entries.into_iter().map(normalize_numeric_json).collect())
-        }
+        JsonValue::Array(entries) => JsonValue::Array(
+            entries
+                .into_iter()
+                .map(|entry| normalize_numeric_json_with_depth(entry, depth + 1))
+                .collect(),
+        ),
         JsonValue::Object(entries) => JsonValue::Object(
             entries
                 .into_iter()
-                .map(|(key, value)| (key, normalize_numeric_json(value)))
+                .map(|(key, value)| (key, normalize_numeric_json_with_depth(value, depth + 1)))
                 .collect(),
         ),
         JsonValue::Number(number) => {

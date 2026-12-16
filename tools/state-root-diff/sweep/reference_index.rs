@@ -38,6 +38,8 @@ const PRESENT: u8 = 1;
 const WRITE_BATCH_SLOTS: usize = 8192;
 /// Read buffer used for forward lookups during the comparison pass.
 const READ_BUFFER_BYTES: usize = 1 << 20;
+/// Maximum height addressable by the dense disk-backed slot file (~6.6 GB cap).
+const MAX_INDEX_HEIGHT: u32 = 200_000_000;
 
 /// Aggregate facts about a filled index, reported in the JSON result.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,6 +124,12 @@ impl HeightHashIndex {
     /// A repeat of an already stored height overwrites the slot but does not
     /// count as a distinct height, so `heights` stays a slot-occupancy count.
     pub(crate) fn insert(&mut self, height: u32, hash: &[u8; HASH_LEN]) -> io::Result<()> {
+        if height > MAX_INDEX_HEIGHT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reference height {height} exceeds maximum index bound {MAX_INDEX_HEIGHT}"),
+            ));
+        }
         // The sequential fast path is only safe for a height above everything
         // stored so far: such a slot cannot have been written yet, so there is
         // nothing to read back. A height at or below the high-water mark might

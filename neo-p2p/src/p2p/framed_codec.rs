@@ -99,16 +99,14 @@ fn command_payload_budget(
         MessageCommand::Block
         | MessageCommand::Headers
         | MessageCommand::MerkleBlock
-        | MessageCommand::Extensible
-        | MessageCommand::Reject
-        | MessageCommand::Alert
-        | MessageCommand::Unknown(_) => {
+        | MessageCommand::Extensible => {
             if handshake_complete {
                 default_max
             } else {
                 16 * 1024
             }
         }
+        MessageCommand::Reject | MessageCommand::Alert | MessageCommand::Unknown(_) => 4 * 1024,
     };
     if !handshake_complete {
         cap.min(16 * 1024).min(default_max)

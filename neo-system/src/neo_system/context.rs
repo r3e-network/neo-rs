@@ -152,10 +152,13 @@ impl NeoSystemContext {
 
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
+        let use_layered_caches = !self.store.is_in_memory() || self.store_prefetch.enabled;
         StoreCache::new_from_store_with_config(
             self.store.clone(),
             false,
             DataCacheConfig {
+                enable_read_cache: use_layered_caches,
+                enable_hot_key_cache: use_layered_caches,
                 prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },
@@ -170,9 +173,12 @@ impl NeoSystemContext {
     /// is forwarded only so counters and configuration stay observable.
     pub fn store_snapshot_cache(&self) -> StoreCache {
         let snapshot = self.store.snapshot();
+        let use_layered_caches = !self.store.is_in_memory() || self.store_prefetch.enabled;
         StoreCache::new_from_snapshot_with_config(
             snapshot,
             DataCacheConfig {
+                enable_read_cache: use_layered_caches,
+                enable_hot_key_cache: use_layered_caches,
                 prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },

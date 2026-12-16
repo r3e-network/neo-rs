@@ -115,8 +115,8 @@ impl ReadOnlyStore for PersistenceDataCache {
             merged.insert(key, item);
         }
 
-        // Keep unprefixed scans in C# byte order, consistent with `find`.
-        let result: Vec<_> = if prefix_bytes.is_none() {
+        // Keep unprefixed and short-prefix (< 4B) scans in C# byte order, consistent with `find`.
+        let result: Vec<_> = if prefix_bytes.as_deref().is_none_or(|p| p.len() < 4) {
             let mut entries: Vec<_> = merged.into_iter().collect();
             entries.sort_by(|(a, _), (b, _)| a.compare_serialized(b));
             match direction {

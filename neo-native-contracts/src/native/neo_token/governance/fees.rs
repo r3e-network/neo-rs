@@ -52,6 +52,36 @@ impl NeoToken {
             .map_or_else(|| BigInt::from(5_00000000i64), |(_, gas)| gas.clone()) // Default 5 GAS per block
     }
 
+    /// Public snapshot lookup returning the GAS per block active at `index`.
+    pub fn get_gas_per_block_snapshot<S>(&self, snapshot: &S, index: u32) -> BigInt
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        self.get_gas_per_block_internal(snapshot, index)
+    }
+
+    /// Returns `true` if any future `PREFIX_GAS_PER_BLOCK` governance record exists after `after_index`.
+    pub fn has_gas_per_block_record_after<S>(&self, snapshot: &S, after_index: u32) -> bool
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let prefix = StorageKey::create(Self::ID, Self::PREFIX_GAS_PER_BLOCK);
+        snapshot
+            .find(Some(&prefix), neo_storage::SeekDirection::Forward)
+            .any(|(key, _)| {
+                let suffix = key.suffix();
+                key.id == Self::ID
+                    && suffix.first().copied() == Some(Self::PREFIX_GAS_PER_BLOCK)
+                    && suffix.len() >= 5
+                    && u32::from_be_bytes([
+                        suffix[suffix.len() - 4],
+                        suffix[suffix.len() - 3],
+                        suffix[suffix.len() - 2],
+                        suffix[suffix.len() - 1],
+                    ]) > after_index
+            })
+    }
+
     /// Storage key of the GAS-per-block record written for `index`.
     fn gas_per_block_key(index: u32) -> StorageKey {
         StorageKey::create_with_bytes(Self::ID, Self::PREFIX_GAS_PER_BLOCK, &index.to_be_bytes())
@@ -112,9 +142,11 @@ impl NeoToken {
         if store_token != 0 {
             *GAS_PER_BLOCK_MEMO.write() = Some(GasPerBlockMemo {
                 store_token,
-                // The block hash is its header hash; hashing the header alone
-                // avoids cloning the transaction list.
-                block_hash: neo_primitives::Verifiable::hash(&block.header)
+                // The block hash is its header hash; calling `try_hash()` directly
+                // hits `Header`'s cached hash instead of re-serializing it.
+                block_hash: block
+                    .header
+                    .try_hash()
                     .unwrap_or_else(|_| neo_primitives::UInt256::zero()),
                 resolved_index: index,
                 record_index,

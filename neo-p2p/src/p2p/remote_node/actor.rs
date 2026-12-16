@@ -144,12 +144,20 @@ impl Actor for RemoteNode {
     }
 
     async fn post_stop(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        // Drain the pending batch while the stream is still open so coalesced
-        // inventory/relay traffic is not silently discarded at teardown.
-        self.drain_pending_batch().await;
+        const TEARDOWN_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+        // Drain the pending batch with a bounded deadline so a blackholed/zero-window
+        // peer cannot pin its connection slot for 35-65s or stall node shutdown.
+        let _ = tokio::time::timeout(TEARDOWN_IO_TIMEOUT, self.drain_pending_batch()).await;
         self.stop_reader().await;
-        if let Err(err) = self.writer.close().await {
-            warn!(target: "neo", error = %err, "error shutting down TCP stream during stop");
+        match tokio::time::timeout(TEARDOWN_IO_TIMEOUT, self.writer.close()).await {
+            Ok(Err(err)) => {
+                warn!(target: "neo", error = %err, "error shutting down TCP stream during stop");
+            }
+            Err(_) => {
+                warn!(target: "neo", endpoint = %self.endpoint, "timed out shutting down TCP stream during stop");
+            }
+            Ok(Ok(())) => {}
         }
         self.known_hashes.clear();
         self.sent_hashes.clear();

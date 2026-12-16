@@ -783,3 +783,12 @@ fn test_cache_reference1() {
     // Reference counting should handle duplicate puts
     assert_eq!(leaf.reference, 1);
 }
+
+#[test]
+fn trie_new_treats_zero_root_as_empty_node() {
+    let store = Arc::new(MockStore::new());
+    let mut trie = Trie::new(Arc::clone(&store), Some(UInt256::zero()), false);
+    assert_eq!(trie.root_hash(), None);
+    trie.put(b"k", b"v").expect("put on zero-root trie");
+    assert!(trie.root_hash().is_some());
+}

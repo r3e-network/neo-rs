@@ -525,16 +525,27 @@ impl ApplicationEngine {
             );
         }
         if !is_whitelisted {
-            // Charge native contract fees upfront (matches C# NativeContract.Invoke).
-            if method_meta.cpu_fee != 0 {
-                self.add_cpu_fee(method_meta.cpu_fee)?;
-            }
-            if method_meta.storage_fee != 0 {
-                let storage_fee = method_meta
-                    .storage_fee
-                    .checked_mul(i64::from(self.storage_price))
+            // Charge native contract fees upfront as ONE AddFee, exactly like C#
+            // `NativeContract.Invoke`:
+            //   AddFee(CpuFee * ExecFeePicoFactor + StorageFee * StoragePrice * FeeFactor, false)
+            // Charging CPU and storage separately is equivalent on success but not
+            // on out-of-gas: C# records both parts in `FeeConsumed` before faulting,
+            // so a split charge under-reports `gasconsumed` for faulted executions.
+            if method_meta.cpu_fee != 0 || method_meta.storage_fee != 0 {
+                if method_meta.cpu_fee < 0 || method_meta.storage_fee < 0 {
+                    return Err(Error::invalid_operation(
+                        "Negative native fee is not allowed",
+                    ));
+                }
+                let cpu_pico = i128::from(method_meta.cpu_fee) * i128::from(self.exec_fee_factor);
+                let storage_pico = i128::from(method_meta.storage_fee)
+                    .checked_mul(i128::from(self.storage_price))
+                    .and_then(|v| v.checked_mul(i128::from(FEE_FACTOR)))
                     .ok_or_else(|| Error::invalid_operation("Native storage fee overflow"))?;
-                self.add_fee_datoshi(storage_fee)?;
+                let total_pico = cpu_pico
+                    .checked_add(storage_pico)
+                    .ok_or_else(|| Error::invalid_operation("Native fee overflow"))?;
+                self.add_fee_pico_i128(total_pico)?;
             }
         }
         let changes_policy_fees = contract_hash == self.policy_hash
@@ -606,18 +617,11 @@ impl ApplicationEngine {
         }
         result
     }
-    /// Collects the native contracts active at the height being persisted.
-    fn active_native_contracts(&self) -> Vec<Arc<dyn NativeContract>> {
-        let block_height = self
-            .persisting_block
+    /// Block height targeted by native `onPersist`/`postPersist`.
+    fn native_persist_height(&self) -> u32 {
+        self.persisting_block
             .as_ref()
-            .map_or_else(|| self.current_block_index(), |block| block.header.index());
-        self.native_registry
-            .contracts()
-            .filter(|contract| {
-                contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
-            })
-            .collect()
+            .map_or_else(|| self.current_block_index(), |block| block.header.index())
     }
     /// Runs `onPersist` for every active native contract
     /// (`System.Contract.NativeOnPersist`); only valid under the OnPersist trigger.
@@ -627,9 +631,13 @@ impl ApplicationEngine {
                 "System.Contract.NativeOnPersist is only valid during OnPersist".to_string(),
             ));
         }
-        let active_contracts = self.active_native_contracts();
+        let block_height = self.native_persist_height();
+        let contracts = self.native_registry.contracts_arc();
         let profiling = native_on_persist_perf_enabled();
-        for contract in active_contracts {
+        for contract in contracts.values() {
+            if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
+                continue;
+            }
             if profiling {
                 let started = Instant::now();
                 contract.on_persist(self)?;
@@ -674,8 +682,12 @@ impl ApplicationEngine {
                 "System.Contract.NativePostPersist is only valid during PostPersist".to_string(),
             ));
         }
-        let active_contracts = self.active_native_contracts();
-        for contract in active_contracts {
+        let block_height = self.native_persist_height();
+        let contracts = self.native_registry.contracts_arc();
+        for contract in contracts.values() {
+            if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
+                continue;
+            }
             contract.post_persist(self)?;
         }
         Ok(())
@@ -719,6 +731,13 @@ impl ApplicationEngine {
     /// Gets the script container (transaction or block).
     pub fn get_script_container(&self) -> Option<&Arc<dyn Verifiable>> {
         self.script_container.as_ref()
+    }
+    /// Returns `true` when the script container is a `Transaction` (even if `signers`
+    /// is empty), matching C#'s `engine.ScriptContainer is Transaction`.
+    pub fn has_transaction_container(&self) -> bool {
+        self.script_container
+            .as_ref()
+            .is_some_and(|container| container.as_any().downcast_ref::<Transaction>().is_some())
     }
     /// Gets the transaction sender if the container is a transaction.
     /// This matches C# ApplicationEngine.GetTransactionSender exactly.

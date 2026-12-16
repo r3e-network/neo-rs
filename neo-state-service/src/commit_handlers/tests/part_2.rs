@@ -289,9 +289,9 @@ fn test_committing_handler() {
     handlers.blockchain_committing_handler(None, &block, &snapshot, &app_executed);
 
     // Should have computed state root
-    let pending = handlers.pending_state_root.lock();
-    assert!(pending.is_some());
-    assert_eq!(pending.as_ref().unwrap().index, 42);
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_some());
+    assert_eq!(state.pending_state_root.as_ref().unwrap().index, 42);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn test_committed_handler_persists_and_announces() {
 
     // Should have persisted (cleared pending), stored the record and
     // announced the ValidatedRootPersisted event through the sink.
-    assert!(handlers.pending_state_root.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
     assert_eq!(handlers.current_root_hash(), Some(expected_root));
     assert_eq!(
         handlers.get_state_root(99).unwrap().root_hash,
@@ -370,9 +370,9 @@ fn test_try_committing_handler() {
     assert!(result.is_ok());
 
     // Should have computed state root
-    let pending = handlers.pending_state_root.lock();
-    assert!(pending.is_some());
-    assert_eq!(pending.as_ref().unwrap().index, 77);
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_some());
+    assert_eq!(state.pending_state_root.as_ref().unwrap().index, 77);
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn rollback_discards_the_staged_changeset() {
     handlers.rollback().expect("rollback");
 
     assert!(handlers.pending_changes.lock().is_none());
-    assert!(handlers.pending_state_root.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
 }
 
 #[test]
@@ -504,6 +504,88 @@ fn empty_change_fast_path_preserves_warm_root_and_batch_nodes_stay_provable() {
     let mut trie = Trie::new(Arc::new(TrieNodeReader::new(&persisted)), Some(root0), true);
     assert_eq!(
         trie.get(&StorageKey::new(1, key).to_array()).unwrap(),
+        Some(b"v1".to_vec())
+    );
+}
+
+#[test]
+fn validated_horizon_retains_conflict_check_and_sequential_commits_reuse_scratch() {
+    use super::super::trie_stores::TrieNodeReader;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(Arc::clone(&store))), true)
+            .unwrap();
+
+    // Sequential commits with a live validated horizon advance the persisted root
+    // horizon, reuse MptScratch, and keep resulting MPT nodes provable.
+    let key0 = b"k0".to_vec();
+    let s0 = snapshot_with_changes(&[(1, key0.clone(), b"v0".to_vec())]);
+    handlers
+        .commit_block_with_options_and_horizon(0, &s0, true, false, Some(None))
+        .expect("block 0 commit");
+    commit_snapshot(&handlers, &s0);
+    handlers.blockchain_committed_handler(None, &block_at(0));
+
+    let key1 = b"k1".to_vec();
+    let s1 = snapshot_with_changes(&[
+        (1, b"k2".to_vec(), b"v2".to_vec()),
+        (1, b"k3".to_vec(), b"v3".to_vec()),
+        (1, b"k4".to_vec(), b"v4".to_vec()),
+        (1, key1.clone(), b"v1".to_vec()),
+    ]);
+    handlers
+        .commit_block_with_options_and_horizon(1, &s1, false, false, Some(None))
+        .expect("block 1 commit");
+    let root1 = pending_root(&handlers);
+    commit_snapshot(&handlers, &s1);
+    handlers.blockchain_committed_handler(None, &block_at(1));
+
+    {
+        let trie_state = handlers.trie_state.lock();
+        assert_eq!(trie_state.highest_persisted_root_index, Some(1));
+        assert!(trie_state.root_horizon_initialized);
+    }
+
+    // An out-of-order quorum-validated root persisted ahead at height 5 forces
+    // `commit_block_with_options_and_horizon` to probe storage and reject mismatches.
+    let rogue = network_root_record(5, UInt256::from([0xEE; 32]));
+    handlers
+        .store_cache
+        .data_cache()
+        .try_add(
+            state_root_record_key(5),
+            StorageItem::from_bytes(serialize_state_root_record(&rogue)),
+        )
+        .unwrap();
+    persist_to_store(&handlers, &store);
+
+    let cache5 = StoreCache::new_from_store(Arc::clone(&store), false);
+    let s5 = cache5.data_cache();
+    s5.try_add(
+        StorageKey::new(1, b"k5".to_vec()),
+        StorageItem::from_bytes(b"v5".to_vec()),
+    )
+    .unwrap();
+    let err = handlers
+        .commit_block_with_options_and_horizon(5, s5, false, false, Some(Some(5)))
+        .expect_err("out-of-order validated horizon must still detect conflicts");
+    assert!(
+        err.message.contains("state root conflict at index 5"),
+        "unexpected error: {}",
+        err.message
+    );
+    handlers.rollback().unwrap();
+
+    persist_to_store(&handlers, &store);
+    let persisted = StoreCache::new(store);
+    let mut trie = Trie::new(Arc::new(TrieNodeReader::new(&persisted)), Some(root1), true);
+    assert_eq!(
+        trie.get(&StorageKey::new(1, key0).to_array()).unwrap(),
+        Some(b"v0".to_vec())
+    );
+    assert_eq!(
+        trie.get(&StorageKey::new(1, key1).to_array()).unwrap(),
         Some(b"v1".to_vec())
     );
 }

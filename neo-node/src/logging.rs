@@ -379,9 +379,13 @@ fn move_aside(path: &Path, keep_files: u32) -> io::Result<()> {
     };
     match keep_files {
         0 => {
-            let mut index = 1;
-            while numbered(index).exists() {
-                index += 1;
+            const MAX_UNLIMITED_ROTATIONS: u32 = 100_000;
+            let mut index: u32 = 1;
+            while index < MAX_UNLIMITED_ROTATIONS && numbered(index).exists() {
+                let Some(next) = index.checked_add(1) else {
+                    break;
+                };
+                index = next;
             }
             fs::rename(path, numbered(index))
         }

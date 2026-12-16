@@ -284,6 +284,53 @@ fn gas_token_on_persist_without_a_persisting_block_still_errors() {
     );
 }
 
+#[test]
+fn gas_on_persist_rejects_negative_total_network_fee() {
+    let mut settings = ProtocolSettings::testnet();
+    settings
+        .hardforks
+        .insert(neo_protocol::Hardfork::HfEchidna, 0);
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut tx = notary_assisted_transaction();
+    tx.set_system_fee(0);
+    tx.set_network_fee(500_000);
+    let sender = tx.sender().expect("sender");
+
+    {
+        let mut init_engine = engine_for(
+            block_with(0, Vec::new()),
+            TriggerType::OnPersist,
+            Arc::clone(&snapshot),
+            &settings,
+        );
+        crate::native::PolicyContract::new()
+            .initialize(&mut init_engine)
+            .expect("initialize PolicyContract for NotaryAssisted fee");
+        GasToken::new()
+            .mint(
+                &mut init_engine,
+                &sender,
+                &num_bigint::BigInt::from(5_000_000_000i64),
+                false,
+            )
+            .expect("fund sender GAS balance");
+    }
+
+    let mut engine = engine_for(
+        block_with(1, vec![tx]),
+        TriggerType::OnPersist,
+        snapshot,
+        &settings,
+    );
+    let error = GasToken::new()
+        .on_persist(&mut engine)
+        .expect_err("negative total_network_fee must fault OnPersist");
+    assert!(
+        error.to_string().contains("cannot be negative"),
+        "unexpected error: {error}"
+    );
+}
+
 fn run_notary_on_persist(
     block: Block,
     settings: &ProtocolSettings,

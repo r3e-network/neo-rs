@@ -15,12 +15,17 @@ pub struct OracleHttpsProtocol {
 }
 
 impl OracleHttpsProtocol {
-    /// Creates a new HTTPS protocol handler.
-    pub fn new() -> Self {
+    /// Fallibly creates a new HTTPS protocol handler.
+    pub fn try_new() -> Result<Self, String> {
         let client = Self::base_client_builder()
             .build()
-            .expect("failed to build oracle http client");
-        Self { client }
+            .map_err(|err| format!("failed to build oracle http client: {err}"))?;
+        Ok(Self { client })
+    }
+
+    /// Creates a new HTTPS protocol handler.
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to build oracle http client")
     }
 
     /// Base builder for oracle HTTP clients. Pinned-address variants
@@ -29,6 +34,9 @@ impl OracleHttpsProtocol {
         let version = env!("CARGO_PKG_VERSION");
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
             .user_agent(format!("NeoOracleService/{version}"))
     }
 
@@ -47,12 +55,15 @@ impl OracleHttpsProtocol {
             return (OracleResponseCode::ProtocolNotSupported, String::new());
         }
 
-        // Check URL against whitelist/blacklist
-        if !settings.is_url_allowed(uri.as_str()) {
+        // Check URL against whitelist/blacklist and SSRF policy
+        if !settings.is_url_allowed(uri.as_str())
+            || (!settings.allow_private_host
+                && crate::security::validate_url_for_ssrf(uri.as_str()).is_err())
+        {
             tracing::warn!(
                 target: "neo::oracle",
                 url = %uri,
-                "URL blocked by whitelist/blacklist"
+                "URL blocked by whitelist/blacklist or SSRF policy"
             );
             return (OracleResponseCode::Forbidden, String::new());
         }
@@ -148,12 +159,16 @@ impl OracleHttpsProtocol {
                             return (OracleResponseCode::ProtocolNotSupported, String::new());
                         }
 
-                        // Check redirect URL against whitelist/blacklist
-                        if !settings.is_url_allowed(next_uri.as_str()) {
+                        // Check redirect URL against whitelist/blacklist and SSRF policy
+                        if !settings.is_url_allowed(next_uri.as_str())
+                            || (!settings.allow_private_host
+                                && crate::security::validate_url_for_ssrf(next_uri.as_str())
+                                    .is_err())
+                        {
                             tracing::warn!(
                                 target: "neo::oracle",
                                 url = %next_uri,
-                                "Redirect URL blocked by whitelist/blacklist"
+                                "Redirect URL blocked by whitelist/blacklist or SSRF policy"
                             );
                             return (OracleResponseCode::Forbidden, String::new());
                         }
@@ -202,7 +217,7 @@ impl OracleHttpsProtocol {
 
                 // Check content length header if present
                 if let Some(len) = response.content_length()
-                    && len as usize > settings.max_response_size
+                    && usize::try_from(len).unwrap_or(usize::MAX) > settings.max_response_size
                 {
                     tracing::warn!(
                         target: "neo::oracle",

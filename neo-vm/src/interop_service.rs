@@ -118,6 +118,19 @@ impl RegisteredDescriptor {
     }
 }
 
+/// Sentinel per-opcode cost indicating the instruction must exit the VM burst
+/// fast loop and execute on the canonical step path (e.g. dynamic pricing or slow ops).
+pub const FAST_GAS_SLOW_OPCODE: u64 = u64::MAX;
+
+/// Host-supplied femtoGAS pricing table and remaining budget for a single VM burst.
+#[derive(Clone, Copy, Debug)]
+pub struct FastGasPlan {
+    /// Static femtoGAS price per opcode byte (`FAST_GAS_SLOW_OPCODE` disables fast handling).
+    pub opcode_femto: &'static [u64; 256],
+    /// Maximum femtoGAS spendable in the current burst before falling back to host checking.
+    pub budget_femto: u64,
+}
+
 /// Host interface used for forwarding interop calls that require external context
 /// (for example `ApplicationEngine`).
 ///
@@ -142,6 +155,29 @@ pub trait InteropHost {
     ) -> VmResult<()> {
         Ok(())
     }
+
+    /// Called after pushing a context onto `engine.invocation_stack()`.
+    ///
+    /// Hosts that only inspect `engine.current_context()` can override this
+    /// to avoid cloning the [`ExecutionContext`] handle on every frame push.
+    fn on_current_context_loaded(&mut self, engine: &mut ExecutionEngine) -> VmResult<()> {
+        if let Some(context) = engine.current_context().cloned() {
+            return self.on_context_loaded(engine, &context);
+        }
+        Ok(())
+    }
+
+    /// Returns a static per-opcode femtoGAS plan and remaining burst budget when
+    /// the host allows the register-cached VM burst loop to advance without calling
+    /// `pre_execute_instruction` / `post_execute_instruction` per opcode.
+    #[inline]
+    fn prepare_fast_gas(&mut self, _engine: &ExecutionEngine) -> Option<FastGasPlan> {
+        None
+    }
+
+    /// Commits total femtoGAS consumed by a VM burst when returning to canonical dispatch.
+    #[inline]
+    fn commit_fast_gas(&mut self, _spent_femto: u64) {}
 
     /// Called when an execution context is unloaded from the invocation stack.
     fn on_context_unloaded(
@@ -210,6 +246,18 @@ pub trait InteropHost {
              This opcode cannot be executed in standalone VM mode."
         )))
     }
+
+    /// Single-hop host syscall dispatch used when `InteropService` has no VM-local
+    /// callbacks. Returns `None` if `hash` is not registered with the host so the
+    /// VM produces the standard unregistered-syscall error.
+    #[inline]
+    fn try_invoke_fast_syscall(
+        &mut self,
+        _engine: &mut ExecutionEngine,
+        _hash: u32,
+    ) -> Option<VmResult<()>> {
+        None
+    }
 }
 
 /// `InteropService` manages syscall descriptors and dispatches them just like the C# implementation.
@@ -219,6 +267,7 @@ pub trait InteropHost {
 #[derive(Debug, Clone, Default)]
 pub struct InteropService {
     descriptors: Arc<HashMap<u32, RegisteredDescriptor, SyscallHashBuilder>>,
+    has_vm_callbacks: bool,
 }
 
 impl InteropService {
@@ -233,11 +282,20 @@ impl InteropService {
     pub fn new() -> Self {
         Self {
             descriptors: Arc::new(HashMap::with_hasher(SyscallHashBuilder)),
+            has_vm_callbacks: false,
         }
+    }
+
+    /// Returns `true` if any registered descriptor carries a VM-side callback handler.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_vm_callbacks(&self) -> bool {
+        self.has_vm_callbacks
     }
 
     /// Registers a descriptor and returns its syscall hash.
     pub fn register(&mut self, descriptor: VmInteropDescriptor) -> VmResult<u32> {
+        let has_handler = descriptor.handler.is_some();
         let registered = RegisteredDescriptor::new(descriptor)?;
 
         if self.descriptors.contains_key(&registered.hash) {
@@ -249,6 +307,9 @@ impl InteropService {
 
         let hash = registered.hash;
         Arc::make_mut(&mut self.descriptors).insert(hash, registered);
+        if has_handler {
+            self.has_vm_callbacks = true;
+        }
         Ok(hash)
     }
 

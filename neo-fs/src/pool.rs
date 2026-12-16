@@ -91,7 +91,8 @@ impl Pool {
     /// Marks the current node as failed and advances to the next one
     /// (neo-go's pool shifts to another node on error).
     pub fn rotate(&self) -> &str {
-        let next = (self.current.fetch_add(1, Ordering::Relaxed) + 1) % self.config.addresses.len();
+        let next = self.current.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+            % self.config.addresses.len();
         &self.config.addresses[next]
     }
 }

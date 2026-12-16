@@ -1,44 +1,66 @@
 use super::*;
+impl ApplicationEngine {
+    #[inline]
+    fn invoke_syscall_entry(
+        &mut self,
+        engine: &mut ExecutionEngine,
+        hash: u32,
+        entry: HostInteropHandler,
+    ) -> VmResult<()> {
+        if !self.has_call_flags(entry.required_call_flags) {
+            return Err(VmError::invalid_operation_msg(format!(
+                "Missing required call flags: {:?}",
+                entry.required_call_flags
+            )));
+        }
+        // Since `HF_Huyao` the syscall price is an `InteropPriceAttribute`
+        // coefficient in 1e-11 GAS charged directly as femtoGAS (C#
+        // `AddFemtoGas(GetSysCallPrice(descriptor), false)` with the default
+        // `respectWhitelist: true`); pre-Huyao engines keep the datoshi path.
+        if let Some(huyao_price) = entry
+            .huyao_price
+            .filter(|_| self.is_hardfork_enabled(Hardfork::HfHuyao))
+        {
+            let femto_gas = huyao_price
+                .checked_mul(i64::from(self.exec_fee_factor))
+                .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
+            self.add_femto_gas(femto_gas, true)
+                .map_err(map_core_error_to_vm_error)?;
+        } else if entry.price > 0 {
+            self.add_cpu_fee(entry.price)
+                .map_err(map_core_error_to_vm_error)?;
+        }
+        if let Some(profiler) = self.profiler.clone() {
+            let started = std::time::Instant::now();
+            let result = (entry.handler)(self, engine);
+            profiler.record_syscall(hash, started.elapsed());
+            result
+        } else {
+            (entry.handler)(self, engine)
+        }
+    }
+}
+
 impl InteropHost for ApplicationEngine {
     fn invoke_syscall(&mut self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
         if let Some(entry) = self.interop_handlers.get(&hash).copied() {
-            if !self.has_call_flags(entry.required_call_flags) {
-                return Err(VmError::invalid_operation_msg(format!(
-                    "Missing required call flags: {:?}",
-                    entry.required_call_flags
-                )));
-            }
-            // Since `HF_Huyao` the syscall price is an `InteropPriceAttribute`
-            // coefficient in 1e-11 GAS charged directly as femtoGAS (C#
-            // `AddFemtoGas(GetSysCallPrice(descriptor), false)` with the default
-            // `respectWhitelist: true`); pre-Huyao engines keep the datoshi path.
-            if let Some(huyao_price) = entry
-                .huyao_price
-                .filter(|_| self.is_hardfork_enabled(Hardfork::HfHuyao))
-            {
-                let femto_gas = huyao_price
-                    .checked_mul(i64::from(self.exec_fee_factor))
-                    .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
-                self.add_femto_gas(femto_gas, true)
-                    .map_err(map_core_error_to_vm_error)?;
-            } else if entry.price > 0 {
-                self.add_cpu_fee(entry.price)
-                    .map_err(map_core_error_to_vm_error)?;
-            }
-            if let Some(profiler) = self.profiler.clone() {
-                let started = std::time::Instant::now();
-                let result = (entry.handler)(self, engine);
-                profiler.record_syscall(hash, started.elapsed());
-                result
-            } else {
-                (entry.handler)(self, engine)
-            }
+            self.invoke_syscall_entry(engine, hash, entry)
         } else {
             Err(VmError::InteropService {
                 service: format!("0x{hash:08x}"),
                 error: "Interop handler not registered".to_string(),
             })
         }
+    }
+
+    #[inline]
+    fn try_invoke_fast_syscall(
+        &mut self,
+        engine: &mut ExecutionEngine,
+        hash: u32,
+    ) -> Option<VmResult<()>> {
+        let entry = self.interop_handlers.get(&hash).copied()?;
+        Some(self.invoke_syscall_entry(engine, hash, entry))
     }
     fn on_context_loaded(
         &mut self,
@@ -59,6 +81,68 @@ impl InteropHost for ApplicationEngine {
             diagnostic.context_loaded(context);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn on_current_context_loaded(&mut self, engine: &mut ExecutionEngine) -> VmResult<()> {
+        let new_call_flags = {
+            let stack = engine.invocation_stack();
+            let Some(context) = stack.last() else {
+                return Ok(());
+            };
+            let is_internal_call =
+                stack.len() >= 2 && stack[stack.len() - 2].shares_evaluation_stack_with(context);
+            if is_internal_call {
+                None
+            } else {
+                self.invalidate_fee_whitelist();
+                let state_arc = context
+                    .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+                let call_flags = state_arc.lock().call_flags;
+                Some(call_flags)
+            }
+        };
+        if let Some(call_flags) = new_call_flags {
+            engine.set_call_flags(call_flags);
+        }
+        if let Some(diagnostic) = self.diagnostic.as_mut()
+            && let Some(context) = engine.current_context()
+        {
+            diagnostic.context_loaded(context);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn prepare_fast_gas(&mut self, engine: &ExecutionEngine) -> Option<neo_vm::FastGasPlan> {
+        if self.diagnostic.is_some()
+            || self.profiler.is_some()
+            || Self::block_tracing_enabled()
+            || self.fee_consumed > self.fee_amount
+        {
+            return None;
+        }
+        self.capture_whitelisted_for_engine(engine);
+        let opcode_femto = self.fast_opcode_femto_table()?;
+        let remaining = self.fee_amount - self.fee_consumed;
+        let budget_femto = if self.whitelisted || remaining >= i128::from(u64::MAX) {
+            u64::MAX
+        } else if remaining <= 0 {
+            0
+        } else {
+            remaining as u64
+        };
+        Some(neo_vm::FastGasPlan {
+            opcode_femto,
+            budget_femto,
+        })
+    }
+
+    #[inline]
+    fn commit_fast_gas(&mut self, spent_femto: u64) {
+        let delta = i128::from(spent_femto);
+        self.fee_consumed += delta;
+        self.gas_consumed += delta;
     }
     fn on_context_unloaded(
         &mut self,
@@ -112,13 +196,26 @@ impl InteropHost for ApplicationEngine {
         // ExecutionContextState, and clearing `is_dynamic_call` here would make
         // the later cross-contract unload lose the null sentinel it needs to
         // push for void dynamic calls.
-        let (snapshot_cache, notification_count, is_dynamic_call, unloaded_script_hash) = {
+        let (
+            snapshot_cache,
+            owns_snapshot_overlay,
+            notification_count,
+            is_dynamic_call,
+            unloaded_script_hash,
+        ) = {
             let state = state_arc.lock();
             let snapshot = state.snapshot_cache.clone();
+            let owns_overlay = state.owns_snapshot_overlay;
             let notif_count = state.notification_count;
             let dynamic_call = state.is_dynamic_call;
             let script_hash = state.script_hash;
-            (snapshot, notif_count, dynamic_call, script_hash)
+            (
+                snapshot,
+                owns_overlay,
+                notif_count,
+                dynamic_call,
+                script_hash,
+            )
         };
         let _ = unloaded_script_hash;
         // Phase 2: Commit snapshot and propagate state to caller.
@@ -129,7 +226,7 @@ impl InteropHost for ApplicationEngine {
                 state.is_dynamic_call = false;
             }
             if engine.uncaught_exception().is_none() {
-                if let Some(snapshot) = snapshot_cache {
+                if owns_snapshot_overlay && let Some(snapshot) = snapshot_cache {
                     // Commit errors must not be swallowed: continuing as if
                     // the callee's state changes were persisted would make
                     // the engine's visible state diverge from storage. The
@@ -303,7 +400,7 @@ impl InteropHost for ApplicationEngine {
                 contract.nef.tokens.len()
             )));
         }
-        let token = contract.nef.tokens[token_idx].clone();
+        let token = &contract.nef.tokens[token_idx];
         // 4. Validate stack has enough parameters
         let stack_count = context.evaluation_stack().len();
         if (token.parameters_count as usize) > stack_count {
@@ -345,7 +442,6 @@ impl InteropHost for ApplicationEngine {
             .manifest
             .abi
             .get_method_ref(&token.method, token.parameters_count as usize)
-            .cloned()
             .ok_or_else(|| {
                 VmError::invalid_operation_msg(format!(
                     "Method '{}' with {} parameters not found in contract {}",
@@ -355,7 +451,7 @@ impl InteropHost for ApplicationEngine {
         // 8. Execute the cross-contract call
         self.call_contract_internal(
             &target_contract,
-            &method,
+            method,
             token.call_flags,
             token.has_return_value,
             &args,

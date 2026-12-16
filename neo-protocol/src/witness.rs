@@ -74,6 +74,11 @@ impl Witness {
         Self::new()
     }
 
+    /// Consumes the witness and returns its `(invocation_script, verification_script)` buffers.
+    pub fn into_scripts(self) -> (Vec<u8>, Vec<u8>) {
+        (self.invocation_script, self.verification_script)
+    }
+
     /// Returns the invocation script.
     pub fn invocation_script(&self) -> &[u8] {
         &self.invocation_script

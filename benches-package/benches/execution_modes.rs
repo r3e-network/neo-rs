@@ -8,7 +8,6 @@ use neo_protocol::ProtocolSettings;
 use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Signer, Transaction};
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::TEST_MODE_GAS;
 use neo_system::{ExecutionMode, NeoSystem};
 use neo_vm::{OpCode, ScriptBuilder, VmState};
 
@@ -39,7 +38,9 @@ fn transfer_transaction(
 ) -> Transaction {
     let mut transaction = Transaction::new();
     transaction.set_nonce(height);
-    transaction.set_system_fee(TEST_MODE_GAS);
+    // 0.5 GAS covers any transfer while letting fast benchmarks run millions of iterations
+    // without exhausting the genesis BFT account balance.
+    transaction.set_system_fee(50_000_000);
     transaction.set_network_fee(0);
     transaction.set_valid_until_block(height.saturating_add(1_000));
     transaction.set_signers(vec![Signer::new(from, WitnessScope::CALLED_BY_ENTRY)]);

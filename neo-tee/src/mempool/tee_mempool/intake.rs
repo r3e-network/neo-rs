@@ -71,6 +71,7 @@ impl TeeMempool {
             content_encryption,
             transactions: RwLock::new(HashMap::new()),
             ordered: RwLock::new(BTreeMap::new()),
+            fee_tracker: RwLock::new(FeeMedianTracker::default()),
             sequence_counter: RwLock::new(0),
             current_batch: RwLock::new(0),
             last_batch_time: RwLock::new(Instant::now()),
@@ -93,15 +94,24 @@ impl TeeMempool {
         system_fee: i64,
         sender: [u8; 20],
     ) -> TeeResult<u64> {
-        // Encrypted mode: fail early on a guaranteed rejection (capacity /
-        // duplicate) BEFORE burning a monotonic counter tick on the KEM.
-        // The authoritative checks below are unchanged.
-        if self.content_encryption.is_some() {
+        if tx_data.len() > MAX_TEE_TX_DATA_BYTES {
+            tx_data.zeroize();
+            return Err(TeeError::Other(format!(
+                "Transaction payload ({} bytes) exceeds maximum {MAX_TEE_TX_DATA_BYTES}",
+                tx_data.len()
+            )));
+        }
+
+        // Fail fast on guaranteed capacity/duplicate rejections before incrementing
+        // the sequence counter or invoking encryption / KEM operations.
+        {
             let transactions = self.transactions.read();
             if transactions.len() >= self.config.capacity {
+                tx_data.zeroize();
                 return Err(TeeError::MempoolFull);
             }
             if transactions.contains_key(&tx_hash) {
+                tx_data.zeroize();
                 return Err(TeeError::Other("Transaction already in pool".to_string()));
             }
         }
@@ -120,25 +130,12 @@ impl TeeMempool {
         let batch_id = *self.current_batch.read();
         let timing = TransactionTiming::new(sequence).with_batch(batch_id);
 
-        // Reference fee anchoring the FcfsWithGasCap fee cap: the median
-        // network fee across the pool at intake time (0 for an empty pool or
-        // policies that do not use `reference_fee`, avoiding O(N log N) work
-        // under the global mempool lock).
+        // Reference fee anchoring the FcfsWithGasCap fee cap: O(log N) incremental median lookup.
         let reference_fee = if matches!(
             self.config.ordering_policy,
             FairOrderingPolicy::FcfsWithGasCap { .. }
         ) {
-            let transactions = self.transactions.read();
-            if transactions.is_empty() {
-                0
-            } else {
-                let mut fees: Vec<i64> = transactions
-                    .values()
-                    .map(|entry| entry.network_fee)
-                    .collect();
-                let mid = fees.len() / 2;
-                *fees.select_nth_unstable(mid).1
-            }
+            self.fee_tracker.read().median()
         } else {
             0
         };
@@ -199,6 +196,7 @@ impl TeeMempool {
                 "Ordering index collision while inserting transaction".to_string(),
             ));
         }
+        self.fee_tracker.write().insert(network_fee);
 
         debug!(
             "Added transaction {} with sequence {sequence} to batch {batch_id}",
@@ -215,6 +213,7 @@ impl TeeMempool {
 
         if let Some(entry) = transactions.remove(tx_hash) {
             ordered.remove(&entry.ordering_key);
+            self.fee_tracker.write().remove(entry.network_fee);
             true
         } else {
             false

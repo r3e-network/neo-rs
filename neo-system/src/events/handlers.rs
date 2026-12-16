@@ -9,6 +9,12 @@ pub type CoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Handler of Committed event from Blockchain.
 /// Triggered after a new block is committed and state has been updated.
 pub trait CommittedHandler {
+    /// Indicates whether this handler reads the runtime committed-block cache
+    /// during [`CommittedHandler::blockchain_committed_handler`].
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        true
+    }
+
     /// Called after a block has been committed and its state updated.
     fn blockchain_committed_handler(&self, system: &dyn Any, block: &Block);
 }
@@ -23,6 +29,16 @@ pub trait CommittingHandler {
 
     /// Indicates whether this handler reads `application_executed_list`.
     fn needs_execution_receipts(&self) -> bool {
+        true
+    }
+
+    /// Indicates whether this handler requires pending LedgerContract writes
+    /// to be visible through `snapshot` reads during the committing phase.
+    ///
+    /// Handlers that never read LedgerContract keys from the snapshot may
+    /// return `false`, allowing the empty-block fast path to stage those
+    /// immutable index entries directly for commit.
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
         true
     }
 

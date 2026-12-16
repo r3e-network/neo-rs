@@ -99,7 +99,7 @@ pub fn decode_stack_result_into(
                 return Err("collection length exceeds maximum".to_string());
             }
             stack.clear();
-            stack.reserve(len);
+            stack.reserve(len.min(64));
             for _ in 0..len {
                 stack.push(decode_stack_value_depth(&mut cursor, 0)?);
             }
@@ -175,7 +175,7 @@ pub fn decode_stack_result(bytes: &[u8]) -> Result<Result<Vec<StackValue>, Strin
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum".to_string());
             }
-            let mut stack = Vec::with_capacity(len);
+            let mut stack = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 stack.push(decode_stack_value_depth(&mut cursor, 0)?);
             }
@@ -204,61 +204,64 @@ pub fn decode_stack_result(bytes: &[u8]) -> Result<Result<Vec<StackValue>, Strin
 
 #[inline]
 fn encode_stack_value(value: &StackValue, out: &mut Vec<u8>) {
-    match value {
-        StackValue::Integer(value) => {
-            out.push(0);
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        StackValue::BigInteger(bytes) => {
-            out.push(1);
-            encode_bytes(bytes, out);
-        }
-        StackValue::ByteString(bytes) => {
-            out.push(2);
-            encode_bytes(bytes, out);
-        }
-        StackValue::Boolean(value) => {
-            out.push(3);
-            out.push(u8::from(*value));
-        }
-        StackValue::Array(items) => {
-            out.push(4);
-            encode_u32(items.len() as u32, out);
-            for item in items {
-                encode_stack_value(item, out);
+    let mut work: Vec<&StackValue> = vec![value];
+    while let Some(current) = work.pop() {
+        match current {
+            StackValue::Integer(value) => {
+                out.push(0);
+                out.extend_from_slice(&value.to_le_bytes());
             }
-        }
-        StackValue::Struct(items) => {
-            out.push(5);
-            encode_u32(items.len() as u32, out);
-            for item in items {
-                encode_stack_value(item, out);
+            StackValue::BigInteger(bytes) => {
+                out.push(1);
+                encode_bytes(bytes, out);
             }
-        }
-        StackValue::Map(entries) => {
-            out.push(6);
-            encode_u32(entries.len() as u32, out);
-            for (key, value) in entries {
-                encode_stack_value(key, out);
-                encode_stack_value(value, out);
+            StackValue::ByteString(bytes) => {
+                out.push(2);
+                encode_bytes(bytes, out);
             }
-        }
-        StackValue::Interop(handle) => {
-            out.push(7);
-            out.extend_from_slice(&handle.to_le_bytes());
-        }
-        StackValue::Iterator(handle) => {
-            out.push(8);
-            out.extend_from_slice(&handle.to_le_bytes());
-        }
-        StackValue::Null => out.push(9),
-        StackValue::Buffer(bytes) => {
-            out.push(11);
-            encode_bytes(bytes, out);
-        }
-        StackValue::Pointer(value) => {
-            out.push(10);
-            out.extend_from_slice(&value.to_le_bytes());
+            StackValue::Boolean(value) => {
+                out.push(3);
+                out.push(u8::from(*value));
+            }
+            StackValue::Array(items) => {
+                out.push(4);
+                encode_u32(items.len() as u32, out);
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Struct(items) => {
+                out.push(5);
+                encode_u32(items.len() as u32, out);
+                for item in items.iter().rev() {
+                    work.push(item);
+                }
+            }
+            StackValue::Map(entries) => {
+                out.push(6);
+                encode_u32(entries.len() as u32, out);
+                for (key, value) in entries.iter().rev() {
+                    work.push(value);
+                    work.push(key);
+                }
+            }
+            StackValue::Interop(handle) => {
+                out.push(7);
+                out.extend_from_slice(&handle.to_le_bytes());
+            }
+            StackValue::Iterator(handle) => {
+                out.push(8);
+                out.extend_from_slice(&handle.to_le_bytes());
+            }
+            StackValue::Null => out.push(9),
+            StackValue::Buffer(bytes) => {
+                out.push(11);
+                encode_bytes(bytes, out);
+            }
+            StackValue::Pointer(value) => {
+                out.push(10);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
 }
@@ -278,7 +281,7 @@ fn decode_stack_value_depth(cursor: &mut Cursor<'_>, depth: usize) -> Result<Sta
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum".to_string());
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 items.push(decode_stack_value_depth(cursor, depth + 1)?);
             }
@@ -289,7 +292,7 @@ fn decode_stack_value_depth(cursor: &mut Cursor<'_>, depth: usize) -> Result<Sta
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum".to_string());
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 items.push(decode_stack_value_depth(cursor, depth + 1)?);
             }
@@ -300,7 +303,7 @@ fn decode_stack_value_depth(cursor: &mut Cursor<'_>, depth: usize) -> Result<Sta
             if len > MAX_COLLECTION_LEN {
                 return Err("collection length exceeds maximum".to_string());
             }
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 let key = decode_stack_value_depth(cursor, depth + 1)?;
                 let value = decode_stack_value_depth(cursor, depth + 1)?;

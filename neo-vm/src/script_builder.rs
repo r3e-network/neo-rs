@@ -209,57 +209,71 @@ impl ScriptBuilder {
         Ok(self)
     }
 
-    /// Emits a push operation for a `neo-vm-rs` stack value.
+    /// Emits a push operation for a `neo-vm-rs` stack value iteratively (stack-safe).
     pub fn emit_push_stack_value(&mut self, item: &StackValue) -> VmResult<&mut Self> {
-        match item {
-            StackValue::Null => {
-                self.emit_opcode(OpCode::PUSHNULL);
-            }
-            StackValue::Boolean(value) => {
-                self.emit_push_bool(*value);
-            }
-            StackValue::Integer(value) => {
-                self.emit_push_int(*value);
-            }
-            StackValue::BigInteger(bytes) => {
-                self.emit_push_bigint(BigInt::from_signed_bytes_le(bytes))?;
-            }
-            StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
-                self.emit_push(bytes);
-            }
-            StackValue::Array(items) | StackValue::Struct(items) => {
-                for item in items.iter().rev() {
-                    self.emit_push_stack_value(item)?;
-                }
-                self.emit_push_int(items.len() as i64);
-                self.emit_pack();
-            }
-            StackValue::Map(entries) => {
-                // Create a new map instruction
-                self.emit_opcode(OpCode::NEWMAP);
+        enum EmitStep<'a> {
+            Value(&'a StackValue),
+            PackCount(i64),
+            PackMapCount(i64),
+        }
 
-                // Emit key-value pairs
-                for (key, value) in entries {
-                    // Keep the map on stack now that SETITEM consumes the collection.
-                    self.emit_opcode(OpCode::DUP);
-                    // Push key and value onto stack
-                    self.emit_push_stack_value(key)?;
-                    self.emit_push_stack_value(value)?;
-
-                    // Set the key-value pair in the map
-                    self.emit_opcode(OpCode::SETITEM);
+        let mut stack = vec![EmitStep::Value(item)];
+        while let Some(step) = stack.pop() {
+            match step {
+                EmitStep::PackCount(len) => {
+                    self.emit_push_int(len);
+                    self.emit_pack();
                 }
-            }
-            StackValue::Pointer(_) => {
-                return Err(VmError::invalid_operation_msg(
-                    "Cannot serialize Pointer to script".to_string(),
-                ));
-            }
-            StackValue::Interop(_) | StackValue::Iterator(_) => {
-                // Interop handles cannot be serialized to script.
-                return Err(VmError::invalid_operation_msg(
-                    "Cannot serialize InteropInterface to script".to_string(),
-                ));
+                EmitStep::PackMapCount(len) => {
+                    self.emit_push_int(len);
+                    self.emit_opcode(OpCode::PACKMAP);
+                }
+                EmitStep::Value(value) => match value {
+                    StackValue::Null => {
+                        self.emit_opcode(OpCode::PUSHNULL);
+                    }
+                    StackValue::Boolean(v) => {
+                        self.emit_push_bool(*v);
+                    }
+                    StackValue::Integer(v) => {
+                        self.emit_push_int(*v);
+                    }
+                    StackValue::BigInteger(bytes) => {
+                        self.emit_push_bigint(BigInt::from_signed_bytes_le(bytes))?;
+                    }
+                    StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
+                        self.emit_push(bytes);
+                    }
+                    StackValue::Array(items) | StackValue::Struct(items) => {
+                        stack.push(EmitStep::PackCount(items.len() as i64));
+                        for child in items {
+                            stack.push(EmitStep::Value(child));
+                        }
+                    }
+                    StackValue::Map(entries) => {
+                        if entries.is_empty() {
+                            self.emit_opcode(OpCode::NEWMAP);
+                        } else {
+                            // Matches C# `ScriptBuilderExtensions.CreateMap`:
+                            // push (value, key) for entries in reverse order, then count + PACKMAP.
+                            stack.push(EmitStep::PackMapCount(entries.len() as i64));
+                            for (key, entry_value) in entries {
+                                stack.push(EmitStep::Value(key));
+                                stack.push(EmitStep::Value(entry_value));
+                            }
+                        }
+                    }
+                    StackValue::Pointer(_) => {
+                        return Err(VmError::invalid_operation_msg(
+                            "Cannot serialize Pointer to script".to_string(),
+                        ));
+                    }
+                    StackValue::Interop(_) | StackValue::Iterator(_) => {
+                        return Err(VmError::invalid_operation_msg(
+                            "Cannot serialize InteropInterface to script".to_string(),
+                        ));
+                    }
+                },
             }
         }
 
@@ -504,5 +518,43 @@ mod tests {
         assert_eq!(script.len(), 5);
         assert_eq!(script[0], OpCode::SYSCALL.byte());
         assert_eq!(&script[1..5], &expected_hash.to_le_bytes());
+    }
+
+    #[test]
+    fn test_emit_push_stack_value_map_matches_csharp_packmap() {
+        let mut empty = ScriptBuilder::new();
+        empty
+            .emit_push_stack_value(&StackValue::Map(Vec::new()))
+            .expect("empty map");
+        assert_eq!(empty.to_array(), vec![OpCode::NEWMAP.byte()]);
+
+        let mut non_empty = ScriptBuilder::new();
+        non_empty
+            .emit_push_stack_value(&StackValue::Map(vec![
+                (
+                    StackValue::ByteString(b"k".to_vec()),
+                    StackValue::Integer(9),
+                ),
+                (
+                    StackValue::ByteString(b"m".to_vec()),
+                    StackValue::Integer(2),
+                ),
+            ]))
+            .expect("non-empty map");
+        assert_eq!(
+            non_empty.to_array(),
+            vec![
+                OpCode::PUSH2.byte(),
+                OpCode::PUSHDATA1.byte(),
+                1,
+                b'm',
+                OpCode::PUSH9.byte(),
+                OpCode::PUSHDATA1.byte(),
+                1,
+                b'k',
+                OpCode::PUSH2.byte(),
+                OpCode::PACKMAP.byte(),
+            ]
+        );
     }
 }

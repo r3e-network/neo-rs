@@ -51,6 +51,7 @@ use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -84,7 +85,7 @@ enum WindowInsert {
 struct HeightWindow<T> {
     /// Absolute height of `entries[0]`.
     base: u32,
-    entries: Vec<T>,
+    entries: VecDeque<T>,
     capacity: usize,
     /// Value used to fill heights that were skipped inside the window.
     empty: T,
@@ -94,7 +95,7 @@ impl<T: Clone> HeightWindow<T> {
     fn new(capacity: usize, empty: T) -> Self {
         Self {
             base: 0,
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             capacity: capacity.max(1),
             empty,
         }
@@ -155,12 +156,12 @@ impl<T: Clone> HeightWindow<T> {
             // rather than allocating the gap.
             self.entries.clear();
             self.base = index;
-            self.entries.push(value);
+            self.entries.push_back(value);
             return WindowInsert::Indexed;
         }
 
         while self.entries.len() <= offset {
-            self.entries.push(self.empty.clone());
+            self.entries.push_back(self.empty.clone());
         }
         self.entries[offset] = value;
         WindowInsert::Indexed
@@ -180,10 +181,48 @@ struct CachedBody {
     reservation: BlockCacheReservation,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FastUInt256HashBuilder;
+
+#[derive(Default)]
+struct FastUInt256Hasher(u64);
+
+impl Hasher for FastUInt256Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64(u64::from_le_bytes(chunk));
+        }
+        for &byte in remainder {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i;
+    }
+}
+
+impl BuildHasher for FastUInt256HashBuilder {
+    type Hasher = FastUInt256Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastUInt256Hasher::default()
+    }
+}
+
 /// Insertion-ordered block body cache, bounded by entry count and by the
 /// shared block cache budget.
 struct BlockBodyCache {
-    blocks: HashMap<UInt256, CachedBody>,
+    blocks: HashMap<UInt256, CachedBody, FastUInt256HashBuilder>,
     order: VecDeque<UInt256>,
     capacity: usize,
     budget: Arc<BlockCacheBudget>,
@@ -194,7 +233,7 @@ struct BlockBodyCache {
 impl BlockBodyCache {
     fn new(capacity: usize, budget: Arc<BlockCacheBudget>) -> Self {
         Self {
-            blocks: HashMap::new(),
+            blocks: HashMap::with_hasher(FastUInt256HashBuilder),
             order: VecDeque::new(),
             capacity: capacity.max(1),
             budget,
@@ -263,10 +302,15 @@ impl BlockBodyCache {
     /// Evicts the oldest body other than `keep`. Returns false when there is
     /// none.
     fn evict_oldest_except(&mut self, keep: &UInt256) -> bool {
-        let Some(position) = self.order.iter().position(|cached| cached != keep) else {
-            return false;
+        let oldest = if self.order.front().is_some_and(|cached| cached != keep) {
+            self.order.pop_front()
+        } else {
+            let Some(position) = self.order.iter().position(|cached| cached != keep) else {
+                return false;
+            };
+            self.order.remove(position)
         };
-        let Some(oldest) = self.order.remove(position) else {
+        let Some(oldest) = oldest else {
             return false;
         };
         self.remove_body(&oldest);
@@ -316,7 +360,7 @@ pub struct LedgerContext {
     headers_by_index: RwLock<HeightWindow<Option<Header>>>,
     blocks_by_hash: RwLock<BlockBodyCache>,
     extensibles_by_hash: RwLock<LruCache<UInt256, Extensible>>,
-    transactions_by_hash: RwLock<HashMap<UInt256, Transaction>>,
+    transactions_by_hash: RwLock<LruCache<UInt256, Transaction>>,
     block_capacity: usize,
     extensible_capacity: usize,
     block_cache_budget: Arc<BlockCacheBudget>,
@@ -384,7 +428,9 @@ impl LedgerContext {
                 Arc::clone(&block_cache_budget),
             )),
             extensibles_by_hash: RwLock::new(LruCache::new(extensible_capacity)),
-            transactions_by_hash: RwLock::new(HashMap::new()),
+            transactions_by_hash: RwLock::new(LruCache::new(
+                NonZeroUsize::new(16_384).expect("tx cache capacity is non-zero"),
+            )),
             block_capacity,
             extensible_capacity: extensible_capacity.get(),
             block_cache_budget,
@@ -444,18 +490,18 @@ impl LedgerContext {
     /// Inserts a transaction into the mempool cache and returns its hash.
     pub fn insert_transaction(&self, transaction: Transaction) -> IoResult<UInt256> {
         let hash = transaction.try_hash()?;
-        self.transactions_by_hash.write().insert(hash, transaction);
+        self.transactions_by_hash.write().put(hash, transaction);
         Ok(hash)
     }
 
     /// Removes a transaction from the mempool cache if present.
     pub fn remove_transaction(&self, hash: &UInt256) -> Option<Transaction> {
-        self.transactions_by_hash.write().remove(hash)
+        self.transactions_by_hash.write().pop(hash)
     }
 
     /// Attempts to fetch a transaction from the mempool cache.
     pub fn get_transaction(&self, hash: &UInt256) -> Option<Transaction> {
-        self.transactions_by_hash.read().get(hash).cloned()
+        self.transactions_by_hash.read().peek(hash).cloned()
     }
 
     /// Records a block and its header for quick access by hash or index.
@@ -511,6 +557,67 @@ impl LedgerContext {
         }
 
         Ok(hash)
+    }
+
+    /// Records a batch of `(block_hash, block)` entries under one write-lock pass per
+    /// index map while preserving the global lock ordering (`hashes_by_index` ->
+    /// `headers_by_index` -> `blocks_by_hash`).
+    pub fn insert_blocks_batch(&self, blocks: Vec<(UInt256, Block)>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut max_indexed: Option<u32> = None;
+        {
+            let mut hashes = self.hashes_by_index.write();
+            for (hash, block) in &blocks {
+                let index = block.index();
+                match hashes.insert(index, *hash) {
+                    WindowInsert::Indexed => {
+                        max_indexed = Some(max_indexed.map_or(index, |cur| cur.max(index)));
+                    }
+                    WindowInsert::Stale => {
+                        tracing::debug!(
+                            target: "neo::ledger",
+                            index,
+                            %hash,
+                            "block predates the retained ledger window; body cached by hash only"
+                        );
+                    }
+                    WindowInsert::TooFarAhead => {
+                        tracing::warn!(
+                            target: "neo::ledger",
+                            index,
+                            %hash,
+                            capacity = self.block_capacity,
+                            "refusing to index a block too far ahead of the retained ledger window"
+                        );
+                    }
+                }
+            }
+        }
+        {
+            let mut headers = self.headers_by_index.write();
+            for (_, block) in &blocks {
+                headers.insert(block.index(), Some(block.header.clone()));
+            }
+        }
+        {
+            let mut bodies = self.blocks_by_hash.write();
+            for (hash, block) in blocks {
+                let index = block.index();
+                if !bodies.insert(hash, block) {
+                    tracing::debug!(
+                        target: "neo::ledger",
+                        index,
+                        %hash,
+                        "block cache budget cannot hold this block body; not cached"
+                    );
+                }
+            }
+        }
+        if let Some(tip) = max_indexed {
+            self.record_tip(tip);
+        }
     }
 
     /// Retrieves a cached block by hash.
@@ -592,7 +699,7 @@ impl LedgerContext {
         };
         let mut collected = Vec::with_capacity(count.min(headers.entries.len() - offset));
 
-        for entry in &headers.entries[offset..] {
+        for entry in headers.entries.range(offset..) {
             if collected.len() >= count {
                 break;
             }
@@ -607,7 +714,11 @@ impl LedgerContext {
 
     /// Returns all transaction hashes currently tracked by the mempool cache.
     pub fn mempool_transaction_hashes(&self) -> Vec<UInt256> {
-        self.transactions_by_hash.read().keys().copied().collect()
+        self.transactions_by_hash
+            .read()
+            .iter()
+            .map(|(hash, _)| *hash)
+            .collect()
     }
 }
 

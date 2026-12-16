@@ -23,8 +23,12 @@
 
 use crate::error::{VmError, VmResult};
 use crate::stack_item::StackItem;
-use std::sync::Arc;
+use crate::stack_item::compound::{CompoundInner, drop_compound_children};
+use crate::stack_item::map::MapInner;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Weak};
 
 /// The sub items of a compound item whose stack-reference state just changed.
 ///
@@ -111,12 +115,61 @@ pub(crate) fn remove_raw_stack_references(item: &StackItem, count: usize) {
     }
 }
 
+enum WeakCompound {
+    Compound(Weak<Mutex<CompoundInner>>),
+    Map(Weak<Mutex<MapInner>>),
+}
+
+impl WeakCompound {
+    #[inline]
+    fn strong_count(&self) -> usize {
+        match self {
+            Self::Compound(w) => w.strong_count(),
+            Self::Map(w) => w.strong_count(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrackedCompounds {
+    entries: Vec<WeakCompound>,
+    next_compact_at: usize,
+}
+
+impl TrackedCompounds {
+    const INITIAL_COMPACT_AT: usize = 4096;
+
+    fn push(&mut self, weak: WeakCompound) {
+        self.entries.push(weak);
+        let threshold = self.next_compact_at.max(Self::INITIAL_COMPACT_AT);
+        if self.entries.len() >= threshold {
+            self.entries.retain(|w| w.strong_count() > 0);
+            self.next_compact_at = (self.entries.len() * 2).max(Self::INITIAL_COMPACT_AT);
+        }
+    }
+}
+
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Tracks references to VM stack items.
 #[derive(Clone, Debug)]
 pub struct ReferenceCounter {
     /// Total number of stack references. Signed like the C# `int`, so that an
     /// unbalanced release shows up as a negative value instead of wrapping.
     references_count: Arc<AtomicIsize>,
+    /// Weak handles to compound objects touched by this counter so unreachable
+    /// `Arc` reference cycles can be broken when the engine tears down.
+    tracked_compounds: Arc<Mutex<TrackedCompounds>>,
+    /// Unique identifier for this counter to avoid duplicate tracking on `UNPACK`.
+    engine_id: u64,
+}
+
+impl std::fmt::Debug for TrackedCompounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedCompounds")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
 }
 
 impl ReferenceCounter {
@@ -124,7 +177,36 @@ impl ReferenceCounter {
     pub fn new() -> Self {
         Self {
             references_count: Arc::new(AtomicIsize::new(0)),
+            tracked_compounds: Arc::new(Mutex::new(TrackedCompounds::default())),
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Registers a compound stack item for cycle breaking on engine teardown.
+    #[inline(always)]
+    pub(crate) fn track_compound(&self, item: &StackItem) {
+        let weak = match item {
+            StackItem::Array(array) => {
+                if !array.mark_tracked_for_engine(self.engine_id) {
+                    return;
+                }
+                WeakCompound::Compound(array.downgrade())
+            }
+            StackItem::Struct(structure) => {
+                if !structure.mark_tracked_for_engine(self.engine_id) {
+                    return;
+                }
+                WeakCompound::Compound(structure.downgrade())
+            }
+            StackItem::Map(map) => {
+                if !map.mark_tracked_for_engine(self.engine_id) {
+                    return;
+                }
+                WeakCompound::Map(map.downgrade())
+            }
+            _ => return,
+        };
+        self.tracked_compounds.lock().push(weak);
     }
 
     /// Returns the total number of references currently tracked.
@@ -170,6 +252,199 @@ impl ReferenceCounter {
         );
     }
 
+    /// Adds a signed delta directly to the reference counter in one atomic update.
+    #[inline(always)]
+    pub(crate) fn add_signed(&self, delta: isize) {
+        if delta != 0 {
+            self.references_count.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Resets the counter to zero in-place when it is exclusively shared by
+    /// the engine and its empty result stack, avoiding an `Arc` reallocation
+    /// across `ExecutionEngine::reset_for_reuse`.
+    #[inline]
+    pub(crate) fn try_reset_in_place(&self) -> bool {
+        if Arc::strong_count(&self.references_count) <= 2 {
+            self.references_count.store(0, Ordering::Relaxed);
+            self.tracked_compounds.lock().entries.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Breaks unreachable `Arc` reference cycles among tracked compound items.
+    ///
+    /// Must be called after the engine clears its invocation stack, result
+    /// stack, and `uncaught_exception`. Subgraphs still referenced externally
+    /// (e.g., cloned out of `result_stack` before engine drop) are untouched.
+    pub(crate) fn break_unreachable_cycles(&self) {
+        #[derive(Clone)]
+        enum LiveNode {
+            Compound(Arc<Mutex<CompoundInner>>),
+            Map(Arc<Mutex<MapInner>>),
+        }
+
+        impl LiveNode {
+            #[inline]
+            fn key(&self) -> (u8, usize) {
+                match self {
+                    Self::Compound(arc) => (0, Arc::as_ptr(arc) as usize),
+                    Self::Map(arc) => (1, Arc::as_ptr(arc) as usize),
+                }
+            }
+
+            #[inline]
+            fn strong_count(&self) -> usize {
+                match self {
+                    Self::Compound(arc) => Arc::strong_count(arc),
+                    Self::Map(arc) => Arc::strong_count(arc),
+                }
+            }
+
+            #[inline]
+            fn from_item(item: &StackItem) -> Option<Self> {
+                match item {
+                    StackItem::Array(a) => a.downgrade().upgrade().map(Self::Compound),
+                    StackItem::Struct(s) => s.downgrade().upgrade().map(Self::Compound),
+                    StackItem::Map(m) => m.downgrade().upgrade().map(Self::Map),
+                    _ => None,
+                }
+            }
+
+            fn take_items(&self) -> Vec<StackItem> {
+                match self {
+                    Self::Compound(arc) => std::mem::take(&mut arc.lock().items),
+                    Self::Map(arc) => {
+                        let entries = std::mem::take(&mut arc.lock().items);
+                        let mut items = Vec::with_capacity(entries.len() * 2);
+                        for (k, v) in entries {
+                            if k.may_contain_compounds() {
+                                items.push(k);
+                            }
+                            if v.may_contain_compounds() {
+                                items.push(v);
+                            }
+                        }
+                        items
+                    }
+                }
+            }
+        }
+
+        let tracked = {
+            let mut guard = self.tracked_compounds.lock();
+            guard.next_compact_at = 0;
+            std::mem::take(&mut guard.entries)
+        };
+        if tracked.is_empty() {
+            return;
+        }
+
+        let mut live: Vec<LiveNode> = Vec::new();
+        let mut ptr_to_idx: HashMap<(u8, usize), usize> = HashMap::new();
+
+        for weak in tracked {
+            let node = match weak {
+                WeakCompound::Compound(w) => w.upgrade().map(LiveNode::Compound),
+                WeakCompound::Map(w) => w.upgrade().map(LiveNode::Map),
+            };
+            if let Some(node) = node {
+                let key = node.key();
+                if let std::collections::hash_map::Entry::Vacant(entry) = ptr_to_idx.entry(key) {
+                    let idx = live.len();
+                    entry.insert(idx);
+                    live.push(node);
+                }
+            }
+        }
+
+        if live.is_empty() {
+            return;
+        }
+
+        // Phase 1: Discover all transitively reachable compound children and build adjacency edges.
+        // Only usize indices are retained in `edges` so `strong_count()` stays exact in Phase 2.
+        let mut edges: Vec<Vec<usize>> = Vec::new();
+        let mut idx = 0usize;
+        while idx < live.len() {
+            let current = live[idx].clone();
+            let mut node_edges = Vec::new();
+            let mut push_child = |item: &StackItem| {
+                if let Some(child_node) = LiveNode::from_item(item) {
+                    let key = child_node.key();
+                    let child_idx = if let Some(&existing) = ptr_to_idx.get(&key) {
+                        existing
+                    } else {
+                        let new_idx = live.len();
+                        ptr_to_idx.insert(key, new_idx);
+                        live.push(child_node);
+                        new_idx
+                    };
+                    node_edges.push(child_idx);
+                }
+            };
+            match current {
+                LiveNode::Compound(arc) => {
+                    let inner = arc.lock();
+                    for item in &inner.items {
+                        push_child(item);
+                    }
+                }
+                LiveNode::Map(arc) => {
+                    let inner = arc.lock();
+                    for (k, v) in inner.items.iter() {
+                        push_child(k);
+                        push_child(v);
+                    }
+                }
+            }
+            edges.push(node_edges);
+            idx += 1;
+        }
+
+        // Phase 2: Compute external reference counts by subtracting our local `live` hold (1)
+        // and all discovered internal edges between `live` nodes.
+        let mut ext_rc: Vec<usize> = live
+            .iter()
+            .map(|node| node.strong_count().saturating_sub(1))
+            .collect();
+        for node_edges in &edges {
+            for &child_idx in node_edges {
+                ext_rc[child_idx] = ext_rc[child_idx].saturating_sub(1);
+            }
+        }
+
+        // Phase 3: Mark all nodes reachable from any external reference.
+        let mut reachable = vec![false; live.len()];
+        let mut queue = Vec::new();
+        for (i, &rc) in ext_rc.iter().enumerate() {
+            if rc > 0 {
+                reachable[i] = true;
+                queue.push(i);
+            }
+        }
+        while let Some(curr) = queue.pop() {
+            for &next in &edges[curr] {
+                if !reachable[next] {
+                    reachable[next] = true;
+                    queue.push(next);
+                }
+            }
+        }
+
+        // Phase 4: Iteratively drain every unreachable cycle node after releasing its mutex.
+        for (i, node) in live.iter().enumerate() {
+            if !reachable[i] {
+                let items = node.take_items();
+                if !items.is_empty() {
+                    drop_compound_children(items);
+                }
+            }
+        }
+    }
+
     #[inline]
     fn decrease(&self, count: usize) {
         // No underflow guard on purpose: neo-vm v3.11.2 makes counter-only
@@ -186,6 +461,7 @@ impl ReferenceCounter {
     pub fn add_stack_reference(&self, item: &StackItem, count: usize) {
         self.increase(count);
         if let Some(sub_items) = add_compound_references(item, count) {
+            self.track_compound(item);
             self.add_sub_items(sub_items);
         }
     }
@@ -206,6 +482,7 @@ impl ReferenceCounter {
             };
             self.increase(1);
             if let Some(sub_items) = add_compound_references(&item, 1) {
+                self.track_compound(&item);
                 self.increase(sub_items.primitives);
                 pending.push(sub_items.compounds.into_iter());
             }

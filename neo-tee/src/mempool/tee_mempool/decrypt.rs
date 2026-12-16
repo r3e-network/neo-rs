@@ -21,16 +21,41 @@ impl TeeMempool {
             return ResolveSummary::default();
         };
 
+        // Snapshot encrypted ciphertexts under a short read lock so decryption / KEM
+        // opening never stalls mempool writers under global write locks.
+        let pending: Vec<([u8; 32], Vec<u8>)> = {
+            let transactions = self.transactions.read();
+            transactions
+                .iter()
+                .filter(|(_, entry)| entry.content_state == ContentState::Encrypted)
+                .map(|(hash, entry)| (*hash, entry.data.clone()))
+                .collect()
+        };
+
+        let outcomes: Vec<([u8; 32], TeeResult<Vec<u8>>)> = pending
+            .into_iter()
+            .map(|(hash, data)| {
+                let res = MempoolCiphertext::decode(&data).and_then(|ciphertext| {
+                    ContentCipher::open(&ciphertext, &hash, &encryption.kem)
+                        .map(|plaintext| plaintext.to_vec())
+                });
+                (hash, res)
+            })
+            .collect();
+
         let mut transactions = self.transactions.write();
         let mut ordered = self.ordered.write();
         let mut summary = ResolveSummary::default();
 
-        for entry in transactions.values_mut() {
+        for (hash, outcome) in outcomes {
+            let Some(entry) = transactions.get_mut(&hash) else {
+                continue;
+            };
             if entry.content_state != ContentState::Encrypted {
                 continue;
             }
 
-            match Self::decrypt_entry(encryption, entry) {
+            match outcome {
                 Ok(plaintext) => {
                     if matches!(
                         self.config.ordering_policy,
@@ -74,18 +99,6 @@ impl TeeMempool {
         }
 
         summary
-    }
-
-    /// Decrypt a single entry's stored envelope.
-    ///
-    /// Fails closed on any envelope, KEM, or AEAD problem; never panics.
-    fn decrypt_entry(
-        encryption: &ContentEncryption,
-        entry: &TeeMempoolEntry,
-    ) -> TeeResult<Vec<u8>> {
-        let ciphertext = MempoolCiphertext::decode(&entry.data)?;
-        let plaintext = ContentCipher::open(&ciphertext, &entry.hash, &encryption.kem)?;
-        Ok(plaintext.to_vec())
     }
 
     /// Content state of a pool entry (encrypted-mempool state machine).
@@ -136,9 +149,11 @@ impl TeeMempool {
             .map(|(hash, _)| *hash)
             .collect();
 
+        let mut fee_tracker = self.fee_tracker.write();
         for hash in &rejected {
             if let Some(entry) = transactions.remove(hash) {
                 ordered.remove(&entry.ordering_key);
+                fee_tracker.remove(entry.network_fee);
             }
         }
 

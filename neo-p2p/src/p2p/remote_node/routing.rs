@@ -66,13 +66,31 @@ impl RemoteNode {
                 Ok(())
             }
             ProtocolMessage::GetAddr => {
+                if !self.allow_peer_query() {
+                    return Ok(());
+                }
+                const MAX_OUTBOUND_ADDR_PAYLOAD_BYTES: usize = 64 * 1024;
                 let addresses = {
                     let mut rng = thread_rng();
-                    self.local_node
+                    let chosen = self
+                        .local_node
                         .address_book()
                         .into_iter()
                         .filter(|addr| addr.endpoint().is_some_and(|e| e.port() > 0))
-                        .choose_multiple(&mut rng, MAX_COUNT_TO_SEND)
+                        .choose_multiple(&mut rng, MAX_COUNT_TO_SEND);
+                    // Clamp encoded payload within inbound Addr cap (64 KiB).
+                    let mut kept = Vec::with_capacity(chosen.len());
+                    let mut total_bytes = 9usize; // varint count upper bound
+                    for addr in chosen {
+                        let entry_size = neo_codec::Serializable::size(&addr);
+                        if total_bytes.saturating_add(entry_size) > MAX_OUTBOUND_ADDR_PAYLOAD_BYTES
+                        {
+                            break;
+                        }
+                        total_bytes = total_bytes.saturating_add(entry_size);
+                        kept.push(addr);
+                    }
+                    kept
                 };
                 if addresses.is_empty() {
                     return Ok(());

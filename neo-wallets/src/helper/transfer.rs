@@ -272,10 +272,11 @@ fn max_valid_until_block(
     let current_height = LedgerContract::new()
         .current_index(snapshot)
         .map_err(|e| WalletError::Other(e.to_string()))?;
-    Ok(current_height
-        + PolicyContract::new()
+    Ok(current_height.saturating_add(
+        PolicyContract::new()
             .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-            .unwrap_or(settings.max_valid_until_block_increment))
+            .unwrap_or(settings.max_valid_until_block_increment),
+    ))
 }
 
 /// Runs the transaction script in a fresh engine to measure its system fee and
@@ -323,7 +324,8 @@ fn price_transaction(
 
 /// Whether a GAS balance pays for both fees of the priced transaction.
 fn covers_fees(gas_balance: &BigInt, tx: &Transaction) -> bool {
-    *gas_balance >= BigInt::from(tx.system_fee() + tx.network_fee())
+    let total_fee = BigInt::from(tx.system_fee()) + BigInt::from(tx.network_fee());
+    *gas_balance >= total_fee
 }
 
 /// Finds paying accounts for a required amount (C# `FindPayingAccounts`).

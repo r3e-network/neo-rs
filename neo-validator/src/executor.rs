@@ -209,9 +209,12 @@ impl NeoExecutor {
 
         // Reject malformed input before starting speculative execution. These
         // validation failures do not poison an otherwise unchanged executor.
-        let mut expected_height = self.height()?.map_or(0, |height| {
-            height.checked_add(1).expect("block height overflow")
-        });
+        let mut expected_height = match self.height()? {
+            Some(height) => height
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("block height overflow"))?,
+            None => 0,
+        };
         let mut previous_hash = None;
         let mut block_hashes = Vec::with_capacity(blocks.len());
         for block in &mut blocks {
@@ -232,7 +235,7 @@ impl NeoExecutor {
             }
             expected_height = expected_height
                 .checked_add(1)
-                .expect("block height overflow");
+                .ok_or_else(|| anyhow::anyhow!("block height overflow"))?;
             previous_hash = Some(block.hash());
             block_hashes.push(previous_hash.expect("hash was just assigned"));
         }
@@ -413,9 +416,12 @@ impl BlockExecutor for NeoExecutor {
             }
             None
         } else {
-            let expected = self.height()?.map_or(0, |index| {
-                index.checked_add(1).expect("block height overflow")
-            });
+            let expected = match self.height()? {
+                Some(index) => index
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("block height overflow"))?,
+                None => 0,
+            };
             if height != expected {
                 bail!("non-contiguous block {height}; expected {expected}");
             }

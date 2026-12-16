@@ -1,13 +1,14 @@
-use super::super::error::{MptError, MptResult};
+use super::super::error::MptResult;
 use super::super::node_type::NodeType;
 use super::super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
-use super::{BRANCH_CHILD_COUNT, Node, NodeBody, NodeHashCache};
+use super::{BRANCH_CHILD_COUNT, CachedPreimage, Node, NodeBody};
 use crate::Crypto;
 use neo_primitives::UInt256;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use tracing::error;
 
 impl Node {
@@ -15,25 +16,15 @@ impl Node {
     #[inline]
     pub fn set_cached_hash(&self, hash: UInt256) {
         if !matches!(self.body, NodeBody::Hash(_)) {
-            self.hash_cache
-                .write()
-                .get_or_insert_with(Default::default)
-                .hash = Some(hash);
+            let _ = self.cached_hash.set(hash);
         }
     }
 
     /// Clears the cached hash without changing the dirty flag.
     #[inline]
-    pub fn clear_cached_hash(&self) {
+    pub fn clear_cached_hash(&mut self) {
         if !matches!(self.body, NodeBody::Hash(_)) {
-            let mut guard = self.hash_cache.write();
-            if let Some(cache) = guard.as_mut() {
-                if cache.preimage.is_none() {
-                    *guard = None;
-                } else {
-                    cache.hash = None;
-                }
-            }
+            let _ = self.cached_hash.take();
         }
     }
 
@@ -41,23 +32,18 @@ impl Node {
     #[inline]
     pub fn set_dirty(&mut self) {
         self.dirty = !matches!(self.body, NodeBody::Hash(_));
-        *self.hash_cache.get_mut() = None;
+        let _ = self.cached_hash.take();
+        *self.cached_preimage.get_mut() = None;
     }
 
     /// Lock-free `&mut Node` variant of preimage extraction.
     pub(crate) fn take_hash_preimage_mut(&mut self) -> Option<Vec<u8>> {
-        self.hash_cache
-            .get_mut()
-            .as_mut()
-            .and_then(|cache| cache.preimage.take())
+        self.cached_preimage.get_mut().take().map(|boxed| boxed.0)
     }
 
-    /// Lock-free `&mut Node` variant of [`Self::set_hash_preimage`].
+    /// Lock-free `&mut Node` variant of preimage caching.
     pub(crate) fn set_hash_preimage_mut(&mut self, bytes: Vec<u8>) {
-        self.hash_cache
-            .get_mut()
-            .get_or_insert_with(Default::default)
-            .preimage = Some(bytes);
+        *self.cached_preimage.get_mut() = Some(Box::new(CachedPreimage(bytes)));
     }
 
     /// Converts a committed node into the compact representation stored in `GlobalNodeCache`,
@@ -69,31 +55,26 @@ impl Node {
                 node_type: NodeType::BranchNode,
                 dirty: false,
                 reference: self.reference,
-                hash_cache: RwLock::new(Some(Box::new(NodeHashCache {
-                    hash: Some(hash),
-                    preimage: None,
-                }))),
+                cached_hash: cached_hash_lock(hash),
+                cached_preimage: RwLock::new(None),
                 body: NodeBody::Branch(Box::new(std::array::from_fn(|i| {
-                    let c = &children[i];
-                    match c.node_type {
-                        NodeType::Empty => Self::empty_arc(),
-                        NodeType::HashNode => Arc::clone(c),
-                        _ => Arc::new(Self::new_hash(c.hash())),
-                    }
+                    children[i].as_ref().and_then(|c| match c.node_type {
+                        NodeType::Empty => None,
+                        NodeType::HashNode => Some(Arc::clone(c)),
+                        _ => Some(Arc::new(Self::new_hash(c.hash()))),
+                    })
                 }))),
             },
             NodeBody::Extension { key, next } => Self {
                 node_type: NodeType::ExtensionNode,
                 dirty: false,
                 reference: self.reference,
-                hash_cache: RwLock::new(Some(Box::new(NodeHashCache {
-                    hash: Some(hash),
-                    preimage: None,
-                }))),
+                cached_hash: cached_hash_lock(hash),
+                cached_preimage: RwLock::new(None),
                 body: NodeBody::Extension {
                     key: key.clone(),
                     next: next.as_ref().map(|n| match n.node_type {
-                        NodeType::Empty => Self::empty_arc(),
+                        NodeType::Empty => Arc::new(Self::new()),
                         NodeType::HashNode => Arc::clone(n),
                         _ => Arc::new(Self::new_hash(n.hash())),
                     }),
@@ -103,10 +84,8 @@ impl Node {
                 node_type: NodeType::LeafNode,
                 dirty: false,
                 reference: self.reference,
-                hash_cache: RwLock::new(Some(Box::new(NodeHashCache {
-                    hash: Some(hash),
-                    preimage: None,
-                }))),
+                cached_hash: cached_hash_lock(hash),
+                cached_preimage: RwLock::new(None),
                 body: NodeBody::Leaf(value.clone()),
             },
             NodeBody::Hash(_) => Self::new_hash(hash),
@@ -130,18 +109,18 @@ impl Node {
             }
             nodes += 1;
             let preimage_cap = node
-                .hash_cache
+                .cached_preimage
                 .read()
                 .as_ref()
-                .and_then(|cache| cache.preimage.as_ref())
-                .map_or(0, |v| v.len());
+                .map_or(0, |v| v.0.len());
             bytes = bytes
                 .saturating_add(mem::size_of::<Self>())
                 .saturating_add(preimage_cap);
             match &node.body {
                 NodeBody::Branch(children) => {
-                    bytes = bytes.saturating_add(BRANCH_CHILD_COUNT * mem::size_of::<Arc<Self>>());
-                    pending.extend(children.iter().map(Arc::as_ref));
+                    bytes = bytes
+                        .saturating_add(BRANCH_CHILD_COUNT * mem::size_of::<Option<Arc<Self>>>());
+                    pending.extend(children.iter().flatten().map(Arc::as_ref));
                 }
                 NodeBody::Extension { key, next } => {
                     bytes = bytes.saturating_add(key.capacity());
@@ -175,7 +154,7 @@ impl Node {
             }
             match &node.body {
                 NodeBody::Branch(children) => {
-                    pending.extend(children.iter().map(Arc::as_ref));
+                    pending.extend(children.iter().flatten().map(Arc::as_ref));
                 }
                 NodeBody::Extension {
                     next: Some(next), ..
@@ -217,7 +196,7 @@ impl Node {
             ) {
                 return 0;
             }
-            let cached = self.hash_cache.read().as_ref().and_then(|cache| cache.hash);
+            let cached = self.cached_hash.get().copied();
             if let Some(hash) = cached {
                 visit_resolved_subtree_for_cache(self, hash, on_collapse);
                 *self = Self::new_hash(hash);
@@ -230,7 +209,10 @@ impl Node {
         let mut collapsed = 0usize;
         match &mut self.body {
             NodeBody::Branch(children) => {
-                for child_arc in children.iter_mut() {
+                for slot in children.iter_mut() {
+                    let Some(child_arc) = slot else {
+                        continue;
+                    };
                     if !matches!(
                         child_arc.body,
                         NodeBody::Branch(_) | NodeBody::Extension { .. } | NodeBody::Leaf(_)
@@ -239,11 +221,7 @@ impl Node {
                         continue;
                     }
                     if next_depth == 0 {
-                        let cached = child_arc
-                            .hash_cache
-                            .read()
-                            .as_ref()
-                            .and_then(|cache| cache.hash);
+                        let cached = child_arc.cached_hash.get().copied();
                         if let Some(hash) = cached {
                             visit_resolved_subtree_for_cache(child_arc, hash, on_collapse);
                             *child_arc = Arc::new(Self::new_hash(hash));
@@ -264,11 +242,7 @@ impl Node {
                     && !next_arc.dirty
                 {
                     if next_depth == 0 {
-                        let cached = next_arc
-                            .hash_cache
-                            .read()
-                            .as_ref()
-                            .and_then(|cache| cache.hash);
+                        let cached = next_arc.cached_hash.get().copied();
                         if let Some(hash) = cached {
                             visit_resolved_subtree_for_cache(next_arc, hash, on_collapse);
                             *next_arc = Arc::new(Self::new_hash(hash));
@@ -306,7 +280,7 @@ impl Node {
         if let NodeBody::Hash(hash) = self.body {
             return Ok(hash);
         }
-        if let Some(hash) = self.hash_cache.read().as_ref().and_then(|cache| cache.hash) {
+        if let Some(&hash) = self.cached_hash.get() {
             return Ok(hash);
         }
 
@@ -318,11 +292,9 @@ impl Node {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
             Crypto::hash256(&data)
         };
-        let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;
-        let mut guard = self.hash_cache.write();
-        let cache = guard.get_or_insert_with(Default::default);
-        cache.hash = Some(hash);
-        cache.preimage = Some(data);
+        let hash = UInt256::from(hash_bytes);
+        let _ = self.cached_hash.set(hash);
+        *self.cached_preimage.write() = Some(Box::new(CachedPreimage(data)));
         Ok(hash)
     }
 
@@ -334,13 +306,8 @@ impl Node {
         if let NodeBody::Hash(hash) = self.body {
             return Ok(hash);
         }
-        if let Some(hash) = self
-            .hash_cache
-            .get_mut()
-            .as_ref()
-            .and_then(|cache| cache.hash)
-        {
-            return Ok(hash);
+        if let Some(hash) = self.cached_hash.get_mut() {
+            return Ok(*hash);
         }
 
         let data = {
@@ -351,15 +318,18 @@ impl Node {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
             Crypto::hash256(&data)
         };
-        let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;
-        let cache = self
-            .hash_cache
-            .get_mut()
-            .get_or_insert_with(Default::default);
-        cache.hash = Some(hash);
-        cache.preimage = Some(data);
+        let hash = UInt256::from(hash_bytes);
+        let _ = self.cached_hash.set(hash);
+        *self.cached_preimage.get_mut() = Some(Box::new(CachedPreimage(data)));
         Ok(hash)
     }
+}
+
+#[inline]
+fn cached_hash_lock(hash: UInt256) -> OnceLock<UInt256> {
+    let lock = OnceLock::new();
+    let _ = lock.set(hash);
+    lock
 }
 
 fn visit_resolved_subtree_for_cache<F>(root: &Node, root_hash: UInt256, on_collapse: &mut F)
@@ -376,15 +346,13 @@ where
         {
             continue;
         }
-        let Some(hash) =
-            known_hash.or_else(|| node.hash_cache.read().as_ref().and_then(|cache| cache.hash))
-        else {
+        let Some(hash) = known_hash.or_else(|| node.cached_hash.get().copied()) else {
             continue;
         };
         on_collapse(hash, node);
         match &node.body {
             NodeBody::Branch(children) => {
-                for child in children.iter() {
+                for child in children.iter().flatten() {
                     stack.push((None, child.as_ref()));
                 }
             }

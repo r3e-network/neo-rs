@@ -52,11 +52,31 @@ fn build_trie(count: usize) -> Trie<MemoryStore> {
     trie
 }
 
+fn build_trie_batch(count: usize) -> Trie<MemoryStore> {
+    let store = Arc::new(MemoryStore::default());
+    let mut trie = Trie::new(store, None, true);
+    let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = entries(count)
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    trie.apply_sorted_owned_batch(batch, true)
+        .expect("batch put");
+    trie.commit().expect("commit");
+    trie
+}
+
 fn bench_mpt_build(c: &mut Criterion) {
     for count in [1_000usize, 10_000] {
         c.bench_function(&format!("mpt_build_{count}"), |b| {
             b.iter(|| {
                 let trie = build_trie(black_box(count));
+                black_box(trie.root_hash());
+            });
+        });
+        c.bench_function(&format!("mpt_batch_{count}"), |b| {
+            b.iter(|| {
+                let trie = build_trie_batch(black_box(count));
                 black_box(trie.root_hash());
             });
         });

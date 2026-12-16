@@ -54,16 +54,30 @@ macro_rules! define_index {
 
             /// Adds `value` under `key`; fails when a unique index already has `key`.
             pub fn insert(&mut self, key: K, value: V) -> Result<(), String> {
+                let key_overhead = std::mem::size_of::<K>() + std::mem::size_of::<Vec<V>>();
+                let value_size = std::mem::size_of::<V>();
                 if self.unique {
                     if self.data.contains_key(&key) {
                         return Err(format!("Duplicate key in unique index: {:?}", self.name));
                     }
                     self.data.insert(key, vec![value]);
+                    self.stats.memory_usage = self
+                        .stats
+                        .memory_usage
+                        .saturating_add(key_overhead + value_size);
                 } else {
-                    self.data.entry(key).or_default().push(value);
+                    let values = self.data.entry(key).or_default();
+                    let is_new = values.is_empty();
+                    values.push(value);
+                    let delta = if is_new {
+                        key_overhead + value_size
+                    } else {
+                        value_size
+                    };
+                    self.stats.memory_usage = self.stats.memory_usage.saturating_add(delta);
                 }
                 self.stats.inserts += 1;
-                self.refresh_usage();
+                self.stats.entries = self.data.len();
                 Ok(())
             }
 
@@ -76,37 +90,45 @@ macro_rules! define_index {
             /// Removes `value` from `key`, or every value under `key` when
             /// `value` is `None`. Returns whether anything was removed.
             pub fn remove(&mut self, key: &K, value: Option<&V>) -> bool {
-                let removed = if let Some(values) = self.data.get_mut(key) {
+                let key_overhead = std::mem::size_of::<K>() + std::mem::size_of::<Vec<V>>();
+                let value_size = std::mem::size_of::<V>();
+                let freed_bytes = if let Some(values) = self.data.get_mut(key) {
                     if let Some(target_value) = value {
                         if let Some(pos) = values.iter().position(|v| v == target_value) {
                             values.remove(pos);
                             if values.is_empty() {
                                 self.data.remove(key);
+                                Some(key_overhead + value_size)
+                            } else {
+                                Some(value_size)
                             }
-                            true
                         } else {
-                            false
+                            None
                         }
                     } else {
+                        let count = values.len();
                         self.data.remove(key);
-                        true
+                        Some(key_overhead + count.saturating_mul(value_size))
                     }
                 } else {
-                    false
+                    None
                 };
 
-                if removed {
+                if let Some(freed) = freed_bytes {
                     self.stats.deletes += 1;
-                    self.refresh_usage();
+                    self.stats.entries = self.data.len();
+                    self.stats.memory_usage = self.stats.memory_usage.saturating_sub(freed);
+                    true
+                } else {
+                    false
                 }
-                removed
             }
 
             /// Removes every entry.
             pub fn clear(&mut self) {
                 self.data.clear();
                 self.stats.entries = 0;
-                self.update_memory_usage();
+                self.stats.memory_usage = 0;
             }
 
             /// Returns the counters collected so far.
@@ -122,23 +144,6 @@ macro_rules! define_index {
             /// Returns whether the index holds no key.
             pub fn is_empty(&self) -> bool {
                 self.data.is_empty()
-            }
-
-            /// Refreshes the entry count and the memory estimate after a change.
-            fn refresh_usage(&mut self) {
-                self.stats.entries = self.data.len();
-                self.update_memory_usage();
-            }
-
-            fn update_memory_usage(&mut self) {
-                let key_size = std::mem::size_of::<K>();
-                let value_size = std::mem::size_of::<V>();
-                let vec_overhead = std::mem::size_of::<Vec<V>>();
-                self.stats.memory_usage = self
-                    .data
-                    .values()
-                    .map(|values| key_size + vec_overhead + (values.len() * value_size))
-                    .sum();
             }
         }
     };
@@ -221,6 +226,9 @@ where
     /// Returns every key in `start..=end` with its values, in key order.
     pub fn range(&mut self, start: &K, end: &K) -> Vec<(K, Vec<V>)> {
         self.stats.lookups += 1;
+        if start > end {
+            return Vec::new();
+        }
         self.data
             .range(start..=end)
             .map(|(k, v)| (k.clone(), v.clone()))

@@ -20,11 +20,12 @@ use tracing::warn;
 
 impl RemoteNode {
     pub(super) fn update_last_block_index(&mut self, last_block_index: u32, ctx: &ActorContext) {
-        if last_block_index > self.last_block_index {
-            self.last_block_index = last_block_index;
-            self.local_node
-                .update_peer_height(&self.endpoint, self.last_block_index);
+        if last_block_index <= self.last_block_index {
+            return;
         }
+        self.last_block_index = last_block_index;
+        self.local_node
+            .update_peer_height(&self.endpoint, self.last_block_index);
         if let Err(err) = self
             .system
             .task_manager()
@@ -73,6 +74,9 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_get_headers(&mut self, payload: GetBlockByIndexPayload) -> ActorResult {
+        if !self.allow_peer_query() {
+            return Ok(());
+        }
         let count = Self::normalize_request(payload.count, MAX_HEADERS_COUNT);
         let headers = self.system.headers_from_index(payload.index_start, count);
 
@@ -86,6 +90,9 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_headers(&mut self, payload: HeadersPayload, ctx: &ActorContext) {
+        if !self.consume_sent_command(MessageCommand::GetHeaders) {
+            return;
+        }
         // Forward the last delivered header index as a peer-height hint (C#
         // updates TaskManager from OnHeaders). The session keeps the maximum
         // of all reports, so this cannot lower a Version/Ping height.

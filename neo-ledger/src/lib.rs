@@ -29,6 +29,7 @@ pub use hydration::{
 // Re-export blockchain types
 pub use blockchain::admission::{
     BlockAdmissionPort, PersistenceAdmission, admit_block_for_persistence,
+    admit_contiguous_cached_block,
 };
 pub use blockchain::cache_policy::{
     BlockCachePolicy, MAX_BLOCK_CACHE_SIZE, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
@@ -54,7 +55,7 @@ pub use persistence::{
 // Re-export validation types
 pub use validation::{
     BlockLike, BlockValidationError, HEADER_VERIFY_GAS, LedgerWitnessHashResolver, MAX_HEADERS,
-    MAX_TIMESTAMP_DRIFT_MS, MIN_TIMESTAMP_MS, StandardWitnessVerification,
+    MAX_TIMESTAMP_DRIFT_MS, MIN_TIMESTAMP_MS, SnapshotValidationCache, StandardWitnessVerification,
     TransactionVerificationContext, VerifiableExt, attribute_network_fee,
     block_script_hashes_for_verifying, calculate_block_network_fee,
     header_script_hashes_for_verifying, header_witness_fee_params, oracle_fixed_script,

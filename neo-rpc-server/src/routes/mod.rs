@@ -164,7 +164,7 @@ fn with_filters(filters: RpcFilters) -> impl Filter<Extract = (RpcFilters,), Err
     warp::any().map(move || filters.clone())
 }
 
-fn success_response(id: Option<Value>, result: Value) -> Value {
+pub(crate) fn success_response(id: Option<Value>, result: Value) -> Value {
     let mut response = Map::new();
     response.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
     response.insert("result".to_string(), result);
@@ -172,7 +172,7 @@ fn success_response(id: Option<Value>, result: Value) -> Value {
     Value::Object(response)
 }
 
-pub(super) fn error_response(id: Option<Value>, error: RpcError) -> Value {
+pub(crate) fn error_response(id: Option<Value>, error: RpcError) -> Value {
     let mut response = Map::new();
     response.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
     response.insert("id".to_string(), id.unwrap_or(Value::Null));

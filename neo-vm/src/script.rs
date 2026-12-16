@@ -32,9 +32,10 @@
 //! }
 //! ```
 
+use crate::Instruction;
 use crate::error::VmError;
 use crate::error::VmResult;
-use crate::{Instruction, parse_script_instructions};
+use crate::vm::packed_script::{PackedInsn, build_packed_table};
 use crate::{instruction_jump_target, instruction_try_targets};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -43,21 +44,11 @@ use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-/// Instruction storage strategy.
+/// Cache mapping lazily parsed byte offsets to immutable instructions.
 ///
-/// - **Eager**: All instructions are pre-parsed at construction time and stored
-///   by byte offset. Lookups are an index into a shared table, with no lock
-///   and no hash.
-/// - **Lazy**: Instructions are parsed on first access and cached behind a
-///   `RwLock` (only used for relaxed-mode scripts that skip up-front parsing).
-#[derive(Debug, Clone)]
-enum InstructionCache {
-    /// Pre-parsed table shared by clones of the script. `None` means that
-    /// offset is not the start of an instruction.
-    Eager(Arc<Vec<Option<Arc<Instruction>>>>),
-    /// Lazily populated cache — `RwLock` for concurrent reads, rare writes.
-    Lazy(Arc<RwLock<HashMap<usize, Arc<Instruction>>>>),
-}
+/// The hot VM execution loop indexes the compact 8-byte `packed` table; slow
+/// opcodes and metadata queries resolve `Instruction` structs on demand here.
+type LazyInstructionMap = Arc<RwLock<HashMap<usize, Arc<Instruction>>>>;
 
 /// Represents a script in the Neo VM.
 ///
@@ -81,8 +72,13 @@ pub struct Script {
     /// distinct identity, but cloning one no longer copies the byte code.
     script: Arc<[u8]>,
 
-    /// Cached instructions — either a shared offset table or a lazy map.
-    instructions: InstructionCache,
+    /// Lazily cached parsed instructions (used for slow opcodes and disassembly).
+    instructions: LazyInstructionMap,
+
+    /// Compact 8-byte pre-decoded instruction table indexed by byte offset.
+    /// Eagerly populated for [`Script::new`] / [`Script::from_shared`] and lazily
+    /// populated on first fast-loop access for relaxed scripts.
+    packed: OnceLock<Option<Arc<[PackedInsn]>>>,
 
     /// Whether strict mode is enabled
     strict_mode: bool,
@@ -100,9 +96,14 @@ impl Clone for Script {
         if let Some(&hash) = self.script_hash.get() {
             let _ = script_hash.set(hash);
         }
+        let packed = OnceLock::new();
+        if let Some(table) = self.packed.get() {
+            let _ = packed.set(table.clone());
+        }
         Self {
             script: Arc::clone(&self.script),
             instructions: self.instructions.clone(),
+            packed,
             strict_mode: self.strict_mode,
             hash_code: self.hash_code,
             script_hash,
@@ -158,16 +159,16 @@ impl Script {
         self.strict_mode
     }
 
-    /// Returns the eagerly pre-parsed instruction table when available so the
-    /// VM dispatch loop can borrow decoded instructions without cloning `Arc`.
+    /// Returns the compact 8-byte packed instruction table when available.
+    ///
+    /// Scripts constructed via [`Script::new_relaxed`] or [`Script::new_from_bytes`]
+    /// build the non-strict table lazily on first access so standalone VM loops
+    /// execute inside the register-cached fast loop.
     #[inline(always)]
-    pub(crate) const fn eager_instruction_table(
-        &self,
-    ) -> Option<&Arc<Vec<Option<Arc<Instruction>>>>> {
-        match &self.instructions {
-            InstructionCache::Eager(table) => Some(table),
-            InstructionCache::Lazy(_) => None,
-        }
+    pub(crate) fn packed_instructions(&self) -> Option<&Arc<[PackedInsn]>> {
+        self.packed
+            .get_or_init(|| build_packed_table(&self.script, false).ok())
+            .as_ref()
     }
 
     /// Computes the hash code for the given script bytes.
@@ -192,29 +193,22 @@ impl Script {
 
     fn new_shared(script: Arc<[u8]>, strict_mode: bool) -> VmResult<Self> {
         let hash_code = Self::compute_hash(&script);
-        let mut s = Self {
+        let packed_table = if strict_mode {
+            Some(build_packed_table(&script, true).map_err(VmError::invalid_script_msg)?)
+        } else {
+            build_packed_table(&script, false).ok()
+        };
+        let packed = OnceLock::new();
+        let _ = packed.set(packed_table);
+
+        Ok(Self {
             script,
-            instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
+            instructions: Arc::new(RwLock::new(HashMap::new())),
+            packed,
             strict_mode,
             hash_code,
             script_hash: OnceLock::new(),
-        };
-
-        // Pre-parse an instruction table for the lock-free dispatch fast path.
-        // In strict mode invalid opcodes/operands fail script construction; in
-        // non-strict mode (C# `new Script(bytes, strictMode: false)`), trailing
-        // truncated bytes or unaligned jump targets fall back to lazy decoding.
-        if strict_mode {
-            s.strict_mode = false;
-            let table = s.parse_instruction_table()?;
-            s.instructions = InstructionCache::Eager(Arc::new(table));
-            s.strict_mode = true;
-            s.validate_strict()?;
-        } else if let Ok(table) = s.parse_instruction_table() {
-            s.instructions = InstructionCache::Eager(Arc::new(table));
-        }
-
-        Ok(s)
+        })
     }
 
     /// Creates a new script with default settings (non-strict mode).
@@ -230,7 +224,8 @@ impl Script {
         let hash_code = Self::compute_hash(&script);
         Self {
             script: script.into(),
-            instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
+            instructions: Arc::new(RwLock::new(HashMap::new())),
+            packed: OnceLock::new(),
             strict_mode: false,
             hash_code,
             script_hash: OnceLock::new(),
@@ -243,45 +238,27 @@ impl Script {
         let hash_code = Self::compute_hash(&script);
         Self {
             script: script.into(),
-            instructions: InstructionCache::Lazy(Arc::new(RwLock::new(HashMap::new()))),
+            instructions: Arc::new(RwLock::new(HashMap::new())),
+            packed: OnceLock::new(),
             strict_mode: false,
             hash_code,
             script_hash: OnceLock::new(),
         }
     }
 
-    /// Parses every instruction into a table indexed by its starting offset.
-    fn parse_instruction_table(&self) -> VmResult<Vec<Option<Arc<Instruction>>>> {
-        let mut table = vec![None; self.script.len()];
-
-        for instruction in
-            parse_script_instructions(&self.script).map_err(VmError::invalid_script_msg)?
-        {
-            let pointer = instruction.pointer();
-            if let Some(slot) = table.get_mut(pointer) {
-                *slot = Some(Arc::new(instruction));
-            }
-        }
-
-        Ok(table)
-    }
-
     /// Validates the script.
     pub fn validate(&self) -> VmResult<()> {
-        parse_script_instructions(&self.script)
+        crate::validate_script(&self.script, false)
             .map(|_| ())
             .map_err(VmError::invalid_script_msg)
     }
 
     /// Validates the script in strict mode.
     pub fn validate_strict(&self) -> VmResult<()> {
-        match &self.instructions {
-            InstructionCache::Eager(_) => {}
-            InstructionCache::Lazy(_) => {
-                return Err(VmError::invalid_operation_msg(
-                    "validate_strict requires an eagerly populated instruction cache",
-                ));
-            }
+        if self.packed.get().and_then(Option::as_ref).is_none() {
+            return Err(VmError::invalid_operation_msg(
+                "validate_strict requires a validated packed instruction table",
+            ));
         }
 
         crate::validate_script(&self.script, true)
@@ -302,39 +279,28 @@ impl Script {
             )));
         }
 
-        match &self.instructions {
-            // Index by byte offset. Arc::clone is an atomic increment.
-            InstructionCache::Eager(table) => match table.get(position).and_then(Option::as_ref) {
-                Some(instruction) => Ok(Arc::clone(instruction)),
-                None if !self.strict_mode => {
-                    Ok(Arc::new(Instruction::parse(&self.script, position)?))
-                }
-                None => Err(VmError::invalid_operation_msg(format!(
-                    "Position {position} is not an instruction boundary"
-                ))),
-            },
+        if self.strict_mode
+            && let Some(packed) = self.packed.get().and_then(Option::as_ref)
+            && !packed[position].is_valid()
+        {
+            return Err(VmError::invalid_operation_msg(format!(
+                "Position {position} is not an instruction boundary"
+            )));
+        }
 
-            // Relaxed-mode path: read lock for cache hit, write lock for miss.
-            InstructionCache::Lazy(cache) => {
-                // Try read lock first (common case after first access).
-                {
-                    let instructions = cache.read();
-                    if let Some(instruction) = instructions.get(&position) {
-                        return Ok(Arc::clone(instruction));
-                    }
-                }
-
-                // Cache miss - parse, wrap in Arc, and insert under write lock.
-                let instruction = Arc::new(Instruction::parse(&self.script, position)?);
-
-                {
-                    let mut instructions = cache.write();
-                    instructions.insert(position, Arc::clone(&instruction));
-                }
-
-                Ok(instruction)
+        {
+            let instructions = self.instructions.read();
+            if let Some(instruction) = instructions.get(&position) {
+                return Ok(Arc::clone(instruction));
             }
         }
+
+        let instruction = Arc::new(Instruction::parse(&self.script, position)?);
+        {
+            let mut instructions = self.instructions.write();
+            instructions.insert(position, Arc::clone(&instruction));
+        }
+        Ok(instruction)
     }
 
     /// Gets a byte at the specified position.

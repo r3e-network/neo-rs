@@ -27,8 +27,11 @@ impl OracleContract {
             ));
         }
 
-        let url = String::from_utf8(args[0].clone())
-            .map_err(|_| Error::invalid_operation("Invalid URL"))?;
+        if args[0].len() > self.config.max_url_length {
+            return Err(Error::invalid_operation("URL too long"));
+        }
+        let url_str =
+            std::str::from_utf8(&args[0]).map_err(|_| Error::invalid_operation("Invalid URL"))?;
         // C# parity: filter is stored as ByteString("") when caller passes empty string,
         // and as Null when caller passes StackItem.Null. Our Vec<u8> args layer can't
         // tell `Null` from `ByteString("\x00")` (both produce `[0x00]`), so we consult
@@ -37,34 +40,29 @@ impl OracleContract {
         let filter_was_null = engine
             .get_state::<neo_smart_contract::application_engine_contract::NativeArgNullMask>()
             .is_some_and(|m| (m.0 >> 1) & 1 == 1);
-        let filter = if filter_was_null {
+        let filter_str = if filter_was_null {
             None
         } else {
+            if args[1].len() > self.config.max_filter_length {
+                return Err(Error::invalid_operation("Filter too long"));
+            }
             Some(
-                String::from_utf8(args[1].clone())
+                std::str::from_utf8(&args[1])
                     .map_err(|_| Error::invalid_operation("Invalid filter"))?,
             )
         };
-        let callback = String::from_utf8(args[2].clone())
+        if args[2].len() > self.config.max_callback_length {
+            return Err(Error::invalid_operation(
+                "Callback name too long".to_string(),
+            ));
+        }
+        let callback_str = std::str::from_utf8(&args[2])
             .map_err(|_| Error::invalid_operation("Invalid callback"))?;
         let gas_for_response = BigInt::from_signed_bytes_le(&args[4])
             .to_i64()
             .ok_or_else(|| Error::invalid_operation("Invalid gas amount: out of i64 range"))?;
 
-        if url.len() > self.config.max_url_length {
-            return Err(Error::invalid_operation("URL too long"));
-        }
-        if let Some(ref f) = filter
-            && f.len() > self.config.max_filter_length
-        {
-            return Err(Error::invalid_operation("Filter too long"));
-        }
-        if callback.len() > self.config.max_callback_length {
-            return Err(Error::invalid_operation(
-                "Callback name too long".to_string(),
-            ));
-        }
-        if callback.starts_with('_') {
+        if callback_str.starts_with('_') {
             return Err(Error::invalid_operation(
                 "Callback cannot start with underscore".to_string(),
             ));
@@ -74,6 +72,9 @@ impl OracleContract {
         {
             return Err(Error::invalid_operation("Invalid gas amount"));
         }
+        let url = url_str.to_owned();
+        let filter = filter_str.map(str::to_owned);
+        let callback = callback_str.to_owned();
 
         // C# OracleContract.Request parity: charge Request price + gasForResponse and mint
         // immediately after basic parameter validation, before RequestId / IsContract /

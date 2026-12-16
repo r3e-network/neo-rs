@@ -1,6 +1,6 @@
 use super::helpers::{ECPOINT_COMPRESSED_SIZE, ECPOINT_UNCOMPRESSED_SIZE, read_group_bytes};
 use super::{WitnessCondition, WitnessConditionType, WitnessRule, WitnessRuleAction};
-use crate::serializable::helper::{deserialize_array_with, serialize_array};
+use crate::serializable::helper::deserialize_array_with;
 use crate::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt160;
 
@@ -10,45 +10,59 @@ impl Serializable for WitnessCondition {
     }
 
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_u8(self.condition_type().to_byte())?;
-        match self {
-            WitnessCondition::Boolean { value } => writer.write_bool(*value)?,
-            WitnessCondition::Not { condition } => {
-                <WitnessCondition as Serializable>::serialize(condition, writer)?;
-            }
-            WitnessCondition::And { conditions } | WitnessCondition::Or { conditions } => {
-                if conditions.is_empty() {
-                    return Err(IoError::invalid_data(
-                        "Composite witness condition requires at least one entry",
-                    ));
-                }
-                if conditions.len() > WitnessCondition::MAX_SUBITEMS {
-                    return Err(IoError::invalid_data(
-                        "Composite witness condition exceeds max subitems",
-                    ));
-                }
-                serialize_array(conditions, writer)?;
-            }
-            WitnessCondition::ScriptHash { hash } => Serializable::serialize(hash, writer)?,
-            WitnessCondition::Group { group } | WitnessCondition::CalledByGroup { group } => {
-                if group.len() != ECPOINT_COMPRESSED_SIZE {
-                    return Err(IoError::invalid_data(
-                        "Group condition requires a 33-byte compressed ECPoint",
-                    ));
-                }
-                writer.write_bytes(group)?;
-            }
-            WitnessCondition::CalledByEntry => {}
-            WitnessCondition::CalledByContract { hash } => {
-                Serializable::serialize(hash, writer)?;
-            }
-        }
-        Ok(())
+        serialize_with_depth(self, writer, WitnessCondition::MAX_NESTING_DEPTH)
     }
 
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         deserialize_with_depth(reader, WitnessCondition::MAX_NESTING_DEPTH)
     }
+}
+
+fn serialize_with_depth(
+    condition: &WitnessCondition,
+    writer: &mut BinaryWriter,
+    max_depth: usize,
+) -> IoResult<()> {
+    if max_depth == 0 {
+        return Err(IoError::invalid_data("Max nesting depth exceeded"));
+    }
+    writer.write_u8(condition.condition_type().to_byte())?;
+    match condition {
+        WitnessCondition::Boolean { value } => writer.write_bool(*value)?,
+        WitnessCondition::Not { condition } => {
+            serialize_with_depth(condition, writer, max_depth - 1)?;
+        }
+        WitnessCondition::And { conditions } | WitnessCondition::Or { conditions } => {
+            if conditions.is_empty() {
+                return Err(IoError::invalid_data(
+                    "Composite witness condition requires at least one entry",
+                ));
+            }
+            if conditions.len() > WitnessCondition::MAX_SUBITEMS {
+                return Err(IoError::invalid_data(
+                    "Composite witness condition exceeds max subitems",
+                ));
+            }
+            writer.write_var_int(conditions.len() as u64)?;
+            for item in conditions {
+                serialize_with_depth(item, writer, max_depth - 1)?;
+            }
+        }
+        WitnessCondition::ScriptHash { hash } => Serializable::serialize(hash, writer)?,
+        WitnessCondition::Group { group } | WitnessCondition::CalledByGroup { group } => {
+            if group.len() != ECPOINT_COMPRESSED_SIZE {
+                return Err(IoError::invalid_data(
+                    "Group condition requires a 33-byte compressed ECPoint",
+                ));
+            }
+            writer.write_bytes(group)?;
+        }
+        WitnessCondition::CalledByEntry => {}
+        WitnessCondition::CalledByContract { hash } => {
+            Serializable::serialize(hash, writer)?;
+        }
+    }
+    Ok(())
 }
 
 /// Helper to deserialize a list of conditions (used by And/Or).
@@ -66,13 +80,20 @@ fn deserialize_condition_list(
     Ok(conditions)
 }
 
-/// Helper to deserialize and validate group bytes.
+/// Helper to deserialize group bytes, preserving uncompressed SEC1 points so higher-level
+/// `Signer::deserialize` curve validation can check `(x, y)` before normalizing to 33 bytes.
 fn deserialize_group_bytes(reader: &mut MemoryReader) -> IoResult<Vec<u8>> {
     let bytes = read_group_bytes(reader)?;
-    if bytes.len() != ECPOINT_COMPRESSED_SIZE && bytes.len() != ECPOINT_UNCOMPRESSED_SIZE {
-        return Err(IoError::invalid_data("Invalid ECPoint length"));
+    match bytes.len() {
+        ECPOINT_COMPRESSED_SIZE => Ok(bytes),
+        ECPOINT_UNCOMPRESSED_SIZE => {
+            if bytes[0] != 0x04 {
+                return Err(IoError::invalid_data("Invalid uncompressed ECPoint prefix"));
+            }
+            Ok(bytes)
+        }
+        _ => Err(IoError::invalid_data("Invalid ECPoint length")),
     }
-    Ok(bytes)
 }
 
 /// Deserializes a witness condition, enforcing a maximum nesting depth.

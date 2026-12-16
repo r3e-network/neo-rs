@@ -153,18 +153,25 @@ impl BinarySerializer {
                         item_type,
                         element_count: count,
                     }));
-                    remaining += count;
+                    remaining = remaining
+                        .checked_add(count)
+                        .ok_or_else(|| "Too many items".to_string())?;
                 }
                 StackItemType::Map => {
                     let count = reader
                         .read_var_int(max_items as u64)
                         .map_err(Self::io_error_to_string)?
                         as usize;
+                    let child_count = count
+                        .checked_mul(2)
+                        .ok_or_else(|| "Too many items".to_string())?;
                     pending.push(PendingItem::Container(ContainerDescriptor {
                         item_type,
                         element_count: count,
                     }));
-                    remaining += count * 2;
+                    remaining = remaining
+                        .checked_add(child_count)
+                        .ok_or_else(|| "Too many items".to_string())?;
                 }
                 _ => return Err("Unsupported stack item type".to_string()),
             }
@@ -249,11 +256,16 @@ impl BinarySerializer {
     ) -> Result<StackValue, String> {
         let mut reader = MemoryReader::new(data);
         let mut pending: Vec<PendingStackValue> = Vec::new();
+        let mut open_remaining: Vec<usize> = vec![1];
         let mut remaining = 1usize;
 
         while remaining > 0 {
             remaining -= 1;
+            if let Some(top) = open_remaining.last_mut() {
+                *top = top.saturating_sub(1);
+            }
             let item_type = reader.read_byte().map_err(Self::io_error_to_string)?;
+            let mut pushed_children = 0usize;
             match item_type {
                 crate::NEOVM_STACK_ITEM_TYPE_ANY => {
                     pending.push(PendingStackValue::Value(StackValue::Null));
@@ -299,6 +311,7 @@ impl BinarySerializer {
                     remaining = remaining
                         .checked_add(count)
                         .ok_or_else(|| "Too many items".to_string())?;
+                    pushed_children = count;
                 }
                 crate::NEOVM_STACK_ITEM_TYPE_MAP => {
                     let count = reader
@@ -317,12 +330,24 @@ impl BinarySerializer {
                     remaining = remaining
                         .checked_add(child_count)
                         .ok_or_else(|| "Too many items".to_string())?;
+                    pushed_children = child_count;
                 }
                 _ => return Err("Unsupported stack item type".to_string()),
             }
 
             if pending.len() > max_items {
                 return Err("Too many items".to_string());
+            }
+
+            if pushed_children > 0 {
+                if open_remaining.len() > max_items {
+                    return Err("Too many items".to_string());
+                }
+                open_remaining.push(pushed_children);
+            } else {
+                while matches!(open_remaining.last(), Some(0)) {
+                    open_remaining.pop();
+                }
             }
         }
 
@@ -721,5 +746,29 @@ mod tests {
         .expect("deserialize");
         assert_eq!(bytes_read, 1 + 1000 + 1 + 1);
         assert_eq!(item.as_map().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deserialize_stack_value_accepts_depth_above_128_within_max_items() {
+        let depth = 200usize;
+        let mut payload = Vec::with_capacity(depth * 2 + 2);
+        for _ in 0..depth {
+            payload.push(StackItemType::Array.to_byte());
+            payload.push(1);
+        }
+        payload.push(StackItemType::Integer.to_byte());
+        payload.push(1);
+        payload.push(42);
+
+        let decoded = BinarySerializer::deserialize_stack_value_with_limits(&payload, 1024, 2048)
+            .expect("depth 200 within max_items=2048");
+        let mut cur = &decoded;
+        for _ in 0..depth {
+            let StackValue::Array(items) = cur else {
+                panic!("expected Array");
+            };
+            cur = &items[0];
+        }
+        assert!(matches!(cur, StackValue::BigInteger(b) if b == &[42]));
     }
 }

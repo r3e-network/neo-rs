@@ -564,3 +564,36 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
         "serial and parallel HF_Huyao intra-block VMState observations must match"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_wave_block_stm_respeculates_and_matches_serial_execution() {
+    let acc_a = account(0xA1);
+    let acc_b = account(0xB1);
+    let acc_c = account(0xC1);
+
+    for mode in [ExecutionMode::Canonical, ExecutionMode::Auto] {
+        let (serial, parallel) = compare_paths(mode, &[acc_a, acc_b, acc_c], |_| {
+            let mut txs = Vec::with_capacity(8);
+            // tx 0: A -> B; tx 1 reads/writes B -> C (conflicts with tx 0)
+            txs.push(transfer_transaction(1, acc_a, acc_b, 1_000_000));
+            txs.push(transfer_transaction(2, acc_b, acc_c, 1_000_000));
+            // txs 2..8 all read/write C -> distinct recipients, so tx 1's write to C
+            // invalidates all 6 downstream transactions and triggers parallel Wave 1/2.
+            for idx in 0..6u8 {
+                txs.push(transfer_transaction(
+                    u32::from(idx) + 3,
+                    acc_c,
+                    account(0xD0 + idx),
+                    100_000,
+                ));
+            }
+            txs
+        })
+        .await;
+
+        assert_eq!(serial.speculative_blocks, 0);
+        assert_eq!(parallel.speculative_blocks, 1);
+        assert!(parallel.conflicts >= 1);
+        assert!(parallel.reexecutions >= 1);
+    }
+}

@@ -191,7 +191,13 @@ pub(crate) async fn run_ngd_fast_sync(
     let zip_path = cache_dir.join(format!("{}.zip", package.md5.to_lowercase()));
     download_package(&package.path, &zip_path, &package.md5).await?;
 
-    let acc_path = extract_acc(&zip_path, &cache_dir)?;
+    let zip_path_for_extract = zip_path.clone();
+    let cache_dir_for_extract = cache_dir.clone();
+    let acc_path = tokio::task::spawn_blocking(move || {
+        extract_acc(&zip_path_for_extract, &cache_dir_for_extract)
+    })
+    .await
+    .context("fast sync: extract task failed")??;
     info!(
         target: "neo::fast_sync",
         acc = %acc_path.display(),
@@ -339,19 +345,41 @@ async fn download_attempt(
     } else {
         tokio::fs::File::create(dest).await?
     };
-    let total = response
-        .content_length()
-        .map(|len| if resuming { resume_from + len } else { len });
+    const MAX_ZIP_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    const DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    let total = match response.content_length() {
+        Some(len) if resuming => Some(
+            resume_from
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("fast sync content length overflow"))?,
+        ),
+        other => other,
+    };
+    if total.is_some_and(|bytes| bytes > MAX_ZIP_DOWNLOAD_BYTES) {
+        bail!("fast sync package download exceeds maximum byte cap");
+    }
     let mut downloaded = if resuming { resume_from } else { 0 };
+    if downloaded > MAX_ZIP_DOWNLOAD_BYTES {
+        bail!("fast sync resume offset exceeds maximum byte cap");
+    }
     let mut interval_bytes: u64 = 0;
     let mut last_log = std::time::Instant::now();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| anyhow::anyhow!("fast sync download stalled while reading chunk"))?
+    {
         let chunk = chunk?;
-        file.write_all(&chunk).await?;
         let len = chunk.len() as u64;
-        downloaded += len;
-        interval_bytes += len;
+        downloaded = downloaded
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("fast sync download size overflow"))?;
+        if downloaded > MAX_ZIP_DOWNLOAD_BYTES {
+            bail!("fast sync package exceeded maximum download cap");
+        }
+        file.write_all(&chunk).await?;
+        interval_bytes = interval_bytes.saturating_add(len);
         if last_log.elapsed() >= PROGRESS_INTERVAL {
             let elapsed_secs = last_log.elapsed().as_secs_f64().max(0.001);
             let rate = (interval_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;

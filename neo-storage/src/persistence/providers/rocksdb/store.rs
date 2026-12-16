@@ -185,10 +185,11 @@ impl RocksDbStore {
     fn invalidate_read_cache_raw<'a>(&self, raw_keys: impl IntoIterator<Item = &'a [u8]>) {
         let _gate = self.cache_gate.write();
         self.cache_generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(cache) = &self.read_cache {
-            for raw in raw_keys {
-                cache.remove(&StorageKey::from_bytes(raw));
-            }
+        if let Some(cache) = &self.read_cache
+            && !cache.is_empty()
+        {
+            let keys: Vec<StorageKey> = raw_keys.into_iter().map(StorageKey::from_bytes).collect();
+            cache.remove_batch(keys.iter());
         }
     }
 
@@ -357,14 +358,15 @@ impl RocksDbStore {
         Ok(())
     }
 
-    /// Commits borrowed tracked entries directly into RocksDB via a single `WriteBatch`,
-    /// bypassing intermediate `RocksDbSnapshot` / `FastHashMap` allocation.
-    fn commit_tracked_entries_impl(
+    /// Commits borrowed tracked entries and unsorted raw puts directly into
+    /// RocksDB via a single atomic `WriteBatch`, bypassing `RocksDbSnapshot`.
+    fn commit_tracked_and_raw_entries_impl(
         &self,
         entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        if entries.is_empty() {
+        if entries.is_empty() && raw_puts.is_empty() {
             return Ok(());
         }
 
@@ -381,15 +383,20 @@ impl RocksDbStore {
 
         let batch = {
             let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::WriteBatchBuild);
-            entries.sort_unstable_by(|(lhs, _), (rhs, _)| {
-                (lhs.id().to_le_bytes(), lhs.key()).cmp(&(rhs.id().to_le_bytes(), rhs.key()))
-            });
+            if entries.len() > 1 {
+                entries.sort_unstable_by(|(lhs, _), (rhs, _)| {
+                    (lhs.id().to_le_bytes(), lhs.key()).cmp(&(rhs.id().to_le_bytes(), rhs.key()))
+                });
+            }
             let mut batch = WriteBatch::default();
             for (key, value) in entries.iter() {
                 key.with_serialized_bytes(|raw| match value {
                     Some(val) => batch.put(raw, val),
                     None => batch.delete(raw),
                 });
+            }
+            for (key, value) in raw_puts {
+                batch.put(key, value);
             }
             batch
         };
@@ -412,8 +419,19 @@ impl RocksDbStore {
             let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
             let _gate = self.cache_gate.write();
             self.cache_generation.fetch_add(1, Ordering::AcqRel);
-            if let Some(cache) = &self.read_cache {
-                cache.remove_batch(entries.iter().map(|(key, _)| *key));
+            if let Some(cache) = &self.read_cache
+                && !cache.is_empty()
+            {
+                if !entries.is_empty() {
+                    cache.remove_batch(entries.iter().map(|(key, _)| *key));
+                }
+                if !raw_puts.is_empty() {
+                    let raw_keys: Vec<StorageKey> = raw_puts
+                        .iter()
+                        .map(|(raw_key, _)| StorageKey::from_bytes(raw_key))
+                        .collect();
+                    cache.remove_batch(raw_keys.iter());
+                }
             }
         }
 
@@ -516,7 +534,16 @@ impl Store for RocksDbStore {
         entries: &mut [(&StorageKey, Option<&[u8]>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
-        Some(self.commit_tracked_entries_impl(entries, profiler))
+        Some(self.commit_tracked_and_raw_entries_impl(entries, &[], profiler))
+    }
+
+    fn commit_tracked_and_raw_entries(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &[(Vec<u8>, Vec<u8>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<StorageResult<()>> {
+        Some(self.commit_tracked_and_raw_entries_impl(entries, raw_puts, profiler))
     }
 
     fn cache_stats(&self) -> Option<StoreCacheStats> {

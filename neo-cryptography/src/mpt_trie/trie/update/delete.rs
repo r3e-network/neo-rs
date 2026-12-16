@@ -16,7 +16,7 @@ where
         Self::try_delete_node_inner(cache, full_state, profile, node, path, 0)
     }
 
-    fn try_delete_node_inner(
+    pub(super) fn try_delete_node_inner(
         cache: &mut MptCache<S>,
         full_state: bool,
         profile: Option<&MptProfile>,
@@ -103,6 +103,14 @@ where
                 }
             }
             NodeType::BranchNode => {
+                let target_index = if path.is_empty() {
+                    BRANCH_VALUE_INDEX
+                } else {
+                    path[0] as usize
+                };
+                if node.child(target_index).is_none() {
+                    return Ok(false);
+                }
                 let old_hash = if !node.is_dirty() && !full_state {
                     Some(node.try_hash_profiled(profile)?)
                 } else {
@@ -114,9 +122,8 @@ where
                         .ok_or_else(|| MptError::invalid("branch node missing value child"))?;
                     Self::try_delete_node_inner(cache, full_state, profile, child, path, depth + 1)?
                 } else {
-                    let index = path[0] as usize;
                     let child = node
-                        .get_child_mut(index)
+                        .get_child_mut(target_index)
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
                     Self::try_delete_node_inner(
                         cache,
@@ -133,11 +140,14 @@ where
                 if let Some(old_hash) = old_hash {
                     cache.delete_node(old_hash)?;
                 }
+                if node.child(target_index).is_some_and(|c| c.is_empty()) {
+                    node.clear_child(target_index);
+                }
 
                 // Collect non-empty child indexes
                 let mut indexes = Vec::with_capacity(2);
-                for (i, child) in node.children().iter().enumerate() {
-                    if !child.is_empty() {
+                for (i, slot) in node.children().iter().enumerate() {
+                    if slot.as_ref().is_some_and(|c| !c.is_empty()) {
                         indexes.push(i as u8);
                         if indexes.len() > 1 {
                             break; // Early exit if more than one child
@@ -151,7 +161,11 @@ where
                 }
 
                 let last_index = indexes.first().copied().unwrap_or(BRANCH_VALUE_INDEX as u8);
-                let last_child_arc = Arc::clone(&node.children()[last_index as usize]);
+                let Some(last_child_arc) = node.children()[last_index as usize].as_ref().cloned()
+                else {
+                    *node = Node::new();
+                    return Ok(true);
+                };
 
                 if last_index as usize == BRANCH_VALUE_INDEX {
                     // Only value remains - extract it

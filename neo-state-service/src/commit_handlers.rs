@@ -37,8 +37,8 @@ use super::state_root::CURRENT_VERSION;
 use super::{PostPersistCommit, StateRoot, ValidatedRootPersisted};
 use crate::store::PREFIX_LOCAL_ROOT_INDEX;
 use neo_cryptography::mpt_trie::{
-    GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptStoreSnapshot, Trie,
-    node_key,
+    GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptScratch,
+    MptStoreSnapshot, Trie, node_key,
 };
 use neo_primitives::UInt256;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache};
@@ -122,6 +122,15 @@ pub(crate) const PREFIX_TRIE_NODE: u8 = 0xf1;
 /// persisted.
 pub(crate) fn state_root_record_key(index: u32) -> StorageKey {
     StorageKey::create_with_uint32(STATE_ROOT_STORAGE_ID, PREFIX_STATE_ROOT, index)
+}
+
+/// Builds the fixed-size 9-byte raw store key for a state-root record.
+pub(crate) fn state_root_record_raw_key(index: u32) -> [u8; 9] {
+    let mut key = [0u8; 9];
+    key[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    key[4] = PREFIX_STATE_ROOT;
+    key[5..9].copy_from_slice(&index.to_be_bytes());
+    key
 }
 
 /// Serializes a state-root record for storage.
@@ -256,6 +265,20 @@ fn read_length_prefixed(bytes: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
     Some(data)
 }
 
+#[derive(Default)]
+pub(super) struct TrieCommitState {
+    pub(super) current_root: Option<UInt256>,
+    pub(super) current_root_node: Option<neo_cryptography::mpt_trie::Node>,
+    pub(super) pending_state_root: Option<StateRoot>,
+    pub(super) pending_root_node: Option<neo_cryptography::mpt_trie::Node>,
+    pub(super) scratch: MptScratch,
+    pub(super) changes_scratch: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(super) highest_persisted_root_index: Option<u32>,
+    pub(super) root_horizon_initialized: bool,
+    pub(super) blocks_since_dehydration: usize,
+    pub(super) node_cache: Option<Arc<GlobalNodeCache>>,
+}
+
 /// Handles state service commit operations during block processing.
 ///
 /// This handler computes and persists state roots for each committed block,
@@ -276,31 +299,24 @@ pub struct StateServiceCommitHandlers {
     store_cache: Arc<StoreCache>,
     /// Whether state root tracking is enabled
     state_root_enabled: bool,
-    /// Pending state root computed during committing phase
-    pending_state_root: Arc<Mutex<Option<StateRoot>>>,
-    /// Fully resolved paths from the pending trie. This advances only together
-    /// with `pending_state_root`, after the block snapshot accepts its writes.
-    pending_root_node: Arc<Mutex<Option<neo_cryptography::mpt_trie::Node>>>,
+    /// Pending and committed MPT root metadata & structural-sharing baselines.
+    trie_state: Arc<Mutex<TrieCommitState>>,
     /// Contract storage changes staged by the committing phase. Consumed by
     /// the committed phase together with the pending state root and cleared
     /// by rollback, so an abandoned block never leaks its changeset.
     pending_changes: Arc<Mutex<Option<Arc<Vec<(Vec<u8>, Option<Vec<u8>>)>>>>>,
+    /// Lock-free gate tracking whether `pending_changes` may hold an entry.
+    has_pending_changes: Arc<AtomicBool>,
     /// Content-addressed MPT node store shared by every trie this handler builds
     node_store: Arc<TrieNodeStore>,
-    /// Bounded, store-scoped compact nodes reused across block boundaries.
-    /// Full-state tries never use cached reference counts to prune old roots.
-    node_cache: Arc<Mutex<Option<Arc<GlobalNodeCache>>>>,
     /// Shared across clones so an offline A/B switch has one consistent value.
     node_cache_enabled: Arc<AtomicBool>,
-    /// Root hash of the last successfully persisted state trie
-    current_root: Arc<Mutex<Option<UInt256>>>,
-    /// Structural-sharing root retained only after the corresponding block is
-    /// durable. Copy-on-write keeps this committed baseline immutable.
-    current_root_node: Arc<Mutex<Option<neo_cryptography::mpt_trie::Node>>>,
     /// Optional observer notified whenever a validated root is persisted
     event_sink: Option<Arc<dyn Fn(ValidatedRootPersisted) + Send + Sync>>,
     /// Optional diagnostic sink shared with clones of this handler.
     profile_sink: Arc<Mutex<Option<StateRootProfileSink>>>,
+    /// Lock-free gate tracking whether `profile_sink` is attached.
+    has_profile_sink: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StateServiceCommitHandlers {

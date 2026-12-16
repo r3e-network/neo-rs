@@ -34,7 +34,7 @@ use super::helpers::{
     charge_response_budget, diagnostic_invocation_opt_to_json, diagnostic_storage_changes_to_json,
     expect_string_param, final_rpc_vm_state_string, internal_error, invalid_params,
     notification_to_json_with_mode, parse_contract_parameters, parse_signers_and_witnesses,
-    snapshot_diagnostic_storage_changes, stack_item_to_json_with_mode,
+    snapshot_diagnostic_storage_changes_budgeted, stack_item_to_json_with_mode,
 };
 
 /// Runs a dynamically built contract call for simulation only.
@@ -123,6 +123,7 @@ fn execute_script(
     )
     .map_err(internal_error)?;
 
+    let max_stack_size = Some(server.settings().max_stack_size);
     let (
         engine_state,
         system_fee,
@@ -139,12 +140,17 @@ fn execute_script(
         });
         let notifications_snapshot = engine.notifications().to_vec();
         let stack_snapshot: Vec<StackItem> = engine.result_stack().iter().cloned().collect();
-        let diagnostics_snapshot = session.diagnostic().map(|diag| {
+        let diagnostics_snapshot = if let Some(diag) = session.diagnostic() {
             let invocation = diag.invocation_root();
-            let traces = diag.trace_root_json(Some(server.settings().max_stack_size));
-            let storage = snapshot_diagnostic_storage_changes(&engine);
-            (invocation, traces, storage)
-        });
+            let mut diag_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+            let traces = diag
+                .trace_root_json_budgeted(max_stack_size, &mut diag_budget)
+                .map_err(invalid_params)?;
+            let storage = snapshot_diagnostic_storage_changes_budgeted(&engine, &mut diag_budget)?;
+            Some((invocation, traces, storage))
+        } else {
+            None
+        };
         (
             engine_state,
             system_fee,
@@ -198,7 +204,6 @@ fn execute_script(
     };
     result.insert("notifications".to_string(), Value::Array(notifications));
 
-    let max_stack_size = Some(server.settings().max_stack_size);
     let stack_items = {
         let mut entries = Vec::new();
         for item in &stack_snapshot {
@@ -243,6 +248,7 @@ fn execute_script(
     // mode together.
 
     if server.session_enabled() && session.has_iterators() {
+        session.clear_diagnostic();
         server.purge_expired_sessions();
         let session_id = server.store_session(session).map_err(RpcException::from)?;
         result.insert("session".to_string(), Value::String(session_id.to_string()));

@@ -31,7 +31,7 @@ impl PolicyContract {
         let key = Self::hardfork_key(hardfork);
         snapshot
             .try_get(&key)
-            .and_then(|item| BigInt::from_signed_bytes_le(&item.value_bytes()).to_u32())
+            .and_then(|item| super::helpers::decode_signed_le_u32(&item.value_bytes()))
     }
 
     /// Reads every activation height recorded in Policy storage.
@@ -45,20 +45,32 @@ impl PolicyContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let prefix = Self::hardfork_prefix();
-        snapshot
-            .find(Some(&prefix), neo_storage::SeekDirection::Forward)
-            .filter_map(|(key, item)| {
-                let suffix = key.suffix();
-                if suffix.first().copied() != Some(Self::PREFIX_HARDFORK) {
-                    return None;
-                }
-                let name = std::str::from_utf8(&suffix[1..]).ok()?;
-                let hardfork = Hardfork::try_parse_exact(name)?;
-                let height = BigInt::from_signed_bytes_le(&item.value_bytes()).to_u32()?;
-                Some((hardfork, height))
-            })
-            .collect()
+        Self::policy_hardfork_heights_for(snapshot, &Hardfork::ALL)
+    }
+
+    /// Reads the activation heights recorded in Policy storage for `hardforks`.
+    ///
+    /// Mirrors [`Self::all_hardfork_heights`] while touching only the supplied
+    /// hardfork keys, so callers that resolve a subset through Policy storage
+    /// (for example, only policy-managed hardforks before `HF_Huyao` enables the
+    /// configuration snapshot) avoid reading unrelated keys.
+    pub fn policy_hardfork_heights_for<S>(
+        snapshot: &S,
+        hardforks: &[Hardfork],
+    ) -> Vec<(Hardfork, u32)>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let mut heights = Vec::with_capacity(hardforks.len());
+        for &hardfork in hardforks {
+            let key = Self::hardfork_key(hardfork);
+            if let Some(item) = snapshot.try_get(&key)
+                && let Some(height) = super::helpers::decode_signed_le_u32(&item.value_bytes())
+            {
+                heights.push((hardfork, height));
+            }
+        }
+        heights
     }
 
     /// Resolves the activation height of a hardfork from configuration and the

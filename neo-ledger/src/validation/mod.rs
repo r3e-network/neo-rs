@@ -26,7 +26,8 @@ pub use attribute::{
 };
 pub use block::{
     calculate_block_network_fee, verify_block, verify_block_integrity,
-    verify_block_proposal_policy, verify_block_with_cache, verify_execution_block_integrity,
+    verify_block_proposal_policy, verify_block_transactions, verify_block_with_cache,
+    verify_execution_block_integrity,
 };
 pub use header::{
     HEADER_VERIFY_GAS, header_witness_fee_params, validate_header_against_previous, verify_header,
@@ -46,8 +47,9 @@ pub use rules::{
     validate_wire_transaction_count_raw, validate_witness_scripts,
 };
 pub use transaction::{
-    transaction_sign_data, verify_transaction, verify_transaction_state_dependent,
-    verify_transaction_state_dependent_at_height, verify_transaction_state_dependent_preverified,
+    SnapshotValidationCache, transaction_sign_data, verify_transaction,
+    verify_transaction_state_dependent, verify_transaction_state_dependent_at_height,
+    verify_transaction_state_dependent_preverified,
     verify_transaction_state_dependent_preverified_refs, verify_transaction_state_dependent_refs,
     verify_transaction_state_independent,
 };

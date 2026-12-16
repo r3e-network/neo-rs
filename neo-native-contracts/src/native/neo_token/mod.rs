@@ -59,10 +59,17 @@ neo_storage::impl_default_via_new!(NeoToken);
 
 // Constants
 impl NeoToken {
-    const ID: i32 = -5;
+    /// Native contract identifier for NeoToken (-5).
+    pub const ID: i32 = -5;
     const SYMBOL: &'static str = "NEO";
     const DECIMALS: u8 = 0;
     const NAME: &'static str = "NeoToken";
+
+    /// Returns the well-known script hash of the NeoToken native contract.
+    #[inline]
+    pub fn contract_hash() -> UInt160 {
+        *NEO_HASH
+    }
     const TOTAL_SUPPLY: i64 = 100_000_000;
     const PREFIX_VOTERS_COUNT: u8 = 1;
     const PREFIX_COMMITTEE: u8 = 14;
@@ -76,7 +83,24 @@ impl NeoToken {
     const DATOSHI_FACTOR: i64 = 100_000_000;
     /// Default register price: 1000 GAS in datoshi.
     const DEFAULT_REGISTER_PRICE: i64 = 100_000_000_000;
+
+    /// Returns `true` if `block_index` triggers a committee refresh.
+    #[inline]
+    pub fn should_refresh_committee_at(block_index: u32, committee_count: usize) -> bool {
+        Self::should_refresh_committee(block_index, committee_count)
+    }
+
+    /// Computes the committee reward (`10%` of `gas_per_block`) when it fits in `i128`.
+    #[inline]
+    pub fn committee_reward_i128(gas_per_block: &BigInt) -> Option<i128> {
+        gas_per_block
+            .to_i128()?
+            .checked_mul(i128::from(Self::COMMITTEE_REWARD_RATIO))
+            .map(|scaled| scaled / 100i128)
+    }
 }
+
+pub use committee::CommitteeRefreshPlan;
 
 // Include implementation files
 mod bonus;

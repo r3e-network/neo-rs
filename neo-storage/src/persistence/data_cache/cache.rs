@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, trace, warn};
 
+mod bulk;
 mod commit;
 mod construct;
 mod find;
@@ -26,6 +27,8 @@ mod prefetch;
 #[cfg(test)]
 mod tests;
 mod traits;
+
+use bulk::StoreMultiGetRawFn;
 
 /// Delegate for storage entries
 pub type OnEntryDelegate =
@@ -81,6 +84,8 @@ pub struct PersistenceDataCache {
     store_get: Option<Arc<StoreGetFn>>,
     /// Optional batched store getter for coalesced cache misses
     store_multi_get: Option<Arc<StoreMultiGetFn>>,
+    /// Optional raw-byte batched getter bypassing `StorageKey`/`StorageItem` wrapping
+    store_multi_get_raw: Option<Arc<StoreMultiGetRawFn>>,
     /// Optional store finder for prefix searches
     store_find: Option<Arc<StoreFindFn>>,
     /// Optional bounded store scan used by speculative prefetch
@@ -117,8 +122,32 @@ pub struct PersistenceDataCache {
     access_observer: RwLock<Option<Arc<dyn StorageAccessObserver>>>,
     /// Lock-free gate checked before acquiring `access_observer`.
     has_access_observer: AtomicBool,
+    /// Lock-free gate tracking whether `state.dictionary` may contain any entries.
+    /// Set `true` before releasing the write lock on insert; cleared while holding
+    /// the write lock when `dictionary` is drained, cleared, or retained empty.
+    dictionary_non_empty: Arc<AtomicBool>,
+    /// Lock-free bitmask tracking which `STATE_ROOT_STORAGE_ID` prefix bytes are staged
+    /// in `state.bulk_raw_writes` (`0` means empty; bit `63` covers length <= 4 or byte >= 63).
+    bulk_raw_prefix_mask: Arc<AtomicU64>,
+    /// Lock-free bitmask tracking prefix bits in `bulk_raw_writes` that hold coalesced
+    /// singleton overwrite keys (such as `PREFIX_LOCAL_ROOT_INDEX`).
+    singleton_raw_prefix_mask: Arc<AtomicU64>,
     /// Lock-free bitmask of negative native contract IDs (-1..-32) with pending writes.
     pending_native_writes_mask: Arc<AtomicU32>,
+}
+
+impl Drop for PersistenceDataCache {
+    fn drop(&mut self) {
+        let mut next = self.commit_parent.take();
+        while let Some(arc_parent) = next {
+            match Arc::try_unwrap(arc_parent) {
+                Ok(mut parent) => {
+                    next = parent.commit_parent.take();
+                }
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for PersistenceDataCache {
@@ -193,6 +222,7 @@ impl Clone for PersistenceDataCache {
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             store_get: self.store_get.as_ref().map(Arc::clone),
             store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
+            store_multi_get_raw: self.store_multi_get_raw.as_ref().map(Arc::clone),
             store_find: self.store_find.as_ref().map(Arc::clone),
             store_seek: self.store_seek.as_ref().map(Arc::clone),
             read_cache: self.read_cache.clone(),
@@ -218,6 +248,9 @@ impl Clone for PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
+            dictionary_non_empty: Arc::clone(&self.dictionary_non_empty),
+            bulk_raw_prefix_mask: Arc::clone(&self.bulk_raw_prefix_mask),
+            singleton_raw_prefix_mask: Arc::clone(&self.singleton_raw_prefix_mask),
             pending_native_writes_mask: Arc::clone(&self.pending_native_writes_mask),
         }
     }
@@ -279,7 +312,7 @@ impl PersistenceDataCache {
 
     pub(super) fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
-        {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
             if let Some(trackable) = state.dictionary.get(key) {
                 return if matches!(trackable.state, TrackState::Deleted | TrackState::NotFound) {
@@ -288,6 +321,9 @@ impl PersistenceDataCache {
                     Some(trackable.item.clone())
                 };
             }
+        }
+        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+            return Some(item);
         }
         if let Some(store_get) = &self.store_get {
             store_get(key)
@@ -322,7 +358,7 @@ impl PersistenceDataCache {
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
 
-        {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
             for (idx, key) in keys.iter().enumerate() {
                 if let Some(trackable) = state.dictionary.get(key) {
@@ -334,8 +370,30 @@ impl PersistenceDataCache {
                     miss_keys.push(key.clone());
                 }
             }
+        } else {
+            miss_indices.extend(0..keys.len());
+            miss_keys.extend(keys.iter().cloned());
         }
 
+        if self.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0 {
+            for (idx, key) in miss_indices.iter().copied().zip(miss_keys.iter()) {
+                if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+                    results[idx] = Some(item);
+                }
+            }
+            if results.iter().any(Option::is_some) {
+                let mut remaining_indices = Vec::with_capacity(miss_indices.len());
+                let mut remaining_keys = Vec::with_capacity(miss_keys.len());
+                for (idx, key) in miss_indices.into_iter().zip(miss_keys) {
+                    if results[idx].is_none() {
+                        remaining_indices.push(idx);
+                        remaining_keys.push(key);
+                    }
+                }
+                miss_indices = remaining_indices;
+                miss_keys = remaining_keys;
+            }
+        }
         if !miss_keys.is_empty() {
             if let Some(store_multi_get) = &self.store_multi_get {
                 for (idx, item) in miss_indices.into_iter().zip(store_multi_get(&miss_keys)) {
@@ -393,7 +451,7 @@ impl PersistenceDataCache {
     #[inline]
     pub fn get_value_len_unobserved(&self, key: &StorageKey) -> Option<usize> {
         self.refresh_if_store_changed();
-        {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
             if let Some(trackable) = state.dictionary.get(key) {
                 if trackable.state != TrackState::Deleted && trackable.state != TrackState::NotFound
@@ -432,7 +490,7 @@ impl PersistenceDataCache {
         };
 
         // First check write cache
-        {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
             if let Some(trackable) = state.dictionary.get(key) {
                 if trackable.state != TrackState::Deleted && trackable.state != TrackState::NotFound
@@ -457,6 +515,10 @@ impl PersistenceDataCache {
                 );
                 return (None, true);
             }
+        }
+
+        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+            return (Some(item), false);
         }
 
         // Check the sharded hot-key cache. It only ever retains values read
@@ -564,7 +626,8 @@ impl PersistenceDataCache {
         if self.has_on_read.load(Ordering::Acquire)
             && let Some(hooks) = self.on_read.get()
         {
-            for handler in hooks.read().iter() {
+            let cloned: Vec<OnEntryDelegate> = hooks.read().clone();
+            for handler in &cloned {
                 handler(self, key, item);
             }
         }
@@ -576,7 +639,9 @@ impl PersistenceDataCache {
     /// `Storage.Find` + `Storage.Put` sequences share the live `Trackable.Item` cell.
     pub fn ensure_read_tracked(&self, key: &StorageKey, item: &StorageItem) {
         self.refresh_if_store_changed();
-        if self.state.read().dictionary.contains_key(key) {
+        if self.dictionary_non_empty.load(Ordering::Acquire)
+            && self.state.read().dictionary.contains_key(key)
+        {
             return;
         }
         self.insert_read_track_if_missing(key, item);
@@ -589,6 +654,7 @@ impl PersistenceDataCache {
             state
                 .dictionary
                 .insert(key.clone(), Trackable::new(item.clone(), TrackState::None));
+            self.dictionary_non_empty.store(true, Ordering::Release);
         }
     }
 
@@ -603,7 +669,7 @@ impl PersistenceDataCache {
     #[inline]
     pub fn get_ref(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
-        {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
             if let Some(trackable) = state.dictionary.get(key)
                 && trackable.state != TrackState::Deleted
@@ -706,34 +772,9 @@ impl PersistenceDataCache {
         }
     }
 
-    /// Returns the number of pending changes.
-    pub fn pending_change_count(&self) -> usize {
-        self.state
-            .read()
-            .dictionary
-            .values()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TrackState::Added | TrackState::Changed | TrackState::Deleted
-                )
-            })
-            .count()
-    }
-
-    /// Returns true if there are any pending changes.
-    pub fn has_pending_changes(&self) -> bool {
-        self.state.read().dictionary.values().any(|t| {
-            matches!(
-                t.state,
-                TrackState::Added | TrackState::Changed | TrackState::Deleted
-            )
-        })
-    }
-
     /// Extracts all tracked changes as raw key-value pairs.
     pub fn extract_raw_changes(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        self.extract_raw_changes_filtered(&[])
+        self.extract_raw_changes_excluding_contracts(&[])
     }
 
     /// Extracts all tracked changes except entries owned by `excluded_contract_id`.
@@ -741,7 +782,7 @@ impl PersistenceDataCache {
         &self,
         excluded_contract_id: i32,
     ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        self.extract_raw_changes_filtered(&[excluded_contract_id])
+        self.extract_raw_changes_excluding_contracts(&[excluded_contract_id])
     }
 
     /// Extracts all tracked changes except entries owned by any contract id in `excluded_contract_ids`.
@@ -749,29 +790,103 @@ impl PersistenceDataCache {
         &self,
         excluded_contract_ids: &[i32],
     ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        self.extract_raw_changes_filtered(excluded_contract_ids)
+        let mut out = Vec::new();
+        self.extract_raw_changes_filtered_into(excluded_contract_ids, &mut out);
+        out
     }
 
-    fn extract_raw_changes_filtered(
+    /// Extracts all tracked changes except entries owned by any contract id in
+    /// `excluded_contract_ids` into a caller-supplied reusable buffer.
+    pub fn extract_raw_changes_excluding_contracts_into(
         &self,
         excluded_contract_ids: &[i32],
-    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        out: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) {
+        self.extract_raw_changes_filtered_into(excluded_contract_ids, out);
+    }
+
+    /// Returns whether `key` currently exists in this cache's in-memory overlay
+    /// (write dictionary or staged raw state-root writes) without querying the
+    /// backing store.
+    #[inline]
+    #[must_use]
+    pub fn contains_cached(&self, key: &StorageKey) -> bool {
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
+            let state = self.state.read();
+            if let Some(trackable) = state.dictionary.get(key) {
+                return trackable.state != TrackState::Deleted
+                    && trackable.state != TrackState::NotFound;
+            }
+        }
+        self.try_get_bulk_raw_state_root_entry(key).is_some()
+    }
+
+    /// Returns whether a `STATE_ROOT_STORAGE_ID` (`i32::MIN`) entry encoded as
+    /// `raw_key = [i32::MIN.to_le_bytes(), prefix, ...]` exists in this cache's
+    /// in-memory overlay, avoiding `StorageKey` allocation on negative probes.
+    #[inline]
+    #[must_use]
+    pub fn contains_state_root_key_cached(&self, prefix: u8, raw_key: &[u8]) -> bool {
+        let prefix_bit = 1u64 << (prefix & 63);
+        let bulk_maybe = (self.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
+        if self.dictionary_non_empty.load(Ordering::Acquire) {
+            let state = self.state.read();
+            if (state.state_root_dict_prefix_mask & prefix_bit) != 0
+                && raw_key.len() > 4
+                && let Some(trackable) = state
+                    .dictionary
+                    .get(&StorageKey::new(i32::MIN, raw_key[4..].to_vec()))
+            {
+                return trackable.state != TrackState::Deleted
+                    && trackable.state != TrackState::NotFound;
+            }
+        }
+        if bulk_maybe {
+            let state = self.state.read();
+            return state
+                .bulk_raw_writes
+                .iter()
+                .rev()
+                .any(|(candidate, _)| candidate.as_slice() == raw_key);
+        }
+        false
+    }
+
+    fn extract_raw_changes_filtered_into(
+        &self,
+        excluded_contract_ids: &[i32],
+        changes: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) {
+        changes.clear();
+        if !self.dictionary_non_empty.load(Ordering::Acquire) {
+            return;
+        }
         let state = self.state.read();
-        state
-            .dictionary
-            .iter()
-            .filter_map(|(key, trackable)| {
-                if excluded_contract_ids.contains(&key.id) {
-                    return None;
-                }
-                match trackable.state {
-                    TrackState::Added | TrackState::Changed => {
-                        Some((key.to_array(), Some(trackable.item.to_value())))
+        let dictionary_len = state.dictionary.len();
+        // Allocate only when the first included change is observed so caches
+        // containing solely excluded contracts do not allocate at all.
+        let mut reserved = changes.capacity() > 0;
+        for (key, trackable) in &state.dictionary {
+            if excluded_contract_ids.contains(&key.id) {
+                continue;
+            }
+            match trackable.state {
+                TrackState::Added | TrackState::Changed => {
+                    if !reserved {
+                        changes.reserve(dictionary_len);
+                        reserved = true;
                     }
-                    TrackState::Deleted => Some((key.to_array(), None)),
-                    TrackState::None | TrackState::NotFound => None,
+                    changes.push((key.to_array(), Some(trackable.item.to_value())));
                 }
-            })
-            .collect()
+                TrackState::Deleted => {
+                    if !reserved {
+                        changes.reserve(dictionary_len);
+                        reserved = true;
+                    }
+                    changes.push((key.to_array(), None));
+                }
+                TrackState::None | TrackState::NotFound => {}
+            }
+        }
     }
 }

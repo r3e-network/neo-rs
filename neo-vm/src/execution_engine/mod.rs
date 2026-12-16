@@ -65,7 +65,7 @@ use crate::error::VmError;
 use crate::error::VmResult;
 use crate::evaluation_stack::EvaluationStack;
 use crate::execution_context::ExecutionContext;
-use crate::interop_service::{InteropHost, InteropService};
+use crate::interop_service::{FastGasPlan, InteropHost, InteropService};
 use crate::jump_table::JumpTable;
 use crate::memory::{StackAllocator, StackAllocatorLimits, StackAllocatorStats};
 use crate::reference_counter::ReferenceCounter;
@@ -140,20 +140,22 @@ impl HostPtr {
         self.0
     }
 
-    /// Calls [`InteropHost::on_context_loaded`] on the wrapped host.
-    ///
-    /// # Safety (internal)
-    ///
-    /// Safe to call as long as the `HostPtr` invariants documented on the type are upheld.
+    /// Calls [`InteropHost::on_current_context_loaded`] on the wrapped host.
     #[inline]
-    pub(crate) fn on_context_loaded(
-        &self,
-        engine: &mut ExecutionEngine,
-        context: &ExecutionContext,
-    ) -> VmResult<()> {
-        // SAFETY: Invariant maintained by constructor contract — the pointer is valid
-        // and exclusively accessible for the duration of this call.
-        unsafe { (*self.0).on_context_loaded(engine, context) }
+    pub(crate) fn on_current_context_loaded(&self, engine: &mut ExecutionEngine) -> VmResult<()> {
+        unsafe { (*self.0).on_current_context_loaded(engine) }
+    }
+
+    /// Calls [`InteropHost::prepare_fast_gas`] on the wrapped host.
+    #[inline]
+    pub(crate) fn prepare_fast_gas(&self, engine: &ExecutionEngine) -> Option<FastGasPlan> {
+        unsafe { (*self.0).prepare_fast_gas(engine) }
+    }
+
+    /// Calls [`InteropHost::commit_fast_gas`] on the wrapped host.
+    #[inline]
+    pub(crate) fn commit_fast_gas(&self, spent_femto: u64) {
+        unsafe { (*self.0).commit_fast_gas(spent_femto) }
     }
 
     /// Calls [`InteropHost::on_context_unloaded`] on the wrapped host.
@@ -201,6 +203,16 @@ impl HostPtr {
     #[inline]
     pub(crate) fn invoke_syscall(&self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
         unsafe { (*self.0).invoke_syscall(engine, hash) }
+    }
+
+    /// Calls [`InteropHost::try_invoke_fast_syscall`] on the wrapped host.
+    #[inline]
+    pub(crate) fn try_invoke_fast_syscall(
+        &self,
+        engine: &mut ExecutionEngine,
+        hash: u32,
+    ) -> Option<VmResult<()>> {
+        unsafe { (*self.0).try_invoke_fast_syscall(engine, hash) }
     }
 
     /// Calls [`InteropHost::on_callt`] on the wrapped host.
@@ -307,9 +319,12 @@ mod core;
 mod drop;
 mod exception;
 mod execution;
+pub(crate) mod fast_loop;
 mod interop;
 mod stack;
 
+#[cfg(test)]
+mod deep_nesting_tests;
 #[cfg(test)]
 mod stack_reuse_tests;
 #[cfg(test)]

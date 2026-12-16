@@ -21,15 +21,32 @@ pub fn transaction_to_stack_value(transaction: &Transaction) -> CoreResult<Stack
     ]))
 }
 
-/// Converts the transaction projection to a VM stack item.
+/// Converts the transaction projection to a VM stack item directly without StackValue intermediate.
 pub fn transaction_to_stack_item(transaction: &Transaction) -> Result<StackItem, VmError> {
-    let sv = transaction_to_stack_value(transaction)
-        .map_err(|e| VmError::invalid_operation_msg(e.to_string()))?;
-    StackItem::try_from(sv).map_err(|error| {
-        VmError::invalid_operation_msg(format!(
-            "Failed to convert transaction StackValue to StackItem: {error}"
-        ))
-    })
+    let sender = transaction
+        .sender()
+        .ok_or_else(|| {
+            VmError::invalid_operation_msg(
+                CoreError::invalid_argument("Sender is not specified in the transaction")
+                    .to_string(),
+            )
+        })?
+        .to_bytes();
+    let hash = transaction
+        .try_hash()
+        .map_err(|e| VmError::invalid_operation_msg(CoreError::from(e).to_string()))?
+        .to_bytes();
+
+    Ok(StackItem::from_array(vec![
+        StackItem::from_byte_string(hash),
+        StackItem::from_i64(i64::from(transaction.version())),
+        StackItem::from_i64(i64::from(transaction.nonce())),
+        StackItem::from_byte_string(sender),
+        StackItem::from_i64(transaction.system_fee()),
+        StackItem::from_i64(transaction.network_fee()),
+        StackItem::from_i64(i64::from(transaction.valid_until_block())),
+        StackItem::from_byte_string(transaction.script().to_vec()),
+    ]))
 }
 
 /// An owned transaction adapter for VM interoperability.

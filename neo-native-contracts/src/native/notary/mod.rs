@@ -621,8 +621,8 @@ impl Notary {
             let Some(deposit) = deposit else {
                 return Ok(vec![0]);
             };
-            let total_fee = tx.system_fee() + tx.network_fee();
-            if deposit.amount < BigInt::from(total_fee) {
+            let total_fee = BigInt::from(tx.system_fee()) + BigInt::from(tx.network_fee());
+            if deposit.amount < total_fee {
                 return Ok(vec![0]);
             }
         } else {

@@ -5,16 +5,18 @@ use super::transaction_witness::{
     verify_transaction_witness,
 };
 use neo_codec::Serializable;
-use neo_native_contracts::{LedgerContract, PolicyContract};
-use neo_primitives::VerifyResult;
+use neo_native_contracts::{LedgerContract, PolicyContract, TransactionPresence};
+use neo_primitives::{UInt160, VerifyResult};
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 use neo_protocol::payloads::{Transaction, TransactionAttributeType};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_protocol::signing_data;
+use neo_protocol::signing_data::{self, SIGN_DATA_LENGTH};
 use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_smart_contract::helper::Helper;
 use neo_storage::persistence::PersistenceDataCache;
+use num_bigint::BigInt;
+use std::collections::HashMap;
 
 /// Computes the canonical network-prefixed signing payload for `transaction`.
 pub fn transaction_sign_data(transaction: &Transaction, network: u32) -> CoreResult<Vec<u8>> {
@@ -22,15 +24,179 @@ pub fn transaction_sign_data(transaction: &Transaction, network: u32) -> CoreRes
         .map_err(|error| CoreError::invalid_operation(error.to_string()))
 }
 
-/// Computes the transaction sign data, warning and reporting `None` on
-/// failure — the shared failure surface of both verification paths.
-fn transaction_sign_data_or_invalid(transaction: &Transaction, network: u32) -> Option<Vec<u8>> {
-    match transaction_sign_data(transaction, network) {
+/// Computes the fixed-size transaction sign data on the stack, warning and returning
+/// `None` on failure — the shared failure surface of all verification paths.
+fn transaction_sign_data_array_or_invalid(
+    transaction: &Transaction,
+    network: u32,
+) -> Option<[u8; SIGN_DATA_LENGTH]> {
+    match signing_data::get_sign_data(transaction, network) {
         Ok(data) => Some(data),
         Err(error) => {
             tracing::warn!("Failed to get transaction sign data: {error:?}");
             None
         }
+    }
+}
+
+/// Immutable-snapshot validation cache for batch transaction verification.
+///
+/// Precomputes block height, policy parameters, fee constants, and caches
+/// repeated account-blocked / balance lookups across a batch validated against
+/// a single `&PersistenceDataCache` (such as mempool reverification after a
+/// persisted block).
+#[derive(Debug)]
+pub struct SnapshotValidationCache {
+    height: u32,
+    ledger_current_index: u32,
+    max_valid_until_block_increment: u32,
+    max_traceable_blocks: u32,
+    fee_per_byte: i64,
+    exec_fee_factor: i64,
+    signature_contract_cost: i64,
+    echidna_enabled: bool,
+    blocked_accounts: HashMap<UInt160, bool>,
+    payer_balances: HashMap<(UInt160, Option<UInt160>), BigInt>,
+}
+
+impl SnapshotValidationCache {
+    /// Creates a validation cache bound to `snapshot` at the snapshot's current ledger index.
+    pub fn new(snapshot: &PersistenceDataCache, settings: &ProtocolSettings) -> Self {
+        let current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        Self::for_height_with_ledger_index(snapshot, settings, current_index, current_index)
+    }
+
+    /// Returns the `(ledger_current_index, max_traceable_blocks)` pair used by
+    /// transaction-presence checks so callers can prefetch those checks.
+    pub(crate) fn presence_params(&self) -> (u32, u32) {
+        (self.ledger_current_index, self.max_traceable_blocks)
+    }
+
+    /// Creates a validation cache bound to `snapshot` evaluated at `height`.
+    pub fn for_height(
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        height: u32,
+    ) -> Self {
+        let ledger_current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        Self::for_height_with_ledger_index(snapshot, settings, height, ledger_current_index)
+    }
+
+    fn for_height_with_ledger_index(
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        height: u32,
+        ledger_current_index: u32,
+    ) -> Self {
+        let policy = PolicyContract::new();
+        let max_valid_until_block_increment = policy
+            .get_max_valid_until_block_increment_snapshot(snapshot, settings)
+            .unwrap_or(settings.max_valid_until_block_increment);
+        let max_traceable_blocks = PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
+            .unwrap_or(settings.max_traceable_blocks);
+        let fee_per_byte = policy
+            .get_fee_per_byte_snapshot(snapshot)
+            .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64);
+        let exec_fee_factor = policy
+            .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
+            .unwrap_or(
+                (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
+                    * neo_smart_contract::application_engine::FEE_FACTOR as u32)
+                    as i64,
+            );
+        let signature_contract_cost =
+            Helper::signature_contract_cost(settings, height.saturating_add(1), exec_fee_factor);
+        let echidna_enabled = settings.is_hardfork_enabled(Hardfork::HfEchidna, height);
+
+        Self {
+            height,
+            ledger_current_index,
+            max_valid_until_block_increment,
+            max_traceable_blocks,
+            fee_per_byte,
+            exec_fee_factor,
+            signature_contract_cost,
+            echidna_enabled,
+            blocked_accounts: HashMap::new(),
+            payer_balances: HashMap::new(),
+        }
+    }
+
+    /// Runs state-dependent verification using cached snapshot parameters for a
+    /// transaction whose standard witnesses were already checked.
+    pub fn verify_state_dependent_preverified_refs(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        context: Option<&TransactionVerificationContext>,
+        conflicts_list: &[&Transaction],
+    ) -> VerifyResult {
+        verify_transaction_state_dependent_core(
+            transaction,
+            settings,
+            snapshot,
+            self.height,
+            Some(self.ledger_current_index),
+            context,
+            conflicts_list.iter().copied(),
+            false,
+            None,
+            None,
+            Some(self),
+        )
+    }
+
+    /// Runs state-dependent verification using cached snapshot parameters and
+    /// pre-classified standard witness outcomes from state-independent verification.
+    /// `prefetched_presence` optionally supplies a presence result computed off the
+    /// critical path; it is consumed only at the exact point the inline query would run.
+    pub(crate) fn verify_state_dependent_with_classified(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        context: Option<&TransactionVerificationContext>,
+        classified: &[StandardWitnessVerification],
+        prefetched_presence: Option<TransactionPresence>,
+    ) -> VerifyResult {
+        verify_transaction_state_dependent_core(
+            transaction,
+            settings,
+            snapshot,
+            self.height,
+            Some(self.ledger_current_index),
+            context,
+            std::iter::empty::<&Transaction>(),
+            false,
+            Some(classified),
+            prefetched_presence,
+            Some(self),
+        )
+    }
+
+    /// Runs full state-dependent verification using cached snapshot parameters.
+    pub fn verify_state_dependent_refs(
+        &mut self,
+        transaction: &Transaction,
+        settings: &ProtocolSettings,
+        snapshot: &PersistenceDataCache,
+        context: Option<&TransactionVerificationContext>,
+        conflicts_list: &[&Transaction],
+    ) -> VerifyResult {
+        verify_transaction_state_dependent_core(
+            transaction,
+            settings,
+            snapshot,
+            self.height,
+            Some(self.ledger_current_index),
+            context,
+            conflicts_list.iter().copied(),
+            true,
+            None,
+            None,
+            Some(self),
+        )
     }
 }
 
@@ -42,16 +208,23 @@ pub fn verify_transaction(
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[Transaction],
 ) -> VerifyResult {
-    let result = verify_transaction_state_independent(transaction, settings);
-    if result != VerifyResult::Succeed {
-        return result;
-    }
-    verify_transaction_state_dependent_preverified(
+    let classified = match verify_transaction_state_independent_classified(transaction, settings) {
+        Ok(classified) => classified,
+        Err(result) => return result,
+    };
+    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    verify_transaction_state_dependent_core(
         transaction,
         settings,
         snapshot,
+        height,
+        Some(height),
         context,
-        conflicts_list,
+        conflicts_list.iter(),
+        false,
+        Some(&classified),
+        None,
+        None,
     )
 }
 
@@ -85,14 +258,18 @@ pub fn verify_transaction_state_dependent_preverified(
     conflicts_list: &[Transaction],
 ) -> VerifyResult {
     let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
-    verify_transaction_state_dependent_inner(
+    verify_transaction_state_dependent_core(
         transaction,
         settings,
         snapshot,
         height,
+        Some(height),
         context,
         conflicts_list.iter(),
         false,
+        None,
+        None,
+        None,
     )
 }
 
@@ -170,53 +347,128 @@ fn verify_transaction_state_dependent_inner<'a, I>(
 where
     I: IntoIterator<Item = &'a Transaction>,
 {
+    verify_transaction_state_dependent_core(
+        transaction,
+        settings,
+        snapshot,
+        height,
+        None,
+        context,
+        conflicts_list,
+        verify_standard_signatures,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_transaction_state_dependent_core<'a, I>(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    height: u32,
+    known_ledger_current_index: Option<u32>,
+    context: Option<&TransactionVerificationContext>,
+    conflicts_list: I,
+    verify_standard_signatures: bool,
+    preclassified_witnesses: Option<&[StandardWitnessVerification]>,
+    prefetched_presence: Option<TransactionPresence>,
+    mut batch_cache: Option<&mut SnapshotValidationCache>,
+) -> VerifyResult
+where
+    I: IntoIterator<Item = &'a Transaction>,
+{
     let policy = PolicyContract::new();
-    let max_increment = policy
-        .get_max_valid_until_block_increment_snapshot(snapshot, settings)
-        .unwrap_or(settings.max_valid_until_block_increment);
+    let max_increment = match batch_cache.as_ref() {
+        Some(cache) => cache.max_valid_until_block_increment,
+        None => policy
+            .get_max_valid_until_block_increment_snapshot(snapshot, settings)
+            .unwrap_or(settings.max_valid_until_block_increment),
+    };
     if transaction.valid_until_block() <= height {
         return VerifyResult::Expired;
     }
     if transaction.valid_until_block() > height.saturating_add(max_increment) {
         return VerifyResult::NotYetValid;
     }
-    let hashes = transaction.signer_accounts();
-    if hashes.len() != transaction.witnesses().len() {
+    let signers = transaction.signers();
+    if signers.len() != transaction.witnesses().len() {
         return VerifyResult::Invalid;
     }
     let ledger_contract = LedgerContract::new();
-    let Ok(tx_hash) = transaction.try_hash() else {
-        return VerifyResult::Invalid;
+    let (ledger_current_index, max_traceable_blocks) = match batch_cache.as_ref() {
+        Some(cache) => (cache.ledger_current_index, cache.max_traceable_blocks),
+        None => (
+            known_ledger_current_index
+                .unwrap_or_else(|| ledger_contract.current_index(snapshot).unwrap_or(0)),
+            PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
+                .unwrap_or(settings.max_traceable_blocks),
+        ),
     };
-    if ledger_contract
-        .contains_transaction(snapshot, &tx_hash)
-        .unwrap_or(false)
-    {
-        return VerifyResult::AlreadyExists;
+    let presence = match prefetched_presence {
+        Some(presence) => presence,
+        None => {
+            let Ok(tx_hash) = transaction.try_hash() else {
+                return VerifyResult::Invalid;
+            };
+            ledger_contract
+                .check_transaction_presence_for_signers(
+                    snapshot,
+                    &tx_hash,
+                    signers.iter().map(|signer| &signer.account),
+                    ledger_current_index,
+                    max_traceable_blocks,
+                )
+                .unwrap_or(TransactionPresence::Absent)
+        }
+    };
+    match presence {
+        TransactionPresence::Absent => {}
+        TransactionPresence::Exists => return VerifyResult::AlreadyExists,
+        TransactionPresence::Conflicts => return VerifyResult::HasConflicts,
     }
-    let max_traceable_blocks = PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
-        .unwrap_or(settings.max_traceable_blocks);
-    if ledger_contract
-        .contains_conflict_hash(snapshot, &tx_hash, &hashes, max_traceable_blocks)
-        .unwrap_or(false)
-    {
-        return VerifyResult::HasConflicts;
-    }
-    for hash in &hashes {
-        if policy.is_blocked_snapshot(snapshot, hash).unwrap_or(false) {
+    for signer in signers {
+        let blocked = if let Some(cache) = batch_cache.as_deref_mut() {
+            *cache
+                .blocked_accounts
+                .entry(signer.account)
+                .or_insert_with(|| {
+                    policy
+                        .is_blocked_snapshot(snapshot, &signer.account)
+                        .unwrap_or(false)
+                })
+        } else {
+            policy
+                .is_blocked_snapshot(snapshot, &signer.account)
+                .unwrap_or(false)
+        };
+        if blocked {
             return VerifyResult::PolicyFail;
         }
     }
-    if let Some(ctx) = context
-        && !ctx.check_transaction(transaction, conflicts_list, snapshot)
-    {
-        return VerifyResult::InsufficientFunds;
+    if let Some(ctx) = context {
+        let balance_ok = if let Some(cache) = batch_cache.as_deref_mut() {
+            ctx.check_transaction_with_balance_cache(
+                transaction,
+                conflicts_list,
+                snapshot,
+                &mut cache.payer_balances,
+            )
+        } else {
+            ctx.check_transaction(transaction, conflicts_list, snapshot)
+        };
+        if !balance_ok {
+            return VerifyResult::InsufficientFunds;
+        }
     }
+    let echidna_enabled = match batch_cache.as_ref() {
+        Some(cache) => cache.echidna_enabled,
+        None => settings.is_hardfork_enabled(Hardfork::HfEchidna, height),
+    };
     let mut attributes_fee = 0i64;
     for attribute in transaction.attributes() {
-        if attribute.type_id() == TransactionAttributeType::NotaryAssisted
-            && !settings.is_hardfork_enabled(Hardfork::HfEchidna, height)
-        {
+        if attribute.type_id() == TransactionAttributeType::NotaryAssisted && !echidna_enabled {
             return VerifyResult::InvalidAttribute;
         }
         if !verify_attribute_at_height(attribute, settings, snapshot, transaction, height) {
@@ -225,9 +477,12 @@ where
         attributes_fee =
             attributes_fee.saturating_add(attribute_network_fee(attribute, snapshot, transaction));
     }
-    let fee_per_byte = policy
-        .get_fee_per_byte_snapshot(snapshot)
-        .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64);
+    let fee_per_byte = match batch_cache.as_ref() {
+        Some(cache) => cache.fee_per_byte,
+        None => policy
+            .get_fee_per_byte_snapshot(snapshot)
+            .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64),
+    };
     let size_fee = (transaction.size() as i64).saturating_mul(fee_per_byte);
     let mut net_fee_datoshi = transaction
         .network_fee()
@@ -242,42 +497,55 @@ where
     }
     // v3.11.2: read the factor with full decimals at the current index and let
     // the shape-aware cost helpers apply `ApplyExecFeeFactor`.
-    let exec_fee_factor = policy
-        .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
-        .unwrap_or(
-            (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
-                * neo_smart_contract::application_engine::FEE_FACTOR as u32) as i64,
-        );
+    let (exec_fee_factor, signature_contract_cost) = match batch_cache.as_ref() {
+        Some(cache) => (cache.exec_fee_factor, Some(cache.signature_contract_cost)),
+        None => (
+            policy
+                .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
+                .unwrap_or(
+                    (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
+                        * neo_smart_contract::application_engine::FEE_FACTOR as u32)
+                        as i64,
+                ),
+            None,
+        ),
+    };
     let sign_data = if verify_standard_signatures {
-        let Some(data) = transaction_sign_data_or_invalid(transaction, settings.network) else {
+        let Some(data) = transaction_sign_data_array_or_invalid(transaction, settings.network)
+        else {
             return VerifyResult::Invalid;
         };
         Some(data)
     } else {
         None
     };
-    for (i, hash) in hashes.iter().enumerate() {
+    let verify_height = height.saturating_add(1);
+    for (i, signer) in signers.iter().enumerate() {
+        let hash = &signer.account;
         let witness = &transaction.witnesses()[i];
-        let witness_check = match sign_data.as_deref() {
-            Some(data) => verify_standard_witness(hash, witness, data),
-            None => classify_standard_witness(hash, witness),
+        let witness_check = if let Some(pre) = preclassified_witnesses {
+            Ok(pre[i])
+        } else {
+            match sign_data.as_ref() {
+                Some(data) => verify_standard_witness(hash, witness, data),
+                None => classify_standard_witness(hash, witness),
+            }
         };
         match witness_check {
             // The cost helpers already apply the execution-fee factor
             // (`ApplyExecFeeFactor`); the hardfork gates use the verification
             // index (current height + 1), mirroring `Transaction.Verify`.
             Ok(StandardWitnessVerification::Signature) => {
-                net_fee_datoshi = net_fee_datoshi.saturating_sub(Helper::signature_contract_cost(
-                    settings,
-                    height.saturating_add(1),
-                    exec_fee_factor,
-                ));
+                let cost = signature_contract_cost.unwrap_or_else(|| {
+                    Helper::signature_contract_cost(settings, verify_height, exec_fee_factor)
+                });
+                net_fee_datoshi = net_fee_datoshi.saturating_sub(cost);
             }
             Ok(StandardWitnessVerification::MultiSignature(parameters)) => {
                 net_fee_datoshi =
                     net_fee_datoshi.saturating_sub(Helper::multi_signature_contract_cost(
                         settings,
-                        height.saturating_add(1),
+                        verify_height,
                         exec_fee_factor,
                         &parameters,
                     ));
@@ -311,26 +579,40 @@ pub fn verify_transaction_state_independent(
     transaction: &Transaction,
     settings: &ProtocolSettings,
 ) -> VerifyResult {
+    match verify_transaction_state_independent_classified(transaction, settings) {
+        Ok(_) => VerifyResult::Succeed,
+        Err(result) => result,
+    }
+}
+
+/// Performs state-independent validation and returns the per-witness standard
+/// verification classification so subsequent state-dependent fee checks can
+/// skip re-parsing witness scripts.
+pub(crate) fn verify_transaction_state_independent_classified(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+) -> Result<Vec<StandardWitnessVerification>, VerifyResult> {
     if transaction.size() > MAX_TRANSACTION_SIZE {
-        return VerifyResult::OverSize;
+        return Err(VerifyResult::OverSize);
     }
     if neo_vm::validate_strict_script(transaction.script()).is_err() {
-        return VerifyResult::InvalidScript;
+        return Err(VerifyResult::InvalidScript);
     }
-    let hashes = transaction.signer_accounts();
-    if hashes.len() != transaction.witnesses().len() {
-        return VerifyResult::Invalid;
+    let signers = transaction.signers();
+    if signers.len() != transaction.witnesses().len() {
+        return Err(VerifyResult::Invalid);
     }
-    let Some(sign_data) = transaction_sign_data_or_invalid(transaction, settings.network) else {
-        return VerifyResult::Invalid;
+    let Some(sign_data) = transaction_sign_data_array_or_invalid(transaction, settings.network)
+    else {
+        return Err(VerifyResult::Invalid);
     };
-    for (i, hash) in hashes.iter().enumerate() {
+    let mut classified = Vec::with_capacity(signers.len());
+    for (i, signer) in signers.iter().enumerate() {
         let witness = &transaction.witnesses()[i];
-        if let Err(result) = verify_standard_witness(hash, witness, &sign_data) {
-            return result;
-        }
+        let kind = verify_standard_witness(&signer.account, witness, &sign_data)?;
+        classified.push(kind);
     }
-    VerifyResult::Succeed
+    Ok(classified)
 }
 
 #[cfg(test)]

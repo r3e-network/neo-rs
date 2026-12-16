@@ -995,3 +995,201 @@ async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subs
 
     actor_system.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_empty_fast_path_matches_canonical_across_committee_refresh() {
+    let settings = ProtocolSettings::default();
+    let fast_system = NeoSystem::new(settings.clone(), None, None).expect("fast system");
+    let canonical_system = NeoSystem::new(settings, None, None).expect("canonical system");
+
+    let mut prev_hash = fast_system.genesis_block().hash();
+    assert_eq!(prev_hash, canonical_system.genesis_block().hash());
+
+    // Persist 25 consecutive empty blocks (crossing committee refresh at height 21).
+    for height in 1..=25u32 {
+        let mut header = Header::new();
+        header.set_index(height);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(u64::from(height) * 15_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        let exec_block = Block::from(&payload);
+        prev_hash = exec_block.hash();
+
+        fast_system
+            .persist_block(exec_block.clone())
+            .expect("fast empty persist");
+        canonical_system
+            .persist_block_with_execution_mode(exec_block, ExecutionMode::Verify)
+            .expect("canonical empty persist");
+    }
+
+    let fast_entries: Vec<(Vec<u8>, Vec<u8>)> = fast_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    let canonical_entries: Vec<(Vec<u8>, Vec<u8>)> = canonical_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    assert_eq!(
+        fast_entries, canonical_entries,
+        "single empty-block fast path must match canonical Verify storage byte-for-byte"
+    );
+
+    fast_system.shutdown().await.expect("fast shutdown");
+    canonical_system
+        .shutdown()
+        .await
+        .expect("canonical shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_empty_fast_path_with_receipts_matches_canonical_across_committee_refresh() {
+    let settings = ProtocolSettings::default();
+    let fast_system = NeoSystem::new(settings.clone(), None, None).expect("fast system");
+    let canonical_system = NeoSystem::new(settings, None, None).expect("canonical system");
+
+    let mut prev_hash = fast_system.genesis_block().hash();
+    assert_eq!(prev_hash, canonical_system.genesis_block().hash());
+
+    for height in 1..=25u32 {
+        let mut header = Header::new();
+        header.set_index(height);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(u64::from(height) * 15_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        let exec_block = Block::from(&payload);
+        prev_hash = exec_block.hash();
+
+        let fast_receipts = fast_system
+            .persist_block_with_receipts_and_execution_mode(exec_block.clone(), ExecutionMode::Auto)
+            .expect("fast empty persist with receipts");
+        let canonical_receipts = canonical_system
+            .persist_block_with_receipts_and_execution_mode(exec_block, ExecutionMode::Verify)
+            .expect("canonical empty persist with receipts");
+
+        assert_eq!(
+            fast_receipts.len(),
+            canonical_receipts.len(),
+            "receipt count mismatch at height {height}"
+        );
+        for (fast_r, canon_r) in fast_receipts.iter().zip(canonical_receipts.iter()) {
+            assert_eq!(fast_r.transaction.is_some(), canon_r.transaction.is_some());
+            assert_eq!(fast_r.trigger, canon_r.trigger);
+            assert_eq!(fast_r.vm_state, canon_r.vm_state);
+            assert_eq!(fast_r.exception, canon_r.exception);
+            assert_eq!(fast_r.gas_consumed, canon_r.gas_consumed);
+            assert_eq!(fast_r.stack, canon_r.stack);
+            assert_eq!(fast_r.logs.len(), canon_r.logs.len());
+            assert_eq!(fast_r.notifications.len(), canon_r.notifications.len());
+            for (fn_, cn_) in fast_r
+                .notifications
+                .iter()
+                .zip(canon_r.notifications.iter())
+            {
+                assert_eq!(fn_.script_hash, cn_.script_hash);
+                assert_eq!(fn_.event_name, cn_.event_name);
+                assert_eq!(fn_.state, cn_.state);
+            }
+        }
+    }
+
+    let fast_entries: Vec<(Vec<u8>, Vec<u8>)> = fast_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    let canonical_entries: Vec<(Vec<u8>, Vec<u8>)> = canonical_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    assert_eq!(
+        fast_entries, canonical_entries,
+        "single empty-block receipt fast path must match canonical Verify storage byte-for-byte"
+    );
+
+    fast_system.shutdown().await.expect("fast shutdown");
+    canonical_system
+        .shutdown()
+        .await
+        .expect("canonical shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_pre_state_failure_does_not_poison_system() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings, None, None).expect("system");
+    let genesis_hash = system.genesis_block().hash();
+
+    let make_empty = |index: u32, prev_hash: UInt256| -> Block {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(u64::from(index) * 1_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        Block::from(&payload)
+    };
+
+    let b1 = make_empty(1, genesis_hash);
+    let b3 = make_empty(3, b1.hash());
+    let err = expect_err(system.persist_block_batch(vec![b1.clone(), b3]));
+    assert!(err.contains("contiguous"));
+    assert!(
+        !system.is_persistence_poisoned(),
+        "pre-state validation error must not poison NeoSystem"
+    );
+    system
+        .persist_block(b1)
+        .expect("system must still persist valid blocks");
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_and_execution_stats_stay_bounded_against_extreme_inputs() {
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings, None, None).expect("system");
+    let context = system.context();
+
+    assert!(context.headers_from_index(u32::MAX, 16).is_empty());
+    assert!(
+        context
+            .block_hashes_from(&system.genesis_block().hash(), usize::MAX)
+            .is_empty()
+    );
+
+    let stats = ExecutionStats::default();
+    stats.profiling_enabled.store(true, Ordering::Relaxed);
+    let profiler: &dyn neo_smart_contract::application_engine::ApplicationEngineProfiler = &stats;
+    for i in 0..10_050u32 {
+        let method = format!("m_{i}");
+        profiler.record_contract_call(
+            UInt160::zero(),
+            &method,
+            1,
+            std::time::Duration::from_nanos(1),
+        );
+    }
+    assert_eq!(stats.contract_call_profile.lock().len(), 10_001);
+    system.shutdown().await.expect("shutdown");
+}

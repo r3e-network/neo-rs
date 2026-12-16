@@ -85,7 +85,7 @@ pub use gas_token::GasToken;
 pub use hardfork_activable::HardforkActivable;
 pub use hardfork_activable::HardforkActivable as IHardforkActivable;
 pub use helpers::NativeHelpers;
-pub use ledger_contract::{LedgerContract, LedgerTransactionStates};
+pub use ledger_contract::{LedgerContract, LedgerTransactionStates, TransactionPresence};
 pub use native_contract::{NativeContract, NativeContractsCache, NativeMethod, is_active_for};
 pub use neo_token::NeoToken;
 pub use notary::{Deposit as NotaryDeposit, Notary};

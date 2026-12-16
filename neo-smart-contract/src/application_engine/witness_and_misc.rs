@@ -2,6 +2,49 @@ use super::*;
 use neo_cryptography::ECPoint;
 use neo_primitives::WitnessScope;
 use neo_vm::binary_serializer::BinarySerializer;
+#[derive(Default)]
+struct WitnessContractCache {
+    current: Option<Option<Arc<ContractState>>>,
+    calling: Option<Option<Arc<ContractState>>>,
+}
+
+impl WitnessContractCache {
+    fn resolve_contract(
+        app: &ApplicationEngine,
+        hash: Option<UInt160>,
+    ) -> Result<Option<Arc<ContractState>>> {
+        let Some(hash) = hash else {
+            return Ok(None);
+        };
+        if let Some(contract) = app.contracts.get(&hash) {
+            return Ok(Some(Arc::clone(contract)));
+        }
+        if let Some(contract) = app.cached_contract_metadata(&hash) {
+            return Ok(Some(contract));
+        }
+        Ok(app
+            .native_state_reader
+            .contract(app.snapshot_cache.as_ref(), &hash)?
+            .map(Arc::new))
+    }
+
+    fn current(&mut self, app: &ApplicationEngine) -> Result<Option<&ContractState>> {
+        if self.current.is_none() {
+            let loaded = Self::resolve_contract(app, app.current_script_hash())?;
+            self.current = Some(loaded);
+        }
+        Ok(self.current.as_ref().and_then(|c| c.as_deref()))
+    }
+
+    fn calling(&mut self, app: &ApplicationEngine) -> Result<Option<&ContractState>> {
+        if self.calling.is_none() {
+            let loaded = Self::resolve_contract(app, app.get_calling_script_hash())?;
+            self.calling = Some(loaded);
+        }
+        Ok(self.calling.as_ref().and_then(|c| c.as_deref()))
+    }
+}
+
 impl ApplicationEngine {
     /// Validates that the provided hash has a matching witness in the current
     /// transaction, also reporting how many of the signer's own witness rules
@@ -27,7 +70,9 @@ impl ApplicationEngine {
                     .native_state_reader
                     .oracle_original_signers(self.snapshot_cache.as_ref(), oracle_id)?
                 else {
-                    return Ok((false, 0));
+                    return Err(Error::invalid_operation(
+                        "Oracle request or original transaction not found".to_string(),
+                    ));
                 };
                 signers = std::borrow::Cow::Owned(original_signers);
             }
@@ -41,8 +86,12 @@ impl ApplicationEngine {
             if scopes == WitnessScope::GLOBAL {
                 return Ok((true, 0));
             }
+            let mut contract_cache = WitnessContractCache::default();
             if scopes.contains(WitnessScope::CALLED_BY_ENTRY)
-                && self.match_witness_condition(&WitnessCondition::CalledByEntry)?
+                && self.match_witness_condition_cached(
+                    &WitnessCondition::CalledByEntry,
+                    &mut contract_cache,
+                )?
             {
                 return Ok((true, 0));
             }
@@ -60,14 +109,7 @@ impl ApplicationEngine {
                             .to_string(),
                     ));
                 }
-                if let Some(contract) = self
-                    .current_script_hash()
-                    .map(|hash| {
-                        self.native_state_reader
-                            .contract(self.snapshot_cache.as_ref(), &hash)
-                    })
-                    .transpose()?
-                    .flatten()
+                if let Some(contract) = contract_cache.current(self)?
                     && signer.allowed_groups.iter().any(|group| {
                         contract
                             .manifest
@@ -81,7 +123,7 @@ impl ApplicationEngine {
             }
             if scopes.contains(WitnessScope::WITNESS_RULES) {
                 for (index, rule) in signer.rules.iter().enumerate() {
-                    if self.match_witness_condition(&rule.condition)? {
+                    if self.match_witness_condition_cached(&rule.condition, &mut contract_cache)? {
                         return Ok((rule.action == WitnessRuleAction::Allow, index as i64 + 1));
                     }
                 }
@@ -115,20 +157,61 @@ impl ApplicationEngine {
     pub fn check_witness_hash(&self, hash: &UInt160) -> Result<bool> {
         self.check_witness_internal(hash)
     }
+
+    /// Fast direct-entry witness verification for a transaction signer when no
+    /// `OracleResponse` attribute or `WITNESS_RULES` scope requires snapshot lookups.
+    ///
+    /// Returns `Some(true)` only when authorization is proven without mutating state;
+    /// returns `None` to signal canonical fallback in all other cases.
+    pub fn check_witness_hash_direct_entry(
+        &self,
+        account: &UInt160,
+        target_contract: &UInt160,
+    ) -> Option<bool> {
+        let container = self.script_container.as_ref()?;
+        let tx = container.as_any().downcast_ref::<Transaction>()?;
+        if tx
+            .attributes()
+            .iter()
+            .any(|attr| matches!(attr, TransactionAttribute::OracleResponse(_)))
+        {
+            return None;
+        }
+        let signer = tx.signers().iter().find(|s| s.account == *account)?;
+        let scopes = signer.scopes();
+        if scopes == WitnessScope::GLOBAL
+            || scopes.contains(WitnessScope::CALLED_BY_ENTRY)
+            || (scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
+                && signer.allowed_contracts.contains(target_contract))
+        {
+            return Some(true);
+        }
+        None
+    }
     /// Evaluates a witness condition in the current execution context.
     /// Matches all Neo N3 witness condition types.
+    #[cfg(test)]
     pub(in crate::application_engine) fn match_witness_condition(
         &self,
         condition: &WitnessCondition,
     ) -> Result<bool> {
+        let mut cache = WitnessContractCache::default();
+        self.match_witness_condition_cached(condition, &mut cache)
+    }
+
+    fn match_witness_condition_cached(
+        &self,
+        condition: &WitnessCondition,
+        cache: &mut WitnessContractCache,
+    ) -> Result<bool> {
         match condition {
             WitnessCondition::Boolean { value } => Ok(*value),
             WitnessCondition::Not { condition } => {
-                Ok(!self.match_witness_condition(condition.as_ref())?)
+                Ok(!self.match_witness_condition_cached(condition.as_ref(), cache)?)
             }
             WitnessCondition::And { conditions } => {
                 for sub in conditions {
-                    if !self.match_witness_condition(sub)? {
+                    if !self.match_witness_condition_cached(sub, cache)? {
                         return Ok(false);
                     }
                 }
@@ -136,7 +219,7 @@ impl ApplicationEngine {
             }
             WitnessCondition::Or { conditions } => {
                 for sub in conditions {
-                    if self.match_witness_condition(sub)? {
+                    if self.match_witness_condition_cached(sub, cache)? {
                         return Ok(true);
                     }
                 }
@@ -169,15 +252,8 @@ impl ApplicationEngine {
                             .to_string(),
                     ));
                 }
-                let contract = self
-                    .current_script_hash()
-                    .map(|hash| {
-                        self.native_state_reader
-                            .contract(self.snapshot_cache.as_ref(), &hash)
-                    })
-                    .transpose()?
-                    .flatten();
-                self.contract_matches_group(contract.as_ref(), group)
+                let contract = cache.current(self)?;
+                self.contract_matches_group(contract, group)
             }
             WitnessCondition::CalledByGroup { group } => {
                 if !self.has_call_flags(CallFlags::READ_STATES) {
@@ -186,15 +262,8 @@ impl ApplicationEngine {
                             .to_string(),
                     ));
                 }
-                let contract = self
-                    .get_calling_script_hash()
-                    .map(|hash| {
-                        self.native_state_reader
-                            .contract(self.snapshot_cache.as_ref(), &hash)
-                    })
-                    .transpose()?
-                    .flatten();
-                self.contract_matches_group(contract.as_ref(), group)
+                let contract = cache.calling(self)?;
+                self.contract_matches_group(contract, group)
             }
         }
     }
@@ -206,6 +275,14 @@ impl ApplicationEngine {
         let Some(contract) = contract else {
             return Ok(false);
         };
+        if contract
+            .manifest
+            .groups
+            .iter()
+            .any(|entry| entry.pub_key.as_bytes() == group)
+        {
+            return Ok(true);
+        }
         let group_point =
             ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, group)
                 .map_err(|e| Error::invalid_data(format!("Invalid witness group: {e}")))?;
@@ -232,6 +309,7 @@ impl ApplicationEngine {
         for key in keys {
             self.record_rw_storage_write_key(&key);
             self.snapshot_cache.delete(&key);
+            self.invalidate_shared_cache_for_native_write(key.id());
         }
         Ok(())
     }
@@ -266,12 +344,35 @@ impl ApplicationEngine {
             .find(Some(&search_key), SeekDirection::Forward)
             .collect()
     }
+    /// Registers a weak lifetime token for an engine-owned iterator id so
+    /// iterators whose `IteratorInterop` handle was dropped by the VM can be
+    /// reclaimed automatically.
+    pub(crate) fn track_iterator_token(&mut self, iterator_id: u32, token: std::sync::Weak<()>) {
+        self.iterator_tokens.insert(iterator_id, token);
+    }
+
+    fn prune_dropped_iterators(&mut self) {
+        if self.storage_iterators.len() < 4 || self.iterator_tokens.is_empty() {
+            return;
+        }
+        let dropped: Vec<u32> = self
+            .iterator_tokens
+            .iter()
+            .filter_map(|(&id, token)| (token.strong_count() == 0).then_some(id))
+            .collect();
+        for id in dropped {
+            self.iterator_tokens.remove(&id);
+            self.storage_iterators.remove(&id);
+        }
+    }
+
     /// Creates a storage iterator.
     /// This matches C# Neo's ApplicationEngine.Find method exactly.
     pub fn create_storage_iterator(
         &mut self,
         results: Vec<(StorageKey, StorageItem)>,
     ) -> Result<u32> {
+        self.prune_dropped_iterators();
         let iterator_id = self.allocate_iterator_id()?;
         let iterator = StorageIterator::new(results, 0, FindOptions::None);
         self.storage_iterators.insert(iterator_id, iterator);
@@ -285,6 +386,7 @@ impl ApplicationEngine {
         prefix_length: usize,
         options: FindOptions,
     ) -> Result<u32> {
+        self.prune_dropped_iterators();
         let iterator_id = self.allocate_iterator_id()?;
         let iterator = StorageIterator::new(results, prefix_length, options);
         self.storage_iterators.insert(iterator_id, iterator);
@@ -292,6 +394,7 @@ impl ApplicationEngine {
     }
     /// Stores an existing storage iterator and returns its identifier.
     pub fn store_storage_iterator(&mut self, iterator: StorageIterator) -> Result<u32, String> {
+        self.prune_dropped_iterators();
         let iterator_id = self.allocate_iterator_id().map_err(|err| err.to_string())?;
         self.storage_iterators.insert(iterator_id, iterator);
         Ok(iterator_id)
@@ -309,6 +412,7 @@ impl ApplicationEngine {
     /// This is primarily used by the RPC layer to persist iterators across requests
     /// without keeping them attached to the engine's internal iterator table.
     pub fn take_storage_iterator(&mut self, iterator_id: u32) -> Option<StorageIterator> {
+        self.iterator_tokens.remove(&iterator_id);
         self.storage_iterators.remove(&iterator_id)
     }
     /// Advances a storage iterator to the next element.
@@ -332,6 +436,7 @@ impl ApplicationEngine {
     }
     /// Removes a storage iterator (cleanup).
     pub fn dispose_iterator(&mut self, iterator_id: u32) -> Result<()> {
+        self.iterator_tokens.remove(&iterator_id);
         self.storage_iterators.remove(&iterator_id);
         Ok(())
     }
@@ -378,12 +483,14 @@ impl ApplicationEngine {
     }
     /// Sets a storage item directly (for testing and internal use).
     pub fn set_storage(&mut self, key: StorageKey, item: StorageItem) -> Result<()> {
+        let contract_id = key.id();
         if self.snapshot_cache.get(&key).is_some() {
             self.snapshot_cache.update(key.clone(), item);
         } else {
             self.snapshot_cache.add(key.clone(), item);
         }
         self.record_rw_storage_write_key(&key);
+        self.invalidate_shared_cache_for_native_write(contract_id);
         Ok(())
     }
     /// Gets a storage item directly (for testing and internal use).
@@ -396,6 +503,7 @@ impl ApplicationEngine {
     pub fn delete_storage(&mut self, key: &StorageKey) -> Result<()> {
         self.snapshot_cache.delete(key);
         self.record_rw_storage_write_key(key);
+        self.invalidate_shared_cache_for_native_write(key.id());
         Ok(())
     }
     /// Gets the storage context for a native contract.
@@ -474,15 +582,21 @@ impl ApplicationEngine {
     ) -> Result<UInt160> {
         // C# `CreateMultisigAccount(int m, byte[][] pubKeys)`: parameter conversion
         // (`item.GetSpan()` -> `byte[]`) runs in `OnSysCall` BEFORE bounds validation
-        // and fee charging; `DecodePublicKeys` (secp256r1 curve decode) runs AFTER.
-        let mut raw_keys: Vec<Vec<u8>> = Vec::with_capacity(public_keys_items.len());
-        for item in public_keys_items {
-            let bytes = item
-                .as_bytes()
-                .map_err(|_| Error::invalid_operation("Cannot convert to bytes".to_string()))?;
-            raw_keys.push(bytes);
+        // and fee charging; validate convertibility without copying large buffers up front.
+        for item in &public_keys_items {
+            match item {
+                StackItem::ByteString(_)
+                | StackItem::Buffer(_)
+                | StackItem::Integer(_)
+                | StackItem::Boolean(_) => {}
+                other => {
+                    other.as_bytes().map_err(|_| {
+                        Error::invalid_operation("Cannot convert to bytes".to_string())
+                    })?;
+                }
+            }
         }
-        let count = raw_keys.len() as i64;
+        let count = public_keys_items.len() as i64;
         let m = required_signatures as i64;
         if !(1 <= m && m <= count && count <= 1024) {
             return Err(Error::invalid_operation(format!(
@@ -510,13 +624,22 @@ impl ApplicationEngine {
             self.add_femto_gas(femto, true)?;
         }
         // The keys are decoded after fee charging (`DecodePublicKeys`).
-        let mut public_keys: Vec<ECPoint> = Vec::with_capacity(raw_keys.len());
-        for bytes in raw_keys {
-            let point =
-                ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, &bytes)
-                    .map_err(|error| {
-                        Error::invalid_operation(format!("Invalid multisig public key: {error}"))
+        let mut public_keys: Vec<ECPoint> = Vec::with_capacity(public_keys_items.len());
+        for item in public_keys_items {
+            let point = match &item {
+                StackItem::ByteString(bytes) => {
+                    ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, bytes)
+                }
+                _ => {
+                    let bytes = item.as_bytes().map_err(|_| {
+                        Error::invalid_operation("Cannot convert to bytes".to_string())
                     })?;
+                    ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, &bytes)
+                }
+            }
+            .map_err(|error| {
+                Error::invalid_operation(format!("Invalid multisig public key: {error}"))
+            })?;
             public_keys.push(point);
         }
         // The keys go into the script sorted (C# `Contract.CreateMultiSigRedeemScript`).
@@ -592,8 +715,11 @@ impl ApplicationEngine {
     /// Registers native contracts in the contracts HashMap so they can be found
     pub(super) fn register_native_contracts(&mut self) {
         let block_height = self.current_block_index();
-        let contracts: Vec<Arc<dyn NativeContract>> = self.native_registry.contracts().collect();
-        for contract in contracts {
+        if !self.has_hardfork_activation_at(block_height) {
+            return;
+        }
+        let contracts = self.native_registry.contracts_arc();
+        for contract in contracts.values() {
             if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
                 continue;
             }
@@ -608,6 +734,7 @@ impl ApplicationEngine {
                     .contract_state_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
             {
                 self.contracts.insert(hash, Arc::new(state));
+                self.contracts_dirty = true;
             }
             // Initialization runs from ContractManagement.OnPersist so genesis
             // notifications stay in C# order: initialize, then Deploy, per
@@ -623,14 +750,12 @@ impl ApplicationEngine {
                 && block_height > 0
                 && !self.is_hardfork_enabled_at(Hardfork::HfFaun, block_height - 1);
             let policy_id = policy.id();
-            let can_cache = super::fees_events_native::native_fee_cache_enabled()
+            let store_generation = self.snapshot_cache.store_generation();
+            let can_cache = store_generation > 0
+                && super::fees_events_native::native_fee_cache_enabled()
                 && !self.native_fee_cache_dirty
+                && self.snapshot_cache.has_backing_store()
                 && !self.snapshot_cache.has_pending_contract_writes(policy_id);
-            let store_generation = if can_cache {
-                self.snapshot_cache.store_generation()
-            } else {
-                0
-            };
             if can_cache
                 && let Some((exec_fee_factor, storage_price)) = self
                     .native_contract_cache
@@ -642,39 +767,50 @@ impl ApplicationEngine {
                 return;
             }
 
-            let mut got_pico = false;
-            // Native contract method getExecPicoFeeFactor exists since activeIn Hardfork::HfFaun
-            // But we should check if hardfork is enabled to call it safely/logically.
-            if faun_enabled
-                && let Ok(raw) = policy.invoke(self, "getExecPicoFeeFactor", &[])
-                && !raw.is_empty()
+            if let Some((exec_fee_factor, storage_price)) =
+                policy.direct_policy_fee_settings(self, faun_enabled, on_persist_transition)
             {
-                let mut buffer = [0u8; 4];
-                let len = raw.len().min(4);
-                buffer[..len].copy_from_slice(&raw[..len]);
-                self.exec_fee_factor = u32::from_le_bytes(buffer);
-                got_pico = true;
-            }
-            if !got_pico {
-                if let Ok(raw) = policy.invoke(self, "getExecFeeFactor", &[])
+                if let Some(value) = exec_fee_factor {
+                    self.exec_fee_factor = value;
+                }
+                if let Some(value) = storage_price {
+                    self.storage_price = value;
+                }
+            } else {
+                let mut got_pico = false;
+                // Native contract method getExecPicoFeeFactor exists since activeIn Hardfork::HfFaun
+                // But we should check if hardfork is enabled to call it safely/logically.
+                if faun_enabled
+                    && let Ok(raw) = policy.invoke(self, "getExecPicoFeeFactor", &[])
                     && !raw.is_empty()
                 {
                     let mut buffer = [0u8; 4];
                     let len = raw.len().min(4);
                     buffer[..len].copy_from_slice(&raw[..len]);
-                    let val = u32::from_le_bytes(buffer);
-                    self.exec_fee_factor = val * (FEE_FACTOR as u32);
+                    self.exec_fee_factor = u32::from_le_bytes(buffer);
+                    got_pico = true;
                 }
-            } else if on_persist_transition {
-                self.exec_fee_factor = self.exec_fee_factor.saturating_mul(FEE_FACTOR as u32);
-            }
-            if let Ok(raw) = policy.invoke(self, "getStoragePrice", &[])
-                && !raw.is_empty()
-            {
-                let mut buffer = [0u8; 4];
-                let len = raw.len().min(4);
-                buffer[..len].copy_from_slice(&raw[..len]);
-                self.storage_price = u32::from_le_bytes(buffer);
+                if !got_pico {
+                    if let Ok(raw) = policy.invoke(self, "getExecFeeFactor", &[])
+                        && !raw.is_empty()
+                    {
+                        let mut buffer = [0u8; 4];
+                        let len = raw.len().min(4);
+                        buffer[..len].copy_from_slice(&raw[..len]);
+                        let val = u32::from_le_bytes(buffer);
+                        self.exec_fee_factor = val * (FEE_FACTOR as u32);
+                    }
+                } else if on_persist_transition {
+                    self.exec_fee_factor = self.exec_fee_factor.saturating_mul(FEE_FACTOR as u32);
+                }
+                if let Ok(raw) = policy.invoke(self, "getStoragePrice", &[])
+                    && !raw.is_empty()
+                {
+                    let mut buffer = [0u8; 4];
+                    let len = raw.len().min(4);
+                    buffer[..len].copy_from_slice(&raw[..len]);
+                    self.storage_price = u32::from_le_bytes(buffer);
+                }
             }
             if can_cache {
                 self.native_contract_cache.lock().cache_policy_fees(
@@ -700,8 +836,7 @@ impl ApplicationEngine {
             // Canonical Transaction uses try_hash(); on failure fall back to zero bytes
             // rather than panicking or using the generic double-SHA default.
             if let Ok(hash) = transaction.try_hash() {
-                let hash_bytes = hash.to_bytes();
-                data.copy_from_slice(&hash_bytes[..16]);
+                data.copy_from_slice(&hash.as_ref()[..16]);
             }
         }
         if let Some(block) = persisting_block {

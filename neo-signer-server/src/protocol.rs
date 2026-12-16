@@ -37,12 +37,15 @@ use neo_wallets::signing::{
     validate_remote_schema,
 };
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroize::Zeroizing;
 
 /// Maximum concurrent active attestation sessions retained in memory.
 const MAX_ACTIVE_SESSIONS: usize = 1024;
+
+/// Maximum single-use challenge nonces retained in replay cache.
+const MAX_USED_CHALLENGES: usize = 8192;
 
 /// Permanent rejection codes accepted by the node client's
 /// `is_permanent_rejection_code` check (mirrored here for documentation).
@@ -107,6 +110,8 @@ pub struct SignerService {
     authorization: ClientAuthorizationPolicy,
     sessions: Mutex<BTreeMap<String, SessionRecord>>,
     used_challenges: Mutex<BTreeMap<[u8; 32], i64>>,
+    /// Request ids currently running key unseal / ECDSA signing outside the journal lock.
+    in_flight_signing: Mutex<HashSet<String>>,
     /// Durable, append-only operation journal. Restores on startup, so a
     /// restart can neither forget a completed operation nor forget a reserved
     /// consensus slot.

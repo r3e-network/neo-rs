@@ -31,15 +31,38 @@ impl PolicyContract {
     }
 
     pub(super) fn encode_i64(value: i64) -> Vec<u8> {
+        if value >= 0 {
+            return Self::encode_unsigned_le(value as u64, 8);
+        }
         Self::encode_bigint(&BigInt::from(value))
     }
 
     pub(super) fn encode_u32(value: u32) -> Vec<u8> {
-        Self::encode_bigint(&BigInt::from(value))
+        Self::encode_unsigned_le(u64::from(value), 4)
     }
 
     pub(super) fn encode_u64(value: u64) -> Vec<u8> {
-        Self::encode_bigint(&BigInt::from(value))
+        Self::encode_unsigned_le(value, 8)
+    }
+
+    /// Minimal signed little-endian two's-complement encoding of a non-negative integer,
+    /// matching `encode_bigint(&BigInt::from(value))` without allocating a `BigInt`.
+    fn encode_unsigned_le(value: u64, byte_len: usize) -> Vec<u8> {
+        if value == 0 {
+            return Vec::new();
+        }
+        let le = value.to_le_bytes();
+        let mut n = byte_len;
+        while n > 1 && le[n - 1] == 0 {
+            n -= 1;
+        }
+        let sign_byte = (le[n - 1] & 0x80) != 0;
+        let mut out = Vec::with_capacity(n + usize::from(sign_byte));
+        out.extend_from_slice(&le[..n]);
+        if sign_byte {
+            out.push(0);
+        }
+        out
     }
 
     pub(super) fn parse_u8_argument(arg: &[u8], name: &str) -> Result<u8> {
@@ -99,14 +122,11 @@ impl PolicyContract {
     /// Matches C# `PolicyContract.CreateHardforkKey`:
     /// `CreateStorageKey(Prefix_Hardfork, Hardforks.GetName(hardfork))`.
     pub(super) fn hardfork_key(hardfork: Hardfork) -> StorageKey {
-        StorageKey::new(
+        StorageKey::from_prefix_and_suffix(
             Self::ID,
-            [&[Self::PREFIX_HARDFORK][..], hardfork.raw_name().as_bytes()].concat(),
+            Self::PREFIX_HARDFORK,
+            hardfork.raw_name().as_bytes(),
         )
-    }
-
-    pub(super) fn hardfork_prefix() -> StorageKey {
-        StorageKey::create(Self::ID, Self::PREFIX_HARDFORK)
     }
 
     pub(super) fn blocked_account_key(account: &UInt160) -> StorageKey {
@@ -205,12 +225,14 @@ impl PolicyContract {
         key_suffix: &[u8],
         default: u32,
     ) -> Result<u32> {
-        let context = engine.get_native_storage_context(&self.hash)?;
+        let context = neo_smart_contract::application_engine::storage_context::StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
         let Some(bytes) = engine.get_storage_item(&context, key_suffix) else {
             return Ok(default);
         };
-        BigInt::from_signed_bytes_le(&bytes)
-            .to_u32()
+        decode_signed_le_u32(&bytes)
             .ok_or_else(|| Error::native_contract("Stored policy value exceeds u32 capacity"))
     }
 
@@ -220,12 +242,58 @@ impl PolicyContract {
         key_suffix: &[u8],
         default: i64,
     ) -> Result<i64> {
-        let context = engine.get_native_storage_context(&self.hash)?;
+        let context = neo_smart_contract::application_engine::storage_context::StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
         let Some(bytes) = engine.get_storage_item(&context, key_suffix) else {
             return Ok(default);
         };
-        BigInt::from_signed_bytes_le(&bytes)
-            .to_i64()
+        decode_signed_le_i64(&bytes)
             .ok_or_else(|| Error::native_contract("Stored policy value exceeds i64 capacity"))
     }
+}
+
+/// Decodes a signed little-endian two's-complement integer into a `u32`,
+/// matching `BigInt::from_signed_bytes_le(bytes).to_u32()` without allocating.
+pub(super) fn decode_signed_le_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if (bytes[bytes.len() - 1] & 0x80) != 0 {
+        return None;
+    }
+    if bytes.len() > 4 && bytes[4..].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let mut buffer = [0u8; 4];
+    let len = bytes.len().min(4);
+    buffer[..len].copy_from_slice(&bytes[..len]);
+    Some(u32::from_le_bytes(buffer))
+}
+
+/// Decodes a signed little-endian two's-complement integer into an `i64`,
+/// matching `BigInt::from_signed_bytes_le(bytes).to_i64()` without allocating.
+pub(super) fn decode_signed_le_i64(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let sign_byte = if (bytes[bytes.len() - 1] & 0x80) != 0 {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    if bytes.len() > 8 && bytes[8..].iter().any(|&byte| byte != sign_byte) {
+        return None;
+    }
+    let mut buffer = [sign_byte; 8];
+    let len = bytes.len().min(8);
+    buffer[..len].copy_from_slice(&bytes[..len]);
+    if bytes.len() > 8 {
+        let negative = (buffer[7] & 0x80) != 0;
+        if negative != (sign_byte == 0xFF) {
+            return None;
+        }
+    }
+    Some(i64::from_le_bytes(buffer))
 }

@@ -88,13 +88,6 @@ impl PolicyContract {
         }
 
         engine.delete_storage_item(&context, &key)?;
-        if engine.is_hardfork_enabled(Hardfork::HfIara) {
-            engine.emit_notification(
-                &self.hash,
-                Self::ACCOUNT_UNBLOCKED_EVENT_NAME,
-                &[account.to_bytes()],
-            )?;
-        }
         Ok(vec![1])
     }
 
@@ -167,13 +160,6 @@ impl PolicyContract {
 
         engine.put_storage_item(&context, &key, &value)?;
         engine.invalidate_blocked_account_cache();
-        if engine.is_hardfork_enabled(Hardfork::HfIara) {
-            engine.emit_notification(
-                &self.hash,
-                Self::ACCOUNT_BLOCKED_EVENT_NAME,
-                &[account.to_bytes()],
-            )?;
-        }
         Ok(true)
     }
 

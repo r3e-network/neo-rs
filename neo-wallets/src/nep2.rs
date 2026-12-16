@@ -32,12 +32,14 @@ const NEP2_PREFIX: [u8; 2] = [0x01, 0x42];
 const NEP2_FLAG: u8 = 0xe0;
 /// Largest scrypt scratch space accepted (1 GiB). The parameters come from wallet
 /// files; the NEP-6 default needs 16 MiB.
-const MAX_SCRYPT_SCRATCH_BYTES: u64 = 1 << 30;
+/// Upper bound on scrypt scratch memory (`128 * N * r` bytes) to prevent OOM DoS
+/// while allowing 4x standard NEP-2 (`16 MiB`).
+const MAX_SCRYPT_SCRATCH_BYTES: u64 = 1 << 26;
 /// Upper bound on scrypt parallelization parameter `p` to prevent CPU exhaustion.
-const MAX_SCRYPT_P: u32 = 64;
+const MAX_SCRYPT_P: u32 = 16;
 /// Upper bound on total scrypt work (`N * r * p`) to prevent CPU exhaustion while
-/// comfortably accommodating standard NEP-2 (`16384 * 8 * 8 = 1_048_576`).
-const MAX_SCRYPT_WORK: u64 = 1 << 25;
+/// accommodating up to 4x standard NEP-2 (`16384 * 8 * 8 = 1_048_576`).
+const MAX_SCRYPT_WORK: u64 = 1 << 22;
 /// AES block size in bytes: NEP-2 encrypts the key as two independent blocks.
 const AES_BLOCK_SIZE: usize = 16;
 /// Length of the scrypt derived key (split into two 32-byte halves).

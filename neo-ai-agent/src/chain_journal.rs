@@ -368,13 +368,29 @@ fn verify_record<R: ChainedRecord>(
     Ok(())
 }
 
+/// Maximum size read from a single chained journal file (64 MiB).
+const MAX_CHAIN_JOURNAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Reads the JSONL records of a single journal file (empty when it does not exist).
 pub(crate) fn read_records<R: ChainedRecord>(path: &Path) -> Result<Vec<R>, R::Error> {
+    use std::io::Read as _;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    std::fs::read(path)
-        .map_err(|_| R::Error::unavailable())?
+    let file = std::fs::File::open(path).map_err(|_| R::Error::unavailable())?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_CHAIN_JOURNAL_FILE_BYTES
+    {
+        return Err(R::Error::unavailable());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CHAIN_JOURNAL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| R::Error::unavailable())?;
+    if bytes.len() as u64 > MAX_CHAIN_JOURNAL_FILE_BYTES {
+        return Err(R::Error::unavailable());
+    }
+    bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).map_err(|_| R::Error::serialization()))

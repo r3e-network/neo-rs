@@ -535,6 +535,39 @@ impl StackValue {
         }
         self.to_byte_string_bytes().map(Self::Buffer)
     }
+
+    /// Drops this value using an explicit heap work stack instead of native call
+    /// recursion, preventing stack overflow on deeply nested compound trees.
+    pub fn drop_iteratively(mut self) {
+        let mut work = match &mut self {
+            Self::Array(items) | Self::Struct(items) if !items.is_empty() => core::mem::take(items),
+            Self::Map(entries) if !entries.is_empty() => {
+                let taken = core::mem::take(entries);
+                let mut flat = Vec::with_capacity(taken.len().saturating_mul(2));
+                for (key, value) in taken {
+                    flat.push(key);
+                    flat.push(value);
+                }
+                flat
+            }
+            _ => return,
+        };
+
+        while let Some(item) = work.pop() {
+            match item {
+                Self::Array(mut items) | Self::Struct(mut items) => {
+                    work.append(&mut items);
+                }
+                Self::Map(entries) => {
+                    for (key, value) in entries {
+                        work.push(key);
+                        work.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]

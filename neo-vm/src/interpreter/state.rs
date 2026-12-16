@@ -71,12 +71,49 @@ pub(super) fn propagate_active_aliases_into_saved_frame(
     Ok(())
 }
 
+fn estimate_stack_value_bytes(root: &StackValue) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            StackValue::Array(_, items) | StackValue::Struct(_, items) => {
+                total = total.saturating_add(32);
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            StackValue::Map(_, entries) => {
+                total = total.saturating_add(32);
+                for (k, v) in entries {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            StackValue::Buffer(_, bytes)
+            | StackValue::ByteString(bytes)
+            | StackValue::BigInteger(bytes) => {
+                total = total.saturating_add(bytes.len().saturating_add(32));
+            }
+            _ => {
+                total = total.saturating_add(32);
+            }
+        }
+        if total > 16 * 1024 * 1024 {
+            return total;
+        }
+    }
+    total
+}
+
 pub(super) fn remember_consumed_mutation(
     consumed_mutations: &mut Vec<StackValue>,
     updated: &StackValue,
-) {
+) -> Result<(), String> {
+    const MAX_CONSUMED_MUTATIONS: usize = 2048;
+    const MAX_CONSUMED_MUTATION_BYTES: usize = 16 * 1024 * 1024;
+
     let Some(id) = compound_id(updated) else {
-        return;
+        return Ok(());
     };
 
     if let Some(pos) = consumed_mutations
@@ -85,7 +122,22 @@ pub(super) fn remember_consumed_mutation(
     {
         consumed_mutations.remove(pos);
     }
+    let updated_bytes = estimate_stack_value_bytes(updated);
+    if updated_bytes > MAX_CONSUMED_MUTATION_BYTES {
+        return Err("consumed mutation tracking exceeded byte limit".to_string());
+    }
+    if consumed_mutations.len() >= MAX_CONSUMED_MUTATIONS {
+        return Err("consumed mutation tracking exceeded count limit".to_string());
+    }
+    let current_bytes: usize = consumed_mutations
+        .iter()
+        .map(estimate_stack_value_bytes)
+        .sum();
+    if current_bytes.saturating_add(updated_bytes) > MAX_CONSUMED_MUTATION_BYTES {
+        return Err("consumed mutation tracking exceeded total byte limit".to_string());
+    }
     consumed_mutations.push(updated.clone());
+    Ok(())
 }
 
 /// Records `updated` as the new content of its collection and rewrites every
@@ -98,8 +150,11 @@ pub(super) fn commit_collection_update(
     args: &mut [StackValue],
     static_fields: &mut [StackValue],
     consumed_mutations: &mut Vec<StackValue>,
+    has_callers: bool,
 ) -> Result<(), String> {
-    remember_consumed_mutation(consumed_mutations, updated);
+    if has_callers {
+        remember_consumed_mutation(consumed_mutations, updated)?;
+    }
     propagate_update(updated, stack, locals, args, static_fields)
 }
 

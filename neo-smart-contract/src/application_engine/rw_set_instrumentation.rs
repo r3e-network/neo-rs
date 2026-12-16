@@ -54,7 +54,7 @@ impl StorageAccessObserver for RwSetCacheObserver {
         if let Some(prefix_key) = prefix {
             tracker.record_read_prefix(storage_rw_key(prefix_key.id(), prefix_key.suffix()));
         } else {
-            tracker.record_read_prefix(RwKey::new(Vec::new()));
+            tracker.record_read_prefix(RwKey::from_slice(&[]));
         }
         for key in returned_keys {
             tracker.record_read(storage_rw_key(key.id(), key.suffix()));
@@ -80,11 +80,9 @@ const EVENT_TAG_LOG: u8 = 0x02;
 /// The encoding matches [`StorageKey::to_array`] - little-endian contract id
 /// followed by the key suffix - so a key built from `(id, suffix)` and one built
 /// from a full [`StorageKey`] compare equal.
+#[inline]
 pub(crate) fn storage_rw_key(contract_id: i32, suffix: &[u8]) -> RwKey {
-    let mut bytes = Vec::with_capacity(std::mem::size_of::<i32>() + suffix.len());
-    bytes.extend_from_slice(&contract_id.to_le_bytes());
-    bytes.extend_from_slice(suffix);
-    RwKey::new(bytes)
+    RwKey::from_contract_and_suffix(contract_id, suffix)
 }
 
 /// Builds the key of a notification or log event.
@@ -93,11 +91,22 @@ pub(crate) fn storage_rw_key(contract_id: i32, suffix: &[u8]) -> RwKey {
 /// emitting contract and the payload. Events never take part in conflict
 /// detection; the key only identifies the emission for ordering purposes.
 fn event_rw_key(tag: u8, script_hash: &UInt160, payload: &[u8]) -> RwKey {
-    let mut buffer = Vec::with_capacity(1 + HASH_SIZE + payload.len());
+    const UI160_LEN: usize = 20;
+    const STACK_CAP: usize = 1 + UI160_LEN + 256;
+    let hash_bytes = script_hash.as_bytes();
+    if payload.len() <= 256 {
+        let mut buffer = [0u8; STACK_CAP];
+        buffer[0] = tag;
+        buffer[1..1 + UI160_LEN].copy_from_slice(&hash_bytes);
+        let total = 1 + UI160_LEN + payload.len();
+        buffer[1 + UI160_LEN..total].copy_from_slice(payload);
+        return RwKey::from_array_32(Crypto::hash256(&buffer[..total]));
+    }
+    let mut buffer = Vec::with_capacity(1 + UI160_LEN + payload.len());
     buffer.push(tag);
-    buffer.extend_from_slice(&script_hash.as_bytes());
+    buffer.extend_from_slice(&hash_bytes);
     buffer.extend_from_slice(payload);
-    RwKey::new(Crypto::hash256(&buffer))
+    RwKey::from_array_32(Crypto::hash256(&buffer))
 }
 
 impl ApplicationEngine {

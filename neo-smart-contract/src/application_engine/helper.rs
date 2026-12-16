@@ -206,7 +206,7 @@ impl ApplicationEngine {
         }
         // Get optional container (can be None for OnPersist/PostPersist triggers)
         let container = self.script_container().cloned();
-        let (copied, count) = clone_notification_state_counted(&state)?;
+        let (copied, count) = into_notification_state_counted(state)?;
         let notification = NotifyEventArgs::new_with_optional_container(
             container,
             script_hash,
@@ -214,7 +214,9 @@ impl ApplicationEngine {
             copied,
         );
         self.emit_notify_event(notification);
-        if let Ok(state_arc) = self.current_execution_state() {
+        if self.vm_engine.engine().current_context().is_some()
+            && let Ok(state_arc) = self.current_execution_state()
+        {
             let mut exec_state = state_arc.lock();
             exec_state.notification_count = exec_state.notification_count.saturating_add(1);
         }
@@ -247,6 +249,45 @@ enum CompoundKey {
 fn clone_notification_state(state: &[StackItem]) -> Result<Vec<StackItem>, String> {
     clone_notification_state_counted(state).map(|(copied, _)| copied)
 }
+/// C# v3.11.2 `StackItem.DeepCopy(asImmutable, out count)` over owned state:
+/// primitive-only state is already immutable (buffers become byte strings), so
+/// the caller's items can be kept without copying their payloads.
+fn into_notification_state_counted(
+    mut state: Vec<StackItem>,
+) -> Result<(Vec<StackItem>, i64), String> {
+    let mut all_primitive = true;
+    let mut has_buffer = false;
+    for item in &state {
+        match item {
+            StackItem::Null
+            | StackItem::Boolean(_)
+            | StackItem::Integer(_)
+            | StackItem::ByteString(_)
+            | StackItem::Pointer(_)
+            | StackItem::InteropInterface(_) => {}
+            StackItem::Buffer(_) => has_buffer = true,
+            _ => {
+                all_primitive = false;
+                break;
+            }
+        }
+    }
+    if all_primitive {
+        let count = 1i64 + state.len() as i64;
+        if has_buffer {
+            for item in &mut state {
+                if let StackItem::Buffer(_) = item {
+                    let owned = std::mem::replace(item, StackItem::Null);
+                    if let StackItem::Buffer(buffer) = owned {
+                        *item = StackItem::ByteString(buffer.data());
+                    }
+                }
+            }
+        }
+        return Ok((state, count));
+    }
+    clone_notification_state_counted(&state)
+}
 /// C# v3.11.2 `StackItem.DeepCopy(asImmutable, out count)`: `count` is the
 /// number of visited items, including the root array and repeated references.
 fn clone_notification_state_counted(state: &[StackItem]) -> Result<(Vec<StackItem>, i64), String> {
@@ -260,71 +301,193 @@ fn clone_notification_state_counted(state: &[StackItem]) -> Result<(Vec<StackIte
     Ok((copied, count))
 }
 fn clone_stack_item_as_immutable(
-    item: &StackItem,
+    root: &StackItem,
     seen: &mut HashMap<CompoundKey, StackItem>,
     count: &mut i64,
 ) -> Result<StackItem, String> {
-    // C# counts every visited item, including repeated references.
-    *count += 1;
-    match item {
-        StackItem::Null => Ok(StackItem::Null),
-        StackItem::Boolean(value) => Ok(StackItem::Boolean(*value)),
-        StackItem::Integer(value) => Ok(StackItem::Integer(value.clone())),
-        StackItem::ByteString(bytes) => Ok(StackItem::ByteString(bytes.clone())),
-        // C# Buffer.DeepCopy(asImmutable: true) stores a ByteString copy.
-        StackItem::Buffer(buffer) => Ok(StackItem::ByteString(buffer.data())),
-        StackItem::Pointer(pointer) => Ok(StackItem::Pointer(pointer.clone())),
-        StackItem::InteropInterface(iface) => Ok(StackItem::InteropInterface(iface.clone())),
-        StackItem::Array(items) => {
-            let key = CompoundKey::Array(items.id());
-            if let Some(existing) = seen.get(&key) {
-                return Ok(existing.clone());
-            }
-            let mut cloned_items = Vec::with_capacity(items.len());
-            for element in items {
-                cloned_items.push(clone_stack_item_as_immutable(&element, seen, count)?);
-            }
-            let cloned_item = StackItem::from_array(cloned_items);
-            if let StackItem::Array(arr) = &cloned_item {
-                arr.set_read_only(true);
-            }
-            seen.insert(key, cloned_item.clone());
-            Ok(cloned_item)
+    enum Sink {
+        Array(neo_vm::stack_item::Array),
+        Struct(neo_vm::stack_item::Struct),
+        Map {
+            map: neo_vm::stack_item::Map,
+            keys: std::vec::IntoIter<StackItem>,
+            values: std::vec::IntoIter<StackItem>,
+            pending_key: Option<StackItem>,
+        },
+    }
+
+    struct Frame {
+        sink: Sink,
+        target: StackItem,
+        source: std::vec::IntoIter<StackItem>,
+    }
+
+    fn clone_leaf(item: &StackItem) -> Option<StackItem> {
+        match item {
+            StackItem::Null => Some(StackItem::Null),
+            StackItem::Boolean(value) => Some(StackItem::Boolean(*value)),
+            StackItem::Integer(value) => Some(StackItem::Integer(value.clone())),
+            StackItem::ByteString(bytes) => Some(StackItem::ByteString(bytes.clone())),
+            // C# Buffer.DeepCopy(asImmutable: true) stores a ByteString copy.
+            StackItem::Buffer(buffer) => Some(StackItem::ByteString(buffer.data())),
+            StackItem::Pointer(pointer) => Some(StackItem::Pointer(pointer.clone())),
+            StackItem::InteropInterface(iface) => Some(StackItem::InteropInterface(iface.clone())),
+            _ => None,
         }
-        StackItem::Struct(items) => {
-            let key = CompoundKey::Struct(items.id());
-            if let Some(existing) = seen.get(&key) {
-                return Ok(existing.clone());
+    }
+
+    fn open_frame(
+        item: &StackItem,
+        seen: &mut HashMap<CompoundKey, StackItem>,
+    ) -> Option<Result<Frame, StackItem>> {
+        match item {
+            StackItem::Array(items) => {
+                let key = CompoundKey::Array(items.id());
+                if let Some(existing) = seen.get(&key) {
+                    return Some(Err(existing.clone()));
+                }
+                let copy = neo_vm::stack_item::Array::new(Vec::new());
+                let target = StackItem::Array(copy.clone());
+                seen.insert(key, target.clone());
+                Some(Ok(Frame {
+                    sink: Sink::Array(copy),
+                    target,
+                    source: items.items().into_iter(),
+                }))
             }
-            let mut cloned_items = Vec::with_capacity(items.len());
-            for element in items.iter() {
-                cloned_items.push(clone_stack_item_as_immutable(&element, seen, count)?);
+            StackItem::Struct(items) => {
+                let key = CompoundKey::Struct(items.id());
+                if let Some(existing) = seen.get(&key) {
+                    return Some(Err(existing.clone()));
+                }
+                let copy = neo_vm::stack_item::Struct::new(Vec::new());
+                let target = StackItem::Struct(copy.clone());
+                seen.insert(key, target.clone());
+                Some(Ok(Frame {
+                    sink: Sink::Struct(copy),
+                    target,
+                    source: items.items().into_iter(),
+                }))
             }
-            let cloned_item = StackItem::from_struct(cloned_items);
-            if let StackItem::Struct(s) = &cloned_item {
-                s.set_read_only(true);
+            StackItem::Map(entries) => {
+                let key = CompoundKey::Map(entries.id());
+                if let Some(existing) = seen.get(&key) {
+                    return Some(Err(existing.clone()));
+                }
+                let copy = neo_vm::stack_item::Map::new(Vec::new());
+                let target = StackItem::Map(copy.clone());
+                seen.insert(key, target.clone());
+                let mut keys = Vec::with_capacity(entries.len());
+                let mut values = Vec::with_capacity(entries.len());
+                for (entry_key, entry_value) in entries.iter() {
+                    // C# `Map.DeepCopy` copies primitive keys directly without incrementing `count`.
+                    keys.push(entry_key);
+                    values.push(entry_value);
+                }
+                Some(Ok(Frame {
+                    sink: Sink::Map {
+                        map: copy,
+                        keys: keys.into_iter(),
+                        values: values.into_iter(),
+                        pending_key: None,
+                    },
+                    target,
+                    source: Vec::new().into_iter(),
+                }))
             }
-            seen.insert(key, cloned_item.clone());
-            Ok(cloned_item)
+            _ => None,
         }
-        StackItem::Map(entries) => {
-            let key = CompoundKey::Map(entries.id());
-            if let Some(existing) = seen.get(&key) {
-                return Ok(existing.clone());
+    }
+
+    fn next_child(frame: &mut Frame) -> Option<StackItem> {
+        match &mut frame.sink {
+            Sink::Array(_) | Sink::Struct(_) => frame.source.next(),
+            Sink::Map {
+                keys,
+                values,
+                pending_key,
+                ..
+            } => {
+                let key = keys.next()?;
+                let value = values.next()?;
+                *pending_key = Some(key);
+                Some(value)
             }
-            let mut cloned_entries = Vec::with_capacity(entries.len());
-            for (entry_key, entry_value) in entries.iter() {
-                // C# `Map.DeepCopy` copies primitive keys directly without incrementing `count`.
-                let cloned_key = entry_key.clone();
-                let cloned_value = clone_stack_item_as_immutable(&entry_value, seen, count)?;
-                cloned_entries.push((cloned_key, cloned_value));
+        }
+    }
+
+    fn accept_child(frame: &mut Frame, value: StackItem) -> Result<(), String> {
+        match &mut frame.sink {
+            Sink::Array(arr) => {
+                let _ = arr.push(value);
+                Ok(())
             }
-            let cloned_item = StackItem::from_map(cloned_entries);
-            if let StackItem::Map(map) = &cloned_item {
-                map.set_read_only(true);
+            Sink::Struct(s) => {
+                let _ = s.push(value);
+                Ok(())
             }
-            seen.insert(key, cloned_item.clone());
-            Ok(cloned_item)
+            Sink::Map {
+                map, pending_key, ..
+            } => {
+                if let Some(key) = pending_key.take() {
+                    map.set(key, value).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_frame(frame: Frame) -> StackItem {
+        match &frame.target {
+            StackItem::Array(arr) => arr.set_read_only(true),
+            StackItem::Struct(s) => s.set_read_only(true),
+            StackItem::Map(map) => map.set_read_only(true),
+            _ => {}
+        }
+        frame.target
+    }
+
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut pending = Some(root.clone());
+    let mut cloned = StackItem::Null;
+
+    loop {
+        if let Some(item) = pending.take() {
+            // C# counts every visited item, including repeated references.
+            *count += 1;
+            if let Some(leaf) = clone_leaf(&item) {
+                cloned = leaf;
+            } else {
+                match open_frame(&item, seen) {
+                    Some(Ok(mut frame)) => match next_child(&mut frame) {
+                        Some(child) => {
+                            frames.push(frame);
+                            pending = Some(child);
+                            continue;
+                        }
+                        None => {
+                            cloned = finish_frame(frame);
+                        }
+                    },
+                    Some(Err(existing)) => {
+                        cloned = existing;
+                    }
+                    None => unreachable!("all StackItem variants handled"),
+                }
+            }
+        }
+
+        let Some(top) = frames.last_mut() else {
+            return Ok(cloned);
+        };
+        let value = std::mem::replace(&mut cloned, StackItem::Null);
+        accept_child(top, value)?;
+
+        if let Some(next) = next_child(top) {
+            pending = Some(next);
+        } else {
+            let frame = frames.pop().expect("open frame");
+            cloned = finish_frame(frame);
         }
     }
 }
@@ -373,6 +536,27 @@ mod tests {
     }
 
     #[test]
+    fn into_notification_state_counted_keeps_primitive_state_without_copying() {
+        let state = vec![
+            StackItem::from_byte_string(vec![1u8, 2, 3]),
+            StackItem::null(),
+            StackItem::from_i64(42),
+            StackItem::from_buffer(vec![4u8, 5]),
+        ];
+        let (converted, count) = into_notification_state_counted(state).expect("convert state");
+        assert_eq!(count, 5);
+        assert_eq!(
+            converted,
+            vec![
+                StackItem::from_byte_string(vec![1u8, 2, 3]),
+                StackItem::Null,
+                StackItem::from_i64(42),
+                StackItem::from_byte_string(vec![4u8, 5]),
+            ]
+        );
+    }
+
+    #[test]
     fn clone_notification_state_marks_compounds_readonly_and_excludes_map_keys_from_count() {
         let map = StackItem::from_map(vec![
             (StackItem::from_byte_string(b"k1"), StackItem::from_int(1)),
@@ -385,5 +569,36 @@ mod tests {
             panic!("expected map");
         };
         assert!(cloned_map.is_read_only());
+    }
+
+    #[test]
+    fn clone_notification_state_handles_deep_nesting_and_cycles_without_stack_overflow() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut deep = StackItem::from_array(Vec::<StackItem>::new());
+                for _ in 0..50_000 {
+                    deep = StackItem::from_array(vec![deep]);
+                }
+                let (cloned, count) =
+                    clone_notification_state_counted(&[deep]).expect("clone deep");
+                assert_eq!(count, 50_002);
+                assert_eq!(cloned.len(), 1);
+
+                let cyc_arr = neo_vm::stack_item::Array::new(Vec::new());
+                cyc_arr.push(StackItem::Array(cyc_arr.clone())).unwrap();
+                let (cloned_cyc, cyc_count) =
+                    clone_notification_state_counted(&[StackItem::Array(cyc_arr.clone())])
+                        .expect("clone cycle");
+                assert!(cyc_count >= 2);
+                let StackItem::Array(cloned_root) = &cloned_cyc[0] else {
+                    panic!("expected cloned cyclic array");
+                };
+                assert!(cloned_root.is_read_only());
+                cyc_arr.clear().unwrap();
+            })
+            .expect("spawn small-stack test thread")
+            .join()
+            .expect("deep notification clone should not overflow stack");
     }
 }

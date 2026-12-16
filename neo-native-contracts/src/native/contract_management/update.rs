@@ -77,9 +77,6 @@ impl ContractManagement {
             let mut reader = MemoryReader::new(&nef_bytes);
             let nef = <NefFile as neo_codec::Serializable>::deserialize(&mut reader)
                 .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
-            if reader.remaining() != 0 {
-                return Err(Error::serialization("Invalid NEF file: trailing bytes"));
-            }
 
             Self::validate_nef_file(&nef)?;
             contract.nef = nef;

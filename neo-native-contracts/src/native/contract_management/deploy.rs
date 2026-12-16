@@ -39,10 +39,13 @@ impl ContractManagement {
             )));
         }
 
-        // Require Transaction container / sender
-        let sender = engine
-            .get_transaction_sender()
-            .ok_or_else(|| Error::invalid_operation("Deploy must be invoked by a transaction"))?;
+        // Require Transaction container (matching C# `engine.ScriptContainer is Transaction tx`,
+        // which does not read `tx.Sender` until after charging deployment fee and validating NEF/manifest).
+        if !engine.has_transaction_container() {
+            return Err(Error::invalid_operation(
+                "Deploy must be invoked by a transaction",
+            ));
+        }
 
         // 3. Reject empty NEF / manifest before charging deployment fee
         if nef_file.is_empty() {
@@ -84,13 +87,10 @@ impl ContractManagement {
             ));
         }
 
-        // 5. Parse and validate NEF file
+        // 5. Parse and validate NEF file (matches C# `nefFile.AsSerializable<NefFile>()`, which ignores trailing bytes)
         let mut reader = MemoryReader::new(&nef_file);
         let nef = <NefFile as neo_codec::Serializable>::deserialize(&mut reader)
             .map_err(|e| Error::serialization(format!("Invalid NEF file: {e}")))?;
-        if reader.remaining() != 0 {
-            return Err(Error::serialization("Invalid NEF file: trailing bytes"));
-        }
 
         Self::validate_nef_file(&nef)?;
 
@@ -101,15 +101,20 @@ impl ContractManagement {
         // until `HF_Huyao`, so the duplicate rule below is height dependent.
         Self::validate_manifest(&manifest, !engine.is_hardfork_enabled(Hardfork::HfHuyao))?;
 
-        // Calculate contract hash
-        let contract_hash = Self::calculate_contract_hash(&sender, nef.checksum, &manifest.name);
-        Self::validate_manifest_groups(&manifest, &contract_hash)?;
-        Self::validate_manifest_serialization(&manifest, engine.execution_limits())?;
-
         let strict = engine.is_hardfork_enabled(Hardfork::HfBasilisk);
         let script = validate_script(&nef.script, strict)
             .map_err(|e| Error::invalid_data(format!("Invalid contract script: {e}")))?;
         Self::validate_script_and_abi(&script, &manifest.abi)?;
+
+        // Resolve sender right where C# evaluates `tx.Sender` -> `Signers[0].Account`.
+        let sender = engine.get_transaction_sender().ok_or_else(|| {
+            Error::invalid_operation("Deploy transaction must have at least one signer")
+        })?;
+
+        // Calculate contract hash
+        let contract_hash = Self::calculate_contract_hash(&sender, nef.checksum, &manifest.name);
+        Self::validate_manifest_groups(&manifest, &contract_hash)?;
+        Self::validate_manifest_serialization(&manifest, engine.execution_limits())?;
 
         // Ensure hash is not blocked by policy
         let policy = PolicyContract::new();

@@ -106,6 +106,17 @@ impl ContractParameter {
     ///
     /// [`Self::to_json`] is the exact inverse of this method.
     pub fn from_json(json: &JsonValue) -> Result<Self, String> {
+        Self::from_json_depth(json, 0)
+    }
+
+    fn from_json_depth(json: &JsonValue, depth: usize) -> Result<Self, String> {
+        const MAX_CONTRACT_PARAMETER_JSON_DEPTH: usize = 64;
+        const MAX_INTEGER_DECIMAL_LEN: usize = 1024;
+
+        if depth > MAX_CONTRACT_PARAMETER_JSON_DEPTH {
+            return Err("ContractParameter nesting depth exceeds maximum".to_string());
+        }
+
         let type_str = json["type"]
             .as_str()
             .ok_or_else(|| "Missing 'type' field".to_string())?;
@@ -168,6 +179,9 @@ impl ContractParameter {
                     number @ JsonValue::Number(_) => number.to_string(),
                     _ => return Err("Invalid integer value".to_string()),
                 };
+                if text.len() > MAX_INTEGER_DECIMAL_LEN {
+                    return Err("Integer string exceeds maximum length".to_string());
+                }
                 let v = BigInt::parse_bytes(text.as_bytes(), 10)
                     .ok_or_else(|| format!("Invalid integer value: {text}"))?;
                 ContractParameterValue::Integer(v)
@@ -233,7 +247,10 @@ impl ContractParameter {
                 let arr = value_json
                     .as_array()
                     .ok_or_else(|| "Invalid Array, expected JSON array".to_string())?;
-                let params: Result<Vec<_>, _> = arr.iter().map(Self::from_json).collect();
+                let params: Result<Vec<_>, _> = arr
+                    .iter()
+                    .map(|elem| Self::from_json_depth(elem, depth + 1))
+                    .collect();
                 ContractParameterValue::Array(params?)
             }
             ContractParameterType::Map => {
@@ -243,8 +260,8 @@ impl ContractParameter {
                 let pairs: Result<Vec<_>, String> = arr
                     .iter()
                     .map(|entry| {
-                        let key = Self::from_json(&entry["key"])?;
-                        let value = Self::from_json(&entry["value"])?;
+                        let key = Self::from_json_depth(&entry["key"], depth + 1)?;
+                        let value = Self::from_json_depth(&entry["value"], depth + 1)?;
                         Ok((key, value))
                     })
                     .collect();
@@ -630,5 +647,24 @@ mod tests {
                 "{empty_type} with non-null value must fail"
             );
         }
+    }
+
+    #[test]
+    fn contract_parameter_from_json_rejects_excessive_depth_and_integer_digits() {
+        let mut nested = serde_json::json!({"type": "Integer", "value": "1"});
+        for _ in 0..70 {
+            nested = serde_json::json!({"type": "Array", "value": [nested]});
+        }
+        assert!(
+            ContractParameter::from_json(&nested).is_err(),
+            "JSON parameter nested beyond MAX_CONTRACT_PARAMETER_JSON_DEPTH must fail"
+        );
+
+        let oversized_digits = format!("1{}", "0".repeat(1_025));
+        let oversized_int = serde_json::json!({"type": "Integer", "value": oversized_digits});
+        assert!(
+            ContractParameter::from_json(&oversized_int).is_err(),
+            "JSON integer exceeding MAX_INTEGER_DECIMAL_LEN must fail"
+        );
     }
 }

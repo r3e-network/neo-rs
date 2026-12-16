@@ -3,7 +3,6 @@ use super::*;
 use super::actor::ConsensusActorMessage;
 
 use neo_actors::ActorRef;
-use neo_codec::{MemoryReader, Serializable};
 use neo_consensus::ConsensusSigner;
 use neo_p2p::p2p::{
     MessageCommand, MessageHandlerSubscription,
@@ -121,12 +120,17 @@ impl MessageReceivedHandler for DbftMessageFilter {
             return true;
         }
 
-        let mut reader = MemoryReader::new(&message.payload_raw);
-        let Ok(tx) = Transaction::deserialize(&mut reader) else {
+        // Wire format of Transaction: [version: u8][nonce: u32][system_fee: i64]...
+        // Reading the 8-byte system_fee header field directly avoids allocating
+        // and deserializing full signers/attributes/scripts/witnesses on every P2P tx.
+        let Some(fee_bytes) = message.payload_raw.get(5..13) else {
             return true;
         };
-
-        tx.system_fee() <= self.max_block_system_fee
+        let Ok(fee_array) = <[u8; 8]>::try_from(fee_bytes) else {
+            return true;
+        };
+        let system_fee = i64::from_le_bytes(fee_array);
+        system_fee <= self.max_block_system_fee
     }
 }
 

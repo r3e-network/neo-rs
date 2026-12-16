@@ -82,6 +82,10 @@ impl CommittingHandler for StateServiceCommitHandlers {
         StateServiceCommitHandlers::needs_execution_receipts(self)
     }
 
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        false
+    }
+
     fn blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,
@@ -136,6 +140,10 @@ impl CommittingHandler for StateServiceCommitHandlers {
 
 // Implement CommittedHandler trait (runtime glue over the port-typed hook).
 impl CommittedHandler for StateServiceCommitHandlers {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
     fn blockchain_committed_handler(
         &self,
         system: &dyn std::any::Any,

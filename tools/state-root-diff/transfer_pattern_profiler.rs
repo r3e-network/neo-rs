@@ -97,7 +97,7 @@ fn skip_block(file: &mut File, height: u32) -> Result<()> {
     file.read_exact(&mut length)
         .with_context(|| format!("missing block length at {height}"))?;
     let length = i32::from_le_bytes(length);
-    if length <= 0 {
+    if length <= 0 || length > 64 * 1024 * 1024 {
         bail!("invalid block length at {height}");
     }
     file.seek(SeekFrom::Current(i64::from(length)))?;

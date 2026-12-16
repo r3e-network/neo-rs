@@ -69,7 +69,7 @@ fn test_rocksdb_features_are_opt_in_at_the_storage_owner() {
     );
     assert_eq!(
         manifest_assignment("neo-node/Cargo.toml", "[features]", "full"),
-        "[\"neo-storage/rocksdb\", \"neofs-sync\"]"
+        "[\"neo-storage/rocksdb\", \"mdbx\", \"neofs-sync\"]"
     );
     assert_eq!(
         manifest_assignment("neo-validator/Cargo.toml", "[features]", "rocksdb"),

@@ -150,7 +150,8 @@ impl Secp256r1Crypto {
             &ring::signature::ECDSA_P256_SHA256_FIXED,
             uncompressed_public_key,
         );
-        Ok(key.verify(message, signature.as_slice()).is_ok())
+        let result = key.verify(message, signature.as_slice()).is_ok();
+        Ok(result)
     }
 
     /// Verifies a secp256r1 signature over a 32-byte message prehash.
@@ -167,12 +168,8 @@ impl Secp256r1Crypto {
         signature: &[u8; 64],
         public_key: &[u8],
     ) -> CryptoResult<bool> {
-        if !is_supported_sec1_point(public_key) {
-            return Err(CryptoError::invalid_key(
-                "Invalid public key: unsupported secp256r1 SEC1 encoding",
-            ));
-        }
-        let public_key = P256PublicKey::from_sec1_bytes(public_key)
+        let uncompressed = Self::decompress_uncompressed(public_key)?;
+        let public_key = P256PublicKey::from_sec1_bytes(&uncompressed)
             .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
         let verifying_key = VerifyingKey::from(public_key);
         let signature = Signature::try_from(signature.as_slice())

@@ -259,8 +259,11 @@ fn account_gap(
     observe: &mut impl FnMut(Observation),
     config: &SweepConfig,
 ) -> Result<()> {
+    let checked_end = index.stats().max_height.map_or(from, |max| {
+        u64::from(max).saturating_add(1).min(to).max(from)
+    });
     let mut height = from;
-    while height < to {
+    while height < checked_end {
         let height32 = u32::try_from(height).context("height exceeds u32")?;
         outcome.missing_local += 1;
         outcome.first_missing_local.get_or_insert(height32);
@@ -282,6 +285,24 @@ fn account_gap(
             decode_errors: outcome.decode_errors,
         });
         height += 1;
+    }
+    if checked_end < to {
+        let tail_count = to - checked_end;
+        let first_tail = u32::try_from(checked_end).context("height exceeds u32")?;
+        let last_tail = u32::try_from(to - 1).context("height exceeds u32")?;
+        outcome.missing_local += tail_count;
+        outcome.first_missing_local.get_or_insert(first_tail);
+        outcome.missing_reference += tail_count;
+        outcome.first_missing_reference.get_or_insert(first_tail);
+        observe(Observation {
+            height: last_tail,
+            processed: to - u64::from(config.start),
+            matches: outcome.matches,
+            mismatches: outcome.mismatches,
+            missing_local: outcome.missing_local,
+            missing_reference: outcome.missing_reference,
+            decode_errors: outcome.decode_errors,
+        });
     }
     Ok(())
 }

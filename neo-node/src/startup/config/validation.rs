@@ -128,10 +128,33 @@ pub(crate) fn validate_node_config_with_wallet(
         );
     }
 
+    // Validate betterstack telemetry limits against DoS-scale allocations
+    if let Some(betterstack) = config
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.betterstack.as_ref())
+    {
+        if betterstack.batch_size > 10_000 {
+            anyhow::bail!(
+                "telemetry.betterstack.batch_size ({}) must not exceed 10000",
+                betterstack.batch_size
+            );
+        }
+        if betterstack.max_queue > 1_000_000 {
+            anyhow::bail!(
+                "telemetry.betterstack.max_queue ({}) must not exceed 1000000",
+                betterstack.max_queue
+            );
+        }
+    }
+
     // Validate max connections
     if let Some(max_conn) = rpc_config.max_connections {
         if max_conn == 0 {
             anyhow::bail!("RPC max_connections must be greater than 0");
+        }
+        if max_conn > 100_000 {
+            anyhow::bail!("RPC max_connections ({max_conn}) exceeds maximum allowed 100000");
         }
         if max_conn > 10000 {
             warn!("RPC max_connections ({max_conn}) is very high, may impact performance");
@@ -178,6 +201,11 @@ pub(crate) fn validate_node_config_with_wallet(
         if let Some(max_block_size) = dbft.max_block_size {
             if max_block_size == 0 {
                 anyhow::bail!("dBFT max_block_size must be greater than 0");
+            }
+            if max_block_size > 64_000_000 {
+                anyhow::bail!(
+                    "dBFT max_block_size ({max_block_size}) exceeds maximum allowed 64000000"
+                );
             }
             if max_block_size > 10_000_000 {
                 // 10MB

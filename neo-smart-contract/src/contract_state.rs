@@ -5,14 +5,22 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::method_token::MethodToken;
-use crate::{helper::Helper, manifest::ContractManifest};
+use crate::{
+    helper::Helper,
+    manifest::{
+        ContractAbi, ContractEventDescriptor, ContractGroup, ContractManifest,
+        ContractMethodDescriptor, ContractParameterDefinition, ContractPermission,
+        ContractPermissionDescriptor, WildCardContainer,
+    },
+};
 use neo_codec::serializable::helper::{
     get_var_size_bytes, get_var_size_serializable_slice, get_var_size_str,
 };
+use neo_codec::var_int;
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::{Base64, Crypto};
 use neo_primitives::UInt160;
-use neo_vm::{Interoperable, StackItem};
+use neo_vm::{ExecutionEngineLimits, Interoperable, StackItem, StackItemType};
 use neo_vm::{OpCode, StackValue};
 use num_traits::ToPrimitive;
 use serde_json::{Value, json};
@@ -106,6 +114,262 @@ impl ContractState {
             "nef": self.nef.to_json(),
             "manifest": manifest,
         }))
+    }
+
+    /// Serializes the contract state directly into the NeoVM binary stack-item
+    /// layout, byte-for-byte matching
+    /// `BinarySerializer::serialize_stack_value(&self.to_stack_value(), limits)`
+    /// without materialising the intermediate `StackValue`/`StackItem` trees.
+    pub fn serialize_binary_stack_value(
+        &self,
+        limits: &ExecutionEngineLimits,
+    ) -> Result<Vec<u8>, String> {
+        let mut writer = ContractStateBinaryWriter::new(limits);
+        writer.write_contract_state(self)?;
+        Ok(writer.out)
+    }
+}
+
+/// Direct binary writer mirroring the `StackValue` projection of
+/// [`ContractState`] and the `StackItem` serialization layout, including its
+/// item-count and byte-size limit checks.
+struct ContractStateBinaryWriter {
+    out: Vec<u8>,
+    max_size: usize,
+    remaining_items: i64,
+}
+
+impl ContractStateBinaryWriter {
+    fn new(limits: &ExecutionEngineLimits) -> Self {
+        Self {
+            out: Vec::with_capacity(256),
+            max_size: limits.max_item_size as usize,
+            remaining_items: i64::from(limits.max_stack_size),
+        }
+    }
+
+    #[inline]
+    fn begin_item(&mut self) -> Result<(), String> {
+        self.remaining_items -= 1;
+        if self.remaining_items < 0 {
+            return Err("Too many items".to_string());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_size(&self) -> Result<(), String> {
+        if self.out.len() > self.max_size {
+            Err("Serialized data exceeds limit".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_null(&mut self) -> Result<(), String> {
+        self.begin_item()?;
+        self.out.push(StackItemType::Any.to_byte());
+        self.check_size()
+    }
+
+    fn write_bool(&mut self, value: bool) -> Result<(), String> {
+        self.begin_item()?;
+        self.out.push(StackItemType::Boolean.to_byte());
+        self.out.push(u8::from(value));
+        self.check_size()
+    }
+
+    fn write_integer_i64(&mut self, value: i64) -> Result<(), String> {
+        self.begin_item()?;
+        self.out.push(StackItemType::Integer.to_byte());
+        if value == 0 {
+            self.out.push(0);
+        } else {
+            let bytes = value.to_le_bytes();
+            let mut len = bytes.len();
+            while len > 1 {
+                let last = bytes[len - 1];
+                let prev = bytes[len - 2];
+                let redundant_sign_byte =
+                    (last == 0x00 && prev & 0x80 == 0) || (last == 0xff && prev & 0x80 != 0);
+                if !redundant_sign_byte {
+                    break;
+                }
+                len -= 1;
+            }
+            var_int::write_var_bytes(&bytes[..len], &mut self.out);
+        }
+        self.check_size()
+    }
+
+    fn write_bytestring(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.begin_item()?;
+        self.out.push(StackItemType::ByteString.to_byte());
+        var_int::write_var_bytes(bytes, &mut self.out);
+        self.check_size()
+    }
+
+    fn write_container_header(
+        &mut self,
+        item_type: StackItemType,
+        len: usize,
+    ) -> Result<(), String> {
+        self.begin_item()?;
+        self.out.push(item_type.to_byte());
+        var_int::write_var_int(len as u64, &mut self.out);
+        self.check_size()
+    }
+
+    fn write_contract_state(&mut self, state: &ContractState) -> Result<(), String> {
+        self.write_container_header(StackItemType::Array, 5)?;
+        self.write_integer_i64(i64::from(state.id))?;
+        self.write_integer_i64(i64::from(state.update_counter))?;
+        let hash_bytes = state.hash.as_bytes();
+        self.write_bytestring(&hash_bytes)?;
+        let nef_bytes = state.nef.to_bytes();
+        self.write_bytestring(&nef_bytes)?;
+        self.write_manifest(&state.manifest)
+    }
+
+    fn write_manifest(&mut self, manifest: &ContractManifest) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 8)?;
+        self.write_bytestring(manifest.name.as_bytes())?;
+
+        self.write_container_header(StackItemType::Array, manifest.groups.len())?;
+        for group in &manifest.groups {
+            self.write_group(group)?;
+        }
+
+        let mut features: Vec<(&String, &Value)> = manifest.features.iter().collect();
+        features.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        self.write_container_header(StackItemType::Map, features.len())?;
+        for (key, value) in features {
+            self.write_bytestring(key.as_bytes())?;
+            let encoded = neo_vm::JsonSerializer::encode_value_csharp_compatible(value);
+            self.write_bytestring(&encoded)?;
+        }
+
+        self.write_container_header(StackItemType::Array, manifest.supported_standards.len())?;
+        for standard in &manifest.supported_standards {
+            self.write_bytestring(standard.as_bytes())?;
+        }
+
+        self.write_abi(&manifest.abi)?;
+
+        self.write_container_header(StackItemType::Array, manifest.permissions.len())?;
+        for permission in &manifest.permissions {
+            self.write_permission(permission)?;
+        }
+
+        match &manifest.trusts {
+            WildCardContainer::Wildcard => self.write_null()?,
+            WildCardContainer::List(trusts) => {
+                self.write_container_header(StackItemType::Array, trusts.len())?;
+                for trust in trusts {
+                    self.write_permission_descriptor(trust)?;
+                }
+            }
+        }
+
+        match &manifest.extra {
+            Some(extra) => {
+                let encoded =
+                    crate::manifest::contract_manifest::json::encode_extra_csharp_compatible(extra);
+                self.write_bytestring(&encoded)?;
+            }
+            None => self.write_bytestring(b"null")?,
+        }
+        Ok(())
+    }
+
+    fn write_group(&mut self, group: &ContractGroup) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 2)?;
+        let pub_key_bytes = group.pub_key.encode_point(true).unwrap_or_else(|e| {
+            tracing::error!("Failed to encode ECPoint: {e}");
+            group.pub_key.to_bytes()
+        });
+        self.write_bytestring(&pub_key_bytes)?;
+        self.write_bytestring(&group.signature)
+    }
+
+    fn write_abi(&mut self, abi: &ContractAbi) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 2)?;
+        self.write_container_header(StackItemType::Array, abi.methods.len())?;
+        for method in &abi.methods {
+            self.write_method(method)?;
+        }
+        self.write_container_header(StackItemType::Array, abi.events.len())?;
+        for event in &abi.events {
+            self.write_event(event)?;
+        }
+        Ok(())
+    }
+
+    fn write_method(&mut self, method: &ContractMethodDescriptor) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 5)?;
+        self.write_name_and_parameters(&method.name, &method.parameters)?;
+        self.write_integer_i64(i64::from(method.return_type as u8))?;
+        self.write_integer_i64(i64::from(method.offset))?;
+        self.write_bool(method.safe)
+    }
+
+    fn write_event(&mut self, event: &ContractEventDescriptor) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 2)?;
+        self.write_name_and_parameters(&event.name, &event.parameters)
+    }
+
+    fn write_name_and_parameters(
+        &mut self,
+        name: &str,
+        parameters: &[ContractParameterDefinition],
+    ) -> Result<(), String> {
+        self.write_bytestring(name.as_bytes())?;
+        self.write_container_header(StackItemType::Array, parameters.len())?;
+        for parameter in parameters {
+            self.write_parameter(parameter)?;
+        }
+        Ok(())
+    }
+
+    fn write_parameter(&mut self, parameter: &ContractParameterDefinition) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 2)?;
+        self.write_bytestring(parameter.name.as_bytes())?;
+        self.write_integer_i64(i64::from(parameter.param_type as u8))
+    }
+
+    fn write_permission(&mut self, permission: &ContractPermission) -> Result<(), String> {
+        self.write_container_header(StackItemType::Struct, 2)?;
+        self.write_permission_descriptor(&permission.contract)?;
+        match &permission.methods {
+            WildCardContainer::Wildcard => self.write_null()?,
+            WildCardContainer::List(methods) => {
+                self.write_container_header(StackItemType::Array, methods.len())?;
+                for method in methods {
+                    self.write_bytestring(method.as_bytes())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_permission_descriptor(
+        &mut self,
+        descriptor: &ContractPermissionDescriptor,
+    ) -> Result<(), String> {
+        match descriptor {
+            ContractPermissionDescriptor::Wildcard => self.write_null(),
+            ContractPermissionDescriptor::Hash(hash) => {
+                let bytes = hash.as_bytes();
+                self.write_bytestring(&bytes)
+            }
+            ContractPermissionDescriptor::Group(group) => {
+                let bytes = group.encode_point(true).unwrap_or_else(|e| {
+                    tracing::error!("Failed to encode group key: {e}");
+                    group.to_bytes()
+                });
+                self.write_bytestring(&bytes)
+            }
+        }
     }
 }
 
@@ -521,5 +785,131 @@ mod tests {
         let expected = StackItem::try_from(state.to_stack_value()).unwrap();
 
         assert_eq!(state.to_stack_item().unwrap(), expected);
+    }
+
+    #[test]
+    fn contract_state_direct_binary_serialization_matches_stack_value_serialization() {
+        use crate::manifest::{
+            ContractAbi, ContractEventDescriptor, ContractGroup, ContractMethodDescriptor,
+            ContractParameterDefinition, ContractPermission, ContractPermissionDescriptor,
+            WildCardContainer,
+        };
+        use neo_cryptography::{ECCurve, ECPoint, Hex};
+        use neo_primitives::ContractParameterType;
+        use neo_vm::BinarySerializer;
+        use serde_json::json;
+
+        let group_key = ECPoint::decode_compressed_with_curve(
+            ECCurve::Secp256r1,
+            &Hex::try_decode("036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+                .unwrap(),
+        )
+        .unwrap();
+        let parameters = vec![
+            ContractParameterDefinition::new("account".to_string(), ContractParameterType::Hash160)
+                .unwrap(),
+            ContractParameterDefinition::new("amount".to_string(), ContractParameterType::Integer)
+                .unwrap(),
+        ];
+        let mut manifest = ContractManifest::new("rich".to_string());
+        manifest
+            .groups
+            .push(ContractGroup::new(group_key.clone(), vec![0xAB; 64]));
+        manifest.features.insert(
+            "com.example.feature".to_string(),
+            json!({"enabled": true, "version": 2}),
+        );
+        manifest.supported_standards = vec!["NEP-17".to_string(), "NEP-11".to_string()];
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "transfer".to_string(),
+                    parameters.clone(),
+                    ContractParameterType::Boolean,
+                    7,
+                    true,
+                )
+                .unwrap(),
+                ContractMethodDescriptor::new(
+                    "balanceOf".to_string(),
+                    parameters[..1].to_vec(),
+                    ContractParameterType::Integer,
+                    3,
+                    true,
+                )
+                .unwrap(),
+            ],
+            vec![ContractEventDescriptor::new("Transfer".to_string(), parameters).unwrap()],
+        );
+        manifest.permissions = vec![
+            ContractPermission::default_wildcard(),
+            ContractPermission::new(
+                ContractPermissionDescriptor::Hash(UInt160::from_bytes(&[9u8; 20]).unwrap()),
+                WildCardContainer::List(vec!["transfer".to_string(), "balanceOf".to_string()]),
+            ),
+            ContractPermission::new(
+                ContractPermissionDescriptor::Group(group_key),
+                WildCardContainer::List(Vec::new()),
+            ),
+        ];
+        manifest.trusts = WildCardContainer::List(vec![
+            ContractPermissionDescriptor::Hash(UInt160::from_bytes(&[5u8; 20]).unwrap()),
+            ContractPermissionDescriptor::Wildcard,
+        ]);
+        manifest.extra = Some(json!({"x": [1, "two"]}));
+        let mut state = ContractState::new(
+            -3,
+            UInt160::from_bytes(&[7u8; 20]).unwrap(),
+            NefFile::new("neo-test".to_string(), vec![0x11, 0x22, 0x33]),
+            manifest,
+        );
+        state.update_counter = 42;
+
+        let limits = ExecutionEngineLimits::default();
+        let expected = BinarySerializer::serialize_stack_value(&state.to_stack_value(), &limits)
+            .expect("stack value serialization");
+        let actual = state
+            .serialize_binary_stack_value(&limits)
+            .expect("direct serialization");
+        assert_eq!(actual, expected);
+
+        let mut wildcard_manifest = ContractManifest::new_native("native".to_string());
+        wildcard_manifest.supported_standards = vec!["NEP-17".to_string()];
+        let wildcard_state = ContractState::new(
+            1,
+            UInt160::from_bytes(&[2u8; 20]).unwrap(),
+            NefFile::new("neo-core-v3.0".to_string(), vec![0x40]),
+            wildcard_manifest,
+        );
+        let expected_wildcard =
+            BinarySerializer::serialize_stack_value(&wildcard_state.to_stack_value(), &limits)
+                .expect("stack value serialization");
+        assert_eq!(
+            wildcard_state
+                .serialize_binary_stack_value(&limits)
+                .expect("direct serialization"),
+            expected_wildcard
+        );
+
+        let small_items = ExecutionEngineLimits {
+            max_stack_size: 3,
+            ..limits
+        };
+        assert_eq!(
+            state
+                .serialize_binary_stack_value(&small_items)
+                .unwrap_err(),
+            BinarySerializer::serialize_stack_value(&state.to_stack_value(), &small_items)
+                .unwrap_err()
+        );
+        let small_size = ExecutionEngineLimits {
+            max_item_size: 8,
+            ..limits
+        };
+        assert_eq!(
+            state.serialize_binary_stack_value(&small_size).unwrap_err(),
+            BinarySerializer::serialize_stack_value(&state.to_stack_value(), &small_size)
+                .unwrap_err()
+        );
     }
 }

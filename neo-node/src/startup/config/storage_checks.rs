@@ -3,14 +3,16 @@ use neo_protocol::ProtocolSettings;
 use std::path::Path;
 use tracing::{info, warn};
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "mdbx"))]
 use neo_native_contracts::ledger_contract::LedgerContract;
 #[cfg(feature = "full")]
 use neo_storage::persistence::providers::RocksDBStoreProvider;
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
+use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+#[cfg(any(feature = "full", feature = "mdbx"))]
 use neo_storage::persistence::storage::StorageConfig;
-#[cfg(feature = "full")]
-use neo_storage::persistence::{StoreCache, StoreProvider};
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use neo_storage::persistence::{Store, StoreCache, StoreProvider};
 
 /// Storage version identifier used for compatibility checking.
 ///
@@ -108,6 +110,15 @@ pub(crate) fn check_storage_access(
                     warn!("CURRENT file is empty, database may be corrupted");
                 }
             }
+            "mdbx" | "hybrid" | "tiered-mdbx" => {
+                let lock_file = path.join("mdbx.lck");
+                if lock_file.exists() {
+                    info!(
+                        "MDBX lock file present at {}; active readers/writers will coordinate via MVCC",
+                        lock_file.display()
+                    );
+                }
+            }
             "memory" => {
                 // Memory backend doesn't persist to disk
                 warn!("Using memory backend - all data will be lost on restart");
@@ -199,22 +210,49 @@ pub(crate) fn check_storage_network(
 /// authority, so it is opened read-only first. Only the block 0 mismatch is an
 /// error here: a store that cannot be inspected is left to the regular open,
 /// which reports the reason.
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "mdbx"))]
 pub(crate) fn check_storage_genesis(path: &str, settings: &ProtocolSettings) -> Result<()> {
     let path = Path::new(path);
-    // Without RocksDB's `CURRENT` file there is no database to inspect.
-    if !path.join("CURRENT").exists() {
+    let store: std::sync::Arc<dyn Store> = if path.join("mdbx.dat").exists() {
+        #[cfg(feature = "mdbx")]
+        {
+            let config = StorageConfig {
+                path: path.to_path_buf(),
+                read_only: true,
+                ..Default::default()
+            };
+            let Ok(store) =
+                MdbxStoreProvider::new(MdbxConfig::from_storage_config(config)).get_store("")
+            else {
+                return Ok(());
+            };
+            store
+        }
+        #[cfg(not(feature = "mdbx"))]
+        {
+            return Ok(());
+        }
+    } else if path.join("CURRENT").exists() {
+        #[cfg(feature = "full")]
+        {
+            let config = StorageConfig {
+                path: path.to_path_buf(),
+                read_only: true,
+                ..Default::default()
+            };
+            let Ok(store) = RocksDBStoreProvider::new(config).get_store("") else {
+                return Ok(());
+            };
+            store
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            return Ok(());
+        }
+    } else {
         return Ok(());
-    }
+    };
 
-    let config = StorageConfig {
-        path: path.to_path_buf(),
-        read_only: true,
-        ..Default::default()
-    };
-    let Ok(store) = RocksDBStoreProvider::new(config).get_store("") else {
-        return Ok(());
-    };
     let cache = StoreCache::new_from_snapshot(store.snapshot());
     let genesis = neo_ledger::create_genesis_block(settings).hash();
     let Some(first) = LedgerContract::new()
@@ -235,9 +273,9 @@ pub(crate) fn check_storage_genesis(path: &str, settings: &ProtocolSettings) -> 
     Ok(())
 }
 
-/// No persistent store exists without the `full` feature, so there is nothing
+/// No persistent store exists without the `full` or `mdbx` feature, so there is nothing
 /// to check.
-#[cfg(not(feature = "full"))]
+#[cfg(not(any(feature = "full", feature = "mdbx")))]
 pub(crate) fn check_storage_genesis(_path: &str, _settings: &ProtocolSettings) -> Result<()> {
     Ok(())
 }

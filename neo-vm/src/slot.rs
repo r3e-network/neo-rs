@@ -193,6 +193,13 @@ impl Slot {
         self.items.iter_mut()
     }
 
+    /// Provides raw mutable slice access for the VM burst loop when reading or
+    /// swapping primitive slot values without heap allocation.
+    #[inline(always)]
+    pub(crate) fn items_mut(&mut self) -> &mut [StackItem] {
+        &mut self.items
+    }
+
     /// Returns a copy of the underlying items as a Vec (matching C# Slot.ToArray semantics).
     #[must_use]
     pub fn to_vec(&self) -> Vec<StackItem> {

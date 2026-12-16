@@ -13,6 +13,10 @@ use std::sync::Arc;
 /// Maximum number of invocation-tree nodes captured per diagnostic run so
 /// adversarial `CALL` loops cannot allocate unbounded memory or stack frames.
 pub(crate) const MAX_DIAGNOSTIC_NODES: usize = 16_384;
+/// Maximum cumulative payload bytes deep-cloned across all diagnostic trace nodes.
+pub(crate) const MAX_DIAGNOSTIC_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum estimated byte size for a single captured diagnostic stack item.
+pub(crate) const MAX_DIAGNOSTIC_ITEM_BYTES: usize = 256 * 1024;
 
 /// Diagnostics helper mirroring `Neo.Plugins.RpcServer.Diagnostics.Diagnostic`.
 #[derive(Clone, Default)]
@@ -26,12 +30,14 @@ struct DiagnosticState {
     trace_root: Option<usize>,
     current_trace: Option<usize>,
     trace_truncated: bool,
+    captured_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct DiagnosticInvocation {
     pub(crate) hash: UInt160,
     pub(crate) children: Vec<DiagnosticInvocation>,
+    pub(crate) has_calls: bool,
     pub(crate) truncated: bool,
 }
 
@@ -106,12 +112,106 @@ fn syscall_signature(name: &str) -> Option<(usize, bool)> {
     }
 }
 
-fn stack_item_trace_json(item: &StackItem, max_stack_size: Option<usize>) -> Value {
-    stack_item_rpc_json(item, max_stack_size)
-        .unwrap_or_else(|err| Value::String(format!("error: {err}")))
+fn stack_item_trace_json_budgeted(
+    item: &StackItem,
+    max_stack_size: Option<usize>,
+    remaining_budget: &mut usize,
+) -> Result<Value, String> {
+    if *remaining_budget == 0 {
+        return Err("diagnostic response size budget exhausted".to_string());
+    }
+    let effective_limit =
+        Some(max_stack_size.map_or(*remaining_budget, |m| m.min(*remaining_budget)));
+    let value = match stack_item_rpc_json(item, effective_limit) {
+        Ok(value) => value,
+        Err(err) => Value::String(format!("error: {err}")),
+    };
+    let rendered_len = serde_json::to_string(&value)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if rendered_len > *remaining_budget {
+        *remaining_budget = 0;
+        return Err("diagnostic response size budget exhausted".to_string());
+    }
+    *remaining_budget -= rendered_len;
+    Ok(value)
 }
 
 impl DiagnosticState {
+    fn estimate_item_bytes(item: &StackItem, cap: usize) -> usize {
+        let mut total = 0usize;
+        let mut seen = std::collections::HashSet::<(u8, usize)>::new();
+        let mut work = vec![item.clone()];
+
+        while let Some(curr) = work.pop() {
+            let cost = match &curr {
+                StackItem::Null
+                | StackItem::Boolean(_)
+                | StackItem::Pointer(_)
+                | StackItem::InteropInterface(_) => 8,
+                StackItem::Integer(_) => 32,
+                StackItem::ByteString(bytes) => bytes.len().saturating_add(16),
+                StackItem::Buffer(buffer) => buffer.len().saturating_add(16),
+                StackItem::Array(array) => {
+                    let key = (0u8, array.id());
+                    if seen.insert(key) {
+                        array.with_items(|items| {
+                            work.extend(items.iter().cloned());
+                            items.len().saturating_mul(16).saturating_add(32)
+                        })
+                    } else {
+                        16
+                    }
+                }
+                StackItem::Struct(structure) => {
+                    let key = (1u8, structure.id());
+                    if seen.insert(key) {
+                        structure.with_items(|items| {
+                            work.extend(items.iter().cloned());
+                            items.len().saturating_mul(16).saturating_add(32)
+                        })
+                    } else {
+                        16
+                    }
+                }
+                StackItem::Map(map) => {
+                    let key = (2u8, map.id());
+                    if seen.insert(key) {
+                        map.with_items(|entries| {
+                            for (k, v) in entries.iter() {
+                                work.push(k.clone());
+                                work.push(v.clone());
+                            }
+                            entries.len().saturating_mul(32).saturating_add(32)
+                        })
+                    } else {
+                        16
+                    }
+                }
+            };
+            total = total.saturating_add(cost);
+            if total > cap {
+                return total;
+            }
+        }
+        total
+    }
+
+    fn clone_bounded_item(&mut self, item: &StackItem) -> StackItem {
+        if self.trace_truncated {
+            return StackItem::from_byte_string(b"<truncated>".to_vec());
+        }
+        let est = Self::estimate_item_bytes(item, MAX_DIAGNOSTIC_ITEM_BYTES);
+        if est > MAX_DIAGNOSTIC_ITEM_BYTES
+            || self.captured_bytes.saturating_add(est) > MAX_DIAGNOSTIC_TOTAL_BYTES
+        {
+            self.trace_truncated = true;
+            return StackItem::from_byte_string(b"<truncated>".to_vec());
+        }
+        self.captured_bytes = self.captured_bytes.saturating_add(est);
+        item.deep_clone()
+    }
+
     fn push_trace_child(&mut self, parent: usize, kind: TraceKind, make_current: bool) {
         if self.trace_truncated || self.trace_nodes.len() >= MAX_DIAGNOSTIC_NODES {
             self.trace_truncated = true;
@@ -187,6 +287,7 @@ impl DiagnosticState {
             let built = DiagnosticInvocation {
                 hash: finished.effective_hash,
                 children: finished.built_children,
+                has_calls: !self.trace_nodes[finished.index].calls.is_empty(),
                 truncated: finished.index == root_index && self.trace_truncated,
             };
 
@@ -198,7 +299,11 @@ impl DiagnosticState {
         }
     }
 
-    fn trace_snapshot_json(&self, max_stack_size: Option<usize>) -> Value {
+    fn trace_snapshot_json(
+        &self,
+        max_stack_size: Option<usize>,
+        remaining_budget: &mut usize,
+    ) -> Result<Value, String> {
         struct Frame {
             index: usize,
             child_cursor: usize,
@@ -206,7 +311,7 @@ impl DiagnosticState {
         }
 
         let Some(root_index) = self.trace_root else {
-            return Value::Null;
+            return Ok(Value::Null);
         };
 
         let mut stack = vec![Frame {
@@ -242,12 +347,13 @@ impl DiagnosticState {
                 &self.trace_nodes[finished.index].kind,
                 finished.built_calls,
                 max_stack_size,
-            );
+                remaining_budget,
+            )?;
 
             if let Some(parent) = stack.last_mut() {
                 parent.built_calls.push(built);
             } else {
-                return built;
+                return Ok(built);
             }
         }
     }
@@ -256,7 +362,15 @@ impl DiagnosticState {
         kind: &TraceKind,
         calls: Vec<Value>,
         max_stack_size: Option<usize>,
-    ) -> Value {
+        remaining_budget: &mut usize,
+    ) -> Result<Value, String> {
+        const NODE_WRAPPER_OVERHEAD: usize = 48;
+        if *remaining_budget < NODE_WRAPPER_OVERHEAD {
+            *remaining_budget = 0;
+            return Err("diagnostic response size budget exhausted".to_string());
+        }
+        *remaining_budget -= NODE_WRAPPER_OVERHEAD;
+
         let mut obj = Map::new();
         match kind {
             TraceKind::Root { .. } => {
@@ -273,20 +387,22 @@ impl DiagnosticState {
                 obj.insert("type".to_string(), Value::String("invocation".to_string()));
                 obj.insert("hash".to_string(), Value::String(hash.to_string()));
                 obj.insert("method".to_string(), Value::String(method.clone()));
-                obj.insert(
-                    "args".to_string(),
-                    Value::Array(
-                        args.iter()
-                            .map(|item| stack_item_trace_json(item, max_stack_size))
-                            .collect(),
-                    ),
-                );
-                obj.insert(
-                    "return".to_string(),
-                    return_value.as_ref().map_or(Value::Null, |item| {
-                        stack_item_trace_json(item, max_stack_size)
-                    }),
-                );
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for item in args {
+                    rendered_args.push(stack_item_trace_json_budgeted(
+                        item,
+                        max_stack_size,
+                        remaining_budget,
+                    )?);
+                }
+                obj.insert("args".to_string(), Value::Array(rendered_args));
+                let ret = match return_value.as_ref() {
+                    Some(item) => {
+                        stack_item_trace_json_budgeted(item, max_stack_size, remaining_budget)?
+                    }
+                    None => Value::Null,
+                };
+                obj.insert("return".to_string(), ret);
                 obj.insert("isNative".to_string(), Value::Bool(*is_native));
                 obj.insert("calls".to_string(), Value::Array(calls));
             }
@@ -297,55 +413,60 @@ impl DiagnosticState {
             } => {
                 obj.insert("type".to_string(), Value::String("dynamic".to_string()));
                 obj.insert("hash".to_string(), Value::String(hash.to_string()));
-                obj.insert(
-                    "args".to_string(),
-                    Value::Array(
-                        args.iter()
-                            .map(|item| stack_item_trace_json(item, max_stack_size))
-                            .collect(),
-                    ),
-                );
-                obj.insert(
-                    "return".to_string(),
-                    return_value.as_ref().map_or(Value::Null, |item| {
-                        stack_item_trace_json(item, max_stack_size)
-                    }),
-                );
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for item in args {
+                    rendered_args.push(stack_item_trace_json_budgeted(
+                        item,
+                        max_stack_size,
+                        remaining_budget,
+                    )?);
+                }
+                obj.insert("args".to_string(), Value::Array(rendered_args));
+                let ret = match return_value.as_ref() {
+                    Some(item) => {
+                        stack_item_trace_json_budgeted(item, max_stack_size, remaining_budget)?
+                    }
+                    None => Value::Null,
+                };
+                obj.insert("return".to_string(), ret);
                 obj.insert("calls".to_string(), Value::Array(calls));
             }
             TraceKind::InternalCall { position, args } => {
                 obj.insert("type".to_string(), Value::String("call".to_string()));
                 obj.insert("position".to_string(), json!(position));
-                obj.insert(
-                    "args".to_string(),
-                    Value::Array(
-                        args.iter()
-                            .map(|item| stack_item_trace_json(item, max_stack_size))
-                            .collect(),
-                    ),
-                );
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for item in args {
+                    rendered_args.push(stack_item_trace_json_budgeted(
+                        item,
+                        max_stack_size,
+                        remaining_budget,
+                    )?);
+                }
+                obj.insert("args".to_string(), Value::Array(rendered_args));
                 obj.insert("calls".to_string(), Value::Array(calls));
             }
             TraceKind::Syscall { name, args, result } => {
                 obj.insert("type".to_string(), Value::String("syscall".to_string()));
                 obj.insert("name".to_string(), Value::String(name.clone()));
-                obj.insert(
-                    "args".to_string(),
-                    Value::Array(
-                        args.iter()
-                            .map(|item| stack_item_trace_json(item, max_stack_size))
-                            .collect(),
-                    ),
-                );
-                obj.insert(
-                    "result".to_string(),
-                    result.as_ref().map_or(Value::Null, |item| {
-                        stack_item_trace_json(item, max_stack_size)
-                    }),
-                );
+                let mut rendered_args = Vec::with_capacity(args.len());
+                for item in args {
+                    rendered_args.push(stack_item_trace_json_budgeted(
+                        item,
+                        max_stack_size,
+                        remaining_budget,
+                    )?);
+                }
+                obj.insert("args".to_string(), Value::Array(rendered_args));
+                let res = match result.as_ref() {
+                    Some(item) => {
+                        stack_item_trace_json_budgeted(item, max_stack_size, remaining_budget)?
+                    }
+                    None => Value::Null,
+                };
+                obj.insert("result".to_string(), res);
             }
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 }
 
@@ -360,8 +481,21 @@ impl Diagnostic {
         self.inner.lock().root_snapshot()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn trace_root_json(&self, max_stack_size: Option<usize>) -> Value {
-        self.inner.lock().trace_snapshot_json(max_stack_size)
+        let mut budget = MAX_DIAGNOSTIC_TOTAL_BYTES;
+        self.trace_root_json_budgeted(max_stack_size, &mut budget)
+            .unwrap_or_else(|err| Value::String(format!("error: {err}")))
+    }
+
+    pub(crate) fn trace_root_json_budgeted(
+        &self,
+        max_stack_size: Option<usize>,
+        remaining_budget: &mut usize,
+    ) -> Result<Value, String> {
+        self.inner
+            .lock()
+            .trace_snapshot_json(max_stack_size, remaining_budget)
     }
 }
 
@@ -492,7 +626,7 @@ impl EngineDiagnostic for Diagnostic {
                     let mut args = Vec::with_capacity(token.parameters_count as usize);
                     for i in 0..(token.parameters_count as usize) {
                         if let Ok(item) = engine.peek(i) {
-                            args.push(item.deep_clone());
+                            args.push(inner.clone_bounded_item(&item));
                         }
                     }
                     inner.push_trace_child(
@@ -542,7 +676,10 @@ impl EngineDiagnostic for Diagnostic {
                         let Ok(arg_items) = args_item.as_array() else {
                             return;
                         };
-                        let args = arg_items.iter().map(StackItem::deep_clone).collect();
+                        let mut args = Vec::with_capacity(arg_items.len());
+                        for item in arg_items.iter() {
+                            args.push(inner.clone_bounded_item(item));
+                        }
                         inner.push_trace_child(
                             current_idx,
                             TraceKind::Invocation {
@@ -578,7 +715,10 @@ impl EngineDiagnostic for Diagnostic {
                         let Ok(arg_items) = args_item.as_array() else {
                             return;
                         };
-                        let args = arg_items.iter().map(StackItem::deep_clone).collect();
+                        let mut args = Vec::with_capacity(arg_items.len());
+                        for item in arg_items.iter() {
+                            args.push(inner.clone_bounded_item(item));
+                        }
                         inner.push_trace_child(
                             current_idx,
                             TraceKind::DynamicScript {
@@ -594,7 +734,7 @@ impl EngineDiagnostic for Diagnostic {
                         let mut args = Vec::with_capacity(param_count);
                         for i in 0..param_count {
                             if let Ok(item) = engine.peek(i) {
-                                args.push(item.deep_clone());
+                                args.push(inner.clone_bounded_item(&item));
                             } else {
                                 return;
                             }
@@ -616,7 +756,7 @@ impl EngineDiagnostic for Diagnostic {
                 let mut peeked = Vec::with_capacity(param_count);
                 for i in 0..param_count {
                     if let Ok(item) = engine.peek(i) {
-                        peeked.push(item.deep_clone());
+                        peeked.push(inner.clone_bounded_item(&item));
                     } else {
                         return;
                     }
@@ -636,11 +776,20 @@ impl EngineDiagnostic for Diagnostic {
                 let Ok(top) = current_ctx.peek(0) else {
                     return;
                 };
+                if let Some(node) = inner.trace_nodes.get(current_idx)
+                    && !matches!(
+                        node.kind,
+                        TraceKind::Invocation { .. } | TraceKind::DynamicScript { .. }
+                    )
+                {
+                    return;
+                }
+                let cloned = inner.clone_bounded_item(&top);
                 if let Some(node) = inner.trace_nodes.get_mut(current_idx) {
                     match &mut node.kind {
                         TraceKind::Invocation { return_value, .. }
                         | TraceKind::DynamicScript { return_value, .. } => {
-                            *return_value = Some(top.deep_clone());
+                            *return_value = Some(cloned);
                         }
                         TraceKind::Root { .. }
                         | TraceKind::InternalCall { .. }
@@ -685,13 +834,15 @@ impl EngineDiagnostic for Diagnostic {
         if !syscall_signature(name).is_some_and(|(_, has_return)| has_return) {
             return;
         }
-        if let Ok(top) = engine.peek(0)
-            && let Some(TraceNode {
+        if let Ok(top) = engine.peek(0) {
+            let cloned = inner.clone_bounded_item(&top);
+            if let Some(TraceNode {
                 kind: TraceKind::Syscall { result, .. },
                 ..
             }) = inner.trace_nodes.get_mut(last_child_idx)
-        {
-            *result = Some(top.deep_clone());
+            {
+                *result = Some(cloned);
+            }
         }
     }
 
@@ -703,7 +854,10 @@ impl EngineDiagnostic for Diagnostic {
         let Some(current_idx) = inner.current_trace else {
             return;
         };
-        let cloned_args = args.iter().map(StackItem::deep_clone).collect();
+        let mut cloned_args = Vec::with_capacity(args.len());
+        for item in args {
+            cloned_args.push(inner.clone_bounded_item(item));
+        }
         inner.push_trace_child(
             current_idx,
             TraceKind::Invocation {

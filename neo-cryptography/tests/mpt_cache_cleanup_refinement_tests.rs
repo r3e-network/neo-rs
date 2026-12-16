@@ -281,8 +281,14 @@ fn test_complex_tree_structure() {
     cache.put(hash, Arc::new(branch));
     let retrieved = cache.get(&hash).unwrap();
     assert_eq!(retrieved.try_hash().unwrap(), hash);
-    assert!(Arc::ptr_eq(&retrieved.children()[0], &leaf1));
-    assert!(Arc::ptr_eq(&retrieved.children()[1], &leaf2));
+    assert!(Arc::ptr_eq(
+        retrieved.children()[0].as_ref().unwrap(),
+        &leaf1
+    ));
+    assert!(Arc::ptr_eq(
+        retrieved.children()[1].as_ref().unwrap(),
+        &leaf2
+    ));
 }
 
 #[test]

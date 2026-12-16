@@ -2,6 +2,7 @@ use super::super::ConsensusService;
 use super::time::current_timestamp;
 use crate::messages::CommitMessage;
 use crate::{ConsensusError, ConsensusMessageType, ConsensusResult, ConsensusSignContext};
+#[cfg(test)]
 use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
 use neo_vm::ScriptBuilder;
@@ -201,7 +202,7 @@ impl ConsensusService {
         self.signature_verification_count
             .set(self.signature_verification_count.get() + 1);
 
-        match Secp256r1Crypto::verify_prehash(&Crypto::sha256(data), &sig_bytes, &pub_key_bytes) {
+        match Secp256r1Crypto::verify(data, &sig_bytes, &pub_key_bytes) {
             Ok(valid) => valid,
             Err(e) => {
                 debug!(error = %e, "Signature verification failed");

@@ -359,7 +359,7 @@ impl WalletApi {
         let tx_hash = tx.hash();
         let timeout = std::time::Duration::from_secs(timeout_seconds);
         let poll_interval = std::cmp::max(
-            1,
+            10,
             self.rpc_client.protocol_settings.milliseconds_per_block / 2,
         );
         let poll_duration = tokio::time::Duration::from_millis(poll_interval as u64);

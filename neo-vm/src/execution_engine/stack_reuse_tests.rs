@@ -428,3 +428,77 @@ fn a_compound_stack_item_survives_recycling_of_its_stack() {
         "the returned array keeps its references after the buffer is recycled"
     );
 }
+
+#[test]
+fn reset_for_reuse_clears_execution_state_and_retains_allocator_and_interops() {
+    let mut engine = ExecutionEngine::new(None);
+    let mut interops = InteropService::new();
+    let _test_hash = interops
+        .register_host_descriptor("Test.ResetReuse", 1, CallFlags::NONE)
+        .expect("register host descriptor");
+    engine.set_interop_service(interops);
+
+    // 1. A normal HALT recycles its evaluation stack into `stack_allocator`.
+    engine
+        .load_script(simple_script(), -1, 0)
+        .expect("load first");
+    assert_eq!(engine.execute(), VMState::HALT);
+    assert!(engine.stack_allocator_stats().retained_buffers >= 1);
+
+    engine.reset_for_reuse();
+    engine
+        .load_script(simple_script(), -1, 0)
+        .expect("load second");
+    assert_eq!(engine.execute(), VMState::HALT);
+    assert!(
+        engine.stack_allocator_stats().acquired >= 1,
+        "retained stack allocator should serve buffer across reset_for_reuse"
+    );
+
+    // 2. A faulted script leaves uncaught exceptions, reference counts, and instructions.
+    let fault_script = Script::new_relaxed(vec![
+        OpCode::PUSH1.byte(),
+        OpCode::NEWARRAY.byte(),
+        OpCode::DUP.byte(),
+        OpCode::THROW.byte(),
+    ]);
+    engine.reset_for_reuse();
+    engine.load_script(fault_script, -1, 0).expect("load fault");
+    assert_eq!(engine.execute(), VMState::FAULT);
+    assert!(engine.uncaught_exception().is_some());
+    assert!(engine.instructions_executed > 0);
+    assert!(engine.reference_counter().signed_count() > 0);
+
+    // 3. `reset_for_reuse` clears all fault/counter state while retaining interops.
+    engine.reset_for_reuse();
+    assert_eq!(engine.state(), VMState::BREAK);
+    assert!(engine.result_stack().is_empty());
+    assert!(engine.invocation_stack().is_empty());
+    assert!(engine.uncaught_exception().is_none());
+    assert!(!engine.has_unhandled_vm_exception());
+    assert_eq!(engine.instructions_executed, 0);
+    assert_eq!(engine.reference_counter().signed_count(), 0);
+    assert!(
+        engine
+            .interop_service()
+            .expect("retained interop service")
+            .get_method(b"Test.ResetReuse")
+            .is_some()
+    );
+
+    engine
+        .load_script(simple_script(), -1, 0)
+        .expect("load third");
+    assert_eq!(engine.execute(), VMState::HALT);
+    assert_eq!(engine.result_stack().len(), 1);
+    assert_eq!(
+        engine
+            .result_stack()
+            .peek(0)
+            .unwrap()
+            .as_int()
+            .unwrap()
+            .to_string(),
+        "3"
+    );
+}

@@ -20,44 +20,52 @@ pub(super) fn validate_neofs_response<B: Message>(
     Ok(())
 }
 
+const MAX_MATRYOSHKA_DEPTH: usize = 8;
+
 fn verify_neofs_matryoshka<B: Message>(
     body: &B,
     meta: &neofs_v2::session::ResponseMetaHeader,
     verify: &neofs_v2::session::ResponseVerificationHeader,
 ) -> bool {
-    let Some(meta_sig) = verify.meta_signature.as_ref() else {
-        return false;
-    };
-    if !verify_neofs_signature_bytes(meta_sig, &meta.encode_to_vec()) {
-        return false;
-    }
-
-    let origin_bytes = verify
-        .origin
-        .as_ref()
-        .map(prost::Message::encode_to_vec)
-        .unwrap_or_default();
-    let Some(origin_sig) = verify.origin_signature.as_ref() else {
-        return false;
-    };
-    if !verify_neofs_signature_bytes(origin_sig, &origin_bytes) {
-        return false;
-    }
-
-    if verify.origin.is_none() {
-        let Some(body_sig) = verify.body_signature.as_ref() else {
+    let mut current_meta = meta;
+    let mut current_verify = verify;
+    for _depth in 0..MAX_MATRYOSHKA_DEPTH {
+        let Some(meta_sig) = current_verify.meta_signature.as_ref() else {
             return false;
         };
-        return verify_neofs_signature_bytes(body_sig, &body.encode_to_vec());
-    }
+        if !verify_neofs_signature_bytes(meta_sig, &current_meta.encode_to_vec()) {
+            return false;
+        }
 
-    if verify.body_signature.is_some() {
-        return false;
+        let origin_bytes = current_verify
+            .origin
+            .as_ref()
+            .map(prost::Message::encode_to_vec)
+            .unwrap_or_default();
+        let Some(origin_sig) = current_verify.origin_signature.as_ref() else {
+            return false;
+        };
+        if !verify_neofs_signature_bytes(origin_sig, &origin_bytes) {
+            return false;
+        }
+
+        let Some(next_verify) = current_verify.origin.as_deref() else {
+            let Some(body_sig) = current_verify.body_signature.as_ref() else {
+                return false;
+            };
+            return verify_neofs_signature_bytes(body_sig, &body.encode_to_vec());
+        };
+
+        if current_verify.body_signature.is_some() {
+            return false;
+        }
+        let Some(next_meta) = current_meta.origin.as_deref() else {
+            return false;
+        };
+        current_meta = next_meta;
+        current_verify = next_verify;
     }
-    let Some(origin_meta) = meta.origin.as_ref() else {
-        return false;
-    };
-    verify_neofs_matryoshka(body, origin_meta, verify.origin.as_ref().expect("origin"))
+    false
 }
 
 pub(super) fn verify_neofs_signature_bytes(

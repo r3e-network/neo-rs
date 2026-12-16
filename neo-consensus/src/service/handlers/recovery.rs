@@ -21,9 +21,11 @@ impl ConsensusService {
             "Received RecoveryRequest"
         );
 
-        if payload.data.len() != 8 {
+        // C# `RecoveryRequest.Deserialize` reads an 8-byte timestamp and ignores
+        // trailing bytes; only shorter data fails to decode.
+        if payload.data.len() < 8 {
             return Err(ConsensusError::invalid_proposal(format!(
-                "RecoveryRequest payload must be 8 bytes, got {}",
+                "RecoveryRequest payload must be at least 8 bytes, got {}",
                 payload.data.len()
             )));
         }
@@ -77,6 +79,17 @@ impl ConsensusService {
         // Validate the recovery message
         recovery.validate()?;
 
+        // C# `ConsensusService.OnConsensusPayload`: `if (!message.Verify(settings)) return;`
+        // — an out-of-range compact entry discards the whole recovery message
+        // instead of being skipped entry by entry.
+        if !recovery.verify_against(
+            self.context.validator_count(),
+            self.context.max_transactions_per_block,
+        ) {
+            debug!("RecoveryMessage failed Verify (validator index / tx count), ignoring");
+            return Ok(());
+        }
+
         info!(
             block_index = payload.block_index,
             view_number = payload.view_number,
@@ -95,14 +108,13 @@ impl ConsensusService {
                 return Ok(());
             }
 
-            const CANDIDATE_REASONS: [ChangeViewReason; 7] = [
+            const CANDIDATE_REASONS: [ChangeViewReason; 6] = [
                 ChangeViewReason::Timeout,
                 ChangeViewReason::ChangeAgreement,
                 ChangeViewReason::TxNotFound,
                 ChangeViewReason::TxInvalid,
                 ChangeViewReason::TxRejectedByPolicy,
                 ChangeViewReason::BlockRejectedByPolicy,
-                ChangeViewReason::BlockInvalid,
             ];
 
             for cv in &recovery.change_view_messages {
@@ -138,8 +150,10 @@ impl ConsensusService {
                         break;
                     }
                 }
-                if let Some(recovered) = matched_payload {
-                    self.reprocess_recovery_payload(recovered);
+                if let Some(recovered) = matched_payload
+                    && let Err(err) = self.on_change_view_with_verification(&recovered, false)
+                {
+                    debug!(error = %err, msg_type = ?recovered.message_type, "Ignored recovery payload");
                 }
             }
 

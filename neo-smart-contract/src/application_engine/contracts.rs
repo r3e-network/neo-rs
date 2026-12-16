@@ -51,6 +51,7 @@ impl ApplicationEngine {
             && let Some(contract) = self.native_contract_cache.lock().contract_state(hash)
         {
             self.contracts.insert(*hash, Arc::clone(&contract));
+            self.contracts_dirty = true;
             return Ok(contract);
         }
         // The metadata cache retains the fully deserialized record, keyed by the
@@ -61,6 +62,7 @@ impl ApplicationEngine {
         // when the record was already touched.
         if let Some(contract) = self.cached_contract_metadata(hash) {
             self.contracts.insert(*hash, Arc::clone(&contract));
+            self.contracts_dirty = true;
             return Ok(contract);
         }
         let block_idx = self
@@ -133,26 +135,39 @@ impl ApplicationEngine {
     /// mutated contract or policy state may hold uncommitted records and never
     /// consult or fill the shared cache.
     pub(super) fn cached_contract_metadata(&self, hash: &UInt160) -> Option<Arc<ContractState>> {
-        if !contract_metadata_cache_enabled() || self.native_fee_cache_dirty {
+        const CONTRACT_MANAGEMENT_ID: i32 = -1;
+        if !contract_metadata_cache_enabled()
+            || self.native_fee_cache_dirty
+            || !self.snapshot_cache.has_backing_store()
+            || self
+                .snapshot_cache
+                .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID)
+        {
             return None;
         }
-        let update_counter = self
+        let (contract_id, update_counter) = self
             .native_state_reader
-            .contract_update_counter(self.snapshot_cache.as_ref(), hash)
+            .contract_id_and_update_counter(self.snapshot_cache.as_ref(), hash)
             .ok()
             .flatten()?;
-        contract_metadata_cache().get(hash, update_counter)
+        contract_metadata_cache().get(contract_id, hash, update_counter)
     }
 
     fn is_contract_blocked(&mut self, contract_hash: &UInt160) -> Result<bool> {
         self.is_account_blocked_cached(contract_hash)
     }
     fn cache_committed_contract(&mut self, hash: UInt160, contract: Arc<ContractState>) {
+        const CONTRACT_MANAGEMENT_ID: i32 = -1;
         self.contracts.insert(hash, Arc::clone(&contract));
-        if self.native_fee_cache_dirty {
-            // The engine has already mutated contract state, so the record it
-            // just read may include uncommitted work. Only the per-engine map
-            // may observe it.
+        self.contracts_dirty = true;
+        if self.native_fee_cache_dirty
+            || !self.snapshot_cache.has_backing_store()
+            || self
+                .snapshot_cache
+                .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID)
+        {
+            // The engine or snapshot holds uncommitted contract mutations; only the
+            // per-engine map may observe it.
             return;
         }
         if contract_state_cache_enabled() {
@@ -160,7 +175,7 @@ impl ApplicationEngine {
                 .lock()
                 .cache_contract_state(hash, Arc::clone(&contract));
         }
-        if contract_metadata_cache_enabled() {
+        if contract.id >= 0 && contract_metadata_cache_enabled() {
             contract_metadata_cache().insert(contract);
         }
     }
@@ -183,6 +198,7 @@ impl ApplicationEngine {
     /// NEF/manifest, producing different `_initialize` static fields than C#.
     pub fn put_contract_cache(&mut self, hash: UInt160, contract: ContractState) {
         self.contracts.insert(hash, Arc::new(contract));
+        self.contracts_dirty = true;
         self.invalidate_contract_metadata_cache(&hash);
         self.invalidate_contract_query_results();
     }
@@ -191,6 +207,7 @@ impl ApplicationEngine {
     /// hooks can run, and prevents later transactions from using stale metadata.
     pub fn remove_contract_cache(&mut self, hash: &UInt160) {
         self.contracts.remove(hash);
+        self.contracts_dirty = true;
         self.invalidate_contract_metadata_cache(hash);
         self.invalidate_contract_query_results();
     }
@@ -286,29 +303,26 @@ impl ApplicationEngine {
         // The context owns only the metadata it can observe during execution.
         // Keeping the ABI descriptor borrowed avoids cloning every parameter
         // name once during lookup and again while loading the context.
-        let method_name = method.name.clone();
+        let is_native = contract_for_state.id < 0;
         let return_type = method.return_type;
-        let parameter_types = method
-            .parameters
-            .iter()
-            .map(|param| param.param_type)
-            .collect();
-        if Self::should_trace_block(self.current_block_index())
-            && contract.hash.to_string() == "0xcc638d55d99fc81295daccbaf722b84f179fb9c4"
-        {
-            eprintln!(
-                "TRACE dump contract method={method_name} offset={offset} script_len={}",
-                contract.nef.script.len()
-            );
-            std::fs::write("data/contract-2655903-actual.script", &contract.nef.script)
-                .map_err(|error| Error::invalid_operation(error.to_string()))?;
-        }
+        let (method_name, parameter_types) = if is_native {
+            (
+                Some(method.name.clone()),
+                method
+                    .parameters
+                    .iter()
+                    .map(|param| param.param_type)
+                    .collect(),
+            )
+        } else {
+            (None, Vec::new())
+        };
         let context =
             self.load_shared_script_with_state(script, rvcount, offset, move |state| {
                 state.call_flags = flags;
                 state.script_hash = Some(contract_for_state.hash);
                 state.contract = Some(contract_for_state);
-                state.method_name = Some(method_name);
+                state.method_name = method_name;
                 state.argument_count = argument_count;
                 state.return_type = Some(return_type);
                 state.parameter_types = parameter_types;
@@ -511,10 +525,6 @@ impl ApplicationEngine {
             Err(err) => return Err(err),
         };
         self.add_contract_call_fee(Some(&contract))?;
-        if Self::should_trace_block(self.current_block_index()) && method == "updateListToMap" {
-            std::fs::write("data/contract-2655903-actual.script", &contract.nef.script)
-                .map_err(|error| Error::invalid_operation(error.to_string()))?;
-        }
         if diag {
             let caller = self
                 .get_calling_script_hash()
@@ -556,6 +566,117 @@ impl ApplicationEngine {
             context.get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
         state_arc.lock().is_dynamic_call = true;
         Ok(())
+    }
+
+    /// Invokes native `NEP-17::transfer` without a pre-loaded entry `ExecutionContext`.
+    ///
+    /// Preserves contract resolution, call fees, blocklist checks, invocation
+    /// counters, ABI lookup, dynamic call flags, and `is_dynamic_call`. The
+    /// native frame's snapshot overlay is returned with `owns_snapshot_overlay`
+    /// cleared so the caller commits it only after the trailing `ASSERT` succeeds.
+    pub(super) fn call_direct_native_transfer_deferred(
+        &mut self,
+        contract_hash: &UInt160,
+        args: Vec<StackItem>,
+        entry_hash: UInt160,
+    ) -> Result<Option<Arc<PersistenceDataCache>>> {
+        let profiler = self.profiler.clone();
+        let started = profiler.as_ref().map(|_| std::time::Instant::now());
+        let argument_count = profiler.as_ref().map(|_| args.len());
+        let result =
+            self.call_direct_native_transfer_deferred_inner(contract_hash, args, entry_hash);
+        if let (Some(profiler), Some(started), Some(argument_count)) =
+            (profiler, started, argument_count)
+        {
+            profiler.record_contract_call(
+                *contract_hash,
+                "transfer",
+                argument_count,
+                started.elapsed(),
+            );
+        }
+        result
+    }
+
+    fn call_direct_native_transfer_deferred_inner(
+        &mut self,
+        contract_hash: &UInt160,
+        args: Vec<StackItem>,
+        entry_hash: UInt160,
+    ) -> Result<Option<Arc<PersistenceDataCache>>> {
+        if self.entry_script_hash.is_none() {
+            self.entry_script_hash = Some(entry_hash);
+        }
+        let contract = match self.fetch_contract(contract_hash) {
+            Ok(contract) => contract,
+            Err(err @ Error::NotFound { .. }) => {
+                self.add_contract_call_fee(None)?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.add_contract_call_fee(Some(&contract))?;
+        let method_descriptor = contract
+            .manifest
+            .abi
+            .get_method_ref("transfer", args.len())
+            .ok_or_else(|| {
+                Error::invalid_operation(format!(
+                    "Method \"transfer\" with {} parameter(s) doesn't exist in the contract {contract_hash}.",
+                    args.len(),
+                ))
+            })?;
+        let has_return_value = method_descriptor.return_type != ContractParameterType::Void;
+        if self.is_contract_blocked(&contract.hash)? {
+            return Err(Error::invalid_operation(format!(
+                "The contract {} has been blocked.",
+                contract.hash
+            )));
+        }
+        let whitelisted_fixed_fee = if self.is_hardfork_enabled(Hardfork::HfFaun) {
+            self.whitelisted_native_fee(contract.hash, &method_descriptor.name, args.len())?
+        } else {
+            None
+        };
+        self.increment_invocation_counter(&contract.hash);
+        let new_context = self.load_contract_context(
+            Arc::clone(&contract),
+            method_descriptor,
+            CallFlags::ALL,
+            args.len(),
+            None,
+            Some(entry_hash),
+            has_return_value,
+        )?;
+        let native_overlay = {
+            let state_arc = new_context
+                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
+            let mut state = state_arc.lock();
+            state.is_dynamic_call = true;
+            if whitelisted_fixed_fee.is_some() {
+                state.whitelisted = true;
+            }
+            if state.owns_snapshot_overlay {
+                state.owns_snapshot_overlay = false;
+                state.snapshot_cache.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(fixed_fee) = whitelisted_fixed_fee {
+            self.add_fee_datoshi_exempt(fixed_fee)?;
+            self.invalidate_fee_whitelist();
+        }
+        let engine = self.vm_engine.engine_mut();
+        let context_mut = engine
+            .current_context_mut()
+            .ok_or_else(|| Error::invalid_operation("No current execution context"))?;
+        for arg in args.iter().rev() {
+            context_mut
+                .push(arg.clone())
+                .map_err(|err| Error::invalid_operation(err.to_string()))?;
+        }
+        Ok(native_overlay)
     }
     /// Calls a contract from a native contract context with the calling hash set
     /// to the native contract.

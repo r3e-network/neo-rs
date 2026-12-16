@@ -27,7 +27,8 @@ mod tests;
 pub use cache::get_cache_count;
 pub use cache::get_cache_stats;
 pub use cache::{
-    GlobalNodeCache, MemorySnapshot, MptCache, MptStoreSnapshot, NODE_KEY_PREFIX, node_key,
+    GlobalNodeCache, MemorySnapshot, MptCache, MptScratch, MptStoreSnapshot, NODE_KEY_PREFIX,
+    node_key,
 };
 /// Type alias for [`MptCache`].
 pub type Cache<S> = MptCache<S>;

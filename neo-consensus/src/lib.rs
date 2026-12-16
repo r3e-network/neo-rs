@@ -137,7 +137,6 @@
 //! | `TxRejectedByPolicy` | Transaction failed policy check |
 //! | `TxInvalid` | Transaction failed verification |
 //! | `BlockRejectedByPolicy` | Block failed policy check |
-//! | `BlockInvalid` | Block verification failed |
 //! | `ChangeAgreement` | Agreed to change view with other validators |
 //!
 //! ## Example Usage

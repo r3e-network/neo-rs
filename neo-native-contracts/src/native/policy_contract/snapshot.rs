@@ -20,7 +20,7 @@ impl PolicyContract {
         let key = Self::max_traceable_blocks_key();
         snapshot
             .try_get(&key)
-            .and_then(|item| BigInt::from_signed_bytes_le(&item.value_bytes()).to_u32())
+            .and_then(|item| super::helpers::decode_signed_le_u32(&item.value_bytes()))
     }
 
     /// Reads the MillisecondsPerBlock value directly from storage.
@@ -31,7 +31,7 @@ impl PolicyContract {
         let key = Self::milliseconds_per_block_key();
         snapshot
             .try_get(&key)
-            .and_then(|item| BigInt::from_signed_bytes_le(&item.value_bytes()).to_u32())
+            .and_then(|item| super::helpers::decode_signed_le_u32(&item.value_bytes()))
     }
 
     /// Reads FeePerByte from a snapshot, falling back to defaults if not configured.
@@ -41,8 +41,7 @@ impl PolicyContract {
     {
         let key = Self::fee_per_byte_key();
         match snapshot.try_get(&key) {
-            Some(item) => BigInt::from_signed_bytes_le(&item.value_bytes())
-                .to_i64()
+            Some(item) => super::helpers::decode_signed_le_i64(&item.value_bytes())
                 .ok_or_else(|| Error::native_contract("FeePerByte exceeds i64 capacity")),
             None => Ok(Self::DEFAULT_FEE_PER_BYTE as i64),
         }
@@ -61,8 +60,7 @@ impl PolicyContract {
         let key = Self::exec_fee_factor_key();
         match snapshot.try_get(&key) {
             Some(item) => {
-                let value = BigInt::from_signed_bytes_le(&item.value_bytes())
-                    .to_u32()
+                let value = super::helpers::decode_signed_le_u32(&item.value_bytes())
                     .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))?;
                 if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
                     Ok(value / neo_smart_contract::application_engine::FEE_FACTOR as u32)
@@ -94,8 +92,7 @@ impl PolicyContract {
         let key = Self::exec_fee_factor_key();
         match snapshot.try_get(&key) {
             Some(item) => {
-                let value = BigInt::from_signed_bytes_le(&item.value_bytes())
-                    .to_u32()
+                let value = super::helpers::decode_signed_le_u32(&item.value_bytes())
                     .ok_or_else(|| Error::native_contract("ExecFeeFactor exceeds u32 capacity"))?;
                 if settings.is_hardfork_enabled(Hardfork::HfFaun, block_height) {
                     Ok(i64::from(value))
@@ -130,8 +127,7 @@ impl PolicyContract {
 
         let key = Self::attribute_fee_key(attribute_type);
         match snapshot.try_get(&key) {
-            Some(item) => BigInt::from_signed_bytes_le(&item.value_bytes())
-                .to_i64()
+            Some(item) => super::helpers::decode_signed_le_i64(&item.value_bytes())
                 .ok_or_else(|| Error::native_contract("AttributeFee exceeds i64 capacity")),
             None => Ok(Self::DEFAULT_ATTRIBUTE_FEE as i64),
         }
@@ -148,13 +144,13 @@ impl PolicyContract {
     {
         let key = Self::max_valid_until_block_increment_key();
         match snapshot.try_get(&key) {
-            Some(item) => BigInt::from_signed_bytes_le(&item.value_bytes())
-                .to_u32()
-                .ok_or_else(|| {
+            Some(item) => {
+                super::helpers::decode_signed_le_u32(&item.value_bytes()).ok_or_else(|| {
                     Error::native_contract(
                         "MaxValidUntilBlockIncrement exceeds u32 capacity".to_string(),
                     )
-                }),
+                })
+            }
             None => Ok(settings.max_valid_until_block_increment),
         }
     }
@@ -257,6 +253,69 @@ impl PolicyContract {
             }
         }
         Ok(None)
+    }
+
+    /// Reads `(exec_fee_factor, storage_price)` from `snapshot` using the exact
+    /// rules of `ApplicationEngine::refresh_policy_settings` when `height` is not
+    /// the `HF_Faun` activation transition block. Returns `None` if a custom stored
+    /// `exec_fee_factor` is zero or corrupt so callers can fall back canonically.
+    pub fn get_fee_settings_snapshot<S>(
+        &self,
+        snapshot: &S,
+        faun_enabled: bool,
+    ) -> Option<(u32, u32)>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let fee_factor = neo_smart_contract::application_engine::FEE_FACTOR as u32;
+        let stored_exec = match snapshot.try_get(&Self::exec_fee_factor_key()) {
+            Some(item) => Some(super::helpers::decode_signed_le_u32(&item.value_bytes())?),
+            None => None,
+        };
+        let exec_fee_factor = if faun_enabled {
+            match stored_exec {
+                Some(0) => return None,
+                Some(value) => value,
+                None => Self::DEFAULT_EXEC_FEE_FACTOR.checked_mul(fee_factor)?,
+            }
+        } else {
+            match stored_exec {
+                Some(0) => return None,
+                Some(value) => value.checked_mul(fee_factor)?,
+                None => Self::DEFAULT_EXEC_FEE_FACTOR.checked_mul(fee_factor)?,
+            }
+        };
+        let storage_price = match snapshot.try_get(&Self::storage_price_key()) {
+            Some(item) => {
+                let value = super::helpers::decode_signed_le_u32(&item.value_bytes())?;
+                if value == 0 {
+                    return None;
+                }
+                value
+            }
+            None => Self::DEFAULT_STORAGE_PRICE,
+        };
+        Some((exec_fee_factor, storage_price))
+    }
+
+    /// Returns `true` if `contract_hash` has any `PREFIX_WHITELISTED_FEE_CONTRACTS`
+    /// storage entry in `snapshot`.
+    pub fn is_contract_whitelisted_any_snapshot<S>(
+        &self,
+        snapshot: &S,
+        contract_hash: &UInt160,
+    ) -> bool
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let prefix = StorageKey::new(Self::ID, Self::whitelist_fee_contract_prefix(contract_hash));
+        snapshot
+            .find(
+                Some(&prefix),
+                neo_storage::persistence::seek_direction::SeekDirection::Forward,
+            )
+            .next()
+            .is_some()
     }
 }
 

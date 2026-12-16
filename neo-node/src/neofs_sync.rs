@@ -113,12 +113,15 @@ pub(crate) async fn run_neofs_block_sync(
     let attribute = settings.block_attribute.clone();
     let attributes = vec![attribute.clone()];
     let page_size = settings.search_page_size;
-    let workers = settings.workers;
+    let workers = settings.workers.clamp(1, 64);
     let started = Instant::now();
     let mut applied_total: u64 = 0;
 
     loop {
-        let start_height = system.current_block_index() + 1;
+        let start_height = system.current_block_index().saturating_add(1);
+        if start_height == u32::MAX && system.current_block_index() == u32::MAX {
+            break;
+        }
         if settings.stop_at > 0 && start_height > settings.stop_at {
             info!(
                 target: "neo::neofs_sync",
@@ -173,10 +176,15 @@ pub(crate) async fn run_neofs_block_sync(
             let object = result.with_context(|| {
                 format!("neofs sync: failed to download the block object for height {index}")
             })?;
-            let block = decode_block_object(&object).with_context(|| {
-                format!("neofs sync: failed to decode the block object for height {index}")
-            })?;
-            apply_block_object(system, index, block)?;
+            let system_for_apply = Arc::clone(system);
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let block = decode_block_object(&object).with_context(|| {
+                    format!("neofs sync: failed to decode the block object for height {index}")
+                })?;
+                apply_block_object(&system_for_apply, index, block)
+            })
+            .await
+            .context("neofs sync: apply block task failed")??;
             applied_in_page += 1;
             applied_total += 1;
             if applied_total.is_multiple_of(PROGRESS_INTERVAL) {
@@ -214,13 +222,17 @@ fn index_objects(
     start_height: u32,
     stop_at: u32,
 ) -> Vec<(u32, neo_fs::ObjectId)> {
-    page.into_iter()
+    let mut targets: Vec<(u32, neo_fs::ObjectId)> = page
+        .into_iter()
         .filter_map(|item| {
             let index: u32 = item.attributes.first()?.parse().ok()?;
             let in_range = index >= start_height && (stop_at == 0 || index <= stop_at);
             in_range.then_some((index, item.id))
         })
-        .collect()
+        .collect();
+    targets.sort_unstable_by_key(|(index, _)| *index);
+    targets.dedup_by_key(|(index, _)| *index);
+    targets
 }
 
 /// Decodes one archive object payload into a block (the fetchers'
@@ -241,10 +253,13 @@ fn apply_block_object(system: &Arc<NeoSystem>, index: u32, block: Block) -> Resu
         );
     }
     let height = system.current_block_index();
-    if block.index() != height + 1 {
+    let expected_height = height
+        .checked_add(1)
+        .context("neofs sync: chain height overflow")?;
+    if block.index() != expected_height {
         bail!(
             "neofs sync: block sequence gap: expected {}, got {}",
-            height + 1,
+            expected_height,
             block.index()
         );
     }

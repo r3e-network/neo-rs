@@ -9,7 +9,8 @@ pub(super) async fn neofs_grpc_client(
 ) -> Result<neofs_v2::object::object_service_client::ObjectServiceClient<Channel>, String> {
     let mut builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| format!("invalid neofs endpoint: {err}"))?
-        .connect_timeout(NEOFS_GRPC_CONNECT_TIMEOUT);
+        .connect_timeout(NEOFS_GRPC_CONNECT_TIMEOUT)
+        .timeout(NEOFS_GRPC_CONNECT_TIMEOUT);
     if endpoint.to_ascii_lowercase().starts_with("https://") {
         builder = builder
             .tls_config(ClientTlsConfig::new().with_enabled_roots())

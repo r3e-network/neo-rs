@@ -109,12 +109,15 @@ pub use contract_script_cache::{
     CONTRACT_SCRIPT_CACHE_CAPACITY, CONTRACT_SCRIPT_CACHE_MAX_BYTES,
     ContractScriptCacheStatsSnapshot, contract_script_cache_stats,
 };
-pub use direct_nep17::DirectTransferDeclineReason;
+pub use direct_nep17::{
+    DirectTransferDeclineReason, compute_nep17_transfer_femto, compute_trivial_ret_femto,
+};
 pub use execution_state::{LedgerTransactionStates, PersistedTransactionState};
 pub use execution_strategy::{
     CanonicalVerificationSource, ExecutionFingerprint, ExecutionMode, ExecutionReport,
     ExecutionRequest, ExecutionStrategy, ExecutionStrategyObserver, TransferParams,
-    execute_application_script, parse_fast_path_candidate,
+    TrivialRetParams, execute_application_script, parse_fast_path_candidate,
+    parse_trivial_ret_script,
 };
 pub use fast_path::Nep17Parser;
 pub use hardfork_activable::HardforkActivable;
@@ -338,6 +341,8 @@ pub struct ApplicationEngine {
     /// (C# `_postExecuteInstruction`) instead of up front from the static
     /// table (C# `_preExecuteInstruction`).
     use_dynamic_pricing: bool,
+    /// Per-engine fast-path cache for the static 256-entry femtoGAS opcode table.
+    fast_gas_cache: Option<((u32, bool), &'static [u64; 256])>,
     /// `ExecutionContext::context_id` whose whitelist flag is cached. Zero means
     /// the cache is empty. Context ids start at 1 and are never reused.
     fee_whitelist_context: u64,
@@ -360,6 +365,13 @@ pub struct ApplicationEngine {
     witness_hash_resolver: Arc<dyn WitnessHashResolver>,
     chain_queries: Option<Arc<dyn NativeChainQueries>>,
     policy_hash: UInt160,
+    /// Storage contract id of the Policy native contract (normally `-7`),
+    /// resolved once from the registry to make write invalidation a cheap compare.
+    policy_contract_id: i32,
+    /// Hardfork activation heights from `ProtocolSettings`, indexed by
+    /// [`Hardfork::index`], precomputed once to avoid repeated settings map
+    /// lookups on every hardfork resolution and activation scan.
+    configured_hardfork_heights: [Option<u32>; Hardfork::COUNT],
     /// On-chain Policy hardfork activation heights, indexed by
     /// [`Hardfork::index`] and resolved at most once per engine.
     ///
@@ -368,11 +380,25 @@ pub struct ApplicationEngine {
     /// onwards, or for later Policy-only hardforks), so pre-Huyao execution
     /// pays nothing for it.
     policy_hardfork_heights: OnceLock<[Option<u32>; Hardfork::COUNT]>,
+    /// Bitmask of active hardforks for `persisting_index()` when `persisting_block`
+    /// is fixed, reducing `is_hardfork_enabled` to a single bit test.
+    cached_hardfork_mask: OnceLock<u32>,
+    /// Active `(HfFaun, HfHuyao, cfg_HfHuyao)` triple matching the installed VM jump
+    /// table and default interop registry, used to validate safe cross-block pooling.
+    configured_hardfork_surface: (bool, bool, bool),
     native_contract_cache: Arc<Mutex<NativeContractsCache>>,
     /// Contract states are shared via `Arc` so the per-transaction engines in a
     /// block can clone the native-contract map without copying NEF scripts and
     /// manifests. Mutations replace the `Arc` in that engine's map only.
     contracts: HashMap<UInt160, Arc<ContractState>>,
+    /// Tracks whether `contracts` has been mutated since the last seeded reset,
+    /// avoiding repeated per-transaction key verification scans.
+    contracts_dirty: bool,
+    /// Set by persistence hosts when execution receipts, event streams, and
+    /// verification are all inactive, allowing terminal native paths (where no
+    /// subsequent VM code can inspect notifications) to skip allocating unused
+    /// `NotifyEventArgs` payloads.
+    suppress_unobserved_notifications: bool,
     /// Serialized ContractManagement.getContract results for this transaction.
     /// Bytes are immutable, so repeated calls never share mutable VM arrays.
     contract_query_results: HashMap<UInt160, Option<Vec<u8>>>,
@@ -384,6 +410,9 @@ pub struct ApplicationEngine {
     /// Once contract or policy state changes, this engine must not publish
     /// speculative contract metadata or fee decisions into the block-wide cache.
     native_fee_cache_dirty: bool,
+    /// Exact last successful femtoGAS total for the parsed NEP-17 entry template,
+    /// reused only while every pricing, fee, and hardfork input matches.
+    direct_transfer_fee_cache: Option<direct_nep17::DirectTransferFeeCache>,
     /// Per-transaction parsed script cache preserving `Arc<Script>` reference
     /// identity per `(contract_hash, caller_context_scope)`: pre-`HF_Huyao`,
     /// calls from the same caller context share one `Arc<Script>` while nested
@@ -391,6 +420,7 @@ pub struct ApplicationEngine {
     /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
     parsed_contract_scripts: HashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
     storage_iterators: HashMap<u32, StorageIterator>,
+    iterator_tokens: HashMap<u32, std::sync::Weak<()>>,
     next_iterator_id: u32,
     current_script_hash: Option<UInt160>,
     calling_script_hash: Option<UInt160>,
@@ -469,6 +499,7 @@ mod drop;
 pub mod execution_state;
 pub mod execution_strategy;
 mod external_vm;
+mod fast_gas;
 pub mod fast_path;
 mod fees_events_native;
 mod hardfork_activable;

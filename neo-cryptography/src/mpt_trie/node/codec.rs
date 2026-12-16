@@ -9,7 +9,7 @@ use neo_codec::serializable::helper::{get_var_size, get_var_size_bytes};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UINT256_SIZE, UInt256};
 use parking_lot::RwLock;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 impl Node {
     /// Returns the bytes that are written to the store for this node.
@@ -24,13 +24,8 @@ impl Node {
     /// Variant of [`Self::stored_bytes`] that encodes an explicit `reference`
     /// count without requiring mutation of `self.reference`.
     pub(crate) fn stored_bytes_with_reference(&self, reference: u32) -> MptResult<Vec<u8>> {
-        if let Some(preimage) = self
-            .hash_cache
-            .write()
-            .as_mut()
-            .and_then(|cache| cache.preimage.take())
-        {
-            return Ok(append_reference(preimage, self.node_type, reference));
+        if let Some(preimage) = self.cached_preimage.write().take() {
+            return Ok(append_reference(preimage.0, self.node_type, reference));
         }
         let body = self.to_array_without_reference_profiled(None)?;
         Ok(append_reference(body, self.node_type, reference))
@@ -38,13 +33,8 @@ impl Node {
 
     /// Lock-free `&mut self` variant of [`Self::stored_bytes_with_reference`].
     pub(crate) fn stored_bytes_with_reference_mut(&mut self, reference: u32) -> MptResult<Vec<u8>> {
-        if let Some(preimage) = self
-            .hash_cache
-            .get_mut()
-            .as_mut()
-            .and_then(|cache| cache.preimage.take())
-        {
-            return Ok(append_reference(preimage, self.node_type, reference));
+        if let Some(preimage) = self.cached_preimage.get_mut().take() {
+            return Ok(append_reference(preimage.0, self.node_type, reference));
         }
         let body = self.to_array_without_reference_profiled(None)?;
         Ok(append_reference(body, self.node_type, reference))
@@ -103,13 +93,17 @@ impl Node {
                 // Reserve 1 extra byte so append_reference(reference = 1) pushes in place.
                 let estimated_size: usize = 1 + children
                     .iter()
-                    .map(|child| child.byte_size_as_child())
+                    .map(|slot| slot.as_deref().map_or(1, Self::byte_size_as_child))
                     .sum::<usize>();
                 let mut data = Vec::with_capacity(estimated_size + 1);
                 data.push(NodeType::BranchNode.to_byte());
-                for child in children.iter() {
-                    if !Self::push_encoded_child(&mut data, child, profile)? {
-                        return self.to_array_without_reference_via_writer(profile);
+                for slot in children.iter() {
+                    if let Some(child) = slot.as_deref() {
+                        if !Self::push_encoded_child(&mut data, child, profile)? {
+                            return self.to_array_without_reference_via_writer(profile);
+                        }
+                    } else {
+                        data.push(NodeType::Empty.to_byte());
                     }
                 }
                 return Ok(data);
@@ -205,7 +199,7 @@ impl Node {
     fn branch_size(&self) -> usize {
         self.children()
             .iter()
-            .map(|c| Self::byte_size_as_child(c))
+            .map(|slot| slot.as_deref().map_or(1, Self::byte_size_as_child))
             .sum()
     }
 
@@ -258,10 +252,14 @@ impl Node {
         writer: &mut BinaryWriter,
         profile: Option<&MptProfile>,
     ) -> IoResult<()> {
-        for child in self.children() {
-            child
-                .serialize_as_child_profiled(writer, profile)
-                .map_err(|e| IoError::invalid_data(e.to_string()))?;
+        for slot in self.children() {
+            if let Some(child) = slot.as_deref() {
+                child
+                    .serialize_as_child_profiled(writer, profile)
+                    .map_err(|e| IoError::invalid_data(e.to_string()))?;
+            } else {
+                writer.write_u8(NodeType::Empty.to_byte())?;
+            }
         }
         Ok(())
     }
@@ -300,11 +298,18 @@ impl Node {
         writer.write_bytes(hash.as_ref())
     }
 
-    fn deserialize_child(reader: &mut MemoryReader, depth: usize) -> IoResult<Arc<Self>> {
-        let child = Self::deserialize_with_depth(reader, depth + 1)?;
-        match child.node_type {
-            NodeType::Empty => Ok(Self::empty_arc()),
-            NodeType::HashNode => Ok(Arc::new(child)),
+    fn deserialize_child(reader: &mut MemoryReader, depth: usize) -> IoResult<Option<Arc<Self>>> {
+        let child_depth = depth + 1;
+        if child_depth > MAX_NODE_DESERIALIZE_DEPTH {
+            return Err(IoError::invalid_data("MPT node nesting depth exceeded"));
+        }
+        let child_type = NodeType::from_byte(reader.read_byte()?).map_err(IoError::invalid_data)?;
+        match child_type {
+            NodeType::Empty => Ok(None),
+            NodeType::HashNode => {
+                let hash = Self::deserialize_hash(reader)?;
+                Ok(Some(Arc::new(Self::new_hash(hash))))
+            }
             _ => Err(IoError::invalid_data(
                 "serialized MPT child must be Empty or HashNode",
             )),
@@ -314,25 +319,23 @@ impl Node {
     fn deserialize_branch_with_depth(
         reader: &mut MemoryReader,
         depth: usize,
-    ) -> IoResult<Box<[Arc<Self>; BRANCH_CHILD_COUNT]>> {
-        let mut children = Vec::with_capacity(BRANCH_CHILD_COUNT);
-        for _ in 0..BRANCH_CHILD_COUNT {
-            children.push(Self::deserialize_child(reader, depth)?);
+    ) -> IoResult<Box<[Option<Arc<Self>>; BRANCH_CHILD_COUNT]>> {
+        let mut children = [const { None }; BRANCH_CHILD_COUNT];
+        for slot in &mut children {
+            *slot = Self::deserialize_child(reader, depth)?;
         }
-        children
-            .try_into()
-            .map_err(|_| IoError::invalid_data("unexpected branch child count"))
+        Ok(Box::new(children))
     }
 
     fn deserialize_extension_with_depth(
         reader: &mut MemoryReader,
         depth: usize,
-    ) -> IoResult<(Vec<u8>, Arc<Self>)> {
+    ) -> IoResult<(Vec<u8>, Option<Arc<Self>>)> {
         let key = reader.read_var_bytes(MAX_KEY_LENGTH)?;
         if key.is_empty() {
             return Err(IoError::invalid_data("extension node key cannot be empty"));
         }
-        let next = Self::deserialize_child(reader, depth)?;
+        let next = Self::deserialize_child(reader, depth)?.or_else(|| Some(Arc::new(Self::new())));
         Ok((key, next))
     }
 
@@ -359,7 +362,8 @@ impl Node {
                     node_type,
                     dirty: false,
                     reference,
-                    hash_cache: RwLock::new(None),
+                    cached_hash: OnceLock::new(),
+                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Branch(children),
                 })
             }
@@ -371,11 +375,9 @@ impl Node {
                     node_type,
                     dirty: false,
                     reference,
-                    hash_cache: RwLock::new(None),
-                    body: NodeBody::Extension {
-                        key,
-                        next: Some(next),
-                    },
+                    cached_hash: OnceLock::new(),
+                    cached_preimage: RwLock::new(None),
+                    body: NodeBody::Extension { key, next },
                 })
             }
             NodeType::LeafNode => {
@@ -386,7 +388,8 @@ impl Node {
                     node_type,
                     dirty: false,
                     reference,
-                    hash_cache: RwLock::new(None),
+                    cached_hash: OnceLock::new(),
+                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Leaf(value),
                 })
             }

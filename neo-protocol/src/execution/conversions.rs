@@ -34,22 +34,25 @@ pub fn convert_payload_block(block: &Block) -> ExecutionBlock {
 }
 /// Converts an execution witness to a payload witness with a fresh hash cache.
 pub fn convert_witness(witness: Witness) -> Witness {
-    convert_payload_witness(&witness)
+    let (invocation, verification) = witness.into_scripts();
+    Witness::new_with_scripts(invocation, verification)
 }
 /// Converts a list-witness header, selecting the first witness or an empty one.
 pub fn convert_ledger_header(header: BlockHeader) -> Header {
-    let mut converted = Header::new();
-    converted.set_version(header.version);
-    converted.set_prev_hash(header.previous_hash);
-    converted.set_merkle_root(header.merkle_root);
-    converted.set_timestamp(header.timestamp);
-    converted.set_nonce(header.nonce);
-    converted.set_index(header.index);
-    converted.set_primary_index(header.primary_index);
-    converted.set_next_consensus(header.next_consensus);
+    let cached_hash = header.cached_hash();
     let witness = header.witnesses.into_iter().next().unwrap_or_default();
-    converted.witness = convert_witness(witness);
-    converted
+    Header::from_parts(
+        header.version,
+        header.previous_hash,
+        header.merkle_root,
+        header.timestamp,
+        header.nonce,
+        header.index,
+        header.primary_index,
+        header.next_consensus,
+        convert_witness(witness),
+        cached_hash,
+    )
 }
 /// Converts an execution block, moving its transaction list as before.
 pub fn convert_ledger_block(block: ExecutionBlock) -> Block {

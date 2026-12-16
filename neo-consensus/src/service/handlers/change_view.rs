@@ -12,9 +12,18 @@ impl ConsensusService {
         &mut self,
         payload: &ConsensusPayload,
     ) -> ConsensusResult<()> {
-        // Verify the payload signature
-        // SECURITY: Require non-empty witness and valid signature
-        self.verify_payload_signature(payload, "ChangeView")?;
+        self.on_change_view_with_verification(payload, true)
+    }
+
+    pub(in crate::service) fn on_change_view_with_verification(
+        &mut self,
+        payload: &ConsensusPayload,
+        verify_signature: bool,
+    ) -> ConsensusResult<()> {
+        if verify_signature {
+            // SECURITY: Require non-empty witness and valid signature
+            self.verify_payload_signature(payload, "ChangeView")?;
+        }
 
         // Parse the ChangeView message from payload data
         let change_view_msg = ChangeViewMessage::deserialize(

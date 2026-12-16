@@ -329,3 +329,36 @@ fn conflict_only_tracker_skips_version_maps_but_preserves_conflicts() {
     assert!(committed.wrote(&key(2)));
     assert!(committed.conflicts_with(&tx_b));
 }
+
+#[test]
+fn sorted_writes_cache_stays_exact_across_mutations_and_large_prefix_checks() {
+    let mut committed = RwSetTracker::new_conflict_only(0);
+    for idx in 0..100u16 {
+        committed.record_write(RwKey::new(vec![0x10, (idx >> 8) as u8, idx as u8]));
+    }
+
+    let mut non_matching = RwSetTracker::new_conflict_only(0);
+    for prefix_byte in 0x20..0x24u8 {
+        non_matching.record_read_prefix(RwKey::new(vec![prefix_byte]));
+    }
+    // 100 * 4 = 400 > 256 -> populates and queries the sorted write cache twice.
+    assert!(!committed.conflicts_with(&non_matching));
+    assert!(!committed.conflicts_with(&non_matching));
+
+    // Mutate after cache population; invalidation must make the new key visible.
+    committed.record_write(RwKey::new(vec![0x22, 0x01]));
+    assert!(committed.conflicts_with(&non_matching));
+
+    // Merging another tracker must also invalidate the sorted cache.
+    let mut extra = RwSetTracker::new_conflict_only(0);
+    extra.record_write(RwKey::new(vec![0x33, 0x99]));
+    committed.merge_committed_owned(extra);
+    let mut query_33 = RwSetTracker::new_conflict_only(0);
+    for b in [0x30u8, 0x31, 0x32, 0x33] {
+        query_33.record_read_prefix(RwKey::new(vec![b]));
+    }
+    assert!(committed.conflicts_with(&query_33));
+
+    committed.clear();
+    assert!(!committed.conflicts_with(&query_33));
+}

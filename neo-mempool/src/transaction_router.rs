@@ -12,6 +12,7 @@
 
 use neo_ledger::PreverifyCompleted;
 use neo_ledger::validation::verify_transaction_state_independent;
+use neo_primitives::{UInt256, VerifyResult};
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use rayon::prelude::*;
@@ -20,7 +21,7 @@ use rayon::prelude::*;
 const PARALLEL_PREVERIFY_THRESHOLD: usize = 4;
 
 /// Transaction router for handling transaction pre-verification
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TransactionRouter {
     settings: ProtocolSettings,
 }
@@ -33,10 +34,19 @@ impl TransactionRouter {
 
     /// Runs state-independent transaction verification before blockchain validation.
     pub fn preverify(&self, transaction: Transaction, relay: bool) -> PreverifyCompleted {
-        let result = verify_transaction_state_independent(&transaction, &self.settings);
+        let mut result = verify_transaction_state_independent(&transaction, &self.settings);
+        let hash = match transaction.try_hash() {
+            Ok(hash) => hash,
+            Err(_) => {
+                if result == VerifyResult::Succeed {
+                    result = VerifyResult::Invalid;
+                }
+                UInt256::zero()
+            }
+        };
 
         PreverifyCompleted {
-            hash: transaction.hash(),
+            hash,
             transaction,
             relay,
             result,
@@ -99,5 +109,14 @@ mod tests {
             assert_eq!(actual.relay, expected.relay);
             assert_eq!(actual.result, expected.result);
         }
+    }
+
+    #[test]
+    fn preverify_does_not_panic_on_unhashable_oversized_script() {
+        let router = TransactionRouter::new(ProtocolSettings::default());
+        let mut tx = Transaction::new();
+        tx.set_script(vec![OpCode::RET.byte(); u16::MAX as usize + 1]);
+        let completed = router.preverify(tx, true);
+        assert_ne!(completed.result, VerifyResult::Succeed);
     }
 }

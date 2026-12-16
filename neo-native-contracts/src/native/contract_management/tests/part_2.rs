@@ -227,18 +227,8 @@ fn deploy_and_update_reject_trailing_nef_bytes_and_skip_wrong_arity_deploy() {
 
     let mut nef_trailing = make_nef(vec![OpCode::RET.byte()]).to_bytes();
     nef_trailing.push(0x99);
-    let manifest = default_manifest();
 
-    let mut engine = make_engine(Arc::clone(&snapshot), Some(UInt160::zero()), 50_000_000_000);
-    let err = engine
-        .call_native_contract(
-            cm_hash,
-            "deploy",
-            &[nef_trailing.clone(), manifest_bytes(&manifest), Vec::new()],
-        )
-        .expect_err("deploy with trailing NEF bytes must fail");
-    assert_native_contract_error_contains(err, "trailing bytes");
-
+    // C# `nefFile.AsSerializable<NefFile>()` ignores trailing bytes in deploy/update.
     // Wrong-arity `_deploy()` (0 args instead of 2) must be skipped cleanly on both deploy & update.
     let valid_nef = make_nef(vec![OpCode::RET.byte()]).to_bytes();
     let wrong_deploy_method = ContractMethodDescriptor::new(
@@ -252,18 +242,20 @@ fn deploy_and_update_reject_trailing_nef_bytes_and_skip_wrong_arity_deploy() {
     let mut wrong_manifest = default_manifest();
     wrong_manifest.abi = ContractAbi::new(vec![wrong_deploy_method], Vec::new());
 
+    let mut engine = make_engine(Arc::clone(&snapshot), Some(UInt160::zero()), 50_000_000_000);
     let deployed_bytes = engine
         .call_native_contract(
             cm_hash,
             "deploy",
             &[
-                valid_nef.clone(),
+                nef_trailing.clone(),
                 manifest_bytes(&wrong_manifest),
                 Vec::new(),
             ],
         )
-        .expect("deploy should skip wrong-arity _deploy");
+        .expect("deploy with trailing NEF bytes matches C# AsSerializable");
     let deployed = contract_from_bytes(&deployed_bytes);
+    assert_eq!(deployed.nef.to_bytes(), valid_nef);
 
     let mut update_engine = make_engine(Arc::clone(&snapshot), None, 50_000_000_000);
     update_engine
@@ -284,14 +276,13 @@ fn deploy_and_update_reject_trailing_nef_bytes_and_skip_wrong_arity_deploy() {
         .refresh_context_tracking()
         .expect("refresh context");
 
-    let err_update = update_engine
+    update_engine
         .call_native_contract(
             cm_hash,
             "update",
             &[nef_trailing, manifest_bytes(&wrong_manifest), Vec::new()],
         )
-        .expect_err("update with trailing NEF bytes must fail");
-    assert_native_contract_error_contains(err_update, "trailing bytes");
+        .expect("update with trailing NEF bytes matches C# AsSerializable");
 
     update_engine
         .call_native_contract(
@@ -685,4 +676,91 @@ fn update_charges_storage_fee_before_contract_lookup_or_payload_checks() {
         engine.gas_consumed().saturating_sub(fee_before) >= expected_fee,
         "update must bill storage fee before contract existence check"
     );
+}
+
+#[test]
+fn destroy_does_not_corrupt_byte_swapped_contract_id_entry() {
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::Signer;
+    use neo_smart_contract::ContractState;
+    use neo_smart_contract::contract_state::NefFile;
+    use neo_smart_contract::manifest::ContractManifest;
+    use neo_storage::{StorageItem, StorageKey};
+    use neo_vm::Interoperable;
+
+    let cm = ContractManagement::new();
+    let snap = Arc::new(PersistenceDataCache::new(false));
+
+    let hash_256 = UInt160::from([0x21; 20]);
+    let hash_65536 = UInt160::from([0x22; 20]);
+    let nef = NefFile::new("test".to_string(), vec![neo_vm::OpCode::RET.byte()]);
+    let c256 = ContractState::new(
+        256,
+        hash_256,
+        nef.clone(),
+        ContractManifest::new("c256".to_string()),
+    );
+    let c65536 = ContractState::new(
+        65_536,
+        hash_65536,
+        nef,
+        ContractManifest::new("c65536".to_string()),
+    );
+
+    let persist_contract = |state: &ContractState| {
+        snap.add(
+            StorageKey::new(cm.id, ContractManagement::contract_storage_key(&state.hash)),
+            StorageItem::from_bytes(
+                neo_vm::BinarySerializer::serialize(
+                    &state.to_stack_item().unwrap(),
+                    &neo_vm::ExecutionEngineLimits::default(),
+                )
+                .unwrap(),
+            ),
+        );
+        snap.add(
+            StorageKey::new(cm.id, ContractManagement::contract_id_storage_key(state.id)),
+            StorageItem::from_bytes(state.hash.as_bytes().to_vec()),
+        );
+    };
+    persist_contract(&c256);
+    persist_contract(&c65536);
+
+    let settings = ProtocolSettings::default_settings();
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new({
+            let mut tx = neo_protocol::payloads::Transaction::new();
+            tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
+            tx
+        }) as Arc<dyn neo_primitives::Verifiable>),
+        Arc::clone(&snap),
+        None,
+        settings,
+        50_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    engine
+        .load_script_with_state(vec![neo_vm::OpCode::RET.byte()], -1, 0, |state| {
+            state.call_flags = CallFlags::ALL;
+            state.native_calling_script_hash = Some(hash_256);
+        })
+        .expect("caller state");
+    engine.refresh_context_tracking().expect("refresh context");
+
+    cm.destroy(&mut engine).expect("destroy id=256");
+
+    // id=256 is removed, while id=65536 (0x00010000 == 256i32.to_le_bytes()) remains intact.
+    let post_snap = engine.snapshot_cache();
+    assert!(
+        ContractManagement::get_contract_by_id_from_snapshot(post_snap.as_ref(), 256)
+            .unwrap()
+            .is_none()
+    );
+    let survived = ContractManagement::get_contract_by_id_from_snapshot(post_snap.as_ref(), 65_536)
+        .unwrap()
+        .expect("id=65536 must remain intact after destroying id=256");
+    assert_eq!(survived.hash, hash_65536);
 }

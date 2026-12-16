@@ -15,8 +15,14 @@ use core::fmt;
 
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, ToPrimitive};
-use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::de::{
+    Deserialize, DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
+use serde::ser::{Error as SerError, Serialize, SerializeMap, SerializeSeq, Serializer};
+
+const MAX_STACK_VALUE_JSON_DEPTH: usize = 128;
+const MAX_STACK_VALUE_JSON_NODES: usize = 65_536;
+const MAX_INTEGER_DECIMAL_LEN: usize = 1024;
 
 use super::{StackItemType, StackValue};
 use neo_cryptography::Base64;
@@ -50,59 +56,107 @@ impl StackValue {
 }
 
 /// Renders one map entry as the wire `{"key": ..., "value": ...}` object.
-struct MapEntry<'a>(&'a StackValue, &'a StackValue);
+struct MapEntry<'a>(&'a StackValue, &'a StackValue, usize);
 
 impl Serialize for MapEntry<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("key", self.0)?;
-        map.serialize_entry("value", self.1)?;
+        map.serialize_entry("key", &DepthBoundedStackValue(self.0, self.2))?;
+        map.serialize_entry("value", &DepthBoundedStackValue(self.1, self.2))?;
         map.end()
     }
 }
 
-impl Serialize for StackValue {
+struct DepthBoundedStackValue<'a>(&'a StackValue, usize);
+
+struct DepthBoundedSlice<'a>(&'a [StackValue], usize);
+
+impl Serialize for DepthBoundedSlice<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(&DepthBoundedStackValue(item, self.1))?;
+        }
+        seq.end()
+    }
+}
+
+struct DepthBoundedEntries<'a>(&'a [(StackValue, StackValue)], usize);
+
+impl Serialize for DepthBoundedEntries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            seq.serialize_element(&MapEntry(key, value, self.1))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for DepthBoundedStackValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.1 > MAX_STACK_VALUE_JSON_DEPTH {
+            return Err(S::Error::custom(
+                "stack value JSON serialization depth exceeds maximum",
+            ));
+        }
         let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("type", self.item_type_name())?;
-        match self {
-            Self::Null | Self::Interop(_) | Self::Iterator(_) => {}
-            Self::Boolean(value) => map.serialize_entry("value", value)?,
-            Self::Integer(value) => map.serialize_entry("value", &value.to_string())?,
-            Self::BigInteger(bytes) => {
+        map.serialize_entry("type", self.0.item_type_name())?;
+        match self.0 {
+            StackValue::Null | StackValue::Interop(_) | StackValue::Iterator(_) => {}
+            StackValue::Boolean(value) => map.serialize_entry("value", value)?,
+            StackValue::Integer(value) => map.serialize_entry("value", &value.to_string())?,
+            StackValue::BigInteger(bytes) => {
                 map.serialize_entry("value", &BigInt::from_signed_bytes_le(bytes).to_string())?
             }
-            Self::ByteString(bytes) | Self::Buffer(bytes) => {
+            StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
                 map.serialize_entry("value", &Base64::encode(bytes))?;
             }
-            Self::Pointer(position) => map.serialize_entry("value", position)?,
-            Self::Array(items) | Self::Struct(items) => {
+            StackValue::Pointer(position) => map.serialize_entry("value", position)?,
+            StackValue::Array(items) | StackValue::Struct(items) => {
                 map.serialize_key("value")?;
-                map.serialize_value(items)?;
+                map.serialize_value(&DepthBoundedSlice(items, self.1 + 1))?;
             }
-            Self::Map(entries) => {
+            StackValue::Map(entries) => {
                 map.serialize_key("value")?;
-                let rendered = entries
-                    .iter()
-                    .map(|(key, value)| MapEntry(key, value))
-                    .collect::<Vec<_>>();
-                map.serialize_value(&rendered)?;
+                map.serialize_value(&DepthBoundedEntries(entries, self.1 + 1))?;
             }
         }
         map.end()
     }
 }
 
+impl Serialize for StackValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        DepthBoundedStackValue(self, 0).serialize(serializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for StackValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(StackItemVisitor)
+        let mut remaining_nodes = MAX_STACK_VALUE_JSON_NODES;
+        deserializer.deserialize_map(StackItemVisitor {
+            depth: 0,
+            remaining_nodes: &mut remaining_nodes,
+        })
     }
 }
 
 /// Reads the `{"type": ..., "value": ...}` envelope in any field order.
-struct StackItemVisitor;
+struct StackItemVisitor<'a> {
+    depth: usize,
+    remaining_nodes: &'a mut usize,
+}
 
-impl<'de> Visitor<'de> for StackItemVisitor {
+impl<'de> DeserializeSeed<'de> for StackItemVisitor<'_> {
+    type Value = StackValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StackItemVisitor<'_> {
     type Value = StackValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -110,12 +164,29 @@ impl<'de> Visitor<'de> for StackItemVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if self.depth > MAX_STACK_VALUE_JSON_DEPTH {
+            return Err(A::Error::custom(
+                "stack value JSON nesting depth exceeds maximum",
+            ));
+        }
+        if *self.remaining_nodes == 0 {
+            return Err(A::Error::custom(
+                "stack value JSON node count exceeds maximum",
+            ));
+        }
+        *self.remaining_nodes -= 1;
+
         let mut kind: Option<String> = None;
         let mut value: Option<RawValue> = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "type" => kind = Some(map.next_value()?),
-                "value" => value = Some(map.next_value()?),
+                "value" => {
+                    value = Some(map.next_value_seed(RawValueVisitor {
+                        depth: self.depth + 1,
+                        remaining_nodes: self.remaining_nodes,
+                    })?)
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -153,15 +224,20 @@ impl RawValue {
     }
 }
 
-impl<'de> Deserialize<'de> for RawValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(RawValueVisitor)
+struct RawValueVisitor<'a> {
+    depth: usize,
+    remaining_nodes: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for RawValueVisitor<'_> {
+    type Value = RawValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-struct RawValueVisitor;
-
-impl<'de> Visitor<'de> for RawValueVisitor {
+impl<'de> Visitor<'de> for RawValueVisitor<'_> {
     type Value = RawValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -216,24 +292,65 @@ impl<'de> Visitor<'de> for RawValueVisitor {
         Ok(RawValue::Text(value))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
-        let mut sequence = sequence;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        if self.depth > MAX_STACK_VALUE_JSON_DEPTH {
+            return Err(A::Error::custom(
+                "stack value JSON nesting depth exceeds maximum",
+            ));
+        }
+        if *self.remaining_nodes == 0 {
+            return Err(A::Error::custom(
+                "stack value JSON node count exceeds maximum",
+            ));
+        }
+        *self.remaining_nodes -= 1;
         let mut items = Vec::new();
-        while let Some(item) = sequence.next_element::<RawValue>()? {
+        while let Some(item) = sequence.next_element_seed(RawValueVisitor {
+            depth: self.depth + 1,
+            remaining_nodes: self.remaining_nodes,
+        })? {
+            if *self.remaining_nodes == 0 {
+                return Err(A::Error::custom(
+                    "stack value JSON node count exceeds maximum",
+                ));
+            }
+            *self.remaining_nodes -= 1;
             items.push(item);
         }
         Ok(RawValue::Seq(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if self.depth > MAX_STACK_VALUE_JSON_DEPTH {
+            return Err(A::Error::custom(
+                "stack value JSON nesting depth exceeds maximum",
+            ));
+        }
+        if *self.remaining_nodes == 0 {
+            return Err(A::Error::custom(
+                "stack value JSON node count exceeds maximum",
+            ));
+        }
+        *self.remaining_nodes -= 1;
+
         let mut kind: Option<String> = None;
         let mut value: Option<RawValue> = None;
         let mut key: Option<StackValue> = None;
         while let Some(field) = map.next_key::<String>()? {
             match field.as_str() {
                 "type" => kind = Some(map.next_value()?),
-                "value" => value = Some(map.next_value()?),
-                "key" => key = Some(map.next_value()?),
+                "value" => {
+                    value = Some(map.next_value_seed(RawValueVisitor {
+                        depth: self.depth + 1,
+                        remaining_nodes: self.remaining_nodes,
+                    })?)
+                }
+                "key" => {
+                    key = Some(map.next_value_seed(StackItemVisitor {
+                        depth: self.depth + 1,
+                        remaining_nodes: self.remaining_nodes,
+                    })?)
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -318,7 +435,13 @@ fn integer_from_raw(value: RawValue) -> Option<StackValue> {
         RawValue::Int(value) => BigInt::from(value),
         RawValue::Uint(value) => BigInt::from(value),
         RawValue::Float(value) => BigInt::from_f64(value)?,
-        RawValue::Text(text) => BigInt::parse_bytes(text.trim().as_bytes(), 10)?,
+        RawValue::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.len() > MAX_INTEGER_DECIMAL_LEN {
+                return None;
+            }
+            BigInt::parse_bytes(trimmed.as_bytes(), 10)?
+        }
         _ => return None,
     };
     Some(if let Some(value) = integer.to_i64() {

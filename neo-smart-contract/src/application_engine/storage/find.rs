@@ -23,7 +23,9 @@ fn push_storage_iterator(
     let iterator_id = app
         .store_storage_iterator(iterator)
         .map_err(|e| interop_service_error(method, e))?;
-    app.push(StackItem::from_interface(IteratorInterop::new(iterator_id)))
+    let interop = IteratorInterop::new(iterator_id);
+    app.track_iterator_token(iterator_id, interop.weak_token());
+    app.push(StackItem::from_interface(interop))
         .map_err(|e| interop_service_error(method, e))
 }
 pub(super) fn storage_find_local_handler(

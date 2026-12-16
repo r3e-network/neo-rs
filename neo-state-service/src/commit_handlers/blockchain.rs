@@ -1,4 +1,6 @@
 use super::*;
+use crate::services::StateStoreService;
+
 impl StateServiceCommitHandlers {
     /// Indicates whether this handler should run during fast sync.
     ///
@@ -34,11 +36,36 @@ impl StateServiceCommitHandlers {
         }
 
         let height = block.index();
+        let retain_pending_changes =
+            context.is_some_and(StateCommitContext::has_post_persist_subscribers);
+        // Resolve the registered state store once: the same handle answers the
+        // validated-root horizon probe and stages the local-root cursor.
+        let state_store: Option<Result<Option<Arc<dyn StateStoreService>>, StateServiceError>> =
+            context.map(StateCommitContext::state_store);
+        let validated_horizon = state_store
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|store| store.as_ref())
+            .map(|store| store.validated_root_index_opt());
+        let validated_store = state_store
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|store| store.as_deref());
 
         match self
-            .commit_block_with_parallelism(height, snapshot, !block.transactions.is_empty())
-            .and_then(|()| self.stage_local_root_progress(context, snapshot))
-        {
+            .commit_block_with_options_and_horizon_root(
+                height,
+                snapshot,
+                !block.transactions.is_empty(),
+                retain_pending_changes,
+                validated_horizon,
+                validated_store,
+            )
+            .and_then(|root| match state_store.as_ref() {
+                None => Ok(()),
+                Some(Ok(store)) => self.stage_local_root_progress(store.as_ref(), snapshot, root),
+                Some(Err(err)) => Err(err.clone()),
+            }) {
             Ok(()) => {
                 debug!(
                     target: "neo::state_service",
@@ -71,19 +98,45 @@ impl StateServiceCommitHandlers {
         if !self.state_root_enabled {
             return Ok(());
         }
-
         let height = block.index();
-        self.commit_block_with_parallelism(height, snapshot, !block.transactions.is_empty())
-            .and_then(|()| self.stage_local_root_progress(context, snapshot))
-            .map_err(|e| {
-                error!(
-                    target: "neo::state_service",
-                    height,
-                    error = %e,
-                    "try_blockchain_committing_handler: state root computation failed"
-                );
-                e
-            })
+        let retain_pending_changes =
+            context.is_some_and(StateCommitContext::has_post_persist_subscribers);
+        // Resolve the registered state store once: the same handle answers the
+        // validated-root horizon probe and stages the local-root cursor.
+        let state_store: Option<Result<Option<Arc<dyn StateStoreService>>, StateServiceError>> =
+            context.map(StateCommitContext::state_store);
+        let validated_horizon = state_store
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|store| store.as_ref())
+            .map(|store| store.validated_root_index_opt());
+        let validated_store = state_store
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|store| store.as_deref());
+
+        self.commit_block_with_options_and_horizon_root(
+            height,
+            snapshot,
+            !block.transactions.is_empty(),
+            retain_pending_changes,
+            validated_horizon,
+            validated_store,
+        )
+        .and_then(|root| match state_store.as_ref() {
+            None => Ok(()),
+            Some(Ok(store)) => self.stage_local_root_progress(store.as_ref(), snapshot, root),
+            Some(Err(err)) => Err(err.clone()),
+        })
+        .map_err(|e| {
+            error!(
+                target: "neo::state_service",
+                height,
+                error = %e,
+                "try_blockchain_committing_handler: state root computation failed"
+            );
+            e
+        })
     }
 
     /// Rollback hook: discards the staged local-root marker and rolls back the
@@ -122,7 +175,11 @@ impl StateServiceCommitHandlers {
                 // ExEx-style post-persist broadcast: everything the committed
                 // block changed about the state, published once and only when
                 // somebody listens. Best-effort by contract.
-                let changeset = self.pending_changes.lock().take();
+                let changeset = if self.has_pending_changes.swap(false, Ordering::AcqRel) {
+                    self.pending_changes.lock().take()
+                } else {
+                    None
+                };
                 if let Some(context) = context
                     && context.has_post_persist_subscribers()
                 {

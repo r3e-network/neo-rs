@@ -469,7 +469,16 @@ pub fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
     let stripped = value.strip_prefix("0x").unwrap_or(value);
     let bytes = crate::hex::try_decode(stripped).map_err(|e| format!("Invalid hex string: {e}"))?;
     match bytes.len() {
-        ECPOINT_COMPRESSED_SIZE | ECPOINT_UNCOMPRESSED_SIZE => Ok(bytes),
+        ECPOINT_COMPRESSED_SIZE => Ok(bytes),
+        ECPOINT_UNCOMPRESSED_SIZE => {
+            if bytes[0] != 0x04 {
+                return Err("Invalid uncompressed ECPoint prefix: expected 0x04".to_string());
+            }
+            let mut compressed = Vec::with_capacity(ECPOINT_COMPRESSED_SIZE);
+            compressed.push(0x02 | (bytes[ECPOINT_UNCOMPRESSED_SIZE - 1] & 1));
+            compressed.extend_from_slice(&bytes[1..ECPOINT_COMPRESSED_SIZE]);
+            Ok(compressed)
+        }
         _ => Err(format!(
             "Invalid ECPoint length: expected {} or {} bytes, got {}",
             ECPOINT_COMPRESSED_SIZE,

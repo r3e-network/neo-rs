@@ -137,7 +137,6 @@ impl NativeContract for NeoToken {
             self.committee_from_cache_with_votes(snapshot.as_ref(), engine.protocol_settings())?;
         let old_committee_ms =
             old_committee_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1_000.0);
-        let old_keys: Vec<ECPoint> = old_committee.iter().map(|(pk, _)| pk.clone()).collect();
 
         let compute_started = profiling.then(std::time::Instant::now);
         let new_committee =
@@ -155,14 +154,22 @@ impl NativeContract for NeoToken {
             );
         }
 
+        // The committee is refreshed on every refresh-height. When the decoded
+        // stored vector is already identical to the recomputed one, re-encoding
+        // and rewriting the storage item is a byte-for-byte no-op (and the key
+        // list cannot change, so no CommitteeChanged event is emitted either).
+        let committee_key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
+        if new_committee == old_committee && snapshot.as_ref().try_get(&committee_key).is_some() {
+            return Ok(());
+        }
+
         let context = engine.get_native_storage_context(&self.hash())?;
         let committee_bytes = Self::encode_committee_with_votes(&new_committee)?;
-        let committee_suffix = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE)
-            .suffix()
-            .to_vec();
+        let committee_suffix = committee_key.suffix().to_vec();
         engine.put_storage_item(&context, &committee_suffix, &committee_bytes)?;
 
         if engine.is_hardfork_enabled(neo_protocol::Hardfork::HfCockatrice) {
+            let old_keys: Vec<ECPoint> = old_committee.iter().map(|(pk, _)| pk.clone()).collect();
             let new_keys: Vec<ECPoint> = new_committee.iter().map(|(pk, _)| pk.clone()).collect();
             if new_keys != old_keys {
                 let old_array = StackItem::from_array(
@@ -208,19 +215,36 @@ impl NativeContract for NeoToken {
             usize::try_from(engine.protocol_settings().validators_count.max(0)).unwrap_or(0);
         let snapshot = engine.snapshot_cache();
 
-        let committee_started = profiling.then(std::time::Instant::now);
-        let committee =
-            self.committee_from_cache_with_votes(snapshot.as_ref(), engine.protocol_settings())?;
-        let committee_ns = elapsed_ns(committee_started);
-        if committee.is_empty() {
+        let Some(committee_count_u32) = u32::try_from(committee_count).ok().filter(|&n| n > 0)
+        else {
             return Ok(());
-        }
-
-        let committee_count_u32 = u32::try_from(committee_count).unwrap_or(1);
+        };
         let reward_index = (block.index() % committee_count_u32) as usize;
-        if reward_index >= committee.len() {
-            return Ok(());
-        }
+        let refresh_committee = Self::should_refresh_committee(block.index(), committee_count);
+
+        let committee_started = profiling.then(std::time::Instant::now);
+        let (committee_opt, reward_account) = if refresh_committee {
+            let Some((committee, account)) = self.committee_and_reward_account_from_cache(
+                snapshot.as_ref(),
+                engine.protocol_settings(),
+                reward_index,
+            )?
+            else {
+                return Ok(());
+            };
+            (Some(committee), account)
+        } else {
+            let Some(account) = self.committee_reward_account_from_cache(
+                snapshot.as_ref(),
+                engine.protocol_settings(),
+                reward_index,
+            )?
+            else {
+                return Ok(());
+            };
+            (None, account)
+        };
+        let committee_ns = elapsed_ns(committee_started);
 
         let gas_started = profiling.then(std::time::Instant::now);
         let ledger = LedgerContract::new();
@@ -234,21 +258,33 @@ impl NativeContract for NeoToken {
         );
         let gas_ns = elapsed_ns(gas_started);
 
-        // Use safe arithmetic for committee reward calculation
-        let committee_reward =
-            SafeArithmetic::safe_mul(&gas_per_block, &BigInt::from(Self::COMMITTEE_REWARD_RATIO))?;
-        let committee_reward = SafeArithmetic::safe_div(&committee_reward, &BigInt::from(100i64))?;
-
+        // Use fast checked i128 path when `gas_per_block` fits (all practical blocks).
         let mint_started = profiling.then(std::time::Instant::now);
-        if !committee_reward.is_zero() {
-            let pubkey = &committee[reward_index].0;
-            let account = Contract::create_signature_contract(pubkey.clone()).script_hash();
-            GasToken::new().mint(engine, &account, &committee_reward, false)?;
+        let committee_reward_i128 = gas_per_block
+            .to_i128()
+            .and_then(|gas| gas.checked_mul(i128::from(Self::COMMITTEE_REWARD_RATIO)))
+            .map(|scaled| scaled / 100i128);
+        if let Some(reward) = committee_reward_i128 {
+            if reward != 0 {
+                let gas = GasToken::new();
+                if !gas.try_mint_plain_i128(engine, gas.hash(), &reward_account, reward)? {
+                    gas.mint(engine, &reward_account, &BigInt::from(reward), false)?;
+                }
+            }
+        } else {
+            let scaled = SafeArithmetic::safe_mul(
+                &gas_per_block,
+                &BigInt::from(Self::COMMITTEE_REWARD_RATIO),
+            )?;
+            let committee_reward = SafeArithmetic::safe_div(&scaled, &BigInt::from(100i64))?;
+            if !committee_reward.is_zero() {
+                GasToken::new().mint(engine, &reward_account, &committee_reward, false)?;
+            }
         }
         let mint_ns = elapsed_ns(mint_started);
         let voter_started = profiling.then(std::time::Instant::now);
 
-        if Self::should_refresh_committee(block.index(), committee_count) {
+        if let Some(committee) = committee_opt {
             let m = i64::try_from(committee_count)
                 .map_err(|_| CoreError::native_contract("Committee count exceeds i64 capacity"))?;
             let n = i64::try_from(validators_count)

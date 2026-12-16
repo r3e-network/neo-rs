@@ -33,6 +33,10 @@
 //! but cannot be slot-checked - the wire format does not expose the position.
 
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
+
+/// Maximum terminal request entries retained in the in-memory replay table.
+const MAX_IN_MEMORY_JOURNAL_ENTRIES: usize = 65_536;
 use neo_primitives::durable_fs::{JsonlJournal, OpenError, TailRepair};
 use neo_wallets::signing::{
     KeyRef, RemoteSignRejection, RemoteSignRequest, RemoteSignResponse, SignPayload, SignPurpose,
@@ -227,6 +231,7 @@ pub struct Journal {
     journal: JsonlJournal,
     entries: BTreeMap<String, JournalEntry>,
     slots: BTreeMap<ConsensusSlot, String>,
+    terminal_order: VecDeque<String>,
 }
 
 impl Journal {
@@ -242,8 +247,9 @@ impl Journal {
 
         let mut entries = BTreeMap::new();
         let mut slots = BTreeMap::new();
+        let mut terminal_order = VecDeque::new();
         let journal = JsonlJournal::open(&path, |record: JournalRecord| {
-            apply_record(&mut entries, &mut slots, record);
+            apply_record(&mut entries, &mut slots, &mut terminal_order, record);
             Ok::<(), std::convert::Infallible>(())
         })
         .map_err(|error| match error {
@@ -271,6 +277,7 @@ impl Journal {
             journal,
             entries,
             slots,
+            terminal_order,
         })
     }
 
@@ -377,7 +384,12 @@ impl Journal {
                 self.journal.path().display()
             )
         })?;
-        apply_record(&mut self.entries, &mut self.slots, record);
+        apply_record(
+            &mut self.entries,
+            &mut self.slots,
+            &mut self.terminal_order,
+            record,
+        );
         Ok(())
     }
 }
@@ -388,6 +400,7 @@ impl Journal {
 fn apply_record(
     entries: &mut BTreeMap<String, JournalEntry>,
     slots: &mut BTreeMap<ConsensusSlot, String>,
+    terminal_order: &mut VecDeque<String>,
     record: JournalRecord,
 ) {
     match record {
@@ -437,7 +450,7 @@ fn apply_record(
                 .or_else(|| existing.and_then(|e| e.key_ref.clone()));
             let purpose = purpose.or_else(|| existing.and_then(|e| e.purpose.clone()));
             entries.insert(
-                request_id,
+                request_id.clone(),
                 JournalEntry {
                     request_digest,
                     client_common_name,
@@ -446,6 +459,8 @@ fn apply_record(
                     state: JournalState::Succeeded(response),
                 },
             );
+            terminal_order.push_back(request_id);
+            prune_terminal_entries(entries, terminal_order);
         }
         JournalRecord::Failed {
             request_id,
@@ -465,7 +480,7 @@ fn apply_record(
                 .or_else(|| existing.and_then(|e| e.key_ref.clone()));
             let purpose = purpose.or_else(|| existing.and_then(|e| e.purpose.clone()));
             entries.insert(
-                request_id,
+                request_id.clone(),
                 JournalEntry {
                     request_digest,
                     client_common_name,
@@ -474,6 +489,25 @@ fn apply_record(
                     state: JournalState::Failed(rejection),
                 },
             );
+            terminal_order.push_back(request_id);
+            prune_terminal_entries(entries, terminal_order);
+        }
+    }
+}
+
+fn prune_terminal_entries(
+    entries: &mut BTreeMap<String, JournalEntry>,
+    terminal_order: &mut VecDeque<String>,
+) {
+    while entries.len() > MAX_IN_MEMORY_JOURNAL_ENTRIES {
+        let Some(oldest) = terminal_order.pop_front() else {
+            break;
+        };
+        if matches!(
+            entries.get(&oldest).map(|entry| &entry.state),
+            Some(JournalState::Succeeded(_) | JournalState::Failed(_))
+        ) {
+            entries.remove(&oldest);
         }
     }
 }

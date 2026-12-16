@@ -15,13 +15,13 @@ pub(super) fn execute(
     match opcode {
         DEPTH => stack.push(StackValue::Integer(stack_rules::depth(stack))),
         DROP => stack_rules::drop_top(stack)?,
-        DUP => stack_rules::dup(stack)?,
+        DUP => stack_rules::dup_with(stack, StackValue::try_clone_bounded)?,
         SWAP => stack_rules::swap(stack)?,
         NIP => stack_rules::nip(stack)?,
-        OVER => stack_rules::over(stack)?,
+        OVER => stack_rules::over_with(stack, StackValue::try_clone_bounded)?,
         PICK => {
             let index = pop_integer(stack)?;
-            stack_rules::pick(stack, index)?;
+            stack_rules::pick_with(stack, index, StackValue::try_clone_bounded)?;
         }
         ROT => stack_rules::rot(stack)?,
         ROLL => {
@@ -37,7 +37,7 @@ pub(super) fn execute(
             let count = pop_integer(stack)?;
             stack_rules::reverse_n(stack, count)?;
         }
-        TUCK => stack_rules::tuck(stack)?,
+        TUCK => stack_rules::tuck_with(stack, StackValue::try_clone_bounded)?,
         XDROP => {
             let index = pop_integer(stack)?;
             stack_rules::xdrop(stack, index)?;

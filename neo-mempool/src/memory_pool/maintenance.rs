@@ -19,72 +19,75 @@ impl MemoryPool {
             return;
         }
 
-        let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
-        let mut persisted: HashSet<UInt256> = HashSet::new();
-
-        for tx in &block.transactions {
-            let tx_hash = tx.hash();
-            persisted.insert(tx_hash);
-            if self.try_remove_verified(tx_hash).is_none() {
-                let _ = self.try_remove_unverified(tx_hash);
-            }
-
-            if !tx
-                .attributes()
-                .iter()
-                .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
-            {
-                continue;
-            }
-            let signers: Vec<UInt160> = tx.signers().iter().map(|signer| signer.account).collect();
-            if signers.is_empty() {
-                continue;
-            }
-
-            for attr in tx.attributes() {
-                if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
-                    let entry = conflicts.entry(*hash).or_default();
-                    entry.extend(signers.iter().copied());
-                }
-            }
-        }
-
         let mut conflicting_items = Vec::new();
-        if !conflicts.is_empty() || !persisted.is_empty() {
-            // Direct indexed lookup for verified + unverified conflicting txs:
-            // (1) pool txs whose hash appears in `conflicts` with a common signer, and
-            // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
-            let mut stale = HashSet::new();
-            for (target_hash, block_signers) in &conflicts {
-                let item = self
-                    .verified
-                    .get(target_hash)
-                    .or_else(|| self.unverified.get(target_hash));
-                if let Some(item) = item
-                    && item
-                        .transaction
-                        .signers()
-                        .iter()
-                        .any(|signer| block_signers.contains(&signer.account))
+        if !block.transactions.is_empty() {
+            let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
+            let mut persisted: HashSet<UInt256> = HashSet::with_capacity(block.transactions.len());
+
+            for tx in &block.transactions {
+                let tx_hash = tx.hash();
+                persisted.insert(tx_hash);
+                if self.try_remove_verified(tx_hash).is_none() {
+                    let _ = self.try_remove_unverified(tx_hash);
+                }
+
+                if !tx
+                    .attributes()
+                    .iter()
+                    .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
                 {
-                    stale.insert(*target_hash);
+                    continue;
                 }
-            }
-            for persisted_hash in &persisted {
-                if let Some(tx_hashes) = self.conflicts.get(persisted_hash) {
-                    stale.extend(tx_hashes.iter().copied());
+                let signers: Vec<UInt160> =
+                    tx.signers().iter().map(|signer| signer.account).collect();
+                if signers.is_empty() {
+                    continue;
                 }
-                if let Some(tx_hashes) = self.unverified_conflicts.get(persisted_hash) {
-                    stale.extend(tx_hashes.iter().copied());
+
+                for attr in tx.attributes() {
+                    if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
+                        let entry = conflicts.entry(*hash).or_default();
+                        entry.extend(signers.iter().copied());
+                    }
                 }
             }
 
-            for hash in stale {
-                if let Some(removed) = self
-                    .try_remove_verified(hash)
-                    .or_else(|| self.try_remove_unverified(hash))
-                {
-                    conflicting_items.push(Arc::unwrap_or_clone(removed.transaction));
+            if !conflicts.is_empty() || !persisted.is_empty() {
+                // Direct indexed lookup for verified + unverified conflicting txs:
+                // (1) pool txs whose hash appears in `conflicts` with a common signer, and
+                // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
+                let mut stale = HashSet::new();
+                for (target_hash, block_signers) in &conflicts {
+                    let item = self
+                        .verified
+                        .get(target_hash)
+                        .or_else(|| self.unverified.get(target_hash));
+                    if let Some(item) = item
+                        && item
+                            .transaction
+                            .signers()
+                            .iter()
+                            .any(|signer| block_signers.contains(&signer.account))
+                    {
+                        stale.insert(*target_hash);
+                    }
+                }
+                for persisted_hash in &persisted {
+                    if let Some(tx_hashes) = self.conflicts.get(persisted_hash) {
+                        stale.extend(tx_hashes.iter().copied());
+                    }
+                    if let Some(tx_hashes) = self.unverified_conflicts.get(persisted_hash) {
+                        stale.extend(tx_hashes.iter().copied());
+                    }
+                }
+
+                for hash in stale {
+                    if let Some(removed) = self
+                        .try_remove_verified(hash)
+                        .or_else(|| self.try_remove_unverified(hash))
+                    {
+                        conflicting_items.push(Arc::unwrap_or_clone(removed.transaction));
+                    }
                 }
             }
         }
@@ -146,11 +149,13 @@ impl MemoryPool {
         if self.count() >= self.capacity {
             return false;
         }
-        let hash = tx.hash();
+        let Ok(hash) = tx.try_hash() else {
+            return false;
+        };
         if self.contains_key(&hash) {
             return false;
         }
-        let item = PoolItem::new(tx);
+        let item = PoolItem::new_with_hash(tx, hash, false);
         self.add_sender_count(&item.transaction);
         self.register_unverified_conflicts(hash, &item.transaction);
         self.unverified.insert(hash, item);
@@ -218,10 +223,38 @@ impl MemoryPool {
             .cloned()
             .collect();
 
-        let mut reverified = Vec::with_capacity(candidates.len());
+        // When restoring unverified pools without prior ECDSA verification,
+        // check state-independent validity in parallel so witness crypto does not
+        // serialize the maintenance loop.
+        let parallel_si = if time_budget.is_none_or(|budget| budget >= Duration::from_millis(10))
+            && candidates
+                .iter()
+                .filter(|item| !item.state_independent_verified)
+                .count()
+                >= 4
+        {
+            candidates
+                .par_iter()
+                .map(|item| {
+                    if item.state_independent_verified {
+                        None
+                    } else {
+                        Some(verify_transaction_state_independent(
+                            &item.transaction,
+                            settings,
+                        ))
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
+        let mut validation_cache = SnapshotValidationCache::new(snapshot, settings);
+        let mut reverified_hashes = Vec::with_capacity(candidates.len());
         let mut invalidated = Vec::new();
 
-        for mut item in candidates {
+        for (idx, mut item) in candidates.into_iter().enumerate() {
             if let Some(budget) = time_budget
                 && start_instant.elapsed() > budget
             {
@@ -234,9 +267,13 @@ impl MemoryPool {
             }
 
             if !item.state_independent_verified {
-                if verify_transaction_state_independent(&item.transaction, settings)
-                    != VerifyResult::Succeed
-                {
+                let si_result = parallel_si
+                    .get(idx)
+                    .and_then(|res| *res)
+                    .unwrap_or_else(|| {
+                        verify_transaction_state_independent(&item.transaction, settings)
+                    });
+                if si_result != VerifyResult::Succeed {
                     let _ = self.try_remove_unverified(hash);
                     invalidated.push(Arc::unwrap_or_clone(item.transaction));
                     continue;
@@ -244,27 +281,26 @@ impl MemoryPool {
                 item.state_independent_verified = true;
             }
 
-            let Ok(conflicts) = self.check_conflicts(&item.transaction) else {
+            let Ok((conflicts, _)) = self.check_conflicts(&item.transaction) else {
                 let _ = self.try_remove_unverified(hash);
                 invalidated.push(Arc::unwrap_or_clone(item.transaction));
                 continue;
             };
 
-            let conflict_txs: Vec<&Transaction> = conflicts
-                .iter()
-                .map(|pool_item| pool_item.transaction.as_ref())
-                .collect();
-
-            let verify_result = if item.state_independent_verified {
-                verify_transaction_state_dependent_preverified_refs(
+            let verify_result = if conflicts.is_empty() {
+                validation_cache.verify_state_dependent_preverified_refs(
                     &item.transaction,
                     settings,
                     snapshot,
                     Some(&self.verification_context),
-                    &conflict_txs,
+                    &[],
                 )
             } else {
-                verify_transaction_state_dependent_refs(
+                let conflict_txs: Vec<&Transaction> = conflicts
+                    .iter()
+                    .map(|pool_item| pool_item.transaction.as_ref())
+                    .collect();
+                validation_cache.verify_state_dependent_preverified_refs(
                     &item.transaction,
                     settings,
                     snapshot,
@@ -278,16 +314,16 @@ impl MemoryPool {
                 self.unregister_unverified_conflicts(&hash, &item.transaction);
                 self.register_conflicts(hash, &item.transaction);
                 self.verification_context.add_transaction(&item.transaction);
-                self.verified.insert(hash, item.clone());
+                self.verified.insert(hash, item);
 
                 for conflict in conflicts {
-                    let conflict_hash = conflict.transaction.hash();
+                    let conflict_hash = conflict.priority.hash;
                     if let Some(removed) = self.try_remove_verified(conflict_hash) {
                         invalidated.push(Arc::unwrap_or_clone(removed.transaction));
                     }
                 }
 
-                reverified.push(item);
+                reverified_hashes.push(hash);
             } else {
                 let _ = self.try_remove_unverified(hash);
                 invalidated.push(Arc::unwrap_or_clone(item.transaction));
@@ -311,17 +347,14 @@ impl MemoryPool {
             .checked_sub(rebroadcast_duration)
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
-        if !reverified.is_empty() {
-            for item in &reverified {
-                let hash = item.transaction.hash();
-                if let Some(stored) = self.verified.get_mut(&hash)
-                    && stored.last_broadcast_timestamp < rebroadcast_cutoff
-                {
-                    if let Some(relay) = &self.transaction_relay {
-                        relay(&stored.transaction);
-                    }
-                    stored.last_broadcast_timestamp = now;
+        for hash in &reverified_hashes {
+            if let Some(stored) = self.verified.get_mut(hash)
+                && stored.last_broadcast_timestamp < rebroadcast_cutoff
+            {
+                if let Some(relay) = &self.transaction_relay {
+                    relay(&stored.transaction);
                 }
+                stored.last_broadcast_timestamp = now;
             }
         }
 

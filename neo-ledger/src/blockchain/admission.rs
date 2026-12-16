@@ -102,11 +102,7 @@ pub fn admit_block_for_persistence(
     if let Some(header) = port.header_at(block.index())
         && header.index() == block.index()
     {
-        return match header.try_hash() {
-            Ok(header_hash) if header_hash == block_hash => PersistenceAdmission::Accept,
-            Ok(_) => PersistenceAdmission::HeaderHashMismatch,
-            Err(_) => PersistenceAdmission::CachedHeaderHashFailed,
-        };
+        return verify_cached_header_hash(&header, &block_hash);
     }
 
     let header_height = port.last_header_height().unwrap_or(current_height);
@@ -120,5 +116,47 @@ pub fn admit_block_for_persistence(
         PersistenceAdmission::Accept
     } else {
         PersistenceAdmission::VerificationFailed
+    }
+}
+
+/// Parallel-safe admission check for a block whose verified header is already
+/// present in `port`'s header cache (`expected_height`).
+///
+/// Validates height alignment, body integrity (wire limits, no duplicates,
+/// merkle root), and exact header-hash match against the cached verified header.
+#[must_use]
+pub fn admit_contiguous_cached_block(
+    block: &Block,
+    expected_height: u32,
+    port: &dyn BlockAdmissionPort,
+) -> PersistenceAdmission {
+    if block.index() != expected_height {
+        return PersistenceAdmission::NotNextHeight {
+            current_height: expected_height.saturating_sub(1),
+        };
+    }
+
+    let block_hash = block.hash();
+    if crate::verify_execution_block_integrity(block).is_err() {
+        return PersistenceAdmission::BodyIntegrityFailed;
+    }
+
+    let Some(header) = port.header_at(expected_height) else {
+        return PersistenceAdmission::VerificationFailed;
+    };
+    if header.index() != expected_height {
+        return PersistenceAdmission::VerificationFailed;
+    }
+    verify_cached_header_hash(&header, &block_hash)
+}
+
+fn verify_cached_header_hash(
+    header: &Header,
+    block_hash: &neo_primitives::UInt256,
+) -> PersistenceAdmission {
+    match header.try_hash() {
+        Ok(header_hash) if header_hash == *block_hash => PersistenceAdmission::Accept,
+        Ok(_) => PersistenceAdmission::HeaderHashMismatch,
+        Err(_) => PersistenceAdmission::CachedHeaderHashFailed,
     }
 }

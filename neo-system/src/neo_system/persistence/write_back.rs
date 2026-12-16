@@ -17,23 +17,23 @@ impl Drop for EmptyBlockProfileGuard {
     }
 }
 
-/// A cumulative uncommitted overlay shared only by a bounded run of
-/// transaction-free blocks.
+/// A cumulative uncommitted overlay shared by a bounded contiguous run of blocks.
 ///
 /// Each logical block runs against a fresh `clone_cache()` child of the
 /// cumulative overlay so `get()` and `find()` both observe all prior adds,
-/// updates, and deletions in the batch without calling `commit()` on the overlay
-/// itself. No database write occurs until `finish`, which commits the single
+/// updates, and deletions in the batch without calling `commit()` on the physical
+/// store itself. No database write occurs until `finish`, which commits the single
 /// underlying `StoreTransaction` in one physical batch. Dropping this object
 /// before `finish` writes nothing.
-pub(super) struct EmptyBlockWriteBack {
+pub(super) struct BlockWriteBack {
     transaction: Mutex<Option<StoreTransaction>>,
     cumulative: Arc<PersistenceDataCache>,
+    logical_overlay: Arc<PersistenceDataCache>,
     committed_blocks: AtomicU64,
     expected_blocks: usize,
 }
 
-impl EmptyBlockWriteBack {
+impl BlockWriteBack {
     pub(super) fn new(
         store: Arc<dyn Store>,
         commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
@@ -42,21 +42,38 @@ impl EmptyBlockWriteBack {
         let config = DataCacheConfig {
             track_reads_in_write_cache: true,
             enable_read_cache: false,
+            enable_hot_key_cache: false,
             ..Default::default()
         };
         let mut transaction = StoreTransaction::from_snapshot_with_config(store.snapshot(), config);
         transaction.set_commit_profiler(commit_profiler);
-        let cumulative = Arc::new(transaction.cache().data_cache().clone());
+        let cumulative = transaction.cache().data_cache_arc();
+        let logical_overlay = Arc::new(cumulative.clone_cache_from_arc());
         Self {
             transaction: Mutex::new(Some(transaction)),
             cumulative,
+            logical_overlay,
             committed_blocks: AtomicU64::new(0),
             expected_blocks,
         }
     }
 
+    pub(super) fn cumulative_snapshot(&self) -> Arc<PersistenceDataCache> {
+        Arc::clone(&self.cumulative)
+    }
+
     pub(super) fn open_logical_snapshot(&self) -> Arc<PersistenceDataCache> {
-        Arc::new(self.cumulative.clone_cache_from_arc())
+        if Arc::strong_count(&self.logical_overlay) == 1
+            && !self.logical_overlay.has_pending_changes()
+        {
+            Arc::clone(&self.logical_overlay)
+        } else {
+            Arc::new(self.cumulative.clone_cache_from_arc())
+        }
+    }
+
+    pub(super) fn record_direct_committed_block(&self) {
+        self.committed_blocks.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn commit_logical_block(
@@ -65,7 +82,7 @@ impl EmptyBlockWriteBack {
     ) -> Result<(), String> {
         self.cumulative.merge_from_child(block_snapshot);
         if block_snapshot.has_pending_changes() {
-            return Err("logical empty-block commit left pending changes".to_string());
+            return Err("logical block batch commit left pending changes".to_string());
         }
         self.committed_blocks.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -75,15 +92,17 @@ impl EmptyBlockWriteBack {
         let committed = self.committed_blocks.load(Ordering::Relaxed);
         if committed != self.expected_blocks as u64 {
             return Err(format!(
-                "empty-block batch committed {committed} logical blocks; expected {}",
+                "block batch committed {committed} logical blocks; expected {}",
                 self.expected_blocks
             ));
         }
 
+        drop(self.logical_overlay);
+        drop(self.cumulative);
         let transaction = self
             .transaction
             .into_inner()
-            .ok_or_else(|| "empty-block physical transaction was already consumed".to_string())?;
+            .ok_or_else(|| "block batch physical transaction was already consumed".to_string())?;
         transaction.commit().map_err(|error| error.to_string())
     }
 }
@@ -112,7 +131,7 @@ mod tests {
             tx.commit().expect("seed store");
         }
 
-        let batch = EmptyBlockWriteBack::new(Arc::clone(&store), None, 2);
+        let batch = BlockWriteBack::new(Arc::clone(&store), None, 2);
 
         // Logical block 1: adds `added_key`, updates `modified_key`, deletes `deleted_key`.
         let block1 = batch.open_logical_snapshot();
@@ -155,7 +174,7 @@ mod tests {
     fn dropping_empty_block_write_back_without_finish_writes_nothing() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let added_key = StorageKey::new(-7, vec![0x09, 0x01]);
-        let batch = EmptyBlockWriteBack::new(Arc::clone(&store), None, 2);
+        let batch = BlockWriteBack::new(Arc::clone(&store), None, 2);
         let block1 = batch.open_logical_snapshot();
         block1.add(added_key.clone(), StorageItem::from_bytes(vec![9]));
         batch.commit_logical_block(&block1).expect("commit block 1");

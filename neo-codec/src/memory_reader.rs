@@ -69,6 +69,13 @@ impl<'a> MemoryReader<'a> {
         self.position
     }
 
+    /// Returns the full underlying byte slice backing this reader.
+    #[inline]
+    #[must_use]
+    pub const fn as_slice(&self) -> &'a [u8] {
+        self.buffer
+    }
+
     /// Sets the reader position (C# Position setter)
     pub fn set_position(&mut self, position: usize) -> IoResult<()> {
         if position > self.buffer.len() {

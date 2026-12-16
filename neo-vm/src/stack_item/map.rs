@@ -10,10 +10,40 @@ use crate::error::{VmError, VmResult};
 use crate::next_stack_item_id;
 use crate::reference_counter::{StackReferenceRelease, SubItems};
 use crate::stack_item::StackItem;
+use crate::stack_item::vm_integer::VmInteger;
+use num_traits::ToPrimitive;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_KEY_SIZE: usize = 64;
+const MAP_INDEX_THRESHOLD: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PrimitiveMapKey {
+    Bool(bool),
+    IntSmall(i64),
+    IntBig(Vec<u8>),
+    ByteString(Vec<u8>),
+}
+
+impl PrimitiveMapKey {
+    fn from_item(item: &StackItem) -> Option<Self> {
+        match item {
+            StackItem::Boolean(b) => Some(Self::Bool(*b)),
+            StackItem::Integer(VmInteger::Small(v)) => Some(Self::IntSmall(*v)),
+            StackItem::Integer(integer @ VmInteger::Large(_)) => {
+                if let Some(small) = integer.to_bigint().to_i64() {
+                    Some(Self::IntSmall(small))
+                } else {
+                    Some(Self::IntBig(integer.to_signed_bytes_le()))
+                }
+            }
+            StackItem::ByteString(bytes) => Some(Self::ByteString(bytes.clone())),
+            _ => None,
+        }
+    }
+}
 
 /// Represents a map of stack items in the VM.
 #[derive(Debug, Clone)]
@@ -22,9 +52,12 @@ pub struct Map {
 }
 
 #[derive(Debug)]
-struct MapInner {
+pub(crate) struct MapInner {
     /// The items in the map.
-    items: VmOrderedDictionary<StackItem, StackItem>,
+    pub(crate) items: VmOrderedDictionary<StackItem, StackItem>,
+    /// Optional O(1) hash side-index over `items` activated once size exceeds
+    /// `MAP_INDEX_THRESHOLD`, keeping insertion order intact.
+    key_index: Option<HashMap<PrimitiveMapKey, usize>>,
     /// Unique identifier mirroring reference equality semantics.
     id: usize,
     /// Number of stack references held on this map (C# `CompoundType.StackReferences`).
@@ -34,6 +67,94 @@ struct MapInner {
     stack_references: isize,
     /// Indicates whether the map is read-only.
     is_read_only: bool,
+    /// ID of the most recent `ReferenceCounter` tracking this map.
+    tracked_engine_id: u64,
+}
+
+impl MapInner {
+    fn maybe_build_index(&mut self) {
+        if self.key_index.is_some() || self.items.len() <= MAP_INDEX_THRESHOLD {
+            return;
+        }
+        let mut index = HashMap::with_capacity(self.items.len());
+        for (pos, (k, _)) in self.items.iter().enumerate() {
+            let Some(pk) = PrimitiveMapKey::from_item(k) else {
+                return;
+            };
+            index.entry(pk).or_insert(pos);
+        }
+        self.key_index = Some(index);
+    }
+
+    fn lookup_value(&self, key: &StackItem) -> Option<&StackItem> {
+        if let Some(index) = &self.key_index
+            && let Some(pk) = PrimitiveMapKey::from_item(key)
+        {
+            return index
+                .get(&pk)
+                .and_then(|&pos| self.items.get_at(pos).map(|(_, v)| v));
+        }
+        self.items.get(key)
+    }
+
+    fn insert_entry(&mut self, key: StackItem, value: StackItem) -> Option<StackItem> {
+        if self.key_index.is_none() && self.items.len() >= MAP_INDEX_THRESHOLD {
+            self.maybe_build_index();
+        }
+        if let Some(index) = &mut self.key_index {
+            if let Some(pk) = PrimitiveMapKey::from_item(&key) {
+                if let Some(&pos) = index.get(&pk) {
+                    return self.items.replace_at(pos, value);
+                }
+                let pos = self.items.push_entry(key, value);
+                index.insert(pk, pos);
+                return None;
+            }
+            self.key_index = None;
+        }
+        self.items.insert(key, value)
+    }
+
+    fn remove_by_key(&mut self, key: &StackItem) -> Option<(usize, StackItem)> {
+        if let Some(index) = &mut self.key_index
+            && let Some(pk) = PrimitiveMapKey::from_item(key)
+        {
+            let pos = index.remove(&pk)?;
+            let removed = self.items.remove_at(pos);
+            if removed.is_some() {
+                for stored in index.values_mut() {
+                    if *stored > pos {
+                        *stored -= 1;
+                    }
+                }
+            }
+            return removed.map(|(_, v)| (pos, v));
+        }
+        let pos = self.items.index_of(key)?;
+        self.items.remove_at(pos).map(|(_, v)| (pos, v))
+    }
+}
+
+impl Drop for MapInner {
+    fn drop(&mut self) {
+        if self
+            .items
+            .iter()
+            .any(|(k, v)| k.may_contain_compounds() || v.may_contain_compounds())
+        {
+            let entries = std::mem::take(&mut self.items);
+            let mut items = Vec::with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                if k.may_contain_compounds() {
+                    items.push(k);
+                }
+                if v.may_contain_compounds() {
+                    items.push(v);
+                }
+            }
+            crate::stack_item::compound::drop_compound_children(items);
+        }
+    }
 }
 
 impl Map {
@@ -45,13 +166,17 @@ impl Map {
     where
         T: Into<VmOrderedDictionary<StackItem, StackItem>>,
     {
+        let mut inner = MapInner {
+            items: items.into(),
+            key_index: None,
+            id: next_stack_item_id(),
+            stack_references: 0,
+            is_read_only: false,
+            tracked_engine_id: 0,
+        };
+        inner.maybe_build_index();
         Self {
-            inner: Arc::new(Mutex::new(MapInner {
-                items: items.into(),
-                id: next_stack_item_id(),
-                stack_references: 0,
-                is_read_only: false,
-            })),
+            inner: Arc::new(Mutex::new(inner)),
         }
     }
 
@@ -149,7 +274,7 @@ impl Map {
     /// Gets the value for the specified key.
     pub fn get(&self, key: &StackItem) -> VmResult<StackItem> {
         self.validate_key(key)?;
-        self.inner.lock().items.get(key).cloned().ok_or_else(|| {
+        self.inner.lock().lookup_value(key).cloned().ok_or_else(|| {
             VmError::catchable_exception_msg(format!("Key {key:?} not found in Map."))
         })
     }
@@ -158,7 +283,7 @@ impl Map {
     /// (C# `Map.TryGetValue`).
     pub fn try_get(&self, key: &StackItem) -> VmResult<Option<StackItem>> {
         self.validate_key(key)?;
-        Ok(self.inner.lock().items.get(key).cloned())
+        Ok(self.inner.lock().lookup_value(key).cloned())
     }
 
     /// Sets the value for the specified key.
@@ -168,7 +293,7 @@ impl Map {
             let mut inner = self.inner.lock();
             Self::ensure_mutable(&inner)?;
             self.validate_key(&key)?;
-            inner.items.insert(key, value)
+            inner.insert_entry(key, value)
         };
         Ok(())
     }
@@ -187,12 +312,9 @@ impl Map {
         let mut inner = self.inner.lock();
         Self::ensure_mutable(&inner)?;
         self.validate_key(key)?;
-        let Some(index) = inner.items.index_of(key) else {
-            return Ok(None);
-        };
-        let removed = inner.items.remove_at(index);
+        let removed = inner.remove_by_key(key);
         drop(inner);
-        Ok(removed.map(|(_, value)| (index, value)))
+        Ok(removed)
     }
 
     /// Removes the value for the specified key.
@@ -216,7 +338,7 @@ impl Map {
     /// Returns true if the map contains the given key.
     pub fn contains_key(&self, key: &StackItem) -> VmResult<bool> {
         self.validate_key(key)?;
-        Ok(self.inner.lock().items.contains_key(key))
+        Ok(self.inner.lock().lookup_value(key).is_some())
     }
 
     /// Removes all items from the map.
@@ -225,6 +347,7 @@ impl Map {
         let _removed = {
             let mut inner = self.inner.lock();
             Self::ensure_mutable(&inner)?;
+            inner.key_index = None;
             std::mem::take(&mut inner.items)
         };
         Ok(())
@@ -250,14 +373,10 @@ impl Map {
 
     /// Creates a deep copy of the map.
     pub fn deep_copy(&self) -> VmResult<Self> {
-        // Snapshot first: cloning a value may need this map's lock.
-        let mut items = VmOrderedDictionary::new();
-        for (k, v) in self.iter() {
-            items.insert(k.deep_clone(), v.deep_clone());
+        match StackItem::Map(self.clone()).deep_clone_with_read_only(true) {
+            StackItem::Map(copy) => Ok(copy),
+            _ => unreachable!("deep_clone_with_read_only preserves Map"),
         }
-        let copy = Self::new(items);
-        copy.set_read_only(true);
-        Ok(copy)
     }
 
     /// Gets the type of the stack item.
@@ -283,6 +402,22 @@ impl Map {
             inner.stack_references,
             inner.is_read_only,
         )
+    }
+
+    /// Returns a weak handle to the shared map interior for cycle-breaking on
+    /// engine teardown.
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Mutex<MapInner>> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn mark_tracked_for_engine(&self, engine_id: u64) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.tracked_engine_id == engine_id {
+            false
+        } else {
+            inner.tracked_engine_id = engine_id;
+            true
+        }
     }
 
     fn ensure_mutable(inner: &MapInner) -> VmResult<()> {

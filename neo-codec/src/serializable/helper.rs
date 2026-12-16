@@ -94,10 +94,15 @@ pub fn deserialize_array<T: Serializable>(
             "array length {count} exceeds maximum {max}"
         )));
     }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
 
-    (0..count)
-        .map(|_| T::deserialize(reader))
-        .collect::<IoResult<Vec<_>>>()
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(T::deserialize(reader)?);
+    }
+    Ok(items)
 }
 
 /// Deserializes an array with an upper bound check and custom item reader.
@@ -116,10 +121,15 @@ where
             "array length {count} exceeds maximum {max}"
         )));
     }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
 
-    (0..count)
-        .map(|_| read_item(reader))
-        .collect::<IoResult<Vec<_>>>()
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(read_item(reader)?);
+    }
+    Ok(items)
 }
 
 /// Deserializes an array whose length must exactly match `expected`.
@@ -136,8 +146,13 @@ pub fn deserialize_exact_array<T: Serializable>(
     if count != expected {
         return Err(IoError::invalid_data(mismatch_message));
     }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
 
-    (0..count)
-        .map(|_| T::deserialize(reader))
-        .collect::<IoResult<Vec<_>>>()
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(T::deserialize(reader)?);
+    }
+    Ok(items)
 }

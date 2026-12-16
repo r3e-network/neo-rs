@@ -45,6 +45,57 @@ impl MptTrackable {
     }
 }
 
+/// Reusable heap allocations for [`super::Trie`] and [`MptCache`] across
+/// consecutive block commits, keeping hash tables and scratch vectors warm.
+pub struct MptScratch {
+    pub(in crate::mpt_trie::cache) entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
+    pub(in crate::mpt_trie::cache) fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
+    pub(in crate::mpt_trie::cache) prefetch_seen:
+        std::collections::HashSet<UInt256, UInt256HashBuilder>,
+    pub(in crate::mpt_trie::cache) prefetch_candidates: Vec<UInt256>,
+    pub(in crate::mpt_trie::cache) prefetch_cold: Vec<UInt256>,
+    pub(crate) nibble_arena: Vec<u8>,
+    pub(crate) batch_ranges: Vec<(usize, usize)>,
+    pub(crate) prefetch_frontier: Vec<UInt256>,
+    pub(crate) prefetch_active: Vec<usize>,
+    pub(crate) flush_out: Vec<(UInt256, Vec<u8>)>,
+}
+
+impl Default for MptScratch {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::with_hasher(UInt256HashBuilder),
+            fast_commit_nodes: HashMap::with_hasher(UInt256HashBuilder),
+            prefetch_seen: std::collections::HashSet::with_hasher(UInt256HashBuilder),
+            prefetch_candidates: Vec::new(),
+            prefetch_cold: Vec::new(),
+            nibble_arena: Vec::new(),
+            batch_ranges: Vec::new(),
+            prefetch_frontier: Vec::new(),
+            prefetch_active: Vec::new(),
+            flush_out: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MptScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MptScratch")
+            .field("entries_cap", &self.entries.capacity())
+            .field("fast_commit_cap", &self.fast_commit_nodes.capacity())
+            .field("nibble_arena_cap", &self.nibble_arena.capacity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MptScratch {
+    /// Creates an empty reusable MPT scratch buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Write-through cache mirroring the behaviour of the C# implementation.
 ///
 /// Nodes are addressed by their hash and reference counted so that multiple
@@ -57,6 +108,9 @@ where
     prefix: u8,
     entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
     fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
+    prefetch_seen: std::collections::HashSet<UInt256, UInt256HashBuilder>,
+    prefetch_candidates: Vec<UInt256>,
+    prefetch_cold: Vec<UInt256>,
     use_global_cache: bool,
     node_cache: Option<Arc<GlobalNodeCache>>,
     full_state: bool,
@@ -104,6 +158,9 @@ where
             prefix,
             entries: HashMap::with_hasher(UInt256HashBuilder),
             fast_commit_nodes: HashMap::with_hasher(UInt256HashBuilder),
+            prefetch_seen: std::collections::HashSet::with_hasher(UInt256HashBuilder),
+            prefetch_candidates: Vec::new(),
+            prefetch_cold: Vec::new(),
             use_global_cache,
             node_cache: None,
             full_state: false,
@@ -121,6 +178,70 @@ where
             node_cache,
             ..Self::with_global_cache(store, prefix, false)
         }
+    }
+
+    /// Creates a cache backed by a store-scoped [`GlobalNodeCache`] and
+    /// recycled hash-table allocations from `scratch`.
+    pub(crate) fn with_node_cache_and_scratch(
+        store: Arc<S>,
+        prefix: u8,
+        node_cache: Option<Arc<GlobalNodeCache>>,
+        scratch: &mut MptScratch,
+    ) -> Self {
+        let mut entries = std::mem::replace(
+            &mut scratch.entries,
+            HashMap::with_hasher(UInt256HashBuilder),
+        );
+        entries.clear();
+        let mut fast_commit_nodes = std::mem::replace(
+            &mut scratch.fast_commit_nodes,
+            HashMap::with_hasher(UInt256HashBuilder),
+        );
+        fast_commit_nodes.clear();
+        let mut prefetch_seen = std::mem::replace(
+            &mut scratch.prefetch_seen,
+            std::collections::HashSet::with_hasher(UInt256HashBuilder),
+        );
+        prefetch_seen.clear();
+        let mut prefetch_candidates = std::mem::take(&mut scratch.prefetch_candidates);
+        prefetch_candidates.clear();
+        let mut prefetch_cold = std::mem::take(&mut scratch.prefetch_cold);
+        prefetch_cold.clear();
+        Self {
+            store,
+            prefix,
+            entries,
+            fast_commit_nodes,
+            prefetch_seen,
+            prefetch_candidates,
+            prefetch_cold,
+            use_global_cache: false,
+            node_cache,
+            full_state: false,
+            profile: None,
+        }
+    }
+
+    /// Clears and moves this cache's internal hash tables back into `scratch`
+    /// for reuse across blocks.
+    pub(crate) fn return_scratch(&mut self, scratch: &mut MptScratch) {
+        self.entries.clear();
+        self.fast_commit_nodes.clear();
+        self.prefetch_seen.clear();
+        self.prefetch_candidates.clear();
+        self.prefetch_cold.clear();
+        scratch.entries =
+            std::mem::replace(&mut self.entries, HashMap::with_hasher(UInt256HashBuilder));
+        scratch.fast_commit_nodes = std::mem::replace(
+            &mut self.fast_commit_nodes,
+            HashMap::with_hasher(UInt256HashBuilder),
+        );
+        scratch.prefetch_seen = std::mem::replace(
+            &mut self.prefetch_seen,
+            std::collections::HashSet::with_hasher(UInt256HashBuilder),
+        );
+        scratch.prefetch_candidates = std::mem::take(&mut self.prefetch_candidates);
+        scratch.prefetch_cold = std::mem::take(&mut self.prefetch_cold);
     }
 
     /// The store-scoped node cache, or else [`GLOBAL_NODE_CACHE`] when the
@@ -148,6 +269,18 @@ where
         self.entries.contains_key(hash)
     }
 
+    pub(crate) fn extend_fast_commit_nodes(&mut self, batch: Vec<(UInt256, Vec<u8>)>) {
+        if batch.is_empty() {
+            return;
+        }
+        self.fast_commit_nodes.reserve(batch.len());
+        for (hash, encoded) in batch {
+            if !self.entries.contains_key(&hash) {
+                self.fast_commit_nodes.entry(hash).or_insert(encoded);
+            }
+        }
+    }
+
     pub(crate) fn stage_fast_full_state_node_encoded(
         &mut self,
         hash: UInt256,
@@ -171,8 +304,8 @@ where
     /// Resolves the node identified by the supplied hash if present either in the
     /// in-memory cache or the underlying store.
     pub fn resolve(&mut self, hash: &UInt256) -> MptResult<Option<Node>> {
-        let resolved = self.resolve_node(hash)?;
-        if let Some(ref node) = resolved {
+        let mut resolved = self.resolve_node(hash)?;
+        if let Some(node) = resolved.as_mut() {
             node.clear_cached_hash();
         }
         Ok(resolved)
@@ -210,33 +343,52 @@ where
             store,
             prefix,
             entries,
+            prefetch_seen: seen,
+            prefetch_candidates: candidate_hashes,
+            prefetch_cold: cold_hashes,
             use_global_cache,
             node_cache,
             ..
         } = self;
         let active_cache = Self::active_cache(node_cache.as_ref(), *use_global_cache);
 
-        let mut seen =
-            std::collections::HashSet::with_capacity_and_hasher(hashes.len(), UInt256HashBuilder);
-        let mut cold_hashes = Vec::new();
+        seen.clear();
+        seen.reserve(hashes.len());
+        candidate_hashes.clear();
+        cold_hashes.clear();
+        if active_cache.is_some() {
+            candidate_hashes.reserve(hashes.len());
+        } else {
+            cold_hashes.reserve(hashes.len());
+        }
         let mut resolved = 0usize;
 
         for &hash in hashes {
             if !seen.insert(hash) || entries.contains_key(&hash) {
                 continue;
             }
-            if let Some(cache) = active_cache {
-                let cached = {
-                    let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
-                    cache.get(&hash)
-                };
-                if let Some(cached_arc) = cached {
+            if active_cache.is_some() {
+                candidate_hashes.push(hash);
+            } else {
+                cold_hashes.push(hash);
+            }
+        }
+
+        if let Some(cache) = active_cache
+            && !candidate_hashes.is_empty()
+        {
+            let cached_batch = {
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
+                cache.get_batch(candidate_hashes)
+            };
+            for (&hash, cached_opt) in candidate_hashes.iter().zip(cached_batch) {
+                if let Some(cached_arc) = cached_opt {
                     entries.insert(hash, MptTrackable::new(Some(cached_arc)));
                     resolved += 1;
-                    continue;
+                } else {
+                    cold_hashes.push(hash);
                 }
             }
-            cold_hashes.push(hash);
         }
 
         if cold_hashes.is_empty() {
@@ -245,7 +397,7 @@ where
 
         let raw_nodes = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
-            store.try_multi_get_nodes(*prefix, &cold_hashes)?
+            store.try_multi_get_nodes(*prefix, cold_hashes)?
         };
 
         let decoded: Vec<(UInt256, Option<Node>)> = {
@@ -272,7 +424,8 @@ where
                     .collect::<MptResult<Vec<_>>>()?
             } else {
                 cold_hashes
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .zip(raw_nodes)
                     .map(|(hash, bytes_opt)| match bytes_opt {
                         Some(bytes) => {
@@ -292,15 +445,19 @@ where
             }
         };
 
+        let mut cache_batch = active_cache.map(|_| Vec::with_capacity(decoded.len()));
         for (hash, node_opt) in decoded {
             if let Some(node) = node_opt {
                 let node_arc = Arc::new(node);
-                if let Some(cache) = active_cache {
-                    cache.put(hash, Arc::clone(&node_arc));
+                if let Some(ref mut batch) = cache_batch {
+                    batch.push((hash, Arc::clone(&node_arc)));
                 }
                 entries.insert(hash, MptTrackable::new(Some(node_arc)));
                 resolved += 1;
             }
+        }
+        if let (Some(cache), Some(batch)) = (active_cache, cache_batch) {
+            cache.put_batch(batch);
         }
 
         Ok(resolved)
@@ -428,42 +585,67 @@ where
 
     /// Flushes the pending changes to the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
+        let mut direct_batch = Vec::new();
+        self.commit_with_fast_batch(&mut direct_batch)
+    }
+
+    /// Flushes `direct_batch` (when produced by fused full-state flushing) together
+    /// with any pending cache entries to the underlying store, leaving the outer
+    /// batch vector allocation reusable by the caller.
+    pub(crate) fn commit_with_fast_batch(
+        &mut self,
+        direct_batch: &mut Vec<(UInt256, Vec<u8>)>,
+    ) -> MptResult<()> {
         let active_cache = Self::active_cache(self.node_cache.as_ref(), self.use_global_cache);
         if self.use_fast_full_state_commit() {
-            let mut batch: Vec<(UInt256, Vec<u8>)> = self.fast_commit_nodes.drain().collect();
-            batch.reserve(self.entries.len());
-            for (hash, entry) in &self.entries {
-                match entry.state {
-                    TrackState::None => {}
-                    TrackState::Added | TrackState::Changed => {
-                        let node = entry
-                            .node
-                            .as_ref()
-                            .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
-                        let data = {
-                            let _timer = MptProfileTimer::new(
+            if !self.entries.is_empty() && !direct_batch.is_empty() {
+                direct_batch.retain(|(hash, _)| !self.entries.contains_key(hash));
+            }
+            if !self.fast_commit_nodes.is_empty() {
+                direct_batch.reserve(self.fast_commit_nodes.len());
+                direct_batch.extend(self.fast_commit_nodes.drain());
+            }
+            if !self.entries.is_empty() {
+                direct_batch.reserve(self.entries.len());
+                for (hash, entry) in &self.entries {
+                    match entry.state {
+                        TrackState::None => {}
+                        TrackState::Added | TrackState::Changed => {
+                            let node = entry
+                                .node
+                                .as_ref()
+                                .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
+                            let data = {
+                                let _timer = MptProfileTimer::new(
+                                    self.profile.as_deref(),
+                                    MptProfileStage::NodeEncode,
+                                );
+                                node.stored_bytes()?
+                            };
+                            direct_batch.push((*hash, data));
+                        }
+                        TrackState::Deleted => {
+                            Self::delete_committed_node(
+                                &self.store,
+                                self.prefix,
+                                hash,
+                                active_cache,
                                 self.profile.as_deref(),
-                                MptProfileStage::NodeEncode,
-                            );
-                            node.stored_bytes()?
-                        };
-                        batch.push((*hash, data));
-                    }
-                    TrackState::Deleted => {
-                        Self::delete_committed_node(
-                            &self.store,
-                            self.prefix,
-                            hash,
-                            active_cache,
-                            self.profile.as_deref(),
-                        )?;
+                            )?;
+                        }
                     }
                 }
             }
-            if !batch.is_empty() {
+            if !direct_batch.is_empty() {
+                if let Some(cache) = active_cache {
+                    let _timer =
+                        MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeCache);
+                    cache.remove_batch(direct_batch.iter().map(|(hash, _)| hash));
+                }
                 let _timer =
                     MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeWrite);
-                self.store.put_full_state_nodes(self.prefix, batch)?;
+                self.store
+                    .put_full_state_nodes_draining(self.prefix, direct_batch)?;
             }
             self.entries.clear();
             return Ok(());

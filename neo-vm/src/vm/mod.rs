@@ -6,6 +6,7 @@ mod instruction;
 mod limits;
 mod opcode;
 mod ordered_dictionary;
+pub(crate) mod packed_script;
 mod script_validation;
 
 pub use exception_handling::{ExceptionHandlingContext, ExceptionHandlingState};

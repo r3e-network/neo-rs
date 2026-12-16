@@ -318,14 +318,40 @@ impl Add for BigDecimal {
     }
 }
 
+impl BigDecimal {
+    /// Checked fixed-point multiplication rejecting `decimals` overflow above `u8::MAX`.
+    pub fn checked_mul(&self, other: &Self) -> PrimitiveResult<Self> {
+        let decimals = self.decimals.checked_add(other.decimals).ok_or_else(|| {
+            PrimitiveError::InvalidFormat {
+                message: "BigDecimal decimals overflow".to_string(),
+            }
+        })?;
+        Ok(Self {
+            value: &self.value * &other.value,
+            decimals,
+        })
+    }
+}
+
 impl Mul for BigDecimal {
     type Output = Self;
 
     fn mul(self, other: Self) -> Self::Output {
-        // Multiply the values and add the decimals
-        Self {
-            value: self.value * other.value,
-            decimals: self.decimals + other.decimals,
+        // Multiply the values and add decimals without panicking or wrapping on u8 overflow.
+        let product = self.value * other.value;
+        if let Some(decimals) = self.decimals.checked_add(other.decimals) {
+            Self {
+                value: product,
+                decimals,
+            }
+        } else {
+            let overflow =
+                u32::from(self.decimals) + u32::from(other.decimals) - u32::from(u8::MAX);
+            let scale = BigInt::from(10u32).pow(overflow);
+            Self {
+                value: product / scale,
+                decimals: u8::MAX,
+            }
         }
     }
 }
@@ -441,5 +467,14 @@ mod tests {
         assert_eq!(bd1, bd2);
         assert!(bd1 < bd3);
         assert_eq!(bd1, bd4);
+    }
+
+    #[test]
+    fn phase2c_big_decimal_mul_handles_decimal_overflow() {
+        let a = BigDecimal::new(BigInt::from(100), 200);
+        let b = BigDecimal::new(BigInt::from(200), 100);
+        assert!(a.checked_mul(&b).is_err());
+        let prod = a * b;
+        assert_eq!(prod.decimals(), u8::MAX);
     }
 }

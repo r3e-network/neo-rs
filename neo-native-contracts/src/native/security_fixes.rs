@@ -65,7 +65,10 @@ impl SecurityContext {
     /// Enter a guarded section
     pub fn enter_guard(guard_type: ReentrancyGuardType) -> CoreResult<Guard> {
         if !strict_security_enforced() {
-            return Ok(Guard { guard_type });
+            return Ok(Guard {
+                guard_type,
+                active: false,
+            });
         }
         REENTRANCY_GUARDS.with(|guards| {
             let mut guards = guards.borrow_mut();
@@ -75,7 +78,10 @@ impl SecurityContext {
                 )));
             }
             guards.insert(guard_type);
-            Ok(Guard { guard_type })
+            Ok(Guard {
+                guard_type,
+                active: true,
+            })
         })
     }
 
@@ -98,11 +104,14 @@ impl SecurityContext {
 #[derive(Debug)]
 pub struct Guard {
     guard_type: ReentrancyGuardType,
+    active: bool,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        SecurityContext::exit_guard(self.guard_type);
+        if self.active {
+            SecurityContext::exit_guard(self.guard_type);
+        }
     }
 }
 

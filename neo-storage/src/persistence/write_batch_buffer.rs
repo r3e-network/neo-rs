@@ -3,6 +3,8 @@
 //! This module provides a write batch buffer that accumulates write operations
 //! and flushes them periodically based on size or time thresholds.
 
+#[cfg(feature = "rocksdb")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "rocksdb")]
@@ -330,11 +332,20 @@ impl WriteBatchBuffer {
     }
 
     fn push(&self, op: BatchOp, op_bytes: usize) -> StorageResult<()> {
+        let max_queued_ops = self.config.max_batch_size.saturating_mul(64).max(8192);
         // The queue mutation and the counter updates share one critical section.
         // Updating the counters outside of it would let a concurrent flush reset
         // a counter that already accounts for an operation the flush cannot see.
         let (new_count, new_bytes) = {
             let mut ops = self.ops.lock();
+            if ops.len() >= max_queued_ops {
+                return Err(StorageError::Io {
+                    message: format!(
+                        "write batch queue full ({} pending ops; flush blocked)",
+                        ops.len()
+                    ),
+                });
+            }
             ops.push(op);
 
             let new_count = ops.len();
@@ -526,6 +537,7 @@ impl WriteBatchBuffer {
         self.pending_count.store(0, Ordering::Relaxed);
         self.pending_bytes.store(0, Ordering::Relaxed);
         self.stats.set_pending(0);
+        self.stats.set_pending_bytes(0);
         drop(ops);
         debug!(target: "neo", "write batch cleared");
     }
@@ -549,6 +561,8 @@ impl WriteBatchBuffer {
 #[derive(Debug)]
 pub struct AutoFlushBatchBuffer {
     inner: Arc<WriteBatchBuffer>,
+    stop: Arc<AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[cfg(feature = "rocksdb")]
@@ -556,22 +570,32 @@ impl AutoFlushBatchBuffer {
     /// Creates a new auto-flushing batch buffer.
     pub fn new(db: Arc<DB>, config: WriteBatchConfig) -> Self {
         let inner = Arc::new(WriteBatchBuffer::new(db, config));
+        let stop = Arc::new(AtomicBool::new(false));
 
         // Start background flush task
         let inner_clone = Arc::clone(&inner);
-        std::thread::spawn(move || {
-            Self::flush_loop(inner_clone, config.max_delay_ms);
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            Self::flush_loop(inner_clone, stop_clone, config.max_delay_ms);
         });
 
-        Self { inner }
+        Self {
+            inner,
+            stop,
+            worker: Mutex::new(Some(handle)),
+        }
     }
 
     /// Background flush loop.
-    fn flush_loop(inner: Arc<WriteBatchBuffer>, interval_ms: u64) {
-        let interval = Duration::from_millis(interval_ms);
+    fn flush_loop(inner: Arc<WriteBatchBuffer>, stop: Arc<AtomicBool>, interval_ms: u64) {
+        let interval = Duration::from_millis(interval_ms.max(1));
+        let slice = Duration::from_millis(25);
 
-        loop {
-            std::thread::sleep(interval);
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(interval.min(slice));
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
 
             // Check if we should flush based on time
             if inner.has_pending()
@@ -606,6 +630,16 @@ impl AutoFlushBatchBuffer {
     /// Forces a flush.
     pub fn flush(&self) -> StorageResult<()> {
         self.inner.force_flush()
+    }
+}
+
+#[cfg(feature = "rocksdb")]
+impl Drop for AutoFlushBatchBuffer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
     }
 }
 

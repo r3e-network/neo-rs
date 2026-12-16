@@ -912,4 +912,87 @@ mod execution_engine_tests {
             .unwrap();
         assert_eq!(gorgon.execute(), VMState::FAULT);
     }
+
+    #[test]
+    fn fast_loop_enforces_entry_max_stack_and_max_shift_and_step_next_implicit_ret() {
+        // 1. Entry ref_count > max_stack_size must fault immediately even on DROP + RET.
+        let mut limits = ExecutionEngineLimits::DEFAULT;
+        limits.max_stack_size = 2;
+        let mut engine = ExecutionEngine::new_with_limits(
+            Some(crate::JumpTable::default()),
+            ReferenceCounter::new(),
+            limits,
+        );
+        engine
+            .load_script(
+                Script::new(
+                    vec![
+                        OpCode::PUSH1.byte(),
+                        OpCode::PUSH2.byte(),
+                        OpCode::PUSH3.byte(),
+                        OpCode::DROP.byte(),
+                        OpCode::RET.byte(),
+                    ],
+                    false,
+                )
+                .unwrap(),
+                -1,
+                0,
+            )
+            .unwrap();
+        // Push 3 items onto the stack directly before executing so entry ref_count (3) > 2.
+        let _ = engine.push(StackItem::from_int(1));
+        let _ = engine.push(StackItem::from_int(2));
+        let _ = engine.push(StackItem::from_int(3));
+        assert_eq!(engine.execute(), VMState::FAULT);
+
+        // 2. Custom max_shift < 63 must be enforced by fast-loop SHL/SHR.
+        let mut shift_limits = ExecutionEngineLimits::DEFAULT;
+        shift_limits.max_shift = 4;
+        for op in [OpCode::SHL, OpCode::SHR] {
+            let mut shift_engine = ExecutionEngine::new_with_limits(
+                Some(crate::JumpTable::default()),
+                ReferenceCounter::new(),
+                shift_limits,
+            );
+            shift_engine
+                .load_script(
+                    Script::new(
+                        vec![
+                            OpCode::PUSH8.byte(),
+                            OpCode::PUSH5.byte(),
+                            op.byte(),
+                            OpCode::RET.byte(),
+                        ],
+                        false,
+                    )
+                    .unwrap(),
+                    -1,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(shift_engine.execute(), VMState::FAULT);
+        }
+
+        // 3. step_next past script end triggers implicit RET cleanly and halts.
+        let mut step_engine = ExecutionEngine::new(None);
+        step_engine
+            .load_script(
+                Script::new(vec![OpCode::PUSH1.byte()], false).unwrap(),
+                -1,
+                0,
+            )
+            .unwrap();
+        assert_eq!(step_engine.step_next(), VMState::BREAK);
+        assert_eq!(step_engine.step_next(), VMState::HALT);
+        assert_eq!(
+            step_engine
+                .result_stack()
+                .peek(0)
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            num_bigint::BigInt::from(1)
+        );
+    }
 }

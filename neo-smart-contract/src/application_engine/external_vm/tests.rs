@@ -740,3 +740,38 @@ fn external_vm_host_captures_whitelisted_fee_state_on_instruction_and_syscall() 
         "non-whitelisted frame must pay syscall fee instead of leaking whitelisted=true"
     );
 }
+
+#[test]
+fn canonical_nesting_and_external_conversion_bound_diamond_dag() {
+    let mut dag = StackItem::from_array(vec![StackItem::from_i64(7)]);
+    for _ in 0..30 {
+        dag = StackItem::from_array(vec![dag.clone(), dag]);
+    }
+    let started = std::time::Instant::now();
+    assert!(
+        !canonical_nesting_exceeds(&dag, MAX_COMPOUND_NESTING_DEPTH),
+        "31-level DAG must stay within nesting depth bound and terminate via memo"
+    );
+
+    let mut app = contract_engine(vec![OpCode::RET as u8]);
+    app.push(dag).expect("push diamond DAG");
+    let execution = ExternalVmExecution {
+        script: vec![OpCode::RET as u8],
+        initial_stack: Vec::new(),
+        initial_ip: 0,
+        result_stack_limit: None,
+        max_instructions: 1000,
+        instructions_executed: 0,
+    };
+    let mut host = ExternalVmHost::new(&mut app, &execution);
+    let mut exported = Vec::new();
+    assert!(
+        host.export_canonical_stack(&mut exported).is_err(),
+        "2^30-path diamond DAG conversion must fail closed at node cap"
+    );
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "diamond DAG checks took {:?}",
+        started.elapsed()
+    );
+}

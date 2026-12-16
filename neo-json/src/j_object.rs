@@ -82,7 +82,15 @@ impl JObject {
 
     /// Removes all properties.
     pub fn clear(&mut self) {
-        self.properties.clear();
+        let props = std::mem::take(&mut self.properties);
+        crate::j_token::drop_jtoken_children_iteratively(props.items.into_values());
+    }
+
+    pub(crate) fn take_values_for_drop(&mut self) -> Vec<Option<JToken>> {
+        std::mem::take(&mut self.properties)
+            .items
+            .into_values()
+            .collect()
     }
 }
 
@@ -109,6 +117,15 @@ impl FromIterator<(String, Option<JToken>)> for JObject {
             dict.insert(key, value);
         }
         Self::from_properties(dict)
+    }
+}
+
+impl Drop for JObject {
+    fn drop(&mut self) {
+        if !self.properties.is_empty() {
+            let props = std::mem::take(&mut self.properties);
+            crate::j_token::drop_jtoken_children_iteratively(props.items.into_values());
+        }
     }
 }
 

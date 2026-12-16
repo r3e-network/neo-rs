@@ -16,14 +16,25 @@ pub(crate) struct PriorityKey {
 
 impl PriorityKey {
     pub(crate) fn from_tx(tx: &Transaction) -> Self {
-        Self {
+        Self::try_from_tx(tx).unwrap_or(Self {
             high_priority: tx
                 .get_attribute(TransactionAttributeType::HighPriority)
                 .is_some(),
             fee_per_byte: tx.fee_per_byte(),
             network_fee: tx.network_fee(),
-            hash: tx.hash(),
-        }
+            hash: UInt256::zero(),
+        })
+    }
+
+    pub(crate) fn try_from_tx(tx: &Transaction) -> Option<Self> {
+        Some(Self {
+            high_priority: tx
+                .get_attribute(TransactionAttributeType::HighPriority)
+                .is_some(),
+            fee_per_byte: tx.fee_per_byte(),
+            network_fee: tx.network_fee(),
+            hash: tx.try_hash().ok()?,
+        })
     }
 }
 
@@ -60,8 +71,32 @@ pub struct PoolItem {
 }
 
 impl PoolItem {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(tx: Transaction) -> Self {
         Self::new_with_verified(tx, false)
+    }
+
+    pub(crate) fn new_with_hash(
+        tx: Transaction,
+        hash: UInt256,
+        state_independent_verified: bool,
+    ) -> Self {
+        let now = SystemTime::now();
+        let priority = PriorityKey {
+            high_priority: tx
+                .get_attribute(TransactionAttributeType::HighPriority)
+                .is_some(),
+            fee_per_byte: tx.fee_per_byte(),
+            network_fee: tx.network_fee(),
+            hash,
+        };
+        Self {
+            transaction: Arc::new(tx),
+            timestamp: now,
+            last_broadcast_timestamp: now,
+            priority,
+            state_independent_verified,
+        }
     }
 
     pub(crate) fn new_verified(tx: Transaction) -> Self {

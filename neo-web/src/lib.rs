@@ -85,6 +85,8 @@ mod host_random {
 #[cfg(target_arch = "wasm32")]
 getrandom::register_custom_getrandom!(host_random::fill);
 
+const MAX_WEB_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+
 /// Reserves `len` bytes for a request.
 ///
 /// # Safety
@@ -93,6 +95,9 @@ getrandom::register_custom_getrandom!(host_random::fill);
 /// the pointer with the same `len` to [`neo_web_call`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_web_alloc(len: usize) -> *mut u8 {
+    if len > MAX_WEB_ALLOC_BYTES {
+        return core::ptr::null_mut();
+    }
     let mut buffer = Vec::<u8>::with_capacity(len);
     let pointer = buffer.as_mut_ptr();
     core::mem::forget(buffer);
@@ -110,6 +115,8 @@ pub unsafe extern "C" fn neo_web_alloc(len: usize) -> *mut u8 {
 pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
     let request = if ptr.is_null() {
         &[][..]
+    } else if len > MAX_WEB_ALLOC_BYTES {
+        return core::ptr::null_mut();
     } else {
         unsafe { slice::from_raw_parts(ptr, len) }
     };

@@ -40,7 +40,7 @@ pub(super) struct Args {
     /// Inclusive target height. Defaults to the common upstream tip at startup.
     #[arg(long)]
     pub(super) end: Option<u32>,
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=10_000))]
     pub(super) batch_size: u32,
     #[arg(long, value_enum, default_value_t = ExecutionModeArg::Canonical)]
     pub(super) execution_mode: ExecutionModeArg,

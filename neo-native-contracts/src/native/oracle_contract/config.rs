@@ -6,8 +6,8 @@
 //! `crate::impl_default_via_new!` → `neo_storage::impl_default_via_new!`.
 
 use super::{MAX_CALLBACK_LENGTH, MAX_FILTER_LENGTH, MAX_URL_LENGTH, MAX_USER_DATA_LENGTH};
+use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
 use neo_smart_contract::error::{CoreError as Error, CoreResult as Result};
-use neo_vm::MAX_SCRIPT_SIZE;
 
 /// Oracle configuration parameters.
 #[derive(Debug, Clone)]
@@ -44,7 +44,7 @@ impl Default for OracleConfig {
             max_filter_length: MAX_FILTER_LENGTH,
             max_callback_length: MAX_CALLBACK_LENGTH,
             max_user_data_length: MAX_USER_DATA_LENGTH,
-            max_response_length: MAX_SCRIPT_SIZE,
+            max_response_length: MAX_RESULT_SIZE,
             request_timeout: 144, // ~24 hours at 10 second blocks
             min_response_gas: 10_000_000,
             max_response_gas: i64::MAX,

@@ -48,7 +48,10 @@ impl KeyBuilder {
     /// adapters that must preserve legacy zero-capacity construction behavior.
     #[must_use]
     pub fn with_payload_capacity(id: i32, prefix: u8, payload_capacity: usize) -> Self {
-        let mut cache_data = vec![0u8; payload_capacity + Self::PREFIX_LENGTH];
+        let total = payload_capacity
+            .checked_add(Self::PREFIX_LENGTH)
+            .expect("key payload_capacity overflow");
+        let mut cache_data = vec![0u8; total];
         cache_data[..4].copy_from_slice(&id.to_le_bytes());
         cache_data[4] = prefix;
 
@@ -62,9 +65,9 @@ impl KeyBuilder {
     ///
     /// # Errors
     ///
-    /// Returns `KeyBuilderError::InvalidMaxLength` if `max_length` is zero.
+    /// Returns `KeyBuilderError::InvalidMaxLength` if `max_length` is zero or overflows.
     pub fn try_new(id: i32, prefix: u8, max_length: usize) -> Result<Self, KeyBuilderError> {
-        if max_length == 0 {
+        if max_length == 0 || max_length.checked_add(Self::PREFIX_LENGTH).is_none() {
             return Err(KeyBuilderError::InvalidMaxLength);
         }
 
@@ -87,7 +90,11 @@ impl KeyBuilder {
 
     #[inline]
     fn check_length(&self, length: usize) -> Result<(), KeyBuilderError> {
-        if self.key_length + length > self.cache_data.len() {
+        if self
+            .key_length
+            .checked_add(length)
+            .is_none_or(|total| total > self.cache_data.len())
+        {
             return Err(KeyBuilderError::DataTooLarge {
                 current: self.key_length,
                 adding: length,

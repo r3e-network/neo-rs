@@ -368,4 +368,30 @@ impl ExecutionEngine {
     pub fn set_jump_table(&mut self, jump_table: JumpTable) {
         self.jump_table = Cow::Owned(jump_table);
     }
+
+    /// Resets transient execution state in-place so a pooled `ExecutionEngine` can be
+    /// reused across scripts/blocks without reallocating `jump_table`, `interop_service`,
+    /// `stack_allocator`, or `invocation_stack` capacity.
+    pub fn reset_for_reuse(&mut self) {
+        self.state = VMState::BREAK;
+        self.is_jumping = false;
+        self.limits = ExecutionEngineLimits::DEFAULT;
+        self.interop_host = None;
+        self.host_needs_post_execute = false;
+        self.call_flags = CallFlags::ALL;
+        self.invocation_stack.clear();
+        self.result_stack.clear();
+        self.uncaught_exception = None;
+        self.reference_counter.break_unreachable_cycles();
+        if !self.reference_counter.try_reset_in_place() {
+            let rc = ReferenceCounter::new();
+            self.result_stack = EvaluationStack::new(rc.clone());
+            self.reference_counter = rc;
+        }
+        self.run_stats = RunStats::default();
+        self.unhandled_vm_exception = false;
+        self.instructions_executed = 0;
+        self.gas_consumed = 0;
+        self.gas_limit = DEFAULT_GAS_LIMIT;
+    }
 }

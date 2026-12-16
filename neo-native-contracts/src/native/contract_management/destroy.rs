@@ -37,7 +37,6 @@ impl ContractManagement {
         let context = engine.get_native_storage_context(&self.hash)?;
         engine.delete_storage_item(&context, &Self::contract_storage_key(&contract_hash))?;
         engine.delete_storage_item(&context, &Self::contract_id_storage_key(contract.id))?;
-        engine.delete_storage_item(&context, &Self::contract_id_storage_key_legacy(contract.id))?;
 
         // Clear storage using `contract.id` directly because the contract metadata
         // keys were deleted above, then remove the per-engine contract cache.

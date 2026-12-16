@@ -33,27 +33,44 @@ impl ExpiryBoundary {
     }
 }
 
+/// Maximum entries retained in an `ExpiringSet`.
+const DEFAULT_MAX_EXPIRING_SET_ENTRIES: usize = 65_536;
+
 /// A set of entries that expire after a TTL.
 #[derive(Debug)]
 pub struct ExpiringSet<T> {
     entries: HashMap<T, SystemTime>,
     ttl: Duration,
+    max_entries: usize,
 }
 
 impl<T> ExpiringSet<T>
 where
-    T: Eq + Hash,
+    T: Eq + Hash + Clone,
 {
     /// Creates a new expiring set with the given TTL.
     pub fn new(ttl: Duration) -> Self {
         Self {
             entries: HashMap::new(),
             ttl,
+            max_entries: DEFAULT_MAX_EXPIRING_SET_ENTRIES,
         }
     }
 
-    /// Inserts an entry with a specific timestamp.
+    /// Inserts an entry with a specific timestamp, evicting expired or oldest entries if at capacity.
     pub fn insert_at(&mut self, key: T, timestamp: SystemTime) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.prune_expired(timestamp, ExpiryBoundary::Inclusive);
+            if self.entries.len() >= self.max_entries
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
         self.entries.insert(key, timestamp);
     }
 
@@ -76,6 +93,26 @@ where
             now.duration_since(*timestamp)
                 .is_ok_and(|elapsed| elapsed < self.ttl)
         })
+    }
+
+    /// Checks if the set contains a fresh entry, removing an expired entry in O(1)
+    /// while preserving future-timestamped entries (never treated as fresh).
+    pub fn check_fresh_or_evict<Q>(&mut self, key: &Q, now: SystemTime) -> bool
+    where
+        T: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let Some(&timestamp) = self.entries.get(key) else {
+            return false;
+        };
+        match now.duration_since(timestamp) {
+            Ok(elapsed) if elapsed < self.ttl => true,
+            Ok(_) => {
+                self.entries.remove(key);
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Removes expired entries based on the boundary semantics.
@@ -125,6 +162,11 @@ impl OracleDedupState {
     /// Checks if a request ID was recently completed.
     pub fn is_recent_completed(&self, request_id: u64, now: SystemTime) -> bool {
         self.completed.contains_fresh(&request_id, now)
+    }
+
+    /// Checks if a request ID was recently completed, evicting an expired entry in O(1).
+    pub fn check_recent_completed_or_evict(&mut self, request_id: u64, now: SystemTime) -> bool {
+        self.completed.check_fresh_or_evict(&request_id, now)
     }
 
     /// Marks a request ID as in-flight.

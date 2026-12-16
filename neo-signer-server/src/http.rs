@@ -45,7 +45,7 @@ use tracing::{debug, warn};
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 /// Deadline for the TLS handshake of one connection.
-pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Deadline for receiving a request (head and body).
 pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -140,6 +140,7 @@ pub async fn spawn_signer_server_with(
                 Ok(pair) => pair,
                 Err(error) => {
                     warn!("signer accept failed: {error}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
@@ -306,12 +307,19 @@ async fn route(
             ) {
                 return forbidden(error);
             }
-            match service.sign(
-                identity
-                    .as_ref()
-                    .expect("authorized requests carry an identity"),
-                &sign_request,
-            ) {
+            let blocking_service = Arc::clone(&service);
+            let blocking_identity = identity.expect("authorized requests carry an identity");
+            let outcome = match tokio::task::spawn_blocking(move || {
+                blocking_service.sign(&blocking_identity, &sign_request)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    SignOutcome::Ambiguous(format!("signing worker task failed: {error}"))
+                }
+            };
+            match outcome {
                 SignOutcome::Succeeded(response) => json_response(StatusCode::OK, &response),
                 SignOutcome::Rejected(rejection) => {
                     json_response(StatusCode::FORBIDDEN, &rejection)
@@ -333,12 +341,22 @@ async fn route(
             if let Err(error) = service.authorize(identity.as_ref(), &query.key_ref, None) {
                 return forbidden(error);
             }
-            match service.query(
-                identity
-                    .as_ref()
-                    .expect("authorized requests carry an identity"),
-                &query,
-            ) {
+            let blocking_service = Arc::clone(&service);
+            let blocking_identity = identity.expect("authorized requests carry an identity");
+            let outcome = match tokio::task::spawn_blocking(move || {
+                blocking_service.query(&blocking_identity, &query)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("query worker task failed: {error}"),
+                    );
+                }
+            };
+            match outcome {
                 Ok(status) => json_response(StatusCode::OK, &status),
                 Err(error) => error_response(StatusCode::BAD_REQUEST, error.to_string()),
             }

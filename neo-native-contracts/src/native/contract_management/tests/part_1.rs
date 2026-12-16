@@ -132,6 +132,43 @@ fn deploy_returns_expected_hash_and_prevents_duplicates() {
 }
 
 #[test]
+fn deploy_charges_minimum_fee_before_validating_nef_on_signerless_tx() {
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let cm_hash = ContractManagement::new().hash();
+    let tx = Transaction::new();
+    let mut settings = ProtocolSettings::default();
+    settings.hardforks.clear();
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx)),
+        snapshot,
+        None,
+        settings,
+        50_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    engine
+        .load_script(vec![OpCode::RET.byte()], CallFlags::ALL, None)
+        .expect("load script");
+
+    let mut bad_nef = make_nef(vec![OpCode::RET.byte()]).to_bytes();
+    bad_nef[3] = b'2'; // corrupt magic ("NEF2")
+    let manifest_payload = manifest_bytes(&default_manifest());
+
+    let before_fee = engine.fee_consumed();
+    let err = engine
+        .call_native_contract(cm_hash, "deploy", &[bad_nef, manifest_payload, Vec::new()])
+        .expect_err("corrupt NEF should fail");
+    assert_native_contract_error_contains(err, "Invalid NEF file");
+    assert!(
+        engine.fee_consumed() - before_fee >= DEFAULT_MINIMUM_DEPLOYMENT_FEE,
+        "minimum deployment fee must be charged before NEF deserialization"
+    );
+}
+
+#[test]
 fn deploy_accepts_manifest_with_empty_permissions() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let cm_hash = ContractManagement::new().hash();

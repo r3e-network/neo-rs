@@ -435,18 +435,27 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         contract: &neo_smart_contract::contract_state::ContractState,
     ) -> Result<usize> {
-        let snapshot = engine.snapshot_cache();
         let prefix = StorageKey::new(self.id, Self::whitelist_fee_contract_prefix(&contract.hash));
-        let mut count = 0usize;
+        let entries: Vec<(StorageKey, Vec<u8>)> = {
+            let snapshot = engine.snapshot_cache();
+            snapshot
+                .find(
+                    Some(&prefix),
+                    neo_storage::persistence::seek_direction::SeekDirection::Forward,
+                )
+                .map(|(key, item)| (key, item.value_bytes().to_vec()))
+                .collect()
+        };
+        if entries.is_empty() {
+            return Ok(0);
+        }
 
-        for (key, item) in snapshot.find(
-            Some(&prefix),
-            neo_storage::persistence::seek_direction::SeekDirection::Forward,
-        ) {
-            snapshot.delete(&key);
+        let context = engine.get_native_storage_context(&self.hash)?;
+        let mut count = 0usize;
+        for (key, bytes) in entries {
+            engine.delete_storage_item(&context, key.suffix())?;
             count += 1;
 
-            let bytes = item.value_bytes();
             if bytes.is_empty() {
                 continue;
             }

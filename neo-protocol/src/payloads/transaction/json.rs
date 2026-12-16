@@ -12,9 +12,10 @@ impl Transaction {
             "hash".to_string(),
             serde_json::json!(self.hash().to_string()),
         );
+        let inner = &self.inner;
         json.insert("size".to_string(), serde_json::json!(self.size()));
-        json.insert("version".to_string(), serde_json::json!(self.version));
-        json.insert("nonce".to_string(), serde_json::json!(self.nonce));
+        json.insert("version".to_string(), serde_json::json!(inner.version));
+        json.insert("nonce".to_string(), serde_json::json!(inner.nonce));
         let sender_value = self
             .sender()
             .map(|account| account.to_address_with_version(settings.address_version));
@@ -24,17 +25,17 @@ impl Transaction {
         );
         json.insert(
             "sysfee".to_string(),
-            serde_json::json!(self.system_fee.to_string()),
+            serde_json::json!(inner.system_fee.to_string()),
         );
         json.insert(
             "netfee".to_string(),
-            serde_json::json!(self.network_fee.to_string()),
+            serde_json::json!(inner.network_fee.to_string()),
         );
         json.insert(
             "validuntilblock".to_string(),
-            serde_json::json!(self.valid_until_block),
+            serde_json::json!(inner.valid_until_block),
         );
-        let signers_json: Vec<_> = self
+        let signers_json: Vec<_> = inner
             .signers
             .iter()
             .map(super::super::signer::Signer::to_json)
@@ -43,7 +44,7 @@ impl Transaction {
             "signers".to_string(),
             serde_json::Value::Array(signers_json),
         );
-        let attributes_json: Vec<_> = self
+        let attributes_json: Vec<_> = inner
             .attributes
             .iter()
             .map(super::super::transaction_attribute::TransactionAttribute::to_json)
@@ -54,9 +55,9 @@ impl Transaction {
         );
         json.insert(
             "script".to_string(),
-            serde_json::json!(Base64::encode(&self.script)),
+            serde_json::json!(Base64::encode(&inner.script)),
         );
-        let witnesses_json: Vec<_> = self
+        let witnesses_json: Vec<_> = inner
             .witnesses
             .iter()
             .map(crate::witness::Witness::to_json)

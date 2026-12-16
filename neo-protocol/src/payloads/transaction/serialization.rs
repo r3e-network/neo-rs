@@ -1,32 +1,78 @@
 // Transaction wire encoding and structural decoding.
 use super::{
     HEADER_SIZE, MAX_TRANSACTION_ATTRIBUTES, MAX_TRANSACTION_SIZE, Signer, Transaction,
-    TransactionAttribute,
+    TransactionAttribute, TransactionInner,
 };
 use neo_codec::serializable::helper::{
-    deserialize_array_with, deserialize_exact_array, get_var_size_bytes,
-    get_var_size_serializable_slice, serialize_array,
+    deserialize_exact_array, get_var_size_bytes, get_var_size_serializable_slice, serialize_array,
 };
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_cryptography::Crypto;
+use neo_primitives::{UInt256, WitnessScope};
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::sync::Arc;
 
 impl Transaction {
     /// Serializes everything except witnesses, in Neo N3 wire order.
     pub fn serialize_unsigned(&self, writer: &mut BinaryWriter) -> IoResult<()> {
-        writer.write_u8(self.version)?;
-        writer.write_u32(self.nonce)?;
-        writer.write_i64(self.system_fee)?;
-        writer.write_i64(self.network_fee)?;
-        writer.write_u32(self.valid_until_block)?;
-        serialize_array(&self.signers, writer)?;
-        serialize_array(&self.attributes, writer)?;
-        if self.script.len() > u16::MAX as usize {
+        let inner = &self.inner;
+        writer.write_u8(inner.version)?;
+        writer.write_u32(inner.nonce)?;
+        writer.write_i64(inner.system_fee)?;
+        writer.write_i64(inner.network_fee)?;
+        writer.write_u32(inner.valid_until_block)?;
+        serialize_array(&inner.signers, writer)?;
+        serialize_array(&inner.attributes, writer)?;
+        if inner.script.len() > u16::MAX as usize {
             return Err(IoError::invalid_data(
                 "Transaction script exceeds maximum length",
             ));
         }
-        writer.write_var_bytes(&self.script)?;
+        writer.write_var_bytes(&inner.script)?;
+        Ok(())
+    }
+    /// Appends the canonical wire encoding to `out` without an intermediate
+    /// `BinaryWriter`. Falls back to the canonical serializer when attributes
+    /// are present or a signer carries custom scope payloads.
+    pub fn serialize_wire_into(&self, out: &mut Vec<u8>) -> IoResult<()> {
+        let inner = &self.inner;
+        let fast_path = inner.attributes.is_empty()
+            && inner.signers.iter().all(|signer| {
+                !signer.scopes.intersects(
+                    WitnessScope::CUSTOM_CONTRACTS
+                        | WitnessScope::CUSTOM_GROUPS
+                        | WitnessScope::WITNESS_RULES,
+                )
+            });
+        if !fast_path {
+            let mut writer = BinaryWriter::with_capacity(Serializable::size(self));
+            <Self as Serializable>::serialize(self, &mut writer)?;
+            out.extend_from_slice(writer.as_bytes());
+            return Ok(());
+        }
+        if inner.script.len() > u16::MAX as usize {
+            return Err(IoError::invalid_data(
+                "Transaction script exceeds maximum length",
+            ));
+        }
+        out.push(inner.version);
+        out.extend_from_slice(&inner.nonce.to_le_bytes());
+        out.extend_from_slice(&inner.system_fee.to_le_bytes());
+        out.extend_from_slice(&inner.network_fee.to_le_bytes());
+        out.extend_from_slice(&inner.valid_until_block.to_le_bytes());
+        neo_codec::var_int::write_var_int(inner.signers.len() as u64, out);
+        for signer in &inner.signers {
+            out.extend_from_slice(&signer.account.to_array());
+            out.push(signer.scopes.bits());
+        }
+        // Attributes are empty on the fast path.
+        out.push(0);
+        neo_codec::var_int::write_var_bytes(&inner.script, out);
+        neo_codec::var_int::write_var_int(inner.witnesses.len() as u64, out);
+        for witness in &inner.witnesses {
+            neo_codec::var_int::write_var_bytes(witness.invocation_script(), out);
+            neo_codec::var_int::write_var_bytes(witness.verification_script(), out);
+        }
         Ok(())
     }
     /// Deserializes unsigned data with the existing structural bounds.
@@ -56,18 +102,20 @@ impl Transaction {
             return Err(IoError::invalid_data("Script length cannot be zero"));
         }
         Ok(Self {
-            version,
-            nonce,
-            system_fee,
-            network_fee,
-            valid_until_block,
-            signers,
-            attributes,
-            script,
-            witnesses: Vec::new(),
-            _hash: Mutex::new(None),
+            inner: Arc::new(TransactionInner {
+                version,
+                nonce,
+                system_fee,
+                network_fee,
+                valid_until_block,
+                signers,
+                attributes,
+                script,
+                witnesses: Vec::new(),
+                _hash: Mutex::new(None),
+                _wire_size: Mutex::new(None),
+            }),
             _size: Mutex::new(None),
-            _wire_size: Mutex::new(None),
         })
     }
 
@@ -89,16 +137,26 @@ impl Transaction {
         Ok(tx)
     }
     fn deserialize_signers(reader: &mut MemoryReader, max_count: usize) -> IoResult<Vec<Signer>> {
-        let mut hashset = HashSet::new();
-        let signers = deserialize_array_with(reader, max_count, |reader| {
+        let count = usize::try_from(reader.read_var_int(max_count as u64)?)
+            .map_err(|_| IoError::invalid_data("array length overflows usize"))?;
+        if count == 0 {
+            return Err(IoError::invalid_data("Signer count cannot be zero"));
+        }
+        if count == 1 {
+            return Ok(vec![<Signer as Serializable>::deserialize(reader)?]);
+        }
+        // `max_count <= MAX_TRANSACTION_ATTRIBUTES (16)`: linear duplicate check on the
+        // already-parsed slice avoids allocating a `HashSet` per transaction.
+        let mut signers = Vec::with_capacity(count);
+        for _ in 0..count {
             let signer = <Signer as Serializable>::deserialize(reader)?;
-            if !hashset.insert(signer.account) {
+            if signers
+                .iter()
+                .any(|existing: &Signer| existing.account == signer.account)
+            {
                 return Err(IoError::invalid_data("Duplicate signer"));
             }
-            Ok(signer)
-        })?;
-        if signers.is_empty() {
-            return Err(IoError::invalid_data("Signer count cannot be zero"));
+            signers.push(signer);
         }
         Ok(signers)
     }
@@ -106,14 +164,79 @@ impl Transaction {
         reader: &mut MemoryReader,
         max_count: usize,
     ) -> IoResult<Vec<TransactionAttribute>> {
-        let mut hashset = HashSet::new();
-        deserialize_array_with(reader, max_count, |reader| {
+        let count = usize::try_from(reader.read_var_int(max_count as u64)?)
+            .map_err(|_| IoError::invalid_data("array length overflows usize"))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        // Track seen singleton attribute type bytes (0..=255) in a stack bitset to avoid
+        // per-transaction `HashSet` initialization and heap allocations.
+        let mut seen = [0u64; 4];
+        let mut attributes = Vec::with_capacity(count);
+        for _ in 0..count {
             let attribute = <TransactionAttribute as Serializable>::deserialize(reader)?;
-            if !attribute.allow_multiple() && !hashset.insert(attribute.type_id()) {
-                return Err(IoError::invalid_data("Duplicate attribute"));
+            if !attribute.allow_multiple() {
+                let byte = attribute.type_id().to_byte() as usize;
+                let word = &mut seen[byte >> 6];
+                let mask = 1u64 << (byte & 63);
+                if (*word & mask) != 0 {
+                    return Err(IoError::invalid_data("Duplicate attribute"));
+                }
+                *word |= mask;
             }
-            Ok(attribute)
-        })
+            attributes.push(attribute);
+        }
+        Ok(attributes)
+    }
+
+    /// Deserializes a transaction and returns its canonical hash, hashing the
+    /// unsigned wire slice directly whenever the wire encoding is provably canonical.
+    pub(crate) fn deserialize_with_hash(reader: &mut MemoryReader) -> IoResult<(Self, UInt256)> {
+        let start_position = reader.position();
+        let mut tx = Self::deserialize_unsigned(reader)?;
+        let unsigned_end = reader.position();
+        let witness_count = tx.inner.signers.len();
+        {
+            let inner = Arc::make_mut(&mut tx.inner);
+            inner.witnesses =
+                deserialize_exact_array(reader, witness_count, "Witness count mismatch")?;
+        }
+        let wire_size = reader.position().saturating_sub(start_position);
+        if wire_size > MAX_TRANSACTION_SIZE {
+            return Err(IoError::invalid_data(format!(
+                "Transaction size exceeds the maximum of {MAX_TRANSACTION_SIZE} bytes."
+            )));
+        }
+        *tx._size.lock() = Some(wire_size);
+        *tx.inner._wire_size.lock() = Some(wire_size);
+
+        // When there are no attributes and no signer scopes that can normalize ECPoints on
+        // deserialize, every field in the unsigned section has a unique encoding of its
+        // canonical byte length. Matching lengths therefore proves byte-for-byte identity
+        // with `serialize_unsigned`, letting us hash the wire slice directly without
+        // allocating a `BinaryWriter` or re-serializing.
+        let unsigned_wire_len = unsigned_end.saturating_sub(start_position);
+        let wire_is_canonical = tx.inner.attributes.is_empty()
+            && tx.inner.signers.iter().all(|s| {
+                !s.scopes
+                    .intersects(WitnessScope::CUSTOM_GROUPS | WitnessScope::WITNESS_RULES)
+            })
+            && HEADER_SIZE
+                + get_var_size_serializable_slice(&tx.inner.signers)
+                + 1
+                + get_var_size_bytes(&tx.inner.script)
+                == unsigned_wire_len;
+
+        let hash = if wire_is_canonical {
+            let hash = UInt256::from(Crypto::sha256(
+                &reader.as_slice()[start_position..unsigned_end],
+            ));
+            *tx.inner._hash.lock() = Some(hash);
+            hash
+        } else {
+            tx.try_hash()?
+        };
+        Ok((tx, hash))
     }
 }
 impl Serializable for Transaction {
@@ -122,31 +245,36 @@ impl Serializable for Transaction {
         if let Some(size) = *size_guard {
             return size;
         }
-        if let Some(wire_size) = *self._wire_size.lock() {
+        if let Some(wire_size) = *self.inner._wire_size.lock() {
             *size_guard = Some(wire_size);
             return wire_size;
         }
         let size = HEADER_SIZE
-            + get_var_size_serializable_slice(&self.signers)
-            + get_var_size_serializable_slice(&self.attributes)
-            + get_var_size_bytes(&self.script)
-            + get_var_size_serializable_slice(&self.witnesses);
+            + get_var_size_serializable_slice(&self.inner.signers)
+            + get_var_size_serializable_slice(&self.inner.attributes)
+            + get_var_size_bytes(&self.inner.script)
+            + get_var_size_serializable_slice(&self.inner.witnesses);
         *size_guard = Some(size);
         size
     }
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
         self.serialize_unsigned(writer)?;
-        serialize_array(&self.witnesses, writer)
+        serialize_array(&self.inner.witnesses, writer)
     }
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         let start_position = reader.position();
         let mut tx = Self::deserialize_unsigned(reader)?;
-        tx.witnesses = deserialize_exact_array(reader, tx.signers.len(), "Witness count mismatch")?;
+        let witness_count = tx.inner.signers.len();
+        {
+            let inner = Arc::make_mut(&mut tx.inner);
+            inner.witnesses =
+                deserialize_exact_array(reader, witness_count, "Witness count mismatch")?;
+        }
         // C# `Transaction.Deserialize`: cache the exact consumed wire byte count rather
         // than recomputing from struct fields.
         let wire_size = reader.position().saturating_sub(start_position);
         *tx._size.lock() = Some(wire_size);
-        *tx._wire_size.lock() = Some(wire_size);
+        *tx.inner._wire_size.lock() = Some(wire_size);
         // v3.11.2 `Transaction.Deserialize`: reject transactions that exceed
         // the maximum size once the witnesses have been read.
         if wire_size > MAX_TRANSACTION_SIZE {

@@ -5,11 +5,13 @@
 //! a future height, differs from the expected hash, or carries an invalid
 //! validator witness.
 
-use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
+use neo_cryptography::mpt_trie::{
+    MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, MemorySnapshot, Trie,
+};
 use neo_primitives::UInt256;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::store::Store;
-use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache};
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
 use neo_storage::types::StorageKey;
 use neo_wallets::signing::TrustedSignerClient;
 use std::collections::HashSet;
@@ -52,6 +54,16 @@ impl std::error::Error for StateVerificationError {}
 /// and a missing key all return `false`.
 #[must_use]
 pub fn verify_merkle_proof(root: &UInt256, key: &[u8], proof: &[Vec<u8>]) -> bool {
+    if key.is_empty()
+        || key.len() > MAX_PROOF_KEY_BYTES
+        || proof.is_empty()
+        || proof.len() > MAX_PROOF_NODES
+        || proof
+            .iter()
+            .any(|node| node.is_empty() || node.len() > MAX_PROOF_NODE_BYTES)
+    {
+        return false;
+    }
     let proof_set: HashSet<Vec<u8>> = proof.iter().cloned().collect();
     Trie::<MemorySnapshot>::verify_proof(*root, key, &proof_set).is_ok()
 }
@@ -107,18 +119,30 @@ impl StateRootSource for StoreStateRootSource {
     }
 
     fn current_index(&self) -> Option<u32> {
-        // Fast O(1) path via the highest backward record in lexicographic big-endian
-        // order: `[PREFIX_STATE_ROOT, index_be]`. The very first valid 5-byte entry in
-        // `SeekDirection::Backward` is the highest persisted state root index.
+        // Fast O(1) path via bounded backward seek on `[PREFIX_STATE_ROOT, index_be]`.
+        const BATCH: usize = 64;
         let prefix = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]);
-        for (key, item) in self.store.find(Some(&prefix), SeekDirection::Backward) {
-            let raw = key.key();
-            if raw.len() != 5 || raw[0] != PREFIX_STATE_ROOT {
-                continue;
+        let mut cursor: Option<StorageKey> = None;
+        loop {
+            let rows = self.store.seek_limited(
+                Some(&prefix),
+                cursor.as_ref(),
+                SeekDirection::Backward,
+                BATCH,
+            );
+            let row_count = rows.len();
+            for (key, item) in rows {
+                let raw = key.key();
+                if raw.len() == 5 && raw[0] == PREFIX_STATE_ROOT {
+                    let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+                    if deserialize_state_root_record(index, item.value()).is_some() {
+                        return Some(index);
+                    }
+                }
+                cursor = Some(key);
             }
-            let index = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
-            if deserialize_state_root_record(index, item.value()).is_some() {
-                return Some(index);
+            if row_count < BATCH {
+                break;
             }
         }
 
@@ -140,7 +164,7 @@ impl StateRootSource for StoreStateRootSource {
     }
 
     fn verification_snapshot(&self) -> PersistenceDataCache {
-        StoreCache::new_from_store(self.store.clone(), true)
+        crate::store::lightweight_store_cache(self.store.clone(), true)
             .data_cache()
             .clone_cache()
     }
@@ -278,6 +302,7 @@ mod tests {
     use neo_smart_contract::Contract;
     use neo_storage::StorageItem;
     use neo_storage::persistence::providers::memory_store::MemoryStore;
+    use neo_storage::persistence::store_cache::StoreCache;
     use neo_vm::OpCode;
     use neo_wallets::signing::{
         AuthenticatedContext, FrozenSignIntent, SIGNING_SCHEMA_VERSION, SignRequest, SignResponse,

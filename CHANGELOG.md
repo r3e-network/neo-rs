@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-16
+
+### Performance (`v0.25.0` → `v0.26.0`)
+
+- **Generational Persistence & Execution Gains** (Criterion release medians on identical hardware):
+  - Empty block persistence (`persist_empty_block`): `1.4598 ms` → **`4.07 µs`** (**`358.9x`** faster; 32-block consecutive run: `40.643 ms` → **`148.66 µs`**, **`273.4x`** faster).
+  - Single-tx `GasToken` transfer (`persist_one_gas_transfer`): `auto` `1.7064 ms` → **`9.19 µs`** (**`185.6x`** faster); `canonical` `1.9722 ms` → **`27.66 µs`** (**`71.3x`** faster).
+  - 10-tx `GasToken` transfers (`persist_ten_gas_transfers`): `auto` `4.0070 ms` → **`39.32 µs`** (**`101.9x`** faster); `canonical` `3.7408 ms` → **`143.39 µs`** (**`26.1x`** faster).
+  - 10-tx `RET` block (`persist_block_ten_ret_txs`): `1.5334 ms` → **`15.58 µs`** (`auto`, **`98.4x`** faster) / **`43.77 µs`** (`canonical`, **`35.0x`** faster); 1-tx `RET` block: `1.6295 ms` → **`19.77 µs`** (**`82.4x`** faster).
+  - 32-tx `GasToken` transfer block (`persist_block_32_transfers`): `6.3184 ms` → **`112.40 µs`** (`auto_serial`, **`56.2x`** faster) / **`430.13 µs`** (`serial`, **`14.7x`** faster).
+  - MPT state-root operations: `mpt_get_10000` `1.6765 ms` → **`845.22 µs`** (**`1.98x`** faster); `mpt_batch_1000` `1.0347 ms` → **`922.60 µs`** (**`1.12x`** faster); `mpt_build_1000` `1.8483 ms` → **`1.72 ms`** (**`1.08x`** faster).
+  - Production RocksDB batch throughput: 256 empty blocks in **`1.02 ms`** (`~251,050 blocks/s`), 32 transfer blocks (`auto`) in **`1.20 ms`** (`~26,630 blocks/s`), and 256 blocks with live MPT `StateRoot` in **`14.05 ms`** (`~18,220 blocks/s`).
+- **Architecture & Hot-Path Engines**:
+  - Added Zero-VM fast paths (`EmptyBlockFastPath`, `SimpleTxFastState`, `SingleSimpleTxFastCache`, `direct_nep17`) with deferred multi-block raw-ledger write coalescing and zero-clone receipt construction.
+  - Added NeoVM `fast_loop` burst execution with superinstruction fusions (`engine_add_loop_1000` `2.65 µs`, `vm_nop_5000` `11.45 µs`), packed scripts, and hardware SHA-256 / SIMD hashing paths.
+  - Replaced full-tree CoW cloning in `MemoryStore`/`MemorySnapshot` with an MVCC undo-log store and O(K) historical snapshot merging.
+  - Added in-block `ApplicationEngine` reuse (`try_reset_for_next_transaction_in_block`), expanded pooled native engines to 32 with immediate post-speculation wave release, and shared immutable native contract descriptors across Rayon threads.
+  - Added O(1) `bulk_raw_prefix_mask` short-circuiting and `stage_bulk_raw_singleton_write` progress coalescing in `PersistenceDataCache`, in-place `LedgerContract` `TransactionState` wire serialization, single-lock `TrieCommitState` node-cache integration, zero-key-clone sorted MPT batch updates, and an optional MDBX + static-file hybrid storage provider.
+
+### Security, Stability & Protocol Parity Scorecard
+
+- **129 Total Issues Resolved** across 31 workspace crates and verification tools:
+  - **121 Security & DoS Hardening Remediations** (`10` Critical, `37` High, `1` Critical/High multi-crate hardening wave, `49` Medium, `1` Low/Medium, `23` Low) covering iterative VM RC/Drop/conversion bounds, P2P inbound byte budgets & query rate limiters, mempool preverification offload & conflict fan-in caps, bounded JSON/JPath/Zstd/bincode codecs, RPC/WebSocket/Signer/Admin timeouts & budgets, wallet Scrypt KDF bounds, and TEE/HSM/Oracle/NeoFS resource limits.
+  - **5 C# `v3.11.3` Consensus & Interop Parity Fixes** (`StdLib.strLen` pre-`HF_Huyao` `.NET` `StringInfo` GB9c/Vedic cluster rules, `FindOptions::validate` flag matrix, `ContractManagement` `BigInt` minimum deployment fee overflow semantics, trailing NEF byte tolerance on `Deploy`/`Update`, and `OracleResponse` missing-request `CheckWitness` fault alignment).
+  - **3 Runtime Sync, RPC & Interpreter Fixes** (WebSocket delayed first heartbeat tick, evicted unverified block re-delivery & contiguous frontier retry streaming, and lightweight interpreter shared-compound reference counting).
+- **Differential Verification Tooling**:
+  - Added `tools/parity-oracle` persistent dual-worker differential harness against official C# Neo `v3.11.3`: **11,189 / 11,189** cases passed (`0` failed) with dynamic HALTed coverage gates at **196/196** opcodes, **43/43** syscalls, and **127/127** native ABI methods.
+  - Verified **32,832** 3-way differential fuzz vectors and **1,482** persisted blocks (`neo-rs` vs `neo-csharp v3.11.3` vs `neo-go v0.124.0`) with **0** `neo-rs` vs `neo-csharp` divergences.
+  - Workspace test suite expanded to **216** suites (**6,339** passed, **0** failed, **46** ignored) plus **273** RocksDB storage provider tests (**0** failed), with **0** Clippy/Rustdoc warnings and clean `cargo deny` checks.
+
 ## [0.25.0] - 2026-12-13
 
 ### Protocol & State Parity — Neo N3 v3.11.3

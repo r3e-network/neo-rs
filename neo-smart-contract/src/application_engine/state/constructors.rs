@@ -24,14 +24,18 @@ impl ApplicationEngine {
             native_services,
         )
     }
-    /// Creates a new application engine, sharing the persisting block as an `Arc`.
-    pub fn new_with_shared_block(
+    /// Creates a new application engine, sharing the persisting block as an `Arc`
+    /// and a pre-existing [`NativeContractsCache`] handle so initialization hits
+    /// cached policy fees immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_shared_block_and_cache(
         trigger: TriggerType,
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Option<Arc<Block>>,
         protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
+        native_contract_cache: Arc<Mutex<NativeContractsCache>>,
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
     ) -> CoreResult<Self> {
@@ -43,10 +47,34 @@ impl ApplicationEngine {
             protocol_settings.into(),
             gas_limit,
             HashMap::new(),
-            Arc::new(Mutex::new(NativeContractsCache::default())),
+            native_contract_cache,
             diagnostic,
             native_services,
             true,
+        )
+    }
+
+    /// Creates a new application engine, sharing the persisting block as an `Arc`.
+    pub fn new_with_shared_block(
+        trigger: TriggerType,
+        script_container: Option<Arc<dyn Verifiable>>,
+        snapshot_cache: Arc<PersistenceDataCache>,
+        persisting_block: Option<Arc<Block>>,
+        protocol_settings: impl Into<Arc<ProtocolSettings>>,
+        gas_limit: i64,
+        diagnostic: Option<Box<dyn Diagnostic>>,
+        native_services: EngineNativeServices,
+    ) -> CoreResult<Self> {
+        Self::new_with_shared_block_and_cache(
+            trigger,
+            script_container,
+            snapshot_cache,
+            persisting_block,
+            protocol_settings,
+            gas_limit,
+            Arc::new(Mutex::new(NativeContractsCache::default())),
+            diagnostic,
+            native_services,
         )
     }
 
@@ -90,6 +118,15 @@ impl ApplicationEngine {
         };
         static EMPTY_INTEROPS: OnceLock<Arc<InteropHandlerMap>> = OnceLock::new();
         let engine = ExecutionEngine::new_without_interops_static(jump_table);
+        let policy_contract_id = native_services
+            .registry
+            .get(&native_services.policy_hash)
+            .map_or(-7, |policy| policy.id());
+        let mut configured_hardfork_heights = [None; Hardfork::COUNT];
+        for hardfork in Hardfork::ALL {
+            configured_hardfork_heights[usize::from(hardfork.index())] =
+                protocol_settings.hardforks.get(&hardfork).copied();
+        }
         let mut app = Self {
             trigger,
             script_container,
@@ -104,6 +141,8 @@ impl ApplicationEngine {
             exec_fee_factor: native_services.default_exec_fee_factor * (FEE_FACTOR as u32),
             dynamic_price_table: &super::op_code_prices_v1::DEFAULT_DYNAMIC_PRICE_TABLE,
             use_dynamic_pricing: false,
+            fast_gas_cache: None,
+            direct_transfer_fee_cache: None,
             fee_whitelist_context: 0,
             fee_whitelist_flag: false,
             whitelisted: false,
@@ -122,15 +161,22 @@ impl ApplicationEngine {
             witness_hash_resolver: native_services.witness_hash_resolver,
             chain_queries: None,
             policy_hash: native_services.policy_hash,
+            policy_contract_id,
+            configured_hardfork_heights,
             policy_hardfork_heights: OnceLock::new(),
+            cached_hardfork_mask: OnceLock::new(),
+            configured_hardfork_surface: (false, false, false),
             native_contract_cache,
             contracts,
+            contracts_dirty: false,
+            suppress_unobserved_notifications: false,
             contract_query_results: HashMap::new(),
             native_fee_whitelist: HashMap::new(),
             native_blocked_accounts: HashMap::new(),
             native_fee_cache_dirty: false,
             parsed_contract_scripts: HashMap::new(),
             storage_iterators: HashMap::new(),
+            iterator_tokens: HashMap::new(),
             next_iterator_id: 1,
             current_script_hash: None,
             calling_script_hash: None,
@@ -155,6 +201,11 @@ impl ApplicationEngine {
             rw_set_tracking: AtomicBool::new(false),
         };
         app.select_hardfork_vm_semantics();
+        app.configured_hardfork_surface = (
+            app.is_hardfork_enabled(Hardfork::HfFaun),
+            app.is_hardfork_enabled(Hardfork::HfHuyao),
+            app.use_dynamic_pricing,
+        );
 
         // No `attach_host` here: the engine is returned by value, so a pointer
         // taken now would dangle the moment the caller receives it. The host
@@ -235,6 +286,256 @@ impl ApplicationEngine {
             false,
         )
     }
+    /// Collects shared `Arc<ContractState>` handles for registered native contracts without
+    /// building temporary `Vec`/`HashSet` filters.
+    pub fn seeded_native_contracts_snapshot(&self) -> HashMap<UInt160, Arc<ContractState>> {
+        if self.contracts.is_empty() {
+            return HashMap::new();
+        }
+        let native_map = self.native_registry.contracts_arc();
+        let mut seeded = HashMap::with_capacity(native_map.len());
+        for hash in native_map.keys() {
+            if let Some(state) = self.contracts.get(hash) {
+                seeded.insert(*hash, Arc::clone(state));
+            }
+        }
+        seeded
+    }
+
+    fn reset_reusable_execution_fields(
+        &mut self,
+        trigger: TriggerType,
+        script_container: Option<Arc<dyn Verifiable>>,
+        gas_limit: i64,
+        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        keep_transaction_states: bool,
+        clear_profiler: bool,
+    ) {
+        self.vm_engine.engine_mut().reset_for_reuse();
+
+        self.trigger = trigger;
+        self.nonce_data = Self::initialize_nonce_data(
+            script_container.as_ref(),
+            self.persisting_block.as_deref(),
+        );
+        self.script_container = script_container;
+        self.gas_limit = gas_limit;
+        self.fee_amount =
+            i128::from(gas_limit) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        self.gas_consumed = 0;
+        self.fee_consumed = 0;
+        self.fast_gas_cache = None;
+        self.fee_whitelist_context = 0;
+        self.fee_whitelist_flag = false;
+        self.whitelisted = false;
+        self.call_flags = CallFlags::ALL;
+        self.notifications.clear();
+        self.logs.clear();
+        self.chain_queries = None;
+        let contracts_match = !self.contracts_dirty
+            && self.contracts.len() == seeded.len()
+            && seeded.iter().all(|(k, v)| {
+                self.contracts
+                    .get(k)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, v))
+            });
+        if !contracts_match {
+            self.contracts.clear();
+            for (hash, state) in seeded {
+                self.contracts.insert(*hash, Arc::clone(state));
+            }
+            self.contracts_dirty = false;
+        }
+        self.contract_query_results.clear();
+        self.native_fee_whitelist.clear();
+        self.native_blocked_accounts.clear();
+        self.native_fee_cache_dirty = false;
+        if !self.parsed_contract_scripts.is_empty() {
+            self.parsed_contract_scripts
+                .retain(|(hash, _), _| seeded.contains_key(hash));
+        }
+        self.storage_iterators.clear();
+        self.iterator_tokens.clear();
+        self.next_iterator_id = 1;
+        self.current_script_hash = None;
+        self.calling_script_hash = None;
+        self.native_calling_override = None;
+        self.entry_script_hash = None;
+        self.invocation_counter.clear();
+        self.pending_native_calls.clear();
+        self.pending_native_completions.clear();
+        self.native_callback_depths.clear();
+        self.random_times = 0;
+        self.fault_exception = None;
+        self.unknown_hardfork_fault = None;
+        self.native_arg_null_mask = None;
+        self.native_any_args = None;
+        self.native_stack_item_override = None;
+        if keep_transaction_states {
+            let states_tid = std::any::TypeId::of::<super::LedgerTransactionStates>();
+            if self.states.len() != 1 || !self.states.contains_key(&states_tid) {
+                if let Some(tx_states) = self.states.remove(&states_tid) {
+                    self.states.clear();
+                    self.states.insert(states_tid, tx_states);
+                } else {
+                    self.states.clear();
+                }
+            }
+        } else {
+            self.states.clear();
+        }
+        self.event_observer = None;
+        if clear_profiler {
+            self.profiler = None;
+        }
+        if self
+            .rw_set_tracking
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.rw_set_tracking
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            *self.rw_set_tracker.lock() = None;
+        }
+    }
+
+    /// Resets a pooled engine for a preloaded `Application` or `PostPersist` execution
+    /// with a fresh VM `ExecutionEngine` while reusing native registries, handler maps,
+    /// and scratch allocations. Returns `false` if hardfork semantics changed or diagnostics
+    /// are attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_reset_for_next_execution(
+        &mut self,
+        trigger: TriggerType,
+        script_container: Option<Arc<dyn Verifiable>>,
+        snapshot_cache: Arc<PersistenceDataCache>,
+        persisting_block: Arc<Block>,
+        gas_limit: i64,
+        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        cache: Arc<Mutex<NativeContractsCache>>,
+    ) -> bool {
+        if !self.can_reuse_for_next_block() {
+            return false;
+        }
+        let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+
+        self.snapshot_cache = Arc::clone(&snapshot_cache);
+        self.original_snapshot_cache = snapshot_cache;
+        self.persisting_block = Some(persisting_block);
+        self.native_contract_cache = cache;
+        self.policy_hardfork_heights = OnceLock::new();
+        self.cached_hardfork_mask = OnceLock::new();
+
+        let new_faun = self.is_hardfork_enabled(Hardfork::HfFaun);
+        let new_huyao = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let new_cfg_huyao = self
+            .protocol_settings
+            .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
+        if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+            return false;
+        }
+        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+
+        self.suppress_unobserved_notifications = false;
+        self.reset_reusable_execution_fields(
+            trigger,
+            script_container,
+            gas_limit,
+            seeded,
+            false,
+            true,
+        );
+
+        self.select_hardfork_vm_semantics();
+        self.refresh_policy_settings();
+        self.fee_consumed = 0;
+        self.gas_consumed = 0;
+        true
+    }
+
+    /// Resets an `Application` engine in-place for the next transaction in the same persisting
+    /// block, retaining its snapshot overlay, hardfork surface, policy fees (unless dirty), and
+    /// carried `LedgerTransactionStates`.
+    pub fn try_reset_for_next_transaction_in_block(
+        &mut self,
+        script_container: Option<Arc<dyn Verifiable>>,
+        gas_limit: i64,
+        seeded: &HashMap<UInt160, Arc<ContractState>>,
+    ) -> bool {
+        if !self.can_reuse_for_next_block() || self.trigger != TriggerType::Application {
+            return false;
+        }
+        let policy_dirty = self.native_fee_cache_dirty
+            || self
+                .policy_contract()
+                .is_none_or(|p| self.snapshot_cache.has_pending_contract_writes(p.id()));
+        if policy_dirty {
+            let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+            self.policy_hardfork_heights = OnceLock::new();
+            self.cached_hardfork_mask = OnceLock::new();
+
+            let new_faun = self.is_hardfork_enabled(Hardfork::HfFaun);
+            let new_huyao = self.is_hardfork_enabled(Hardfork::HfHuyao);
+            let new_cfg_huyao = self
+                .protocol_settings
+                .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
+            if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+                return false;
+            }
+            self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+        }
+
+        self.reset_reusable_execution_fields(
+            TriggerType::Application,
+            script_container,
+            gas_limit,
+            seeded,
+            true,
+            false,
+        );
+
+        if policy_dirty {
+            self.select_hardfork_vm_semantics();
+            self.refresh_policy_settings();
+            self.fee_consumed = 0;
+            self.gas_consumed = 0;
+        }
+        true
+    }
+
+    /// Resets a worker-local `Application` engine in-place for the next speculative
+    /// transaction in the same wave of the same persisting block.
+    ///
+    /// Retains the block hardfork surface, policy pricing, and compiled native method
+    /// cache while swapping to the new transaction's isolated `snapshot_cache` overlay
+    /// and clearing mutable cache maps. Returns `false` if the previous transaction
+    /// dirtied contract/policy state or cannot be reused safely.
+    pub fn try_reset_for_next_speculation(
+        &mut self,
+        script_container: Option<Arc<dyn Verifiable>>,
+        snapshot_cache: Arc<PersistenceDataCache>,
+        gas_limit: i64,
+        seeded: &HashMap<UInt160, Arc<ContractState>>,
+    ) -> bool {
+        if !self.can_reuse_for_next_block()
+            || self.trigger != TriggerType::Application
+            || self.native_fee_cache_dirty
+        {
+            return false;
+        }
+        self.snapshot_cache = Arc::clone(&snapshot_cache);
+        self.original_snapshot_cache = snapshot_cache;
+        self.native_contract_cache.lock().clear_mutable_entries();
+        self.reset_reusable_execution_fields(
+            TriggerType::Application,
+            script_container,
+            gas_limit,
+            seeded,
+            false,
+            false,
+        );
+        true
+    }
+
     /// Points the VM's interop host at this engine, so syscalls dispatch back
     /// into it.
     ///
@@ -323,5 +624,141 @@ impl ApplicationEngine {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reset_pool_tests {
+    use super::*;
+    use crate::ContractState;
+    use crate::application_engine::{
+        EngineNativeServices, NativeRegistry, NativeStateReader, WitnessHashResolver,
+    };
+    use crate::contract_state::NefFile;
+    use crate::manifest::ContractManifest;
+    use neo_vm::OpCode;
+
+    struct NoopReader;
+    impl NativeStateReader for NoopReader {
+        fn contract(
+            &self,
+            _snapshot: &PersistenceDataCache,
+            _hash: &UInt160,
+        ) -> CoreResult<Option<ContractState>> {
+            Ok(None)
+        }
+        fn current_index(&self, _snapshot: &PersistenceDataCache) -> CoreResult<u32> {
+            Ok(0)
+        }
+        fn is_blocked(
+            &self,
+            _snapshot: &PersistenceDataCache,
+            _hash: &UInt160,
+        ) -> CoreResult<bool> {
+            Ok(false)
+        }
+        fn whitelisted_fee(
+            &self,
+            _snapshot: &PersistenceDataCache,
+            _hash: &UInt160,
+            _method: &str,
+            _param_count: u32,
+        ) -> CoreResult<Option<i64>> {
+            Ok(None)
+        }
+        fn oracle_original_signers(
+            &self,
+            _snapshot: &PersistenceDataCache,
+            _id: u64,
+        ) -> CoreResult<Option<Vec<neo_protocol::payloads::Signer>>> {
+            Ok(None)
+        }
+    }
+
+    struct NoopResolver;
+    impl WitnessHashResolver for NoopResolver {
+        fn resolve(
+            &self,
+            _verifiable: &dyn neo_primitives::Verifiable,
+            _snapshot: &PersistenceDataCache,
+        ) -> Vec<UInt160> {
+            Vec::new()
+        }
+    }
+
+    fn test_native_services() -> EngineNativeServices {
+        EngineNativeServices {
+            registry: NativeRegistry::empty(),
+            state_reader: Arc::new(NoopReader),
+            witness_hash_resolver: Arc::new(NoopResolver),
+            policy_hash: UInt160::zero(),
+            default_exec_fee_factor: 30,
+            default_storage_price: 100_000,
+        }
+    }
+
+    fn dummy_contract(id: i32, name: &str) -> (UInt160, Arc<ContractState>) {
+        let hash = UInt160::from([u8::try_from(id.abs()).unwrap_or(1); 20]);
+        let nef = NefFile::new("test".to_string(), vec![OpCode::RET.byte()]);
+        let manifest = ContractManifest::new(name.to_string());
+        (hash, Arc::new(ContractState::new(id, hash, nef, manifest)))
+    }
+
+    #[test]
+    fn reset_reusable_execution_fields_replaces_stale_seeded_contracts_by_pointer() {
+        let settings = ProtocolSettings::default_settings();
+        let snapshot = Arc::new(PersistenceDataCache::new(false));
+        let mut engine = ApplicationEngine::new(
+            TriggerType::Application,
+            None,
+            snapshot,
+            None,
+            settings,
+            1_000_000_000,
+            None,
+            test_native_services(),
+        )
+        .expect("engine");
+
+        let (h1, c1_v0) = dummy_contract(-1, "v0");
+        let seeded_v0 = HashMap::from([(h1, Arc::clone(&c1_v0))]);
+        engine.reset_reusable_execution_fields(
+            TriggerType::Application,
+            None,
+            1_000_000_000,
+            &seeded_v0,
+            false,
+            true,
+        );
+        assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v0));
+
+        // Same keys & map len, but new post-hardfork Arc<ContractState>:
+        // must refresh even when contracts_dirty is false AND when true.
+        let (_, c1_v1) = dummy_contract(-1, "v1");
+        let seeded_v1 = HashMap::from([(h1, Arc::clone(&c1_v1))]);
+        engine.contracts_dirty = false;
+        engine.reset_reusable_execution_fields(
+            TriggerType::Application,
+            None,
+            1_000_000_000,
+            &seeded_v1,
+            false,
+            true,
+        );
+        assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v1));
+
+        let (_, c1_v2) = dummy_contract(-1, "v2");
+        let seeded_v2 = HashMap::from([(h1, Arc::clone(&c1_v2))]);
+        engine.contracts_dirty = true;
+        engine.reset_reusable_execution_fields(
+            TriggerType::Application,
+            None,
+            1_000_000_000,
+            &seeded_v2,
+            false,
+            true,
+        );
+        assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v2));
+        assert!(!engine.contracts_dirty);
     }
 }

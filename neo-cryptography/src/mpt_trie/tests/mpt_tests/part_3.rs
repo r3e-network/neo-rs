@@ -96,7 +96,7 @@ fn compact_node_layout_and_lockfree_hash_stub() {
     branch.set_child(0, leaf);
     let branch_hash = branch.try_hash().unwrap();
     let cached = branch.to_cached_node(branch_hash);
-    assert_eq!(cached.children()[0].hash(), leaf_hash);
+    assert_eq!(cached.children()[0].as_ref().unwrap().hash(), leaf_hash);
     assert_eq!(cached.hash(), branch_hash);
 }
 
@@ -227,4 +227,85 @@ fn node_deserialize_rejects_empty_extension_and_deep_nesting_and_find_limited_ca
     let limited = trie.find_limited(&[0xAA], None, Some(2)).unwrap();
     assert_eq!(limited.len(), 2);
     assert_eq!(trie.find_limited(&[0xAA], None, Some(0)).unwrap().len(), 0);
+}
+
+#[test]
+fn apply_sorted_owned_batch_matches_sequential_puts_and_deletes_bit_for_bit() {
+    let mut initial_items: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0u32..2_000)
+        .map(|i| {
+            let mut key = Vec::with_capacity(25);
+            key.extend_from_slice(&(-5i32).to_le_bytes());
+            key.push(0x14);
+            key.extend_from_slice(&i.to_be_bytes());
+            key.extend_from_slice(&[0xAB; 16]);
+            if i % 10 == 0 {
+                key.push((i & 0xFF) as u8);
+            }
+            (key, Some(vec![(i & 0xFF) as u8; 8]))
+        })
+        .collect();
+    initial_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let seq_store = Arc::new(crate::mpt_trie::MemorySnapshot::new());
+    let mut seq_trie = Trie::new_with_node_cache(Arc::clone(&seq_store), None, true, None);
+    for (k, v) in &initial_items {
+        seq_trie.put(k, v.as_ref().unwrap()).unwrap();
+    }
+    seq_trie.commit().unwrap();
+    let expected_root1 = seq_trie.root_hash().unwrap();
+
+    for parallel in [false, true] {
+        let batch_store = Arc::new(crate::mpt_trie::MemorySnapshot::new());
+        let mut batch_trie = Trie::new_with_node_cache(Arc::clone(&batch_store), None, true, None);
+        batch_trie
+            .apply_sorted_owned_batch(initial_items.clone(), parallel)
+            .unwrap();
+        batch_trie.commit().unwrap();
+        assert_eq!(batch_trie.root_hash().unwrap(), expected_root1);
+    }
+
+    // Incremental wave over dehydrated root: overwrites, new inserts, existing deletes, and absent deletes.
+    let mut delta: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for i in (0u32..2_000).step_by(3) {
+        let mut key = initial_items[i as usize].0.clone();
+        if i % 6 == 0 {
+            delta.push((key, None));
+        } else {
+            delta.push((key, Some(vec![0xCD; 12])));
+        }
+        if i % 9 == 0 {
+            key = (-5i32).to_le_bytes().to_vec();
+            key.push(0x14);
+            key.extend_from_slice(&(i + 10_000).to_be_bytes());
+            delta.push((key, Some(vec![0xEF; 4])));
+        }
+    }
+    let mut absent_key = (-5i32).to_le_bytes().to_vec();
+    absent_key.push(0x99);
+    delta.push((absent_key, None));
+    delta.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    delta.dedup_by(|a, b| a.0 == b.0);
+
+    let mut seq_inc =
+        Trie::new_with_node_cache(Arc::clone(&seq_store), Some(expected_root1), true, None);
+    for (k, v) in &delta {
+        match v {
+            Some(val) => seq_inc.put(k, val).unwrap(),
+            None => {
+                let _ = seq_inc.delete(k).unwrap();
+            }
+        }
+    }
+    seq_inc.commit().unwrap();
+    let expected_root2 = seq_inc.root_hash().unwrap();
+
+    for parallel in [false, true] {
+        let mut batch_inc =
+            Trie::new_with_node_cache(Arc::clone(&seq_store), Some(expected_root1), true, None);
+        batch_inc
+            .apply_sorted_owned_batch(delta.clone(), parallel)
+            .unwrap();
+        batch_inc.commit().unwrap();
+        assert_eq!(batch_inc.root_hash().unwrap(), expected_root2);
+    }
 }

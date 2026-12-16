@@ -1,6 +1,9 @@
+use super::empty_fast_path::{EmptyBatchFastState, SingleEmptyFastCache};
+use super::simple_tx_fast_path::{SimpleTxFastState, SingleSimpleTxFastCache};
 use super::snapshot_store::SystemSnapshotStore;
 use super::write_back::EmptyBlockProfileGuard;
 use super::*;
+use neo_ledger::persistence::{CommitContext, StageContext};
 
 impl NeoSystem {
     /// Persists a block through the configured execution and commit pipeline.
@@ -103,6 +106,301 @@ impl NeoSystem {
             .map_err(CoreError::system)
     }
 
+    /// Maximum number of contiguous blocks coalesced by [`Self::persist_block_batch`].
+    pub const MAX_SYNC_WRITE_BACK_BLOCKS: usize = 512;
+
+    /// Persists a contiguous run of blocks (empty or transaction-bearing) through
+    /// the canonical pipeline, committing all state and MPT changes in one
+    /// atomic physical store transaction.
+    ///
+    /// On any failure mid-batch, this instance is poisoned (because logical
+    /// runtime state or callbacks from earlier heights may have fired even
+    /// though the physical batch commit did not execute).
+    pub fn persist_block_batch(&self, mut blocks: Vec<Block>) -> Result<usize, String> {
+        if blocks.is_empty() {
+            return Ok(0);
+        }
+        if blocks.len() == 1 {
+            self.persist_block(blocks.into_iter().next().expect("non-empty batch"))?;
+            return Ok(1);
+        }
+        if blocks.len() > Self::MAX_SYNC_WRITE_BACK_BLOCKS {
+            return Err(format!(
+                "block write-back batch supports at most {} blocks",
+                Self::MAX_SYNC_WRITE_BACK_BLOCKS
+            ));
+        }
+
+        self.ensure_persistence_live()?;
+        self.invalidate_fast_block_caches();
+        let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
+        let mut all_empty_fast_candidate = true;
+        for block in &mut blocks {
+            let hash = block.hash();
+            if let Some((previous_index, previous_hash)) = previous
+                && (block.index() != previous_index.saturating_add(1)
+                    || block.header.previous_hash != previous_hash)
+            {
+                return Err("block write-back batch requires contiguous block hashes".to_string());
+            }
+            all_empty_fast_candidate &= block.transactions.is_empty()
+                && block.index() > 0
+                && block.header.witnesses.len() == 1;
+            previous = Some((block.index(), hash));
+        }
+
+        let context = self.context();
+        let batch_recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
+        let batch_participants = self.commit_participants(Arc::clone(&batch_recorder))?;
+        let native_engine_pool = Arc::clone(&self.native_engine_pool);
+        let profiling_enabled = self
+            .execution_stats
+            .profiling_enabled
+            .load(Ordering::Relaxed);
+        let commit_profiler = profiling_enabled
+            .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
+        let count = blocks.len();
+        let max_height = blocks.last().map_or(0, Block::index);
+        let store = SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, count);
+        let execution_mode = self.execution_mode();
+        let fast_sync = context.is_fast_sync_mode();
+        let needs_executed = batch_recorder.has_event_subscribers()
+            || batch_participants.iter().any(|participant| {
+                (!fast_sync || participant.run_during_fast_sync())
+                    && participant.needs_execution_receipts()
+            });
+        let allow_empty_fast_path = !profiling_enabled && !needs_executed;
+        let allow_simple_tx_fast_path =
+            !profiling_enabled && !needs_executed && execution_mode == ExecutionMode::Auto;
+        let participants_require_ledger = batch_participants.iter().any(|participant| {
+            (!fast_sync || participant.run_during_fast_sync())
+                && participant.requires_ledger_writes_visible_in_snapshot()
+        });
+        let participants_need_runtime_cache = batch_participants
+            .iter()
+            .any(|participant| participant.needs_runtime_block_cache_on_commit());
+        let defer_runtime_cache = batch_participants.is_empty() || !participants_need_runtime_cache;
+        let parallel_enabled = self.is_parallel_execution_enabled();
+        let mut deferred_runtime_blocks: Vec<(UInt256, neo_protocol::payloads::Block)> =
+            if defer_runtime_cache {
+                Vec::with_capacity(count)
+            } else {
+                Vec::new()
+            };
+        let mut fast_state: Option<EmptyBatchFastState> = None;
+        let mut simple_fast_state: Option<SimpleTxFastState> = None;
+        let mut raw_ledger_for_empty_batch = false;
+        let mut staged: Vec<usize> = Vec::with_capacity(batch_participants.len());
+        let mut state_advanced = false;
+
+        let result = (|| {
+            for (idx, block) in blocks.into_iter().enumerate() {
+                if allow_empty_fast_path
+                    && block.transactions.is_empty()
+                    && block.index() > 0
+                    && block.header.witnesses.len() == 1
+                    && let Some(batch) = store.block_batch()
+                {
+                    if let Some(mut st) = simple_fast_state.take() {
+                        st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    }
+                    if fast_state.is_none() {
+                        fast_state = EmptyBatchFastState::try_init(
+                            &batch.cumulative_snapshot(),
+                            context.settings(),
+                            block.index(),
+                            max_height,
+                        );
+                        if let Some(state) = fast_state.as_ref() {
+                            raw_ledger_for_empty_batch = !participants_require_ledger
+                                && all_empty_fast_candidate
+                                && idx == 0
+                                && state.can_handle_height_range(block.index(), max_height);
+                        }
+                    }
+                    if let Some(state) = fast_state.as_mut()
+                        && state.can_handle_block(&block)
+                    {
+                        let block_hash = block.hash();
+                        if batch_participants.is_empty() {
+                            let cumulative = batch.cumulative_snapshot();
+                            if state.apply_block_deferred(
+                                &cumulative,
+                                &block,
+                                &block_hash,
+                                count - idx,
+                            )? {
+                                batch.record_direct_committed_block();
+                                if parallel_enabled {
+                                    self.execution_stats.record_serial_fallback();
+                                }
+                                deferred_runtime_blocks
+                                    .push((block_hash, block.into_payload_block()));
+                                continue;
+                            }
+                        } else {
+                            let block_snapshot = batch.open_logical_snapshot();
+                            if state
+                                .apply_block_writes_with_receipts(
+                                    &block_snapshot,
+                                    &block,
+                                    &block_hash,
+                                    false,
+                                    raw_ledger_for_empty_batch,
+                                    raw_ledger_for_empty_batch,
+                                )?
+                                .is_some()
+                            {
+                                self.commit_fast_batch_logical_block(
+                                    &context,
+                                    batch.as_ref(),
+                                    &block_snapshot,
+                                    block,
+                                    block_hash,
+                                    &batch_participants,
+                                    &mut staged,
+                                    fast_sync,
+                                    defer_runtime_cache,
+                                    parallel_enabled,
+                                    &mut deferred_runtime_blocks,
+                                )?;
+                                state_advanced = true;
+                                continue;
+                            } else if raw_ledger_for_empty_batch && state_advanced {
+                                return Err(
+                                    "empty-block fast batch unexpectedly fell back after staging commit-only ledger entries"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                } else if allow_simple_tx_fast_path
+                    && !block.transactions.is_empty()
+                    && block.index() > 0
+                    && !(parallel_enabled && block.transactions.len() > 1)
+                    && let Some(batch) = store.block_batch()
+                {
+                    if let Some(mut st) = fast_state.take() {
+                        st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    }
+                    if simple_fast_state.is_none() {
+                        simple_fast_state = SimpleTxFastState::try_init(
+                            &batch.cumulative_snapshot(),
+                            &context.settings(),
+                            &self.native_services,
+                            &self.native_method_cache,
+                            block.index(),
+                        )?;
+                    }
+                    if let Some(state) = simple_fast_state.as_mut() {
+                        let block_hash = block.hash();
+                        if batch_participants.is_empty() {
+                            let cumulative = batch.cumulative_snapshot();
+                            if state.apply_block_deferred(
+                                &cumulative,
+                                &self.native_services,
+                                &block,
+                                &block_hash,
+                                self.execution_stats.as_ref(),
+                            )? {
+                                batch.record_direct_committed_block();
+                                if parallel_enabled {
+                                    self.execution_stats.record_serial_fallback();
+                                }
+                                deferred_runtime_blocks
+                                    .push((block_hash, block.into_payload_block()));
+                                continue;
+                            }
+                        } else {
+                            let block_snapshot = batch.open_logical_snapshot();
+                            if state
+                                .apply_block_writes_with_receipts(
+                                    &block_snapshot,
+                                    &self.native_services,
+                                    &block,
+                                    &block_hash,
+                                    false,
+                                    false,
+                                    self.execution_stats.as_ref(),
+                                )?
+                                .is_some()
+                            {
+                                self.commit_fast_batch_logical_block(
+                                    &context,
+                                    batch.as_ref(),
+                                    &block_snapshot,
+                                    block,
+                                    block_hash,
+                                    &batch_participants,
+                                    &mut staged,
+                                    fast_sync,
+                                    defer_runtime_cache,
+                                    parallel_enabled,
+                                    &mut deferred_runtime_blocks,
+                                )?;
+                                state_advanced = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(mut state) = fast_state.take()
+                    && let Some(batch) = store.block_batch()
+                {
+                    state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                }
+                if let Some(mut state) = simple_fast_state.take()
+                    && let Some(batch) = store.block_batch()
+                {
+                    state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                }
+                if !deferred_runtime_blocks.is_empty() {
+                    state_advanced = true;
+                    context.record_blocks_batch(std::mem::take(&mut deferred_runtime_blocks));
+                }
+                batch_recorder.reset_for_next_block();
+                self.persist_block_with_store_and_resources(
+                    block,
+                    true,
+                    execution_mode,
+                    &store,
+                    false,
+                    Some(&batch_recorder),
+                    Some(&batch_participants),
+                    Some(&native_engine_pool),
+                )?;
+                state_advanced = true;
+            }
+            if let Some(mut state) = fast_state.take()
+                && let Some(batch) = store.block_batch()
+            {
+                if raw_ledger_for_empty_batch {
+                    state.flush_deferred_current_block(&batch.cumulative_snapshot())?;
+                } else {
+                    state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
+                }
+            }
+            if let Some(mut state) = simple_fast_state.take()
+                && let Some(batch) = store.block_batch()
+            {
+                state.flush_deferred_writes(
+                    &batch.cumulative_snapshot(),
+                    !participants_require_ledger,
+                )?;
+            }
+            store.finish_block_batch()?;
+            if !deferred_runtime_blocks.is_empty() {
+                context.record_blocks_batch(deferred_runtime_blocks);
+            }
+            Ok(count)
+        })();
+        if result.is_err() && state_advanced {
+            self.poison_persistence();
+        }
+        result
+    }
+
     /// Maximum number of logical blocks retained by one empty-block write-back cache.
     pub const MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS: usize = 4096;
 
@@ -124,6 +422,7 @@ impl NeoSystem {
         mut blocks: Vec<neo_protocol::payloads::Block>,
     ) -> Result<Vec<Vec<ApplicationExecuted>>, String> {
         self.ensure_persistence_live()?;
+        self.invalidate_fast_block_caches();
         if !(2..=Self::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS).contains(&blocks.len()) {
             return Err(format!(
                 "empty-block write-back requires 2..={} blocks",
@@ -136,35 +435,44 @@ impl NeoSystem {
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         for block in &mut blocks {
             if let Some((previous_index, previous_hash)) = previous
-                && (block.index() != previous_index + 1 || block.prev_hash() != &previous_hash)
+                && (previous_index.checked_add(1) != Some(block.index())
+                    || block.prev_hash() != &previous_hash)
             {
                 return Err("empty-block write-back requires contiguous block hashes".to_string());
             }
             previous = Some((block.index(), block.hash()));
         }
 
+        let context = self.context();
+        let batch_recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
+        let batch_participants = self.commit_participants(Arc::clone(&batch_recorder))?;
+        let native_engine_pool = Arc::clone(&self.native_engine_pool);
         let commit_profiler = self
             .execution_stats
             .profiling_enabled
             .load(Ordering::Relaxed)
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let store =
-            SystemSnapshotStore::for_empty_block_batch(self.store(), commit_profiler, blocks.len());
+            SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, blocks.len());
         let execution_mode = self.execution_mode();
         // Every step below may advance process-local state before the batch's
         // physical commit, so any failure must poison this instance.
         let result = (|| {
             let mut executions = Vec::with_capacity(blocks.len());
             for block in blocks {
-                executions.push(self.persist_block_with_store(
+                batch_recorder.reset_for_next_block();
+                executions.push(self.persist_block_with_store_and_resources(
                     Block::from(&block),
                     false,
                     execution_mode,
                     &store,
                     true,
+                    Some(&batch_recorder),
+                    Some(&batch_participants),
+                    Some(&native_engine_pool),
                 )?);
             }
-            store.finish_empty_block_batch()?;
+            store.finish_block_batch()?;
             Ok(executions)
         })();
         if result.is_err() {
@@ -175,16 +483,51 @@ impl NeoSystem {
 
     fn persist_block_internal(
         &self,
-        block: Block,
+        mut block: Block,
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
         capture_receipts: bool,
     ) -> Result<Vec<ApplicationExecuted>, String> {
         self.ensure_persistence_live()?;
-        let commit_profiler = self
+        let profiling_enabled = self
             .execution_stats
             .profiling_enabled
-            .load(Ordering::Relaxed)
+            .load(Ordering::Relaxed);
+        if !profiling_enabled
+            && execution_mode != ExecutionMode::Verify
+            && block.transactions.is_empty()
+            && block.index() > 0
+            && block.header.witnesses.len() == 1
+        {
+            match self.try_persist_single_empty_fast(
+                block,
+                update_runtime_cache,
+                capture_receipts,
+            )? {
+                Ok(receipts) => return Ok(receipts),
+                Err(returned_block) => {
+                    block = returned_block;
+                }
+            }
+        } else if !profiling_enabled
+            && execution_mode == ExecutionMode::Auto
+            && !block.transactions.is_empty()
+            && block.index() > 0
+            && !(self.is_parallel_execution_enabled() && block.transactions.len() > 1)
+        {
+            match self.try_persist_single_simple_tx_fast(
+                block,
+                update_runtime_cache,
+                capture_receipts,
+            )? {
+                Ok(receipts) => return Ok(receipts),
+                Err(returned_block) => {
+                    block = returned_block;
+                }
+            }
+        }
+        self.invalidate_fast_block_caches();
+        let commit_profiler = profiling_enabled
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let store = SystemSnapshotStore::new(self.store(), commit_profiler);
         self.persist_block_with_store(
@@ -196,6 +539,327 @@ impl NeoSystem {
         )
     }
 
+    #[inline]
+    fn invalidate_fast_block_caches(&self) {
+        self.empty_fast_cache.lock().take();
+        self.simple_tx_fast_cache.lock().take();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_fast_batch_logical_block(
+        &self,
+        context: &Arc<NeoSystemContext>,
+        batch: &super::write_back::BlockWriteBack,
+        block_snapshot: &Arc<PersistenceDataCache>,
+        block: Block,
+        block_hash: UInt256,
+        batch_participants: &[Arc<dyn CommitParticipant>],
+        staged: &mut Vec<usize>,
+        fast_sync: bool,
+        defer_runtime_cache: bool,
+        parallel_enabled: bool,
+        deferred_runtime_blocks: &mut Vec<(UInt256, neo_protocol::payloads::Block)>,
+    ) -> Result<(), String> {
+        let stage = StageContext {
+            block: &block,
+            snapshot: block_snapshot,
+            receipts: &[],
+            fast_sync,
+        };
+        staged.clear();
+        for (index, participant) in batch_participants.iter().enumerate() {
+            if fast_sync && !participant.run_during_fast_sync() {
+                continue;
+            }
+            staged.push(index);
+            if let Err(message) = participant.precommit(&stage) {
+                for &staged_idx in staged.iter().rev() {
+                    batch_participants[staged_idx].discard(&stage);
+                }
+                return Err(message);
+            }
+        }
+        if let Err(message) = batch.commit_logical_block(block_snapshot) {
+            for &staged_idx in staged.iter().rev() {
+                batch_participants[staged_idx].discard(&stage);
+            }
+            return Err(message);
+        }
+        if !defer_runtime_cache {
+            context
+                .record_block(block.to_payload_block())
+                .map_err(|error| error.to_string())?;
+        }
+        let commit_context = CommitContext {
+            block: &block,
+            fast_sync,
+        };
+        for participant in batch_participants.iter() {
+            participant.committed(&commit_context);
+        }
+        let block_height = block.index();
+        if tracing::enabled!(target: "neo::events", tracing::Level::DEBUG) {
+            context.broadcast_plugin_event(PluginEvent::BlockReceived {
+                block_hash: block_hash.to_string(),
+                block_height,
+            });
+        }
+        if parallel_enabled {
+            self.execution_stats.record_serial_fallback();
+        }
+        if defer_runtime_cache {
+            deferred_runtime_blocks.push((block_hash, block.into_payload_block()));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_single_fast_store_transaction(
+        &self,
+        context: &Arc<NeoSystemContext>,
+        transaction: StoreTransaction,
+        block: Block,
+        committing: &[Arc<dyn crate::i_event_handlers::CommittingHandler + Send + Sync>],
+        committed: &[Arc<dyn crate::i_event_handlers::CommittedHandler + Send + Sync>],
+        fast_sync: bool,
+        update_runtime_cache: bool,
+    ) -> Result<(), String> {
+        if committing.is_empty() && committed.is_empty() {
+            transaction.commit().map_err(|error| error.to_string())?;
+            let block_height = block.index();
+            let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
+            let block_hash_str = emit_event.then(|| block.hash().to_string());
+            if update_runtime_cache {
+                context
+                    .record_block(block.into_payload_block())
+                    .map_err(|error| error.to_string())?;
+            } else {
+                context.ledger_handle().record_tip(block_height);
+            }
+            if let Some(block_hash) = block_hash_str {
+                context.broadcast_plugin_event(PluginEvent::BlockReceived {
+                    block_hash,
+                    block_height,
+                });
+            }
+        } else {
+            let snapshot = transaction.cache().data_cache();
+            for (index, handler) in committing.iter().enumerate() {
+                if fast_sync && !handler.run_during_fast_sync() {
+                    continue;
+                }
+                if let Err(error) =
+                    handler.try_blockchain_committing_handler(self, &block, snapshot, &[])
+                {
+                    for prior in committing[..=index].iter().rev() {
+                        if fast_sync && !prior.run_during_fast_sync() {
+                            continue;
+                        }
+                        let _ = prior.blockchain_rollback_handler(self, &block, snapshot);
+                    }
+                    return Err(error.to_string());
+                }
+            }
+            if let Err(boxed) = transaction.commit_or_keep() {
+                let (tx, error) = *boxed;
+                let snapshot = tx.cache().data_cache();
+                for handler in committing.iter().rev() {
+                    if fast_sync && !handler.run_during_fast_sync() {
+                        continue;
+                    }
+                    let _ = handler.blockchain_rollback_handler(self, &block, snapshot);
+                }
+                return Err(error.to_string());
+            }
+            let block_height = block.index();
+            let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
+            let block_hash_str = emit_event.then(|| block.hash().to_string());
+            if update_runtime_cache {
+                context
+                    .record_block(block.to_payload_block())
+                    .map_err(|error| error.to_string())?;
+            } else {
+                context.ledger_handle().record_tip(block_height);
+            }
+            for handler in committed {
+                handler.blockchain_committed_handler(self, &block);
+            }
+            if let Some(block_hash) = block_hash_str {
+                context.broadcast_plugin_event(PluginEvent::BlockReceived {
+                    block_hash,
+                    block_height,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn try_persist_single_empty_fast(
+        &self,
+        block: Block,
+        update_runtime_cache: bool,
+        capture_receipts: bool,
+    ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
+        let context = self.context();
+        if context
+            .event_stream()
+            .subscriber_count::<ApplicationExecuted>()
+            > 0
+        {
+            return Ok(Err(block));
+        }
+
+        let committing = context.committing_handlers.read().clone();
+        let committed = context.committed_handlers.read().clone();
+        let fast_sync = context.is_fast_sync_mode();
+        if committing.iter().any(|handler| {
+            (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
+        }) {
+            return Ok(Err(block));
+        }
+        let cached = self.empty_fast_cache.lock().take();
+        let config = DataCacheConfig {
+            track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
+            enable_read_cache: false,
+            enable_hot_key_cache: false,
+            ..Default::default()
+        };
+        let snapshot = self.store().snapshot();
+        let transaction = StoreTransaction::from_snapshot_with_config(snapshot, config);
+        let raw_ledger_writes = !committing.iter().any(|handler| {
+            (!fast_sync || handler.run_during_fast_sync())
+                && handler.requires_ledger_writes_visible_in_snapshot()
+        });
+
+        let (fast_cache, receipts) = {
+            let snapshot = transaction.cache().data_cache();
+            let mut fast_cache = match cached {
+                Some(cache) if cache.matches(&block) => cache,
+                _ => match SingleEmptyFastCache::try_init_for_block(
+                    snapshot,
+                    context.settings(),
+                    &block,
+                ) {
+                    Some(cache) => cache,
+                    None => return Ok(Err(block)),
+                },
+            };
+
+            let block_hash = block.hash();
+            let Some(receipts) = fast_cache.apply_block_writes_with_receipts(
+                snapshot,
+                &block,
+                &block_hash,
+                capture_receipts,
+                raw_ledger_writes,
+            )?
+            else {
+                return Ok(Err(block));
+            };
+            (fast_cache, receipts)
+        };
+        self.commit_single_fast_store_transaction(
+            &context,
+            transaction,
+            block,
+            &committing,
+            &committed,
+            fast_sync,
+            update_runtime_cache,
+        )?;
+        if self.is_parallel_execution_enabled() {
+            self.execution_stats.record_serial_fallback();
+        }
+        self.simple_tx_fast_cache.lock().take();
+        *self.empty_fast_cache.lock() = Some(fast_cache);
+        Ok(Ok(receipts))
+    }
+
+    fn try_persist_single_simple_tx_fast(
+        &self,
+        block: Block,
+        update_runtime_cache: bool,
+        capture_receipts: bool,
+    ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
+        let context = self.context();
+        if context
+            .event_stream()
+            .subscriber_count::<ApplicationExecuted>()
+            > 0
+        {
+            return Ok(Err(block));
+        }
+
+        let committing = context.committing_handlers.read().clone();
+        let committed = context.committed_handlers.read().clone();
+        let fast_sync = context.is_fast_sync_mode();
+        if committing.iter().any(|handler| {
+            (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
+        }) {
+            return Ok(Err(block));
+        }
+        let cached = self.simple_tx_fast_cache.lock().take();
+        let config = DataCacheConfig {
+            track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
+            enable_read_cache: false,
+            enable_hot_key_cache: false,
+            ..Default::default()
+        };
+        let snapshot = self.store().snapshot();
+        let transaction = StoreTransaction::from_snapshot_with_config(snapshot, config);
+        let raw_ledger_writes = !committing.iter().any(|handler| {
+            (!fast_sync || handler.run_during_fast_sync())
+                && handler.requires_ledger_writes_visible_in_snapshot()
+        });
+
+        let (fast_cache, receipts) = {
+            let snapshot = transaction.cache().data_cache();
+            let mut fast_cache = match cached {
+                Some(cache) if cache.matches(&block) => cache,
+                _ => match SingleSimpleTxFastCache::try_init_for_block(
+                    snapshot,
+                    &context.settings(),
+                    &self.native_services,
+                    &self.native_method_cache,
+                    &block,
+                )? {
+                    Some(cache) => cache,
+                    None => return Ok(Err(block)),
+                },
+            };
+
+            let block_hash = block.hash();
+            let Some(receipts) = fast_cache.apply_block_writes_with_receipts(
+                snapshot,
+                &self.native_services,
+                &block,
+                &block_hash,
+                capture_receipts,
+                raw_ledger_writes,
+                self.execution_stats.as_ref(),
+            )?
+            else {
+                return Ok(Err(block));
+            };
+            (fast_cache, receipts)
+        };
+        self.commit_single_fast_store_transaction(
+            &context,
+            transaction,
+            block,
+            &committing,
+            &committed,
+            fast_sync,
+            update_runtime_cache,
+        )?;
+        if self.is_parallel_execution_enabled() {
+            self.execution_stats.record_serial_fallback();
+        }
+        self.empty_fast_cache.lock().take();
+        *self.simple_tx_fast_cache.lock() = Some(fast_cache);
+        Ok(Ok(receipts))
+    }
+
     fn persist_block_with_store(
         &self,
         block: Block,
@@ -204,24 +868,63 @@ impl NeoSystem {
         store: &SystemSnapshotStore,
         capture_receipts: bool,
     ) -> Result<Vec<ApplicationExecuted>, String> {
+        self.persist_block_with_store_and_resources(
+            block,
+            update_runtime_cache,
+            execution_mode,
+            store,
+            capture_receipts,
+            None,
+            None,
+            Some(&self.native_engine_pool),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_block_with_store_and_resources(
+        &self,
+        block: Block,
+        update_runtime_cache: bool,
+        execution_mode: ExecutionMode,
+        store: &SystemSnapshotStore,
+        capture_receipts: bool,
+        shared_recorder: Option<&Arc<ExecutionRecorder>>,
+        shared_participants: Option<&[Arc<dyn CommitParticipant>]>,
+        native_engine_pool: Option<&NativeEnginePool>,
+    ) -> Result<Vec<ApplicationExecuted>, String> {
         let context = self.context();
-        let recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
+        let recorder = shared_recorder.map_or_else(
+            || Arc::new(ExecutionRecorder::with_event_stream(context.event_stream())),
+            Arc::clone,
+        );
+        let shared_payload_block = Arc::new(Mutex::new(None));
+        let owned_pool = (native_engine_pool.is_none() && block.transactions.len() >= 2)
+            .then(|| Arc::new(Mutex::new(Vec::with_capacity(4))));
         let engines = SystemEngineFactory {
             settings: context.settings(),
             native_services: self.native_services.clone(),
             native_method_cache: self.native_method_cache_handle(),
+            native_engine_pool: native_engine_pool.cloned().or(owned_pool),
             recorder: Arc::clone(&recorder),
             execution_mode,
             stats: Arc::clone(&self.execution_stats),
-            payload_block: std::sync::OnceLock::new(),
+            payload_block: Arc::clone(&shared_payload_block),
         };
         let runtime_cache = SystemRuntimeCache {
             context: Arc::clone(&context),
+            payload_block: shared_payload_block,
         };
         let evidence = SystemEvidenceSink {
             context: Arc::clone(&context),
         };
-        let participants = self.commit_participants(Arc::clone(&recorder))?;
+        let owned_participants;
+        let participants: &[Arc<dyn CommitParticipant>] = match shared_participants {
+            Some(participants) => participants,
+            None => {
+                owned_participants = self.commit_participants(Arc::clone(&recorder))?;
+                &owned_participants
+            }
+        };
         let options = PersistOptions {
             fast_sync: context.is_fast_sync_mode(),
             update_runtime_cache,
@@ -232,12 +935,16 @@ impl NeoSystem {
                 (!options.fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
             });
         recorder.set_materialize_executed(needs_executed);
+        if needs_executed {
+            recorder.reserve_executions(block.transactions.len().saturating_add(2));
+        }
 
-        let profiler = self
+        let profiling_enabled = self
             .execution_stats
             .profiling_enabled
-            .load(Ordering::Relaxed)
-            .then_some(self.execution_stats.as_ref() as &dyn PersistenceProfiler);
+            .load(Ordering::Relaxed);
+        let profiler: Option<&dyn PersistenceProfiler> =
+            profiling_enabled.then(|| self.execution_stats.as_ref() as &dyn PersistenceProfiler);
         let _empty_block_profile =
             profiler.map(|_| EmptyBlockProfileGuard::new(block.transactions.is_empty()));
         let parallel_loop = self
@@ -249,7 +956,7 @@ impl NeoSystem {
             &engines,
             &runtime_cache,
             &evidence,
-            &participants,
+            participants,
             &options,
             profiler,
             parallel_loop
@@ -267,45 +974,61 @@ impl NeoSystem {
             }
             error.to_string()
         })?;
-        Ok(if capture_receipts {
+        let executed = if capture_receipts {
             recorder.take_executions()
         } else {
             Vec::new()
-        })
+        };
+        Ok(executed)
     }
 
     fn commit_participants(
         &self,
         recorder: Arc<ExecutionRecorder>,
     ) -> Result<Vec<Arc<dyn CommitParticipant>>, String> {
+        let context = self.context();
+        let committing = { context.committing_handlers.read().clone() };
+        let committed = { context.committed_handlers.read().clone() };
+        if committing.is_empty() && committed.is_empty() {
+            return Ok(Vec::new());
+        }
         let system = self
             .self_ref
             .lock()
             .upgrade()
             .ok_or_else(|| "NeoSystem is not available for block persistence".to_string())?;
-        let context = self.context();
-        let committing = { context.committing_handlers.read().clone() };
-        let committed = { context.committed_handlers.read().clone() };
         let mut participants = Vec::with_capacity(committing.len() + committed.len());
 
         for handler in committing {
             let run_during_fast_sync = handler.run_during_fast_sync();
             let needs_execution_receipts = handler.needs_execution_receipts();
+            let requires_ledger_writes = handler.requires_ledger_writes_visible_in_snapshot();
             let system_for_commit = Arc::clone(&system);
             let system_for_rollback = Arc::clone(&system);
             let rollback_handler = Arc::clone(&handler);
             let recorder_for_commit = Arc::clone(&recorder);
             let participant = HandlerParticipantBridge::new(
                 move |stage| {
-                    let executed = recorder_for_commit.snapshot_shared();
-                    handler
-                        .try_blockchain_committing_handler(
-                            system_for_commit.as_ref(),
-                            stage.block,
-                            stage.snapshot,
-                            &executed,
-                        )
-                        .map_err(|error| error.to_string())
+                    if needs_execution_receipts {
+                        let executed = recorder_for_commit.snapshot_shared();
+                        handler
+                            .try_blockchain_committing_handler(
+                                system_for_commit.as_ref(),
+                                stage.block,
+                                stage.snapshot,
+                                &executed,
+                            )
+                            .map_err(|error| error.to_string())
+                    } else {
+                        handler
+                            .try_blockchain_committing_handler(
+                                system_for_commit.as_ref(),
+                                stage.block,
+                                stage.snapshot,
+                                &[],
+                            )
+                            .map_err(|error| error.to_string())
+                    }
                 },
                 |_| {},
             )
@@ -324,11 +1047,14 @@ impl NeoSystem {
                 }
             })
             .with_fast_sync(run_during_fast_sync)
-            .with_needs_execution_receipts(needs_execution_receipts);
+            .with_needs_execution_receipts(needs_execution_receipts)
+            .with_requires_ledger_writes_visible_in_snapshot(requires_ledger_writes)
+            .with_needs_runtime_block_cache_on_commit(false);
             participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
         }
 
         for handler in committed {
+            let needs_runtime_block_cache = handler.needs_runtime_block_cache_on_commit();
             let system_for_commit = Arc::clone(&system);
             let participant = HandlerParticipantBridge::new(
                 |_| Ok(()),
@@ -336,7 +1062,9 @@ impl NeoSystem {
                     handler.blockchain_committed_handler(system_for_commit.as_ref(), commit.block);
                 },
             )
-            .with_needs_execution_receipts(false);
+            .with_needs_execution_receipts(false)
+            .with_requires_ledger_writes_visible_in_snapshot(false)
+            .with_needs_runtime_block_cache_on_commit(needs_runtime_block_cache);
             participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
         }
 

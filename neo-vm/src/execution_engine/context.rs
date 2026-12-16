@@ -18,10 +18,8 @@ impl ExecutionEngine {
         // Push the context onto the invocation stack
         self.invocation_stack.push(context);
 
-        if let Some(host) = self.interop_host
-            && let Some(new_context) = self.current_context().cloned()
-        {
-            host.on_context_loaded(self, &new_context)?;
+        if let Some(host) = self.interop_host {
+            host.on_current_context_loaded(self)?;
         }
 
         Ok(())

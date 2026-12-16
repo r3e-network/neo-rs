@@ -142,7 +142,10 @@ async fn status_pump_loop(
             .await;
 
         if tick.is_multiple_of(DISK_SAMPLE_EVERY_TICKS) {
-            disk = sample_storage_disk(storage_path.as_deref());
+            let path = storage_path.clone();
+            disk = tokio::task::spawn_blocking(move || sample_storage_disk(path.as_deref()))
+                .await
+                .unwrap_or((None, None));
         }
         tick = tick.wrapping_add(1);
 

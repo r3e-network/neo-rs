@@ -54,7 +54,16 @@ impl StoreTransaction {
 
     /// Commits the transaction.
     pub fn commit(mut self) -> DataCacheResult {
-        self.cache.try_commit()
+        self.cache.try_commit_releasing_read_pin()
+    }
+
+    /// Commits the transaction, returning ownership of `self` alongside the error
+    /// on failure so callers can inspect the staged snapshot during rollback.
+    pub fn commit_or_keep(mut self) -> Result<(), Box<(Self, super::data_cache::DataCacheError)>> {
+        match self.cache.try_commit_releasing_read_pin() {
+            Ok(()) => Ok(()),
+            Err(err) => Err(Box::new((self, err))),
+        }
     }
 }
 

@@ -44,7 +44,7 @@ static VALIDATED_P256_POINTS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mu
 #[test]
 fn validated_p256_point_is_reused_and_matches_the_decoded_form() {
     let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
-    validated_p256_points().write().clear();
+    validated_p256_points().clear();
     let signing_key = p256_signing_key();
     let affine = *signing_key.verifying_key().as_affine();
     let uncompressed = affine.to_sec1_point(false);
@@ -55,7 +55,7 @@ fn validated_p256_point_is_reused_and_matches_the_decoded_form() {
     let first = ECPoint::new(ECCurve::Secp256r1, uncompressed.as_bytes().to_vec()).unwrap();
     assert_eq!(first.as_bytes(), compressed.as_bytes());
     let compressed_key: [u8; 33] = compressed.as_bytes().try_into().unwrap();
-    assert!(validated_p256_points().read().contains_key(&compressed_key));
+    assert!(validated_p256_points().contains_key(&compressed_key));
 
     // Both input forms now take the remembered path and decode identically.
     for raw in [
@@ -72,7 +72,7 @@ fn validated_p256_point_is_reused_and_matches_the_decoded_form() {
 #[test]
 fn invalid_p256_points_are_never_remembered() {
     let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
-    validated_p256_points().write().clear();
+    validated_p256_points().clear();
     let valid = p256_signing_key()
         .verifying_key()
         .to_sec1_point(true)
@@ -85,19 +85,19 @@ fn invalid_p256_points_are_never_remembered() {
     assert!(ECPoint::new(ECCurve::Secp256r1, invalid.clone()).is_err());
     assert!(ECPoint::new(ECCurve::Secp256r1, invalid.clone()).is_err());
     let invalid_arr: [u8; 33] = invalid.as_slice().try_into().unwrap();
-    assert!(!validated_p256_points().read().contains_key(&invalid_arr));
+    assert!(!validated_p256_points().contains_key(&invalid_arr));
 
     let mut bad_tag = valid.clone();
     bad_tag[0] = 0x04;
     assert!(ECPoint::new(ECCurve::Secp256r1, bad_tag.clone()).is_err());
     let bad_tag_arr: [u8; 33] = bad_tag.as_slice().try_into().unwrap();
-    assert!(!validated_p256_points().read().contains_key(&bad_tag_arr));
+    assert!(!validated_p256_points().contains_key(&bad_tag_arr));
 }
 
 #[test]
 fn validated_p256_point_set_stays_bounded() {
     let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
-    validated_p256_points().write().clear();
+    validated_p256_points().clear();
     let mut bytes = [0u8; 32];
     for scalar_value in 1..=(VALIDATED_P256_POINT_CAP as u32 + 3) {
         bytes[28..].copy_from_slice(&scalar_value.to_be_bytes());
@@ -107,7 +107,7 @@ fn validated_p256_point_set_stays_bounded() {
             .to_sec1_point(true);
         let point = ECPoint::new(ECCurve::Secp256r1, compressed.as_bytes().to_vec()).unwrap();
         assert_eq!(point.as_bytes(), compressed.as_bytes());
-        assert!(validated_p256_points().read().len() <= VALIDATED_P256_POINT_CAP);
+        assert!(validated_p256_points().len() <= VALIDATED_P256_POINT_CAP);
     }
 }
 
@@ -289,6 +289,26 @@ fn test_verify_secp256r1_signature() {
     let signature_bytes = signature.to_bytes();
 
     assert!(verify_signature_secp256r1(&pub_bytes, message, signature_bytes.as_slice()).unwrap());
+
+    // Ensure a valid 64-byte raw signature whose first byte happens to be 0x30
+    // is NOT misparsed as ASN.1 DER.
+    let mut found_0x30 = false;
+    for i in 0u32..4096 {
+        let msg = format!("neo-0x30-probe-{i}");
+        let sig: P256Signature = signing_key.sign(msg.as_bytes());
+        let raw = sig.to_bytes();
+        if raw[0] == 0x30 {
+            assert!(
+                verify_signature_secp256r1(&pub_bytes, msg.as_bytes(), raw.as_slice()).unwrap()
+            );
+            found_0x30 = true;
+            break;
+        }
+    }
+    assert!(
+        found_0x30,
+        "expected at least one 0x30-prefixed raw signature"
+    );
 
     let mut bad_sig = signature_bytes;
     bad_sig[0] ^= 0x01;

@@ -57,6 +57,9 @@ impl Anchor {
     }
 }
 
+/// Default maximum number of verified headers retained in memory.
+pub const DEFAULT_MAX_HEADERS: usize = 65_536;
+
 /// A chain of verified headers above an [`Anchor`].
 #[derive(Debug, Clone)]
 pub struct HeaderChain {
@@ -66,6 +69,8 @@ pub struct HeaderChain {
     tip_timestamp: u64,
     /// Verified headers above the anchor, ordered by index.
     headers: Vec<Header>,
+    /// Maximum headers retained in memory before advancing `anchor`.
+    max_headers: usize,
     /// The multisig account of the designated state validators; `None` until
     /// [`Self::set_state_validators`].
     state_validator_account: Option<UInt160>,
@@ -97,8 +102,44 @@ impl HeaderChain {
             tip,
             tip_timestamp,
             headers: Vec::new(),
+            max_headers: DEFAULT_MAX_HEADERS,
             state_validator_account: None,
         })
+    }
+
+    /// Sets the maximum number of verified headers retained in memory.
+    #[must_use]
+    pub fn with_max_headers(mut self, max_headers: usize) -> Self {
+        self.max_headers = max_headers.max(1);
+        let _ = self.prune_excess();
+        self
+    }
+
+    /// Prunes verified headers strictly below `height` by advancing `anchor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainError::Io`] if hashing the new anchor fails.
+    pub fn prune_below(&mut self, height: u32) -> Result<(), ChainError> {
+        let drop_count = height
+            .saturating_sub(self.anchor.index)
+            .min(self.headers.len() as u32) as usize;
+        if drop_count > 0 {
+            let new_anchor = Anchor::from_header(&self.headers[drop_count - 1])?;
+            self.anchor = new_anchor;
+            self.headers.drain(..drop_count);
+        }
+        Ok(())
+    }
+
+    fn prune_excess(&mut self) -> Result<(), ChainError> {
+        if self.headers.len() > self.max_headers {
+            let drop_count = self.headers.len() - self.max_headers;
+            let new_anchor = Anchor::from_header(&self.headers[drop_count - 1])?;
+            self.anchor = new_anchor;
+            self.headers.drain(..drop_count);
+        }
+        Ok(())
     }
 
     /// The settings the chain verifies under.
@@ -139,6 +180,7 @@ impl HeaderChain {
         self.tip_timestamp = header.timestamp();
         self.tip = tip;
         self.headers.push(header);
+        self.prune_excess()?;
         Ok(())
     }
 

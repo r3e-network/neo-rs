@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -50,7 +51,7 @@ struct DurableInner {
 /// use of one signing journal.
 #[derive(Debug)]
 pub struct DurableSigningStore {
-    inner: Mutex<DurableInner>,
+    inner: Arc<Mutex<DurableInner>>,
     lock_path: PathBuf,
     _lock_file: File,
 }
@@ -103,7 +104,7 @@ impl DurableSigningStore {
             })?;
 
         Ok(Self {
-            inner: Mutex::new(DurableInner { journal, state }),
+            inner: Arc::new(Mutex::new(DurableInner { journal, state })),
             lock_path,
             _lock_file: lock_file,
         })
@@ -130,25 +131,48 @@ impl Drop for DurableSigningStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_blocking<T, F>(f: F) -> SignResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> SignResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| storage_error(format!("signing store task failed: {error}")))?
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_blocking<T, F>(f: F) -> SignResult<T>
+where
+    F: FnOnce() -> SignResult<T>,
+{
+    f()
+}
+
 #[async_trait]
 impl SigningStore for DurableSigningStore {
     async fn begin(&self, request: BeginSigningRequest) -> SignResult<BeginSigningOutcome> {
-        let mut inner = self.inner.lock();
-        match inner.state.check_begin(&request)? {
-            BeginCheck::Existing(outcome) => Ok(outcome),
-            BeginCheck::Reserve(plan) => {
-                // The journal record must be durable before memory claims the
-                // reservation, so a crash cannot lose a consumed quota unit.
-                Self::append(
-                    &mut inner,
-                    &JournalEvent::Begin {
-                        request: request.clone(),
-                    },
-                )?;
-                inner.state.apply_begin(request, plan);
-                Ok(BeginSigningOutcome::Acquired)
+        let inner = Arc::clone(&self.inner);
+        run_blocking(move || {
+            let mut inner = inner.lock();
+            match inner.state.check_begin(&request)? {
+                BeginCheck::Existing(outcome) => Ok(outcome),
+                BeginCheck::Reserve(plan) => {
+                    // The journal record must be durable before memory claims the
+                    // reservation, so a crash cannot lose a consumed quota unit.
+                    Self::append(
+                        &mut inner,
+                        &JournalEvent::Begin {
+                            request: request.clone(),
+                        },
+                    )?;
+                    inner.state.apply_begin(request, plan);
+                    Ok(BeginSigningOutcome::Acquired)
+                }
             }
-        }
+        })
+        .await
     }
 
     async fn status(
@@ -157,47 +181,69 @@ impl SigningStore for DurableSigningStore {
         provider: &str,
         request_digest: [u8; 32],
     ) -> SignResult<SigningRequestStatus> {
-        self.inner
-            .lock()
-            .state
-            .status(request_id, provider, request_digest)
+        let inner = Arc::clone(&self.inner);
+        let request_id = request_id.to_string();
+        let provider = provider.to_string();
+        run_blocking(move || {
+            inner
+                .lock()
+                .state
+                .status(&request_id, &provider, request_digest)
+        })
+        .await
     }
 
     async fn load(&self, request_id: &str) -> SignResult<Option<PersistedSigningOperation>> {
-        self.inner.lock().state.load(request_id)
+        let inner = Arc::clone(&self.inner);
+        let request_id = request_id.to_string();
+        run_blocking(move || inner.lock().state.load(&request_id)).await
     }
 
     async fn complete(&self, request_id: &str, response: SignResponse) -> SignResult<()> {
-        let mut inner = self.inner.lock();
-        inner.state.check_completion(request_id, &response)?;
-        Self::append(
-            &mut inner,
-            &JournalEvent::Complete {
-                request_id: request_id.to_string(),
-                response: response.clone(),
-            },
-        )?;
-        inner.state.apply_completion(request_id, response);
-        Ok(())
+        let inner = Arc::clone(&self.inner);
+        let request_id = request_id.to_string();
+        run_blocking(move || {
+            let mut inner = inner.lock();
+            inner.state.check_completion(&request_id, &response)?;
+            Self::append(
+                &mut inner,
+                &JournalEvent::Complete {
+                    request_id: request_id.clone(),
+                    response: response.clone(),
+                },
+            )?;
+            inner.state.apply_completion(&request_id, response);
+            Ok(())
+        })
+        .await
     }
 
     async fn fail(&self, request_id: &str, error: SignError) -> SignResult<()> {
-        let mut inner = self.inner.lock();
-        inner.state.check_failure(request_id)?;
-        Self::append(
-            &mut inner,
-            &JournalEvent::Fail {
-                request_id: request_id.to_string(),
-                error: error.clone(),
-            },
-        )?;
-        inner.state.apply_failure(request_id, error);
-        Ok(())
+        let inner = Arc::clone(&self.inner);
+        let request_id = request_id.to_string();
+        run_blocking(move || {
+            let mut inner = inner.lock();
+            inner.state.check_failure(&request_id)?;
+            Self::append(
+                &mut inner,
+                &JournalEvent::Fail {
+                    request_id: request_id.clone(),
+                    error: error.clone(),
+                },
+            )?;
+            inner.state.apply_failure(&request_id, error);
+            Ok(())
+        })
+        .await
     }
 
     async fn append_audit(&self, event: SigningAuditEvent) -> SignResult<()> {
-        let mut inner = self.inner.lock();
-        Self::append(&mut inner, &JournalEvent::Audit { record: event })
+        let inner = Arc::clone(&self.inner);
+        run_blocking(move || {
+            let mut inner = inner.lock();
+            Self::append(&mut inner, &JournalEvent::Audit { record: event })
+        })
+        .await
     }
 }
 

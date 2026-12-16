@@ -67,12 +67,12 @@ pub fn create_response_tx(
     let oracle_sign_contract = Contract::create_multi_sig_contract(m, oracle_nodes);
     let oracle_contract_hash = host.oracle_contract_hash();
 
-    let valid_until_block = compute_response_vub(
+    let valid_until_block = try_compute_response_vub(
         block_index,
         snapshot.current_index(),
         snapshot.max_valid_until_block_increment(),
         use_current_height,
-    );
+    )?;
 
     let mut tx = Transaction::new();
     tx.set_version(0);
@@ -202,19 +202,32 @@ pub fn create_response_tx(
     Ok(tx)
 }
 
+fn try_compute_response_vub(
+    block_index: u32,
+    height: u32,
+    max_vub: u32,
+    use_current_height: bool,
+) -> Result<u32, OracleServiceError> {
+    let mut valid_until_block = u64::from(block_index) + u64::from(max_vub);
+    let height_u64 = u64::from(height);
+    if max_vub > 0 && use_current_height && valid_until_block <= height_u64 {
+        let step = u64::from(max_vub);
+        let rounds = ((height_u64 - valid_until_block) / step) + 1;
+        valid_until_block = valid_until_block.saturating_add(rounds.saturating_mul(step));
+    }
+    u32::try_from(valid_until_block).map_err(|_| {
+        OracleServiceError::BuildFailed("response valid_until_block overflows u32".to_string())
+    })
+}
+
+#[cfg(test)]
 fn compute_response_vub(
     block_index: u32,
     height: u32,
     max_vub: u32,
     use_current_height: bool,
 ) -> u32 {
-    let mut valid_until_block = block_index.saturating_add(max_vub);
-    if max_vub > 0 {
-        while use_current_height && valid_until_block <= height {
-            valid_until_block = valid_until_block.saturating_add(max_vub);
-        }
-    }
-    valid_until_block
+    try_compute_response_vub(block_index, height, max_vub, use_current_height).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

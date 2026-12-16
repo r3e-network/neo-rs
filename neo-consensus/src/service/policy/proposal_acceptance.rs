@@ -72,17 +72,17 @@ pub fn precheck_prepare_request(
         return Err(PrepareRequestRejection::HeightMismatch);
     }
 
-    let message = PrepareRequestMessage::deserialize_body(
+    let Ok(message) = PrepareRequestMessage::deserialize_body_bounded(
         &payload.data,
         payload.block_index,
         payload.view_number,
         payload.validator_index,
+        check.max_transactions_per_block,
     )
-    .map_err(|_| PrepareRequestRejection::Malformed)?;
-
-    if message.transaction_hashes.len() > check.max_transactions_per_block {
+    .map_err(|_| PrepareRequestRejection::Malformed)?
+    else {
         return Err(PrepareRequestRejection::TooManyTransactions);
-    }
+    };
 
     if let Some(prev_hash) = check.expected_prev_hash
         && message.prev_hash != prev_hash

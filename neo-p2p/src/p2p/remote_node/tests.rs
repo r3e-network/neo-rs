@@ -290,7 +290,7 @@ fn relay_contribution_credits_only_a_block_that_passed() {
 
 #[test]
 fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
-    use super::relay_fault;
+    use super::{PeerFault, relay_fault};
 
     for result in [
         VerifyResult::Succeed,
@@ -317,7 +317,7 @@ fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
     );
     assert_eq!(
         relay_fault(InventoryType::Extensible, VerifyResult::Invalid),
-        None
+        Some(PeerFault::InvalidMessage)
     );
 }
 

@@ -5,7 +5,7 @@ use crate::chain_journal::{
 use crate::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -214,7 +214,7 @@ impl Default for FileAuditLogOptions {
 /// long-running node no longer holds the full history in memory.
 #[derive(Debug)]
 pub struct FileAuditLog {
-    state: Mutex<FileAuditState>,
+    state: Arc<Mutex<FileAuditState>>,
 }
 
 #[derive(Debug)]
@@ -283,7 +283,7 @@ impl FileAuditLog {
             },
         )?;
         Ok(Self {
-            state: Mutex::new(FileAuditState { journal, window }),
+            state: Arc::new(Mutex::new(FileAuditState { journal, window })),
         })
     }
 }
@@ -292,16 +292,21 @@ impl FileAuditLog {
 impl AuditLog for FileAuditLog {
     async fn append(&self, input: AuditInput) -> Result<AuditEvent, AuditError> {
         validate_input(&input)?;
-        let mut state = self.state.lock().map_err(|_| AuditError::Unavailable)?;
-        state.journal.rotate_if_full::<AuditEvent>()?;
-        let mut event = AuditEvent::from_input(
-            input,
-            state.journal.next_sequence(),
-            state.journal.tail_hash().to_owned(),
-        )?;
-        state.journal.append(&mut event)?;
-        state.window.push(event.clone());
-        Ok(event)
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            let mut state = state.lock().map_err(|_| AuditError::Unavailable)?;
+            state.journal.rotate_if_full::<AuditEvent>()?;
+            let mut event = AuditEvent::from_input(
+                input,
+                state.journal.next_sequence(),
+                state.journal.tail_hash().to_owned(),
+            )?;
+            state.journal.append(&mut event)?;
+            state.window.push(event.clone());
+            Ok(event)
+        })
+        .await
+        .map_err(|_| AuditError::Unavailable)?
     }
 
     /// Returns the bounded in-memory window of the journal.
@@ -313,10 +318,15 @@ impl AuditLog for FileAuditLog {
     /// does not start at sequence 0; older events remain on disk and are verified
     /// when the log is opened, but are no longer exposed through this API.
     async fn snapshot(&self) -> Result<Vec<AuditEvent>, AuditError> {
-        self.state
-            .lock()
-            .map(|state| state.window.events.iter().cloned().collect())
-            .map_err(|_| AuditError::Unavailable)
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            state
+                .lock()
+                .map(|state| state.window.events.iter().cloned().collect())
+                .map_err(|_| AuditError::Unavailable)
+        })
+        .await
+        .map_err(|_| AuditError::Unavailable)?
     }
 }
 

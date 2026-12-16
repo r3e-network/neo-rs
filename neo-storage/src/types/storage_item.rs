@@ -102,6 +102,17 @@ impl StorageItem {
         self.value.as_slice()
     }
 
+    /// Returns a zero-copy slice when no lazy cache materialization is needed.
+    #[inline]
+    #[must_use]
+    pub fn borrowed_value(&self) -> Option<&[u8]> {
+        if !self.value.is_empty() || self.cache.is_none() {
+            Some(self.value.as_slice())
+        } else {
+            None
+        }
+    }
+
     /// Returns the value bytes, borrowing when possible and falling back to
     /// cache materialisation when the raw bytes are empty.
     #[must_use]
@@ -120,6 +131,16 @@ impl StorageItem {
             return Arc::try_unwrap(self.value).unwrap_or_else(|arc| (*arc).clone());
         }
         self.cache.as_ref().unwrap().to_bytes()
+    }
+
+    /// Returns a mutable reference to the raw value bytes when this item is
+    /// mutable, uncached, and the underlying buffer is uniquely owned.
+    #[inline]
+    pub(crate) fn try_value_mut_in_place(&mut self) -> Option<&mut Vec<u8>> {
+        if self.is_constant || self.cache.is_some() {
+            return None;
+        }
+        Arc::get_mut(&mut self.value)
     }
 
     /// Sets the stored value and clears the cache.

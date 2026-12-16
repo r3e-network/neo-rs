@@ -18,6 +18,12 @@ use num_bigint::BigInt;
 use serde_json::{Value, json};
 use std::sync::{Mutex, PoisonError};
 
+/// Maximum concurrent chains opened by a browser host.
+const MAX_CHAINS: usize = 64;
+
+/// Maximum decimal digits accepted for an unsigned `BigInt` request field.
+const MAX_BIGINT_DIGITS: usize = 128;
+
 /// Chains opened by the page, by handle.
 static CHAINS: Mutex<Vec<Option<HeaderChain>>> = Mutex::new(Vec::new());
 
@@ -115,6 +121,12 @@ fn chain_open(request: &Value) -> Result<Value, ApiError> {
         .iter()
         .position(Option::is_none)
         .unwrap_or(chains.len());
+    if handle >= MAX_CHAINS {
+        return Err(ApiError::new(
+            "limit_exceeded",
+            "maximum open header chains reached",
+        ));
+    }
     if handle < chains.len() {
         chains[handle] = Some(chain);
     } else {
@@ -461,6 +473,12 @@ fn big_int(request: &Value, name: &str) -> Result<BigInt, ApiError> {
             ));
         }
     };
+    if text.len() > MAX_BIGINT_DIGITS {
+        return Err(ApiError::new(
+            "invalid_request",
+            format!("{name} exceeds maximum decimal length"),
+        ));
+    }
     BigInt::parse_bytes(text.as_bytes(), 10)
         .filter(|value| value.sign() != num_bigint::Sign::Minus)
         .ok_or_else(|| {
