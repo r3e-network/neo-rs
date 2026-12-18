@@ -371,6 +371,13 @@ pub struct RwSetTracker {
     read_versions: RwKeyVersionMap,
     write_versions: RwKeyVersionMap,
     sorted_writes_cache: SortedWriteKeysCache,
+    /// Bitmask of written native contract IDs `-32..=-1` (`bit = (-id - 1)`),
+    /// enabling O(1) contract-level prefix conflict rejection without scanning `write_keys`.
+    written_native_mask: u32,
+    /// Distinct non-native (or `id < -32`) written contract IDs, up to 16 before overflow.
+    written_user_contracts: Vec<i32>,
+    /// Set if any write key is shorter than 4 bytes or exceeds 16 distinct non-native contracts.
+    written_contracts_overflow: bool,
     track_versions: bool,
     generation: u64,
     write_clock: u64,
@@ -393,6 +400,9 @@ impl Default for RwSetTracker {
             read_versions: RwKeyVersionMap::default(),
             write_versions: RwKeyVersionMap::default(),
             sorted_writes_cache: SortedWriteKeysCache::default(),
+            written_native_mask: 0,
+            written_user_contracts: Vec::new(),
+            written_contracts_overflow: false,
             track_versions: true,
             generation: 0,
             write_clock: 0,
@@ -431,6 +441,14 @@ impl RwSetTracker {
             write_clock: generation,
             ..Self::default()
         }
+    }
+
+    /// Returns whether this tracker operates in conflict-only mode (skipping
+    /// per-key version maps, absent-read bookkeeping, and event ordering logs).
+    #[must_use]
+    #[inline]
+    pub fn is_conflict_only(&self) -> bool {
+        !self.track_versions
     }
 
     /// Returns every key read by this transaction, absent reads included.
@@ -520,8 +538,59 @@ impl RwSetTracker {
     /// transaction creating it conflicts with this one.
     pub fn record_absent_read(&mut self, key: impl Into<RwKey>) {
         let key = key.into();
-        self.absent_reads.insert(key.clone());
+        if self.track_versions {
+            self.absent_reads.insert(key.clone());
+        }
         self.record_read(key);
+    }
+
+    #[inline]
+    fn mark_written_contract(&mut self, key: &RwKey) {
+        let bytes = key.as_bytes();
+        if bytes.len() < 4 {
+            self.written_contracts_overflow = true;
+            return;
+        }
+        let contract_id = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if (-32..=-1).contains(&contract_id) {
+            self.written_native_mask |= 1u32 << ((-contract_id - 1) as u32);
+        } else if !self.written_contracts_overflow
+            && !self.written_user_contracts.contains(&contract_id)
+        {
+            if self.written_user_contracts.len() < 16 {
+                self.written_user_contracts.push(contract_id);
+            } else {
+                self.written_contracts_overflow = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_written_contracts_from(&mut self, other: &Self) {
+        self.written_native_mask |= other.written_native_mask;
+        if other.written_contracts_overflow {
+            self.written_contracts_overflow = true;
+        } else if !self.written_contracts_overflow {
+            for &contract_id in &other.written_user_contracts {
+                if !self.written_user_contracts.contains(&contract_id) {
+                    if self.written_user_contracts.len() < 16 {
+                        self.written_user_contracts.push(contract_id);
+                    } else {
+                        self.written_contracts_overflow = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn may_have_written_contract(&self, contract_id: i32) -> bool {
+        if (-32..=-1).contains(&contract_id) {
+            (self.written_native_mask & (1u32 << ((-contract_id - 1) as u32))) != 0
+        } else {
+            self.written_contracts_overflow || self.written_user_contracts.contains(&contract_id)
+        }
     }
 
     /// Records a key written (created, updated or deleted) by this transaction.
@@ -529,6 +598,7 @@ impl RwSetTracker {
         let key = key.into();
         self.access_count = self.access_count.saturating_add(1);
         self.write_clock = self.write_clock.saturating_add(1);
+        self.mark_written_contract(&key);
         if self.track_versions {
             self.write_versions.insert(key.clone(), self.write_clock);
         }
@@ -621,6 +691,15 @@ impl RwSetTracker {
     /// Returns whether any key belonging to `contract_id` was written by this transaction.
     #[must_use]
     pub fn wrote_contract(&self, contract_id: i32) -> bool {
+        if self.write_keys.is_empty() {
+            return false;
+        }
+        if (-32..=-1).contains(&contract_id) {
+            return (self.written_native_mask & (1u32 << ((-contract_id - 1) as u32))) != 0;
+        }
+        if !self.written_contracts_overflow {
+            return self.written_user_contracts.contains(&contract_id);
+        }
         let prefix = contract_id.to_le_bytes();
         self.write_keys
             .iter()
@@ -643,6 +722,21 @@ impl RwSetTracker {
 
     fn writes_match_prefixes(&self, prefixes: &RwKeySet) -> bool {
         if self.write_keys.is_empty() || prefixes.is_empty() {
+            return false;
+        }
+        // Fast O(|prefixes|) rejection: standard storage prefixes start with the
+        // 4-byte little-endian contract ID. If none of the scanned prefixes'
+        // contract IDs were written by `self`, no write key can match.
+        let any_candidate = prefixes.iter().any(|prefix| {
+            let bytes = prefix.as_bytes();
+            if bytes.len() < 4 {
+                true
+            } else {
+                let contract_id = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                self.may_have_written_contract(contract_id)
+            }
+        });
+        if !any_candidate {
             return false;
         }
         if self.write_keys.len().saturating_mul(prefixes.len()) <= 256 {
@@ -779,6 +873,7 @@ impl RwSetTracker {
                 self.write_keys.insert(key.clone());
             }
         }
+        self.merge_written_contracts_from(other);
         self.write_clock = self.write_clock.max(other.write_clock);
         self.generation = self.generation.max(other.generation);
         self.sorted_writes_cache.invalidate();
@@ -792,6 +887,7 @@ impl RwSetTracker {
             self.generation = self.generation.max(other.generation);
             return;
         }
+        self.merge_written_contracts_from(&other);
         self.write_keys.reserve(other.write_keys.len());
         if self.track_versions {
             self.write_versions.reserve(other.write_keys.len());
@@ -826,6 +922,9 @@ impl RwSetTracker {
         self.read_versions.clear();
         self.write_versions.clear();
         self.sorted_writes_cache.invalidate();
+        self.written_native_mask = 0;
+        self.written_user_contracts.clear();
+        self.written_contracts_overflow = false;
         self.access_count = 0;
         self.write_clock = self.generation;
         self.notify_events.clear();

@@ -446,6 +446,10 @@ pub struct ApplicationEngine {
     unknown_hardfork_fault: Option<String>,
     native_arg_null_mask: Option<contract::NativeArgNullMask>,
     native_any_args: Option<contract::NativeAnyArgs>,
+    /// Bitmask of `ContractParameterType::Any` argument positions whose value is
+    /// `StackItem::Null`, avoiding heap-allocating `Vec<Option<StackItem>>` on the
+    /// common `PUSHNULL` data parameter of NEP-17 transfers.
+    native_any_null_mask: u32,
     native_stack_item_override: Option<contract::NativeStackItemOverride>,
     states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     event_observer: Option<Arc<dyn EngineEventObserver>>,

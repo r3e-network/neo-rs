@@ -89,25 +89,30 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         None
     };
     let mut stack = if running_initializer {
-        Vec::new()
+        Vec::with_capacity(32)
     } else {
-        core::mem::take(&mut method_initial_stack)
+        let mut s = core::mem::take(&mut method_initial_stack);
+        if s.capacity() < 32 {
+            s.reserve(32 - s.len());
+        }
+        s
     };
     let mut ip = initializer_ip.unwrap_or(initial_ip);
-    let mut locals: Vec<StackValue> = Vec::with_capacity(16);
-    let mut args: Vec<StackValue> = Vec::with_capacity(16);
-    let mut static_fields: Vec<StackValue> = Vec::with_capacity(16);
+    let mut locals: Vec<StackValue> = Vec::new();
+    let mut args: Vec<StackValue> = Vec::new();
+    let mut static_fields: Vec<StackValue> = Vec::new();
     let mut slots_initialized = false;
     let mut static_fields_initialized = false;
     let mut try_frames = TryStack::new();
     let mut call_stack = CallStack::new();
-    let mut consumed_mutations: Vec<StackValue> = Vec::with_capacity(16);
+    let mut consumed_mutations: Vec<StackValue> = Vec::new();
     let mut pending_error: Option<PendingException> = None;
     let mut unwinding = false;
     let mut previous_opcode_was_callt = false;
     // Instructions that may still run before the items have to be recounted.
     let mut item_budget = 0usize;
     let semantics = host.semantics();
+    let observes_instructions = host.observes_instructions();
 
     macro_rules! apply_dispatch {
         ($dispatch:expr) => {
@@ -342,9 +347,43 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         }
 
         let opcode = script[ip];
-        if let Err(err) = host.on_instruction(opcode) {
-            record_interpreter_ip(ip);
-            return Err(err);
+        if observes_instructions {
+            if let Err(err) = host.on_instruction(opcode) {
+                record_interpreter_ip(ip);
+                return Err(err);
+            }
+            if opcode == NOP {
+                previous_opcode_was_callt = false;
+                ip += 1;
+                continue;
+            }
+        } else {
+            if opcode == NOP {
+                previous_opcode_was_callt = false;
+                ip += 1;
+                while ip < script.len() && script[ip] == NOP {
+                    ip += 1;
+                }
+                continue;
+            }
+            // Fused scalar idiom: `PUSH0..16 + PUSH0..16 + ADD + DROP` (0 net stack delta,
+            // peak delta +2 <= item_budget, sum <= 32 never overflows i64).
+            if (PUSH0..=PUSH16).contains(&opcode) && item_budget >= 2 {
+                let mut advanced = false;
+                while ip + 3 < script.len()
+                    && (PUSH0..=PUSH16).contains(&script[ip])
+                    && (PUSH0..=PUSH16).contains(&script[ip + 1])
+                    && script[ip + 2] == ADD
+                    && script[ip + 3] == DROP
+                {
+                    ip += 4;
+                    advanced = true;
+                }
+                if advanced {
+                    previous_opcode_was_callt = false;
+                    continue;
+                }
+            }
         }
         item_budget = if may_add_several_items(opcode) {
             0

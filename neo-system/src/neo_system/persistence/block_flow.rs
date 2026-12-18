@@ -132,7 +132,8 @@ impl NeoSystem {
         }
 
         self.ensure_persistence_live()?;
-        self.invalidate_fast_block_caches();
+        self.empty_fast_cache.lock().take();
+        let cached_simple_tx = self.simple_tx_fast_cache.lock().take();
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         let mut all_empty_fast_candidate = true;
         for block in &mut blocks {
@@ -188,7 +189,14 @@ impl NeoSystem {
                 Vec::new()
             };
         let mut fast_state: Option<EmptyBatchFastState> = None;
-        let mut simple_fast_state: Option<SimpleTxFastState> = None;
+        let mut simple_fast_state: Option<SimpleTxFastState> = if allow_simple_tx_fast_path {
+            cached_simple_tx
+                .filter(|cache| blocks.first().is_some_and(|first| cache.matches(first)))
+                .map(SingleSimpleTxFastCache::into_state)
+        } else {
+            None
+        };
+        let mut last_simple_fast_block: Option<(u32, UInt256)> = None;
         let mut raw_ledger_for_empty_batch = false;
         let mut staged: Vec<usize> = Vec::with_capacity(batch_participants.len());
         let mut state_advanced = false;
@@ -277,7 +285,7 @@ impl NeoSystem {
                 } else if allow_simple_tx_fast_path
                     && !block.transactions.is_empty()
                     && block.index() > 0
-                    && !(parallel_enabled && block.transactions.len() > 1)
+                    && block.header.witnesses.len() == 1
                     && let Some(batch) = store.block_batch()
                 {
                     if let Some(mut st) = fast_state.take() {
@@ -294,6 +302,8 @@ impl NeoSystem {
                     }
                     if let Some(state) = simple_fast_state.as_mut() {
                         let block_hash = block.hash();
+                        let tx_count = block.transactions.len();
+                        let parallel_started = parallel_enabled.then(std::time::Instant::now);
                         if batch_participants.is_empty() {
                             let cumulative = batch.cumulative_snapshot();
                             if state.apply_block_deferred(
@@ -304,11 +314,19 @@ impl NeoSystem {
                                 self.execution_stats.as_ref(),
                             )? {
                                 batch.record_direct_committed_block();
-                                if parallel_enabled {
-                                    self.execution_stats.record_serial_fallback();
+                                if let Some(started) = parallel_started {
+                                    self.record_fast_parallel_stats(
+                                        tx_count,
+                                        state.last_block_parallel_conflicts(),
+                                        started.elapsed(),
+                                    );
                                 }
                                 deferred_runtime_blocks
                                     .push((block_hash, block.into_payload_block()));
+                                last_simple_fast_block = Some((
+                                    deferred_runtime_blocks.last().expect("pushed").1.index(),
+                                    block_hash,
+                                ));
                                 continue;
                             }
                         } else {
@@ -325,6 +343,8 @@ impl NeoSystem {
                                 )?
                                 .is_some()
                             {
+                                let block_idx = block.index();
+                                let conflicts = state.last_block_parallel_conflicts();
                                 self.commit_fast_batch_logical_block(
                                     &context,
                                     batch.as_ref(),
@@ -335,9 +355,17 @@ impl NeoSystem {
                                     &mut staged,
                                     fast_sync,
                                     defer_runtime_cache,
-                                    parallel_enabled,
+                                    false,
                                     &mut deferred_runtime_blocks,
                                 )?;
+                                if let Some(started) = parallel_started {
+                                    self.record_fast_parallel_stats(
+                                        tx_count,
+                                        conflicts,
+                                        started.elapsed(),
+                                    );
+                                }
+                                last_simple_fast_block = Some((block_idx, block_hash));
                                 state_advanced = true;
                                 continue;
                             }
@@ -345,6 +373,7 @@ impl NeoSystem {
                     }
                 }
 
+                last_simple_fast_block = None;
                 if let Some(mut state) = fast_state.take()
                     && let Some(batch) = store.block_batch()
                 {
@@ -381,6 +410,7 @@ impl NeoSystem {
                     state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
                 }
             }
+            let mut retained_simple_state = None;
             if let Some(mut state) = simple_fast_state.take()
                 && let Some(batch) = store.block_batch()
             {
@@ -388,8 +418,18 @@ impl NeoSystem {
                     &batch.cumulative_snapshot(),
                     !participants_require_ledger,
                 )?;
+                if let Some((last_height, last_hash)) = last_simple_fast_block {
+                    retained_simple_state = Some(SingleSimpleTxFastCache::from_state(
+                        state,
+                        last_height,
+                        last_hash,
+                    ));
+                }
             }
             store.finish_block_batch()?;
+            if let Some(retained) = retained_simple_state {
+                *self.simple_tx_fast_cache.lock() = Some(retained);
+            }
             if !deferred_runtime_blocks.is_empty() {
                 context.record_blocks_batch(deferred_runtime_blocks);
             }
@@ -513,7 +553,7 @@ impl NeoSystem {
             && execution_mode == ExecutionMode::Auto
             && !block.transactions.is_empty()
             && block.index() > 0
-            && !(self.is_parallel_execution_enabled() && block.transactions.len() > 1)
+            && block.header.witnesses.len() == 1
         {
             match self.try_persist_single_simple_tx_fast(
                 block,
@@ -775,12 +815,37 @@ impl NeoSystem {
         Ok(Ok(receipts))
     }
 
+    fn record_fast_parallel_stats(
+        &self,
+        tx_count: usize,
+        conflicts: u64,
+        elapsed: std::time::Duration,
+    ) {
+        let elapsed = elapsed.max(std::time::Duration::from_nanos(1));
+        if tx_count > 1 {
+            self.execution_stats.record_speculative_block();
+            self.execution_stats
+                .record_speculative_transactions(u64::try_from(tx_count).unwrap_or(u64::MAX));
+            for _ in 0..conflicts {
+                self.execution_stats.record_speculative_conflict();
+                self.execution_stats.record_speculative_reexecution();
+            }
+            self.execution_stats.record_parallel_elapsed(elapsed);
+        } else {
+            self.execution_stats.record_serial_fallback();
+            self.execution_stats.record_serial_elapsed(elapsed);
+        }
+    }
+
     fn try_persist_single_simple_tx_fast(
         &self,
         block: Block,
         update_runtime_cache: bool,
         capture_receipts: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
+        let parallel_enabled = self.is_parallel_execution_enabled();
+        let parallel_started = parallel_enabled.then(std::time::Instant::now);
+        let tx_count = block.transactions.len();
         let context = self.context();
         if context
             .event_stream()
@@ -843,6 +908,7 @@ impl NeoSystem {
             };
             (fast_cache, receipts)
         };
+        let conflicts = fast_cache.last_block_parallel_conflicts();
         self.commit_single_fast_store_transaction(
             &context,
             transaction,
@@ -852,8 +918,8 @@ impl NeoSystem {
             fast_sync,
             update_runtime_cache,
         )?;
-        if self.is_parallel_execution_enabled() {
-            self.execution_stats.record_serial_fallback();
+        if let Some(started) = parallel_started {
+            self.record_fast_parallel_stats(tx_count, conflicts, started.elapsed());
         }
         self.empty_fast_cache.lock().take();
         *self.simple_tx_fast_cache.lock() = Some(fast_cache);
@@ -897,7 +963,7 @@ impl NeoSystem {
             || Arc::new(ExecutionRecorder::with_event_stream(context.event_stream())),
             Arc::clone,
         );
-        let shared_payload_block = Arc::new(Mutex::new(None));
+        let shared_payload_block = Arc::new(RwLock::new(None));
         let owned_pool = (native_engine_pool.is_none() && block.transactions.len() >= 2)
             .then(|| Arc::new(Mutex::new(Vec::with_capacity(4))));
         let engines = SystemEngineFactory {

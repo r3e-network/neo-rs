@@ -243,7 +243,10 @@ impl ApplicationEngine {
                 (&recipient, cached_recipient_blocked),
             ] {
                 let blocked = match cached {
-                    Some(b) => Ok(b),
+                    Some(b) => {
+                        self.record_rw_blocked_account_read(participant, b);
+                        Ok(b)
+                    }
                     None => self.is_account_blocked_cached(participant),
                 };
                 if !matches!(blocked, Ok(false)) {
@@ -255,7 +258,10 @@ impl ApplicationEngine {
         // The first direct-dispatch version deliberately declines these calls.
         if faun_enabled {
             let fee_decision = match cached_whitelist {
-                Some(decision) => Ok(decision),
+                Some(decision) => {
+                    self.record_rw_whitelist_read(&contract_hash);
+                    Ok(decision)
+                }
                 None => self.whitelisted_native_fee(contract_hash, "transfer", 4),
             };
             if !matches!(fee_decision, Ok(None)) {
@@ -286,7 +292,10 @@ impl ApplicationEngine {
         };
         let zero_vm_contract_unblocked = if zero_vm_ready {
             match cached_contract_unblocked {
-                Some(blocked) => !blocked,
+                Some(blocked) => {
+                    self.record_rw_blocked_account_read(&contract_hash, blocked);
+                    !blocked
+                }
                 None => matches!(self.is_account_blocked_cached(&contract_hash), Ok(false)),
             }
         } else {
@@ -333,15 +342,17 @@ impl ApplicationEngine {
         }
         const CONTRACT_MANAGEMENT_ID: i32 = -1;
         let can_cache_presence = !self.native_fee_cache_dirty
-            && !self
-                .rw_set_tracking
-                .load(std::sync::atomic::Ordering::Relaxed)
             && self.snapshot_cache.has_backing_store()
             && !self
                 .snapshot_cache
                 .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
-        let can_cache_policy =
-            fees_events_native::native_fee_cache_enabled() && !self.native_fee_cache_dirty;
+        let can_cache_policy = fees_events_native::native_fee_cache_enabled()
+            && !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(self.policy_contract_id);
+        let can_cache_whitelist = can_cache_policy && can_cache_presence;
 
         let (
             sender_cached,
@@ -363,7 +374,7 @@ impl ApplicationEngine {
                 } else {
                     None
                 },
-                if can_cache_policy && check_whitelist {
+                if can_cache_whitelist && check_whitelist {
                     cache.whitelisted_fee(*contract_hash, "transfer", 4)
                 } else {
                     None
@@ -412,6 +423,12 @@ impl ApplicationEngine {
         recipient_cached: Option<bool>,
         can_cache: bool,
     ) -> CoreResult<bool> {
+        if let Some(exists) = sender_cached {
+            self.record_rw_contract_presence_read(sender, exists);
+        }
+        if let Some(exists) = recipient_cached {
+            self.record_rw_contract_presence_read(recipient, exists);
+        }
         if sender_cached == Some(true) || recipient_cached == Some(true) {
             return Ok(false);
         }

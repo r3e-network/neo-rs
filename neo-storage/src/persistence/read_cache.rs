@@ -278,6 +278,10 @@ where
     /// It is the freshness clock that lets speculative batch inserts recognise
     /// entries written after the read that produced their payload.
     generation: AtomicU64,
+    /// Bitmask of key namespaces that have ever been inserted since the last `clear()`,
+    /// letting `remove_batch_raw` skip never-cached MPT/Ledger namespaces in O(1) without
+    /// acquiring the LRU write lock or hashing keys.
+    cached_namespace_mask: AtomicU64,
 }
 
 impl<K, V> std::fmt::Debug for ReadCache<K, V>
@@ -312,6 +316,7 @@ where
             stats: Arc::new(ReadCacheStats::new()),
             bloom_filter: OnceLock::new(),
             generation: AtomicU64::new(0),
+            cached_namespace_mask: AtomicU64::new(0),
         }
     }
 
@@ -466,8 +471,10 @@ where
             return;
         }
 
-        // Update bloom filter BEFORE committing `current_entries` release
-        // so concurrent `remove` sees the bloom bit whenever it sees non-zero entries.
+        // Update bloom filter & namespace mask BEFORE committing `current_entries` release
+        // so concurrent `remove` / `remove_batch_raw` always observes inserted keys.
+        self.cached_namespace_mask
+            .fetch_or(key.namespace_mask_bit(), Ordering::Release);
         if let Some(hash) = bloom_hash
             && let Some(bloom) = self.get_or_init_bloom()
         {
@@ -574,6 +581,8 @@ where
                 continue;
             }
 
+            self.cached_namespace_mask
+                .fetch_or(key.namespace_mask_bit(), Ordering::Release);
             if let Some(bloom) = bloom {
                 bloom.insert_hash(key.hash_for_bloom());
             }
@@ -650,6 +659,7 @@ where
 
         self.stats.current_entries.store(0, Ordering::Relaxed);
         self.stats.current_bytes.store(0, Ordering::Relaxed);
+        self.cached_namespace_mask.store(0, Ordering::Release);
 
         debug!(target: "neo", "cache cleared");
     }
@@ -802,6 +812,54 @@ where
                 self.stats
                     .record_cache_write(None, new_size_bytes, self.config.enable_stats);
                 true
+            }
+        }
+    }
+}
+
+impl<V> ReadCache<StorageKey, V>
+where
+    V: Clone,
+{
+    /// Removes all matching raw serialized `StorageKey` byte slices from the cache
+    /// under a single write lock, rejecting bloom-negative keys before allocating
+    /// any `StorageKey`.
+    pub fn remove_batch_raw<'a, I>(&self, raw_keys: I)
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        if self.stats.current_entries.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let ns_mask = self.cached_namespace_mask.load(Ordering::Acquire);
+        if ns_mask == 0 {
+            return;
+        }
+        let bloom = if self.config.enable_bloom_filter {
+            match self.bloom_filter.get() {
+                Some(bloom) => Some(bloom),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let mut data_guard = None;
+        for raw_key in raw_keys {
+            if (ns_mask & bloom_filter::raw_storage_key_namespace_bit(raw_key)) == 0 {
+                continue;
+            }
+            if let Some(bloom) = bloom
+                && !bloom.might_contain_hash(xxhash_rust::xxh3::xxh3_64(raw_key))
+            {
+                continue;
+            }
+            let data = data_guard.get_or_insert_with(|| self.data.write());
+            if data.is_empty() {
+                return;
+            }
+            let key = StorageKey::from_bytes(raw_key);
+            if let Some(entry) = data.pop(&key) {
+                self.stats.record_cache_removal(entry.size_bytes);
             }
         }
     }

@@ -135,13 +135,18 @@ mod tests {
         assert!(!manager.is_enabled(Hardfork::HfAspidochelone, 1729999));
         assert!(manager.is_enabled(Hardfork::HfBasilisk, 4120000));
         assert!(!manager.is_enabled(Hardfork::HfBasilisk, 4119999));
+        assert!(manager.is_enabled(Hardfork::HfCockatrice, 5450000));
+        assert!(!manager.is_enabled(Hardfork::HfCockatrice, 5449999));
+        assert!(manager.is_enabled(Hardfork::HfDomovoi, 5570000));
+        assert!(!manager.is_enabled(Hardfork::HfDomovoi, 5569999));
         assert!(manager.is_enabled(Hardfork::HfEchidna, 7300000));
         assert!(!manager.is_enabled(Hardfork::HfEchidna, 7299999));
         assert!(manager.is_enabled(Hardfork::HfFaun, 8800000));
         assert!(!manager.is_enabled(Hardfork::HfFaun, 8799999));
         assert!(manager.is_enabled(Hardfork::HfGorgon, 12020000));
         assert!(!manager.is_enabled(Hardfork::HfGorgon, 12019999));
-        assert!(!manager.is_enabled(Hardfork::HfHuyao, u32::MAX));
+        assert!(manager.is_enabled(Hardfork::HfHuyao, 15990000));
+        assert!(!manager.is_enabled(Hardfork::HfHuyao, 15989999));
     }
 
     #[test]

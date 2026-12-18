@@ -196,35 +196,20 @@ impl InteropHost for ApplicationEngine {
         // ExecutionContextState, and clearing `is_dynamic_call` here would make
         // the later cross-contract unload lose the null sentinel it needs to
         // push for void dynamic calls.
-        let (
-            snapshot_cache,
-            owns_snapshot_overlay,
-            notification_count,
-            is_dynamic_call,
-            unloaded_script_hash,
-        ) = {
-            let state = state_arc.lock();
+        let (snapshot_cache, owns_snapshot_overlay, notification_count, is_dynamic_call) = {
+            let mut state = state_arc.lock();
             let snapshot = state.snapshot_cache.clone();
             let owns_overlay = state.owns_snapshot_overlay;
             let notif_count = state.notification_count;
             let dynamic_call = state.is_dynamic_call;
-            let script_hash = state.script_hash;
-            (
-                snapshot,
-                owns_overlay,
-                notif_count,
-                dynamic_call,
-                script_hash,
-            )
-        };
-        let _ = unloaded_script_hash;
-        // Phase 2: Commit snapshot and propagate state to caller.
-        if is_cross_contract_unload {
-            {
-                let mut state = state_arc.lock();
+            if is_cross_contract_unload {
                 state.notification_count = 0;
                 state.is_dynamic_call = false;
             }
+            (snapshot, owns_overlay, notif_count, dynamic_call)
+        };
+        // Phase 2: Commit snapshot and propagate state to caller.
+        if is_cross_contract_unload {
             if engine.uncaught_exception().is_none() {
                 if owns_snapshot_overlay && let Some(snapshot) = snapshot_cache {
                     // Commit errors must not be swallowed: continuing as if

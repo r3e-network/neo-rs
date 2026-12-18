@@ -24,6 +24,13 @@ pub trait StoreSnapshot:
         keys.iter().map(|key| self.try_get_bytes(key)).collect()
     }
 
+    /// Returns `true` when batched pre-execution `multi_get` warming reduces I/O
+    /// or lock latency (true for disk-backed engines like RocksDB; false for
+    /// in-memory maps where prewarming into an overlay dictionary is pure overhead).
+    fn benefits_from_prewarm(&self) -> bool {
+        false
+    }
+
     /// Get the underlying store
     fn store(&self) -> Arc<dyn Store>;
 

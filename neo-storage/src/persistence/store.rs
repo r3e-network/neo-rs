@@ -256,6 +256,29 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
         }
     }
 
+    /// Commits tracked `(key, value)` entries together with a flat borrowed
+    /// [`RawWriteArena`](super::data_cache::RawWriteArena), owned raw puts, and
+    /// singleton raw puts without cloning intermediate `Vec<u8>` pairs.
+    fn commit_tracked_and_raw_arena(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &super::data_cache::RawWriteArena,
+        owned_puts: &[(Vec<u8>, Vec<u8>)],
+        singletons: &[(Vec<u8>, Vec<u8>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        if raw_puts.is_empty() && singletons.is_empty() {
+            return self.commit_tracked_and_raw_entries(entries, owned_puts, profiler);
+        }
+        if raw_puts.is_empty() && owned_puts.is_empty() {
+            return self.commit_tracked_and_raw_entries(entries, singletons, profiler);
+        }
+        let mut owned = raw_puts.to_owned_pairs();
+        owned.extend_from_slice(owned_puts);
+        owned.extend_from_slice(singletons);
+        self.commit_tracked_and_raw_entries(entries, &owned, profiler)
+    }
+
     /// Owned variant of [`Self::commit_tracked_and_raw_entries`] used when the
     /// caller exclusively owns the staged raw puts and can hand them over.
     fn commit_tracked_and_owned_raw_entries(

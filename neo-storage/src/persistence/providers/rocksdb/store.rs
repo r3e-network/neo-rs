@@ -360,13 +360,14 @@ impl RocksDbStore {
 
     /// Commits borrowed tracked entries and unsorted raw puts directly into
     /// RocksDB via a single atomic `WriteBatch`, bypassing `RocksDbSnapshot`.
-    fn commit_tracked_and_raw_entries_impl(
+    fn commit_tracked_and_raw_slices_impl<'a>(
         &self,
         entries: &mut [(&StorageKey, Option<&[u8]>)],
-        raw_puts: &[(Vec<u8>, Vec<u8>)],
+        raw_puts: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+        raw_non_empty: bool,
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        if entries.is_empty() && raw_puts.is_empty() {
+        if entries.is_empty() && !raw_non_empty {
             return Ok(());
         }
 
@@ -395,7 +396,7 @@ impl RocksDbStore {
                     None => batch.delete(raw),
                 });
             }
-            for (key, value) in raw_puts {
+            for (key, value) in raw_puts.clone() {
                 batch.put(key, value);
             }
             batch
@@ -425,17 +426,27 @@ impl RocksDbStore {
                 if !entries.is_empty() {
                     cache.remove_batch(entries.iter().map(|(key, _)| *key));
                 }
-                if !raw_puts.is_empty() {
-                    let raw_keys: Vec<StorageKey> = raw_puts
-                        .iter()
-                        .map(|(raw_key, _)| StorageKey::from_bytes(raw_key))
-                        .collect();
-                    cache.remove_batch(raw_keys.iter());
+                if raw_non_empty {
+                    cache.remove_batch_raw(raw_puts.map(|(raw_key, _)| raw_key));
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn commit_tracked_and_raw_entries_impl(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &[(Vec<u8>, Vec<u8>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> StorageResult<()> {
+        self.commit_tracked_and_raw_slices_impl(
+            entries,
+            raw_puts.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+            !raw_puts.is_empty(),
+            profiler,
+        )
     }
 
     /// Executes the existing WAL-backed synchronous direct write.
@@ -544,6 +555,27 @@ impl Store for RocksDbStore {
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
         Some(self.commit_tracked_and_raw_entries_impl(entries, raw_puts, profiler))
+    }
+
+    fn commit_tracked_and_raw_arena(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &crate::persistence::data_cache::RawWriteArena,
+        owned_puts: &[(Vec<u8>, Vec<u8>)],
+        singletons: &[(Vec<u8>, Vec<u8>)],
+        profiler: Option<&dyn StoreCommitProfiler>,
+    ) -> Option<StorageResult<()>> {
+        Some(
+            self.commit_tracked_and_raw_slices_impl(
+                entries,
+                raw_puts
+                    .iter()
+                    .chain(owned_puts.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
+                    .chain(singletons.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))),
+                !raw_puts.is_empty() || !owned_puts.is_empty() || !singletons.is_empty(),
+                profiler,
+            ),
+        )
     }
 
     fn cache_stats(&self) -> Option<StoreCacheStats> {

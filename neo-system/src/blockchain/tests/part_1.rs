@@ -575,3 +575,63 @@ async fn relay_rejects_unserializable_transaction_hash_before_pool_checks() {
             .contains_key(&UInt256::zero())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn complete_persist_removes_block_header_before_mempool_reverification() {
+    use neo_ledger::PersistCompleted;
+
+    let settings = ProtocolSettings::default();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let context = system.context();
+    let keypair = KeyPair::generate().expect("keypair");
+    let mut store_cache = StoreCache::new_from_store(system.store(), false);
+    seed_gas_balance(&mut store_cache, keypair.get_script_hash(), 50_0000_0000);
+
+    let tx = build_signed_transaction_with_attrs(&settings, &keypair, 100, Vec::new());
+    let tx_hash = tx.hash();
+    let mut blockchain = Blockchain::new(system.ledger_context());
+    blockchain.system_context = Some(Arc::clone(&context));
+
+    assert_eq!(blockchain.on_new_transaction(&tx), VerifyResult::Succeed);
+    assert_eq!(context.memory_pool_handle().lock().verified_count(), 1);
+    assert_eq!(context.memory_pool_handle().lock().unverified_count(), 0);
+
+    // Pre-populate header_cache with block 1's own header (as happens when headers
+    // arrive before the tip block). Persisting block 1 must clear height 1 from
+    // header_cache BEFORE checking for a header backlog so surviving mempool txs
+    // are immediately reverified rather than stranded in `unverified`.
+    let mut block = neo_protocol::execution::Block::default();
+    block.header.index = 1;
+    block.header.previous_hash = UInt256::zero();
+    block.header.merkle_root = UInt256::zero();
+    block.header.next_consensus = UInt160::zero();
+    block.header.timestamp = 1;
+    block.header.witnesses = vec![Witness::new()];
+    let payload_block = block.to_payload_block();
+    context.header_cache().add(payload_block.header);
+    assert_eq!(context.header_cache().count(), 1);
+
+    system
+        .persist_block(block.clone())
+        .expect("persist block 1");
+    blockchain
+        .handle_persist_completed(PersistCompleted {
+            block: Arc::new(block),
+        })
+        .await;
+
+    assert_eq!(context.header_cache().count(), 0);
+    let pool = context.memory_pool_handle();
+    let guard = pool.lock();
+    assert!(guard.contains_key(&tx_hash));
+    assert_eq!(
+        guard.verified_count(),
+        1,
+        "surviving mempool tx must remain verified after synced tip persist"
+    );
+    assert_eq!(
+        guard.unverified_count(),
+        0,
+        "surviving mempool tx must not be stranded in unverified"
+    );
+}

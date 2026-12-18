@@ -10,7 +10,58 @@ where
     pub fn get(&mut self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         let mut path_buf = [0u8; MAX_KEY_LENGTH];
         let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
+        if let Some(found) = Self::try_get_readonly(&self.root, path)? {
+            return Ok(found);
+        }
         Self::try_get_node(&mut self.cache, self.full_state, &mut self.root, path)
+    }
+
+    /// Zero-mutation traversal over already-resolved nodes using `&Node` borrows
+    /// (avoiding `Arc::make_mut` atomic checks on every branch/extension level)
+    /// while keeping contiguous slice `starts_with` SIMD comparison.
+    /// Returns `Ok(None)` only when an unresolved `HashNode` is reached.
+    fn try_get_readonly(mut node: &Node, mut path: &[u8]) -> MptResult<Option<Option<Vec<u8>>>> {
+        const MAX_TRAVERSAL_STEPS: usize = MAX_KEY_LENGTH * 2 + 4;
+        let mut steps = 0usize;
+
+        loop {
+            steps += 1;
+            if steps > MAX_TRAVERSAL_STEPS {
+                return Err(MptError::invalid("MPT lookup step limit exceeded"));
+            }
+
+            match node.node_type {
+                NodeType::LeafNode => {
+                    return Ok(Some(path.is_empty().then(|| node.value().to_vec())));
+                }
+                NodeType::Empty => return Ok(Some(None)),
+                NodeType::HashNode => return Ok(None),
+                NodeType::BranchNode => {
+                    let index = if path.is_empty() {
+                        BRANCH_VALUE_INDEX
+                    } else {
+                        let idx = path[0] as usize;
+                        path = &path[1..];
+                        idx
+                    };
+                    let Some(child) = node.child(index) else {
+                        return Ok(Some(None));
+                    };
+                    node = child;
+                }
+                NodeType::ExtensionNode => {
+                    let ext_key = node.key();
+                    if path.starts_with(ext_key) {
+                        path = &path[ext_key.len()..];
+                        node = node
+                            .next()
+                            .ok_or_else(|| MptError::invalid("extension node missing child"))?;
+                    } else {
+                        return Ok(Some(None));
+                    }
+                }
+            }
+        }
     }
 
     /// Retrieves the value associated with the key, returning an error if it does not exist.

@@ -63,6 +63,13 @@ pub trait SyscallProvider {
         left == right
     }
 
+    /// Whether `on_instruction` performs observable work (e.g. gas metering or tracing).
+    /// Hosts that leave `on_instruction` as a no-op may return `false` to unlock
+    /// contiguous `NOP` skipping and scalar idiom fusion.
+    fn observes_instructions(&self) -> bool {
+        true
+    }
+
     /// Observe an instruction before execution.
     fn on_instruction(&mut self, _opcode: u8) -> Result<(), String> {
         Ok(())

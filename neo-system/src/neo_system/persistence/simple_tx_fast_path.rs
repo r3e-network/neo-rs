@@ -1,6 +1,7 @@
 use super::ExecutionStats;
 use neo_native_contracts::{
     ContractManagement, GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
+    TemporaryStorage,
 };
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable, WitnessScope};
 use neo_protocol::execution::{ApplicationExecuted, Block};
@@ -42,21 +43,44 @@ enum ParsedTxAction {
 }
 
 #[inline]
-fn hardfork_activation_height_at(settings: &ProtocolSettings, hardfork: Hardfork) -> Option<u32> {
-    settings.hardforks.get(&hardfork).copied()
+fn hardfork_activation_height_at_policy(
+    settings: &ProtocolSettings,
+    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
+    hardfork: Hardfork,
+    index: u32,
+) -> Option<u32> {
+    let from_policy = !hardfork.is_config_managed()
+        || (index > 0 && settings.is_hardfork_enabled(Hardfork::LAST_CONFIG_MANAGED, index - 1));
+    if !from_policy {
+        return settings.hardforks.get(&hardfork).copied();
+    }
+    policy_hardfork_heights[usize::from(hardfork.index())]
 }
 
 #[inline]
-fn has_hardfork_activation_at(settings: &ProtocolSettings, block_height: u32) -> bool {
-    settings
-        .hardforks
-        .values()
-        .any(|&height| height == block_height)
+fn has_hardfork_activation_at_policy(
+    settings: &ProtocolSettings,
+    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
+    block_height: u32,
+) -> bool {
+    if block_height == 0 {
+        return true;
+    }
+    Hardfork::ALL.into_iter().any(|hf| {
+        hardfork_activation_height_at_policy(settings, policy_hardfork_heights, hf, block_height)
+            == Some(block_height)
+    })
 }
 
 #[inline]
-fn is_hardfork_enabled_at(settings: &ProtocolSettings, hardfork: Hardfork, index: u32) -> bool {
-    hardfork_activation_height_at(settings, hardfork).is_some_and(|activation| index >= activation)
+fn is_hardfork_enabled_at_policy(
+    settings: &ProtocolSettings,
+    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
+    hardfork: Hardfork,
+    index: u32,
+) -> bool {
+    hardfork_activation_height_at_policy(settings, policy_hardfork_heights, hardfork, index)
+        .is_some_and(|activation| index >= activation)
 }
 
 #[inline]
@@ -67,7 +91,7 @@ fn femto_to_datoshi_ceil(femto: i128) -> i64 {
 }
 
 fn make_gas_transfer_notification(
-    container: &Arc<dyn Verifiable>,
+    container: Option<&Arc<dyn Verifiable>>,
     gas_hash: UInt160,
     from: Option<&UInt160>,
     to: Option<&UInt160>,
@@ -80,8 +104,8 @@ fn make_gas_transfer_notification(
     let to_item = to.map_or_else(StackItem::null, |addr| {
         StackItem::from_byte_string(addr.to_bytes())
     });
-    Some(NotifyEventArgs::new(
-        Arc::clone(container),
+    Some(NotifyEventArgs::new_with_optional_container(
+        container.cloned(),
         gas_hash,
         "Transfer".to_string(),
         vec![from_item, to_item, StackItem::from_i64(amount_i64)],
@@ -153,6 +177,24 @@ impl SingleSimpleTxFastCache {
             && block.header.previous_hash == self.last_hash
     }
 
+    #[inline]
+    pub(super) fn into_state(self) -> SimpleTxFastState {
+        self.state
+    }
+
+    #[inline]
+    pub(super) fn from_state(
+        state: SimpleTxFastState,
+        last_height: u32,
+        last_hash: UInt256,
+    ) -> Self {
+        Self {
+            state,
+            last_height,
+            last_hash,
+        }
+    }
+
     pub(crate) fn apply_block_writes_with_receipts(
         &mut self,
         snapshot: &PersistenceDataCache,
@@ -178,6 +220,11 @@ impl SingleSimpleTxFastCache {
         }
         Ok(receipts)
     }
+
+    #[inline]
+    pub(crate) fn last_block_parallel_conflicts(&self) -> u64 {
+        self.state.last_block_parallel_conflicts()
+    }
 }
 
 /// Coalesced zero-`ApplicationEngine` fast path for contiguous blocks whose
@@ -191,6 +238,7 @@ impl SingleSimpleTxFastCache {
 /// mutating any durable state so canonical execution handles the block.
 pub(super) struct SimpleTxFastState {
     settings: Arc<ProtocolSettings>,
+    policy_hardfork_heights: [Option<u32>; Hardfork::COUNT],
     gas_hash: UInt160,
     ledger: LedgerContract,
     gas: GasToken,
@@ -202,11 +250,13 @@ pub(super) struct SimpleTxFastState {
     exec_fee_factor: u32,
     storage_price: u32,
     huyao_enabled: bool,
+    temp_storage_empty: bool,
     gas_transfer_cpu_fee: i64,
     gas_transfer_storage_fee: i64,
     ret_only_femto: i128,
     max_instructions: u64,
     accounts: HashMap<UInt160, AccountEntry>,
+    dirty_account_addrs: Vec<UInt160>,
     total_supply: i128,
     dirty_total_supply: bool,
     plain_accounts: HashMap<UInt160, bool>,
@@ -217,9 +267,13 @@ pub(super) struct SimpleTxFastState {
     seen_tx_hashes: HashSet<UInt256>,
     last_current_block: Option<(UInt256, u32)>,
     scratch_accounts: Vec<(UInt160, AccountEntry)>,
+    scratch_account_index: HashMap<UInt160, usize>,
     scratch_actions: Vec<(UInt256, UInt160, i128, ParsedTxAction)>,
     scratch_tx_hashes: Vec<UInt256>,
+    scratch_tx_hash_set: HashSet<UInt256>,
     scratch_voter_deltas: Vec<(StorageKey, i128)>,
+    scratch_written_accounts: Vec<bool>,
+    last_block_parallel_conflicts: u64,
 }
 
 impl SimpleTxFastState {
@@ -230,10 +284,15 @@ impl SimpleTxFastState {
         native_method_cache: &Arc<Mutex<NativeContractsCache>>,
         start_height: u32,
     ) -> Result<Option<Self>, String> {
-        if start_height == 0
-            || has_hardfork_activation_at(settings, start_height)
-            || GasToken::has_watched_account()
-        {
+        if start_height == 0 || GasToken::has_watched_account() {
+            return Ok(None);
+        }
+
+        let mut policy_hardfork_heights = [None; Hardfork::COUNT];
+        for (hardfork, height) in PolicyContract::all_hardfork_heights(snapshot) {
+            policy_hardfork_heights[usize::from(hardfork.index())] = Some(height);
+        }
+        if has_hardfork_activation_at_policy(settings, &policy_hardfork_heights, start_height) {
             return Ok(None);
         }
 
@@ -243,7 +302,8 @@ impl SimpleTxFastState {
         let ledger = LedgerContract::new();
         let gas_hash = gas.hash();
 
-        let is_active = |hf, h| is_hardfork_enabled_at(settings, hf, h);
+        let is_active =
+            |hf, h| is_hardfork_enabled_at_policy(settings, &policy_hardfork_heights, hf, h);
         if !gas.is_active_with(&is_active, start_height) {
             return Ok(None);
         }
@@ -254,8 +314,29 @@ impl SimpleTxFastState {
             return Ok(None);
         }
 
-        let faun_enabled = is_hardfork_enabled_at(settings, Hardfork::HfFaun, start_height);
-        let huyao_enabled = is_hardfork_enabled_at(settings, Hardfork::HfHuyao, start_height);
+        let faun_enabled = is_hardfork_enabled_at_policy(
+            settings,
+            &policy_hardfork_heights,
+            Hardfork::HfFaun,
+            start_height,
+        );
+        let huyao_enabled = is_hardfork_enabled_at_policy(
+            settings,
+            &policy_hardfork_heights,
+            Hardfork::HfHuyao,
+            start_height,
+        );
+        // C# v3.11.3 `TemporaryStorage.PostPersistAsync` deletes expired records on every
+        // Huyao+ block. Decline the fast path whenever any TemporaryStorage expiry entry
+        // exists so canonical PostPersist runs the exact expiry sweep.
+        let temp_storage_empty = if huyao_enabled {
+            !TemporaryStorage::has_any_valid_till_entries(snapshot)
+        } else {
+            true
+        };
+        if huyao_enabled && !temp_storage_empty {
+            return Ok(None);
+        }
         if faun_enabled && policy.is_contract_whitelisted_any_snapshot(snapshot, &gas_hash) {
             return Ok(None);
         }
@@ -338,6 +419,7 @@ impl SimpleTxFastState {
 
         Ok(Some(Self {
             settings: Arc::clone(settings),
+            policy_hardfork_heights,
             gas_hash,
             ledger,
             gas,
@@ -349,11 +431,13 @@ impl SimpleTxFastState {
             exec_fee_factor,
             storage_price,
             huyao_enabled,
+            temp_storage_empty,
             gas_transfer_cpu_fee: method_meta.cpu_fee,
             gas_transfer_storage_fee: method_meta.storage_fee,
             ret_only_femto,
             max_instructions: ExecutionEngineLimits::default().max_instructions,
             accounts: HashMap::with_capacity(64),
+            dirty_account_addrs: Vec::with_capacity(64),
             total_supply,
             dirty_total_supply: false,
             plain_accounts: HashMap::with_capacity(64),
@@ -364,10 +448,19 @@ impl SimpleTxFastState {
             seen_tx_hashes: HashSet::with_capacity(256),
             last_current_block: None,
             scratch_accounts: Vec::with_capacity(32),
+            scratch_account_index: HashMap::with_capacity(64),
             scratch_actions: Vec::with_capacity(32),
             scratch_tx_hashes: Vec::with_capacity(32),
+            scratch_tx_hash_set: HashSet::with_capacity(32),
             scratch_voter_deltas: Vec::with_capacity(committee_count),
+            scratch_written_accounts: Vec::with_capacity(64),
+            last_block_parallel_conflicts: 0,
         }))
+    }
+
+    #[inline]
+    pub(super) fn last_block_parallel_conflicts(&self) -> u64 {
+        self.last_block_parallel_conflicts
     }
 
     fn is_plain_account(
@@ -395,11 +488,7 @@ impl SimpleTxFastState {
         snapshot: &PersistenceDataCache,
         account: &UInt160,
     ) -> Option<usize> {
-        if let Some(idx) = self
-            .scratch_accounts
-            .iter()
-            .position(|(addr, _)| addr == account)
-        {
+        if let Some(&idx) = self.scratch_account_index.get(account) {
             return Some(idx);
         }
         let entry = if let Some(&entry) = self.accounts.get(account) {
@@ -421,6 +510,7 @@ impl SimpleTxFastState {
         };
         let idx = self.scratch_accounts.len();
         self.scratch_accounts.push((*account, entry));
+        self.scratch_account_index.insert(*account, idx);
         Some(idx)
     }
 
@@ -434,7 +524,20 @@ impl SimpleTxFastState {
     ) -> Result<bool, String> {
         if block.index() == 0
             || block.transactions.is_empty()
-            || has_hardfork_activation_at(&self.settings, block.index())
+            || block.header.witnesses.len() != 1
+            || usize::from(block.header.primary_index) >= self.validators_script_hashes.len()
+            || has_hardfork_activation_at_policy(
+                &self.settings,
+                &self.policy_hardfork_heights,
+                block.index(),
+            )
+            || is_hardfork_enabled_at_policy(
+                &self.settings,
+                &self.policy_hardfork_heights,
+                Hardfork::HfHuyao,
+                block.index(),
+            ) != self.huyao_enabled
+            || (self.huyao_enabled && !self.temp_storage_empty)
             || GasToken::has_watched_account()
         {
             return Ok(false);
@@ -444,15 +547,21 @@ impl SimpleTxFastState {
         // previous refresh write is already recorded in `dirty_committee_refresh` and does
         // not mutate committee membership (`committee_unchanged == true`).
         self.scratch_accounts.clear();
+        self.scratch_account_index.clear();
         self.scratch_actions.clear();
         self.scratch_tx_hashes.clear();
+        self.scratch_tx_hash_set.clear();
         self.scratch_voter_deltas.clear();
 
         // Check committee refresh if this height triggers NeoToken::OnPersist / PostPersist.
         let mut new_committee_write: Option<(StorageKey, Vec<u8>)> = None;
         if NeoToken::should_refresh_committee_at(block.index(), self.committee_count) {
-            let gorgon_enabled =
-                is_hardfork_enabled_at(&self.settings, Hardfork::HfGorgon, block.index());
+            let gorgon_enabled = is_hardfork_enabled_at_policy(
+                &self.settings,
+                &self.policy_hardfork_heights,
+                Hardfork::HfGorgon,
+                block.index(),
+            );
             let gas_per_block = self
                 .neo
                 .get_gas_per_block_snapshot(snapshot, block.index().saturating_add(1));
@@ -507,7 +616,7 @@ impl SimpleTxFastState {
                 return Ok(false);
             };
             let tx_hash = tx.try_hash().map_err(|error| error.to_string())?;
-            if self.scratch_tx_hashes.contains(&tx_hash)
+            if !self.scratch_tx_hash_set.insert(tx_hash)
                 || (check_seen_tx_hashes && self.seen_tx_hashes.contains(&tx_hash))
             {
                 return Ok(false);
@@ -614,12 +723,11 @@ impl SimpleTxFastState {
             return Ok(false);
         }
         let net_fee_i128 = i128::from(total_network_fee);
-        let net_fee_recipient = if net_fee_i128 > 0 {
-            let primary_idx = usize::from(block.header.primary_index);
-            self.validators_script_hashes.get(primary_idx).copied()
-        } else {
-            None
+        let primary_idx = usize::from(block.header.primary_index);
+        let Some(&primary_recipient) = self.validators_script_hashes.get(primary_idx) else {
+            return Ok(false);
         };
+        let net_fee_recipient = (net_fee_i128 > 0).then_some(primary_recipient);
         if let Some(recipient) = net_fee_recipient {
             let Some(entry_idx) = self.read_scratch_account_idx(snapshot, &recipient) else {
                 return Ok(false);
@@ -639,7 +747,10 @@ impl SimpleTxFastState {
             scratch_supply = next_sup;
         }
 
-        // Simulate Application transactions.
+        // Simulate Application transactions and track exact speculative dependency conflicts
+        // for parallel-execution observability when parallel execution is enabled.
+        let mut parallel_conflicts = 0u64;
+        self.scratch_written_accounts.clear();
         for idx in 0..self.scratch_actions.len() {
             let action = self.scratch_actions[idx].3.clone();
             if let ParsedTxAction::SimpleGasTransfer {
@@ -649,11 +760,17 @@ impl SimpleTxFastState {
                 let Some(from_idx) = self.read_scratch_account_idx(snapshot, &from) else {
                     return Ok(false);
                 };
+                if from_idx >= self.scratch_written_accounts.len() {
+                    self.scratch_written_accounts.resize(from_idx + 1, false);
+                }
                 let from_balance = self.scratch_accounts[from_idx].1.balance;
                 if from_balance < amount {
                     return Ok(false);
                 }
                 if from == to {
+                    if amount > 0 && self.scratch_written_accounts[from_idx] {
+                        parallel_conflicts += 1;
+                    }
                     if from_balance.checked_add(amount).is_none() {
                         return Ok(false);
                     }
@@ -661,6 +778,15 @@ impl SimpleTxFastState {
                     let Some(to_idx) = self.read_scratch_account_idx(snapshot, &to) else {
                         return Ok(false);
                     };
+                    let needed_len = from_idx.max(to_idx) + 1;
+                    if needed_len > self.scratch_written_accounts.len() {
+                        self.scratch_written_accounts.resize(needed_len, false);
+                    }
+                    if self.scratch_written_accounts[from_idx]
+                        || self.scratch_written_accounts[to_idx]
+                    {
+                        parallel_conflicts += 1;
+                    }
                     let Some(new_to) = self.scratch_accounts[to_idx].1.balance.checked_add(amount)
                     else {
                         return Ok(false);
@@ -669,9 +795,12 @@ impl SimpleTxFastState {
                     self.scratch_accounts[from_idx].1.dirty = true;
                     self.scratch_accounts[to_idx].1.balance = new_to;
                     self.scratch_accounts[to_idx].1.dirty = true;
+                    self.scratch_written_accounts[from_idx] = true;
+                    self.scratch_written_accounts[to_idx] = true;
                 }
             }
         }
+        self.last_block_parallel_conflicts = parallel_conflicts;
 
         // Simulate NeoToken::PostPersist committee reward.
         let committee_reward_account = (self.committee_reward > 0).then(|| {
@@ -704,10 +833,22 @@ impl SimpleTxFastState {
             self.dirty_committee_refresh = Some(write);
         }
         // Commit validated scratch state updates to self; deferred vs immediate commit callers
-        // flush `self.accounts` and non-account dirty flags accordingly.
+        // flush `self.dirty_account_addrs` and non-account dirty flags accordingly.
         for (addr, entry) in self.scratch_accounts.drain(..) {
             if entry.dirty {
-                self.accounts.insert(addr, entry);
+                match self.accounts.get_mut(&addr) {
+                    Some(slot) => {
+                        let was_dirty = slot.dirty;
+                        *slot = entry;
+                        if !was_dirty {
+                            self.dirty_account_addrs.push(addr);
+                        }
+                    }
+                    None => {
+                        self.accounts.insert(addr, entry);
+                        self.dirty_account_addrs.push(addr);
+                    }
+                }
             }
         }
         let supply_changed = scratch_supply != self.total_supply;
@@ -822,7 +963,7 @@ impl SimpleTxFastState {
         };
 
         let mut tracked_writes = Vec::with_capacity(
-            4 + self.accounts.len()
+            4 + self.dirty_account_addrs.len()
                 + self.dirty_voter_rewards.len()
                 + if raw_ledger {
                     0
@@ -908,10 +1049,9 @@ impl SimpleTxFastState {
         snapshot: &PersistenceDataCache,
         direct_raw_to_store: bool,
     ) -> Result<(), String> {
-        let has_dirty_accounts = self.accounts.values().any(|entry| entry.dirty);
         if self.pending_raw_ledger_writes.is_empty()
             && self.last_current_block.is_none()
-            && !has_dirty_accounts
+            && self.dirty_account_addrs.is_empty()
             && !self.dirty_total_supply
             && self.dirty_committee_refresh.is_none()
             && self.dirty_voter_rewards.is_empty()
@@ -927,7 +1067,7 @@ impl SimpleTxFastState {
             raw_ledger.len()
         };
         let mut tracked_writes = Vec::with_capacity(
-            2 + self.accounts.len() + self.dirty_voter_rewards.len() + extra_tracked,
+            2 + self.dirty_account_addrs.len() + self.dirty_voter_rewards.len() + extra_tracked,
         );
         if let Some((block_hash, index)) = self.last_current_block.take() {
             tracked_writes.push(
@@ -978,16 +1118,18 @@ impl SimpleTxFastState {
         delete_keys: &mut Vec<StorageKey>,
         tracked_writes: &mut Vec<(StorageKey, StorageItem)>,
     ) {
-        for (addr, entry) in self.accounts.iter_mut() {
-            if entry.dirty {
+        for addr in self.dirty_account_addrs.drain(..) {
+            if let Some(entry) = self.accounts.get_mut(&addr)
+                && entry.dirty
+            {
                 entry.dirty = false;
                 if entry.balance == 0 {
                     if entry.existed_in_store {
-                        delete_keys.push(GasToken::account_key(addr));
+                        delete_keys.push(GasToken::account_key(&addr));
                         entry.existed_in_store = false;
                     }
                 } else {
-                    tracked_writes.push(GasToken::encode_account_entry_i128(addr, entry.balance));
+                    tracked_writes.push(GasToken::encode_account_entry_i128(&addr, entry.balance));
                     entry.existed_in_store = true;
                 }
             }
@@ -1016,12 +1158,6 @@ impl SimpleTxFastState {
     }
 
     fn build_receipts(&self, block: &Block) -> Vec<ApplicationExecuted> {
-        let block_container: Arc<dyn Verifiable> = Arc::new(neo_protocol::payloads::Block {
-            header: neo_protocol::execution::conversions::convert_ledger_header(
-                block.header.clone(),
-            ),
-            transactions: Vec::new(),
-        });
         let mut on_notifications = Vec::with_capacity(block.transactions.len() + 1);
         let mut total_network_fee: i64 = 0;
 
@@ -1029,7 +1165,7 @@ impl SimpleTxFastState {
             let (_, sender, total_fee, _) = self.scratch_actions[idx];
             if total_fee > 0
                 && let Some(notif) = make_gas_transfer_notification(
-                    &block_container,
+                    None,
                     self.gas_hash,
                     Some(&sender),
                     None,
@@ -1044,7 +1180,7 @@ impl SimpleTxFastState {
             let primary_idx = usize::from(block.header.primary_index);
             if let Some(recipient) = self.validators_script_hashes.get(primary_idx)
                 && let Some(notif) = make_gas_transfer_notification(
-                    &block_container,
+                    None,
                     self.gas_hash,
                     None,
                     Some(recipient),
@@ -1080,7 +1216,7 @@ impl SimpleTxFastState {
                 } => {
                     let tx_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
                     let notifications = make_gas_transfer_notification(
-                        &tx_container,
+                        Some(&tx_container),
                         self.gas_hash,
                         Some(from),
                         Some(to),
@@ -1108,7 +1244,7 @@ impl SimpleTxFastState {
             let reward_index = (block.index() as usize) % self.committee_count;
             let reward_account = &self.committee_script_hashes[reward_index];
             if let Some(notif) = make_gas_transfer_notification(
-                &block_container,
+                None,
                 self.gas_hash,
                 None,
                 Some(reward_account),

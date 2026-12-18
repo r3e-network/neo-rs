@@ -4,6 +4,109 @@ use neo_primitives::UInt256;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
+/// Flat contiguous byte arena of encoded full-state MPT nodes ready for flush.
+///
+/// Reused across block commits via [`super::MptScratch`], eliminating per-node
+/// `Vec<u8>` allocations during `flush_fast_node` and enabling zero-copy staging
+/// into store write arenas.
+#[derive(Clone, Debug, Default)]
+pub struct MptEncodedNodes {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) entries: Vec<(UInt256, usize, usize)>,
+}
+
+impl MptEncodedNodes {
+    /// Creates an empty encoded-node buffer.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates an empty buffer pre-reserved for `node_cap` nodes.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(node_cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(node_cap.saturating_mul(96)),
+            entries: Vec::with_capacity(node_cap),
+        }
+    }
+
+    /// Number of encoded nodes currently buffered.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no nodes are buffered.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total serialized value bytes across all buffered nodes.
+    #[inline]
+    #[must_use]
+    pub fn total_value_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Clears buffered nodes while keeping backing allocations warm.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    /// Reserves capacity for `additional_entries` nodes and `additional_bytes` bytes.
+    #[inline]
+    pub fn reserve(&mut self, additional_entries: usize, additional_bytes: usize) {
+        self.entries.reserve(additional_entries);
+        self.bytes.reserve(additional_bytes);
+    }
+
+    /// Appends one pre-encoded `(hash, value)` node.
+    #[inline]
+    pub fn push_slice(&mut self, hash: UInt256, value: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        let end = self.bytes.len();
+        self.entries.push((hash, start, end));
+    }
+
+    /// Appends every encoded node from `other` with one contiguous byte copy.
+    pub fn append(&mut self, other: &Self) {
+        if other.entries.is_empty() {
+            return;
+        }
+        let base = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.entries.reserve(other.entries.len());
+        for &(hash, start, end) in &other.entries {
+            self.entries.push((hash, base + start, base + end));
+        }
+    }
+
+    /// Retains only entries matching `predicate`.
+    pub fn retain(&mut self, mut predicate: impl FnMut(&UInt256) -> bool) {
+        self.entries.retain(|(hash, _, _)| predicate(hash));
+    }
+
+    /// Iterates borrowed `(hash, encoded_bytes)` pairs.
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&UInt256, &[u8])> + '_ {
+        self.entries
+            .iter()
+            .map(|(hash, start, end)| (hash, &self.bytes[*start..*end]))
+    }
+}
+
 /// Abstraction over the persistence snapshot used by the trie cache.
 pub trait MptStoreSnapshot: Send + Sync {
     /// Retrieves the serialized node associated with the specified key.
@@ -94,6 +197,16 @@ pub trait MptStoreSnapshot: Send + Sync {
         self.put_full_state_nodes(prefix, std::mem::take(nodes))
     }
 
+    /// Persists a flat encoded batch of content-addressed full-state nodes under
+    /// `prefix` without requiring per-node `Vec<u8>` ownership.
+    fn put_full_state_nodes_encoded(&self, prefix: u8, nodes: &MptEncodedNodes) -> MptResult<()> {
+        let mut owned = Vec::with_capacity(nodes.len());
+        for (hash, value) in nodes.iter() {
+            owned.push((*hash, value.to_vec()));
+        }
+        self.put_full_state_nodes(prefix, owned)
+    }
+
     /// Removes the node identified by `(prefix, hash)`.
     fn delete_node(&self, prefix: u8, hash: &UInt256) -> MptResult<()> {
         self.delete(key_with_prefix(prefix, hash))
@@ -121,8 +234,55 @@ impl MptStoreSnapshot for MemorySnapshot {
         Ok(self.data.lock().get(key).cloned())
     }
 
+    fn try_multi_get_nodes(
+        &self,
+        prefix: u8,
+        hashes: &[UInt256],
+    ) -> MptResult<Vec<Option<Vec<u8>>>> {
+        let guard = self.data.lock();
+        let mut key_buf = [0u8; 33];
+        key_buf[0] = prefix;
+        let mut out = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            key_buf[1..].copy_from_slice(hash.as_ref());
+            out.push(guard.get(key_buf.as_slice()).cloned());
+        }
+        Ok(out)
+    }
+
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> MptResult<()> {
         self.data.lock().insert(key, value);
+        Ok(())
+    }
+
+    fn put_full_state_nodes(&self, prefix: u8, nodes: Vec<(UInt256, Vec<u8>)>) -> MptResult<()> {
+        let mut guard = self.data.lock();
+        guard.reserve(nodes.len());
+        for (hash, value) in nodes {
+            guard.insert(key_with_prefix(prefix, &hash), value);
+        }
+        Ok(())
+    }
+
+    fn put_full_state_nodes_draining(
+        &self,
+        prefix: u8,
+        nodes: &mut Vec<(UInt256, Vec<u8>)>,
+    ) -> MptResult<()> {
+        let mut guard = self.data.lock();
+        guard.reserve(nodes.len());
+        for (hash, value) in nodes.drain(..) {
+            guard.insert(key_with_prefix(prefix, &hash), value);
+        }
+        Ok(())
+    }
+
+    fn put_full_state_nodes_encoded(&self, prefix: u8, nodes: &MptEncodedNodes) -> MptResult<()> {
+        let mut guard = self.data.lock();
+        guard.reserve(nodes.len());
+        for (hash, value) in nodes.iter() {
+            guard.insert(key_with_prefix(prefix, hash), value.to_vec());
+        }
         Ok(())
     }
 

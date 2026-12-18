@@ -1,6 +1,7 @@
 use super::MptCache;
 use super::cache::{
-    GlobalNodeCache, MemorySnapshot, MptScratch, MptStoreSnapshot, NODE_KEY_PREFIX, node_key,
+    GlobalNodeCache, MemorySnapshot, MptEncodedNodes, MptScratch, MptStoreSnapshot,
+    NODE_KEY_PREFIX, node_key,
 };
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
@@ -35,7 +36,7 @@ where
     batch_ranges: Vec<(usize, usize)>,
     prefetch_frontier: Vec<UInt256>,
     prefetch_active: Vec<usize>,
-    flush_out: Vec<(UInt256, Vec<u8>)>,
+    flush_out: MptEncodedNodes,
 }
 
 impl<S> std::fmt::Debug for Trie<S>
@@ -54,13 +55,28 @@ impl<S> Trie<S>
 where
     S: MptStoreSnapshot,
 {
+    /// Returns the canonical hash of an empty MPT node (`Hash256([NodeType::Empty])`),
+    /// matching C# `Neo.Cryptography.MPTTrie.Trie.EmptyRootHash`.
+    #[must_use]
+    pub fn empty_root_hash() -> UInt256 {
+        static EMPTY_ROOT_HASH: std::sync::OnceLock<UInt256> = std::sync::OnceLock::new();
+        *EMPTY_ROOT_HASH.get_or_init(|| Node::new().hash())
+    }
+
+    #[inline]
+    fn root_node_from_option(root: Option<UInt256>) -> Node {
+        match root {
+            None => Node::new(),
+            Some(r) if r.is_zero() || r == Self::empty_root_hash() => Node::new(),
+            Some(r) => Node::new_hash(r),
+        }
+    }
+
     /// Creates a new trie instance using the supplied store snapshot and optional root hash.
     pub fn new(store: Arc<S>, root: Option<UInt256>, full_state: bool) -> Self {
         let mut cache = MptCache::with_global_cache(store, NODE_KEY_PREFIX, full_state);
         cache.set_full_state(full_state);
-        let root_node = root
-            .filter(|r| !r.is_zero())
-            .map_or_else(Node::new, Node::new_hash);
+        let root_node = Self::root_node_from_option(root);
         Self {
             cache,
             root: root_node,
@@ -70,7 +86,7 @@ where
             batch_ranges: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
-            flush_out: Vec::new(),
+            flush_out: MptEncodedNodes::new(),
         }
     }
 
@@ -81,9 +97,7 @@ where
         full_state: bool,
         node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Self {
-        let root_node = root
-            .filter(|r| !r.is_zero())
-            .map_or_else(Node::new, Node::new_hash);
+        let root_node = Self::root_node_from_option(root);
         Self::new_with_root_node(store, root_node, full_state, node_cache)
     }
 
@@ -105,7 +119,7 @@ where
             batch_ranges: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
-            flush_out: Vec::new(),
+            flush_out: MptEncodedNodes::new(),
         }
     }
 

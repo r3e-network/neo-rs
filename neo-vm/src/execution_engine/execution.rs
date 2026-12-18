@@ -4,7 +4,6 @@
 
 use super::{ExecutionEngine, RunStats, VMState, VmError, VmResult};
 use crate::Instruction;
-use tracing::instrument;
 
 impl ExecutionEngine {
     #[inline]
@@ -25,7 +24,6 @@ impl ExecutionEngine {
     }
 
     /// Starts execution of the VM.
-    #[instrument(name = "vm_execute", skip(self), fields(initial_state = ?self.state))]
     pub fn execute(&mut self) -> VMState {
         if self.state == VMState::BREAK {
             self.set_state(VMState::NONE);
@@ -47,12 +45,14 @@ impl ExecutionEngine {
             }
         }
 
-        tracing::debug!(
-            final_state = ?self.state,
-            instructions_executed = self.instructions_executed,
-            gas_consumed = self.gas_consumed,
-            "VM execution completed"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                final_state = ?self.state,
+                instructions_executed = self.instructions_executed,
+                gas_consumed = self.gas_consumed,
+                "VM execution completed"
+            );
+        }
 
         self.state
     }
@@ -156,12 +156,16 @@ impl ExecutionEngine {
 
         let context_index = self.invocation_stack.len() - 1;
 
-        // Get the current instruction.
-        let instruction = self
-            .invocation_stack
-            .get_mut(context_index)
-            .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?
-            .current_instruction()?;
+        // Decode directly onto the stack to bypass the `RwLock<HashMap>` + `Arc<Instruction>` cache.
+        let instruction = {
+            let context = self
+                .invocation_stack
+                .get(context_index)
+                .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
+            context
+                .script()
+                .decode_instruction_stack(context.instruction_pointer())?
+        };
 
         self.execute_instruction(&instruction, Some(&instruction), Some(context_index))
     }

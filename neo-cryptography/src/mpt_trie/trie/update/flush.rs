@@ -117,28 +117,14 @@ where
         }
     }
 
-    /// Fused single-pass bottom-up dirty-node hash and stack-buffer store encoding
-    /// for full-state tries, eliminating triple traversal and per-node preimage `Vec`s.
-    pub(super) fn flush_fast_full_state(
-        root: &mut Node,
-        parallel_hash: bool,
-        profile: Option<&MptProfile>,
-    ) -> MptResult<Vec<(UInt256, Vec<u8>)>> {
-        if !root.is_dirty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(64);
-        Self::flush_fast_full_state_into(root, parallel_hash, profile, &mut out)?;
-        Ok(out)
-    }
-
-    /// Fused single-pass bottom-up dirty-node hash and stack-buffer store encoding
-    /// into a caller-provided reusable output buffer.
+    /// Fused single-pass bottom-up dirty-node hash and flat-arena store encoding
+    /// into a caller-provided reusable [`MptEncodedNodes`] buffer (zero per-node
+    /// heap allocations).
     pub(super) fn flush_fast_full_state_into(
         root: &mut Node,
         parallel_hash: bool,
         profile: Option<&MptProfile>,
-        out: &mut Vec<(UInt256, Vec<u8>)>,
+        out: &mut MptEncodedNodes,
     ) -> MptResult<()> {
         out.clear();
         if !root.is_dirty() {
@@ -161,7 +147,7 @@ where
         node: &mut Node,
         split_budget: usize,
         profile: Option<&MptProfile>,
-        out: &mut Vec<(UInt256, Vec<u8>)>,
+        out: &mut MptEncodedNodes,
     ) -> MptResult<UInt256> {
         if !node.is_dirty() {
             if let Some(hash) = node.cached_hash_mut() {
@@ -180,25 +166,27 @@ where
             }
             NodeType::LeafNode => {
                 let value = node.value();
-                let mut encoded = Vec::with_capacity(1 + get_var_size_bytes(value) + 1);
+                let start = out.bytes.len();
+                out.bytes.reserve(1 + get_var_size_bytes(value) + 1);
                 {
                     let _ser_timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
-                    encoded.push(NodeType::LeafNode.to_byte());
-                    write_var_int(value.len() as u64, &mut encoded);
-                    encoded.extend_from_slice(value);
+                    out.bytes.push(NodeType::LeafNode.to_byte());
+                    write_var_int(value.len() as u64, &mut out.bytes);
+                    out.bytes.extend_from_slice(value);
                 }
                 let hash_bytes = {
                     let _h_timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    Crypto::hash256(&encoded)
+                    Crypto::hash256(&out.bytes[start..])
                 };
                 let hash = UInt256::from(hash_bytes);
                 {
                     let _enc_timer = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
-                    encoded.push(1u8);
+                    out.bytes.push(1u8);
                 }
+                let end = out.bytes.len();
                 node.set_cached_hash_mut(hash);
                 node.clear_dirty();
-                out.push((hash, encoded));
+                out.entries.push((hash, start, end));
                 return Ok(hash);
             }
             NodeType::ExtensionNode => {
@@ -216,31 +204,29 @@ where
                     ));
                 };
                 let key = node.key();
-                let var_len = get_var_size_bytes(key);
-                let needed = 1 + var_len + 1 + 32 + 1;
-                // Encode the body directly into the final owned buffer so no
-                // stack scratch is zero-filled and no second copy is needed.
-                let mut encoded = Vec::with_capacity(needed);
+                let start = out.bytes.len();
+                out.bytes.reserve(1 + get_var_size_bytes(key) + 1 + 32 + 1);
                 {
                     let _ser_timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
-                    encoded.push(NodeType::ExtensionNode.to_byte());
-                    write_var_int(key.len() as u64, &mut encoded);
-                    encoded.extend_from_slice(key);
-                    encoded.push(NodeType::HashNode.to_byte());
-                    encoded.extend_from_slice(child_hash.as_ref());
+                    out.bytes.push(NodeType::ExtensionNode.to_byte());
+                    write_var_int(key.len() as u64, &mut out.bytes);
+                    out.bytes.extend_from_slice(key);
+                    out.bytes.push(NodeType::HashNode.to_byte());
+                    out.bytes.extend_from_slice(child_hash.as_ref());
                 }
                 let hash_bytes = {
                     let _h_timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    Crypto::hash256(&encoded)
+                    Crypto::hash256(&out.bytes[start..])
                 };
                 let hash = UInt256::from(hash_bytes);
                 {
                     let _enc_timer = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
-                    encoded.push(1u8);
+                    out.bytes.push(1u8);
                 }
+                let end = out.bytes.len();
                 node.set_cached_hash_mut(hash);
                 node.clear_dirty();
-                out.push((hash, encoded));
+                out.entries.push((hash, start, end));
                 return Ok(hash);
             }
             NodeType::BranchNode => {
@@ -264,19 +250,29 @@ where
                     }
                 }
 
+                let mut child_hashes: [Option<UInt256>; BRANCH_CHILD_COUNT] =
+                    [None; BRANCH_CHILD_COUNT];
+                let mut non_empty = 0usize;
                 if split_budget > 1 && dirty_count >= 2 && (non_leaf_dirty >= 2 || dirty_count >= 4)
                 {
-                    let child_budget = (split_budget / dirty_count).max(1);
-                    let worker_results: Vec<MptResult<(Option<UInt256>, Vec<(UInt256, Vec<u8>)>)>> =
+                    // Stop splitting once a branch fans out across >= 4 dirty nibbles so each
+                    // worker streams its subtree into a single flat `MptEncodedNodes` buffer
+                    // instead of repeatedly re-copying bytes up multiple parallel tree levels.
+                    let child_budget = if dirty_count >= 4 {
+                        0
+                    } else {
+                        (split_budget / dirty_count).max(1)
+                    };
+                    let worker_results: Vec<MptResult<(Option<UInt256>, MptEncodedNodes)>> =
                         children
                             .par_iter_mut()
                             .map(|slot| {
                                 let Some(child_arc) = slot.as_mut() else {
-                                    return Ok((None, Vec::new()));
+                                    return Ok((None, MptEncodedNodes::new()));
                                 };
                                 if child_arc.is_dirty() {
                                     let child = Arc::make_mut(child_arc);
-                                    let mut local_out = Vec::new();
+                                    let mut local_out = MptEncodedNodes::with_capacity(64);
                                     let h = Self::flush_fast_node(
                                         child,
                                         child_budget,
@@ -285,19 +281,23 @@ where
                                     )?;
                                     Ok((Some(h), local_out))
                                 } else if child_arc.is_empty() {
-                                    Ok((None, Vec::new()))
+                                    Ok((None, MptEncodedNodes::new()))
                                 } else {
                                     let h = match child_arc.node_type {
                                         NodeType::HashNode => child_arc.hash(),
                                         _ => child_arc.try_hash_profiled(profile)?,
                                     };
-                                    Ok((Some(h), Vec::new()))
+                                    Ok((Some(h), MptEncodedNodes::new()))
                                 }
                             })
                             .collect();
-                    let mut child_hashes: [Option<UInt256>; BRANCH_CHILD_COUNT] =
-                        [None; BRANCH_CHILD_COUNT];
-                    let mut non_empty = 0usize;
+                    let mut total_bytes = 0usize;
+                    let mut total_entries = 0usize;
+                    for (_, local_out) in worker_results.iter().flatten() {
+                        total_bytes += local_out.total_value_bytes();
+                        total_entries += local_out.len();
+                    }
+                    out.reserve(total_entries, total_bytes);
                     for (idx, res) in worker_results.into_iter().enumerate() {
                         let (h, local_out) = res?;
                         if h.is_some() {
@@ -305,96 +305,65 @@ where
                         }
                         child_hashes[idx] = h;
                         if !local_out.is_empty() {
-                            out.extend(local_out);
+                            out.append(&local_out);
                         }
                     }
-                    let body_len = 1 + non_empty * 33 + (BRANCH_CHILD_COUNT - non_empty);
-                    // Encode directly into the final owned buffer with exact capacity.
-                    let mut encoded = Vec::with_capacity(body_len + 1);
-                    {
-                        let _ser_timer =
-                            MptProfileTimer::new(profile, MptProfileStage::Serialization);
-                        encoded.push(NodeType::BranchNode.to_byte());
-                        for slot_hash in &child_hashes {
-                            if let Some(h) = slot_hash {
-                                encoded.push(NodeType::HashNode.to_byte());
-                                encoded.extend_from_slice(h.as_ref());
-                            } else {
-                                encoded.push(NodeType::Empty.to_byte());
-                            }
-                        }
-                    }
-                    debug_assert_eq!(encoded.len(), body_len);
-                    let hash_bytes = {
-                        let _h_timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                        Crypto::hash256(&encoded)
-                    };
-                    let hash = UInt256::from(hash_bytes);
-                    {
-                        let _enc_timer = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
-                        encoded.push(1u8);
-                    }
-                    node.set_cached_hash_mut(hash);
-                    node.clear_dirty();
-                    out.push((hash, encoded));
-                    hash
                 } else {
-                    // Serial path: encode the branch body directly into the final
-                    // owned buffer with exact capacity, avoiding both the zero-filled
-                    // stack scratch buffer and the extra copy. The non-empty child count
-                    // is a cheap slot scan that runs before any child recursion.
-                    let non_empty = children
-                        .iter()
-                        .filter(|slot| {
-                            slot.as_ref()
-                                .is_some_and(|child| child.is_dirty() || !child.is_empty())
-                        })
-                        .count();
-                    let body_len = 1 + non_empty * 33 + (BRANCH_CHILD_COUNT - non_empty);
-                    let mut encoded = Vec::with_capacity(body_len + 1);
-                    {
-                        let _ser_timer =
-                            MptProfileTimer::new(profile, MptProfileStage::Serialization);
-                        encoded.push(NodeType::BranchNode.to_byte());
-                        for slot in children.iter_mut() {
-                            let slot_hash = if let Some(child_arc) = slot.as_mut() {
-                                if child_arc.is_dirty() {
-                                    let child = Arc::make_mut(child_arc);
-                                    Some(Self::flush_fast_node(child, split_budget, profile, out)?)
-                                } else if !child_arc.is_empty() {
-                                    Some(match child_arc.node_type {
-                                        NodeType::HashNode => child_arc.hash(),
-                                        _ => child_arc.try_hash_profiled(profile)?,
-                                    })
-                                } else {
-                                    None
-                                }
+                    // Serial path: recurse dirty children once into stack `child_hashes`,
+                    // then encode the branch directly into `out.bytes` with zero heap allocs.
+                    for (idx, slot) in children.iter_mut().enumerate() {
+                        let slot_hash = if let Some(child_arc) = slot.as_mut() {
+                            if child_arc.is_dirty() {
+                                let child = Arc::make_mut(child_arc);
+                                Some(Self::flush_fast_node(child, split_budget, profile, out)?)
+                            } else if !child_arc.is_empty() {
+                                Some(match child_arc.node_type {
+                                    NodeType::HashNode => child_arc.hash(),
+                                    _ => child_arc.try_hash_profiled(profile)?,
+                                })
                             } else {
                                 None
-                            };
-                            if let Some(h) = slot_hash {
-                                encoded.push(NodeType::HashNode.to_byte());
-                                encoded.extend_from_slice(h.as_ref());
-                            } else {
-                                encoded.push(NodeType::Empty.to_byte());
                             }
+                        } else {
+                            None
+                        };
+                        if slot_hash.is_some() {
+                            non_empty += 1;
+                        }
+                        child_hashes[idx] = slot_hash;
+                    }
+                }
+
+                let body_len = 1 + non_empty * 33 + (BRANCH_CHILD_COUNT - non_empty);
+                let start = out.bytes.len();
+                out.bytes.reserve(body_len + 1);
+                {
+                    let _ser_timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+                    out.bytes.push(NodeType::BranchNode.to_byte());
+                    for slot_hash in &child_hashes {
+                        if let Some(h) = slot_hash {
+                            out.bytes.push(NodeType::HashNode.to_byte());
+                            out.bytes.extend_from_slice(h.as_ref());
+                        } else {
+                            out.bytes.push(NodeType::Empty.to_byte());
                         }
                     }
-                    debug_assert_eq!(encoded.len(), body_len);
-                    let hash_bytes = {
-                        let _h_timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                        Crypto::hash256(&encoded)
-                    };
-                    let hash = UInt256::from(hash_bytes);
-                    {
-                        let _enc_timer = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
-                        encoded.push(1u8);
-                    }
-                    node.set_cached_hash_mut(hash);
-                    node.clear_dirty();
-                    out.push((hash, encoded));
-                    hash
                 }
+                debug_assert_eq!(out.bytes.len() - start, body_len);
+                let hash_bytes = {
+                    let _h_timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                    Crypto::hash256(&out.bytes[start..])
+                };
+                let hash = UInt256::from(hash_bytes);
+                {
+                    let _enc_timer = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
+                    out.bytes.push(1u8);
+                }
+                let end = out.bytes.len();
+                node.set_cached_hash_mut(hash);
+                node.clear_dirty();
+                out.entries.push((hash, start, end));
+                hash
             }
         };
         Ok(hash)
@@ -405,20 +374,14 @@ where
         node: &mut Node,
         known_absent_in_store: bool,
     ) -> MptResult<bool> {
+        let hash = node.try_hash_mut_profiled(None)?;
         if cache.use_fast_full_state_commit() {
             node.clear_dirty();
-            let hash = node.try_hash_mut_profiled(None)?;
             if !cache.has_entry(&hash) {
                 return cache.stage_fast_full_state_node_encoded(hash, node);
             }
         }
-        let preimage = node.take_hash_preimage_mut();
-        node.clear_dirty();
-        let mut cached = node.clone();
-        if let Some(preimage) = preimage {
-            cached.set_hash_preimage_mut(preimage);
-        }
-        cache.put_node_with_hint(cached, known_absent_in_store)
+        cache.put_flushed_node_preimage(hash, node, known_absent_in_store)
     }
 
     pub(super) fn flush_dirty_node(

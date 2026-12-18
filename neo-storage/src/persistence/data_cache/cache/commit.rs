@@ -32,6 +32,141 @@ impl PersistenceDataCache {
         Ok(())
     }
 
+    pub(super) fn merge_entries_into_locked_state(
+        &self,
+        state: &mut InnerState,
+        entries: impl IntoIterator<Item = (StorageKey, Trackable)>,
+        reserve_hint: usize,
+        deferred_deletes: &mut Vec<StorageKey>,
+    ) {
+        use hashbrown::hash_map::Entry;
+        if reserve_hint > 0 {
+            state.dictionary.reserve(reserve_hint);
+        }
+        for (key, trackable) in entries {
+            log_watched_storage_event(
+                "merge",
+                "merge_tracked_items",
+                &key,
+                None,
+                Some(trackable.state),
+                Some(&trackable.item),
+            );
+            match trackable.state {
+                TrackState::Added => {
+                    let contract_id = key.id;
+                    if let Some(ref cache) = self.hot_key_cache {
+                        cache.invalidate(&key);
+                    }
+                    if let Some(ref cache) = self.read_cache {
+                        cache.remove(&key);
+                    }
+                    match Self::apply_add_in_state(state, key, trackable.item) {
+                        Ok(()) => {
+                            self.dictionary_non_empty.store(true, Ordering::Release);
+                            self.mark_pending_contract_write(contract_id);
+                        }
+                        Err(_) => warn!("attempted to add to read-only PersistenceDataCache"),
+                    }
+                }
+                TrackState::Changed => {
+                    let contract_id = key.id;
+                    if let Some(ref cache) = self.hot_key_cache {
+                        cache.invalidate(&key);
+                    }
+                    if let Some(ref cache) = self.read_cache {
+                        let size =
+                            trackable.item.value_bytes().len() + std::mem::size_of::<StorageKey>();
+                        cache.put(key.clone(), trackable.item.clone(), size);
+                    }
+                    if Self::apply_update_in_state(state, key, trackable.item).is_ok() {
+                        self.dictionary_non_empty.store(true, Ordering::Release);
+                        self.mark_pending_contract_write(contract_id);
+                    }
+                }
+                TrackState::Deleted => {
+                    if let Some(ref cache) = self.hot_key_cache {
+                        cache.invalidate(&key);
+                    }
+                    if let Some(ref cache) = self.read_cache {
+                        cache.remove(&key);
+                    }
+                    let InnerState {
+                        dictionary,
+                        live_cells,
+                        state_root_dict_prefix_mask,
+                        ..
+                    } = state;
+                    match dictionary.entry(key) {
+                        Entry::Occupied(mut occupied) => {
+                            let prev_state = occupied.get().state;
+                            match prev_state {
+                                TrackState::Added => {
+                                    let (removed_key, _) = occupied.remove_entry();
+                                    if !live_cells.is_empty() {
+                                        live_cells.remove(&removed_key);
+                                    }
+                                    log_watched_storage_event(
+                                        "delete",
+                                        "apply_delete_added",
+                                        &removed_key,
+                                        Some(prev_state),
+                                        Some(TrackState::NotFound),
+                                        None,
+                                    );
+                                }
+                                TrackState::Changed | TrackState::None => {
+                                    let contract_id = occupied.key().id;
+                                    if contract_id == i32::MIN {
+                                        *state_root_dict_prefix_mask |=
+                                            Self::storage_key_raw_prefix_bit(occupied.key());
+                                    }
+                                    let entry = occupied.get_mut();
+                                    entry.item = StorageItem::default();
+                                    entry.state = TrackState::Deleted;
+                                    self.mark_pending_contract_write(contract_id);
+                                    if !live_cells.is_empty() {
+                                        let key = occupied.key().clone();
+                                        live_cells.remove(&key);
+                                    }
+                                    log_watched_storage_event(
+                                        "delete",
+                                        "apply_delete_tracked",
+                                        occupied.key(),
+                                        Some(prev_state),
+                                        Some(TrackState::Deleted),
+                                        None,
+                                    );
+                                }
+                                TrackState::Deleted => {
+                                    log_watched_storage_event(
+                                        "delete",
+                                        "apply_delete_already_deleted",
+                                        occupied.key(),
+                                        Some(prev_state),
+                                        Some(TrackState::Deleted),
+                                        None,
+                                    );
+                                }
+                                TrackState::NotFound => {
+                                    let (removed_key, _) = occupied.remove_entry();
+                                    if !live_cells.is_empty() {
+                                        live_cells.remove(&removed_key);
+                                    }
+                                    deferred_deletes.push(removed_key);
+                                }
+                            }
+                        }
+                        Entry::Vacant(vacant) => {
+                            deferred_deletes.push(vacant.into_key());
+                        }
+                    }
+                }
+                TrackState::None | TrackState::NotFound => {}
+            }
+        }
+    }
+
     pub(super) fn merge_entries_batch(
         &self,
         entries: impl IntoIterator<Item = (StorageKey, Trackable)>,
@@ -57,135 +192,15 @@ impl PersistenceDataCache {
             return;
         }
 
-        use hashbrown::hash_map::Entry;
         let mut deferred_deletes: Vec<StorageKey> = Vec::new();
         {
             let mut state = self.state.write();
-            if reserve_hint > 0 {
-                state.dictionary.reserve(reserve_hint);
-            }
-            for (key, trackable) in entries {
-                log_watched_storage_event(
-                    "merge",
-                    "merge_tracked_items",
-                    &key,
-                    None,
-                    Some(trackable.state),
-                    Some(&trackable.item),
-                );
-                match trackable.state {
-                    TrackState::Added => {
-                        let contract_id = key.id;
-                        if let Some(ref cache) = self.hot_key_cache {
-                            cache.invalidate(&key);
-                        }
-                        if let Some(ref cache) = self.read_cache {
-                            cache.remove(&key);
-                        }
-                        match Self::apply_add_in_state(&mut state, key, trackable.item) {
-                            Ok(()) => {
-                                self.dictionary_non_empty.store(true, Ordering::Release);
-                                self.mark_pending_contract_write(contract_id);
-                            }
-                            Err(_) => warn!("attempted to add to read-only PersistenceDataCache"),
-                        }
-                    }
-                    TrackState::Changed => {
-                        let contract_id = key.id;
-                        if let Some(ref cache) = self.hot_key_cache {
-                            cache.invalidate(&key);
-                        }
-                        if let Some(ref cache) = self.read_cache {
-                            let size = trackable.item.value_bytes().len()
-                                + std::mem::size_of::<StorageKey>();
-                            cache.put(key.clone(), trackable.item.clone(), size);
-                        }
-                        if Self::apply_update_in_state(&mut state, key, trackable.item).is_ok() {
-                            self.dictionary_non_empty.store(true, Ordering::Release);
-                            self.mark_pending_contract_write(contract_id);
-                        }
-                    }
-                    TrackState::Deleted => {
-                        if let Some(ref cache) = self.hot_key_cache {
-                            cache.invalidate(&key);
-                        }
-                        if let Some(ref cache) = self.read_cache {
-                            cache.remove(&key);
-                        }
-                        let InnerState {
-                            dictionary,
-                            live_cells,
-                            state_root_dict_prefix_mask,
-                            ..
-                        } = &mut *state;
-                        match dictionary.entry(key) {
-                            Entry::Occupied(mut occupied) => {
-                                let prev_state = occupied.get().state;
-                                match prev_state {
-                                    TrackState::Added => {
-                                        let (removed_key, _) = occupied.remove_entry();
-                                        if !live_cells.is_empty() {
-                                            live_cells.remove(&removed_key);
-                                        }
-                                        log_watched_storage_event(
-                                            "delete",
-                                            "apply_delete_added",
-                                            &removed_key,
-                                            Some(prev_state),
-                                            Some(TrackState::NotFound),
-                                            None,
-                                        );
-                                    }
-                                    TrackState::Changed | TrackState::None => {
-                                        let contract_id = occupied.key().id;
-                                        if contract_id == i32::MIN {
-                                            *state_root_dict_prefix_mask |=
-                                                Self::storage_key_raw_prefix_bit(occupied.key());
-                                        }
-                                        let entry = occupied.get_mut();
-                                        entry.item = StorageItem::default();
-                                        entry.state = TrackState::Deleted;
-                                        self.mark_pending_contract_write(contract_id);
-                                        if !live_cells.is_empty() {
-                                            let key = occupied.key().clone();
-                                            live_cells.remove(&key);
-                                        }
-                                        log_watched_storage_event(
-                                            "delete",
-                                            "apply_delete_tracked",
-                                            occupied.key(),
-                                            Some(prev_state),
-                                            Some(TrackState::Deleted),
-                                            None,
-                                        );
-                                    }
-                                    TrackState::Deleted => {
-                                        log_watched_storage_event(
-                                            "delete",
-                                            "apply_delete_already_deleted",
-                                            occupied.key(),
-                                            Some(prev_state),
-                                            Some(TrackState::Deleted),
-                                            None,
-                                        );
-                                    }
-                                    TrackState::NotFound => {
-                                        let (removed_key, _) = occupied.remove_entry();
-                                        if !live_cells.is_empty() {
-                                            live_cells.remove(&removed_key);
-                                        }
-                                        deferred_deletes.push(removed_key);
-                                    }
-                                }
-                            }
-                            Entry::Vacant(vacant) => {
-                                deferred_deletes.push(vacant.into_key());
-                            }
-                        }
-                    }
-                    TrackState::None | TrackState::NotFound => {}
-                }
-            }
+            self.merge_entries_into_locked_state(
+                &mut state,
+                entries,
+                reserve_hint,
+                &mut deferred_deletes,
+            );
         }
 
         for key in deferred_deletes {
@@ -477,7 +492,6 @@ impl PersistenceDataCache {
             return Ok(());
         }
         if self.has_on_update.load(Ordering::Acquire)
-            || self.has_access_observer.load(Ordering::Acquire)
             || self.read_cache.is_some()
             || self.hot_key_cache.is_some()
         {
@@ -491,10 +505,14 @@ impl PersistenceDataCache {
             }
             return Ok(());
         }
+        let observer = self.current_access_observer();
         let mut state = self.state.write();
         state.dictionary.reserve(N);
         for (key, value, existed) in entries {
             let contract_id = key.id;
+            if let Some(ref obs) = observer {
+                obs.on_write(&key);
+            }
             let item = StorageItem::from_bytes(value);
             let result = if existed {
                 Self::apply_update_in_state(&mut state, key, item)
@@ -668,7 +686,7 @@ impl PersistenceDataCache {
         self.apply_delete(key);
     }
 
-    fn apply_delete(&self, key: &StorageKey) {
+    pub(super) fn apply_delete(&self, key: &StorageKey) {
         use hashbrown::hash_map::Entry;
 
         {
@@ -848,18 +866,47 @@ impl PersistenceDataCache {
             if !tracked.is_empty() {
                 parent.merge_tracked_items(&tracked);
             }
-            let (raw_mask, singleton_mask, raw_puts) = {
+            let (raw_mask, singleton_mask, raw_puts, owned_puts, singleton_puts) = {
                 let mut state = self.state.write();
                 let mask = self.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
                 let singleton_mask = self.singleton_raw_prefix_mask.swap(0, Ordering::AcqRel);
                 let puts = std::mem::take(&mut state.bulk_raw_writes);
-                (mask, singleton_mask, puts)
+                let owned = std::mem::take(&mut state.owned_raw_writes);
+                let singletons = std::mem::take(&mut state.singleton_raw_writes);
+                (mask, singleton_mask, puts, owned, singletons)
             };
             if !raw_puts.is_empty() {
                 if parent.can_stage_bulk_raw_writes() {
-                    parent.merge_bulk_raw_entries(raw_puts, raw_mask, singleton_mask);
+                    parent.merge_bulk_raw_arena(raw_puts, raw_mask);
                 } else {
                     let wrapped: Vec<(StorageKey, StorageItem)> = raw_puts
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                StorageKey::from_bytes(k),
+                                StorageItem::from_bytes(v.to_vec()),
+                            )
+                        })
+                        .collect();
+                    let _ = parent.try_update_batch_uncached(wrapped);
+                }
+            }
+            if !owned_puts.is_empty() {
+                if parent.can_stage_bulk_raw_writes() {
+                    parent.merge_owned_raw_entries(owned_puts, raw_mask);
+                } else {
+                    let wrapped: Vec<(StorageKey, StorageItem)> = owned_puts
+                        .into_iter()
+                        .map(|(k, v)| (StorageKey::from_bytes(&k), StorageItem::from_bytes(v)))
+                        .collect();
+                    let _ = parent.try_update_batch_uncached(wrapped);
+                }
+            }
+            if !singleton_puts.is_empty() {
+                if parent.can_stage_bulk_raw_writes() {
+                    parent.merge_singleton_raw_entries(singleton_puts, singleton_mask);
+                } else {
+                    let wrapped: Vec<(StorageKey, StorageItem)> = singleton_puts
                         .into_iter()
                         .map(|(k, v)| (StorageKey::from_bytes(&k), StorageItem::from_bytes(v)))
                         .collect();
@@ -868,15 +915,31 @@ impl PersistenceDataCache {
             }
         } else if let Some(apply) = &self.commit_apply {
             let mut tracked = self.tracked_items();
-            let raw_puts = {
+            let (raw_puts, owned_puts, singleton_puts) = {
                 let mut state = self.state.write();
                 self.bulk_raw_prefix_mask.store(0, Ordering::Release);
                 self.singleton_raw_prefix_mask.store(0, Ordering::Release);
-                std::mem::take(&mut state.bulk_raw_writes)
+                (
+                    std::mem::take(&mut state.bulk_raw_writes),
+                    std::mem::take(&mut state.owned_raw_writes),
+                    std::mem::take(&mut state.singleton_raw_writes),
+                )
             };
-            if !raw_puts.is_empty() {
-                tracked.reserve(raw_puts.len());
-                for (k, v) in raw_puts {
+            if !raw_puts.is_empty() || !owned_puts.is_empty() || !singleton_puts.is_empty() {
+                tracked.reserve(raw_puts.len() + owned_puts.len() + singleton_puts.len());
+                for (k, v) in raw_puts.iter() {
+                    tracked.push((
+                        StorageKey::from_bytes(k),
+                        Trackable::new(StorageItem::from_bytes(v.to_vec()), TrackState::Added),
+                    ));
+                }
+                for (k, v) in owned_puts {
+                    tracked.push((
+                        StorageKey::from_bytes(&k),
+                        Trackable::new(StorageItem::from_bytes(v), TrackState::Added),
+                    ));
+                }
+                for (k, v) in singleton_puts {
                     tracked.push((
                         StorageKey::from_bytes(&k),
                         Trackable::new(StorageItem::from_bytes(v), TrackState::Added),
@@ -893,9 +956,13 @@ impl PersistenceDataCache {
             dictionary,
             live_cells,
             bulk_raw_writes,
+            owned_raw_writes,
+            singleton_raw_writes,
             state_root_dict_prefix_mask,
         } = &mut *state;
         bulk_raw_writes.clear();
+        owned_raw_writes.clear();
+        singleton_raw_writes.clear();
         *state_root_dict_prefix_mask = 0;
         dictionary.retain(|_, trackable| match trackable.state {
             TrackState::Added | TrackState::Changed => {
@@ -922,6 +989,8 @@ impl PersistenceDataCache {
         state.dictionary.clear();
         state.live_cells.clear();
         state.bulk_raw_writes.clear();
+        state.owned_raw_writes.clear();
+        state.singleton_raw_writes.clear();
         state.state_root_dict_prefix_mask = 0;
         self.dictionary_non_empty.store(false, Ordering::Release);
         self.bulk_raw_prefix_mask.store(0, Ordering::Release);
@@ -962,7 +1031,15 @@ impl PersistenceDataCache {
                 TrackState::None | TrackState::NotFound => {}
             }
         }
-        for (key, value) in &state.bulk_raw_writes {
+        for (key, value) in state.bulk_raw_writes.iter() {
+            writer.put(key.to_vec(), value.to_vec())?;
+            any_written = true;
+        }
+        for (key, value) in &state.owned_raw_writes {
+            writer.put(key.clone(), value.clone())?;
+            any_written = true;
+        }
+        for (key, value) in &state.singleton_raw_writes {
             writer.put(key.clone(), value.clone())?;
             any_written = true;
         }

@@ -32,6 +32,10 @@ impl ConsensusService {
     }
 
     /// Updates the validator set and local validator index.
+    ///
+    /// Remaps `last_seen_messages` by validator public key so newly elected
+    /// validators never inherit stale liveness from outgoing validators who
+    /// previously occupied the same index (matching C# `Dictionary<ECPoint, uint>`).
     pub fn update_validators(&mut self, validators: Vec<ValidatorInfo>, my_index: Option<u8>) {
         assert!(
             validators.len() <= crate::context::MAX_VALIDATORS,
@@ -39,6 +43,32 @@ impl ConsensusService {
             validators.len(),
             crate::context::MAX_VALIDATORS
         );
+        if !self.context.last_seen_messages.is_empty() {
+            let previous_by_pubkey: std::collections::HashMap<&[u8], u32> = self
+                .context
+                .validators
+                .iter()
+                .filter_map(|v| {
+                    self.context
+                        .last_seen_messages
+                        .get(&v.index)
+                        .map(|&height| (v.public_key.as_bytes(), height))
+                })
+                .collect();
+            let default_height = self.context.block_index.saturating_sub(1);
+            let mut remapped = std::collections::HashMap::with_capacity(validators.len());
+            for v in &validators {
+                let height = previous_by_pubkey
+                    .get(v.public_key.as_bytes())
+                    .copied()
+                    .unwrap_or(default_height);
+                remapped.insert(v.index, height);
+            }
+            if let Some(idx) = my_index {
+                remapped.insert(idx, self.context.block_index);
+            }
+            self.context.last_seen_messages = remapped;
+        }
         self.context.validators = validators;
         self.context.my_index = my_index;
     }

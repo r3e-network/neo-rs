@@ -9,6 +9,10 @@ network_magic = 0x334F454E  # MainNet magic number
 backend = "rocksdb"
 path = "./data/mainnet"
 read_only = false
+cache_size = 2048
+write_buffer_size = 256
+max_open_files = 4096
+compression = "lz4"
 
 # One-shot bootstrap from an NGD data package before P2P start: downloads the
 # smallest matching package from the NGD sync catalog (MD5-verified, resumable
@@ -79,7 +83,7 @@ max_files = 10
 
 [blockchain]
 block_time = 15000  # 15 seconds in milliseconds
-max_transactions_per_block = 512
+max_transactions_per_block = 200
 
 [state_service]
 enabled = true

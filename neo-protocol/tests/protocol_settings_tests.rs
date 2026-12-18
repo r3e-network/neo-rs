@@ -269,6 +269,7 @@ fn network_settings_and_managers_use_shared_config_without_changing_key_bytes() 
                 (Hardfork::HfEchidna, 7_300_000),
                 (Hardfork::HfFaun, 8_800_000),
                 (Hardfork::HfGorgon, 12_020_000),
+                (Hardfork::HfHuyao, 15_990_000),
             ],
         ),
         (
@@ -332,13 +333,10 @@ fn network_settings_and_managers_use_shared_config_without_changing_key_bytes() 
         }
         assert_eq!(settings.hardforks.len(), heights.len());
         assert_eq!(manager.get_hardforks().len(), heights.len());
-        // Huyao is the last config-managed hardfork: MainNet seeds still run
-        // 3.10.x without it, so it must stay undefined there.
-        if network == 860_833_102 {
-            assert!(!settings.is_hardfork_defined(Hardfork::HfHuyao));
-            assert!(!settings.is_hardfork_enabled(Hardfork::HfHuyao, u32::MAX));
-            assert!(!manager.is_enabled(Hardfork::HfHuyao, u32::MAX));
-        }
+        // Post-Huyao hardforks are managed on-chain by PolicyContract and must
+        // never be pre-populated in ProtocolSettings.
+        assert!(!settings.is_hardfork_defined(Hardfork::HfIara));
+        assert!(!settings.is_hardfork_defined(Hardfork::HfJackalope));
     }
 }
 

@@ -81,6 +81,7 @@ impl Serializable for InvPayload {
 
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         let ty = InventoryType::from_byte(reader.read_u8()?)
+            .filter(|ty| !matches!(ty, InventoryType::Consensus))
             .ok_or_else(|| IoError::invalid_data("Unsupported inventory type encountered"))?;
 
         let hashes = helper::deserialize_array::<UInt256>(reader, MAX_HASHES_COUNT)?;
@@ -97,5 +98,18 @@ impl Default for InvPayload {
             inventory_type: InventoryType::Transaction,
             hashes: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_rejects_obsolete_consensus_inventory_type() {
+        // Neo N3 C# v3.11.3 defines only TX (0x2b), Block (0x2c), Extensible (0x2e).
+        let wire = [InventoryType::Consensus.to_byte(), 0x00];
+        let mut reader = MemoryReader::new(&wire);
+        assert!(<InvPayload as Serializable>::deserialize(&mut reader).is_err());
     }
 }

@@ -683,7 +683,10 @@ fn relay_fault(inventory_type: InventoryType, result: VerifyResult) -> Option<Pe
     );
     match inventory_type {
         InventoryType::Block if content_rejected => Some(PeerFault::InvalidBlock),
-        InventoryType::Extensible if content_rejected => Some(PeerFault::InvalidMessage),
+        // Extensible payloads (dBFT, StateService, etc.) are routinely rejected on
+        // valid block boundaries (late/early windows or validator rotation). Matching
+        // C# TaskManager (`rr.Inventory is Block && rr.Result == VerifyResult.Invalid`),
+        // never disconnect or ban peers for rejected extensible payloads.
         _ => None,
     }
 }

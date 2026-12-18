@@ -117,15 +117,23 @@ pub trait TransactionLoopStrategy: Send + Sync {
 
 /// Borrowed view over one transaction of an immutable persisted block.
 ///
-/// The serial loop hands the engine an `Arc<dyn Verifiable>` per transaction;
+/// The persistence loop hands the engine an `Arc<dyn Verifiable>` per transaction;
 /// this view avoids deep-cloning the transaction's script/witness vectors while
 /// preserving `as_any()` downcasts to `Transaction`.
-struct BlockTransactionView {
+#[derive(Debug)]
+pub struct BlockTransactionView {
     block: Arc<Block>,
     index: usize,
 }
 
 impl BlockTransactionView {
+    /// Creates a borrowed view over `block.transactions[index]`.
+    #[inline]
+    #[must_use]
+    pub fn new(block: Arc<Block>, index: usize) -> Self {
+        Self { block, index }
+    }
+
     #[inline]
     fn transaction(&self) -> &neo_protocol::payloads::Transaction {
         &self.block.transactions[self.index]

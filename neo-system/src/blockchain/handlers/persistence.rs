@@ -141,6 +141,10 @@ impl Blockchain {
         }
 
         if let Some(context) = &self.system_context {
+            // Remove persisted headers BEFORE checking `has_header_backlog` so a
+            // live tip block does not falsely look like a header backlog and strand
+            // surviving mempool transactions in `unverified`.
+            context.header_cache().remove_up_to(index);
             let pool_non_empty = context.memory_pool().lock().count() > 0;
             if pool_non_empty {
                 let store_cache = context.store_cache();
@@ -172,10 +176,6 @@ impl Blockchain {
 
         self.cache.remove_unverified_index(index);
         self.prune_unverified_senders_up_to(index);
-
-        if let Some(context) = &self.system_context {
-            context.header_cache().remove_up_to(index);
-        }
 
         self._extensible_witness_white_list.write().await.clear();
     }
@@ -229,6 +229,9 @@ impl Blockchain {
         }
 
         if let Some(context) = &self.system_context {
+            // Remove persisted headers before querying `has_header_backlog` so the
+            // final block of a synced batch triggers mempool reverification.
+            context.header_cache().remove_up_to(last_index);
             let pool_non_empty = context.memory_pool().lock().count() > 0;
             if pool_non_empty {
                 let store_cache = context.store_cache();
@@ -254,7 +257,6 @@ impl Blockchain {
                     block: Arc::clone(block),
                 });
             }
-            context.header_cache().remove_up_to(last_index);
         }
 
         self._extensible_witness_white_list.write().await.clear();

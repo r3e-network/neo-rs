@@ -3,8 +3,8 @@ use super::prefetch::{PrefetchConfig, PrefetchMetrics, PrefetchMetricsSnapshot};
 use super::prefetch::{PrefetchPattern, PrefetchScanPlan, PrefetchWindow};
 use super::storage_watch::log_watched_storage_event;
 use super::trackable::{
-    DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem, Trackable,
-    live_storage_item,
+    DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem, RawWriteArena,
+    Trackable, live_storage_item,
 };
 use crate::persistence::hot_key_cache::{
     HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStatsSnapshot,
@@ -134,6 +134,8 @@ pub struct PersistenceDataCache {
     singleton_raw_prefix_mask: Arc<AtomicU64>,
     /// Lock-free bitmask of negative native contract IDs (-1..-32) with pending writes.
     pending_native_writes_mask: Arc<AtomicU32>,
+    /// Whether the underlying store benefits from batched pre-execution `multi_get` warming.
+    benefits_from_prewarm: bool,
 }
 
 impl Drop for PersistenceDataCache {
@@ -252,6 +254,7 @@ impl Clone for PersistenceDataCache {
             bulk_raw_prefix_mask: Arc::clone(&self.bulk_raw_prefix_mask),
             singleton_raw_prefix_mask: Arc::clone(&self.singleton_raw_prefix_mask),
             pending_native_writes_mask: Arc::clone(&self.pending_native_writes_mask),
+            benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }
 }
@@ -828,6 +831,8 @@ impl PersistenceDataCache {
     #[must_use]
     pub fn contains_state_root_key_cached(&self, prefix: u8, raw_key: &[u8]) -> bool {
         let prefix_bit = 1u64 << (prefix & 63);
+        let singleton_maybe =
+            (self.singleton_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
         let bulk_maybe = (self.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
         if self.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.state.read();
@@ -841,13 +846,33 @@ impl PersistenceDataCache {
                     && trackable.state != TrackState::NotFound;
             }
         }
-        if bulk_maybe {
+        if singleton_maybe || bulk_maybe {
             let state = self.state.read();
-            return state
-                .bulk_raw_writes
-                .iter()
-                .rev()
-                .any(|(candidate, _)| candidate.as_slice() == raw_key);
+            if singleton_maybe
+                && state
+                    .singleton_raw_writes
+                    .iter()
+                    .rev()
+                    .any(|(candidate, _)| candidate.as_slice() == raw_key)
+            {
+                return true;
+            }
+            if bulk_maybe {
+                if !state.owned_raw_writes.is_empty()
+                    && state
+                        .owned_raw_writes
+                        .iter()
+                        .rev()
+                        .any(|(candidate, _)| candidate.as_slice() == raw_key)
+                {
+                    return true;
+                }
+                return state
+                    .bulk_raw_writes
+                    .iter()
+                    .rev()
+                    .any(|(candidate, _)| candidate == raw_key);
+            }
         }
         false
     }

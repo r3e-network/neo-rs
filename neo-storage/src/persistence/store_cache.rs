@@ -146,7 +146,10 @@ impl StoreCache {
                 .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
                 .collect::<Vec<(StorageKey, StorageItem)>>()
         });
-        let snapshot_seek: Arc<StoreSeekFn> = Arc::new(move |prefix, start, direction, limit| {
+        let snapshot_seek = move |prefix: Option<&StorageKey>,
+                                  start: Option<&StorageKey>,
+                                  direction: SeekDirection,
+                                  limit: usize| {
             let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
             let start_bytes = start.map(|key| key.as_bytes().into_owned());
             snapshot_for_seek
@@ -159,13 +162,14 @@ impl StoreCache {
                 .into_iter()
                 .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
                 .collect()
-        });
+        };
         let mut data_cache = PersistenceDataCache::new_with_config(
             false,
             Some(snapshot_get),
             Some(snapshot_find),
             config,
         );
+        data_cache.set_benefits_from_prewarm(snapshot.benefits_from_prewarm());
         data_cache.set_store_multi_get(move |keys| {
             let mut arena = Vec::with_capacity(keys.len() * 36);
             let mut ranges = Vec::with_capacity(keys.len());
@@ -187,9 +191,7 @@ impl StoreCache {
         data_cache.set_store_multi_get_raw(move |raw_keys| {
             snapshot_for_multi_get_raw.try_multi_get_bytes(raw_keys)
         });
-        data_cache.set_store_seek(move |prefix, start, direction, limit| {
-            snapshot_seek(prefix, start, direction, limit)
-        });
+        data_cache.set_store_seek(snapshot_seek);
         data_cache.set_store_token(snapshot.store_token());
         data_cache.set_snapshot_generation(snapshot.store().state_generation());
         Self {
@@ -274,14 +276,17 @@ impl StoreCache {
                         )
                     })
             } else {
-                self.data_cache
-                    .with_tracked_and_raw_entries(|entries, raw_puts| {
-                        store_arc.commit_tracked_and_raw_entries(
+                self.data_cache.with_tracked_and_raw_arena(
+                    |entries, raw_puts, owned_puts, singletons| {
+                        store_arc.commit_tracked_and_raw_arena(
                             entries,
                             raw_puts,
+                            owned_puts,
+                            singletons,
                             self.commit_profiler.as_deref(),
                         )
-                    })
+                    },
+                )
             } {
                 commit_result.map_err(|e| DataCacheError::CommitFailed(e.to_string()))?;
                 if !release_exclusive_pin {

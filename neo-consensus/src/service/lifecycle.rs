@@ -52,6 +52,11 @@ impl ConsensusService {
                     .insert(validator.index, previous_block);
             }
         }
+        if let Some(my_index) = self.context.my_index {
+            self.context
+                .last_seen_messages
+                .insert(my_index, self.context.block_index);
+        }
         self.context.prev_hash = prev_hash;
         self.context.version = version;
         let timeout = self.context.get_timeout();
@@ -122,8 +127,14 @@ impl ConsensusService {
             return Ok(());
         }
 
-        // Check if we've already seen this message (replay attack prevention)
+        // Check if we've already seen this message (replay attack prevention).
+        // Already-seen messages previously passed signature verification, so
+        // refreshing liveness for the current block matches C# OnMessage.
         if self.context.has_seen_message(&msg_hash) {
+            if payload.block_index == self.context.block_index {
+                self.context
+                    .update_last_seen_message(payload.validator_index, payload.block_index);
+            }
             debug!(
                 block_index = payload.block_index,
                 validator = payload.validator_index,

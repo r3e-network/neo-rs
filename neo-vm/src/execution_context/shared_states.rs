@@ -11,35 +11,36 @@ use crate::stack_item::StackItem;
 use parking_lot::{Mutex, RwLock};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+struct SharedStatesInner {
+    /// Script being executed
+    script: Arc<Script>,
+    /// Evaluation stack for this context (shared across CALL clones)
+    evaluation_stack: Mutex<EvaluationStack>,
+    /// Static fields shared across all clones
+    static_fields: Mutex<Option<Slot>>,
+    /// Reference counter for garbage collection
+    reference_counter: ReferenceCounter,
+    /// Lock-free inline slot for the primary per-context state (e.g. `ExecutionContextState`),
+    /// avoiding `HashMap`, `RwLock`, and `Box` allocations on every contract call.
+    primary_state: OnceLock<(TypeId, Arc<dyn Any + Send + Sync>)>,
+    /// Set if `set_state` ever overrides a type so `get_state_with_factory` checks `extra_states` first.
+    has_override_states: AtomicBool,
+    /// Fallback state map for additional types or `set_state` overrides (allocated lazily).
+    extra_states: OnceLock<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+}
 
 /// Shared states for execution contexts that can be cloned and shared.
 /// This matches the C# implementation's `SharedStates` class exactly.
 ///
-/// # Why `Arc<Mutex<EvaluationStack>>`?
-///
-/// The evaluation stack is wrapped in `Arc<Mutex<..>>` because:
-/// 1. **Sharing**: CALL instructions clone `SharedStates` so that caller and
-///    callee contexts share the same evaluation stack (see `clone_with_position`).
-///    `Arc` is needed for this shared ownership.
-/// 2. **Send + Sync**: `ExecutionEngine` (and `ApplicationEngine`) must be `Send`
-///    to cross `.await` points in async/tokio code (see `neo-rpc` session handling).
-///    Using `Rc<RefCell<..>>` would break `Send`.
-/// 3. **Low overhead**: `parking_lot::Mutex` on an uncontended lock is a single
-///    atomic CAS with no syscall, so the practical cost is negligible for the
-///    single-threaded VM execution path.
+/// All shared fields reside in a single `Arc<SharedStatesInner>`, cutting
+/// per-context heap allocations from 6 down to 1 while preserving `Send + Sync`
+/// and `CALL` stack/static-field aliasing semantics.
 #[derive(Clone)]
 pub struct SharedStates {
-    /// Script being executed
-    script: Arc<Script>,
-    /// Evaluation stack for this context (shared across CALL clones; see struct doc)
-    evaluation_stack: Arc<Mutex<EvaluationStack>>,
-    /// Static fields shared across all clones
-    static_fields: Arc<Mutex<Option<Slot>>>,
-    /// Reference counter for garbage collection
-    reference_counter: ReferenceCounter,
-    /// State map matching C# Dictionary<Type, object>
-    states: Arc<RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
+    inner: Arc<SharedStatesInner>,
 }
 
 impl std::fmt::Debug for SharedStates {
@@ -93,46 +94,50 @@ impl SharedStates {
             None => EvaluationStack::new(reference_counter.clone()),
         };
         Self {
-            script,
-            evaluation_stack: Arc::new(Mutex::new(evaluation_stack)),
-            static_fields: Arc::new(Mutex::new(None)),
-            reference_counter,
-            states: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(SharedStatesInner {
+                script,
+                evaluation_stack: Mutex::new(evaluation_stack),
+                static_fields: Mutex::new(None),
+                reference_counter,
+                primary_state: OnceLock::new(),
+                has_override_states: AtomicBool::new(false),
+                extra_states: OnceLock::new(),
+            }),
         }
     }
 
     /// Returns the reference counter for this context.
     #[must_use]
-    pub const fn reference_counter(&self) -> &ReferenceCounter {
-        &self.reference_counter
+    pub fn reference_counter(&self) -> &ReferenceCounter {
+        &self.inner.reference_counter
     }
 
     /// Returns the script being executed.
     #[must_use]
     pub fn script(&self) -> &Script {
-        self.script.as_ref()
+        self.inner.script.as_ref()
     }
 
     /// Returns the script as an `Arc` for cloning.
     #[must_use]
     pub fn script_arc(&self) -> Arc<Script> {
-        Arc::clone(&self.script)
+        Arc::clone(&self.inner.script)
     }
 
     /// Returns the evaluation stack.
     pub fn evaluation_stack(&self) -> parking_lot::MutexGuard<'_, EvaluationStack> {
-        self.evaluation_stack.lock()
+        self.inner.evaluation_stack.lock()
     }
 
     /// Returns a mutable reference to the evaluation stack.
     pub fn evaluation_stack_mut(&self) -> parking_lot::MutexGuard<'_, EvaluationStack> {
-        self.evaluation_stack.lock()
+        self.inner.evaluation_stack.lock()
     }
 
     /// Returns true when static fields are initialized.
     #[must_use]
     pub fn has_static_fields(&self) -> bool {
-        self.static_fields.lock().is_some()
+        self.inner.static_fields.lock().is_some()
     }
 
     /// Detaches the evaluation stack's backing allocation when, and only when,
@@ -145,8 +150,8 @@ impl SharedStates {
     /// the allocation stays where it is. The evaluation stack itself is left in
     /// place and simply starts without storage.
     pub fn take_exclusive_stack_buffer(&mut self) -> Option<Vec<StackItem>> {
-        let stack = Arc::get_mut(&mut self.evaluation_stack)?.get_mut();
-        Some(stack.take_backing_buffer())
+        let inner = Arc::get_mut(&mut self.inner)?;
+        Some(inner.evaluation_stack.get_mut().take_backing_buffer())
     }
 
     /// Executes a closure with mutable access to the shared static fields.
@@ -154,25 +159,25 @@ impl SharedStates {
     where
         F: FnOnce(&mut Option<Slot>) -> R,
     {
-        let mut guard = self.static_fields.lock();
+        let mut guard = self.inner.static_fields.lock();
         f(&mut guard)
     }
 
     /// Checks whether two shared state instances point to the same evaluation stack.
     #[must_use]
     pub fn evaluation_stack_ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.evaluation_stack, &other.evaluation_stack)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Checks whether two shared state instances point to the same static field slot.
     #[must_use]
     pub fn static_fields_ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.static_fields, &other.static_fields)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Sets the static fields.
     pub fn set_static_fields(&mut self, static_fields: Option<Slot>) {
-        *self.static_fields.lock() = static_fields;
+        *self.inner.static_fields.lock() = static_fields;
     }
 
     /// Gets custom data of the specified type. If the data does not exist, create a new one.
@@ -193,21 +198,73 @@ impl SharedStates {
     {
         let type_id = TypeId::of::<T>();
 
-        if let Some(existing) = self.states.read().get(&type_id)
-            && let Some(arc) = existing.downcast_ref::<Arc<Mutex<T>>>()
+        if self.inner.has_override_states.load(Ordering::Acquire)
+            && let Some(map) = self.inner.extra_states.get()
+            && let Some(existing) = map.read().get(&type_id)
+            && let Some(arc) = Arc::clone(existing).downcast::<Mutex<T>>().ok()
         {
-            return Arc::clone(arc);
+            return arc;
         }
 
-        let mut states = self.states.write();
-        if let Some(existing) = states.get(&type_id)
-            && let Some(arc) = existing.downcast_ref::<Arc<Mutex<T>>>()
+        if let Some((primary_id, primary)) = self.inner.primary_state.get() {
+            if *primary_id == type_id
+                && let Ok(arc) = Arc::clone(primary).downcast::<Mutex<T>>()
+            {
+                return arc;
+            }
+        } else {
+            let new_state = Arc::new(Mutex::new(factory()));
+            let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&new_state) as _;
+            match self.inner.primary_state.set((type_id, erased)) {
+                Ok(()) => return new_state,
+                Err(_) => {
+                    if let Some((primary_id, primary)) = self.inner.primary_state.get()
+                        && *primary_id == type_id
+                        && let Ok(arc) = Arc::clone(primary).downcast::<Mutex<T>>()
+                    {
+                        return arc;
+                    }
+                    let map = self
+                        .inner
+                        .extra_states
+                        .get_or_init(|| RwLock::new(HashMap::new()));
+                    let mut states = map.write();
+                    if let Some(existing) = states.get(&type_id)
+                        && let Ok(arc) = Arc::clone(existing).downcast::<Mutex<T>>()
+                    {
+                        return arc;
+                    }
+                    states.insert(
+                        type_id,
+                        Arc::clone(&new_state) as Arc<dyn Any + Send + Sync>,
+                    );
+                    return new_state;
+                }
+            }
+        }
+
+        let map = self
+            .inner
+            .extra_states
+            .get_or_init(|| RwLock::new(HashMap::new()));
+        if let Some(existing) = map.read().get(&type_id)
+            && let Ok(arc) = Arc::clone(existing).downcast::<Mutex<T>>()
         {
-            return Arc::clone(arc);
+            return arc;
+        }
+
+        let mut states = map.write();
+        if let Some(existing) = states.get(&type_id)
+            && let Ok(arc) = Arc::clone(existing).downcast::<Mutex<T>>()
+        {
+            return arc;
         }
 
         let new_state = Arc::new(Mutex::new(factory()));
-        states.insert(type_id, Box::new(Arc::clone(&new_state)));
+        states.insert(
+            type_id,
+            Arc::clone(&new_state) as Arc<dyn Any + Send + Sync>,
+        );
         new_state
     }
 
@@ -218,9 +275,15 @@ impl SharedStates {
         T: 'static + Send + Sync,
     {
         let type_id = TypeId::of::<T>();
-        let state = Arc::new(Mutex::new(value));
+        let state: Arc<dyn Any + Send + Sync> = Arc::new(Mutex::new(value));
 
-        let mut states = self.states.write();
-        states.insert(type_id, Box::new(state));
+        let map = self
+            .inner
+            .extra_states
+            .get_or_init(|| RwLock::new(HashMap::new()));
+        map.write().insert(type_id, state);
+        self.inner
+            .has_override_states
+            .store(true, Ordering::Release);
     }
 }

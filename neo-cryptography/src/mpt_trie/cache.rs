@@ -6,7 +6,7 @@ mod tests;
 pub use global_cache::{
     GLOBAL_NODE_CACHE, GlobalNodeCache, NODE_KEY_PREFIX, get_cache_count, get_cache_stats, node_key,
 };
-pub use snapshot::{MemorySnapshot, MptStoreSnapshot};
+pub use snapshot::{MemorySnapshot, MptEncodedNodes, MptStoreSnapshot};
 
 use super::error::{MptError, MptResult};
 use super::node::Node;
@@ -30,6 +30,11 @@ enum TrackState {
 struct MptTrackable {
     /// Shared with [`GlobalNodeCache`] until a reference-count update detaches it.
     node: Option<Arc<Node>>,
+    /// Pre-serialized node body (without trailing reference varint) staged directly
+    /// from dirty flush, avoiding full `Node::clone()` and `Arc::new()` on the common
+    /// non-full-state build/commit path. Hydrated lazily if resolved before commit.
+    raw_body: Option<(Vec<u8>, NodeType)>,
+    reference: u32,
     state: TrackState,
     initial_ref: u32,
 }
@@ -39,9 +44,40 @@ impl MptTrackable {
         let initial_ref = node.as_ref().map_or(0, |n| n.reference);
         Self {
             node,
+            raw_body: None,
+            reference: initial_ref,
             state: TrackState::None,
             initial_ref,
         }
+    }
+
+    #[inline]
+    fn from_raw_added(body: Vec<u8>, node_type: NodeType) -> Self {
+        Self {
+            node: None,
+            raw_body: Some((body, node_type)),
+            reference: 1,
+            state: TrackState::Added,
+            initial_ref: 0,
+        }
+    }
+
+    fn ensure_hydrated_node(&mut self, hash: &UInt256) -> MptResult<Option<&mut Arc<Node>>> {
+        if self.node.is_none()
+            && let Some((ref body, node_type)) = self.raw_body
+        {
+            let mut full = Vec::with_capacity(body.len() + 5);
+            full.extend_from_slice(body);
+            let encoded = super::node::codec::append_reference(full, node_type, self.reference);
+            let mut reader = MemoryReader::new(&encoded);
+            let mut node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+            if node.node_type == NodeType::HashNode {
+                return Err(MptError::invalid("stored MPT node cannot be a hash node"));
+            }
+            node.set_cached_hash_mut(*hash);
+            self.node = Some(Arc::new(node));
+        }
+        Ok(self.node.as_mut())
     }
 }
 
@@ -58,7 +94,7 @@ pub struct MptScratch {
     pub(crate) batch_ranges: Vec<(usize, usize)>,
     pub(crate) prefetch_frontier: Vec<UInt256>,
     pub(crate) prefetch_active: Vec<usize>,
-    pub(crate) flush_out: Vec<(UInt256, Vec<u8>)>,
+    pub(crate) flush_out: MptEncodedNodes,
 }
 
 impl Default for MptScratch {
@@ -73,7 +109,7 @@ impl Default for MptScratch {
             batch_ranges: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
-            flush_out: Vec::new(),
+            flush_out: MptEncodedNodes::new(),
         }
     }
 }
@@ -325,7 +361,8 @@ where
             return Ok(Some(node));
         }
         let entry = self.resolve_internal(hash)?;
-        Ok(entry.node.as_ref().map(|node| node.as_ref().clone()))
+        let node_opt = entry.ensure_hydrated_node(hash)?;
+        Ok(node_opt.map(|node| node.as_ref().clone()))
     }
 
     /// Batch-resolves cold node hashes from `GlobalNodeCache` and `store.try_multi_get_nodes`,
@@ -477,6 +514,67 @@ where
     /// persistent store. Full-state mode also skips this lookup: its reference counts are
     /// never used to prune history, and [`MptStoreSnapshot::put_full_state`] upserts the
     /// content-addressed body without claiming that the node was previously absent.
+    /// Stages a freshly hashed dirty node using its already-computed preimage body,
+    /// avoiding a full subtree `Node::clone()` and `Arc::new()` on non-full-state commits.
+    pub(crate) fn put_flushed_node_preimage(
+        &mut self,
+        hash: UInt256,
+        node: &mut Node,
+        known_absent_in_store: bool,
+    ) -> MptResult<bool> {
+        let node_type = node.node_type;
+        let preimage = match node.take_hash_preimage_mut() {
+            Some(bytes) => bytes,
+            None => node.to_array_without_reference()?,
+        };
+        node.clear_dirty();
+
+        if known_absent_in_store || self.use_fast_full_state_commit() {
+            return match self.entries.entry(hash) {
+                Entry::Occupied(occupied) => {
+                    let entry = occupied.into_mut();
+                    if entry.node.is_some() || entry.raw_body.is_some() {
+                        entry.reference = entry.reference.saturating_add(1);
+                        if let Some(existing) = entry.node.as_mut() {
+                            Arc::make_mut(existing).reference = entry.reference;
+                        }
+                    } else {
+                        entry.raw_body = Some((preimage, node_type));
+                        entry.reference = 1;
+                    }
+                    entry.state = if entry.initial_ref > 0 {
+                        TrackState::Changed
+                    } else {
+                        TrackState::Added
+                    };
+                    Ok(entry.initial_ref == 0)
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(MptTrackable::from_raw_added(preimage, node_type));
+                    Ok(true)
+                }
+            };
+        }
+
+        let entry = self.resolve_internal(&hash)?;
+        let initial_ref = entry.initial_ref;
+        if entry.node.is_some() || entry.raw_body.is_some() {
+            entry.reference = entry.reference.saturating_add(1);
+            if let Some(existing) = entry.node.as_mut() {
+                Arc::make_mut(existing).reference = entry.reference;
+            }
+        } else {
+            entry.raw_body = Some((preimage, node_type));
+            entry.reference = 1;
+        }
+        entry.state = if initial_ref > 0 {
+            TrackState::Changed
+        } else {
+            TrackState::Added
+        };
+        Ok(initial_ref == 0)
+    }
+
     pub(crate) fn put_node_with_hint(
         &mut self,
         mut node: Node,
@@ -489,11 +587,14 @@ where
             return match self.entries.entry(hash) {
                 Entry::Occupied(occupied) => {
                     let entry = occupied.into_mut();
-                    if let Some(existing) = entry.node.as_mut() {
-                        let next = existing.reference.saturating_add(1);
-                        Arc::make_mut(existing).reference = next;
+                    if entry.node.is_some() || entry.raw_body.is_some() {
+                        entry.reference = entry.reference.saturating_add(1);
+                        if let Some(existing) = entry.node.as_mut() {
+                            Arc::make_mut(existing).reference = entry.reference;
+                        }
                     } else {
                         node.reference = 1;
+                        entry.reference = 1;
                         entry.node = Some(Arc::new(node));
                     }
                     entry.state = if entry.initial_ref > 0 {
@@ -507,6 +608,8 @@ where
                     node.reference = 1;
                     vacant.insert(MptTrackable {
                         node: Some(Arc::new(node)),
+                        raw_body: None,
+                        reference: 1,
                         state: TrackState::Added,
                         initial_ref: 0,
                     });
@@ -517,11 +620,14 @@ where
 
         let entry = self.resolve_internal(&hash)?;
         let initial_ref = entry.initial_ref;
-        if let Some(existing) = entry.node.as_mut() {
-            let next = existing.reference.saturating_add(1);
-            Arc::make_mut(existing).reference = next;
+        if entry.node.is_some() || entry.raw_body.is_some() {
+            entry.reference = entry.reference.saturating_add(1);
+            if let Some(existing) = entry.node.as_mut() {
+                Arc::make_mut(existing).reference = entry.reference;
+            }
         } else {
             node.reference = 1;
+            entry.reference = 1;
             entry.node = Some(Arc::new(node));
         }
         entry.state = if initial_ref > 0 {
@@ -537,17 +643,17 @@ where
     pub fn delete_node(&mut self, hash: UInt256) -> MptResult<()> {
         let entry = self.resolve_internal(&hash)?;
         let initial_ref = entry.initial_ref;
-        let still_referenced = {
-            let Some(slot) = entry.node.as_mut() else {
-                return Ok(());
-            };
-            if slot.reference > 1 {
-                let next = slot.reference - 1;
-                Arc::make_mut(slot).reference = next;
-                true
-            } else {
-                false
+        if entry.node.is_none() && entry.raw_body.is_none() {
+            return Ok(());
+        }
+        let still_referenced = if entry.reference > 1 {
+            entry.reference -= 1;
+            if let Some(slot) = entry.node.as_mut() {
+                Arc::make_mut(slot).reference = entry.reference;
             }
+            true
+        } else {
+            false
         };
         if still_referenced {
             entry.state = if initial_ref > 0 {
@@ -557,6 +663,8 @@ where
             };
         } else {
             entry.node = None;
+            entry.raw_body = None;
+            entry.reference = 0;
             entry.state = if initial_ref > 0 {
                 TrackState::Deleted
             } else {
@@ -585,50 +693,60 @@ where
 
     /// Flushes the pending changes to the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
-        let mut direct_batch = Vec::new();
+        let mut direct_batch = MptEncodedNodes::new();
         self.commit_with_fast_batch(&mut direct_batch)
     }
 
     /// Flushes `direct_batch` (when produced by fused full-state flushing) together
-    /// with any pending cache entries to the underlying store, leaving the outer
-    /// batch vector allocation reusable by the caller.
+    /// with any pending cache entries to the underlying store, leaving the encoded
+    /// arena backing allocations reusable by the caller.
     pub(crate) fn commit_with_fast_batch(
         &mut self,
-        direct_batch: &mut Vec<(UInt256, Vec<u8>)>,
+        direct_batch: &mut MptEncodedNodes,
     ) -> MptResult<()> {
         let active_cache = Self::active_cache(self.node_cache.as_ref(), self.use_global_cache);
         if self.use_fast_full_state_commit() {
             if !self.entries.is_empty() && !direct_batch.is_empty() {
-                direct_batch.retain(|(hash, _)| !self.entries.contains_key(hash));
+                direct_batch.retain(|hash| !self.entries.contains_key(hash));
             }
             if !self.fast_commit_nodes.is_empty() {
-                direct_batch.reserve(self.fast_commit_nodes.len());
-                direct_batch.extend(self.fast_commit_nodes.drain());
+                for (hash, data) in self.fast_commit_nodes.drain() {
+                    direct_batch.push_slice(hash, &data);
+                }
             }
             if !self.entries.is_empty() {
-                direct_batch.reserve(self.entries.len());
-                for (hash, entry) in &self.entries {
+                for (hash, entry) in self.entries.drain() {
                     match entry.state {
                         TrackState::None => {}
                         TrackState::Added | TrackState::Changed => {
-                            let node = entry
-                                .node
-                                .as_ref()
-                                .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
-                            let data = {
+                            let data = if let Some((body, node_type)) = entry.raw_body {
+                                let _timer = MptProfileTimer::new(
+                                    self.profile.as_deref(),
+                                    MptProfileStage::NodeEncode,
+                                );
+                                super::node::codec::append_reference(
+                                    body,
+                                    node_type,
+                                    entry.reference,
+                                )
+                            } else {
+                                let node = entry
+                                    .node
+                                    .as_ref()
+                                    .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
                                 let _timer = MptProfileTimer::new(
                                     self.profile.as_deref(),
                                     MptProfileStage::NodeEncode,
                                 );
                                 node.stored_bytes()?
                             };
-                            direct_batch.push((*hash, data));
+                            direct_batch.push_slice(hash, &data);
                         }
                         TrackState::Deleted => {
                             Self::delete_committed_node(
                                 &self.store,
                                 self.prefix,
-                                hash,
+                                &hash,
                                 active_cache,
                                 self.profile.as_deref(),
                             )?;
@@ -645,26 +763,49 @@ where
                 let _timer =
                     MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeWrite);
                 self.store
-                    .put_full_state_nodes_draining(self.prefix, direct_batch)?;
+                    .put_full_state_nodes_encoded(self.prefix, direct_batch)?;
+                direct_batch.clear();
             }
-            self.entries.clear();
             return Ok(());
         }
 
-        for (hash, entry) in &self.entries {
+        let mut cache_updates = active_cache.map(|_| Vec::with_capacity(self.entries.len()));
+        for (hash, entry) in self.entries.drain() {
             match entry.state {
                 TrackState::None => {}
                 TrackState::Added | TrackState::Changed => {
-                    let node = entry
-                        .node
-                        .as_ref()
-                        .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
-                    let data = {
-                        let _timer = MptProfileTimer::new(
-                            self.profile.as_deref(),
-                            MptProfileStage::NodeEncode,
-                        );
-                        node.stored_bytes()?
+                    let (data, cached_node) = if let Some((body, node_type)) = entry.raw_body {
+                        let data = {
+                            let _timer = MptProfileTimer::new(
+                                self.profile.as_deref(),
+                                MptProfileStage::NodeEncode,
+                            );
+                            super::node::codec::append_reference(body, node_type, entry.reference)
+                        };
+                        let cached = if active_cache.is_some() {
+                            let mut reader = MemoryReader::new(&data);
+                            let mut hydrated =
+                                Node::deserialize(&mut reader).map_err(MptError::from)?;
+                            hydrated.set_cached_hash_mut(hash);
+                            Some(Arc::new(hydrated))
+                        } else {
+                            None
+                        };
+                        (data, cached)
+                    } else {
+                        let node = entry
+                            .node
+                            .as_ref()
+                            .ok_or_else(|| MptError::invalid("cache entry missing node"))?;
+                        let data = {
+                            let _timer = MptProfileTimer::new(
+                                self.profile.as_deref(),
+                                MptProfileStage::NodeEncode,
+                            );
+                            node.stored_bytes()?
+                        };
+                        let cached = active_cache.map(|_| Arc::new(node.to_cached_node(hash)));
+                        (data, cached)
                     };
                     {
                         let _timer = MptProfileTimer::new(
@@ -673,31 +814,32 @@ where
                         );
                         self.store.put_with_hint_node(
                             self.prefix,
-                            hash,
+                            &hash,
                             data,
                             entry.initial_ref == 0,
                         )?;
                     }
-                    if let Some(cache) = active_cache {
-                        let _timer = MptProfileTimer::new(
-                            self.profile.as_deref(),
-                            MptProfileStage::NodeCache,
-                        );
-                        cache.put(*hash, Arc::new(node.to_cached_node(*hash)));
+                    if let (Some(batch), Some(cached)) = (cache_updates.as_mut(), cached_node) {
+                        batch.push((hash, cached));
                     }
                 }
                 TrackState::Deleted => {
                     Self::delete_committed_node(
                         &self.store,
                         self.prefix,
-                        hash,
+                        &hash,
                         active_cache,
                         self.profile.as_deref(),
                     )?;
                 }
             }
         }
-        self.entries.clear();
+        if let (Some(cache), Some(batch)) = (active_cache, cache_updates)
+            && !batch.is_empty()
+        {
+            let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeCache);
+            cache.put_batch(batch);
+        }
         Ok(())
     }
 

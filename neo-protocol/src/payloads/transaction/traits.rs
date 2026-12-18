@@ -75,9 +75,11 @@ impl WitnessData for Transaction {
     }
     fn witnesses_mut(&mut self) -> Vec<&mut Witness> {
         // Invalidate cached wire/computed sizes before yielding mutable witness refs.
-        *self._size.lock() = None;
+        self._size.store(0, std::sync::atomic::Ordering::Relaxed);
         let inner = self.inner_mut();
-        *inner._wire_size.lock() = None;
+        inner
+            ._wire_size
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         inner.witnesses.iter_mut().collect()
     }
 }

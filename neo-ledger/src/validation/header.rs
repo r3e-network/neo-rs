@@ -123,13 +123,17 @@ fn log_self_validation_failure(
 }
 
 /// Reads `(current_height, exec_fee_factor)` once for header witness fee calculation.
+///
+/// C# `Header.Verify` delegates to `VerifyWitnesses` -> `ApplicationEngine.Create(Verification)`,
+/// which reads `Policy.GetExecPicoFeeFactor` at `persistingIndex = CurrentIndex + 1`.
 pub fn header_witness_fee_params(
     snapshot: &PersistenceDataCache,
     settings: &ProtocolSettings,
 ) -> (u32, i64) {
     let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let verify_height = height.saturating_add(1);
     let exec_fee_factor = PolicyContract::new()
-        .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, height)
+        .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, verify_height)
         .unwrap_or(
             (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
                 * neo_smart_contract::application_engine::FEE_FACTOR as u32) as i64,
@@ -354,8 +358,10 @@ pub fn verify_header(
 }
 
 /// Verifies `header` against the tail of `header_cache`, falling back to `store_cache` when empty
-/// or when the cached tip does not link to `header`. A verified header that extends the cached
-/// chain is appended to `header_cache`.
+/// or when the cached tip does not link to `header`.
+///
+/// Matching C# `Header.Verify(settings, snapshot, headerCache)`, this function does not mutate
+/// `header_cache` — callers explicitly insert only future headers (`index > current_height + 1`).
 pub fn verify_header_with_cache(
     header: &Header,
     settings: &ProtocolSettings,
@@ -370,7 +376,7 @@ pub fn verify_header_with_cache(
             "header_cache empty, falling back to full verification"
         );
     }
-    let verified = match cached_prev {
+    match cached_prev {
         Some(tip) => {
             let extends_tip = header.index() == tip.index.saturating_add(1)
                 && tip
@@ -390,11 +396,7 @@ pub fn verify_header_with_cache(
             }
         }
         None => verify_header(header, settings, store_cache),
-    };
-    if verified {
-        let _ = header_cache.add_linked(header.clone());
     }
-    verified
 }
 
 /// Verifies `header` as the successor of `prev_header`.

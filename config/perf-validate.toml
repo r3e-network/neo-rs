@@ -42,7 +42,7 @@ max_files = 4
 
 [blockchain]
 block_time = 15000
-max_transactions_per_block = 512
+max_transactions_per_block = 200
 
 [mempool]
 max_transactions = 50000

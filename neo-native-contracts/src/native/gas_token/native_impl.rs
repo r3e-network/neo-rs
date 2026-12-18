@@ -388,11 +388,14 @@ impl NativeContract for GasToken {
         // GasToken OnPersist has no height- or hardfork-dependent branch (both
         // the burn and the mint are driven purely by block transactions), so this
         // early return cannot hide a per-height transition.
-        if engine
-            .persisting_block()
-            .is_some_and(|block| block.transactions.is_empty())
+        if let Some(block) = engine.persisting_block()
+            && block.transactions.is_empty()
         {
-            return Ok(());
+            let vc =
+                usize::try_from(engine.protocol_settings().validators_count.max(0)).unwrap_or(0);
+            if vc == 0 || usize::from(block.header.primary_index()) < vc {
+                return Ok(());
+            }
         }
 
         let block = engine
@@ -559,32 +562,38 @@ impl NativeContract for GasToken {
             ));
         }
 
-        // Mint total network fee to the primary consensus node
-        if total_network_fee > 0 {
-            let neo_token = NeoToken::new();
-            let validators = neo_token
-                .get_next_block_validators_snapshot(
-                    snapshot_ref,
-                    usize::try_from(engine.protocol_settings().validators_count.max(0))
-                        .unwrap_or(0),
-                    engine.protocol_settings(),
-                )
-                .unwrap_or_else(|_| engine.protocol_settings().standby_validators());
+        // C# GasToken.cs:55-57 resolves `validators[PersistingBlock.PrimaryIndex]` and faults
+        // with IndexOutOfRangeException when `PrimaryIndex` is out of bounds. Keep synthetic
+        // zero-validator test networks working when `total_network_fee == 0`, while rejecting
+        // any out-of-bounds `PrimaryIndex` whenever validators exist or fees are minted.
+        let primary_index = block.header.primary_index() as usize;
+        let neo_token = NeoToken::new();
+        let validators = neo_token
+            .get_next_block_validators_snapshot(
+                snapshot_ref,
+                usize::try_from(engine.protocol_settings().validators_count.max(0)).unwrap_or(0),
+                engine.protocol_settings(),
+            )
+            .unwrap_or_else(|_| engine.protocol_settings().standby_validators());
+        if !validators.is_empty() {
+            let primary_validator = validators.get(primary_index).ok_or_else(|| {
+                CoreError::native_contract(format!(
+                    "PrimaryIndex {primary_index} is out of range for {} validators",
+                    validators.len()
+                ))
+            })?;
 
-            if !validators.is_empty() {
-                let primary_index = block.header.primary_index() as usize;
-                if primary_index < validators.len() {
-                    let primary_validator = &validators[primary_index];
-                    let primary_account =
-                        neo_smart_contract::contract::Contract::create_signature_contract(
-                            primary_validator.clone(),
-                        )
-                        .script_hash();
-                    let amount = i128::from(total_network_fee);
-                    if !self.try_mint_plain_i128(engine, contract_hash, &primary_account, amount)? {
-                        let mint_amount = BigInt::from(total_network_fee);
-                        self.mint(engine, &primary_account, &mint_amount, false)?;
-                    }
+            // Mint total network fee to the primary consensus node.
+            if total_network_fee > 0 {
+                let primary_account =
+                    neo_smart_contract::contract::Contract::create_signature_contract(
+                        primary_validator.clone(),
+                    )
+                    .script_hash();
+                let amount = i128::from(total_network_fee);
+                if !self.try_mint_plain_i128(engine, contract_hash, &primary_account, amount)? {
+                    let mint_amount = BigInt::from(total_network_fee);
+                    self.mint(engine, &primary_account, &mint_amount, false)?;
                 }
             }
         }

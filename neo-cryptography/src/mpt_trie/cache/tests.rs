@@ -273,7 +273,8 @@ mod integration_tests {
             MptCache::with_node_cache(store, NODE_KEY_PREFIX, Some(Arc::clone(&node_cache)));
         cache.set_full_state(true);
         let bytes = leaf.stored_bytes().unwrap();
-        let mut batch = vec![(hash, bytes)];
+        let mut batch = MptEncodedNodes::new();
+        batch.push_slice(hash, &bytes);
         cache.commit_with_fast_batch(&mut batch).unwrap();
         assert!(node_cache.get(&hash).is_none());
     }

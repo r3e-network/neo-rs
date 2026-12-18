@@ -290,7 +290,7 @@ fn relay_contribution_credits_only_a_block_that_passed() {
 
 #[test]
 fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
-    use super::{PeerFault, relay_fault};
+    use super::relay_fault;
 
     for result in [
         VerifyResult::Succeed,
@@ -315,9 +315,10 @@ fn relay_fault_ignores_neutral_verdicts_and_non_blocks() {
         relay_fault(InventoryType::Transaction, VerifyResult::Invalid),
         None
     );
+    // Extensible payloads must not score/disconnect peers (C# TaskManager only disconnects on invalid Block).
     assert_eq!(
         relay_fault(InventoryType::Extensible, VerifyResult::Invalid),
-        Some(PeerFault::InvalidMessage)
+        None
     );
 }
 

@@ -299,10 +299,11 @@ pub(super) enum TransactionVmStatePatch {
 }
 
 /// Attempts to patch the VM-state item of a stored transaction record in place,
-/// avoiding a full record decode/re-encode copy when the encoded length matches.
+/// avoiding a full record decode/re-encode copy even when the `HF_Huyao` BigInt
+/// tail grows from 2 bytes (`VMState::NONE`) to 3 bytes (`VMState::HALT`/`FAULT`).
 #[inline]
 pub(super) fn patch_transaction_record_vm_state_in_place(
-    bytes: &mut [u8],
+    bytes: &mut Vec<u8>,
     vm_state: VMState,
 ) -> TransactionVmStatePatch {
     if bytes.first().copied() == Some(STACK_ITEM_STRUCT) {
@@ -311,15 +312,20 @@ pub(super) fn patch_transaction_record_vm_state_in_place(
         };
         let mut encoded = [0u8; 3];
         let encoded_len = encode_u8_bigint_stack(vm_state.to_byte(), &mut encoded);
-        let tail = &mut bytes[offset..];
+        let tail = &bytes[offset..];
         if tail == &encoded[..encoded_len] {
             return TransactionVmStatePatch::Unchanged;
         }
         if tail.len() == encoded_len {
-            tail.copy_from_slice(&encoded[..encoded_len]);
+            bytes[offset..].copy_from_slice(&encoded[..encoded_len]);
             return TransactionVmStatePatch::Patched;
         }
-        return TransactionVmStatePatch::Fallback;
+        // `serialize_transaction_state_direct` reserves +3 bytes for the VM-state tail,
+        // so growing from 2 bytes (`NONE`) to 3 bytes (`HALT`/`FAULT`) happens in-place
+        // with zero reallocation and a single DataCache write lock.
+        bytes.truncate(offset);
+        bytes.extend_from_slice(&encoded[..encoded_len]);
+        return TransactionVmStatePatch::Patched;
     }
 
     if bytes.len() < 6 || bytes[0] != RECORD_KIND_TRANSACTION {
@@ -662,5 +668,27 @@ mod tests {
             };
             assert_eq!(block_index, index);
         }
+
+        // Verify in-place VM-state patch handles 2-byte `NONE` -> 3-byte `HALT`/`FAULT`
+        // growth without falling back to a full copy.
+        let mut record_bytes = serialize_transaction_state_direct(&tx, 42, VMState::NONE.to_byte())
+            .expect("direct NONE record");
+        let initial_cap = record_bytes.capacity();
+        assert!(matches!(
+            patch_transaction_record_vm_state_in_place(&mut record_bytes, VMState::HALT),
+            TransactionVmStatePatch::Patched
+        ));
+        assert_eq!(
+            record_bytes.capacity(),
+            initial_cap,
+            "in-place patch should reuse reserved capacity without reallocating"
+        );
+        let expected_halt = serialize_transaction_state_direct(&tx, 42, VMState::HALT.to_byte())
+            .expect("direct HALT record");
+        assert_eq!(record_bytes, expected_halt);
+        assert!(matches!(
+            patch_transaction_record_vm_state_in_place(&mut record_bytes, VMState::HALT),
+            TransactionVmStatePatch::Unchanged
+        ));
     }
 }

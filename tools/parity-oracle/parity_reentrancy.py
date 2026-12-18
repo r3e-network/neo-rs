@@ -459,4 +459,207 @@ def suite_deep_reentrancy_iterators(
             exp_states=[["HALT"], ["FAULT"], ["HALT"], ["HALT"]] if exec_mode == "single" else None,
         )
 
+    # ==================================================================
+    # 4. Re-entrant ContractManagement.destroy during onNEP17Payment
+    #    (Gorgon+ BlockAccountInternal -> VoteInternal -> GAS.Mint -> onNEP17Payment)
+    # ==================================================================
+    neo_le = hashes["NeoToken"]
+    # Contract ReentDestroy:
+    # - doDestroy(): calls ContractManagement.destroy()
+    # - onNEP17Payment(from, amount, data): if mode_storage == 1, re-entrantly calls ContractManagement.destroy()
+    # - setReentrant(flag): stores flag in storage key "re"
+    asm_rd = _Asm(api)
+    # offset 0: doDestroy() -> Void
+    (
+        asm_rd
+        .op("NEWARRAY0").push_int(call_all).push_str("destroy").push_bytes(cm_le).syscall("System.Contract.Call").op("DROP")
+        .op("RET")
+    )
+    off_rd_set = asm_rd.offset()
+    # setReentrant(flag: Integer) -> Void
+    (
+        asm_rd
+        .op("INITSLOT", bytes([0, 1]))
+        .op("LDARG0").push_str("re").syscall("System.Storage.GetContext").syscall("System.Storage.Put")
+        .op("RET")
+    )
+    off_rd_pay = asm_rd.offset()
+    # onNEP17Payment(from, amount, data) -> Void
+    (
+        asm_rd
+        .op("INITSLOT", bytes([0, 3]))
+        .push_str("re").syscall("System.Storage.GetReadOnlyContext").syscall("System.Storage.Get")
+        .op("DUP").op("ISNULL").jump("JMPIF_L", "rd_pay_done")
+        .push_int(1).op("NUMEQUAL").jump("JMPIFNOT_L", "rd_pay_ret")
+        .op("NEWARRAY0").push_int(call_all).push_str("destroy").push_bytes(cm_le).syscall("System.Contract.Call").op("DROP")
+        .op("RET")
+        .label("rd_pay_done")
+        .op("DROP")
+        .label("rd_pay_ret")
+        .op("RET")
+    )
+    code_rd = asm_rd.build()
+    api.get("record_script", lambda _h: None)(code_rd.hex())
+    nef_rd = build_nef3_with_tokens(api, code_rd, [])
+    hash_rd = _deploy_hash(api, bft_acct, nef_rd, "ReentDestroy")
+    man_rd = _manifest(
+        "ReentDestroy",
+        [
+            {"name": "doDestroy", "parameters": [], "returntype": "Void", "offset": 0, "safe": False},
+            {"name": "setReentrant", "parameters": [{"name": "flag", "type": "Integer"}], "returntype": "Void", "offset": off_rd_set, "safe": False},
+            {
+                "name": "onNEP17Payment",
+                "parameters": [
+                    {"name": "from", "type": "Hash160"},
+                    {"name": "amount", "type": "Integer"},
+                    {"name": "data", "type": "Any"},
+                ],
+                "returntype": "Void",
+                "offset": off_rd_pay,
+                "safe": False,
+            },
+        ],
+    )
+    # Block 1: deploy ReentDestroy and fund it with 10 NEO (not re-entrant yet)
+    tx_rd_b1 = build_custom_tx(
+        api, [(bft_acct, 0x80)],
+        sb_cls()
+        .call_contract(cm_le, "deploy", call_all, [lambda s: s.push_bytes(nef_rd), lambda s: s.push_str(man_rd)]).op("DROP")
+        .call_contract(neo_le, "transfer", call_all, [
+            lambda s: s.push_bytes(bft_acct),
+            lambda s: s.push_bytes(hash_rd),
+            lambda s: s.push_int(10),
+            lambda s: s.op("PUSHNULL"),
+        ]).op("ASSERT")
+        .op("RET").to_bytes(),
+        sys_fee=5_000_000_000, nonce=3910,
+    )
+    # Block 2 (non-reentrant destroy with unclaimed GAS): must HALT on both gorgon and huyao
+    tx_rd_destroy_ok = build_custom_tx(
+        api, [(bft_acct, 0x01)],
+        sb_cls().call_contract(hash_rd, "doDestroy", call_all, []).op("DROP").op("RET").to_bytes(),
+        sys_fee=500_000_000, nonce=3911,
+    )
+    # Block 2 (reentrant destroy): enable reentrancy then call doDestroy() -> inner destroy adds
+    # Prefix_BlockedAccount[hash_rd], so outer SnapshotCache.Add MUST FAULT on Gorgon!
+    tx_rd_destroy_reent = build_custom_tx(
+        api, [(bft_acct, 0x01)],
+        sb_cls()
+        .call_contract(hash_rd, "setReentrant", call_all, [lambda s: s.push_int(1)]).op("DROP")
+        .call_contract(hash_rd, "doDestroy", call_all, []).op("DROP")
+        .op("RET").to_bytes(),
+        sys_fee=500_000_000, nonce=3912,
+    )
+    for hf in ("gorgon", "huyao"):
+        check(
+            f"destroy_with_unclaimed_gas_{hf}",
+            {
+                "op": "exec_blocks",
+                "hardfork": hf,
+                "mode": "single",
+                "blocks": [
+                    {"txs": [tx_rd_b1.hex()]},
+                    {"txs": [tx_rd_destroy_ok.hex()]},
+                ],
+                "gas_balances": [{"account": bft_acct.hex(), "amount": "500000000000"}],
+            },
+            exp_states=[["HALT"], ["HALT"]],
+        )
+    check(
+        "reentrant_destroy_on_nep17_payment_gorgon_fault",
+        {
+            "op": "exec_blocks",
+            "hardfork": "gorgon",
+            "mode": "single",
+            "blocks": [
+                {"txs": [tx_rd_b1.hex()]},
+                {"txs": [tx_rd_destroy_reent.hex()]},
+            ],
+            "gas_balances": [{"account": bft_acct.hex(), "amount": "500000000000"}],
+        },
+        exp_states=[["HALT"], ["FAULT"]],
+    )
+
+    # ==================================================================
+    # 5. TemporaryStorage PostPersist expiry in simple-GAS-transfer block
+    #    (verifies SimpleTxFastState never skips TemporaryStorage cleanup)
+    # ==================================================================
+    temp_le = hashes["TemporaryStorage"]
+    ts_put = (
+        sb_cls()
+        .op("INITSLOT", bytes([0, 1]))
+        .call_contract(temp_le, "put", call_all, [
+            lambda s: s.push_bytes(b"fk"),
+            lambda s: s.push_bytes(b"fv"),
+            lambda s: s.op("LDARG0"),
+        ]).op("DROP")
+        .op("RET")
+        .to_bytes()
+    )
+    ts_get_off = len(ts_put)
+    ts_get = (
+        sb_cls()
+        .call_contract(temp_le, "get", call_all, [lambda s: s.push_bytes(b"fk")])
+        .op("RET")
+        .to_bytes()
+    )
+    ts_code = ts_put + ts_get
+    api.get("record_script", lambda _h: None)(ts_code.hex())
+    ts_nef = build_nef3_with_tokens(api, ts_code, [])
+    ts_hash = _deploy_hash(api, bft_acct, ts_nef, "TempSimpleFast")
+    ts_man = _manifest(
+        "TempSimpleFast",
+        [
+            {"name": "putExp", "parameters": [{"name": "ttl", "type": "Integer"}], "returntype": "Void", "offset": 0, "safe": False},
+            {"name": "getExp", "parameters": [], "returntype": "ByteArray", "offset": ts_get_off, "safe": True},
+        ],
+    )
+    t_ts_b1 = 1_700_000_015_000
+    t_ts_b2 = t_ts_b1 + 30_000
+    t_ts_b3 = t_ts_b2 + 15_000
+    tx_ts_b1 = build_custom_tx(
+        api, [(bft_acct, 0x80)],
+        sb_cls()
+        .call_contract(cm_le, "deploy", call_all, [lambda s: s.push_bytes(ts_nef), lambda s: s.push_str(ts_man)]).op("DROP")
+        .call_contract(ts_hash, "putExp", call_all, [lambda s: s.push_int(t_ts_b1 + 5_000)]).op("DROP")
+        .op("RET").to_bytes(),
+        sys_fee=5_000_000_000, nonce=3920,
+    )
+    # Block 2: ONLY a plain GAS.transfer (canonical SimpleTxFastState candidate!)
+    plain_recip = bytes([0x61]) * 20
+    tx_ts_b2_simple_gas = build_custom_tx(
+        api, [(bft_acct, 0x01)],
+        sb_cls()
+        .call_contract(gas_le, "transfer", call_all, [
+            lambda s: s.push_bytes(bft_acct),
+            lambda s: s.push_bytes(plain_recip),
+            lambda s: s.push_int(1_000_000),
+            lambda s: s.op("PUSHNULL"),
+        ]).op("ASSERT").to_bytes(),
+        sys_fee=50_000_000, nonce=3921,
+    )
+    tx_ts_b3_check = build_custom_tx(
+        api, [(bft_acct, 0x01)],
+        sb_cls()
+        .call_contract(ts_hash, "getExp", call_all, []).op("ISNULL").op("ASSERT")
+        .op("RET").to_bytes(),
+        sys_fee=50_000_000, nonce=3922,
+    )
+    for exec_mode in ("single", "batch"):
+        check(
+            f"temp_storage_expiry_simple_gas_transfer_block_{exec_mode}",
+            {
+                "op": "exec_blocks",
+                "hardfork": "huyao",
+                "mode": exec_mode,
+                "blocks": [
+                    {"timestamp": t_ts_b1, "txs": [tx_ts_b1.hex()]},
+                    {"timestamp": t_ts_b2, "txs": [tx_ts_b2_simple_gas.hex()]},
+                    {"timestamp": t_ts_b3, "txs": [tx_ts_b3_check.hex()]},
+                ],
+                "gas_balances": [{"account": bft_acct.hex(), "amount": "500000000000"}],
+            },
+            exp_states=[["HALT"], ["HALT"], ["HALT"]] if exec_mode == "single" else None,
+        )
+
     return count

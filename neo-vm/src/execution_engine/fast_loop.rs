@@ -449,6 +449,61 @@ impl ExecutionEngine {
                                 executed += 4;
                                 spent_femto += total;
                                 ip += 4;
+                                // Tight inner scan directly over raw `script_bytes` for consecutive
+                                // `[PUSH0..=16, PUSH0..=16, ADD, DROP]` quads (all 1-byte operandless
+                                // opcodes, so every 4-byte advance preserves valid instruction boundaries).
+                                let uniform_quad_cost = match plan {
+                                    None => Some(0u64),
+                                    Some(p) => {
+                                        let c_add = p.opcode_femto[op::ADD as usize];
+                                        let c_drop = p.opcode_femto[op::DROP as usize];
+                                        if c_add != FAST_GAS_SLOW_OPCODE
+                                            && c_drop != FAST_GAS_SLOW_OPCODE
+                                            && (op::PUSH0..=op::PUSH16)
+                                                .all(|b| p.opcode_femto[b as usize] == cost)
+                                        {
+                                            cost.checked_mul(2)
+                                                .and_then(|c| c.checked_add(c_add))
+                                                .and_then(|c| c.checked_add(c_drop))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(quad_cost) = uniform_quad_cost {
+                                    let max_by_insns =
+                                        usize::try_from((max_instructions - executed) / 4)
+                                            .unwrap_or(usize::MAX);
+                                    let max_by_budget = match plan {
+                                        Some(p) if quad_cost > 0 => usize::try_from(
+                                            (p.budget_femto - spent_femto) / quad_cost,
+                                        )
+                                        .unwrap_or(usize::MAX),
+                                        _ => usize::MAX,
+                                    };
+                                    let max_quads = max_by_insns.min(max_by_budget);
+                                    let mut ran = 0usize;
+                                    while ran < max_quads && ip + 3 < script_bytes.len() {
+                                        let b0 = script_bytes[ip];
+                                        let b1 = script_bytes[ip + 1];
+                                        let b2 = script_bytes[ip + 2];
+                                        let b3 = script_bytes[ip + 3];
+                                        if (op::PUSH0..=op::PUSH16).contains(&b0)
+                                            && (op::PUSH0..=op::PUSH16).contains(&b1)
+                                            && b2 == op::ADD
+                                            && b3 == op::DROP
+                                        {
+                                            ip += 4;
+                                            ran += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if ran > 0 {
+                                        executed += (ran as u64) * 4;
+                                        spent_femto += (ran as u64) * quad_cost;
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -924,33 +979,156 @@ impl ExecutionEngine {
                                         && remaining_insns >= 4
                                         && ip + 3 < packed.len()
                                     {
-                                        // 4-op `LDLOCx / INC / DUP / STLOCx` idiom.
+                                        // 4-op `LDLOCx / INC / DUP / STLOCx` idiom, and the
+                                        // 6-op counted self-loop superinstruction:
+                                        // `LDLOCx / INC / DUP / STLOCx / PUSH_INT / JMPcc -> ip`.
                                         let i3 = packed[ip + 3];
                                         if i3.opcode == stloc_op
                                             && i3.size == 1
-                                            && let Some(total) = fused_cost4(
-                                                plan,
-                                                op::INC,
-                                                op::DUP,
-                                                stloc_op,
-                                                cost,
-                                                remaining_budget,
-                                            )
                                             && let Some(slot) = locals.as_mut()
                                             && let Some(slot_ref) = slot.items_mut().get_mut(idx)
                                             && !is_compound(slot_ref)
                                             && let Some(v) = fast_i64(slot_ref)
-                                            && let Some(next) = v.checked_add(1)
                                         {
-                                            let next_item =
-                                                StackItem::Integer(VmInteger::Small(next));
-                                            *slot_ref = next_item.clone();
-                                            items.push(next_item);
-                                            ref_count += 1;
-                                            executed += 4;
-                                            spent_femto += total;
-                                            ip += 4;
-                                            continue;
+                                            if remaining_insns >= 6
+                                                && ip + 4 < packed.len()
+                                                && let p4 = packed[ip + 4]
+                                                && let Some(imm_val) = packed_push_int_value(p4)
+                                                && let ip_jmp = ip + 4 + usize::from(p4.size)
+                                                && ip_jmp < packed.len()
+                                                && let j5 = packed[ip_jmp]
+                                                && (op::JMPEQ..=op::JMPLE_L).contains(&j5.opcode)
+                                                && j5.size != 0
+                                                && j5.jump_target() == Some(ip)
+                                                && let Some(iter_cost) = fused_cost_after(
+                                                    plan,
+                                                    [
+                                                        op::INC,
+                                                        op::DUP,
+                                                        stloc_op,
+                                                        p4.opcode,
+                                                        j5.opcode,
+                                                    ],
+                                                    cost,
+                                                    remaining_budget,
+                                                )
+                                            {
+                                                let max_by_insns =
+                                                    (max_instructions - executed) / 6;
+                                                let max_by_gas = match plan {
+                                                    Some(p) if iter_cost > 0 => {
+                                                        (p.budget_femto - spent_femto) / iter_cost
+                                                    }
+                                                    _ => u64::MAX,
+                                                };
+                                                let max_by_i64 =
+                                                    (i128::from(i64::MAX) - i128::from(v)) as u64;
+                                                let budget_iters =
+                                                    max_by_insns.min(max_by_gas).min(max_by_i64);
+                                                if budget_iters > 0 {
+                                                    let needed_to_exit: Option<u64> = match j5
+                                                        .opcode
+                                                    {
+                                                        op::JMPLT | op::JMPLT_L => {
+                                                            if i128::from(v) + 1
+                                                                >= i128::from(imm_val)
+                                                            {
+                                                                Some(1)
+                                                            } else {
+                                                                Some(
+                                                                    (i128::from(imm_val)
+                                                                        - i128::from(v))
+                                                                        as u64,
+                                                                )
+                                                            }
+                                                        }
+                                                        op::JMPLE | op::JMPLE_L => {
+                                                            if v >= imm_val {
+                                                                Some(1)
+                                                            } else {
+                                                                Some(
+                                                                    (i128::from(imm_val)
+                                                                        - i128::from(v)
+                                                                        + 1)
+                                                                        as u64,
+                                                                )
+                                                            }
+                                                        }
+                                                        op::JMPNE | op::JMPNE_L => {
+                                                            if imm_val > v {
+                                                                Some(
+                                                                    (i128::from(imm_val)
+                                                                        - i128::from(v))
+                                                                        as u64,
+                                                                )
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        op::JMPEQ | op::JMPEQ_L => {
+                                                            if i128::from(v) + 1
+                                                                == i128::from(imm_val)
+                                                            {
+                                                                Some(2)
+                                                            } else {
+                                                                Some(1)
+                                                            }
+                                                        }
+                                                        op::JMPGT | op::JMPGT_L => {
+                                                            if i128::from(v) < i128::from(imm_val) {
+                                                                Some(1)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        op::JMPGE | op::JMPGE_L => {
+                                                            if i128::from(v) + 1
+                                                                < i128::from(imm_val)
+                                                            {
+                                                                Some(1)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        _ => unreachable!(),
+                                                    };
+                                                    let (iters, exited) = match needed_to_exit {
+                                                        Some(n) if n <= budget_iters => (n, true),
+                                                        _ => (budget_iters, false),
+                                                    };
+                                                    let final_val =
+                                                        (i128::from(v) + i128::from(iters)) as i64;
+                                                    executed += iters * 6;
+                                                    spent_femto += iters * iter_cost;
+                                                    *slot_ref = StackItem::Integer(
+                                                        VmInteger::Small(final_val),
+                                                    );
+                                                    if exited {
+                                                        ip = ip_jmp + usize::from(j5.size);
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            if let Some(next) = v.checked_add(1)
+                                                && let Some(total) = fused_cost4(
+                                                    plan,
+                                                    op::INC,
+                                                    op::DUP,
+                                                    stloc_op,
+                                                    cost,
+                                                    remaining_budget,
+                                                )
+                                            {
+                                                let next_item =
+                                                    StackItem::Integer(VmInteger::Small(next));
+                                                *slot_ref = next_item.clone();
+                                                items.push(next_item);
+                                                ref_count += 1;
+                                                executed += 4;
+                                                spent_femto += total;
+                                                ip += 4;
+                                                continue;
+                                            }
                                         }
                                     }
                                 } else if ref_count + 2 <= max_stack
@@ -1527,7 +1705,7 @@ mod tests {
         assert_burst_matches_step_by_step(arith_bytes.clone(), 1, ExecutionEngineLimits::default());
 
         // Hit max_instructions mid-fusion and hit tight max_stack_size during DUP.
-        for max_insns in [5, 6, 7, 8, 9, 10, 200] {
+        for max_insns in [5, 6, 7, 8, 9, 10, 11, 15, 200] {
             let mut limits = ExecutionEngineLimits::default();
             limits.max_instructions = max_insns;
             assert_burst_matches_step_by_step(arith_bytes.clone(), 1, limits);

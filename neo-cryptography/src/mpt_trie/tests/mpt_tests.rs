@@ -509,3 +509,20 @@ pub(super) fn seeded_three_thousand_key_trie(
     drop(trie);
     Trie::new_with_node_cache(store, root, full_state, None)
 }
+
+#[test]
+fn trie_accepts_csharp_empty_root_hash_as_empty_trie() {
+    let store = Arc::new(MockStore::new());
+    let empty_hash = Trie::<MockStore>::empty_root_hash();
+    assert_eq!(empty_hash, crate::mpt_trie::Node::new().hash());
+
+    let mut trie = Trie::new(store.clone(), Some(empty_hash), true);
+    assert_eq!(trie.root_hash(), None);
+    assert_eq!(trie.get(b"missing").unwrap(), None);
+    trie.put(b"k", b"v").unwrap();
+    assert_eq!(trie.get(b"k").unwrap(), Some(b"v".to_vec()));
+
+    let mut trie_cached = Trie::new_with_node_cache(store, Some(empty_hash), true, None);
+    assert_eq!(trie_cached.root_hash(), None);
+    assert_eq!(trie_cached.get(b"missing").unwrap(), None);
+}

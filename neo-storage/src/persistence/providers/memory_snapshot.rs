@@ -358,6 +358,38 @@ impl StoreSnapshot for MemorySnapshot {
         }
     }
 
+    fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let batch = self.write_batch.read();
+        let state = self.state.read();
+        let latest = self.version >= state.version;
+        let mut out = Vec::with_capacity(keys.len());
+        if batch.is_empty() {
+            if latest {
+                for &key in keys {
+                    out.push(state.data.get(key).cloned());
+                }
+            } else {
+                for &key in keys {
+                    out.push(state.get_at_version(self.version, key));
+                }
+            }
+        } else {
+            for &key in keys {
+                if let Some(batch_value) = batch.get(key) {
+                    out.push(batch_value.clone());
+                } else if latest {
+                    out.push(state.data.get(key).cloned());
+                } else {
+                    out.push(state.get_at_version(self.version, key));
+                }
+            }
+        }
+        out
+    }
+
     fn seek_limited_bytes(
         &self,
         key_prefix: Option<&[u8]>,

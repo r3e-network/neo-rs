@@ -221,17 +221,18 @@ fn contract_call_native_handler(
             (state_arc, stack_len)
         };
         let (script_hash, method_name, arg_count, return_type, parameter_types) = {
-            let state = state_arc.lock();
+            let mut state = state_arc.lock();
             let script_hash = state
                 .script_hash
                 .ok_or_else(|| "Native contract context missing script hash".to_string())?;
             let method_name = state
                 .method_name
-                .clone()
+                .take()
                 .ok_or_else(|| "Native contract context missing method name".to_string())?;
             let arg_count = state.argument_count;
-            let return_type = state.return_type;
-            let parameter_types = state.parameter_types.clone();
+            state.argument_count = 0;
+            let return_type = state.return_type.take();
+            let parameter_types = std::mem::take(&mut state.parameter_types);
             (
                 script_hash,
                 method_name,
@@ -263,6 +264,7 @@ fn contract_call_native_handler(
         let limits = *engine.limits();
         let mut args = Vec::with_capacity(arg_count);
         let mut null_mask: u32 = 0;
+        let mut any_null_mask: u32 = 0;
         let mut any_items: Option<Vec<Option<StackItem>>> = None;
         let mut extra_pops: usize = 0;
         for index in 0..arg_count {
@@ -282,7 +284,11 @@ fn contract_call_native_handler(
             }
             let bytes = match parameter_types.get(index) {
                 Some(ContractParameterType::Any) => {
-                    any_items.get_or_insert_with(|| vec![None; arg_count])[index] = Some(item);
+                    if matches!(item, StackItem::Null) && index < 32 {
+                        any_null_mask |= 1u32 << index;
+                    } else {
+                        any_items.get_or_insert_with(|| vec![None; arg_count])[index] = Some(item);
+                    }
                     Vec::new()
                 }
                 Some(ContractParameterType::InteropInterface) => stack_item_to_interop_bytes(item)?,
@@ -322,6 +328,7 @@ fn contract_call_native_handler(
             .replace(NativeArgNullMask(null_mask));
         let next_any_args = any_items.map(NativeAnyArgs);
         let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+        let prev_any_null_mask = std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
         let profiler = app.profiler.clone();
         let started = profiler.as_ref().map(|_| std::time::Instant::now());
         let call_result = app.invoke_prepared_native_contract(prepared, &args);
@@ -330,15 +337,9 @@ fn contract_call_native_handler(
         }
         app.native_arg_null_mask = prev_null_mask;
         app.native_any_args = prev_any_args;
+        app.native_any_null_mask = prev_any_null_mask;
         let stack_override =
             std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
-        {
-            let mut state = state_arc.lock();
-            state.argument_count = 0;
-            state.method_name = None;
-            state.return_type = None;
-            state.parameter_types.clear();
-        }
         let result_bytes = match call_result {
             Ok(bytes) => bytes,
             Err(e) => return Err(e.to_string()),

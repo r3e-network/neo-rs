@@ -1,10 +1,11 @@
 // Transaction construction, caches, accessors, and hashing.
 use super::{Signer, Transaction, TransactionAttribute, TransactionInner, Witness};
-use crate::payloads::{cached_sha256, encode_hash_data};
+use crate::payloads::encode_hash_data;
 use neo_codec::{IoResult, MemoryReader, Serializable};
+use neo_cryptography::Crypto;
 use neo_primitives::{TransactionAttributeType, UInt160, UInt256, random};
-use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 impl Transaction {
     /// Creates a transaction with a random little-endian nonce.
@@ -20,10 +21,10 @@ impl Transaction {
                 attributes: Vec::new(),
                 script: Vec::new(),
                 witnesses: Vec::new(),
-                _hash: Mutex::new(None),
-                _wire_size: Mutex::new(None),
+                _hash: OnceLock::new(),
+                _wire_size: AtomicUsize::new(0),
             }),
-            _size: Mutex::new(None),
+            _size: AtomicUsize::new(0),
         }
     }
     #[inline]
@@ -32,8 +33,8 @@ impl Transaction {
     }
     #[inline]
     pub(super) fn invalidate_size(&self) {
-        *self._size.lock() = None;
-        *self.inner._wire_size.lock() = None;
+        self._size.store(0, Ordering::Relaxed);
+        self.inner._wire_size.store(0, Ordering::Relaxed);
     }
 
     /// Gets the version.
@@ -197,10 +198,14 @@ impl Transaction {
             .unwrap_or_else(|e| panic!("Transaction unsigned serialization failed: {e:?}"))
     }
     /// Gets the single-SHA256 hash; failures do not populate the cache.
+    #[inline]
     pub fn try_hash(&self) -> IoResult<UInt256> {
-        let mut hash_guard = self.inner._hash.lock();
-        let hash = cached_sha256(*hash_guard, || self.try_get_hash_data())?;
-        *hash_guard = Some(hash);
+        if let Some(&hash) = self.inner._hash.get() {
+            return Ok(hash);
+        }
+        let hash_data = self.try_get_hash_data()?;
+        let hash = UInt256::from(Crypto::sha256(&hash_data));
+        let _ = self.inner._hash.set(hash);
         Ok(hash)
     }
     /// Gets signer accounts in verification order.
@@ -299,8 +304,8 @@ mod tests {
     fn try_hash_rejects_oversized_script_without_caching_zero_hash() {
         let tx = transaction_with_script(vec![0x21; u16::MAX as usize + 1]);
         assert!(tx.try_hash().is_err());
-        assert!(!matches!(*tx.inner._hash.lock(), Some(hash) if hash == UInt256::zero()));
-        assert!(tx.inner._hash.lock().is_none());
+        assert!(!matches!(tx.inner._hash.get().copied(), Some(hash) if hash == UInt256::zero()));
+        assert!(tx.inner._hash.get().is_none());
     }
     #[test]
     fn verifiable_hash_rejects_oversized_script() {
@@ -330,29 +335,29 @@ mod tests {
     }
 
     fn assert_variable_width_mutation_invalidates_both_caches(tx: &Transaction) {
-        assert!(tx.inner._hash.lock().is_none());
-        assert!(tx._size.lock().is_none());
+        assert!(tx.inner._hash.get().is_none());
+        assert_eq!(tx._size.load(Ordering::Relaxed), 0);
     }
 
     fn assert_fixed_width_mutation_invalidates_only_hash(tx: &Transaction) {
-        assert!(tx.inner._hash.lock().is_none());
-        assert!(tx._size.lock().is_some());
+        assert!(tx.inner._hash.get().is_none());
+        assert_ne!(tx._size.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn clone_preserves_warm_hash_and_recomputes_size() {
         let tx = warm_transaction();
         let cloned = tx.clone();
-        let cloned_hash = *cloned.inner._hash.lock();
-        let original_hash = *tx.inner._hash.lock();
+        let cloned_hash = cloned.inner._hash.get().copied();
+        let original_hash = tx.inner._hash.get().copied();
         assert_eq!(cloned_hash, original_hash);
-        assert!(cloned._size.lock().is_none());
+        assert_eq!(cloned._size.load(Ordering::Relaxed), 0);
         assert_eq!(cloned.try_hash().unwrap(), tx.try_hash().unwrap());
         assert_eq!(
             neo_codec::Serializable::size(&cloned),
             neo_codec::Serializable::size(&tx)
         );
-        assert!(cloned._size.lock().is_some());
+        assert_ne!(cloned._size.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -395,8 +400,8 @@ mod tests {
         let mut tx = warm_transaction_clone();
         let hash = tx.try_hash().unwrap();
         tx.set_witnesses(vec![Witness::empty(), Witness::empty()]);
-        assert_eq!(*tx.inner._hash.lock(), Some(hash));
-        assert!(tx._size.lock().is_none());
+        assert_eq!(tx.inner._hash.get().copied(), Some(hash));
+        assert_eq!(tx._size.load(Ordering::Relaxed), 0);
         assert_eq!(tx.try_hash().unwrap(), hash);
     }
 

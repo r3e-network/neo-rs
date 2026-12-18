@@ -512,3 +512,37 @@ fn header_multisig_witness_fast_path_checks_signature_hash_and_gas_budget() {
         HEADER_VERIFY_GAS,
     ));
 }
+
+#[test]
+fn header_witness_fee_params_uses_verify_height_at_faun_boundary() {
+    use crate::header_witness_fee_params;
+    use neo_native_contracts::{LedgerContract, NativeContract, PolicyContract};
+    use neo_protocol::Hardfork;
+    use neo_storage::{StorageItem, StorageKey};
+
+    let mut settings = ProtocolSettings::default();
+    settings.hardforks.insert(Hardfork::HfFaun, 10);
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut store_cache = StoreCache::new_from_store(store, false);
+
+    // Current block index = 9 (HF_Faun - 1); Policy OnPersist for HF_Faun has not run yet,
+    // so Prefix_ExecFeeFactor holds the unscaled pre-Faun value (30).
+    // C# Header.Verify runs ApplicationEngine.Create(Verification) with persistingIndex = 10,
+    // which reads GetExecPicoFeeFactor = 30 (NOT 30 * 10_000).
+    let current_block_key = StorageKey::new(LedgerContract::new().id(), vec![12u8]);
+    let mut current_block_val = Vec::with_capacity(36);
+    current_block_val.extend_from_slice(&[0u8; 32]);
+    current_block_val.extend_from_slice(&9u32.to_le_bytes());
+    store_cache.add(
+        current_block_key,
+        StorageItem::from_bytes(current_block_val),
+    );
+
+    let exec_fee_key = StorageKey::new(PolicyContract::new().id(), vec![18u8]);
+    store_cache.add(exec_fee_key, StorageItem::from_bytes(vec![30u8]));
+
+    let (height, exec_fee_factor) = header_witness_fee_params(store_cache.data_cache(), &settings);
+    assert_eq!(height, 9);
+    assert_eq!(exec_fee_factor, 30);
+}

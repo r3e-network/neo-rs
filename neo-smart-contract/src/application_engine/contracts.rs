@@ -220,7 +220,12 @@ impl ApplicationEngine {
         if let Some(cached) = self.contract_query_results.get(hash).cloned() {
             return Some(cached);
         }
-        if self.native_fee_cache_dirty {
+        let can_use_shared = !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
+        if !can_use_shared {
             None
         } else {
             self.native_contract_cache
@@ -232,7 +237,12 @@ impl ApplicationEngine {
     /// Caches immutable serialized bytes, never VM containers, so sharing a
     /// result cannot introduce object aliasing between execution engines.
     pub fn cache_contract_query_result(&mut self, hash: UInt160, result: Option<Vec<u8>>) {
-        if self.native_fee_cache_dirty {
+        let can_use_shared = !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
+        if !can_use_shared {
             self.contract_query_results.insert(hash, result);
         } else {
             self.native_contract_cache

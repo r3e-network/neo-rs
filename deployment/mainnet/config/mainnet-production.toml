@@ -86,7 +86,7 @@ console_output = false  # Log to file only in production
 
 [blockchain]
 block_time = 15000  # 15 seconds in milliseconds
-max_transactions_per_block = 512
+max_transactions_per_block = 200
 
 [mempool]
 max_transactions = 50000

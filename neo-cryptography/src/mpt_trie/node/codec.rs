@@ -428,7 +428,7 @@ fn push_var_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn append_reference(mut body: Vec<u8>, node_type: NodeType, reference: u32) -> Vec<u8> {
+pub(crate) fn append_reference(mut body: Vec<u8>, node_type: NodeType, reference: u32) -> Vec<u8> {
     if matches!(
         node_type,
         NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode

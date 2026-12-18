@@ -331,11 +331,13 @@ impl StateServiceCommitHandlers {
             false
         };
         let stage_result = if skip_existing_probe {
+            // Unsigned StateRoot record is always 34 bytes: `[root_hash(32), version(1), 0u8(1)]`.
+            let mut root_val = [0u8; 34];
+            root_val[..32].copy_from_slice(state_root.root_hash.as_ref());
+            root_val[32] = state_root.version;
+            root_val[33] = 0;
             snapshot
-                .stage_bulk_raw_write(
-                    raw_root_key.to_vec(),
-                    serialize_state_root_record(&state_root),
-                )
+                .stage_bulk_raw_slice(&raw_root_key, &root_val)
                 .map_err(|error| {
                     StateServiceError::new(format!(
                         "failed to stage state root at index {height}: {error}"

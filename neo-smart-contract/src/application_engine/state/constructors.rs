@@ -193,6 +193,7 @@ impl ApplicationEngine {
             unknown_hardfork_fault: None,
             native_arg_null_mask: None,
             native_any_args: None,
+            native_any_null_mask: 0,
             native_stack_item_override: None,
             states: HashMap::new(),
             event_observer: None,
@@ -351,8 +352,12 @@ impl ApplicationEngine {
         self.native_blocked_accounts.clear();
         self.native_fee_cache_dirty = false;
         if !self.parsed_contract_scripts.is_empty() {
+            // Only keep Huyao+ shared entries (`scope == 0`) for seeded native contracts.
+            // Pre-Huyao per-context-id entries (`scope != 0`) belong to completed executions
+            // whose monotonic context IDs will never recur, so retaining them leaks memory
+            // unboundedly across pooled engine reuses.
             self.parsed_contract_scripts
-                .retain(|(hash, _), _| seeded.contains_key(hash));
+                .retain(|(hash, scope), _| *scope == 0 && seeded.contains_key(hash));
         }
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
@@ -370,6 +375,7 @@ impl ApplicationEngine {
         self.unknown_hardfork_fault = None;
         self.native_arg_null_mask = None;
         self.native_any_args = None;
+        self.native_any_null_mask = 0;
         self.native_stack_item_override = None;
         if keep_transaction_states {
             let states_tid = std::any::TypeId::of::<super::LedgerTransactionStates>();
@@ -519,12 +525,21 @@ impl ApplicationEngine {
         if !self.can_reuse_for_next_block()
             || self.trigger != TriggerType::Application
             || self.native_fee_cache_dirty
+            || self.contracts_dirty
+            || self
+                .original_snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID)
+            || self
+                .original_snapshot_cache
+                .has_pending_contract_writes(self.policy_contract_id)
         {
             return false;
         }
         self.snapshot_cache = Arc::clone(&snapshot_cache);
         self.original_snapshot_cache = snapshot_cache;
-        self.native_contract_cache.lock().clear_mutable_entries();
+        self.native_contract_cache
+            .lock()
+            .clear_wave_ephemeral_entries();
         self.reset_reusable_execution_fields(
             TriggerType::Application,
             script_container,

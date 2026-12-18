@@ -1,3 +1,4 @@
+
 use super::*;
 use std::sync::atomic::AtomicBool;
 struct SyncReadOptions(mem::ManuallyDrop<ReadOptions>);
@@ -722,6 +723,10 @@ impl StoreSnapshot for RocksDbSnapshot {
         }
 
         entries
+    }
+
+    fn benefits_from_prewarm(&self) -> bool {
+        true
     }
 
     fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {

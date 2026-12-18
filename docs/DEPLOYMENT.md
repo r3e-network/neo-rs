@@ -322,7 +322,7 @@ max_files = 10
 # Blockchain parameters
 [blockchain]
 block_time = 15000          # 15 seconds in milliseconds
-max_transactions_per_block = 512
+max_transactions_per_block = 200
 max_free_transactions_per_block = 20
 
 # Memory pool

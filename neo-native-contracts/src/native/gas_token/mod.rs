@@ -223,35 +223,73 @@ impl GasToken {
         {
             let snapshot = engine.snapshot_cache();
             let snapshot_ref = snapshot.as_ref();
-            if let Some(from_balance_i128) = self
-                .balance_i128_from_snapshot_fast(snapshot_ref, from)
-                .filter(|&v| v >= 0)
-            {
+            let from_key = Self::account_key(from);
+            if let Some((from_balance_i128, true)) = match snapshot_ref.try_get(&from_key) {
+                Some(item) => Self::decode_account_balance_i128_fast(item.value_bytes().as_ref())
+                    .filter(|&v| v >= 0)
+                    .map(|v| (v, true)),
+                None => Some((0, false)),
+            } {
                 if from_balance_i128 < amount_i128 {
                     return Ok(false);
                 }
-                if let Some(new_from_i128) = from_balance_i128.checked_sub(amount_i128)
-                    && let Some(to_balance_i128) = self
-                        .balance_i128_from_snapshot_fast(snapshot_ref, to)
-                        .filter(|&v| v >= 0)
-                    && let Some(new_to_i128) = to_balance_i128.checked_add(amount_i128)
-                {
-                    if from == to {
-                        self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
-                        if call_on_payment {
-                            self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
-                        }
-                        return Ok(true);
-                    }
-                    let context = engine.get_native_storage_context(&self.hash())?;
-                    self.write_account_balance_i128(&context, engine, from, new_from_i128)?;
-                    self.write_account_balance_i128(&context, engine, to, new_to_i128)?;
+                if from == to {
+                    drop(snapshot);
                     self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
                     if call_on_payment {
                         self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
                     }
                     return Ok(true);
                 }
+                let to_key = Self::account_key(to);
+                if let Some(new_from_i128) = from_balance_i128.checked_sub(amount_i128)
+                    && let Some((to_balance_i128, to_existed)) = match snapshot_ref.try_get(&to_key)
+                    {
+                        Some(item) => {
+                            Self::decode_account_balance_i128_fast(item.value_bytes().as_ref())
+                                .filter(|&v| v >= 0)
+                                .map(|v| (v, true))
+                        }
+                        None => Some((0, false)),
+                    }
+                    && let Some(new_to_i128) = to_balance_i128.checked_add(amount_i128)
+                {
+                    drop(snapshot);
+                    let context = StorageContext {
+                        id: Self::ID,
+                        is_read_only: false,
+                    };
+                    let (to_buf, to_len) = Self::encode_account_state_i128_fast(new_to_i128);
+                    if new_from_i128 == 0 {
+                        let mut from_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+                        from_suffix[0] = ACCOUNT_PREFIX;
+                        from_suffix[1..].copy_from_slice(&from.as_bytes());
+                        engine.delete_storage_item(&context, &from_suffix)?;
+                        engine.put_native_storage_item_with_hint(
+                            &context,
+                            to_key,
+                            to_buf[..to_len].to_vec(),
+                            to_existed,
+                        )?;
+                    } else {
+                        let (from_buf, from_len) =
+                            Self::encode_account_state_i128_fast(new_from_i128);
+                        engine.put_native_storage_items_batch_with_hints_array(
+                            &context,
+                            [
+                                (from_key, from_buf[..from_len].to_vec(), true),
+                                (to_key, to_buf[..to_len].to_vec(), to_existed),
+                            ],
+                        )?;
+                    }
+                    self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
+                    if call_on_payment {
+                        self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
+                    }
+                    return Ok(true);
+                }
+            } else if snapshot_ref.try_get(&from_key).is_none() {
+                return Ok(false);
             }
         }
 
@@ -649,23 +687,6 @@ impl GasToken {
             .map_or_else(|| "<none>".to_string(), |hash| hash.to_string())
     }
 
-    fn write_account_balance_i128(
-        &self,
-        context: &StorageContext,
-        engine: &mut ApplicationEngine,
-        account: &UInt160,
-        balance: i128,
-    ) -> CoreResult<()> {
-        let key = Self::account_suffix(account);
-        if balance == 0 {
-            engine.delete_storage_item(context, &key)?;
-        } else {
-            let (buf, len) = Self::encode_account_state_i128_fast(balance);
-            engine.put_storage_item(context, &key, &buf[..len])?;
-        }
-        Ok(())
-    }
-
     fn write_account_balance(
         &self,
         context: &StorageContext,
@@ -836,27 +857,6 @@ impl GasToken {
             Self::account_state_from_item(&item).balance
         })
     }
-
-    /// Reads an account's canonical balance directly as `i128` without heap
-    /// allocation, returning `None` when the stored state is non-canonical or
-    /// does not fit in a signed `i128`.
-    fn balance_i128_from_snapshot_fast<S>(&self, snapshot: &S, account: &UInt160) -> Option<i128>
-    where
-        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
-    {
-        let key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, account);
-        match snapshot.try_get(&key) {
-            None => Some(0),
-            Some(item) => {
-                let bytes = item.value_bytes();
-                if bytes.is_empty() {
-                    Some(0)
-                } else {
-                    Self::decode_account_balance_i128_fast(bytes.as_ref())
-                }
-            }
-        }
-    }
 }
 
 impl FungibleToken for GasToken {
@@ -974,6 +974,39 @@ mod tests {
         assert_eq!(
             gas.balance_of_snapshot(snapshot.as_ref(), &to),
             BigInt::zero()
+        );
+    }
+
+    #[test]
+    fn on_persist_faults_when_primary_index_out_of_bounds_even_with_zero_fee() {
+        let gas = GasToken::new();
+        let snapshot =
+            std::sync::Arc::new(neo_storage::persistence::PersistenceDataCache::new(false));
+        let settings = neo_protocol::ProtocolSettings::testnet();
+        let mut block = neo_protocol::payloads::Block::new();
+        block.header.set_index(1);
+        block
+            .header
+            .set_primary_index(u8::try_from(settings.validators_count).unwrap_or(7));
+
+        let mut engine = ApplicationEngine::new(
+            neo_primitives::TriggerType::OnPersist,
+            None,
+            snapshot,
+            Some(block),
+            settings,
+            10_0000_0000,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("engine");
+
+        let err = gas
+            .on_persist(&mut engine)
+            .expect_err("out-of-bounds primary_index must fault like C# GasToken.cs:56");
+        assert!(
+            err.to_string().contains("PrimaryIndex"),
+            "unexpected error: {err}"
         );
     }
 }

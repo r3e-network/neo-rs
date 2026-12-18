@@ -302,6 +302,12 @@ impl ApplicationEngine {
         self.native_contract_cache.lock().invalidate_fee_whitelist();
     }
 
+    /// Invalidates cached PolicyContract fee-whitelist decisions for this engine
+    /// and the shared block cache.
+    pub fn invalidate_fee_whitelist_cache(&mut self) {
+        self.invalidate_native_fee_cache();
+    }
+
     /// Invalidates cached PolicyContract blocked-account decisions for this engine
     /// and the shared block cache.
     pub fn invalidate_blocked_account_cache(&mut self) {
@@ -312,23 +318,98 @@ impl ApplicationEngine {
             .invalidate_blocked_accounts();
     }
 
+    #[inline]
+    pub(super) fn record_rw_blocked_account_read(&self, account: &UInt160, blocked: bool) {
+        if !self.rw_set_tracking.load(Ordering::Relaxed) {
+            return;
+        }
+        const PREFIX_BLOCKED_ACCOUNT: u8 = 15;
+        let mut suffix = [0u8; 1 + 20];
+        suffix[0] = PREFIX_BLOCKED_ACCOUNT;
+        suffix[1..].copy_from_slice(&account.as_bytes());
+        self.record_rw_storage_read(self.policy_contract_id, &suffix, blocked);
+    }
+
+    #[inline]
+    pub(super) fn record_rw_whitelist_read(&self, contract_hash: &UInt160) {
+        if !self.rw_set_tracking.load(Ordering::Relaxed) {
+            return;
+        }
+        const PREFIX_CONTRACT: u8 = 8;
+        const PREFIX_WHITELISTED_FEE_CONTRACTS: u8 = 16;
+        let mut contract_suffix = [0u8; 1 + 20];
+        contract_suffix[0] = PREFIX_CONTRACT;
+        contract_suffix[1..].copy_from_slice(&contract_hash.as_bytes());
+        self.record_rw_storage_read(Self::CONTRACT_MANAGEMENT_ID, &contract_suffix, true);
+
+        let mut whitelist_prefix = [0u8; 1 + 20];
+        whitelist_prefix[0] = PREFIX_WHITELISTED_FEE_CONTRACTS;
+        whitelist_prefix[1..].copy_from_slice(&contract_hash.as_bytes());
+        self.record_rw_prefix_read(self.policy_contract_id, &whitelist_prefix);
+    }
+
+    #[inline]
+    pub(super) fn record_rw_contract_presence_read(&self, hash: &UInt160, exists: bool) {
+        if !self.rw_set_tracking.load(Ordering::Relaxed) {
+            return;
+        }
+        const PREFIX_CONTRACT: u8 = 8;
+        let mut suffix = [0u8; 1 + 20];
+        suffix[0] = PREFIX_CONTRACT;
+        suffix[1..].copy_from_slice(&hash.as_bytes());
+        self.record_rw_storage_read(Self::CONTRACT_MANAGEMENT_ID, &suffix, exists);
+    }
+
+    /// Checks whether `hash` is a deployed contract, consulting the shared
+    /// `contract_presence` cache when `ContractManagement` (`-1`) has no pending
+    /// writes, and recording the exact storage key in `RwSetTracker` on cache hits.
+    pub fn is_deployed_contract_cached(&self, hash: &UInt160) -> Result<bool> {
+        let can_cache = !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
+        if can_cache && let Some(exists) = self.native_contract_cache.lock().contract_presence(hash)
+        {
+            self.record_rw_contract_presence_read(hash, exists);
+            return Ok(exists);
+        }
+        let exists = self
+            .native_state_reader
+            .contract(self.snapshot_cache.as_ref(), hash)?
+            .is_some();
+        if can_cache {
+            self.native_contract_cache
+                .lock()
+                .cache_contract_presence(*hash, exists);
+        }
+        Ok(exists)
+    }
+
     pub(super) fn is_account_blocked_cached(&mut self, account: &UInt160) -> Result<bool> {
         if !native_fee_cache_enabled() {
             return self
                 .native_state_reader
                 .is_blocked(self.snapshot_cache.as_ref(), account);
         }
-        if self.native_fee_cache_dirty {
+        let can_use_shared = !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(self.policy_contract_id);
+        if !can_use_shared {
             if let Some(&blocked) = self.native_blocked_accounts.get(account) {
+                self.record_rw_blocked_account_read(account, blocked);
                 return Ok(blocked);
             }
         } else if let Some(blocked) = self.native_contract_cache.lock().blocked_account(account) {
+            self.record_rw_blocked_account_read(account, blocked);
             return Ok(blocked);
         }
         let blocked = self
             .native_state_reader
             .is_blocked(self.snapshot_cache.as_ref(), account)?;
-        if self.native_fee_cache_dirty {
+        if !can_use_shared {
             self.native_blocked_accounts.insert(*account, blocked);
         } else {
             self.native_contract_cache
@@ -353,13 +434,22 @@ impl ApplicationEngine {
                 parameter_count,
             );
         }
-        if self.native_fee_cache_dirty {
+        let can_use_shared = !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(self.policy_contract_id)
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
+        if !can_use_shared {
             if let Some(cached) = self
                 .native_fee_whitelist
                 .get(&(contract_hash, parameter_count))
                 .and_then(|methods| methods.get(method))
                 .copied()
             {
+                self.record_rw_whitelist_read(&contract_hash);
                 return Ok(cached);
             }
         } else if let Some(cached) = self.native_contract_cache.lock().whitelisted_fee(
@@ -367,6 +457,7 @@ impl ApplicationEngine {
             method,
             parameter_count,
         ) {
+            self.record_rw_whitelist_read(&contract_hash);
             return Ok(cached);
         }
         let fee = self.native_state_reader.whitelisted_fee(
@@ -375,7 +466,7 @@ impl ApplicationEngine {
             method,
             parameter_count,
         )?;
-        if self.native_fee_cache_dirty {
+        if !can_use_shared {
             self.native_fee_whitelist
                 .entry((contract_hash, parameter_count))
                 .or_default()

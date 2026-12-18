@@ -1193,3 +1193,49 @@ async fn queries_and_execution_stats_stay_bounded_against_extreme_inputs() {
     assert_eq!(stats.contract_call_profile.lock().len(), 10_001);
     system.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_tx_fast_path_receipts_omit_script_container_on_persist_hooks() {
+    let settings = ProtocolSettings::testnet();
+    let fast_system = NeoSystem::new(settings.clone(), None, None).expect("fast system");
+    let canonical_system = NeoSystem::new(settings.clone(), None, None).expect("canonical system");
+
+    let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x42u8; 20]).expect("recipient");
+    let payload = transfer_block(&fast_system, bft_account, recipient, 1_000_000, bft_account);
+    let exec_block = Block::from(&payload);
+
+    let fast_receipts = fast_system
+        .persist_block_with_receipts_and_execution_mode(exec_block.clone(), ExecutionMode::Auto)
+        .expect("fast persist");
+    let canonical_receipts = canonical_system
+        .persist_block_with_receipts_and_execution_mode(exec_block, ExecutionMode::Verify)
+        .expect("canonical persist");
+
+    assert_eq!(fast_receipts.len(), canonical_receipts.len());
+    for (fast_r, canon_r) in fast_receipts.iter().zip(canonical_receipts.iter()) {
+        assert_eq!(fast_r.trigger, canon_r.trigger);
+        assert_eq!(fast_r.notifications.len(), canon_r.notifications.len());
+        for (fn_, cn_) in fast_r
+            .notifications
+            .iter()
+            .zip(canon_r.notifications.iter())
+        {
+            assert_eq!(
+                fn_.script_container.is_some(),
+                cn_.script_container.is_some(),
+                "script_container presence mismatch for trigger {:?}",
+                fast_r.trigger
+            );
+            assert_eq!(fn_.script_hash, cn_.script_hash);
+            assert_eq!(fn_.event_name, cn_.event_name);
+            assert_eq!(fn_.state, cn_.state);
+        }
+    }
+
+    fast_system.shutdown().await.expect("fast shutdown");
+    canonical_system
+        .shutdown()
+        .await
+        .expect("canonical shutdown");
+}

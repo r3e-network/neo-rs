@@ -52,11 +52,52 @@ fn normalize_false_positive_rate(false_positive_rate: f64) -> f64 {
 pub trait BloomFilterKey {
     /// Hashes the key using xxh3 and returns the hash value.
     fn hash_for_bloom(&self) -> u64;
+
+    /// Returns a coarse 64-bit namespace bitmask for fast O(1) raw-batch
+    /// invalidation filtering (default matches all namespaces).
+    #[inline]
+    fn namespace_mask_bit(&self) -> u64 {
+        u64::MAX
+    }
+}
+
+/// Computes the 64-bit namespace bit for a serialized `StorageKey` byte slice
+/// (`4-byte LE contract_id || suffix`), matching [`StorageKey::namespace_mask_bit`].
+#[inline]
+pub(super) fn raw_storage_key_namespace_bit(raw_key: &[u8]) -> u64 {
+    if raw_key.len() < 4 {
+        return 1u64 << 63;
+    }
+    let id = i32::from_le_bytes([raw_key[0], raw_key[1], raw_key[2], raw_key[3]]);
+    storage_key_namespace_bit(id, &raw_key[4..])
+}
+
+#[inline]
+fn storage_key_namespace_bit(id: i32, suffix: &[u8]) -> u64 {
+    if id == i32::MIN {
+        // StateService / MPT namespace (`STATE_ROOT_STORAGE_ID`): partition by prefix byte
+        // into bits 0..31 so uncached MPT nodes (`0xf0`) and state-root records (`0xcc`)
+        // never collide with cached cursors or native contracts.
+        let prefix = suffix.first().copied().unwrap_or(31);
+        1u64 << (prefix & 31)
+    } else if (-32..=-1).contains(&id) {
+        // Native contracts (`-1..=-32`): dedicated bits 32..62.
+        let slot = ((-id - 1) as u32).min(30);
+        1u64 << (32 + slot)
+    } else {
+        // User contracts: bit 63.
+        1u64 << 63
+    }
 }
 
 impl BloomFilterKey for StorageKey {
     #[inline]
     fn hash_for_bloom(&self) -> u64 {
         self.with_serialized_bytes(xxhash_rust::xxh3::xxh3_64)
+    }
+
+    #[inline]
+    fn namespace_mask_bit(&self) -> u64 {
+        storage_key_namespace_bit(self.id(), self.suffix())
     }
 }

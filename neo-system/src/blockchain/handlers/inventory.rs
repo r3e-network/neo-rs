@@ -227,6 +227,12 @@ impl Blockchain {
                 );
             }
         }
-        context.actor_system.event_stream().publish(outcome);
+        // Matching C# Blockchain.OnNewExtensible, suppress EventStream publication
+        // for rejected ExtensiblePayloads so downstream consumers (e.g. dBFT) never
+        // process failed payloads. Callers waiting via `ctx.sender()` still receive
+        // the terminal outcome above.
+        if inventory_type != InventoryType::Extensible || result == VerifyResult::Succeed {
+            context.actor_system.event_stream().publish(outcome);
+        }
     }
 }

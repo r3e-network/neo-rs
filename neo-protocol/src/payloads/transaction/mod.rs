@@ -3,11 +3,11 @@
 
 use super::{Signer, TransactionAttribute, Witness};
 use neo_primitives::UInt256;
-use parking_lot::Mutex;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Maximum transaction size.
 pub const MAX_TRANSACTION_SIZE: usize = 102400;
@@ -34,19 +34,24 @@ pub(super) struct TransactionInner {
     pub(super) attributes: Vec<TransactionAttribute>,
     pub(super) script: Vec<u8>,
     pub(super) witnesses: Vec<Witness>,
-    pub(super) _hash: Mutex<Option<UInt256>>,
-    pub(super) _wire_size: Mutex<Option<usize>>,
+    pub(super) _hash: OnceLock<UInt256>,
+    /// Cached serialized wire byte count (`0` means unset; valid Neo transactions are always `>= HEADER_SIZE`).
+    pub(super) _wire_size: AtomicUsize,
 }
 
 impl TransactionInner {
     #[inline]
-    pub(super) fn invalidate_hash(&self) {
-        *self._hash.lock() = None;
+    pub(super) fn invalidate_hash(&mut self) {
+        self._hash = OnceLock::new();
     }
 }
 
 impl Clone for TransactionInner {
     fn clone(&self) -> Self {
+        let _hash = OnceLock::new();
+        if let Some(&h) = self._hash.get() {
+            let _ = _hash.set(h);
+        }
         Self {
             version: self.version,
             nonce: self.nonce,
@@ -57,8 +62,8 @@ impl Clone for TransactionInner {
             attributes: self.attributes.clone(),
             script: self.script.clone(),
             witnesses: self.witnesses.clone(),
-            _hash: Mutex::new(*self._hash.lock()),
-            _wire_size: Mutex::new(*self._wire_size.lock()),
+            _hash,
+            _wire_size: AtomicUsize::new(self._wire_size.load(Ordering::Relaxed)),
         }
     }
 }
@@ -66,13 +71,14 @@ impl Clone for TransactionInner {
 /// Normative transaction data, without VM projection or snapshot verification.
 pub struct Transaction {
     pub(super) inner: Arc<TransactionInner>,
-    pub(super) _size: Mutex<Option<usize>>,
+    /// Cached serialized size (`0` means unset).
+    pub(super) _size: AtomicUsize,
 }
 impl Clone for Transaction {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
-            _size: Mutex::new(None),
+            _size: AtomicUsize::new(0),
         }
     }
 }
@@ -136,10 +142,10 @@ impl<'de> Deserialize<'de> for Transaction {
                 attributes: data.attributes,
                 script: data.script,
                 witnesses: data.witnesses,
-                _hash: Mutex::new(None),
-                _wire_size: Mutex::new(None),
+                _hash: OnceLock::new(),
+                _wire_size: AtomicUsize::new(0),
             }),
-            _size: Mutex::new(None),
+            _size: AtomicUsize::new(0),
         })
     }
 }

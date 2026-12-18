@@ -11,12 +11,15 @@ pub(super) struct SystemEngineFactory {
     pub(super) recorder: Arc<ExecutionRecorder>,
     pub(super) execution_mode: ExecutionMode,
     pub(super) stats: Arc<ExecutionStats>,
-    pub(super) payload_block: Arc<Mutex<Option<Arc<neo_protocol::payloads::Block>>>>,
+    pub(super) payload_block: Arc<RwLock<Option<Arc<neo_protocol::payloads::Block>>>>,
 }
 
 impl SystemEngineFactory {
     fn payload_block(&self, block: &Block) -> Arc<neo_protocol::payloads::Block> {
-        let mut guard = self.payload_block.lock();
+        if let Some(existing) = self.payload_block.read().as_ref() {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.payload_block.write();
         Arc::clone(guard.get_or_insert_with(|| Arc::new(block.to_payload_block())))
     }
 

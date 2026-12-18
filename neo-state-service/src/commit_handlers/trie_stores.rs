@@ -343,6 +343,31 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
             .map_err(|e| MptError::storage(format!("failed to stage full-state MPT nodes: {e}")))
     }
 
+    fn put_full_state_nodes_encoded(
+        &self,
+        prefix: u8,
+        nodes: &neo_cryptography::mpt_trie::MptEncodedNodes,
+    ) -> MptResult<()> {
+        let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
+        let key_prefix = [
+            id_bytes[0],
+            id_bytes[1],
+            id_bytes[2],
+            id_bytes[3],
+            PREFIX_TRIE_NODE,
+            prefix,
+        ];
+        self.snapshot
+            .stage_bulk_raw_prefixed_nodes(
+                &key_prefix,
+                nodes.total_value_bytes(),
+                nodes
+                    .iter()
+                    .map(|(hash, value)| (hash.as_ref().as_slice(), value)),
+            )
+            .map_err(|e| MptError::storage(format!("failed to stage full-state MPT nodes: {e}")))
+    }
+
     fn delete(&self, key: Vec<u8>) -> MptResult<()> {
         self.delete_storage_key(&TrieNodeStore::namespaced_key(&key))
     }

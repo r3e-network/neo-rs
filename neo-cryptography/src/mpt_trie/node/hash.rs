@@ -41,11 +41,6 @@ impl Node {
         self.cached_preimage.get_mut().take().map(|boxed| boxed.0)
     }
 
-    /// Lock-free `&mut Node` variant of preimage caching.
-    pub(crate) fn set_hash_preimage_mut(&mut self, bytes: Vec<u8>) {
-        *self.cached_preimage.get_mut() = Some(Box::new(CachedPreimage(bytes)));
-    }
-
     /// Converts a committed node into the compact representation stored in `GlobalNodeCache`,
     /// where all non-empty children are `HashNode`s and the node's own hash is pre-cached.
     #[must_use]
@@ -141,12 +136,22 @@ impl Node {
     /// this root, exiting early without traversing the remaining subtree.
     #[must_use]
     pub fn exceeds_resolved_nodes(&self, limit: usize) -> bool {
-        let mut visited = HashSet::<*const Self>::with_capacity(limit.min(4096));
-        let mut pending = vec![self];
+        // Most warm tries are uniquely owned trees (`Arc::strong_count == 1`),
+        // so defer allocating a deduplication `HashSet` until a shared `Arc`
+        // node is actually encountered.
+        let mut visited: Option<HashSet<*const Self>> = None;
+        let mut pending: Vec<(&Self, bool)> = Vec::with_capacity(64);
+        pending.push((self, false));
         let mut nodes = 0usize;
-        while let Some(node) = pending.pop() {
-            if matches!(node.body, NodeBody::Hash(_) | NodeBody::Empty) || !visited.insert(node) {
+        while let Some((node, is_shared)) = pending.pop() {
+            if matches!(node.body, NodeBody::Hash(_) | NodeBody::Empty) {
                 continue;
+            }
+            if is_shared {
+                let set = visited.get_or_insert_with(|| HashSet::with_capacity(64));
+                if !set.insert(node) {
+                    continue;
+                }
             }
             nodes += 1;
             if nodes > limit {
@@ -154,12 +159,14 @@ impl Node {
             }
             match &node.body {
                 NodeBody::Branch(children) => {
-                    pending.extend(children.iter().flatten().map(Arc::as_ref));
+                    for child in children.iter().flatten() {
+                        pending.push((child.as_ref(), Arc::strong_count(child) > 1));
+                    }
                 }
                 NodeBody::Extension {
                     next: Some(next), ..
                 } => {
-                    pending.push(next.as_ref());
+                    pending.push((next.as_ref(), Arc::strong_count(next) > 1));
                 }
                 _ => {}
             }

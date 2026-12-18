@@ -301,3 +301,43 @@ pub(super) fn test_contract_with_event(
     });
     contract
 }
+
+#[test]
+fn reset_for_next_tx_evicts_pre_huyao_per_context_parsed_scripts() {
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let (mut engine, contract_hash) = contract_engine_with_container(snapshot, vec![0x40], None);
+    assert_eq!(engine.execute_allow_fault(), VmState::HALT);
+    let contract_state = Arc::new(test_contract_with_event(
+        contract_hash,
+        "Transfer",
+        ContractParameterType::Any,
+    ));
+    let mut seeded = std::collections::HashMap::new();
+    seeded.insert(contract_hash, Arc::clone(&contract_state));
+
+    let parsed = Arc::new(neo_vm::Script::new_relaxed(vec![0x40]));
+    engine.parsed_contract_scripts.insert(
+        (contract_hash, 0),
+        (Arc::downgrade(&contract_state), Arc::clone(&parsed)),
+    );
+    engine.parsed_contract_scripts.insert(
+        (contract_hash, 101),
+        (Arc::downgrade(&contract_state), Arc::clone(&parsed)),
+    );
+    engine.parsed_contract_scripts.insert(
+        (contract_hash, 102),
+        (Arc::downgrade(&contract_state), parsed),
+    );
+
+    assert!(engine.try_reset_for_next_transaction_in_block(None, 10_0000_0000, &seeded));
+    assert_eq!(
+        engine.parsed_contract_scripts.len(),
+        1,
+        "stale pre-Huyao per-context entries must be evicted on engine reset"
+    );
+    assert!(
+        engine
+            .parsed_contract_scripts
+            .contains_key(&(contract_hash, 0))
+    );
+}

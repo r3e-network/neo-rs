@@ -23,7 +23,7 @@ fn policy_only_hardforks() -> &'static [Hardfork] {
 impl ApplicationEngine {
     /// ContractManagement native contract id (`-1`) used to invalidate cached
     /// default-key verification when its storage is written.
-    const CONTRACT_MANAGEMENT_ID: i32 = -1;
+    pub(super) const CONTRACT_MANAGEMENT_ID: i32 = -1;
 
     /// Returns the current VM execution state.
     pub fn state(&self) -> VMState {
@@ -163,6 +163,10 @@ impl ApplicationEngine {
     /// for the `ContractParameterType::Any` argument at `index`, if present.
     #[inline]
     pub fn native_any_arg(&self, index: usize) -> Option<&StackItem> {
+        static NULL_STACK_ITEM: StackItem = StackItem::Null;
+        if index < 32 && (self.native_any_null_mask & (1u32 << index)) != 0 {
+            return Some(&NULL_STACK_ITEM);
+        }
         self.native_any_args
             .as_ref()
             .and_then(|args| args.0.get(index))
@@ -190,6 +194,7 @@ impl ApplicationEngine {
         self.unknown_hardfork_fault = None;
         self.native_arg_null_mask = None;
         self.native_any_args = None;
+        self.native_any_null_mask = 0;
         self.native_stack_item_override = None;
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
@@ -309,6 +314,7 @@ impl ApplicationEngine {
         self.unknown_hardfork_fault = None;
         self.native_arg_null_mask = None;
         self.native_any_args = None;
+        self.native_any_null_mask = 0;
         self.native_stack_item_override = None;
         self.states.clear();
         self.event_observer = None;
@@ -867,13 +873,19 @@ impl ApplicationEngine {
     #[inline]
     pub(super) fn invalidate_shared_cache_for_native_write(&mut self, contract_id: i32) {
         if contract_id == self.policy_contract_id {
-            self.native_contract_cache
-                .lock()
-                .invalidate_policy_hardfork_heights();
+            self.native_fee_cache_dirty = true;
+            self.native_fee_whitelist.clear();
+            self.native_blocked_accounts.clear();
+            let mut cache = self.native_contract_cache.lock();
+            cache.invalidate_fee_whitelist();
+            cache.invalidate_policy_hardfork_heights();
         } else if contract_id == Self::CONTRACT_MANAGEMENT_ID {
-            self.native_contract_cache
-                .lock()
-                .invalidate_contract_management_defaults();
+            self.native_fee_cache_dirty = true;
+            self.contract_query_results.clear();
+            self.native_fee_whitelist.clear();
+            let mut cache = self.native_contract_cache.lock();
+            cache.invalidate_contract_states();
+            cache.invalidate_contract_management_defaults();
         }
     }
     /// Returns the ordered native interfaces attached to this engine.

@@ -89,6 +89,9 @@ impl ConsensusContext {
         }
         self.enter_view(new_view, timestamp);
         self.clear_proposal();
+        if let Some(my_index) = self.my_index {
+            self.last_seen_messages.insert(my_index, self.block_index);
+        }
         // Keep change_views for recovery
     }
 
@@ -143,12 +146,17 @@ impl ConsensusContext {
         self.last_change_view_timestamps.clear();
         // Preserve C# LastSeenMessage history across blocks. On first setup,
         // initialize every validator to the previous block so they are not
-        // treated as failed before the round has received any messages.
+        // treated as failed before the round has received any messages, and
+        // unconditionally mark our own validator alive at the current block
+        // (matching C# ConsensusContext.Reset).
         let previous_block = block_index.saturating_sub(1);
         for validator in &self.validators {
             self.last_seen_messages
                 .entry(validator.index)
                 .or_insert(previous_block);
+        }
+        if let Some(my_index) = self.my_index {
+            self.last_seen_messages.insert(my_index, block_index);
         }
 
         // Clear message hash caches at the block boundary.
@@ -265,9 +273,12 @@ impl ConsensusContext {
         }
     }
 
-    /// Updates the last seen message for a validator
+    /// Updates the last seen message for a validator (monotonically keeping the highest block).
     pub fn update_last_seen_message(&mut self, validator_index: u8, block_index: u32) {
-        self.last_seen_messages.insert(validator_index, block_index);
+        self.last_seen_messages
+            .entry(validator_index)
+            .and_modify(|seen| *seen = (*seen).max(block_index))
+            .or_insert(block_index);
     }
 
     /// Marks a message hash as seen (replay attack prevention)

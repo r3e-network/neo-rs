@@ -774,7 +774,7 @@ fn isolated_fork_commit_and_drain_is_isolated_and_child_preserves_bulk_raw_write
         .stage_commit_only_raw_writes(vec![(raw_key.clone(), b"raw-1".to_vec())])
         .expect("stage drain raw");
     child_drain.commit_and_drain().expect("child drain");
-    assert_eq!(parent.state.read().bulk_raw_writes.len(), 1);
+    assert_eq!(parent.state.read().owned_raw_writes.len(), 1);
 
     let child_commit = parent.clone_cache();
     let raw_key2 = StorageKey::new(i32::MIN, vec![0xAB, 0x02]).to_array();
@@ -782,5 +782,5 @@ fn isolated_fork_commit_and_drain_is_isolated_and_child_preserves_bulk_raw_write
         .stage_commit_only_raw_writes(vec![(raw_key2.clone(), b"raw-2".to_vec())])
         .expect("stage commit raw");
     child_commit.commit();
-    assert_eq!(parent.state.read().bulk_raw_writes.len(), 2);
+    assert_eq!(parent.state.read().owned_raw_writes.len(), 2);
 }

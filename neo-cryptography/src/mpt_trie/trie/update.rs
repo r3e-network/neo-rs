@@ -24,12 +24,19 @@ where
             return Ok(());
         }
         if self.cache.use_fast_full_state_commit() {
-            let batch = Self::flush_fast_full_state(
+            Self::flush_fast_full_state_into(
                 &mut self.root,
                 parallel_hash,
                 self.profile.as_deref(),
+                &mut self.flush_out,
             )?;
-            self.cache.extend_fast_commit_nodes(batch);
+            self.cache.extend_fast_commit_nodes(
+                self.flush_out
+                    .iter()
+                    .map(|(hash, bytes)| (*hash, bytes.to_vec()))
+                    .collect(),
+            );
+            self.flush_out.clear();
             return Ok(());
         }
         if parallel_hash

@@ -88,6 +88,7 @@ impl PolicyContract {
         }
 
         engine.delete_storage_item(&context, &key)?;
+        engine.invalidate_blocked_account_cache();
         Ok(vec![1])
     }
 
@@ -146,6 +147,16 @@ impl PolicyContract {
                 None,
                 Self::gas_recipient(engine),
             )?;
+        }
+
+        // C# PolicyContract.BlockAccountInternal calls `engine.SnapshotCache.Add(key, ...)`,
+        // which throws ArgumentException if a re-entrant `onNEP17Payment` callback during
+        // `VoteInternal` (e.g. via `ContractManagement.destroy` or committee `blockAccount`)
+        // already inserted the blocked-account entry.
+        if engine.get_storage_item(&context, &key).is_some() {
+            return Err(Error::invalid_operation(
+                "An item with the same key has already been added.".to_string(),
+            ));
         }
 
         // Add to blocked list

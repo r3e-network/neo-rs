@@ -127,13 +127,116 @@ impl BuildHasher for FastStorageHashBuilder {
     }
 }
 
+/// Flat contiguous byte arena for staged raw `(key, value)` writes.
+///
+/// Replaces `Vec<(Vec<u8>, Vec<u8>)>` so staging thousands of MPT nodes or raw
+/// ledger/state-root records incurs ~1 contiguous buffer growth instead of
+/// thousands of separate heap allocations and frees.
+#[derive(Clone, Debug, Default)]
+pub struct RawWriteArena {
+    bytes: Vec<u8>,
+    /// `(key_start, val_start, val_end)` byte offsets into `bytes`.
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl RawWriteArena {
+    /// Creates an empty raw write arena.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Number of staged `(key, value)` pairs.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Returns `true` when no pairs are staged.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Clears staged pairs while retaining backing buffer capacities.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.spans.clear();
+    }
+
+    /// Reserves space for additional entries and approximate total bytes.
+    #[inline]
+    pub fn reserve(&mut self, additional_entries: usize, additional_bytes: usize) {
+        self.spans.reserve(additional_entries);
+        self.bytes.reserve(additional_bytes);
+    }
+
+    /// Appends one `(key, value)` pair by copying directly into the contiguous arena.
+    #[inline]
+    pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        let key_start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        let val_start = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        let val_end = self.bytes.len();
+        self.spans.push((key_start, val_start, val_end));
+    }
+
+    /// Appends every entry from `other` with a single contiguous byte copy.
+    pub fn append_arena(&mut self, other: &Self) {
+        if other.spans.is_empty() {
+            return;
+        }
+        let base = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.spans.reserve(other.spans.len());
+        for &(k, v, e) in &other.spans {
+            self.spans.push((base + k, base + v, base + e));
+        }
+    }
+
+    /// Iterates borrowed `(key, value)` slices in insertion order.
+    #[inline]
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + DoubleEndedIterator + Clone + '_ {
+        self.spans
+            .iter()
+            .map(|&(k, v, e)| (&self.bytes[k..v], &self.bytes[v..e]))
+    }
+
+    /// Materializes owned `(Vec<u8>, Vec<u8>)` pairs for fallback backends.
+    #[must_use]
+    pub fn to_owned_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::with_capacity(self.spans.len());
+        for (k, v) in self.iter() {
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        out
+    }
+}
+
 /// Internal state protected by RwLock for thread-safe Copy-on-Write
 pub(crate) struct InnerState {
     pub(crate) dictionary: HashMap<StorageKey, Trackable, FastStorageHashBuilder>,
     pub(crate) live_cells: HashMap<StorageKey, LiveStorageItem, FastStorageHashBuilder>,
     /// Pre-serialized raw `(key, value)` writes that bypass `StorageKey`/`StorageItem`
-    /// and `HashMap` indexing (used for immutable content-addressed MPT full-state nodes).
-    pub(crate) bulk_raw_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// and `HashMap` indexing (used for slice-backed MPT full-state nodes & state roots).
+    pub(crate) bulk_raw_writes: RawWriteArena,
+    /// Pre-serialized owned raw `(key, value)` puts moved directly without copying into
+    /// `RawWriteArena` (used by `stage_commit_only_raw_writes*` and `stage_bulk_raw_writes*`).
+    pub(crate) owned_raw_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Coalesced singleton raw `(key, value)` puts (typically 0..2 entries such as
+    /// `PREFIX_LOCAL_ROOT_INDEX`) kept separate from `bulk_raw_writes` so dedup and
+    /// child-to-parent merges remain O(1) even across multi-thousand-entry batches.
+    pub(crate) singleton_raw_writes: Vec<(Vec<u8>, Vec<u8>)>,
     /// Bitmask of `STATE_ROOT_STORAGE_ID` (`i32::MIN`) prefix bytes present in `dictionary`.
     pub(crate) state_root_dict_prefix_mask: u64,
 }
@@ -143,7 +246,9 @@ impl InnerState {
         Self {
             dictionary: HashMap::with_hasher(FastStorageHashBuilder),
             live_cells: HashMap::with_hasher(FastStorageHashBuilder),
-            bulk_raw_writes: Vec::new(),
+            bulk_raw_writes: RawWriteArena::new(),
+            owned_raw_writes: Vec::new(),
+            singleton_raw_writes: Vec::new(),
             state_root_dict_prefix_mask: 0,
         }
     }

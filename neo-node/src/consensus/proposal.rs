@@ -14,8 +14,9 @@ use neo_consensus::{
 };
 use neo_cryptography::MerkleTree;
 use neo_ledger::{TransactionVerificationContext, verify_transaction};
+use neo_native_contracts::LedgerContract;
 use neo_p2p::p2p::payloads::InvPayload;
-use neo_primitives::{ContainsTransactionType, InventoryType, VerifyResult};
+use neo_primitives::{InventoryType, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 use neo_protocol::payloads::{Block, Header, Witness};
 use neo_vm::ScriptBuilder;
@@ -286,9 +287,11 @@ impl ConsensusActor {
         let mut transactions = HashMap::new();
         let mut missing = HashSet::new();
 
+        let ledger = LedgerContract::new();
         for (hash, entry) in resolved {
-            let already_on_chain = self.system.context().contains_transaction(&hash)
-                == ContainsTransactionType::ExistsInLedger;
+            let already_on_chain = ledger
+                .contains_transaction(snapshot, &hash)
+                .unwrap_or(false);
 
             let Some((tx_arc, already_verified)) = entry else {
                 if already_on_chain {
@@ -311,10 +314,14 @@ impl ConsensusActor {
 
             let mut check = ProposalTransactionCheck {
                 already_on_chain,
-                conflicts_with_ledger: self
-                    .system
-                    .context()
-                    .contains_conflict_hash(&hash, &signer_accounts(tx)),
+                conflicts_with_ledger: ledger
+                    .contains_conflict_hash(
+                        snapshot,
+                        &hash,
+                        &signer_accounts(tx),
+                        settings.max_traceable_blocks,
+                    )
+                    .unwrap_or(false),
                 conflicts_with_proposal: conflicts_with_context_indexed(
                     tx,
                     &proposed_hash_set,
@@ -558,11 +565,24 @@ impl ConsensusActor {
 
     pub(super) fn on_relay_result(&mut self, result: neo_p2p::p2p::ports::RelayOutcome) {
         if result.inventory_type == InventoryType::Transaction {
-            if result.result != VerifyResult::Succeed {
-                if self
-                    .missing_transactions
-                    .as_ref()
-                    .is_some_and(|missing| missing.contains(&result.hash))
+            if !matches!(
+                result.result,
+                VerifyResult::Succeed | VerifyResult::AlreadyInPool
+            ) {
+                // Local capacity or transient mempool conditions are not grounds to
+                // reject a valid primary proposal (matching C# DBFTPlugin).
+                let local_or_transient = matches!(
+                    result.result,
+                    VerifyResult::OutOfMemory
+                        | VerifyResult::UnableToVerify
+                        | VerifyResult::Unknown
+                        | VerifyResult::LocalFailure
+                );
+                if !local_or_transient
+                    && self
+                        .missing_transactions
+                        .as_ref()
+                        .is_some_and(|missing| missing.contains(&result.hash))
                     && !self.proposal_rejected
                     && let Some(service) = self.service.as_mut()
                 {
@@ -594,7 +614,9 @@ impl ConsensusActor {
             return;
         }
 
-        if result.inventory_type != InventoryType::Extensible {
+        if result.inventory_type != InventoryType::Extensible
+            || result.result != VerifyResult::Succeed
+        {
             return;
         }
 

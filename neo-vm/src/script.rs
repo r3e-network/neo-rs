@@ -41,14 +41,17 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-/// Cache mapping lazily parsed byte offsets to immutable instructions.
-///
-/// The hot VM execution loop indexes the compact 8-byte `packed` table; slow
-/// opcodes and metadata queries resolve `Instruction` structs on demand here.
-type LazyInstructionMap = Arc<RwLock<HashMap<usize, Arc<Instruction>>>>;
+#[derive(Debug)]
+struct ScriptInner {
+    script: Arc<[u8]>,
+    instructions: OnceLock<RwLock<HashMap<usize, Arc<Instruction>>>>,
+    packed: OnceLock<Option<Arc<[PackedInsn]>>>,
+    strict_mode: bool,
+    hash_code: OnceLock<u64>,
+    script_hash: OnceLock<[u8; 20]>,
+}
 
 /// Represents a script in the Neo VM.
 ///
@@ -66,54 +69,14 @@ type LazyInstructionMap = Arc<RwLock<HashMap<usize, Arc<Instruction>>>>;
 ///
 /// Two scripts are equal when their bytecode is equal (neo-vm v3.11.3 compares
 /// the HASH160 of both; bytes differ from that only on a hash collision).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Script {
-    /// Immutable script data shared by clones. The outer `Script` keeps a
-    /// distinct identity, but cloning one no longer copies the byte code.
-    script: Arc<[u8]>,
-
-    /// Lazily cached parsed instructions (used for slow opcodes and disassembly).
-    instructions: LazyInstructionMap,
-
-    /// Compact 8-byte pre-decoded instruction table indexed by byte offset.
-    /// Eagerly populated for [`Script::new`] / [`Script::from_shared`] and lazily
-    /// populated on first fast-loop access for relaxed scripts.
-    packed: OnceLock<Option<Arc<[PackedInsn]>>>,
-
-    /// Whether strict mode is enabled
-    strict_mode: bool,
-
-    /// Eagerly computed hash code (no lock needed for reads).
-    hash_code: u64,
-
-    /// Lazily cached HASH160 of the script bytes (matches C# Neo.VM v3.11.3 `Script.ScriptHash`).
-    script_hash: OnceLock<[u8; 20]>,
-}
-
-impl Clone for Script {
-    fn clone(&self) -> Self {
-        let script_hash = OnceLock::new();
-        if let Some(&hash) = self.script_hash.get() {
-            let _ = script_hash.set(hash);
-        }
-        let packed = OnceLock::new();
-        if let Some(table) = self.packed.get() {
-            let _ = packed.set(table.clone());
-        }
-        Self {
-            script: Arc::clone(&self.script),
-            instructions: self.instructions.clone(),
-            packed,
-            strict_mode: self.strict_mode,
-            hash_code: self.hash_code,
-            script_hash,
-        }
-    }
+    inner: Arc<ScriptInner>,
 }
 
 impl PartialEq for Script {
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self, other) || self.script == other.script
+        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.script == other.inner.script
     }
 }
 
@@ -121,7 +84,7 @@ impl Eq for Script {}
 
 impl Hash for Script {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash_code.hash(state);
+        self.hash_code().hash(state);
     }
 }
 
@@ -155,8 +118,8 @@ impl Script {
     /// Returns whether strict bytecode boundary mode is enabled for this script.
     #[inline(always)]
     #[must_use]
-    pub const fn is_strict(&self) -> bool {
-        self.strict_mode
+    pub fn is_strict(&self) -> bool {
+        self.inner.strict_mode
     }
 
     /// Returns the compact 8-byte packed instruction table when available.
@@ -166,8 +129,9 @@ impl Script {
     /// execute inside the register-cached fast loop.
     #[inline(always)]
     pub(crate) fn packed_instructions(&self) -> Option<&Arc<[PackedInsn]>> {
-        self.packed
-            .get_or_init(|| build_packed_table(&self.script, false).ok())
+        self.inner
+            .packed
+            .get_or_init(|| build_packed_table(&self.inner.script, false).ok())
             .as_ref()
     }
 
@@ -192,7 +156,6 @@ impl Script {
     }
 
     fn new_shared(script: Arc<[u8]>, strict_mode: bool) -> VmResult<Self> {
-        let hash_code = Self::compute_hash(&script);
         let packed_table = if strict_mode {
             Some(build_packed_table(&script, true).map_err(VmError::invalid_script_msg)?)
         } else {
@@ -202,12 +165,14 @@ impl Script {
         let _ = packed.set(packed_table);
 
         Ok(Self {
-            script,
-            instructions: Arc::new(RwLock::new(HashMap::new())),
-            packed,
-            strict_mode,
-            hash_code,
-            script_hash: OnceLock::new(),
+            inner: Arc::new(ScriptInner {
+                script,
+                instructions: OnceLock::new(),
+                packed,
+                strict_mode,
+                hash_code: OnceLock::new(),
+                script_hash: OnceLock::new(),
+            }),
         })
     }
 
@@ -221,49 +186,90 @@ impl Script {
     /// This matches the C# Script(byte[] script) constructor exactly
     #[must_use]
     pub fn new_from_bytes(script: Vec<u8>) -> Self {
-        let hash_code = Self::compute_hash(&script);
         Self {
-            script: script.into(),
-            instructions: Arc::new(RwLock::new(HashMap::new())),
-            packed: OnceLock::new(),
-            strict_mode: false,
-            hash_code,
-            script_hash: OnceLock::new(),
+            inner: Arc::new(ScriptInner {
+                script: script.into(),
+                instructions: OnceLock::new(),
+                packed: OnceLock::new(),
+                strict_mode: false,
+                hash_code: OnceLock::new(),
+                script_hash: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Creates a new script without validation from a borrowed byte slice,
+    /// avoiding an intermediate `Vec<u8>` allocation before wrapping in `Arc<[u8]>`.
+    #[must_use]
+    pub fn from_slice_relaxed(script: &[u8]) -> Self {
+        Self {
+            inner: Arc::new(ScriptInner {
+                script: Arc::from(script),
+                instructions: OnceLock::new(),
+                packed: OnceLock::new(),
+                strict_mode: false,
+                hash_code: OnceLock::new(),
+                script_hash: OnceLock::new(),
+            }),
         }
     }
 
     /// Creates a new script without validation.
     #[must_use]
     pub fn new_relaxed(script: Vec<u8>) -> Self {
-        let hash_code = Self::compute_hash(&script);
         Self {
-            script: script.into(),
-            instructions: Arc::new(RwLock::new(HashMap::new())),
-            packed: OnceLock::new(),
-            strict_mode: false,
-            hash_code,
-            script_hash: OnceLock::new(),
+            inner: Arc::new(ScriptInner {
+                script: script.into(),
+                instructions: OnceLock::new(),
+                packed: OnceLock::new(),
+                strict_mode: false,
+                hash_code: OnceLock::new(),
+                script_hash: OnceLock::new(),
+            }),
         }
     }
 
     /// Validates the script.
     pub fn validate(&self) -> VmResult<()> {
-        crate::validate_script(&self.script, false)
+        crate::validate_script(&self.inner.script, false)
             .map(|_| ())
             .map_err(VmError::invalid_script_msg)
     }
 
     /// Validates the script in strict mode.
     pub fn validate_strict(&self) -> VmResult<()> {
-        if self.packed.get().and_then(Option::as_ref).is_none() {
+        if self.inner.packed.get().and_then(Option::as_ref).is_none() {
             return Err(VmError::invalid_operation_msg(
                 "validate_strict requires a validated packed instruction table",
             ));
         }
 
-        crate::validate_script(&self.script, true)
+        crate::validate_script(&self.inner.script, true)
             .map(|_| ())
             .map_err(VmError::invalid_script_msg)
+    }
+
+    /// Decodes the instruction at `position` directly onto the stack without
+    /// acquiring `self.instructions`'s `RwLock`, allocating an `Arc<Instruction>`,
+    /// or populating the disassembly `HashMap`.
+    #[inline]
+    pub(crate) fn decode_instruction_stack(&self, position: usize) -> VmResult<Instruction> {
+        if position >= self.inner.script.len() {
+            return Err(VmError::invalid_operation_msg(format!(
+                "Position {position} is beyond script bounds"
+            )));
+        }
+
+        if self.inner.strict_mode
+            && let Some(packed) = self.inner.packed.get().and_then(Option::as_ref)
+            && !packed[position].is_valid()
+        {
+            return Err(VmError::invalid_operation_msg(format!(
+                "Position {position} is not an instruction boundary"
+            )));
+        }
+
+        Ok(Instruction::parse(&self.inner.script, position)?)
     }
 
     /// Gets the instruction at the specified position.
@@ -273,14 +279,14 @@ impl Script {
     /// Scripts from [`Script::new`] index a shared table. Relaxed-mode scripts
     /// use a `RwLock`-guarded cache (read lock on hit, write lock on miss).
     pub fn get_instruction(&self, position: usize) -> VmResult<Arc<Instruction>> {
-        if position >= self.script.len() {
+        if position >= self.inner.script.len() {
             return Err(VmError::invalid_operation_msg(format!(
                 "Position {position} is beyond script bounds"
             )));
         }
 
-        if self.strict_mode
-            && let Some(packed) = self.packed.get().and_then(Option::as_ref)
+        if self.inner.strict_mode
+            && let Some(packed) = self.inner.packed.get().and_then(Option::as_ref)
             && !packed[position].is_valid()
         {
             return Err(VmError::invalid_operation_msg(format!(
@@ -288,16 +294,20 @@ impl Script {
             )));
         }
 
+        let map = self
+            .inner
+            .instructions
+            .get_or_init(|| RwLock::new(HashMap::new()));
         {
-            let instructions = self.instructions.read();
+            let instructions = map.read();
             if let Some(instruction) = instructions.get(&position) {
                 return Ok(Arc::clone(instruction));
             }
         }
 
-        let instruction = Arc::new(Instruction::parse(&self.script, position)?);
+        let instruction = Arc::new(Instruction::parse(&self.inner.script, position)?);
         {
-            let mut instructions = self.instructions.write();
+            let mut instructions = map.write();
             instructions.insert(position, Arc::clone(&instruction));
         }
         Ok(instruction)
@@ -305,56 +315,56 @@ impl Script {
 
     /// Gets a byte at the specified position.
     pub fn get_byte(&self, position: usize) -> VmResult<u8> {
-        if position >= self.script.len() {
+        if position >= self.inner.script.len() {
             return Err(VmError::invalid_operation_msg(format!(
                 "Position {position} is beyond script bounds"
             )));
         }
 
-        Ok(self.script[position])
+        Ok(self.inner.script[position])
     }
 
     /// Gets a range of bytes from the script.
     pub fn range(&self, start: usize, end: usize) -> VmResult<Vec<u8>> {
-        if start >= self.script.len() || end > self.script.len() || start > end {
+        if start >= self.inner.script.len() || end > self.inner.script.len() || start > end {
             return Err(VmError::invalid_operation_msg(format!(
                 "Range {start}..{end} is invalid"
             )));
         }
 
-        Ok(self.script[start..end].to_vec())
+        Ok(self.inner.script[start..end].to_vec())
     }
 
     /// Returns the script as a byte array.
     #[must_use]
     pub fn to_array(&self) -> Vec<u8> {
-        self.script.to_vec()
+        self.inner.script.to_vec()
     }
 
     /// Returns the script as a byte slice.
     /// This matches the C# implementation's `ToArray()` behavior exactly.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.script
+        &self.inner.script
     }
 
     /// Returns the length of the script.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.script.len()
+        self.inner.script.len()
     }
 
     /// Returns the length of the script - C# API compatibility
     /// This matches the C# Script.Length property exactly
     #[must_use]
     pub fn length(&self) -> usize {
-        self.script.len()
+        self.inner.script.len()
     }
 
     /// Returns true if the script is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.script.is_empty()
+        self.inner.script.is_empty()
     }
 
     /// Returns an iterator over the instructions in the script.
@@ -383,7 +393,7 @@ impl Script {
     pub fn get_jump_offset(&self, current_position: usize, offset: i32) -> VmResult<usize> {
         let new_position = (current_position as i64) + i64::from(offset);
 
-        if new_position < 0 || new_position >= self.script.len() as i64 {
+        if new_position < 0 || new_position >= self.inner.script.len() as i64 {
             return Err(VmError::invalid_script_msg("Jump offset out of bounds"));
         }
 
@@ -397,13 +407,16 @@ impl Script {
     /// The hash of the script as a byte array
     #[must_use]
     pub fn hash(&self) -> Vec<u8> {
-        self.hash_code.to_le_bytes().to_vec()
+        self.hash_code().to_le_bytes().to_vec()
     }
 
     /// Gets the hash code of the script.
     #[must_use]
     pub fn hash_code(&self) -> u64 {
-        self.hash_code
+        *self
+            .inner
+            .hash_code
+            .get_or_init(|| Self::compute_hash(&self.inner.script))
     }
 
     /// Returns the cached `HASH160` (`RIPEMD160(SHA256(bytes))`) of the script
@@ -411,8 +424,9 @@ impl Script {
     #[must_use]
     pub fn script_hash(&self) -> [u8; 20] {
         *self
+            .inner
             .script_hash
-            .get_or_init(|| neo_cryptography::Crypto::hash160(&self.script))
+            .get_or_init(|| neo_cryptography::Crypto::hash160(&self.inner.script))
     }
 
     /// Calculates the jump target for a jump instruction.
@@ -427,7 +441,7 @@ impl Script {
     pub fn get_jump_target(&self, instruction: &Instruction) -> VmResult<usize> {
         let target =
             instruction_jump_target(instruction).map_err(VmError::invalid_instruction_msg)?;
-        if target >= self.script.len() {
+        if target >= self.inner.script.len() {
             return Err(VmError::invalid_script_msg("Jump offset out of bounds"));
         }
         Ok(target)
@@ -445,7 +459,8 @@ impl Script {
     pub fn get_try_offsets(&self, instruction: &Instruction) -> VmResult<(usize, usize)> {
         let (catch_position, finally_position) =
             instruction_try_targets(instruction).map_err(VmError::invalid_instruction_msg)?;
-        if catch_position >= self.script.len() || finally_position >= self.script.len() {
+        if catch_position >= self.inner.script.len() || finally_position >= self.inner.script.len()
+        {
             return Err(VmError::invalid_script_msg("Jump offset out of bounds"));
         }
         Ok((catch_position, finally_position))
@@ -469,7 +484,7 @@ impl Script {
 
 impl AsRef<[u8]> for Script {
     fn as_ref(&self) -> &[u8] {
-        &self.script
+        &self.inner.script
     }
 }
 

@@ -47,10 +47,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use neo_ledger::persistence::{
-    ApplicationEnginePort, EngineFactory, FaultCategory, FaultObservation, LedgerError,
-    LedgerResult, MAX_PENDING_FAULT_OBSERVATIONS_PER_BLOCK, NativeCacheHandle, PersistenceStage,
-    SpeculativeExecution, TransactionLoopContext, TransactionLoopOutcome, TransactionLoopStrategy,
-    execute_serially, persist_huyao_transaction_vm_state,
+    ApplicationEnginePort, BlockTransactionView, EngineFactory, FaultCategory, FaultObservation,
+    LedgerError, LedgerResult, MAX_PENDING_FAULT_OBSERVATIONS_PER_BLOCK, NativeCacheHandle,
+    PersistenceStage, SpeculativeExecution, TransactionLoopContext, TransactionLoopOutcome,
+    TransactionLoopStrategy, execute_serially, persist_huyao_transaction_vm_state,
 };
 use neo_native_contracts::LedgerContract;
 use neo_primitives::{UInt256, Verifiable};
@@ -168,9 +168,11 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
         let mut outcome = TransactionLoopOutcome::default();
         let mut dropped_faults = 0u64;
         let mut replay_overlay: Option<Arc<PersistenceDataCache>> = None;
+        let mut replay_port: Option<Box<dyn ApplicationEnginePort>> = None;
         let mut recorded_speculative_block = false;
         let mut serial_fallback_from: Option<usize> = None;
 
+        const CONTRACT_MANAGEMENT_ID: i32 = -1;
         const POLICY_CONTRACT_ID: i32 = -7;
         for window_start in (0..tx_count).step_by(MAX_SPECULATION_WINDOW) {
             let window_end = (window_start + MAX_SPECULATION_WINDOW).min(tx_count);
@@ -181,28 +183,46 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
             let policy_clean = !context
                 .base_snapshot
                 .has_pending_contract_writes(POLICY_CONTRACT_ID);
+            let contract_mgmt_clean = !context
+                .base_snapshot
+                .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
             let base_native_entries = context
                 .native_cache
                 .lock()
-                .fork_for_speculation(policy_clean);
-            let speculations: Vec<Option<SpeculatedTransaction>> = transactions
-                [window_start..window_end]
-                .par_iter()
-                .map_init(
-                    || None::<Box<dyn ApplicationEnginePort>>,
-                    |worker_port, transaction| {
-                        speculate(
+                .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean);
+            let window_slice = &transactions[window_start..window_end];
+            let worker_count = (window_slice.len() / 6)
+                .clamp(2, rayon::current_num_threads().max(2))
+                .min(window_slice.len());
+            let chunk_size = window_slice.len().div_ceil(worker_count);
+            let chunk_results: Vec<Vec<Option<SpeculatedTransaction>>> = window_slice
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let base_offset = window_start + chunk_idx * chunk_size;
+                    let mut worker_port: Option<Box<dyn ApplicationEnginePort>> = None;
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (offset, transaction) in chunk.iter().enumerate() {
+                        out.push(speculate(
                             engines,
                             context,
+                            base_offset + offset,
                             transaction,
                             0,
                             &base_native_entries,
                             policy_clean,
-                            worker_port,
-                        )
-                    },
-                )
+                            contract_mgmt_clean,
+                            &mut worker_port,
+                        ));
+                    }
+                    out
+                })
                 .collect();
+            let mut speculations: Vec<Option<SpeculatedTransaction>> =
+                Vec::with_capacity(window_slice.len());
+            for chunk in chunk_results {
+                speculations.extend(chunk);
+            }
 
             // A partially speculative window is not partially committed; if it
             // happens on the very first window, fall back cleanly to the canonical
@@ -233,6 +253,7 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
                 &mut outcome,
                 &mut dropped_faults,
                 &mut replay_overlay,
+                &mut replay_port,
             )?;
         }
 
@@ -251,6 +272,8 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
                     engines,
                     context,
                     overlay,
+                    &mut replay_port,
+                    index,
                     &block.transactions[index],
                     &context.transaction_hashes[index],
                     &mut states,
@@ -290,6 +313,7 @@ impl ParallelTransactionLoop {
         outcome: &mut TransactionLoopOutcome,
         dropped_faults: &mut u64,
         replay_overlay: &mut Option<Arc<PersistenceDataCache>>,
+        replay_port: &mut Option<Box<dyn ApplicationEnginePort>>,
     ) -> LedgerResult<()> {
         let block = context.block;
         let block_hash = block.hash();
@@ -304,6 +328,7 @@ impl ParallelTransactionLoop {
         let mut window_conflicts = 0usize;
         let mut respeculation_disabled = false;
         let window_len = speculations.len();
+        let mut pending_merges: Vec<Arc<PersistenceDataCache>> = Vec::with_capacity(window_len);
 
         for local_index in 0..window_len {
             let index = window_start + local_index;
@@ -318,6 +343,10 @@ impl ParallelTransactionLoop {
             });
 
             let Some(candidate) = accepted else {
+                if !pending_merges.is_empty() {
+                    context.base_snapshot.merge_from_children(&pending_merges);
+                    pending_merges.clear();
+                }
                 self.stats.record_speculative_conflict();
                 self.stats.record_speculative_reexecution();
                 wave_conflicts += 1;
@@ -328,6 +357,8 @@ impl ParallelTransactionLoop {
                     engines,
                     context,
                     overlay,
+                    replay_port,
+                    index,
                     transaction,
                     &tx_hash,
                     states,
@@ -368,37 +399,53 @@ impl ParallelTransactionLoop {
                         current_wave += 1;
                         wave_conflicts = 0;
                         committed_waves.push(RwSetTracker::new_conflict_only(0));
+                        const CONTRACT_MANAGEMENT_ID: i32 = -1;
                         const POLICY_CONTRACT_ID: i32 = -7;
                         let policy_clean = !context
                             .base_snapshot
                             .has_pending_contract_writes(POLICY_CONTRACT_ID);
+                        let contract_mgmt_clean = !context
+                            .base_snapshot
+                            .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
                         let base_native_entries = context
                             .native_cache
                             .lock()
-                            .fork_for_speculation(policy_clean);
-                        let re_speculated: Vec<(usize, Option<SpeculatedTransaction>)> =
+                            .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean);
+                        let chunk_size = invalidated.len().div_ceil(
+                            (invalidated.len() / 6)
+                                .clamp(2, rayon::current_num_threads().max(2))
+                                .min(invalidated.len()),
+                        );
+                        let re_speculated_chunks: Vec<Vec<(usize, Option<SpeculatedTransaction>)>> =
                             invalidated
-                                .par_iter()
-                                .map_init(
-                                    || None::<Box<dyn ApplicationEnginePort>>,
-                                    |worker_port, &j| {
-                                        (
+                                .par_chunks(chunk_size)
+                                .map(|chunk| {
+                                    let mut worker_port: Option<Box<dyn ApplicationEnginePort>> =
+                                        None;
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for &j in chunk {
+                                        out.push((
                                             j,
                                             speculate(
                                                 engines,
                                                 context,
+                                                window_start + j,
                                                 &block.transactions[window_start + j],
                                                 current_wave,
                                                 &base_native_entries,
                                                 policy_clean,
-                                                worker_port,
+                                                contract_mgmt_clean,
+                                                &mut worker_port,
                                             ),
-                                        )
-                                    },
-                                )
+                                        ));
+                                    }
+                                    out
+                                })
                                 .collect();
-                        for (j, spec) in re_speculated {
-                            speculations[j] = spec;
+                        for chunk in re_speculated_chunks {
+                            for (j, spec) in chunk {
+                                speculations[j] = spec;
+                            }
                         }
                     }
                 }
@@ -440,14 +487,22 @@ impl ParallelTransactionLoop {
                     if context.detailed {
                         outcome.receipts.push(receipt);
                     }
-                    record_huyao_transaction_vm_state(
-                        huyao_enabled,
-                        context.base_snapshot,
-                        &mut committed_waves[current_wave],
-                        &tx_hash,
-                        receipt_vm_state,
-                    )?;
-                    context.base_snapshot.merge_from_child(&overlay);
+                    if huyao_enabled {
+                        if !pending_merges.is_empty() {
+                            context.base_snapshot.merge_from_children(&pending_merges);
+                            pending_merges.clear();
+                        }
+                        record_huyao_transaction_vm_state(
+                            true,
+                            context.base_snapshot,
+                            &mut committed_waves[current_wave],
+                            &tx_hash,
+                            receipt_vm_state,
+                        )?;
+                        context.base_snapshot.merge_from_child(&overlay);
+                    } else {
+                        pending_merges.push(overlay);
+                    }
                     invalidate_native_caches_if_needed(&execution.rw_set, context.native_cache);
                     committed_waves[current_wave].merge_committed_owned(execution.rw_set);
                 }
@@ -506,6 +561,10 @@ impl ParallelTransactionLoop {
             }
         }
 
+        if !pending_merges.is_empty() {
+            context.base_snapshot.merge_from_children(&pending_merges);
+        }
+
         Ok(())
     }
 }
@@ -514,17 +573,23 @@ impl ParallelTransactionLoop {
 ///
 /// Returns `None` when the run cannot produce a usable speculative result. Any such
 /// block falls back to the serial loop; the caller never sees a partial speculation.
+#[allow(clippy::too_many_arguments)]
 fn speculate(
     engines: &dyn EngineFactory,
     context: &TransactionLoopContext<'_>,
+    tx_index: usize,
     transaction: &Transaction,
     spec_wave: usize,
     base_native_entries: &NativeContractsCache,
     policy_clean: bool,
+    contract_mgmt_clean: bool,
     worker_port: &mut Option<Box<dyn ApplicationEnginePort>>,
 ) -> Option<SpeculatedTransaction> {
     let overlay = Arc::new(context.base_snapshot.clone_cache_from_arc());
-    let container: Arc<dyn Verifiable> = Arc::new(transaction.clone());
+    let container: Arc<dyn Verifiable> = Arc::new(BlockTransactionView::new(
+        Arc::clone(context.block),
+        tx_index,
+    ));
 
     let reused = worker_port.take().and_then(|mut existing| {
         existing
@@ -540,11 +605,12 @@ fn speculate(
         Some(existing) => existing,
         None => {
             // Private cache: see the module-level "Isolation of the native cache" note,
-            // seeded only with immutable compiled native ABI descriptors (plus policy
-            // pricing when PolicyContract has no pending writes and init reads are
-            // recorded below).
+            // seeded with immutable compiled native ABI descriptors plus wave-clean
+            // policy/presence caches (every speculative hit records its exact storage
+            // key in `RwSetTracker`).
             let native_cache: NativeCacheHandle = Arc::new(Mutex::new(
-                base_native_entries.fork_for_speculation(policy_clean),
+                base_native_entries
+                    .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean),
             ));
             engines
                 .open_application(
@@ -600,6 +666,8 @@ fn replay_serially(
     engines: &dyn EngineFactory,
     context: &TransactionLoopContext<'_>,
     overlay: &Arc<PersistenceDataCache>,
+    replay_port: &mut Option<Box<dyn ApplicationEnginePort>>,
+    tx_index: usize,
     transaction: &Transaction,
     tx_hash: &UInt256,
     states: &mut LedgerTransactionStates,
@@ -610,15 +678,30 @@ fn replay_serially(
     block_hash: UInt256,
     block_height: u32,
 ) -> LedgerResult<()> {
-    let container: Arc<dyn Verifiable> = Arc::new(transaction.clone());
-    let mut port = engines.open_application(
-        container,
-        Arc::clone(overlay),
+    let container: Arc<dyn Verifiable> = Arc::new(BlockTransactionView::new(
         Arc::clone(context.block),
-        transaction.system_fee(),
-        context.seeded,
-        context.native_cache,
-    )?;
+        tx_index,
+    ));
+    let reused = replay_port.take().and_then(|mut existing| {
+        existing
+            .try_reset_for_next_transaction(
+                Arc::clone(&container),
+                transaction.system_fee(),
+                context.seeded,
+            )
+            .then_some(existing)
+    });
+    let mut port = match reused {
+        Some(existing) => existing,
+        None => engines.open_application(
+            container,
+            Arc::clone(overlay),
+            Arc::clone(context.block),
+            transaction.system_fee(),
+            context.seeded,
+            context.native_cache,
+        )?,
+    };
     port.set_transaction_states(std::mem::take(states));
     port.enable_rw_set_tracking_conflict_only(SPECULATION_GENERATION);
     port.record_policy_init_reads();
@@ -710,6 +793,7 @@ fn replay_serially(
             });
         }
     }
+    *replay_port = Some(port);
     Ok(())
 }
 

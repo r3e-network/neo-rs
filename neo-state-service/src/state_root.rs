@@ -5,19 +5,50 @@
 
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::Crypto;
+use neo_native_contracts::composition::standard_native_services;
 use neo_native_contracts::native::{
-    Role, ledger_contract::LedgerContract, role_management::RoleManagement,
+    Role, ledger_contract::LedgerContract, policy_contract::PolicyContract,
+    role_management::RoleManagement,
 };
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::error::PrimitiveResult;
-use neo_primitives::{UInt256, Verifiable};
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
+use neo_smart_contract::application_engine::{ApplicationEngine, FEE_FACTOR, WitnessHashResolver};
 use neo_smart_contract::contract::Contract;
 use neo_smart_contract::helper::Helper;
 use neo_storage::persistence::PersistenceDataCache;
+use neo_vm::VmState;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::{debug, warn};
+
+/// Verification GAS budget matching C# `StateRoot.Verify` (`VerifyWitnesses(..., 2_00000000L, capGas: false)`).
+pub(crate) const STATE_ROOT_VERIFICATION_GAS: i64 = 2_0000_0000;
+
+struct StateRootWitnessHashResolver;
+
+impl WitnessHashResolver for StateRootWitnessHashResolver {
+    fn resolve(&self, container: &dyn Verifiable, snapshot: &PersistenceDataCache) -> Vec<UInt160> {
+        let Some(state_root) = container.as_any().downcast_ref::<StateRoot>() else {
+            return Vec::new();
+        };
+        let Ok(validators) = RoleManagement::new().get_designated_by_role_at(
+            snapshot,
+            Role::StateValidator,
+            state_root.index,
+        ) else {
+            return Vec::new();
+        };
+        let threshold = required_signatures(validators.len());
+        if threshold == 0 {
+            return Vec::new();
+        }
+        let redeem = Contract::create_multi_sig_redeem_script(threshold, &validators);
+        vec![UInt160::from_script(&redeem)]
+    }
+}
 
 /// State service category for extensible payloads.
 /// Matches C# Neo.Plugins.StateService category string.
@@ -195,58 +226,132 @@ impl StateRoot {
 
         // Build the canonical multi-sig script (keys are sorted internally).
         let expected_script = Contract::create_multi_sig_redeem_script(threshold, &validators);
-        if witness.verification_script() != expected_script.as_slice() {
-            debug!(
-                target: "neo",
-                index = self.index,
-                "state root verification script mismatch"
+        let expected_hash = UInt160::from_script(&expected_script);
+        // C# `StateRoot.Verify` calls `VerifyWitnesses` -> `ApplicationEngine.Create(Verification)`,
+        // which evaluates `GetExecPicoFeeFactor` at `persistingIndex = CurrentIndex + 1`.
+        let verify_height = current_index.saturating_add(1);
+        let exec_fee_factor = PolicyContract::new()
+            .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, verify_height)
+            .unwrap_or((PolicyContract::DEFAULT_EXEC_FEE_FACTOR * FEE_FACTOR as u32) as i64);
+
+        // Fast path for standard canonical BFT multi-signature witnesses:
+        // enforce the exact C# `VerifyWitnesses(..., 2_00000000L, capGas: false)` cost budget
+        // before running direct signature verification.
+        if witness.verification_script() == expected_script.as_slice()
+            && let Some((parameters, _)) =
+                Helper::parse_multi_sig_contract_full(witness.verification_script())
+            && !((parameters.m >= 128 && parameters.m_opcode == neo_vm::OpCode::PUSHINT8.byte())
+                || (parameters.n >= 128 && parameters.n_opcode == neo_vm::OpCode::PUSHINT8.byte()))
+            && let Some(signatures) =
+                Helper::parse_multi_sig_invocation(witness.invocation_script(), threshold)
+        {
+            let cost = Helper::multi_signature_contract_cost(
+                settings,
+                verify_height,
+                exec_fee_factor,
+                &parameters,
             );
+            if cost > STATE_ROOT_VERIFICATION_GAS {
+                debug!(
+                    target: "neo",
+                    index = self.index,
+                    cost,
+                    budget = STATE_ROOT_VERIFICATION_GAS,
+                    "state root verification aborted: multi-sig cost exceeds 2 GAS budget"
+                );
+                return false;
+            }
+
+            // Sort validators to match the redeem script order.
+            validators.sort();
+            let mut encoded_keys = Vec::with_capacity(validators.len());
+            for key in validators {
+                match key.encode_point(true) {
+                    Ok(bytes) => encoded_keys.push(bytes),
+                    Err(_) => return false,
+                }
+            }
+
+            // Sign data: network magic (LE) + state root hash
+            let mut hash_clone = self.clone();
+            let hash = StateRoot::hash(&mut hash_clone);
+            let mut sign_data = Vec::with_capacity(4 + hash.to_bytes().len());
+            sign_data.extend_from_slice(&settings.network.to_le_bytes());
+            sign_data.extend_from_slice(&hash.to_array());
+
+            // Verify signatures monotonically across sorted committee public keys (M-of-N).
+            let m = signatures.len();
+            let n = encoded_keys.len();
+            let mut sig_index = 0usize;
+            let mut key_index = 0usize;
+            while sig_index < m && key_index < n {
+                if Crypto::verify_signature(
+                    &sign_data,
+                    &signatures[sig_index],
+                    &encoded_keys[key_index],
+                ) {
+                    sig_index += 1;
+                }
+                key_index += 1;
+                if m.saturating_sub(sig_index) > n.saturating_sub(key_index) {
+                    return false;
+                }
+            }
+
+            return sig_index == m;
+        }
+
+        // VM fallback matching C# `StateRoot.Verify`:
+        // `this.VerifyWitnesses(settings, snapshot, 2_00000000L, capGas: false)`
+        if witness.verification_script().is_empty()
+            || witness.script_hash() != expected_hash
+            || neo_vm::validate_strict_script(witness.invocation_script()).is_err()
+            || neo_vm::validate_strict_script(witness.verification_script()).is_err()
+        {
             return false;
         }
 
-        let Some(signatures) =
-            Helper::parse_multi_sig_invocation(witness.invocation_script(), threshold)
-        else {
+        let container: Arc<dyn Verifiable> = Arc::new(self.clone());
+        let snapshot_arc = Arc::new(snapshot.clone());
+        let Ok(mut engine) = ApplicationEngine::new(
+            TriggerType::Verification,
+            Some(container),
+            snapshot_arc,
+            None,
+            settings.clone(),
+            STATE_ROOT_VERIFICATION_GAS,
+            None,
+            standard_native_services(Arc::new(StateRootWitnessHashResolver)),
+        ) else {
             return false;
         };
 
-        // Sort validators to match the redeem script order.
-        validators.sort();
-        let mut encoded_keys = Vec::with_capacity(validators.len());
-        for key in validators {
-            match key.encode_point(true) {
-                Ok(bytes) => encoded_keys.push(bytes),
-                Err(_) => return false,
-            }
+        if engine
+            .load_script_with_state(witness.verification_script().to_vec(), -1, 0, |state| {
+                state.call_flags = CallFlags::READ_ONLY;
+                state.script_hash = Some(expected_hash);
+            })
+            .is_err()
+        {
+            return false;
+        }
+        if engine
+            .load_script_with_state(witness.invocation_script().to_vec(), -1, 0, |state| {
+                state.call_flags = CallFlags::NONE;
+            })
+            .is_err()
+        {
+            return false;
         }
 
-        // Sign data: network magic (LE) + state root hash
-        let mut hash_clone = self.clone();
-        let hash = StateRoot::hash(&mut hash_clone);
-        let mut sign_data = Vec::with_capacity(4 + hash.to_bytes().len());
-        sign_data.extend_from_slice(&settings.network.to_le_bytes());
-        sign_data.extend_from_slice(&hash.to_array());
-
-        // Verify signatures monotonically across sorted committee public keys (M-of-N).
-        let m = signatures.len();
-        let n = encoded_keys.len();
-        let mut sig_index = 0usize;
-        let mut key_index = 0usize;
-        while sig_index < m && key_index < n {
-            if Crypto::verify_signature(
-                &sign_data,
-                &signatures[sig_index],
-                &encoded_keys[key_index],
-            ) {
-                sig_index += 1;
-            }
-            key_index += 1;
-            if m.saturating_sub(sig_index) > n.saturating_sub(key_index) {
-                return false;
-            }
+        if engine.execute().is_err() || engine.state() != VmState::Halt {
+            return false;
         }
-
-        sig_index == m
+        let stack = engine.result_stack();
+        if stack.len() != 1 {
+            return false;
+        }
+        stack.peek(0).ok().and_then(|item| item.as_bool().ok()) == Some(true)
     }
 }
 
@@ -614,5 +719,122 @@ mod tests {
         assert!(sign_root(4).verify(&settings, &cache));
         // index = 5 > current_index(3) + 1 -> rejected even if witness is valid
         assert!(!sign_root(5).verify(&settings, &cache));
+    }
+
+    #[test]
+    fn verify_honors_two_gas_budget_without_1_5_gas_cap_and_vm_fallback() {
+        use neo_native_contracts::{
+            NativeContract, Role, ledger_contract::PREFIX_CURRENT_BLOCK,
+            policy_contract::PolicyContract, role_management::RoleManagement,
+        };
+        use neo_smart_contract::Contract;
+        use neo_storage::persistence::PersistenceDataCache;
+        use neo_storage::types::{StorageItem, StorageKey};
+        use neo_vm::OpCode;
+
+        let mut settings = ProtocolSettings::default();
+        settings.network = 0x51_5151;
+        let kp = neo_wallets::KeyPair::generate().expect("kp");
+        let pt = kp.get_public_key_point().expect("pt");
+        let redeem = Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pt));
+        let role_bytes = crate::test_support::serialize_role_public_keys(&[pt]);
+
+        let seed_cache = |exec_fee_factor_with_decimals: Option<u32>| -> PersistenceDataCache {
+            let cache = PersistenceDataCache::new(false);
+            let mut current_block_payload = vec![0u8; 36];
+            current_block_payload[32..36].copy_from_slice(&3u32.to_le_bytes());
+            cache
+                .try_add(
+                    StorageKey::new(LedgerContract::new().id(), vec![PREFIX_CURRENT_BLOCK]),
+                    StorageItem::from_bytes(current_block_payload),
+                )
+                .expect("seed current block");
+            let mut role_key = vec![Role::StateValidator as u8];
+            role_key.extend_from_slice(&0u32.to_be_bytes());
+            cache
+                .try_add(
+                    StorageKey::new(RoleManagement::new().id(), role_key),
+                    StorageItem::from_bytes(role_bytes.clone()),
+                )
+                .expect("seed validator");
+            if let Some(factor) = exec_fee_factor_with_decimals {
+                // Prefix 18 = PolicyContract PREFIX_EXEC_FEE_FACTOR (stored with FEE_FACTOR
+                // decimals once HF_Faun is active at height 0 in ProtocolSettings::default()).
+                let mut factor_bytes = factor.to_le_bytes().to_vec();
+                while factor_bytes.len() > 1 && factor_bytes.last() == Some(&0) {
+                    factor_bytes.pop();
+                }
+                if factor_bytes.last().is_some_and(|b| b & 0x80 != 0) {
+                    factor_bytes.push(0);
+                }
+                cache
+                    .try_add(
+                        StorageKey::new(PolicyContract::new().id(), vec![18]),
+                        StorageItem::from_bytes(factor_bytes),
+                    )
+                    .expect("seed exec fee factor");
+            }
+            cache
+        };
+
+        let mut root = StateRoot::new_current(4, root_one());
+        let hash = StateRoot::hash(&mut root);
+        let mut sign_data = Vec::with_capacity(4 + 32);
+        sign_data.extend_from_slice(&settings.network.to_le_bytes());
+        sign_data.extend_from_slice(&hash.to_array());
+        let sig = kp.sign(&sign_data).expect("sign");
+
+        // 1. Non-canonical invocation script (leading NOP) succeeds via VM fallback.
+        let mut nop_inv = vec![
+            OpCode::NOP.byte(),
+            OpCode::PUSHDATA1.byte(),
+            sig.len() as u8,
+        ];
+        nop_inv.extend_from_slice(&sig);
+        root.witness = Some(Witness::new_with_scripts(nop_inv, redeem.clone()));
+        assert!(
+            root.verify(&settings, &seed_cache(None)),
+            "VM fallback must verify valid non-canonical invocation scripts within 2 GAS"
+        );
+
+        // 2. Canonical invocation script with exec_fee_factor pushing 1-of-1 multi-sig
+        //    cost above 1.5 GAS (MaxVerificationGas) yet <= 2.0 GAS must SUCCEED
+        //    (C# PR #1147 `capGas: false`).
+        let mut inv = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        inv.extend_from_slice(&sig);
+        root.witness = Some(Witness::new_with_scripts(inv, redeem));
+
+        // Compute the cost at 1x raw exec_fee_factor (scaled by FEE_FACTOR decimals
+        // as returned by `get_exec_fee_factor_with_decimals_snapshot`), then pick two
+        // policy factors: one landing strictly in (1.5 GAS, 2.0 GAS] (valid under
+        // C# PR #1147 `capGas: false`) and one strictly above 2.0 GAS (must reject).
+        let (params, _) = Helper::parse_multi_sig_contract_full(
+            root.witness.as_ref().unwrap().verification_script(),
+        )
+        .expect("multi-sig params");
+        let cost_per_factor =
+            Helper::multi_signature_contract_cost(&settings, 4, FEE_FACTOR, &params);
+        let factor_between_1_5_and_2 =
+            (((1_7500_0000i64 / cost_per_factor).max(1)) * FEE_FACTOR) as u32;
+        let factor_over_2 = (((2_1000_0000i64 / cost_per_factor) + 1) * FEE_FACTOR) as u32;
+        let cost_between = Helper::multi_signature_contract_cost(
+            &settings,
+            4,
+            i64::from(factor_between_1_5_and_2),
+            &params,
+        );
+        let cost_over =
+            Helper::multi_signature_contract_cost(&settings, 4, i64::from(factor_over_2), &params);
+        assert!(cost_between > 1_5000_0000 && cost_between <= STATE_ROOT_VERIFICATION_GAS);
+        assert!(cost_over > STATE_ROOT_VERIFICATION_GAS);
+
+        assert!(
+            root.verify(&settings, &seed_cache(Some(factor_between_1_5_and_2))),
+            "StateRoot.Verify must honor full 2 GAS budget (capGas: false)"
+        );
+        assert!(
+            !root.verify(&settings, &seed_cache(Some(factor_over_2))),
+            "StateRoot.Verify must reject witnesses exceeding 2 GAS"
+        );
     }
 }

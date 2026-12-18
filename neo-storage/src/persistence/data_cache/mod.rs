@@ -9,5 +9,6 @@ pub use cache::{OnEntryDelegate, PersistenceDataCache, StorageAccessObserver};
 pub(crate) use cache::{StoreFindFn, StoreGetFn, StoreSeekFn};
 pub use prefetch::{PrefetchConfig, PrefetchLimits, PrefetchMetricsSnapshot, PrefetchPattern};
 pub use trackable::{
-    DataCacheConfig, DataCacheError, DataCacheResult, LiveStorageItem, Trackable, live_storage_item,
+    DataCacheConfig, DataCacheError, DataCacheResult, LiveStorageItem, RawWriteArena, Trackable,
+    live_storage_item,
 };

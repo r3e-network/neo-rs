@@ -330,6 +330,13 @@ impl Crypto {
     /// ```
     #[must_use]
     pub fn hash256(data: &[u8]) -> [u8; 32] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::sha256_ni::is_available() {
+                // SAFETY: `is_available` checks the required CPU features.
+                return unsafe { crate::sha256_ni::hash256(data) };
+            }
+        }
         let first_hash = Self::sha256(data);
         Self::sha256(&first_hash)
     }

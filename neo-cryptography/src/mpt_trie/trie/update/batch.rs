@@ -589,38 +589,39 @@ where
 
                     if eligible_count >= 2 && eligible_items >= PARALLEL_BATCH_MIN_ITEMS {
                         let child_budget = (budget / eligible_count).max(1);
-                        let mut tasks: Vec<(usize, Node, Vec<BatchItem>)> =
+                        let mut tasks: Vec<(usize, Node, &mut [BatchItem])> =
                             Vec::with_capacity(eligible_count);
+                        // Split `slice` in-place into disjoint mutable sub-slices by sorted
+                        // bucket offset, avoiding per-bucket Vec<BatchItem> allocations.
+                        let mut tail: &mut [BatchItem] = slice;
+                        let mut consumed = 0usize;
                         for (nibble, &(start, end, _)) in bucket_ranges.iter().enumerate().take(16)
                         {
                             if !eligible_slots[nibble] {
                                 continue;
                             }
                             handled_populated[nibble] = true;
+                            let skip = start - consumed;
+                            let (_, after_skip) = tail.split_at_mut(skip);
+                            let (sub, rest) = after_skip.split_at_mut(end - start);
+                            tail = rest;
+                            consumed = end;
                             let child_slot = node.get_child_mut(nibble).ok_or_else(|| {
                                 MptError::invalid("branch child index out of bounds")
                             })?;
                             let child = std::mem::take(child_slot);
-                            let sub: Vec<BatchItem> = slice[start..end]
-                                .iter_mut()
-                                .map(|item| BatchItem {
-                                    start: item.start,
-                                    end: item.end,
-                                    value: item.value.take(),
-                                })
-                                .collect();
                             tasks.push((nibble, child, sub));
                         }
                         let results: Vec<MptResult<(usize, Node, bool)>> = tasks
                             .into_par_iter()
-                            .map(|(nibble, mut child, mut sub)| {
+                            .map(|(nibble, mut child, sub)| {
                                 let mutated = Self::apply_batch_node(
                                     None,
                                     full_state,
                                     profile,
                                     &mut child,
                                     arena,
-                                    &mut sub,
+                                    sub,
                                     depth + 1,
                                     true,
                                     child_budget,
@@ -822,22 +823,21 @@ fn populate_branch_with_puts(
 
     if parallel && budget > 1 && active_buckets >= 2 && remaining >= PARALLEL_BATCH_MIN_ITEMS {
         let child_budget = (budget / active_buckets).max(1);
-        let mut owned_buckets: Vec<(usize, Vec<PutItem>)> = Vec::with_capacity(active_buckets);
+        let mut bucket_slices: Vec<(usize, &mut [PutItem])> = Vec::with_capacity(active_buckets);
+        let mut tail: &mut [PutItem] = puts;
+        let mut consumed = 0usize;
         for &(nibble, start, end) in &bucket_ranges[..active_buckets] {
-            let bucket_vec = puts[start..end]
-                .iter_mut()
-                .map(|p| PutItem {
-                    start: p.start,
-                    end: p.end,
-                    value: std::mem::take(&mut p.value),
-                })
-                .collect();
-            owned_buckets.push((nibble, bucket_vec));
+            let skip = start - consumed;
+            let (_, after_skip) = tail.split_at_mut(skip);
+            let (sub, rest) = after_skip.split_at_mut(end - start);
+            tail = rest;
+            consumed = end;
+            bucket_slices.push((nibble, sub));
         }
-        let built: Vec<MptResult<(usize, Node)>> = owned_buckets
+        let built: Vec<MptResult<(usize, Node)>> = bucket_slices
             .into_par_iter()
-            .map(|(nibble, mut sub)| {
-                let child = build_from_sorted_puts(arena, &mut sub, depth + 1, true, child_budget)?;
+            .map(|(nibble, sub)| {
+                let child = build_from_sorted_puts(arena, sub, depth + 1, true, child_budget)?;
                 Ok((nibble, child))
             })
             .collect();

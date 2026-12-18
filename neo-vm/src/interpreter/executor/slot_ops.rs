@@ -154,6 +154,7 @@ pub(super) fn execute(
             }
             let index = script[ip + 1] as usize;
             let value = pop_item(stack)?;
+            let value = stored_value(ids, value, callt_result_pending_store);
             let slot = static_fields
                 .get_mut(index)
                 .ok_or_else(|| "invalid static field index".to_string())?;

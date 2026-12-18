@@ -93,7 +93,7 @@ impl ProtocolConfigData {
                 hf_echidna: Some(7300000),
                 hf_faun: Some(8800000),
                 hf_gorgon: Some(12020000),
-                hf_huyao: None,
+                hf_huyao: Some(15990000),
             },
             initial_gas_distribution: 52000000_00000000,
         }

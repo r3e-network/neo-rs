@@ -8,6 +8,10 @@ network_magic = 0x334F454E  # MainNet magic number
 backend = "rocksdb"
 data_dir = "./data/mainnet"
 read_only = false
+cache_size = 2048
+write_buffer_size = 256
+max_open_files = 4096
+compression = "lz4"
 
 [p2p]
 port = 10333
@@ -100,7 +104,7 @@ max_files = 10
 
 [blockchain]
 block_time = 15000  # 15 seconds in milliseconds
-max_transactions_per_block = 512
+max_transactions_per_block = 200
 
 [mempool]
 max_transactions = 50000

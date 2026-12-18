@@ -39,6 +39,54 @@ fn decode_root_index(raw: u64) -> Option<u32> {
 pub(crate) const PREFIX_LOCAL_ROOT_INDEX: u8 = 0xf2;
 pub(crate) const PREFIX_VALIDATED_ROOT_INDEX: u8 = 0xf3;
 
+/// Fast-path container for in-flight staged local roots: keeps the common
+/// single-block staged entry in an inline slot without hashing or allocating,
+/// spilling to `overflow` only if multiple heights are staged concurrently.
+#[derive(Default)]
+struct StagedLocalRoots {
+    latest: Option<(u32, UInt256)>,
+    overflow: HashMap<u32, UInt256>,
+}
+
+impl StagedLocalRoots {
+    #[inline]
+    fn insert(&mut self, index: u32, root_hash: UInt256) {
+        match self.latest {
+            None => self.latest = Some((index, root_hash)),
+            Some((cur_idx, _)) if cur_idx == index => self.latest = Some((index, root_hash)),
+            Some((cur_idx, cur_hash)) => {
+                self.overflow.insert(cur_idx, cur_hash);
+                self.latest = Some((index, root_hash));
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: u32) -> Option<UInt256> {
+        if let Some((cur_idx, cur_hash)) = self.latest
+            && cur_idx == index
+        {
+            self.latest = None;
+            return Some(cur_hash);
+        }
+        if self.overflow.is_empty() {
+            return None;
+        }
+        self.overflow.remove(&index)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, index: &u32) -> bool {
+        self.latest.is_some_and(|(cur_idx, _)| cur_idx == *index)
+            || self.overflow.contains_key(index)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.latest.is_none() && self.overflow.is_empty()
+    }
+}
+
 /// Stores quorum-validated network roots and tracks locally committed roots.
 ///
 /// Local and validated heights are deliberately independent: a signed root can
@@ -56,7 +104,7 @@ pub struct StateRootStore {
     /// Serializes root writers and holds the roots staged in live block
     /// snapshots; entries are consumed on commit or rollback. Combining both in
     /// one lock keeps staging and committing to a single acquisition.
-    write_lock: Mutex<HashMap<u32, UInt256>>,
+    write_lock: Mutex<StagedLocalRoots>,
 }
 
 impl std::fmt::Debug for StateRootStore {
@@ -92,7 +140,7 @@ impl StateRootStore {
             local_root_index: AtomicU64::new(encode_root_index(local_index)),
             validated_root_index: AtomicU64::new(encode_root_index(validated_index)),
             reference_root_fetcher: Mutex::new(None),
-            write_lock: Mutex::new(HashMap::new()),
+            write_lock: Mutex::new(StagedLocalRoots::default()),
         })
     }
 
@@ -264,7 +312,7 @@ impl StateStoreService for StateRootStore {
             return false;
         }
         let mut staged_local_roots = self.write_lock.lock();
-        if let Some(expected) = staged_local_roots.remove(&state_root.index) {
+        if let Some(expected) = staged_local_roots.remove(state_root.index) {
             if expected != state_root.root_hash {
                 return false;
             }
@@ -278,7 +326,7 @@ impl StateStoreService for StateRootStore {
     }
 
     fn discard_staged_local_root(&self, index: u32) {
-        self.write_lock.lock().remove(&index);
+        self.write_lock.lock().remove(index);
     }
 
     fn local_root_index(&self) -> u64 {

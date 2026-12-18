@@ -9,7 +9,6 @@ use neo_codec::serializable::helper::{
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::Crypto;
 use neo_primitives::{UInt256, WitnessScope};
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 impl Transaction {
@@ -112,10 +111,10 @@ impl Transaction {
                 attributes,
                 script,
                 witnesses: Vec::new(),
-                _hash: Mutex::new(None),
-                _wire_size: Mutex::new(None),
+                _hash: std::sync::OnceLock::new(),
+                _wire_size: std::sync::atomic::AtomicUsize::new(0),
             }),
-            _size: Mutex::new(None),
+            _size: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -207,8 +206,11 @@ impl Transaction {
                 "Transaction size exceeds the maximum of {MAX_TRANSACTION_SIZE} bytes."
             )));
         }
-        *tx._size.lock() = Some(wire_size);
-        *tx.inner._wire_size.lock() = Some(wire_size);
+        tx._size
+            .store(wire_size, std::sync::atomic::Ordering::Relaxed);
+        tx.inner
+            ._wire_size
+            .store(wire_size, std::sync::atomic::Ordering::Relaxed);
 
         // When there are no attributes and no signer scopes that can normalize ECPoints on
         // deserialize, every field in the unsigned section has a unique encoding of its
@@ -231,7 +233,7 @@ impl Transaction {
             let hash = UInt256::from(Crypto::sha256(
                 &reader.as_slice()[start_position..unsigned_end],
             ));
-            *tx.inner._hash.lock() = Some(hash);
+            let _ = tx.inner._hash.set(hash);
             hash
         } else {
             tx.try_hash()?
@@ -241,12 +243,17 @@ impl Transaction {
 }
 impl Serializable for Transaction {
     fn size(&self) -> usize {
-        let mut size_guard = self._size.lock();
-        if let Some(size) = *size_guard {
-            return size;
+        let cached = self._size.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
         }
-        if let Some(wire_size) = *self.inner._wire_size.lock() {
-            *size_guard = Some(wire_size);
+        let wire_size = self
+            .inner
+            ._wire_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if wire_size != 0 {
+            self._size
+                .store(wire_size, std::sync::atomic::Ordering::Relaxed);
             return wire_size;
         }
         let size = HEADER_SIZE
@@ -254,7 +261,7 @@ impl Serializable for Transaction {
             + get_var_size_serializable_slice(&self.inner.attributes)
             + get_var_size_bytes(&self.inner.script)
             + get_var_size_serializable_slice(&self.inner.witnesses);
-        *size_guard = Some(size);
+        self._size.store(size, std::sync::atomic::Ordering::Relaxed);
         size
     }
     fn serialize(&self, writer: &mut BinaryWriter) -> IoResult<()> {
@@ -273,8 +280,11 @@ impl Serializable for Transaction {
         // C# `Transaction.Deserialize`: cache the exact consumed wire byte count rather
         // than recomputing from struct fields.
         let wire_size = reader.position().saturating_sub(start_position);
-        *tx._size.lock() = Some(wire_size);
-        *tx.inner._wire_size.lock() = Some(wire_size);
+        tx._size
+            .store(wire_size, std::sync::atomic::Ordering::Relaxed);
+        tx.inner
+            ._wire_size
+            .store(wire_size, std::sync::atomic::Ordering::Relaxed);
         // v3.11.2 `Transaction.Deserialize`: reject transactions that exceed
         // the maximum size once the witnesses have been read.
         if wire_size > MAX_TRANSACTION_SIZE {

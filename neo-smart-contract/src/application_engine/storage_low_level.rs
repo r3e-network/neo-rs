@@ -27,7 +27,11 @@ impl ApplicationEngine {
         storage_key: &StorageKey,
     ) -> Option<Vec<u8>> {
         let item = self.snapshot_cache.get_tracked(storage_key);
-        self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
+        // When an access observer is attached to `snapshot_cache`, `get_tracked`
+        // already notified the same `RwSetTracker`; skip duplicate Mutex lock + insert.
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
+        }
         item.map(StorageItem::into_bytes)
     }
     pub(super) fn validate_find_options(&self, options: FindOptions) -> Result<(), String> {
@@ -75,7 +79,9 @@ impl ApplicationEngine {
         if context.id >= 0 {
             return self.put_storage_item_with_key(context, storage_key, value);
         }
-        self.record_rw_storage_write(context.id, storage_key.key());
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_write(context.id, storage_key.key());
+        }
         let item = StorageItem::from_bytes(value);
         if existed {
             self.snapshot_cache.update(storage_key, item);
@@ -104,9 +110,12 @@ impl ApplicationEngine {
             }
             return Ok(());
         }
+        let has_observer = self.snapshot_cache.has_access_observer();
         let mut staged = Vec::with_capacity(entries.len());
         for (storage_key, value, existed) in entries {
-            self.record_rw_storage_write(context.id, storage_key.key());
+            if !has_observer {
+                self.record_rw_storage_write(context.id, storage_key.key());
+            }
             staged.push((storage_key, StorageItem::from_bytes(value), existed));
         }
         self.snapshot_cache
@@ -134,8 +143,10 @@ impl ApplicationEngine {
             }
             return Ok(());
         }
-        for (storage_key, _, _) in &entries {
-            self.record_rw_storage_write(context.id, storage_key.key());
+        if !self.snapshot_cache.has_access_observer() {
+            for (storage_key, _, _) in &entries {
+                self.record_rw_storage_write(context.id, storage_key.key());
+            }
         }
         self.snapshot_cache
             .try_stage_array_with_hints(entries)
@@ -183,7 +194,9 @@ impl ApplicationEngine {
                 return Err(err);
             }
         }
-        self.record_rw_storage_write(context.id, storage_key.key());
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_write(context.id, storage_key.key());
+        }
         let item = StorageItem::from_bytes(value);
         if existing_len.is_some() {
             self.snapshot_cache.update(storage_key, item);
@@ -213,7 +226,9 @@ impl ApplicationEngine {
         context: &StorageContext,
         storage_key: StorageKey,
     ) -> Result<()> {
-        self.record_rw_storage_write(context.id, storage_key.key());
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_write(context.id, storage_key.key());
+        }
         self.snapshot_cache.delete(&storage_key);
         self.invalidate_shared_cache_for_native_write(context.id);
         Ok(())

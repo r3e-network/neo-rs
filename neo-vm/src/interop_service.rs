@@ -280,8 +280,14 @@ impl InteropService {
     /// services), so there is exactly one authority per engine.
     #[must_use]
     pub fn new() -> Self {
+        static EMPTY_DESCRIPTORS: std::sync::OnceLock<
+            Arc<HashMap<u32, RegisteredDescriptor, SyscallHashBuilder>>,
+        > = std::sync::OnceLock::new();
+        let descriptors = Arc::clone(
+            EMPTY_DESCRIPTORS.get_or_init(|| Arc::new(HashMap::with_hasher(SyscallHashBuilder))),
+        );
         Self {
-            descriptors: Arc::new(HashMap::with_hasher(SyscallHashBuilder)),
+            descriptors,
             has_vm_callbacks: false,
         }
     }
@@ -297,16 +303,37 @@ impl InteropService {
     pub fn register(&mut self, descriptor: VmInteropDescriptor) -> VmResult<u32> {
         let has_handler = descriptor.handler.is_some();
         let registered = RegisteredDescriptor::new(descriptor)?;
-
-        if self.descriptors.contains_key(&registered.hash) {
-            return Err(VmError::invalid_operation_msg(format!(
-                "Syscall {} already registered",
-                registered.descriptor.name
-            )));
-        }
-
         let hash = registered.hash;
-        Arc::make_mut(&mut self.descriptors).insert(hash, registered);
+
+        if Arc::strong_count(&self.descriptors) == 1 {
+            let map = Arc::make_mut(&mut self.descriptors);
+            if map.capacity() == 0 {
+                map.reserve(64);
+            }
+            match map.entry(hash) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(VmError::invalid_operation_msg(format!(
+                        "Syscall {} already registered",
+                        registered.descriptor.name
+                    )));
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(registered);
+                }
+            }
+        } else {
+            if self.descriptors.contains_key(&hash) {
+                return Err(VmError::invalid_operation_msg(format!(
+                    "Syscall {} already registered",
+                    registered.descriptor.name
+                )));
+            }
+            let map = Arc::make_mut(&mut self.descriptors);
+            if map.capacity() == 0 {
+                map.reserve(64);
+            }
+            map.insert(hash, registered);
+        }
         if has_handler {
             self.has_vm_callbacks = true;
         }

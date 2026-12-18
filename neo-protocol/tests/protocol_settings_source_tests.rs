@@ -66,7 +66,7 @@ fn mainnet_runtime_settings_match_shared_config_source() {
     assert_eq!(core.hardforks.get(&Hardfork::HfDomovoi), Some(&5_570_000));
     assert_eq!(core.hardforks.get(&Hardfork::HfFaun), Some(&8_800_000));
     assert_eq!(core.hardforks.get(&Hardfork::HfGorgon), Some(&12_020_000));
-    assert!(!core.hardforks.contains_key(&Hardfork::HfHuyao));
+    assert_eq!(core.hardforks.get(&Hardfork::HfHuyao), Some(&15_990_000));
 }
 
 #[test]

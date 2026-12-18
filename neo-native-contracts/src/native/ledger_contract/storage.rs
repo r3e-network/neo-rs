@@ -674,7 +674,7 @@ impl LedgerContract {
         let key = transaction_storage_key(Self::ID, hash);
         let mut unchanged = false;
         let patched = snapshot.try_patch_value_in_place(&key, |bytes| {
-            match patch_transaction_record_vm_state_in_place(bytes.as_mut_slice(), vm_state) {
+            match patch_transaction_record_vm_state_in_place(bytes, vm_state) {
                 TransactionVmStatePatch::Patched => true,
                 TransactionVmStatePatch::Unchanged => {
                     unchanged = true;

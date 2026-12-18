@@ -157,6 +157,24 @@ impl ApplicationEngine {
         const PREFIX_EXEC_FEE_FACTOR: u8 = 18;
         const PREFIX_STORAGE_PRICE: u8 = 19;
         const PREFIX_HARDFORK: u8 = 25;
+        {
+            let mut guard = self.rw_set_tracker.lock();
+            let Some(tracker) = guard.as_mut() else {
+                return;
+            };
+            if tracker.is_conflict_only() {
+                // Conflict-only validation checks `read_keys` and never consults
+                // `absent_reads`, so avoid two backing-store point lookups and
+                // two heap `StorageKey` allocations per speculative transaction.
+                tracker.record_read(storage_rw_key(
+                    POLICY_CONTRACT_ID,
+                    &[PREFIX_EXEC_FEE_FACTOR],
+                ));
+                tracker.record_read(storage_rw_key(POLICY_CONTRACT_ID, &[PREFIX_STORAGE_PRICE]));
+                tracker.record_read_prefix(storage_rw_key(POLICY_CONTRACT_ID, &[PREFIX_HARDFORK]));
+                return;
+            }
+        }
         let exec_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_EXEC_FEE_FACTOR]);
         let price_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_STORAGE_PRICE]);
         self.record_rw_storage_read(
@@ -291,6 +309,9 @@ impl ApplicationEngine {
         let Some(tracker) = guard.as_mut() else {
             return;
         };
+        if tracker.is_conflict_only() {
+            return;
+        }
         tracker.record_notify_event(event_rw_key(
             EVENT_TAG_NOTIFY,
             script_hash,
@@ -307,6 +328,9 @@ impl ApplicationEngine {
         let Some(tracker) = guard.as_mut() else {
             return;
         };
+        if tracker.is_conflict_only() {
+            return;
+        }
         tracker.record_log_event(event_rw_key(EVENT_TAG_LOG, script_hash, message.as_bytes()));
     }
 }

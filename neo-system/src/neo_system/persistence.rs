@@ -44,7 +44,7 @@ use neo_storage::persistence::{
     PersistenceDataCache, StoreCommitProfiler, StoreCommitStage, StoreTransaction, store::Store,
 };
 use neo_vm::VmState;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 mod block_flow;
 mod empty_fast_path;
@@ -125,14 +125,14 @@ fn engine_error(error: impl std::fmt::Display) -> LedgerError {
 
 struct SystemRuntimeCache {
     context: Arc<NeoSystemContext>,
-    payload_block: Arc<Mutex<Option<Arc<neo_protocol::payloads::Block>>>>,
+    payload_block: Arc<RwLock<Option<Arc<neo_protocol::payloads::Block>>>>,
 }
 
 impl RuntimeCacheSink for SystemRuntimeCache {
     fn record_block(&self, block: &Block) -> Result<(), String> {
         let payload = self
             .payload_block
-            .lock()
+            .write()
             .take()
             .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone()))
             .unwrap_or_else(|| block.to_payload_block());

@@ -143,6 +143,85 @@ fn test_update_last_seen_message() {
     // Update existing entry
     ctx.update_last_seen_message(0, 102);
     assert_eq!(ctx.last_seen_messages.get(&0), Some(&102));
+
+    // Older block messages must not regress liveness.
+    ctx.update_last_seen_message(0, 99);
+    assert_eq!(ctx.last_seen_messages.get(&0), Some(&102));
+}
+
+#[test]
+fn reset_for_new_block_and_view_keeps_self_alive_and_preserves_bft_tolerance() {
+    let validators = create_test_validators(4); // f = 1
+    let mut ctx = ConsensusContext::new(1, validators, Some(0), None);
+
+    // Block 1: all 4 validators initialized; self is at 1, peers at 0.
+    ctx.reset_for_new_block(1, 1000);
+    assert_eq!(ctx.last_seen_messages.get(&0), Some(&1));
+    assert_eq!(ctx.count_failed(), 0);
+
+    // Peers 1 and 2 participate in blocks 1..3; peer 3 is offline from the start.
+    for block in 2..=4 {
+        ctx.update_last_seen_message(1, block - 1);
+        ctx.update_last_seen_message(2, block - 1);
+        ctx.reset_for_new_block(block, u64::from(block) * 1000);
+        // Self (index 0) must remain alive at `block`; only offline peer 3 counts as failed.
+        assert_eq!(ctx.last_seen_messages.get(&0), Some(&block));
+        assert_eq!(ctx.count_failed(), 1);
+        assert!(!ctx.more_than_f_nodes_committed_or_lost());
+    }
+
+    // View change must also preserve self liveness.
+    ctx.reset_for_new_view(1, 5000);
+    assert_eq!(ctx.last_seen_messages.get(&0), Some(&4));
+    assert_eq!(ctx.count_failed(), 1);
+}
+
+#[test]
+fn update_validators_remaps_liveness_by_public_key_on_rotation() {
+    use neo_cryptography::{ECCurve, ECPoint, Secp256r1Crypto};
+
+    let all_five: Vec<ValidatorInfo> = (0u8..5)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[31] = i + 1;
+            let pubkey = Secp256r1Crypto::derive_public_key(&key).expect("pubkey");
+            let point = ECPoint::new(ECCurve::Secp256r1, pubkey.to_vec()).expect("ecpoint");
+            ValidatorInfo {
+                index: i,
+                public_key: point,
+                script_hash: neo_primitives::UInt160::from([i + 1; 20]),
+            }
+        })
+        .collect();
+    let mut rotated = all_five[..4].to_vec();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let mut service = crate::ConsensusService::new(0x42, rotated.clone(), Some(0), vec![1; 32], tx);
+    service
+        .start(10, 1000, UInt256::zero(), 0)
+        .expect("start consensus");
+    service
+        .start(12, 2000, UInt256::zero(), 0)
+        .expect("advance to block 12");
+    // Validator 2 stays at height 9 (stale); validator 0 (self) is at 12.
+    assert_eq!(service.context().last_seen_messages.get(&2), Some(&9));
+    assert_eq!(service.context().last_seen_messages.get(&0), Some(&12));
+
+    // Rotate validator set: validator 0 stays at index 0; previous validator 2
+    // moves to index 1; brand-new validator (all_five[4]) takes index 2.
+    let old_v2_pk = rotated[2].public_key.clone();
+    let old_v2_hash = rotated[2].script_hash;
+    rotated[1].public_key = old_v2_pk;
+    rotated[1].script_hash = old_v2_hash;
+    rotated[2].public_key = all_five[4].public_key.clone();
+    rotated[2].script_hash = all_five[4].script_hash;
+
+    service.update_validators(rotated, Some(0));
+    // Carried-over validator moved from index 2 to index 1 keeps its recorded height 9.
+    assert_eq!(service.context().last_seen_messages.get(&1), Some(&9));
+    // Newly elected validator at index 2 starts at block_index - 1 (11), not stale 9.
+    assert_eq!(service.context().last_seen_messages.get(&2), Some(&11));
+    // Local validator remains alive at current block 12.
+    assert_eq!(service.context().last_seen_messages.get(&0), Some(&12));
 }
 
 #[test]

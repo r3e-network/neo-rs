@@ -17,7 +17,6 @@
 //! - `crate::smart_contract::native::native_contract::NativeMethod` → `super::native_contract::NativeMethod`
 
 use super::NativeContract;
-use super::contract_management::ContractManagement;
 use super::method_macros::neo_native_methods;
 use super::native_contract::NativeMethod;
 use crate::native::helpers::{decode_bigint, encode_bigint, stack_item_from_payload};
@@ -29,6 +28,7 @@ use neo_smart_contract::error::CoreError as Error;
 use neo_smart_contract::error::CoreResult as Result;
 use neo_vm::{StackItem, StackValue};
 use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 
 /// Prefix for storing total supply in storage.
 pub const PREFIX_TOTAL_SUPPLY: u8 = 11;
@@ -56,7 +56,10 @@ pub(crate) fn emit_transfer_notification(
     let to_item = to.map_or_else(StackItem::null, |addr| {
         StackItem::from_byte_string(addr.to_bytes())
     });
-    let amount_item = StackItem::from_int(amount.clone());
+    let amount_item = match amount.to_i64() {
+        Some(v) => StackItem::from_i64(v),
+        None => StackItem::from_int(amount.clone()),
+    };
 
     engine
         .send_notification(
@@ -218,19 +221,21 @@ pub trait FungibleToken: NativeContract {
         amount: &BigInt,
         data: StackItem,
     ) -> Result<()> {
-        let snapshot = engine.snapshot_cache();
-        let is_contract =
-            ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), to)?.is_some();
+        let is_contract = engine.is_deployed_contract_cached(to)?;
         if is_contract {
             let from_item = from.map_or_else(StackItem::null, |addr| {
                 StackItem::from_byte_string(addr.to_bytes())
             });
+            let amount_item = match amount.to_i64() {
+                Some(v) => StackItem::from_i64(v),
+                None => StackItem::from_int(amount.clone()),
+            };
             engine.queue_contract_call_from_native(
                 self.hash(),
                 *to,
                 "onNEP17Payment",
                 false,
-                vec![from_item, StackItem::from_int(amount.clone()), data],
+                vec![from_item, amount_item, data],
             );
         }
         Ok(())
@@ -247,14 +252,16 @@ pub trait FungibleToken: NativeContract {
         amount: &BigInt,
         data: StackItem,
     ) -> Result<()> {
-        let snapshot = engine.snapshot_cache();
-        let is_contract =
-            ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), to)?.is_some();
+        let is_contract = engine.is_deployed_contract_cached(to)?;
         if is_contract {
             let from_item = from.map_or_else(StackItem::null, |addr| {
                 StackItem::from_byte_string(addr.to_bytes())
             });
-            let args = vec![from_item, StackItem::from_int(amount.clone()), data];
+            let amount_item = match amount.to_i64() {
+                Some(v) => StackItem::from_i64(v),
+                None => StackItem::from_int(amount.clone()),
+            };
+            let args = vec![from_item, amount_item, data];
             if engine.invocation_stack().is_empty() {
                 engine.queue_contract_call_from_native(
                     self.hash(),

@@ -383,6 +383,7 @@ impl PolicyContract {
         let bytes = Self::serialize_whitelisted_contract(&whitelisted)?;
 
         self.put_setting(engine, key.suffix(), &bytes)?;
+        engine.invalidate_fee_whitelist_cache();
 
         self.notify_whitelist_fee_changed(
             engine,
@@ -424,6 +425,7 @@ impl PolicyContract {
         }
 
         engine.delete_storage_item(&context, key.suffix())?;
+        engine.invalidate_fee_whitelist_cache();
 
         self.notify_whitelist_fee_changed(engine, &contract_hash, method, arg_count, None)?;
 
@@ -469,6 +471,9 @@ impl PolicyContract {
                 whitelist.arg_count,
                 None,
             )?;
+        }
+        if count > 0 {
+            engine.invalidate_fee_whitelist_cache();
         }
 
         Ok(count)
