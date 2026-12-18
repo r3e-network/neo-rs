@@ -197,7 +197,7 @@ impl RpcServerState {
             StateProofError::UnknownContract => RpcError::unknown_contract(),
             StateProofError::UnknownStorageItem => RpcError::unknown_storage_item(),
             StateProofError::InvalidKey => {
-                return invalid_params("Invalid key: longer than the trie allows");
+                return invalid_params("Invalid key");
             }
             StateProofError::MalformedProof => RpcError::invalid_proof(),
             StateProofError::InvalidProof => RpcError::invalid_proof(),
@@ -219,6 +219,7 @@ impl RpcServerState {
         }
         let index = params[0]
             .as_u64()
+            .or_else(|| params[0].as_str().and_then(|text| text.parse::<u64>().ok()))
             .and_then(|value| u32::try_from(value).ok())
             .ok_or_else(|| invalid_params("index parameter required (block height)"))?;
 

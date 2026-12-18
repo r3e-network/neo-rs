@@ -207,6 +207,22 @@ pub trait NativeContract: Any + Send + Sync {
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>>;
 
+    /// Optional zero-marshaling dispatch directly on VM [`neo_vm::StackItem`] arguments.
+    ///
+    /// Called by `System.Contract.CallNative` only after contract activation,
+    /// method existence, `RequiredCallFlags`, and upfront `CpuFee`/`StorageFee`
+    /// checks have already succeeded. Returning `None` before mutating state
+    /// falls back cleanly to canonical byte-array marshaling and [`Self::invoke`].
+    fn try_invoke_stack_items(
+        &self,
+        _engine: &mut ApplicationEngine,
+        _method: &str,
+        _args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<Result<neo_vm::StackItem>> {
+        None
+    }
+
     /// Executes a plain-account NEP-17 transfer directly in Rust without
     /// spawning VM frames or allocating `BigInt`/`Vec` buffers when eligible.
     ///

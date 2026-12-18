@@ -36,8 +36,8 @@ pub mod test_support;
 
 // Re-export state root types
 pub use commit_handlers::{
-    StateRootCommitProfile, StateRootNodeCacheStats, StateRootProfileSink,
-    StateServiceCommitHandlers,
+    StagedStateRootBatchCommit, StateRootBatchSession, StateRootCommitProfile,
+    StateRootNodeCacheStats, StateRootProfileSink, StateServiceCommitHandlers,
 };
 pub use context::StateCommitContext;
 pub use proofs::StateProofError;

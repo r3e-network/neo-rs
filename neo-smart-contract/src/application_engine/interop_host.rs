@@ -271,13 +271,7 @@ impl InteropHost for ApplicationEngine {
         if let Some(diagnostic) = self.diagnostic.as_mut() {
             diagnostic.context_unloaded(context);
         }
-        if let Some(current_context) = engine.current_context() {
-            let current_state_arc = current_context
-                .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            engine.set_call_flags(current_state_arc.lock().call_flags);
-        } else {
-            engine.set_call_flags(CallFlags::ALL);
-        }
+        engine.set_call_flags(self.call_flags);
         self.finish_pending_native_completion(engine)?;
         if popped_to_native_callback && let Some(exception) = engine.uncaught_exception().cloned() {
             return Err(neo_vm::VmError::UnhandledException(exception));
@@ -439,8 +433,9 @@ impl InteropHost for ApplicationEngine {
             method,
             token.call_flags,
             token.has_return_value,
-            &args,
+            args,
             None,
+            false,
         )
         .map_err(|e| VmError::invalid_operation_msg(format!("CALLT failed: {e}")))?;
         Ok(())

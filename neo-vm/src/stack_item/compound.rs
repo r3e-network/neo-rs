@@ -326,6 +326,15 @@ impl Compound {
         self.inner.lock().items.clone()
     }
 
+    /// Moves the backing items vector out without cloning when uniquely owned,
+    /// falling back to cloning when shared.
+    pub(crate) fn into_items(self) -> Vec<StackItem> {
+        match Arc::try_unwrap(self.inner) {
+            Ok(mutex) => std::mem::take(&mut mutex.into_inner().items),
+            Err(arc) => arc.lock().items.clone(),
+        }
+    }
+
     /// Returns a stable pointer used for identity tracking.
     pub(crate) fn as_ptr(&self) -> *const StackItem {
         self.inner.lock().items.as_ptr()
@@ -538,6 +547,12 @@ macro_rules! compound_wrapper {
             #[must_use]
             pub fn items(&self) -> Vec<StackItem> {
                 self.state.items()
+            }
+
+            #[doc = concat!("Takes the items in the ", $doc_kind, " without cloning when uniquely owned.")]
+            #[must_use]
+            pub fn into_items(self) -> Vec<StackItem> {
+                self.state.into_items()
             }
 
             /// Returns a stable pointer used for identity tracking.

@@ -28,7 +28,7 @@ impl ContractManagement {
         snapshot: &PersistenceDataCache,
         hash: &UInt160,
     ) -> Result<Option<ContractState>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let storage_key = Self::contract_key(hash);
         let Some(item) = snapshot.get(&storage_key) else {
             return Ok(None);
         };
@@ -48,7 +48,7 @@ impl ContractManagement {
     /// callers that only need the ID (e.g. the `TemporaryStorage` contract) do
     /// not pay for NEF checksum verification and manifest parsing.
     pub fn get_contract_id(snapshot: &PersistenceDataCache, hash: &UInt160) -> Result<Option<i32>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let storage_key = Self::contract_key(hash);
         let Some(item) = snapshot.get(&storage_key) else {
             return Ok(None);
         };
@@ -75,7 +75,7 @@ impl ContractManagement {
         snapshot: &PersistenceDataCache,
         hash: &UInt160,
     ) -> Result<Option<(i32, u16)>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let storage_key = Self::contract_key(hash);
         let Some(item) = snapshot.get(&storage_key) else {
             return Ok(None);
         };
@@ -130,7 +130,7 @@ impl ContractManagement {
         snapshot: &PersistenceDataCache,
         id: i32,
     ) -> Result<Option<ContractState>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_id_storage_key(id));
+        let storage_key = Self::contract_id_key(id);
         let Some(item) = snapshot.get(&storage_key) else {
             return Ok(None);
         };
@@ -144,7 +144,7 @@ impl ContractManagement {
         store_cache: &StoreCache,
         hash: &UInt160,
     ) -> Result<Option<ContractState>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let storage_key = Self::contract_key(hash);
         let Some(item) = store_cache.get(&storage_key) else {
             return Ok(None);
         };
@@ -184,7 +184,7 @@ impl ContractManagement {
         store_cache: &StoreCache,
         id: i32,
     ) -> Result<Option<UInt160>> {
-        let storage_key = StorageKey::new(Self::ID, Self::contract_id_storage_key(id));
+        let storage_key = Self::contract_id_key(id);
         let Some(item) = store_cache.get(&storage_key) else {
             return Ok(None);
         };
@@ -278,13 +278,13 @@ impl ContractManagement {
 
     /// Checks whether a contract exists in the provided snapshot cache.
     pub fn is_contract(snapshot: &PersistenceDataCache, hash: &UInt160) -> Result<bool> {
-        let key = StorageKey::new(Self::ID, Self::contract_storage_key(hash));
+        let key = Self::contract_key(hash);
         Ok(snapshot.contains(&key))
     }
 
     /// Lists all non-native contracts from the snapshot cache.
     pub fn list_contracts(snapshot: &PersistenceDataCache) -> Result<Vec<ContractState>> {
-        let prefix = StorageKey::new(Self::ID, vec![PREFIX_CONTRACT]);
+        let prefix = StorageKey::create(Self::ID, PREFIX_CONTRACT);
         let mut contracts = Vec::<ContractState>::new();
         for (_, item) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
             let bytes = item.value_bytes();
@@ -337,7 +337,7 @@ impl ContractManagement {
         &self,
         snapshot: &PersistenceDataCache,
     ) -> Result<i64> {
-        let key = StorageKey::new(Self::ID, Self::minimum_deployment_fee_key());
+        let key = StorageKey::create(Self::ID, PREFIX_MINIMUM_DEPLOYMENT_FEE);
         if let Some(item) = snapshot.get(&key) {
             let value = item.value_bytes();
             let fee = BigInt::from_signed_bytes_le(&value);

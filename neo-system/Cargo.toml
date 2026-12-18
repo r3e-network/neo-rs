@@ -67,6 +67,7 @@ bytes = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
+hashbrown = { workspace = true }
 if-addrs = { workspace = true }
 indexmap = { workspace = true }
 lru = { workspace = true }

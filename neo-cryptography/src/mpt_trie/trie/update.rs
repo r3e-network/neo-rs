@@ -3,6 +3,7 @@ use super::*;
 mod batch;
 mod delete;
 mod flush;
+pub(crate) use batch::BatchItem;
 /// Minimum number of dirty nodes before dirty-subtree hashing is spread over
 /// the rayon pool. A typical per-block change set dirties a few dozen nodes
 /// (one hash each), which is cheaper to hash on the calling thread than the
@@ -336,7 +337,148 @@ where
 
     /// Inserts or updates the value stored under `key`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> MptResult<()> {
-        self.put_owned(key, value.to_vec())
+        self.put_slice_in_place(key, value)
+    }
+
+    /// Inserts or updates the value stored under `key` from a borrowed slice,
+    /// reusing the target `LeafNode`'s `Vec<u8>` buffer in place when updating
+    /// an existing uniquely-owned leaf.
+    pub fn put_slice_in_place(&mut self, key: &[u8], value: &[u8]) -> MptResult<()> {
+        let profile = self.profile.clone();
+        let _timer = MptProfileTimer::new(profile.as_deref(), MptProfileStage::Update);
+        let mut path_buf = [0u8; MAX_KEY_LENGTH];
+        let path = Self::encode_lookup_key_into(key, &mut path_buf)?;
+        Self::ensure_value_length(value)?;
+        Self::put_slice_inner(
+            &mut self.cache,
+            self.full_state,
+            self.profile.as_deref(),
+            &mut self.root,
+            path,
+            value,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_slice_inner(
+        cache: &mut MptCache<S>,
+        full_state: bool,
+        profile: Option<&MptProfile>,
+        node: &mut Node,
+        path: &[u8],
+        value: &[u8],
+        depth: usize,
+    ) -> MptResult<()> {
+        if depth > MAX_MPT_DEPTH {
+            return Err(MptError::invalid("MPT put depth limit exceeded"));
+        }
+        match node.node_type {
+            NodeType::LeafNode if path.is_empty() => {
+                if !node.is_dirty() && !full_state {
+                    let old_hash = node.try_hash_profiled(profile)?;
+                    cache.delete_node(old_hash)?;
+                }
+                node.overwrite_leaf_value_in_place(value);
+                Ok(())
+            }
+            NodeType::ExtensionNode if path.starts_with(node.key()) => {
+                let consumed = node.key().len();
+                let old_hash = if !node.is_dirty() && !full_state {
+                    Some(node.try_hash_profiled(profile)?)
+                } else {
+                    None
+                };
+                let next = node
+                    .get_next_mut()
+                    .ok_or_else(|| MptError::invalid("extension node missing child"))?;
+                Self::put_slice_inner(
+                    cache,
+                    full_state,
+                    profile,
+                    next,
+                    &path[consumed..],
+                    value,
+                    depth + 1,
+                )?;
+                if let Some(old_hash) = old_hash {
+                    cache.delete_node(old_hash)?;
+                }
+                node.set_dirty();
+                Ok(())
+            }
+            NodeType::BranchNode => {
+                let (index, sub_path) = if path.is_empty() {
+                    (BRANCH_VALUE_INDEX, path)
+                } else {
+                    (path[0] as usize, &path[1..])
+                };
+                if node.child(index).is_none() {
+                    let old_hash = if !node.is_dirty() && !full_state {
+                        Some(node.try_hash_profiled(profile)?)
+                    } else {
+                        None
+                    };
+                    if depth + 1 > MAX_MPT_DEPTH {
+                        return Err(MptError::invalid("MPT put depth limit exceeded"));
+                    }
+                    let leaf = Node::new_leaf(value.to_vec());
+                    let new_child = if sub_path.is_empty() {
+                        leaf
+                    } else {
+                        Node::new_extension_from_slice(sub_path, leaf)?
+                    };
+                    node.set_child(index, new_child);
+                    if let Some(old_hash) = old_hash {
+                        cache.delete_node(old_hash)?;
+                    }
+                    return Ok(());
+                }
+                let old_hash = if !node.is_dirty() && !full_state {
+                    Some(node.try_hash_profiled(profile)?)
+                } else {
+                    None
+                };
+                let child = node
+                    .get_child_mut(index)
+                    .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
+                Self::put_slice_inner(
+                    cache,
+                    full_state,
+                    profile,
+                    child,
+                    sub_path,
+                    value,
+                    depth + 1,
+                )?;
+                node.set_dirty();
+                if let Some(old_hash) = old_hash {
+                    cache.delete_node(old_hash)?;
+                }
+                Ok(())
+            }
+            NodeType::HashNode => {
+                let resolved = cache
+                    .resolve_node(&node.hash())?
+                    .ok_or_else(|| MptError::storage("unable to resolve hash during trie put"))?;
+                if resolved.node_type == NodeType::HashNode {
+                    return Err(MptError::invalid(
+                        "hash node resolved to another hash node during trie put",
+                    ));
+                }
+                *node = resolved;
+                Self::put_slice_inner(cache, full_state, profile, node, path, value, depth + 1)
+            }
+            _ => Self::put_internal_inner(
+                cache,
+                full_state,
+                profile,
+                node,
+                path,
+                Node::new_leaf(value.to_vec()),
+                depth,
+            ),
+        }
     }
 
     /// Deletes the entry stored under `key`. Returns `true` if an entry was removed.
@@ -449,7 +591,7 @@ where
                     cache.delete_node(old_hash)?;
                 }
 
-                let mut original_key = node.take_key();
+                let mut original_key = node.take_key_inline();
                 let key_remain = &original_key[prefix_len..];
                 let path_remain = &path[prefix_len..];
 
@@ -461,7 +603,7 @@ where
                 if key_remain.len() == 1 {
                     child_branch.set_child(key_remain[0] as usize, next_node);
                 } else {
-                    let ext_child = Node::new_extension(key_remain[1..].to_vec(), next_node)?;
+                    let ext_child = Node::new_extension_from_slice(&key_remain[1..], next_node)?;
                     child_branch.set_child(key_remain[0] as usize, ext_child);
                 }
 
@@ -495,7 +637,7 @@ where
                     *node = child_branch;
                 } else {
                     original_key.truncate(prefix_len);
-                    let ext = Node::new_extension(original_key, child_branch)?;
+                    let ext = Node::new_extension_inline(original_key, child_branch)?;
                     *node = ext;
                 }
             }
@@ -517,7 +659,7 @@ where
                     let new_child = if sub_path.is_empty() {
                         val
                     } else {
-                        Node::new_extension(sub_path.to_vec(), val)?
+                        Node::new_extension_from_slice(sub_path, val)?
                     };
                     node.set_child(index, new_child);
                 } else {
@@ -545,7 +687,7 @@ where
                 } else {
                     // C# uses extension node to store the remaining path,
                     // pointing to the leaf which stores only the value.
-                    let ext = Node::new_extension(path.to_vec(), val)?;
+                    let ext = Node::new_extension_from_slice(path, val)?;
                     *node = ext;
                 }
             }

@@ -1,4 +1,3 @@
-
 use super::*;
 use std::sync::atomic::AtomicBool;
 struct SyncReadOptions(mem::ManuallyDrop<ReadOptions>);
@@ -260,33 +259,22 @@ impl RocksDbSnapshot {
             return Ok(());
         }
 
-        let mut write_opts = WriteOptions::default();
-        let mut wal_disabled = false;
-        if force_durable {
-            write_opts.set_sync(true);
+        let (sync_on_flush, wal_disabled) = if force_durable {
+            (true, false)
         } else {
             let batch_config = self.store.batch_config.read();
-            write_opts.set_sync(batch_config.sync_on_flush);
-            if batch_config.disable_wal {
-                write_opts.disable_wal(true);
-                wal_disabled = true;
-            }
-        }
+            (batch_config.sync_on_flush, batch_config.disable_wal)
+        };
+        let write_opts = self.store.write_options_for(sync_on_flush, wal_disabled);
 
         let batch = {
             let _stage = StoreCommitTimer::new(
                 self.commit_profiler.as_deref(),
                 StoreCommitStage::WriteBatchBuild,
             );
-            let mut batch = WriteBatch::default();
             let pending = self.pending_changes.get_mut();
-            for (key, value) in ordered_pending_writes(pending) {
-                match value {
-                    Some(val) => batch.put(key, val),
-                    None => batch.delete(key),
-                }
-            }
-            batch
+            let ordered = ordered_pending_writes(pending);
+            build_write_batch_from_ordered_pending(&ordered)
         };
 
         let write_result = {
@@ -294,7 +282,7 @@ impl RocksDbSnapshot {
                 self.commit_profiler.as_deref(),
                 StoreCommitStage::DatabaseWrite,
             );
-            self.db.write_opt(batch, &write_opts)
+            self.db.write_opt(batch, write_opts)
         };
         if let Err(err) = write_result {
             error!(target: "neo", error = %err, durable = force_durable, "rocksdb snapshot commit failed");

@@ -3,7 +3,7 @@ use crate::error::CryptoError;
 use crate::{Crypto, CryptoResult};
 use core::convert::TryFrom;
 use p256::{
-    PublicKey as P256PublicKey, SecretKey as P256SecretKey,
+    SecretKey as P256SecretKey,
     ecdsa::{
         Signature, SigningKey, VerifyingKey,
         signature::{
@@ -168,10 +168,7 @@ impl Secp256r1Crypto {
         signature: &[u8; 64],
         public_key: &[u8],
     ) -> CryptoResult<bool> {
-        let uncompressed = Self::decompress_uncompressed(public_key)?;
-        let public_key = P256PublicKey::from_sec1_bytes(&uncompressed)
-            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-        let verifying_key = VerifyingKey::from(public_key);
+        let verifying_key = crate::ecc::cached_or_decompress_p256_verifying_key(public_key)?;
         let signature = Signature::try_from(signature.as_slice())
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
         Ok(verifying_key
@@ -220,9 +217,7 @@ impl Secp256r1Crypto {
             ));
         }
 
-        let public_key = P256PublicKey::from_sec1_bytes(public_key)
-            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-        let verifying_key = VerifyingKey::from(public_key);
+        let verifying_key = crate::ecc::cached_or_decompress_p256_verifying_key(public_key)?;
         let signature = Signature::try_from(&signature[1..])
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
         let digest = Crypto::sha512(data);

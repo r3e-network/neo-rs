@@ -3098,6 +3098,7 @@ dependencies = [
  "dashmap",
  "futures",
  "governor",
+ "hashbrown 0.14.5",
  "if-addrs",
  "indexmap 2.8.0",
  "lru",

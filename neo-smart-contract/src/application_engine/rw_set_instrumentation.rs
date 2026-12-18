@@ -175,8 +175,8 @@ impl ApplicationEngine {
                 return;
             }
         }
-        let exec_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_EXEC_FEE_FACTOR]);
-        let price_key = StorageKey::new(POLICY_CONTRACT_ID, vec![PREFIX_STORAGE_PRICE]);
+        let exec_key = StorageKey::create(POLICY_CONTRACT_ID, PREFIX_EXEC_FEE_FACTOR);
+        let price_key = StorageKey::create(POLICY_CONTRACT_ID, PREFIX_STORAGE_PRICE);
         self.record_rw_storage_read(
             POLICY_CONTRACT_ID,
             &[PREFIX_EXEC_FEE_FACTOR],

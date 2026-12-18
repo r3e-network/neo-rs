@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
+mod batch_session;
 mod blockchain;
 mod handlers;
 mod recovery;
@@ -57,6 +58,7 @@ mod recovery;
 mod tests;
 mod trie_stores;
 
+pub use batch_session::{StagedStateRootBatchCommit, StateRootBatchSession};
 pub use trie_stores::StateRootNodeCacheStats;
 pub(crate) use trie_stores::{TrieNodeReader, TrieNodeStore};
 
@@ -231,7 +233,7 @@ pub fn read_validated_state_root_record(
 /// The cursor is advanced only inside a block commit, so it names the highest
 /// height whose backing block exists locally.
 fn read_local_root_cursor(store_cache: &StoreCache) -> Result<Option<u32>, StateServiceError> {
-    let key = StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_LOCAL_ROOT_INDEX]);
+    let key = StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_LOCAL_ROOT_INDEX);
     let Some(item) = store_cache.get(&key) else {
         return Ok(None);
     };

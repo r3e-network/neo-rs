@@ -18,11 +18,21 @@ use std::sync::{Arc, OnceLock};
 
 /// Registers standard contracts with a fresh ContractManagement for every engine.
 pub fn standard_registry() -> NativeRegistry {
-    let mut registry = NativeRegistry::with_capacity(1 + shared_stateless_native_contracts().len());
+    static TEMPLATE: OnceLock<NativeRegistry> = OnceLock::new();
+    let mut registry = TEMPLATE
+        .get_or_init(|| {
+            let stateless = shared_stateless_native_contracts();
+            let mut base = NativeRegistry::with_capacity(1 + stateless.len());
+            base.register(Arc::new(ContractManagement::new()));
+            for contract in stateless {
+                base.register(Arc::clone(contract));
+            }
+            base
+        })
+        .clone();
+    // Replace only slot 0 (`ContractManagement`) with a fresh stateful instance so
+    // the 11 stateless native contracts never re-hash or re-insert into the IndexMap.
     registry.register(Arc::new(ContractManagement::new()));
-    for contract in shared_stateless_native_contracts() {
-        registry.register(Arc::clone(contract));
-    }
     registry
 }
 

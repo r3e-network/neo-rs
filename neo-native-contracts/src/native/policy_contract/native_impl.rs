@@ -82,7 +82,7 @@ impl NativeContract for PolicyContract {
                 .get_current_block_time()
                 .map_err(Error::invalid_operation)?;
             let timestamp_bytes = Self::encode_u64(timestamp);
-            let prefix_key = StorageKey::new(Self::ID, vec![Self::PREFIX_BLOCKED_ACCOUNT]);
+            let prefix_key = StorageKey::create(Self::ID, Self::PREFIX_BLOCKED_ACCOUNT);
             let all_keys: Vec<StorageKey> = snapshot_ref
                 .find(
                     Some(&prefix_key),

@@ -557,8 +557,16 @@ impl ApplicationEngine {
             )));
         }
         let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
-        let check_shared_fee_cache =
-            faun_enabled && native_fee_cache_enabled() && !self.native_fee_cache_dirty;
+        let check_shared_fee_cache = faun_enabled
+            && native_fee_cache_enabled()
+            && !self.native_fee_cache_dirty
+            && self.snapshot_cache.has_backing_store()
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(self.policy_contract_id)
+            && !self
+                .snapshot_cache
+                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
         let cache_arc = self.native_contract_cache();
         let (method_meta, cached_whitelist) = {
             let mut cache = cache_arc.lock();
@@ -597,6 +605,7 @@ impl ApplicationEngine {
         let is_whitelisted = if !faun_enabled {
             false
         } else if let Some(fee) = cached_whitelist {
+            self.record_rw_whitelist_read(&contract_hash);
             fee.is_some()
         } else {
             self.whitelisted_native_fee(contract_hash, method, arg_count)?
@@ -707,6 +716,41 @@ impl ApplicationEngine {
             self.native_contract_cache.lock().invalidate_policy_fees();
         }
         result
+    }
+
+    pub(super) fn try_invoke_prepared_native_stack_items(
+        &mut self,
+        prepared: &PreparedNativeCall,
+        args: &[StackItem],
+        huyao_enabled: bool,
+    ) -> Option<Result<StackItem>> {
+        let result =
+            prepared
+                .native
+                .try_invoke_stack_items(self, &prepared.method, args, huyao_enabled)?;
+        if prepared.changes_fee_whitelist {
+            self.invalidate_native_fee_cache();
+        } else if prepared.changes_blocked_accounts {
+            self.invalidate_blocked_account_cache();
+        } else if prepared.changes_policy_fees {
+            self.native_contract_cache.lock().invalidate_policy_fees();
+        }
+        Some(match result {
+            Err(err) if err.is_unknown_hardfork() => {
+                let Error::UnknownHardfork { hardfork_name } = &err else {
+                    unreachable!("is_unknown_hardfork");
+                };
+                self.mark_unknown_hardfork_fault(hardfork_name);
+                Err(err)
+            }
+            Err(err) => Err(Error::native_contract(format!(
+                "{}({}) method `{}` failed: {err}",
+                prepared.native.name(),
+                prepared.contract_hash,
+                prepared.method
+            ))),
+            Ok(item) => Ok(item),
+        })
     }
     /// Block height targeted by native `onPersist`/`postPersist`.
     fn native_persist_height(&self) -> u32 {

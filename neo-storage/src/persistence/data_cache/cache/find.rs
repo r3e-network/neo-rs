@@ -36,7 +36,7 @@ impl PersistenceDataCache {
 
         if self.store_find.is_some() || self.commit_parent.is_some() {
             let overlays = {
-                let mut state = self.state.write();
+                let mut state = self.shared.inner.write();
                 let InnerState {
                     dictionary,
                     live_cells,
@@ -93,7 +93,7 @@ impl PersistenceDataCache {
         }
 
         let mut entries: Vec<(StorageKey, LiveStorageItem)> = {
-            let mut state = self.state.write();
+            let mut state = self.shared.inner.write();
             let InnerState {
                 dictionary,
                 live_cells,
@@ -251,16 +251,21 @@ impl PersistenceDataCache {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
         if self.store_find.is_some() || self.commit_parent.is_some() {
-            let skip_dictionary_scan = !self.dictionary_non_empty.load(Ordering::Acquire)
+            let skip_dictionary_scan = !self.shared.dictionary_non_empty.load(Ordering::Acquire)
                 || key_prefix
                     .and_then(|prefix| Self::native_contract_bit(prefix.id))
                     .is_some_and(|bit| {
-                        (self.pending_native_writes_mask.load(Ordering::Acquire) & bit) == 0
+                        (self
+                            .shared
+                            .pending_native_writes_mask
+                            .load(Ordering::Acquire)
+                            & bit)
+                            == 0
                     });
             let overlays = if skip_dictionary_scan {
                 Vec::new()
             } else {
-                let state = self.state.read();
+                let state = self.shared.inner.read();
                 let mut overlays: Vec<(StorageKey, Option<StorageItem>)> = Vec::new();
                 for (key, trackable) in &state.dictionary {
                     let Some(item) = overlay_item(trackable) else {
@@ -321,7 +326,7 @@ impl PersistenceDataCache {
         }
 
         let mut entries: Vec<(StorageKey, StorageItem)> = {
-            let state = self.state.read();
+            let state = self.shared.inner.read();
             state
                 .dictionary
                 .iter()

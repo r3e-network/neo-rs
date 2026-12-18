@@ -352,14 +352,21 @@ impl ApplicationEngine {
     {
         // Ensure the VM has a valid host pointer in case the engine has moved since creation.
         self.attach_host();
-        let (call_flags, script_hash, calling_script_hash, context_snapshot, new_context) = {
+        let (
+            call_flags,
+            script_hash,
+            calling_script_hash,
+            called_by_entry,
+            context_snapshot,
+            new_context,
+        ) = {
             let parent_snapshot = Arc::clone(&self.snapshot_cache);
             let engine = self.vm_engine.engine_mut();
             let context =
                 engine.create_context_with_shared_script(script, rvcount, initial_position);
             let state_arc = context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            let (call_flags, script_hash, calling_script_hash, context_snapshot) = {
+            let (call_flags, script_hash, calling_script_hash, called_by_entry, context_snapshot) = {
                 let mut state = state_arc.lock();
                 configure(&mut state);
                 let owns_overlay = state.call_flags.contains(CallFlags::WRITE_STATES)
@@ -384,21 +391,38 @@ impl ApplicationEngine {
                     state.script_hash = Some(script_hash);
                     script_hash
                 };
-                let calling_hash = state
-                    .native_calling_script_hash
-                    .or(state.calling_script_hash)
-                    .or_else(|| {
-                        state.calling_context.as_ref().and_then(|ctx| {
-                            let ctx_state = ctx.get_state_with_factory::<ExecutionContextState, _>(
-                                ExecutionContextState::new,
-                            );
-                            let ctx_state = ctx_state.lock();
-                            ctx_state
-                                .script_hash
-                                .or_else(|| UInt160::from_bytes(&ctx.script_hash()).ok())
-                        })
-                    });
-                (state.call_flags, hash, calling_hash, snapshot_cache)
+                let (calling_hash, called_by_entry) = match state.calling_context.as_ref() {
+                    None => (
+                        state
+                            .native_calling_script_hash
+                            .or(state.calling_script_hash),
+                        true,
+                    ),
+                    Some(ctx) => {
+                        let ctx_state_arc = ctx.get_state_with_factory::<ExecutionContextState, _>(
+                            ExecutionContextState::new,
+                        );
+                        let ctx_state = ctx_state_arc.lock();
+                        let calling_hash = state
+                            .native_calling_script_hash
+                            .or(state.calling_script_hash)
+                            .or(ctx_state.script_hash)
+                            .or_else(|| UInt160::from_bytes(&ctx.script_hash()).ok());
+                        // Match C# `CalledByEntryCondition.Match`: true iff the
+                        // current context is entry (`calling_context.is_none()`)
+                        // or its immediate calling context is entry.
+                        let called_by_entry = ctx_state.calling_context.is_none();
+                        (calling_hash, called_by_entry)
+                    }
+                };
+                state.called_by_entry = called_by_entry;
+                (
+                    state.call_flags,
+                    hash,
+                    calling_hash,
+                    called_by_entry,
+                    snapshot_cache,
+                )
             };
             engine
                 .load_context(context)
@@ -411,6 +435,7 @@ impl ApplicationEngine {
                 call_flags,
                 script_hash,
                 calling_script_hash,
+                called_by_entry,
                 context_snapshot,
                 new_context,
             )
@@ -423,6 +448,7 @@ impl ApplicationEngine {
         }
         self.call_flags = call_flags;
         self.calling_script_hash = calling_script_hash;
+        self.current_called_by_entry = called_by_entry;
         self.snapshot_cache = context_snapshot;
         Ok(new_context)
     }

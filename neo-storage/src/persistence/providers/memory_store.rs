@@ -701,6 +701,79 @@ impl Store for MemoryStore {
         Some(Ok(()))
     }
 
+    fn commit_tracked_and_raw_arena(
+        &self,
+        entries: &mut [(&StorageKey, Option<&[u8]>)],
+        raw_puts: &crate::persistence::data_cache::RawWriteArena,
+        owned_puts: &[(Vec<u8>, Vec<u8>)],
+        singletons: &[(Vec<u8>, Vec<u8>)],
+        _profiler: Option<&dyn crate::persistence::StoreCommitProfiler>,
+    ) -> Option<crate::error::StorageResult<()>> {
+        let mut state = self.inner.write();
+        let track = state.has_live_snapshots();
+        let mut undo = if track {
+            Vec::with_capacity(entries.len() + raw_puts.len() + owned_puts.len() + singletons.len())
+        } else {
+            Vec::new()
+        };
+        let data = &mut state.data;
+        for (key, value) in entries.iter() {
+            key.with_serialized_bytes(|raw_key| match value {
+                Some(bytes) => {
+                    if let Some(existing) = data.get_mut(raw_key) {
+                        if track {
+                            undo.push((raw_key.to_vec(), Some(existing.clone())));
+                        }
+                        existing.clear();
+                        existing.extend_from_slice(bytes);
+                    } else {
+                        if track {
+                            undo.push((raw_key.to_vec(), None));
+                        }
+                        data.insert(raw_key.to_vec(), bytes.to_vec());
+                    }
+                }
+                None => {
+                    let prev = data.remove(raw_key);
+                    if track && prev.is_some() {
+                        undo.push((raw_key.to_vec(), prev));
+                    }
+                }
+            });
+        }
+        let mut apply_slice = |key: &[u8], val: &[u8]| {
+            if let Some(existing) = data.get_mut(key) {
+                if track {
+                    undo.push((key.to_vec(), Some(existing.clone())));
+                }
+                existing.clear();
+                existing.extend_from_slice(val);
+            } else {
+                if track {
+                    undo.push((key.to_vec(), None));
+                }
+                data.insert(key.to_vec(), val.to_vec());
+            }
+        };
+        for (key, val) in raw_puts.iter() {
+            apply_slice(key, val);
+        }
+        for (key, val) in owned_puts {
+            apply_slice(key.as_slice(), val.as_slice());
+        }
+        for (key, val) in singletons {
+            apply_slice(key.as_slice(), val.as_slice());
+        }
+        if track {
+            state.commit_undo(undo);
+        } else {
+            state.version = state.version.saturating_add(1);
+        }
+        drop(state);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Some(Ok(()))
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

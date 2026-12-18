@@ -8,7 +8,7 @@ use k256::{
     elliptic_curve::CurveAffine,
     elliptic_curve::sec1::{FromSec1Point as K256FromSec1Point, ToSec1Point as K256ToSec1Point},
 };
-use p256::AffinePoint as P256AffinePoint;
+use p256::{AffinePoint as P256AffinePoint, ecdsa::VerifyingKey as P256VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -74,14 +74,24 @@ impl Hasher for P256KeyHasher {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CachedP256Point {
+    pub(super) uncompressed: [u8; 65],
+    pub(super) verifying_key: P256VerifyingKey,
+}
+
 #[repr(align(64))]
 struct P256CacheShard(
     parking_lot::RwLock<
-        std::collections::HashMap<[u8; 33], [u8; 65], std::hash::BuildHasherDefault<P256KeyHasher>>,
+        std::collections::HashMap<
+            [u8; 33],
+            CachedP256Point,
+            std::hash::BuildHasherDefault<P256KeyHasher>,
+        >,
     >,
 );
 
-/// 64-shard cache-line-aligned store of validated P-256 `(compressed, uncompressed)` key pairs.
+/// 64-shard cache-line-aligned store of validated P-256 points (uncompressed SEC1 + `VerifyingKey`).
 pub(super) struct ValidatedP256Cache {
     shards: [P256CacheShard; VALIDATED_P256_SHARDS],
 }
@@ -103,22 +113,23 @@ impl ValidatedP256Cache {
     }
 
     #[inline]
-    pub(super) fn get(&self, compressed: &[u8; 33]) -> Option<[u8; 65]> {
+    pub(super) fn get(&self, compressed: &[u8; 33]) -> Option<CachedP256Point> {
         self.shard(compressed).0.read().get(compressed).copied()
     }
 
     #[inline]
+    #[cfg(test)]
     pub(super) fn contains_key(&self, compressed: &[u8; 33]) -> bool {
         self.shard(compressed).0.read().contains_key(compressed)
     }
 
     #[inline]
-    pub(super) fn insert(&self, compressed: [u8; 33], uncompressed: [u8; 65]) {
+    pub(super) fn insert(&self, compressed: [u8; 33], entry: CachedP256Point) {
         let mut guard = self.shard(&compressed).0.write();
         if guard.len() >= VALIDATED_P256_SHARD_CAP && !guard.contains_key(&compressed) {
             guard.clear();
         }
-        guard.insert(compressed, uncompressed);
+        guard.insert(compressed, entry);
     }
 
     #[cfg(test)]
@@ -249,19 +260,8 @@ impl ECPoint {
     pub fn from_bytes_with_curve(curve: ECCurve, data: &[u8]) -> CryptoResult<Self> {
         match curve {
             ECCurve::Secp256r1 => {
-                if let Some(point) = Self::validated_p256_point(data) {
-                    return Ok(point);
-                }
-                let affine = Self::parse_p256_point(data)?;
-                let compressed = affine.to_sec1_point(true);
-                let uncompressed = affine.to_sec1_point(false);
-                if let (Ok(comp_arr), Ok(uncomp_arr)) = (
-                    <[u8; 33]>::try_from(compressed.as_bytes()),
-                    <[u8; 65]>::try_from(uncompressed.as_bytes()),
-                ) {
-                    Self::remember_validated_p256_pair(comp_arr, uncomp_arr);
-                }
-                Self::new_unchecked(curve, compressed.as_bytes().to_vec())
+                let (compressed, _) = Self::parse_and_cache_p256_point(data)?;
+                Self::new_unchecked(curve, compressed.to_vec())
             }
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(data)?;
@@ -441,8 +441,8 @@ impl ECPoint {
 
         match self.curve {
             ECCurve::Secp256r1 => {
-                let affine = Self::parse_p256_point(&self.data)?;
-                Ok(affine.to_sec1_point(false).as_bytes().to_vec())
+                let (_, cached) = Self::parse_and_cache_p256_point(&self.data)?;
+                Ok(cached.uncompressed.to_vec())
             }
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(&self.data)?;
@@ -535,19 +535,46 @@ impl ECPoint {
         }
     }
 
-    /// Returns the point for a compressed secp256r1 encoding that already passed
-    /// the on-curve check, or `None` when `data` has to be validated.
-    fn validated_p256_point(data: &[u8]) -> Option<Self> {
-        let compressed: &[u8; 33] = data.try_into().ok()?;
-        if !validated_p256_points().contains_key(compressed) {
-            return None;
+    /// Validates and resolves a 33-byte compressed or 65-byte uncompressed secp256r1
+    /// public key, reusing the bounded sharded cache of verified points and `VerifyingKey`s.
+    pub(super) fn parse_and_cache_p256_point(
+        data: &[u8],
+    ) -> CryptoResult<([u8; 33], CachedP256Point)> {
+        if let Ok(compressed) = <[u8; 33]>::try_from(data) {
+            if let Some(cached) = validated_p256_points().get(&compressed) {
+                return Ok((compressed, cached));
+            }
+        } else if data.len() == 65 && data[0] == 0x04 {
+            let mut compressed = [0u8; 33];
+            compressed[0] = 0x02 | (data[64] & 1);
+            compressed[1..].copy_from_slice(&data[1..33]);
+            if let Some(cached) = validated_p256_points().get(&compressed)
+                && cached.uncompressed.as_slice() == data
+            {
+                return Ok((compressed, cached));
+            }
         }
-        Self::new_unchecked(ECCurve::Secp256r1, data.to_vec()).ok()
-    }
 
-    /// Records a validated `(compressed, uncompressed)` secp256r1 key pair.
-    pub(super) fn remember_validated_p256_pair(compressed: [u8; 33], uncompressed: [u8; 65]) {
-        validated_p256_points().insert(compressed, uncompressed);
+        let affine = Self::parse_p256_point(data)?;
+        let verifying_key = P256VerifyingKey::from_affine(affine).map_err(|e| {
+            CryptoError::invalid_point(format!("Invalid secp256r1 public key: {e}"))
+        })?;
+        let compressed: [u8; 33] = affine
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| CryptoError::invalid_point("Invalid compressed secp256r1 point"))?;
+        let uncompressed: [u8; 65] = affine
+            .to_sec1_point(false)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| CryptoError::invalid_point("Invalid uncompressed secp256r1 point"))?;
+        let entry = CachedP256Point {
+            uncompressed,
+            verifying_key,
+        };
+        validated_p256_points().insert(compressed, entry);
+        Ok((compressed, entry))
     }
 
     pub(super) fn parse_p256_point(data: &[u8]) -> CryptoResult<P256AffinePoint> {
@@ -623,45 +650,37 @@ pub(crate) fn is_supported_sec1_point(data: &[u8]) -> bool {
 }
 
 /// Resolves a SEC1 secp256r1 public key (33-byte compressed or 65-byte uncompressed)
+/// into its validated `(uncompressed, VerifyingKey)` cache entry.
+#[inline]
+fn cached_or_decompress_p256_entry(data: &[u8]) -> CryptoResult<CachedP256Point> {
+    if data.len() != ECCurve::Secp256r1.compressed_size()
+        && data.len() != ECCurve::Secp256r1.uncompressed_size()
+    {
+        return Err(CryptoError::invalid_key(format!(
+            "Invalid secp256r1 public key length: expected {} or {}, got {}",
+            ECCurve::Secp256r1.compressed_size(),
+            ECCurve::Secp256r1.uncompressed_size(),
+            data.len()
+        )));
+    }
+    ECPoint::parse_and_cache_p256_point(data)
+        .map(|(_, entry)| entry)
+        .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))
+}
+
+/// Resolves a SEC1 secp256r1 public key (33-byte compressed or 65-byte uncompressed)
 /// into its validated 65-byte uncompressed encoding, reusing the bounded cache of
 /// already-verified points to skip redundant finite-field square-root decompression.
+#[inline]
 pub(crate) fn cached_or_decompress_p256_uncompressed(data: &[u8]) -> CryptoResult<[u8; 65]> {
-    if let Ok(compressed) = <[u8; 33]>::try_from(data) {
-        if let Some(uncompressed) = validated_p256_points().get(&compressed) {
-            return Ok(uncompressed);
-        }
-        let affine = ECPoint::parse_p256_point(data)
-            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-        let uncompressed: [u8; 65] = affine
-            .to_sec1_point(false)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| CryptoError::invalid_key("Invalid uncompressed secp256r1 point"))?;
-        ECPoint::remember_validated_p256_pair(compressed, uncompressed);
-        return Ok(uncompressed);
-    }
+    cached_or_decompress_p256_entry(data).map(|entry| entry.uncompressed)
+}
 
-    if data.len() == ECCurve::Secp256r1.uncompressed_size() {
-        let affine = ECPoint::parse_p256_point(data)
-            .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-        let compressed: [u8; 33] = affine
-            .to_sec1_point(true)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| CryptoError::invalid_key("Invalid compressed secp256r1 point"))?;
-        let uncompressed: [u8; 65] = affine
-            .to_sec1_point(false)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| CryptoError::invalid_key("Invalid uncompressed secp256r1 point"))?;
-        ECPoint::remember_validated_p256_pair(compressed, uncompressed);
-        return Ok(uncompressed);
-    }
-
-    Err(CryptoError::invalid_key(format!(
-        "Invalid secp256r1 public key length: expected {} or {}, got {}",
-        ECCurve::Secp256r1.compressed_size(),
-        ECCurve::Secp256r1.uncompressed_size(),
-        data.len()
-    )))
+/// Resolves a SEC1 secp256r1 public key (33-byte compressed or 65-byte uncompressed)
+/// into its validated `p256::ecdsa::VerifyingKey`, reusing the bounded sharded cache.
+#[inline]
+pub(crate) fn cached_or_decompress_p256_verifying_key(
+    data: &[u8],
+) -> CryptoResult<P256VerifyingKey> {
+    cached_or_decompress_p256_entry(data).map(|entry| entry.verifying_key)
 }

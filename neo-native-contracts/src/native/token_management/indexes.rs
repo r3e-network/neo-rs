@@ -11,12 +11,11 @@
 //! - `crate::smart_contract::storage_context::StorageContext`
 //!   -> `neo_smart_contract::storage_context::StorageContext`
 
-use super::{ID, NFT_INDEX_KEY_SIZE, TokenManagement};
+use super::{NFT_INDEX_KEY_SIZE, TokenManagement};
 use neo_primitives::UInt160;
 use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_smart_contract::error::CoreResult;
 use neo_smart_contract::storage_context::StorageContext;
-use neo_storage::StorageKey;
 
 impl TokenManagement {
     /// Adds (`indexed`) or removes the entry that lists `nft_id` under `address`
@@ -30,15 +29,14 @@ impl TokenManagement {
         nft_id: &UInt160,
         indexed: bool,
     ) -> CoreResult<()> {
-        let mut index_key = Vec::with_capacity(NFT_INDEX_KEY_SIZE);
-        index_key.push(prefix);
-        index_key.extend_from_slice(&address.as_bytes());
-        index_key.extend_from_slice(&nft_id.as_bytes());
-        let index_key = StorageKey::new(ID, index_key);
+        let mut index_key = [0u8; NFT_INDEX_KEY_SIZE];
+        index_key[0] = prefix;
+        index_key[1..1 + neo_primitives::UINT160_SIZE].copy_from_slice(&address.as_bytes());
+        index_key[1 + neo_primitives::UINT160_SIZE..].copy_from_slice(&nft_id.as_bytes());
         if indexed {
-            engine.put_storage_item(context, index_key.suffix(), &[0])?;
+            engine.put_storage_item(context, &index_key, &[0])?;
         } else {
-            engine.delete_storage_item(context, index_key.suffix())?;
+            engine.delete_storage_item(context, &index_key)?;
         }
         Ok(())
     }

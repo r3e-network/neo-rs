@@ -437,7 +437,7 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         contract: &neo_smart_contract::contract_state::ContractState,
     ) -> Result<usize> {
-        let prefix = StorageKey::new(self.id, Self::whitelist_fee_contract_prefix(&contract.hash));
+        let prefix = Self::whitelist_fee_contract_prefix_key(&contract.hash);
         let entries: Vec<(StorageKey, Vec<u8>)> = {
             let snapshot = engine.snapshot_cache();
             snapshot

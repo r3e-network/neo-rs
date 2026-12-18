@@ -51,6 +51,7 @@ impl ApplicationEngine {
             previous_context,
             previous_hash,
             has_return_value,
+            false,
         )?;
         Ok(())
     }

@@ -75,7 +75,7 @@ impl TemporaryStorage {
     where
         S: neo_storage::persistence::ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let prefix = StorageKey::new(Self::ID, vec![PREFIX_VALID_TILL]);
+        let prefix = StorageKey::create(Self::ID, PREFIX_VALID_TILL);
         snapshot
             .find(Some(&prefix), SeekDirection::Forward)
             .next()
@@ -339,7 +339,7 @@ impl TemporaryStorage {
                     return Ok(None);
                 }
                 Ok(Some((
-                    StorageKey::new(storage_id, suffix[5..].to_vec()),
+                    StorageKey::from_slice(storage_id, &suffix[5..]),
                     StorageItem::from_bytes(value[8..].to_vec()),
                 )))
             },
@@ -484,7 +484,7 @@ impl NativeContract for TemporaryStorage {
         };
         let timestamp = block.header.timestamp();
         let context = engine.get_native_storage_context(&self.hash)?;
-        let prefix_key = StorageKey::new(context.id, vec![PREFIX_VALID_TILL]);
+        let prefix_key = StorageKey::create(context.id, PREFIX_VALID_TILL);
 
         let mut expired_suffixes = Vec::new();
         for (key, _) in engine

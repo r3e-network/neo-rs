@@ -1,4 +1,5 @@
 use super::ExecutionStats;
+use hashbrown::{HashMap, HashSet};
 use neo_native_contracts::{
     ContractManagement, GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
     TemporaryStorage,
@@ -19,7 +20,6 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::{ExecutionEngineLimits, NotifyEventArgs, OpCode, StackItem, VmState};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -43,44 +43,37 @@ enum ParsedTxAction {
 }
 
 #[inline]
-fn hardfork_activation_height_at_policy(
-    settings: &ProtocolSettings,
+fn hardfork_activation_height_precomputed(
+    config_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
     policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
     hardfork: Hardfork,
     index: u32,
 ) -> Option<u32> {
     let from_policy = !hardfork.is_config_managed()
-        || (index > 0 && settings.is_hardfork_enabled(Hardfork::LAST_CONFIG_MANAGED, index - 1));
+        || (index > 0 && last_config_managed_height.is_some_and(|activation| index > activation));
     if !from_policy {
-        return settings.hardforks.get(&hardfork).copied();
+        return config_hardfork_heights[usize::from(hardfork.index())];
     }
     policy_hardfork_heights[usize::from(hardfork.index())]
 }
 
 #[inline]
-fn has_hardfork_activation_at_policy(
-    settings: &ProtocolSettings,
+fn is_hardfork_enabled_precomputed(
+    config_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
     policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
-    block_height: u32,
-) -> bool {
-    if block_height == 0 {
-        return true;
-    }
-    Hardfork::ALL.into_iter().any(|hf| {
-        hardfork_activation_height_at_policy(settings, policy_hardfork_heights, hf, block_height)
-            == Some(block_height)
-    })
-}
-
-#[inline]
-fn is_hardfork_enabled_at_policy(
-    settings: &ProtocolSettings,
-    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
     hardfork: Hardfork,
     index: u32,
 ) -> bool {
-    hardfork_activation_height_at_policy(settings, policy_hardfork_heights, hardfork, index)
-        .is_some_and(|activation| index >= activation)
+    hardfork_activation_height_precomputed(
+        config_hardfork_heights,
+        policy_hardfork_heights,
+        last_config_managed_height,
+        hardfork,
+        index,
+    )
+    .is_some_and(|activation| index >= activation)
 }
 
 #[inline]
@@ -144,6 +137,7 @@ pub(crate) struct SingleSimpleTxFastCache {
     state: SimpleTxFastState,
     last_height: u32,
     last_hash: UInt256,
+    store_generation: u64,
 }
 
 impl SingleSimpleTxFastCache {
@@ -168,12 +162,20 @@ impl SingleSimpleTxFastCache {
             state,
             last_height: block.index(),
             last_hash: block.header.previous_hash,
+            store_generation: 0,
         }))
     }
 
     #[inline]
-    pub(crate) fn matches(&self, block: &Block) -> bool {
-        block.index() == self.last_height.saturating_add(1)
+    pub(super) fn set_store_generation(&mut self, store_generation: u64) {
+        self.store_generation = store_generation;
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, block: &Block, store_generation: u64) -> bool {
+        self.store_generation != 0
+            && self.store_generation == store_generation
+            && block.index() == self.last_height.saturating_add(1)
             && block.header.previous_hash == self.last_hash
     }
 
@@ -187,11 +189,13 @@ impl SingleSimpleTxFastCache {
         state: SimpleTxFastState,
         last_height: u32,
         last_hash: UInt256,
+        store_generation: u64,
     ) -> Self {
         Self {
             state,
             last_height,
             last_hash,
+            store_generation,
         }
     }
 
@@ -238,7 +242,11 @@ impl SingleSimpleTxFastCache {
 /// mutating any durable state so canonical execution handles the block.
 pub(super) struct SimpleTxFastState {
     settings: Arc<ProtocolSettings>,
+    config_hardfork_heights: [Option<u32>; Hardfork::COUNT],
     policy_hardfork_heights: [Option<u32>; Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
+    activation_heights: Vec<u32>,
+    max_activation_height: u32,
     gas_hash: UInt160,
     ledger: LedgerContract,
     gas: GasToken,
@@ -288,11 +296,44 @@ impl SimpleTxFastState {
             return Ok(None);
         }
 
+        let mut config_hardfork_heights = [None; Hardfork::COUNT];
+        for hf in Hardfork::ALL {
+            config_hardfork_heights[usize::from(hf.index())] = settings.hardforks.get(&hf).copied();
+        }
+        let last_config_managed_height =
+            config_hardfork_heights[usize::from(Hardfork::LAST_CONFIG_MANAGED.index())];
         let mut policy_hardfork_heights = [None; Hardfork::COUNT];
         for (hardfork, height) in PolicyContract::all_hardfork_heights(snapshot) {
             policy_hardfork_heights[usize::from(hardfork.index())] = Some(height);
         }
-        if has_hardfork_activation_at_policy(settings, &policy_hardfork_heights, start_height) {
+        let mut activation_heights = Vec::with_capacity(Hardfork::COUNT);
+        for hf in Hardfork::ALL {
+            for candidate in [
+                config_hardfork_heights[usize::from(hf.index())],
+                policy_hardfork_heights[usize::from(hf.index())],
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if candidate > 0
+                    && hardfork_activation_height_precomputed(
+                        &config_hardfork_heights,
+                        &policy_hardfork_heights,
+                        last_config_managed_height,
+                        hf,
+                        candidate,
+                    ) == Some(candidate)
+                {
+                    activation_heights.push(candidate);
+                }
+            }
+        }
+        activation_heights.sort_unstable();
+        activation_heights.dedup();
+        let max_activation_height = activation_heights.last().copied().unwrap_or(0);
+        if start_height <= max_activation_height
+            && activation_heights.binary_search(&start_height).is_ok()
+        {
             return Ok(None);
         }
 
@@ -302,8 +343,15 @@ impl SimpleTxFastState {
         let ledger = LedgerContract::new();
         let gas_hash = gas.hash();
 
-        let is_active =
-            |hf, h| is_hardfork_enabled_at_policy(settings, &policy_hardfork_heights, hf, h);
+        let is_active = |hf, h| {
+            is_hardfork_enabled_precomputed(
+                &config_hardfork_heights,
+                &policy_hardfork_heights,
+                last_config_managed_height,
+                hf,
+                h,
+            )
+        };
         if !gas.is_active_with(&is_active, start_height) {
             return Ok(None);
         }
@@ -314,15 +362,17 @@ impl SimpleTxFastState {
             return Ok(None);
         }
 
-        let faun_enabled = is_hardfork_enabled_at_policy(
-            settings,
+        let faun_enabled = is_hardfork_enabled_precomputed(
+            &config_hardfork_heights,
             &policy_hardfork_heights,
+            last_config_managed_height,
             Hardfork::HfFaun,
             start_height,
         );
-        let huyao_enabled = is_hardfork_enabled_at_policy(
-            settings,
+        let huyao_enabled = is_hardfork_enabled_precomputed(
+            &config_hardfork_heights,
             &policy_hardfork_heights,
+            last_config_managed_height,
             Hardfork::HfHuyao,
             start_height,
         );
@@ -419,7 +469,11 @@ impl SimpleTxFastState {
 
         Ok(Some(Self {
             settings: Arc::clone(settings),
+            config_hardfork_heights,
             policy_hardfork_heights,
+            last_config_managed_height,
+            activation_heights,
+            max_activation_height,
             gas_hash,
             ledger,
             gas,
@@ -522,20 +576,20 @@ impl SimpleTxFastState {
         capture_receipts: bool,
         check_seen_tx_hashes: bool,
     ) -> Result<bool, String> {
-        if block.index() == 0
+        let block_index = block.index();
+        let has_activation = block_index <= self.max_activation_height
+            && self.activation_heights.binary_search(&block_index).is_ok();
+        if block_index == 0
             || block.transactions.is_empty()
             || block.header.witnesses.len() != 1
             || usize::from(block.header.primary_index) >= self.validators_script_hashes.len()
-            || has_hardfork_activation_at_policy(
-                &self.settings,
+            || has_activation
+            || is_hardfork_enabled_precomputed(
+                &self.config_hardfork_heights,
                 &self.policy_hardfork_heights,
-                block.index(),
-            )
-            || is_hardfork_enabled_at_policy(
-                &self.settings,
-                &self.policy_hardfork_heights,
+                self.last_config_managed_height,
                 Hardfork::HfHuyao,
-                block.index(),
+                block_index,
             ) != self.huyao_enabled
             || (self.huyao_enabled && !self.temp_storage_empty)
             || GasToken::has_watched_account()
@@ -555,12 +609,13 @@ impl SimpleTxFastState {
 
         // Check committee refresh if this height triggers NeoToken::OnPersist / PostPersist.
         let mut new_committee_write: Option<(StorageKey, Vec<u8>)> = None;
-        if NeoToken::should_refresh_committee_at(block.index(), self.committee_count) {
-            let gorgon_enabled = is_hardfork_enabled_at_policy(
-                &self.settings,
+        if NeoToken::should_refresh_committee_at(block_index, self.committee_count) {
+            let gorgon_enabled = is_hardfork_enabled_precomputed(
+                &self.config_hardfork_heights,
                 &self.policy_hardfork_heights,
+                self.last_config_managed_height,
                 Hardfork::HfGorgon,
-                block.index(),
+                block_index,
             );
             let gas_per_block = self
                 .neo

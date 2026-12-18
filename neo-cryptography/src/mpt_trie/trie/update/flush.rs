@@ -190,13 +190,17 @@ where
                 return Ok(hash);
             }
             NodeType::ExtensionNode => {
-                let child_hash = if let Some(next) = node.get_next_mut() {
-                    if next.is_dirty() {
-                        Self::flush_fast_node(next, split_budget, profile, out)?
-                    } else if let Some(hash) = next.cached_hash_mut() {
-                        hash
-                    } else {
-                        next.try_hash_mut_profiled(profile)?
+                // Check `is_dirty()` immutably BEFORE `get_next_mut()` so clean shared
+                // children never trigger an unnecessary `Arc::make_mut` clone.
+                let child_hash = if node.next().is_some_and(|next| next.is_dirty()) {
+                    let next = node.get_next_mut().ok_or_else(|| {
+                        MptError::invalid("extension node without child during serialization")
+                    })?;
+                    Self::flush_fast_node(next, split_budget, profile, out)?
+                } else if let Some(next) = node.next() {
+                    match next.node_type {
+                        NodeType::HashNode => next.hash(),
+                        _ => next.try_hash_profiled(profile)?,
                     }
                 } else {
                     return Err(MptError::invalid(
@@ -372,16 +376,17 @@ where
     pub(super) fn cache_flushed_node(
         cache: &mut MptCache<S>,
         node: &mut Node,
+        profile: Option<&MptProfile>,
         known_absent_in_store: bool,
     ) -> MptResult<bool> {
-        let hash = node.try_hash_mut_profiled(None)?;
+        let (hash, preimage) = node.try_hash_and_encode_mut(profile)?;
         if cache.use_fast_full_state_commit() {
             node.clear_dirty();
             if !cache.has_entry(&hash) {
-                return cache.stage_fast_full_state_node_encoded(hash, node);
+                return cache.stage_fast_full_state_node_encoded(hash, node.node_type, preimage);
             }
         }
-        cache.put_flushed_node_preimage(hash, node, known_absent_in_store)
+        cache.put_flushed_node_preimage(hash, node, preimage, known_absent_in_store)
     }
 
     pub(super) fn flush_dirty_node(
@@ -397,10 +402,7 @@ where
                 node.clear_dirty();
                 Ok(false)
             }
-            NodeType::LeafNode => {
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, false)
-            }
+            NodeType::LeafNode => Self::cache_flushed_node(cache, node, profile, false),
             NodeType::ExtensionNode => {
                 let mut child_absent = false;
                 if node.next().is_some_and(|next| next.is_dirty())
@@ -408,8 +410,7 @@ where
                 {
                     child_absent = Self::flush_dirty_node(cache, next, profile)?;
                 }
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, child_absent)
+                Self::cache_flushed_node(cache, node, profile, child_absent)
             }
             NodeType::BranchNode => {
                 let mut any_child_absent = false;
@@ -425,8 +426,7 @@ where
                         }
                     }
                 }
-                let _ = node.try_hash_mut_profiled(profile)?;
-                Self::cache_flushed_node(cache, node, any_child_absent)
+                Self::cache_flushed_node(cache, node, profile, any_child_absent)
             }
         }
     }

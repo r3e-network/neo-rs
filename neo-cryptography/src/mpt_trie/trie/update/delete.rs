@@ -88,11 +88,9 @@ where
                             let child_hash = next_node.try_hash_profiled(profile)?;
                             cache.delete_node(child_hash)?;
                         }
-                        let next_key = next_node.take_key();
+                        let next_key = next_node.take_key_inline();
                         let next_next = next_node.take_next_arc();
-                        if let Some(key) = node.key_mut() {
-                            key.extend_from_slice(&next_key);
-                        }
+                        node.extend_key(&next_key);
                         node.set_next_arc(next_next);
                     }
 
@@ -144,23 +142,25 @@ where
                     node.clear_child(target_index);
                 }
 
-                // Collect non-empty child indexes
-                let mut indexes = Vec::with_capacity(2);
+                // Collect non-empty child indexes on the stack (at most 2 needed).
+                let mut indexes = [0u8; 2];
+                let mut count = 0usize;
                 for (i, slot) in node.children().iter().enumerate() {
                     if slot.as_ref().is_some_and(|c| !c.is_empty()) {
-                        indexes.push(i as u8);
-                        if indexes.len() > 1 {
-                            break; // Early exit if more than one child
+                        indexes[count] = i as u8;
+                        count += 1;
+                        if count > 1 {
+                            node.set_dirty();
+                            return Ok(true);
                         }
                     }
                 }
 
-                if indexes.len() > 1 {
-                    node.set_dirty();
-                    return Ok(true);
-                }
-
-                let last_index = indexes.first().copied().unwrap_or(BRANCH_VALUE_INDEX as u8);
+                let last_index = if count == 0 {
+                    BRANCH_VALUE_INDEX as u8
+                } else {
+                    indexes[0]
+                };
                 let Some(last_child_arc) = node.children()[last_index as usize].as_ref().cloned()
                 else {
                     *node = Node::new();
@@ -201,15 +201,12 @@ where
                         let child_hash = last_child.try_hash_profiled(profile)?;
                         cache.delete_node(child_hash)?;
                     }
-                    let mut key = Vec::with_capacity(1 + last_child.key().len());
-                    key.push(last_index);
-                    key.extend_from_slice(last_child.key());
-                    last_child.set_key(key);
+                    last_child.prepend_key_byte(last_index);
                     last_child.set_dirty();
                     *node = last_child;
                     Ok(true)
                 } else {
-                    let ext = Node::new_extension(vec![last_index], last_child)?;
+                    let ext = Node::new_extension_from_slice(&[last_index], last_child)?;
                     *node = ext;
                     Ok(true)
                 }

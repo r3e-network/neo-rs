@@ -92,6 +92,7 @@ pub struct MptScratch {
     pub(in crate::mpt_trie::cache) prefetch_cold: Vec<UInt256>,
     pub(crate) nibble_arena: Vec<u8>,
     pub(crate) batch_ranges: Vec<(usize, usize)>,
+    pub(crate) batch_items: Vec<super::trie::BatchItem>,
     pub(crate) prefetch_frontier: Vec<UInt256>,
     pub(crate) prefetch_active: Vec<usize>,
     pub(crate) flush_out: MptEncodedNodes,
@@ -107,6 +108,7 @@ impl Default for MptScratch {
             prefetch_cold: Vec::new(),
             nibble_arena: Vec::new(),
             batch_ranges: Vec::new(),
+            batch_items: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
             flush_out: MptEncodedNodes::new(),
@@ -320,14 +322,15 @@ where
     pub(crate) fn stage_fast_full_state_node_encoded(
         &mut self,
         hash: UInt256,
-        node: &mut Node,
+        node_type: NodeType,
+        preimage: Vec<u8>,
     ) -> MptResult<bool> {
         match self.fast_commit_nodes.entry(hash) {
             Entry::Occupied(_) => Ok(false),
             Entry::Vacant(vacant) => {
                 let _timer =
                     MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeEncode);
-                vacant.insert(node.stored_bytes_with_reference_mut(1)?);
+                vacant.insert(Node::stored_bytes_from_preimage(preimage, node_type, 1));
                 Ok(true)
             }
         }
@@ -520,13 +523,10 @@ where
         &mut self,
         hash: UInt256,
         node: &mut Node,
+        preimage: Vec<u8>,
         known_absent_in_store: bool,
     ) -> MptResult<bool> {
         let node_type = node.node_type;
-        let preimage = match node.take_hash_preimage_mut() {
-            Some(bytes) => bytes,
-            None => node.to_array_without_reference()?,
-        };
         node.clear_dirty();
 
         if known_absent_in_store || self.use_fast_full_state_commit() {

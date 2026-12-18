@@ -141,18 +141,19 @@ impl PolicyContract {
         contract_hash: &UInt160,
         method_offset: i32,
     ) -> StorageKey {
-        let mut key = Vec::with_capacity(1 + contract_hash.as_bytes().len() + 4);
-        key.push(Self::PREFIX_WHITELISTED_FEE_CONTRACTS);
-        key.extend_from_slice(&contract_hash.as_bytes());
-        key.extend_from_slice(&method_offset.to_be_bytes());
-        StorageKey::new(Self::ID, key)
+        let mut key = [0u8; 1 + ADDRESS_SIZE + 4];
+        key[0] = Self::PREFIX_WHITELISTED_FEE_CONTRACTS;
+        key[1..1 + ADDRESS_SIZE].copy_from_slice(&contract_hash.as_bytes());
+        key[1 + ADDRESS_SIZE..].copy_from_slice(&method_offset.to_be_bytes());
+        StorageKey::from_slice(Self::ID, &key)
     }
 
-    pub(super) fn whitelist_fee_contract_prefix(contract_hash: &UInt160) -> Vec<u8> {
-        let mut key = Vec::with_capacity(1 + contract_hash.as_bytes().len());
-        key.push(Self::PREFIX_WHITELISTED_FEE_CONTRACTS);
-        key.extend_from_slice(&contract_hash.as_bytes());
-        key
+    pub(super) fn whitelist_fee_contract_prefix_key(contract_hash: &UInt160) -> StorageKey {
+        StorageKey::create_with_uint160(
+            Self::ID,
+            Self::PREFIX_WHITELISTED_FEE_CONTRACTS,
+            contract_hash,
+        )
     }
 
     pub(super) fn attribute_fee_key(attribute_type: u8) -> StorageKey {

@@ -30,21 +30,43 @@ impl Drop for ResponderGuard<'_> {
 pub(super) fn map_relay_result(result: RelayOutcome) -> Result<Value, RpcException> {
     match result.result {
         VerifyResult::Succeed => Ok(json!({ "hash": result.hash.to_string() })),
-        VerifyResult::AlreadyExists => Err(RpcException::from(RpcError::already_exists())),
-        VerifyResult::AlreadyInPool => Err(RpcException::from(RpcError::already_in_pool())),
-        VerifyResult::OutOfMemory => Err(RpcException::from(RpcError::mempool_cap_reached())),
-        VerifyResult::InvalidScript => Err(RpcException::from(RpcError::invalid_script())),
-        VerifyResult::InvalidAttribute => Err(RpcException::from(RpcError::invalid_attribute())),
-        VerifyResult::InvalidSignature => Err(RpcException::from(RpcError::invalid_signature())),
-        VerifyResult::OverSize => Err(RpcException::from(RpcError::invalid_size())),
-        VerifyResult::Expired => Err(RpcException::from(RpcError::expired_transaction())),
+        // C# `RpcServer.Node.cs:87-109`: every non-Succeed branch attaches
+        // `reason.ToString()` via `.WithData(...)`.
+        VerifyResult::AlreadyExists => Err(RpcException::from(
+            RpcError::already_exists().with_data("AlreadyExists"),
+        )),
+        VerifyResult::AlreadyInPool => Err(RpcException::from(
+            RpcError::already_in_pool().with_data("AlreadyInPool"),
+        )),
+        VerifyResult::OutOfMemory => Err(RpcException::from(
+            RpcError::mempool_cap_reached().with_data("OutOfMemory"),
+        )),
+        VerifyResult::InvalidScript => Err(RpcException::from(
+            RpcError::invalid_script().with_data("InvalidScript"),
+        )),
+        VerifyResult::InvalidAttribute => Err(RpcException::from(
+            RpcError::invalid_attribute().with_data("InvalidAttribute"),
+        )),
+        VerifyResult::InvalidSignature => Err(RpcException::from(
+            RpcError::invalid_signature().with_data("InvalidSignature"),
+        )),
+        VerifyResult::OverSize => Err(RpcException::from(
+            RpcError::invalid_size().with_data("OverSize"),
+        )),
+        VerifyResult::Expired => Err(RpcException::from(
+            RpcError::expired_transaction().with_data("Expired"),
+        )),
         // C# `RpcServer.Node.cs:102-103`: both `Expired` and `NotYetValid` map
         // to `RpcError.ExpiredTransaction` (-510), carrying `"NotYetValid"` in data.
         VerifyResult::NotYetValid => Err(RpcException::from(
             RpcError::expired_transaction().with_data("NotYetValid"),
         )),
-        VerifyResult::InsufficientFunds => Err(RpcException::from(RpcError::insufficient_funds())),
-        VerifyResult::PolicyFail => Err(RpcException::from(RpcError::policy_failed())),
+        VerifyResult::InsufficientFunds => Err(RpcException::from(
+            RpcError::insufficient_funds().with_data("InsufficientFunds"),
+        )),
+        VerifyResult::PolicyFail => Err(RpcException::from(
+            RpcError::policy_failed().with_data("PolicyFail"),
+        )),
         VerifyResult::UnableToVerify => Err(RpcException::from(
             RpcError::verification_failed().with_data("UnableToVerify"),
         )),
@@ -143,6 +165,42 @@ mod tests {
     use super::*;
     use neo_p2p::p2p::InventoryType;
     use neo_primitives::UInt256;
+
+    #[test]
+    fn all_verify_result_errors_include_csharp_reason_data() {
+        let cases = [
+            (VerifyResult::AlreadyExists, -501, "AlreadyExists"),
+            (VerifyResult::AlreadyInPool, -503, "AlreadyInPool"),
+            (VerifyResult::OutOfMemory, -502, "OutOfMemory"),
+            (VerifyResult::InvalidScript, -506, "InvalidScript"),
+            (VerifyResult::InvalidAttribute, -507, "InvalidAttribute"),
+            (VerifyResult::InvalidSignature, -508, "InvalidSignature"),
+            (VerifyResult::OverSize, -509, "OverSize"),
+            (VerifyResult::Expired, -510, "Expired"),
+            (VerifyResult::NotYetValid, -510, "NotYetValid"),
+            (VerifyResult::InsufficientFunds, -511, "InsufficientFunds"),
+            (VerifyResult::PolicyFail, -505, "PolicyFail"),
+            (VerifyResult::UnableToVerify, -500, "UnableToVerify"),
+            (VerifyResult::Invalid, -500, "Invalid"),
+            (VerifyResult::HasConflicts, -500, "HasConflicts"),
+            (VerifyResult::Unknown, -500, "Unknown"),
+        ];
+        for (result, expected_code, expected_data) in cases {
+            let outcome = RelayOutcome {
+                inventory_type: InventoryType::Transaction,
+                hash: UInt256::zero(),
+                block_index: None,
+                result,
+            };
+            let err = map_relay_result(outcome).expect_err("expected error");
+            assert_eq!(err.code(), expected_code, "code mismatch for {result:?}");
+            assert_eq!(
+                err.data(),
+                Some(expected_data),
+                "data mismatch for {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn not_yet_valid_maps_to_expired_transaction_error_code_minus_510() {

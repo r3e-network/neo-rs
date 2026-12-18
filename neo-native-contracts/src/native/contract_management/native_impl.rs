@@ -387,8 +387,8 @@ impl ContractManagement {
     where
         S: neo_storage::persistence::ReadOnlyStoreGeneric<StorageKey, neo_storage::StorageItem>,
     {
-        let min_fee_key = StorageKey::new(self.id, Self::minimum_deployment_fee_key());
-        let next_id_key = StorageKey::new(self.id, Self::next_id_key());
+        let min_fee_key = StorageKey::create(self.id, PREFIX_MINIMUM_DEPLOYMENT_FEE);
+        let next_id_key = StorageKey::create(self.id, PREFIX_NEXT_AVAILABLE_ID);
         snapshot.try_get(&min_fee_key).is_some() && snapshot.try_get(&next_id_key).is_some()
     }
 }

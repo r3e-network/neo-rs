@@ -5,16 +5,26 @@ use rayon::prelude::*;
 
 const PARALLEL_BATCH_MIN_ITEMS: usize = 64;
 
-struct BatchItem {
+pub(crate) struct BatchItem {
     start: usize,
     end: usize,
     value: Option<Vec<u8>>,
 }
 
-struct PutItem {
-    start: usize,
-    end: usize,
-    value: Vec<u8>,
+/// Compacts all `Some(_)` put items to the front of `slice` in place while
+/// preserving their sorted key order, avoiding temporary `Vec<PutItem>` heap allocs.
+#[inline]
+fn compact_puts_in_place(slice: &mut [BatchItem]) -> &mut [BatchItem] {
+    let mut write = 0usize;
+    for read in 0..slice.len() {
+        if slice[read].value.is_some() {
+            if write != read {
+                slice.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    &mut slice[..write]
 }
 
 impl<S> Trie<S>
@@ -171,13 +181,18 @@ where
         self.nibble_arena.reserve(total_key_bytes * 2);
         self.batch_ranges.clear();
         self.batch_ranges.reserve(items.len());
-        let mut batch = Vec::with_capacity(items.len());
+        let mut batch = std::mem::take(&mut self.batch_items);
+        batch.clear();
+        batch.reserve(items.len());
         for (key, value) in items.drain(..) {
             let (start, end) = self.push_arena_key_nibbles(&key);
             batch.push(BatchItem { start, end, value });
         }
 
-        self.apply_prepared_arena_batch(&mut batch, parallel, profile.as_deref())
+        let res = self.apply_prepared_arena_batch(&mut batch, parallel, profile.as_deref());
+        batch.clear();
+        self.batch_items = batch;
+        res
     }
 
     /// Borrowed-slice variant of [`Self::apply_sorted_owned_batch`] without cloning keys.
@@ -229,7 +244,9 @@ where
         self.nibble_arena.reserve(total_key_bytes * 2);
         self.batch_ranges.clear();
         self.batch_ranges.reserve(items.len());
-        let mut batch = Vec::with_capacity(items.len());
+        let mut batch = std::mem::take(&mut self.batch_items);
+        batch.clear();
+        batch.reserve(items.len());
         for (key, value) in items {
             let (start, end) = self.push_arena_key_nibbles(key);
             batch.push(BatchItem {
@@ -239,7 +256,10 @@ where
             });
         }
 
-        self.apply_prepared_arena_batch(&mut batch, parallel, profile.as_deref())
+        let res = self.apply_prepared_arena_batch(&mut batch, parallel, profile.as_deref());
+        batch.clear();
+        self.batch_items = batch;
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -263,20 +283,11 @@ where
 
         match node.node_type {
             NodeType::Empty => {
-                let mut puts: Vec<PutItem> = slice
-                    .iter_mut()
-                    .filter_map(|item| {
-                        item.value.take().map(|value| PutItem {
-                            start: item.start,
-                            end: item.end,
-                            value,
-                        })
-                    })
-                    .collect();
+                let puts = compact_puts_in_place(slice);
                 if puts.is_empty() {
                     return Ok(false);
                 }
-                *node = build_from_sorted_puts(arena, &mut puts, depth, parallel, budget)?;
+                *node = build_from_sorted_puts(arena, puts, depth, parallel, budget)?;
                 Ok(true)
             }
             NodeType::HashNode => {
@@ -325,52 +336,26 @@ where
                             return Ok(true);
                         }
                     }
-                    let tail = &mut slice[1..];
-                    let mut puts: Vec<PutItem> = tail
-                        .iter_mut()
-                        .filter_map(|item| {
-                            item.value.take().map(|value| PutItem {
-                                start: item.start,
-                                end: item.end,
-                                value,
-                            })
-                        })
-                        .collect();
+                    let puts = compact_puts_in_place(&mut slice[1..]);
                     if puts.is_empty() {
                         return Ok(true);
                     }
                     let mut branch = Node::new_branch();
                     let old_leaf = std::mem::take(node);
                     branch.set_child(BRANCH_VALUE_INDEX, old_leaf);
-                    populate_branch_with_puts(
-                        &mut branch,
-                        arena,
-                        &mut puts,
-                        depth,
-                        parallel,
-                        budget,
-                    )?;
+                    populate_branch_with_puts(&mut branch, arena, puts, depth, parallel, budget)?;
                     *node = branch;
                     return Ok(true);
                 }
 
-                let mut puts: Vec<PutItem> = slice
-                    .iter_mut()
-                    .filter_map(|item| {
-                        item.value.take().map(|value| PutItem {
-                            start: item.start,
-                            end: item.end,
-                            value,
-                        })
-                    })
-                    .collect();
+                let puts = compact_puts_in_place(slice);
                 if puts.is_empty() {
                     return Ok(false);
                 }
                 let mut branch = Node::new_branch();
                 let old_leaf = std::mem::take(node);
                 branch.set_child(BRANCH_VALUE_INDEX, old_leaf);
-                populate_branch_with_puts(&mut branch, arena, &mut puts, depth, parallel, budget)?;
+                populate_branch_with_puts(&mut branch, arena, puts, depth, parallel, budget)?;
                 *node = branch;
                 Ok(true)
             }
@@ -410,11 +395,9 @@ where
                         let mut next_node = node.take_next().ok_or_else(|| {
                             MptError::invalid("extension node missing child during take")
                         })?;
-                        let next_key = next_node.take_key();
+                        let next_key = next_node.take_key_inline();
                         let next_next = next_node.take_next_arc();
-                        if let Some(key) = node.key_mut() {
-                            key.extend_from_slice(&next_key);
-                        }
+                        node.extend_key(&next_key);
                         node.set_next_arc(next_next);
                     }
                     node.set_dirty();
@@ -479,63 +462,82 @@ where
                     bucket_ranges[nibble] = (start, cursor, has_delete);
                 }
 
-                // Parallel build pass for all empty child slots when multiple large empty buckets exist.
-                let mut empty_parallel_tasks: Vec<(usize, Vec<PutItem>)> = Vec::new();
+                // Parallel/serial build pass for empty child slots directly over
+                // disjoint sub-slices of `slice` without allocating `Vec<PutItem>`.
                 let mut handled_empty = [false; 16];
+                let mut empty_count = 0usize;
                 let mut empty_parallel_total = 0usize;
-                for nibble in 0..16 {
-                    let (start, end, _) = bucket_ranges[nibble];
+                for (nibble, &(start, end, _)) in bucket_ranges.iter().enumerate().take(16) {
                     if start < end && node.child(nibble).is_none() {
                         handled_empty[nibble] = true;
-                        let puts: Vec<PutItem> = slice[start..end]
-                            .iter_mut()
-                            .filter_map(|item| {
-                                item.value.take().map(|value| PutItem {
-                                    start: item.start,
-                                    end: item.end,
-                                    value,
-                                })
-                            })
-                            .collect();
-                        if !puts.is_empty() {
-                            empty_parallel_total += puts.len();
-                            empty_parallel_tasks.push((nibble, puts));
-                        }
+                        empty_count += 1;
+                        empty_parallel_total += end - start;
                     }
                 }
 
                 let mut any_mutated = false;
                 let mut any_deleted = false;
 
-                if parallel
-                    && budget > 1
-                    && empty_parallel_tasks.len() >= 2
-                    && empty_parallel_total >= PARALLEL_BATCH_MIN_ITEMS
-                {
-                    let child_budget = (budget / empty_parallel_tasks.len()).max(1);
-                    let built: Vec<MptResult<(usize, Node)>> = empty_parallel_tasks
-                        .into_par_iter()
-                        .map(|(nibble, mut puts)| {
-                            let child = build_from_sorted_puts(
-                                arena,
-                                &mut puts,
-                                depth + 1,
-                                true,
-                                child_budget,
-                            )?;
-                            Ok((nibble, child))
-                        })
-                        .collect();
-                    for res in built {
-                        let (nibble, child) = res?;
-                        node.set_child(nibble, child);
-                        any_mutated = true;
-                    }
-                } else {
-                    for (nibble, mut puts) in empty_parallel_tasks {
-                        let child = build_from_sorted_puts(arena, &mut puts, depth + 1, false, 0)?;
-                        node.set_child(nibble, child);
-                        any_mutated = true;
+                if empty_count > 0 {
+                    if parallel
+                        && budget > 1
+                        && empty_count >= 2
+                        && empty_parallel_total >= PARALLEL_BATCH_MIN_ITEMS
+                    {
+                        let child_budget = (budget / empty_count).max(1);
+                        let mut empty_tasks: Vec<(usize, &mut [BatchItem])> =
+                            Vec::with_capacity(empty_count);
+                        let mut tail: &mut [BatchItem] = slice;
+                        let mut consumed = 0usize;
+                        for (nibble, &(start, end, _)) in bucket_ranges.iter().enumerate().take(16)
+                        {
+                            if !handled_empty[nibble] {
+                                continue;
+                            }
+                            let skip = start - consumed;
+                            let (_, after_skip) = tail.split_at_mut(skip);
+                            let (sub, rest) = after_skip.split_at_mut(end - start);
+                            tail = rest;
+                            consumed = end;
+                            empty_tasks.push((nibble, sub));
+                        }
+                        let built: Vec<MptResult<(usize, Option<Node>)>> = empty_tasks
+                            .into_par_iter()
+                            .map(|(nibble, sub)| {
+                                let puts = compact_puts_in_place(sub);
+                                if puts.is_empty() {
+                                    return Ok((nibble, None));
+                                }
+                                let child = build_from_sorted_puts(
+                                    arena,
+                                    puts,
+                                    depth + 1,
+                                    true,
+                                    child_budget,
+                                )?;
+                                Ok((nibble, Some(child)))
+                            })
+                            .collect();
+                        for res in built {
+                            if let (nibble, Some(child)) = res? {
+                                node.set_child(nibble, child);
+                                any_mutated = true;
+                            }
+                        }
+                    } else {
+                        for (nibble, &(start, end, _)) in bucket_ranges.iter().enumerate().take(16)
+                        {
+                            if !handled_empty[nibble] {
+                                continue;
+                            }
+                            let puts = compact_puts_in_place(&mut slice[start..end]);
+                            if !puts.is_empty() {
+                                let child =
+                                    build_from_sorted_puts(arena, puts, depth + 1, false, 0)?;
+                                node.set_child(nibble, child);
+                                any_mutated = true;
+                            }
+                        }
                     }
                 }
 
@@ -740,14 +742,11 @@ where
             }
         };
         if last_child.node_type == NodeType::ExtensionNode {
-            let mut key = Vec::with_capacity(1 + last_child.key().len());
-            key.push(last_index);
-            key.extend_from_slice(last_child.key());
-            last_child.set_key(key);
+            last_child.prepend_key_byte(last_index);
             last_child.set_dirty();
             *node = last_child;
         } else {
-            *node = Node::new_extension(vec![last_index], last_child)?;
+            *node = Node::new_extension_from_slice(&[last_index], last_child)?;
         }
         Ok(())
     }
@@ -755,7 +754,7 @@ where
 
 fn build_from_sorted_puts(
     arena: &[u8],
-    puts: &mut [PutItem],
+    puts: &mut [BatchItem],
     depth: usize,
     parallel: bool,
     budget: usize,
@@ -765,11 +764,11 @@ fn build_from_sorted_puts(
     }
     if puts.len() == 1 {
         let item = &mut puts[0];
-        let leaf = Node::new_leaf(std::mem::take(&mut item.value));
+        let leaf = Node::new_leaf(item.value.take().unwrap_or_default());
         if item.start + depth == item.end {
             return Ok(leaf);
         }
-        return Node::new_extension(arena[item.start + depth..item.end].to_vec(), leaf);
+        return Node::new_extension_from_slice(&arena[item.start + depth..item.end], leaf);
     }
 
     let first_start = puts[0].start + depth;
@@ -788,21 +787,21 @@ fn build_from_sorted_puts(
     if lcp == 0 {
         Ok(branch)
     } else {
-        Node::new_extension(arena[first_start..first_start + lcp].to_vec(), branch)
+        Node::new_extension_from_slice(&arena[first_start..first_start + lcp], branch)
     }
 }
 
 fn populate_branch_with_puts(
     branch: &mut Node,
     arena: &[u8],
-    puts: &mut [PutItem],
+    puts: &mut [BatchItem],
     depth: usize,
     parallel: bool,
     budget: usize,
 ) -> MptResult<()> {
     let mut cursor = 0usize;
     if puts[0].end == puts[0].start + depth {
-        let val = std::mem::take(&mut puts[0].value);
+        let val = puts[0].value.take().unwrap_or_default();
         branch.set_child(BRANCH_VALUE_INDEX, Node::new_leaf(val));
         cursor = 1;
     }
@@ -823,8 +822,8 @@ fn populate_branch_with_puts(
 
     if parallel && budget > 1 && active_buckets >= 2 && remaining >= PARALLEL_BATCH_MIN_ITEMS {
         let child_budget = (budget / active_buckets).max(1);
-        let mut bucket_slices: Vec<(usize, &mut [PutItem])> = Vec::with_capacity(active_buckets);
-        let mut tail: &mut [PutItem] = puts;
+        let mut bucket_slices: Vec<(usize, &mut [BatchItem])> = Vec::with_capacity(active_buckets);
+        let mut tail: &mut [BatchItem] = puts;
         let mut consumed = 0usize;
         for &(nibble, start, end) in &bucket_ranges[..active_buckets] {
             let skip = start - consumed;

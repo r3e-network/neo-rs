@@ -5,22 +5,21 @@ pub(crate) struct TrieNodeStore {
 }
 
 impl TrieNodeStore {
-    /// Maps an MPT-internal node key onto its namespaced storage key.
+    /// Maps an MPT-internal node key onto its namespaced storage key (inline up to 36 bytes).
+    #[inline]
     pub(crate) fn namespaced_key(mpt_key: &[u8]) -> StorageKey {
-        let mut key = Vec::with_capacity(1 + mpt_key.len());
-        key.push(PREFIX_TRIE_NODE);
-        key.extend_from_slice(mpt_key);
-        StorageKey::new(STATE_ROOT_STORAGE_ID, key)
+        StorageKey::from_prefix_and_suffix(STATE_ROOT_STORAGE_ID, PREFIX_TRIE_NODE, mpt_key)
     }
 
     /// Maps `(prefix, node_hash)` directly onto its namespaced storage key
-    /// in a single allocation without an intermediate `node_key` buffer.
+    /// on the stack (34 bytes inline, zero heap allocation).
+    #[inline]
     pub(crate) fn namespaced_node_key(prefix: u8, hash: &neo_primitives::UInt256) -> StorageKey {
-        let mut key = Vec::with_capacity(1 + 1 + neo_primitives::UINT256_SIZE);
-        key.push(PREFIX_TRIE_NODE);
-        key.push(prefix);
-        key.extend_from_slice(hash.as_ref());
-        StorageKey::new(STATE_ROOT_STORAGE_ID, key)
+        let mut key = [0u8; 1 + 1 + neo_primitives::UINT256_SIZE];
+        key[0] = PREFIX_TRIE_NODE;
+        key[1] = prefix;
+        key[2..].copy_from_slice(hash.as_ref());
+        StorageKey::from_slice(STATE_ROOT_STORAGE_ID, &key)
     }
 
     fn get_with_storage_key(&self, key: &StorageKey) -> Option<Vec<u8>> {

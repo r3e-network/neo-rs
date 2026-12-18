@@ -2,21 +2,16 @@ use super::super::error::{MptError, MptResult};
 use super::super::node_type::NodeType;
 use super::super::profile::MptProfile;
 use super::{
-    BRANCH_CHILD_COUNT, MAX_KEY_LENGTH, MAX_NODE_DESERIALIZE_DEPTH, MAX_VALUE_LENGTH, Node,
-    NodeBody,
+    BRANCH_CHILD_COUNT, ExtensionKey, MAX_KEY_LENGTH, MAX_NODE_DESERIALIZE_DEPTH, MAX_VALUE_LENGTH,
+    Node, NodeBody,
 };
 use neo_codec::serializable::helper::{get_var_size, get_var_size_bytes};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UINT256_SIZE, UInt256};
-use parking_lot::RwLock;
 use std::sync::{Arc, OnceLock};
 
 impl Node {
     /// Returns the bytes that are written to the store for this node.
-    ///
-    /// When `try_hash` has kept the body, that body is reused and the current
-    /// reference count is appended. The kept body is consumed. A node without
-    /// a kept body is serialized from scratch.
     pub(crate) fn stored_bytes(&self) -> MptResult<Vec<u8>> {
         self.stored_bytes_with_reference(self.reference)
     }
@@ -24,20 +19,18 @@ impl Node {
     /// Variant of [`Self::stored_bytes`] that encodes an explicit `reference`
     /// count without requiring mutation of `self.reference`.
     pub(crate) fn stored_bytes_with_reference(&self, reference: u32) -> MptResult<Vec<u8>> {
-        if let Some(preimage) = self.cached_preimage.write().take() {
-            return Ok(append_reference(preimage.0, self.node_type, reference));
-        }
         let body = self.to_array_without_reference_profiled(None)?;
         Ok(append_reference(body, self.node_type, reference))
     }
 
-    /// Lock-free `&mut self` variant of [`Self::stored_bytes_with_reference`].
-    pub(crate) fn stored_bytes_with_reference_mut(&mut self, reference: u32) -> MptResult<Vec<u8>> {
-        if let Some(preimage) = self.cached_preimage.get_mut().take() {
-            return Ok(append_reference(preimage.0, self.node_type, reference));
-        }
-        let body = self.to_array_without_reference_profiled(None)?;
-        Ok(append_reference(body, self.node_type, reference))
+    /// Appends `reference` to a pre-encoded node body without re-serializing.
+    #[inline]
+    pub(crate) fn stored_bytes_from_preimage(
+        preimage: Vec<u8>,
+        node_type: NodeType,
+        reference: u32,
+    ) -> Vec<u8> {
+        append_reference(preimage, node_type, reference)
     }
 
     /// Returns the size of the serialized node in bytes.
@@ -330,13 +323,13 @@ impl Node {
     fn deserialize_extension_with_depth(
         reader: &mut MemoryReader,
         depth: usize,
-    ) -> IoResult<(Vec<u8>, Option<Arc<Self>>)> {
+    ) -> IoResult<(ExtensionKey, Option<Arc<Self>>)> {
         let key = reader.read_var_bytes(MAX_KEY_LENGTH)?;
         if key.is_empty() {
             return Err(IoError::invalid_data("extension node key cannot be empty"));
         }
         let next = Self::deserialize_child(reader, depth)?.or_else(|| Some(Arc::new(Self::new())));
-        Ok((key, next))
+        Ok((ExtensionKey::from_vec(key), next))
     }
 
     fn deserialize_leaf(reader: &mut MemoryReader) -> IoResult<Vec<u8>> {
@@ -363,7 +356,6 @@ impl Node {
                     dirty: false,
                     reference,
                     cached_hash: OnceLock::new(),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Branch(children),
                 })
             }
@@ -376,7 +368,6 @@ impl Node {
                     dirty: false,
                     reference,
                     cached_hash: OnceLock::new(),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Extension { key, next },
                 })
             }
@@ -389,7 +380,6 @@ impl Node {
                     dirty: false,
                     reference,
                     cached_hash: OnceLock::new(),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Leaf(value),
                 })
             }

@@ -85,6 +85,18 @@ impl ContractManagement {
         key
     }
 
+    /// Builds an inline `StorageKey` for a contract state entry (zero heap allocation).
+    #[inline]
+    pub(crate) fn contract_key(hash: &UInt160) -> StorageKey {
+        StorageKey::create_with_uint160(Self::ID, PREFIX_CONTRACT, hash)
+    }
+
+    /// Builds an inline `StorageKey` for a contract-id lookup entry (zero heap allocation).
+    #[inline]
+    pub(crate) fn contract_id_key(id: i32) -> StorageKey {
+        StorageKey::create_with_int32(Self::ID, PREFIX_CONTRACT_HASH, id)
+    }
+
     /// Builds the storage key for a contract state entry (prefix + script hash).
     #[inline]
     pub fn contract_storage_key(hash: &UInt160) -> Vec<u8> {

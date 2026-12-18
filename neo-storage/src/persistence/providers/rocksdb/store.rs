@@ -43,6 +43,195 @@ mod tests;
 
 pub use snapshot::RocksDbSnapshot;
 
+const ROCKSDB_WRITE_BATCH_HEADER_LEN: usize = 12;
+const ROCKSDB_TYPE_DELETION: u8 = 0x00;
+const ROCKSDB_TYPE_VALUE: u8 = 0x01;
+
+struct SyncWriteOptions(WriteOptions);
+
+// SAFETY: Each `WriteOptions` is configured once at store initialization and passed
+// strictly as immutable `&WriteOptions` (`const rocksdb_writeoptions_t*`) into
+// thread-safe RocksDB `write_opt` / `put_opt` C FFI calls.
+unsafe impl Send for SyncWriteOptions {}
+unsafe impl Sync for SyncWriteOptions {}
+
+fn build_cached_write_options() -> Arc<[SyncWriteOptions; 4]> {
+    let make = |sync: bool, disable_wal: bool| {
+        let mut opts = WriteOptions::default();
+        opts.set_sync(sync);
+        if disable_wal {
+            opts.disable_wal(true);
+        }
+        SyncWriteOptions(opts)
+    };
+    Arc::new([
+        make(false, false),
+        make(true, false),
+        make(false, true),
+        make(true, true),
+    ])
+}
+
+#[inline]
+fn push_varint32(buf: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        buf.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    buf.push(value as u8);
+}
+
+#[inline]
+fn encode_write_batch_put(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+    buf.push(ROCKSDB_TYPE_VALUE);
+    push_varint32(buf, key.len() as u32);
+    buf.extend_from_slice(key);
+    push_varint32(buf, val.len() as u32);
+    buf.extend_from_slice(val);
+}
+
+#[inline]
+fn encode_write_batch_delete(buf: &mut Vec<u8>, key: &[u8]) {
+    buf.push(ROCKSDB_TYPE_DELETION);
+    push_varint32(buf, key.len() as u32);
+    buf.extend_from_slice(key);
+}
+
+/// Encodes sorted tracked entries plus raw arena/owned/singleton puts directly into
+/// RocksDB's wire `WriteBatch` format in one pre-sized buffer, crossing the C FFI
+/// boundary once (`WriteBatch::from_data`) instead of once per record.
+fn build_write_batch_from_tracked_and_raw(
+    entries: &[(&StorageKey, Option<&[u8]>)],
+    raw_arena: Option<&crate::persistence::data_cache::RawWriteArena>,
+    owned_puts: &[(Vec<u8>, Vec<u8>)],
+    singletons: &[(Vec<u8>, Vec<u8>)],
+) -> WriteBatch {
+    let arena_len = raw_arena.map_or(0, |a| a.len());
+    let total_count = entries
+        .len()
+        .saturating_add(arena_len)
+        .saturating_add(owned_puts.len())
+        .saturating_add(singletons.len());
+
+    let mut capacity = ROCKSDB_WRITE_BATCH_HEADER_LEN;
+    let mut lengths_fit_u32 = u32::try_from(total_count).is_ok();
+    if lengths_fit_u32 {
+        for (key, value) in entries {
+            let klen = key.length();
+            let vlen = value.map_or(0, <[u8]>::len);
+            if u32::try_from(klen).is_err() || u32::try_from(vlen).is_err() {
+                lengths_fit_u32 = false;
+                break;
+            }
+            capacity = capacity
+                .saturating_add(klen)
+                .saturating_add(vlen)
+                .saturating_add(if value.is_some() { 11 } else { 6 });
+        }
+    }
+    if lengths_fit_u32 && let Some(arena) = raw_arena {
+        // Check `total_payload_bytes <= u32::MAX` as an O(1) sufficient proof that every
+        // individual slice in `arena` fits in `u32`.
+        if u32::try_from(arena.total_payload_bytes()).is_ok() {
+            capacity = capacity
+                .saturating_add(arena.total_payload_bytes())
+                .saturating_add(arena.len().saturating_mul(11));
+        } else {
+            lengths_fit_u32 = false;
+        }
+    }
+    if lengths_fit_u32 {
+        for (k, v) in owned_puts.iter().chain(singletons.iter()) {
+            if u32::try_from(k.len()).is_err() || u32::try_from(v.len()).is_err() {
+                lengths_fit_u32 = false;
+                break;
+            }
+            capacity = capacity
+                .saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(11);
+        }
+    }
+
+    if !lengths_fit_u32 {
+        let mut batch = WriteBatch::default();
+        for (key, value) in entries {
+            key.with_serialized_bytes(|raw| match value {
+                Some(val) => batch.put(raw, val),
+                None => batch.delete(raw),
+            });
+        }
+        if let Some(arena) = raw_arena {
+            for (k, v) in arena.iter() {
+                batch.put(k, v);
+            }
+        }
+        for (k, v) in owned_puts.iter().chain(singletons.iter()) {
+            batch.put(k, v);
+        }
+        return batch;
+    }
+
+    let mut wire = Vec::with_capacity(capacity);
+    wire.extend_from_slice(&0u64.to_le_bytes());
+    wire.extend_from_slice(&(total_count as u32).to_le_bytes());
+    for (key, value) in entries {
+        key.with_serialized_bytes(|raw| match value {
+            Some(val) => encode_write_batch_put(&mut wire, raw, val),
+            None => encode_write_batch_delete(&mut wire, raw),
+        });
+    }
+    if let Some(arena) = raw_arena {
+        for (k, v) in arena.iter() {
+            encode_write_batch_put(&mut wire, k, v);
+        }
+    }
+    for (k, v) in owned_puts.iter().chain(singletons.iter()) {
+        encode_write_batch_put(&mut wire, k, v);
+    }
+    WriteBatch::from_data(&wire)
+}
+
+pub(super) fn build_write_batch_from_ordered_pending(
+    ordered: &[(&Vec<u8>, &Option<Vec<u8>>)],
+) -> WriteBatch {
+    let mut capacity = ROCKSDB_WRITE_BATCH_HEADER_LEN;
+    let mut lengths_fit_u32 = u32::try_from(ordered.len()).is_ok();
+    if lengths_fit_u32 {
+        for (key, value) in ordered {
+            let vlen = value.as_deref().map_or(0, <[u8]>::len);
+            if u32::try_from(key.len()).is_err() || u32::try_from(vlen).is_err() {
+                lengths_fit_u32 = false;
+                break;
+            }
+            capacity = capacity
+                .saturating_add(key.len())
+                .saturating_add(vlen)
+                .saturating_add(if value.is_some() { 11 } else { 6 });
+        }
+    }
+    if !lengths_fit_u32 {
+        let mut batch = WriteBatch::default();
+        for (key, value) in ordered {
+            match value {
+                Some(val) => batch.put(key, val),
+                None => batch.delete(key),
+            }
+        }
+        return batch;
+    }
+    let mut wire = Vec::with_capacity(capacity);
+    wire.extend_from_slice(&0u64.to_le_bytes());
+    wire.extend_from_slice(&(ordered.len() as u32).to_le_bytes());
+    for (key, value) in ordered {
+        match value {
+            Some(val) => encode_write_batch_put(&mut wire, key, val),
+            None => encode_write_batch_delete(&mut wire, key),
+        }
+    }
+    WriteBatch::from_data(&wire)
+}
+
 /// RocksDB-backed byte store implementing the workspace [`Store`]/[`WriteStore`]
 /// traits, with write buffering, an optional point read cache, and
 /// crash-safe snapshot commits.
@@ -54,6 +243,8 @@ pub struct RocksDbStore {
     /// The batch configuration the store was opened with. A mode that is
     /// switched off returns to it, not to a preset of its own.
     opening_batch_config: WriteBatchConfig,
+    /// Pre-built `(sync, disable_wal)` `WriteOptions` avoiding per-commit FFI allocs.
+    write_options: Arc<[SyncWriteOptions; 4]>,
     pub(crate) read_cache: Option<Arc<StorageReadCache>>,
     pub(crate) read_ahead_config: ReadAheadConfig,
     /// Handles to the block and row caches this database runs with, retained
@@ -139,6 +330,7 @@ impl RocksDbStore {
             batch_committer,
             batch_config: Arc::new(RwLock::new(batch_config)),
             opening_batch_config: batch_config,
+            write_options: build_cached_write_options(),
             read_cache,
             read_ahead_config,
             caches,
@@ -358,29 +550,31 @@ impl RocksDbStore {
         Ok(())
     }
 
-    /// Commits borrowed tracked entries and unsorted raw puts directly into
-    /// RocksDB via a single atomic `WriteBatch`, bypassing `RocksDbSnapshot`.
-    fn commit_tracked_and_raw_slices_impl<'a>(
+    #[inline]
+    pub(super) fn write_options_for(&self, sync: bool, disable_wal: bool) -> &WriteOptions {
+        &self.write_options[usize::from(sync) | (usize::from(disable_wal) << 1)].0
+    }
+
+    /// Commits borrowed tracked entries and staged raw arena/owned/singleton puts
+    /// directly into RocksDB via a single atomic wire-encoded `WriteBatch`.
+    fn commit_tracked_and_raw_arena_impl(
         &self,
         entries: &mut [(&StorageKey, Option<&[u8]>)],
-        raw_puts: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
-        raw_non_empty: bool,
+        raw_arena: Option<&crate::persistence::data_cache::RawWriteArena>,
+        owned_puts: &[(Vec<u8>, Vec<u8>)],
+        singletons: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        if entries.is_empty() && !raw_non_empty {
+        let has_arena = raw_arena.is_some_and(|a| !a.is_empty());
+        if entries.is_empty() && !has_arena && owned_puts.is_empty() && singletons.is_empty() {
             return Ok(());
         }
 
-        let mut write_opts = WriteOptions::default();
-        let mut wal_disabled = false;
-        {
+        let (sync_on_flush, wal_disabled) = {
             let batch_config = self.batch_config.read();
-            write_opts.set_sync(batch_config.sync_on_flush);
-            if batch_config.disable_wal {
-                write_opts.disable_wal(true);
-                wal_disabled = true;
-            }
-        }
+            (batch_config.sync_on_flush, batch_config.disable_wal)
+        };
+        let write_opts = self.write_options_for(sync_on_flush, wal_disabled);
 
         let batch = {
             let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::WriteBatchBuild);
@@ -389,22 +583,12 @@ impl RocksDbStore {
                     (lhs.id().to_le_bytes(), lhs.key()).cmp(&(rhs.id().to_le_bytes(), rhs.key()))
                 });
             }
-            let mut batch = WriteBatch::default();
-            for (key, value) in entries.iter() {
-                key.with_serialized_bytes(|raw| match value {
-                    Some(val) => batch.put(raw, val),
-                    None => batch.delete(raw),
-                });
-            }
-            for (key, value) in raw_puts.clone() {
-                batch.put(key, value);
-            }
-            batch
+            build_write_batch_from_tracked_and_raw(entries, raw_arena, owned_puts, singletons)
         };
 
         let write_result = {
             let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::DatabaseWrite);
-            self.db.write_opt(batch, &write_opts)
+            self.db.write_opt(batch, write_opts)
         };
         if let Err(err) = write_result {
             error!(target: "neo", error = %err, "rocksdb direct commit failed");
@@ -426,8 +610,21 @@ impl RocksDbStore {
                 if !entries.is_empty() {
                     cache.remove_batch(entries.iter().map(|(key, _)| *key));
                 }
-                if raw_non_empty {
-                    cache.remove_batch_raw(raw_puts.map(|(raw_key, _)| raw_key));
+                if let Some(arena) = raw_arena
+                    && !arena.is_empty()
+                {
+                    cache.remove_batch_raw_with_namespace_mask(
+                        arena.namespace_mask(),
+                        arena.iter().map(|(raw_key, _)| raw_key),
+                    );
+                }
+                if !owned_puts.is_empty() || !singletons.is_empty() {
+                    cache.remove_batch_raw(
+                        owned_puts
+                            .iter()
+                            .chain(singletons.iter())
+                            .map(|(raw_key, _)| raw_key.as_slice()),
+                    );
                 }
             }
         }
@@ -441,19 +638,13 @@ impl RocksDbStore {
         raw_puts: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        self.commit_tracked_and_raw_slices_impl(
-            entries,
-            raw_puts.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
-            !raw_puts.is_empty(),
-            profiler,
-        )
+        self.commit_tracked_and_raw_arena_impl(entries, None, raw_puts, &[], profiler)
     }
 
     /// Executes the existing WAL-backed synchronous direct write.
     pub fn put_sync_raw(&self, key: Vec<u8>, value: Vec<u8>) -> StorageResult<()> {
-        let mut options = WriteOptions::default();
-        options.set_sync(true);
-        self.db.put_opt(&key, &value, &options).map_err(|err| {
+        let options = self.write_options_for(true, false);
+        self.db.put_opt(&key, &value, options).map_err(|err| {
             error!(target: "neo", error = %err, "rocksdb put_sync failed");
             StorageError::Io {
                 message: format!("RocksDB put_sync failed: {err}"),
@@ -528,6 +719,10 @@ impl Store for RocksDbStore {
         true
     }
 
+    fn supports_direct_commit(&self) -> bool {
+        true
+    }
+
     fn checkpoint(&self, path: &Path) -> StorageResult<()> {
         RocksDbStore::checkpoint(self, path)
     }
@@ -565,17 +760,13 @@ impl Store for RocksDbStore {
         singletons: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> Option<StorageResult<()>> {
-        Some(
-            self.commit_tracked_and_raw_slices_impl(
-                entries,
-                raw_puts
-                    .iter()
-                    .chain(owned_puts.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
-                    .chain(singletons.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))),
-                !raw_puts.is_empty() || !owned_puts.is_empty() || !singletons.is_empty(),
-                profiler,
-            ),
-        )
+        Some(self.commit_tracked_and_raw_arena_impl(
+            entries,
+            Some(raw_puts),
+            owned_puts,
+            singletons,
+            profiler,
+        ))
     }
 
     fn cache_stats(&self) -> Option<StoreCacheStats> {
@@ -609,6 +800,7 @@ impl Clone for RocksDbStore {
             batch_committer: Arc::clone(&self.batch_committer),
             batch_config: Arc::clone(&self.batch_config),
             opening_batch_config: self.opening_batch_config,
+            write_options: Arc::clone(&self.write_options),
             read_cache: self.read_cache.clone(),
             read_ahead_config: self.read_ahead_config,
             caches: self.caches.clone(),

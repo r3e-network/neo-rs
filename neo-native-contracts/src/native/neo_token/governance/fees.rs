@@ -196,9 +196,10 @@ impl NeoToken {
             .map_or(fallback_index, |b| b.index().saturating_add(1));
 
         let context = engine.get_native_storage_context(&self.hash())?;
-        // Create key with block index suffix
-        let mut key_data = vec![Self::PREFIX_GAS_PER_BLOCK];
-        key_data.extend_from_slice(&index.to_be_bytes());
+        // Create key with block index suffix on the stack (zero heap allocation).
+        let mut key_data = [0u8; 1 + std::mem::size_of::<u32>()];
+        key_data[0] = Self::PREFIX_GAS_PER_BLOCK;
+        key_data[1..].copy_from_slice(&index.to_be_bytes());
 
         engine.put_storage_item(&context, &key_data, &encode_bigint(&gas_per_block))?;
         Ok(vec![])
@@ -221,10 +222,11 @@ impl NeoToken {
         }
 
         let context = engine.get_native_storage_context(&self.hash())?;
-        let key = StorageKey::create(Self::ID, Self::PREFIX_REGISTER_PRICE)
-            .suffix()
-            .to_vec();
-        engine.put_storage_item(&context, &key, &encode_bigint(&BigInt::from(price)))?;
+        engine.put_storage_item(
+            &context,
+            &[Self::PREFIX_REGISTER_PRICE],
+            &encode_bigint(&BigInt::from(price)),
+        )?;
         Ok(vec![])
     }
 

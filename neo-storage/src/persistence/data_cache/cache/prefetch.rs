@@ -54,7 +54,7 @@ impl PersistenceDataCache {
     /// Any dictionary entry — a write, a delete, a tombstone or a read mirror —
     /// belongs to the overlay and must never be replaced by a speculative value.
     pub(super) fn has_local_state(&self, key: &StorageKey) -> bool {
-        self.state.read().dictionary.contains_key(key)
+        self.shared.inner.read().dictionary.contains_key(key)
     }
 
     /// Runs one bounded speculative scan described by `plan`.

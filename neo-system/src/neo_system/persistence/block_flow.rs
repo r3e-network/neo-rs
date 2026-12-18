@@ -132,7 +132,7 @@ impl NeoSystem {
         }
 
         self.ensure_persistence_live()?;
-        self.empty_fast_cache.lock().take();
+        let mut cached_empty = self.empty_fast_cache.lock().take();
         let cached_simple_tx = self.simple_tx_fast_cache.lock().take();
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         let mut all_empty_fast_candidate = true;
@@ -163,6 +163,7 @@ impl NeoSystem {
         let count = blocks.len();
         let max_height = blocks.last().map_or(0, Block::index);
         let store = SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, count);
+        let initial_store_generation = self.store().state_generation();
         let execution_mode = self.execution_mode();
         let fast_sync = context.is_fast_sync_mode();
         let needs_executed = batch_recorder.has_event_subscribers()
@@ -188,10 +189,19 @@ impl NeoSystem {
             } else {
                 Vec::new()
             };
+        let sole_state_handlers = self.sole_state_service_handlers(&context);
+        let sole_state_store = sole_state_handlers
+            .as_ref()
+            .and_then(|_| context.state_store_typed().ok().flatten());
         let mut fast_state: Option<EmptyBatchFastState> = None;
+        let mut last_empty_fast_block: Option<(u32, UInt256)> = None;
         let mut simple_fast_state: Option<SimpleTxFastState> = if allow_simple_tx_fast_path {
             cached_simple_tx
-                .filter(|cache| blocks.first().is_some_and(|first| cache.matches(first)))
+                .filter(|cache| {
+                    blocks
+                        .first()
+                        .is_some_and(|first| cache.matches(first, initial_store_generation))
+                })
                 .map(SingleSimpleTxFastCache::into_state)
         } else {
             None
@@ -202,232 +212,377 @@ impl NeoSystem {
         let mut state_advanced = false;
 
         let result = (|| {
-            for (idx, block) in blocks.into_iter().enumerate() {
-                if allow_empty_fast_path
-                    && block.transactions.is_empty()
-                    && block.index() > 0
-                    && block.header.witnesses.len() == 1
-                    && let Some(batch) = store.block_batch()
-                {
-                    if let Some(mut st) = simple_fast_state.take() {
-                        st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
-                    }
-                    if fast_state.is_none() {
-                        fast_state = EmptyBatchFastState::try_init(
-                            &batch.cumulative_snapshot(),
-                            context.settings(),
-                            block.index(),
-                            max_height,
-                        );
-                        if let Some(state) = fast_state.as_ref() {
-                            raw_ledger_for_empty_batch = !participants_require_ledger
-                                && all_empty_fast_candidate
-                                && idx == 0
-                                && state.can_handle_height_range(block.index(), max_height);
-                        }
-                    }
-                    if let Some(state) = fast_state.as_mut()
-                        && state.can_handle_block(&block)
+            let (staged_state_root, retained_empty_state, retained_simple_state) = {
+                let batch_cumulative = store.block_batch().map(|b| b.cumulative_snapshot());
+                let mut state_root_session: Option<
+                    neo_state_service::StateRootBatchSession<'_, '_>,
+                > = None;
+                for (idx, block) in blocks.into_iter().enumerate() {
+                    if allow_empty_fast_path
+                        && block.transactions.is_empty()
+                        && block.index() > 0
+                        && block.header.witnesses.len() == 1
+                        && let Some(batch) = store.block_batch()
                     {
-                        let block_hash = block.hash();
-                        if batch_participants.is_empty() {
-                            let cumulative = batch.cumulative_snapshot();
-                            if state.apply_block_deferred(
-                                &cumulative,
-                                &block,
-                                &block_hash,
-                                count - idx,
-                            )? {
-                                batch.record_direct_committed_block();
-                                if parallel_enabled {
-                                    self.execution_stats.record_serial_fallback();
-                                }
-                                deferred_runtime_blocks
-                                    .push((block_hash, block.into_payload_block()));
-                                continue;
+                        if let Some(mut st) = simple_fast_state.take() {
+                            st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                        }
+                        if fast_state.is_none() {
+                            fast_state = cached_empty
+                                .take()
+                                .filter(|cache| {
+                                    idx == 0
+                                        && cache.matches_for_batch(
+                                            &block,
+                                            max_height,
+                                            initial_store_generation,
+                                        )
+                                })
+                                .map(SingleEmptyFastCache::into_state)
+                                .or_else(|| {
+                                    EmptyBatchFastState::try_init(
+                                        &batch.cumulative_snapshot(),
+                                        context.settings(),
+                                        block.index(),
+                                        max_height,
+                                    )
+                                });
+                            if let Some(state) = fast_state.as_ref() {
+                                raw_ledger_for_empty_batch = !participants_require_ledger
+                                    && all_empty_fast_candidate
+                                    && idx == 0
+                                    && state.can_handle_height_range(block.index(), max_height);
                             }
-                        } else {
-                            let block_snapshot = batch.open_logical_snapshot();
-                            if state
-                                .apply_block_writes_with_receipts(
-                                    &block_snapshot,
+                        }
+                        if let Some(state) = fast_state.as_mut()
+                            && state.can_handle_block(&block)
+                        {
+                            let block_hash = block.hash();
+                            if batch_participants.is_empty() {
+                                let cumulative = batch.cumulative_snapshot();
+                                if state.apply_block_deferred(
+                                    &cumulative,
                                     &block,
                                     &block_hash,
-                                    false,
-                                    raw_ledger_for_empty_batch,
-                                    raw_ledger_for_empty_batch,
-                                )?
-                                .is_some()
+                                    count - idx,
+                                )? {
+                                    batch.record_direct_committed_block();
+                                    if parallel_enabled {
+                                        self.execution_stats.record_serial_fallback();
+                                    }
+                                    let block_idx = block.index();
+                                    deferred_runtime_blocks
+                                        .push((block_hash, block.into_payload_block()));
+                                    last_empty_fast_block = Some((block_idx, block_hash));
+                                    continue;
+                                }
+                            } else if let (Some(handlers), Some(cumulative)) =
+                                (sole_state_handlers.as_ref(), batch_cumulative.as_deref())
                             {
-                                self.commit_fast_batch_logical_block(
-                                    &context,
-                                    batch.as_ref(),
-                                    &block_snapshot,
-                                    block,
-                                    block_hash,
-                                    &batch_participants,
-                                    &mut staged,
-                                    fast_sync,
-                                    defer_runtime_cache,
-                                    parallel_enabled,
-                                    &mut deferred_runtime_blocks,
-                                )?;
-                                state_advanced = true;
-                                continue;
-                            } else if raw_ledger_for_empty_batch && state_advanced {
-                                return Err(
+                                if state_root_session.is_none() {
+                                    state_root_session = handlers.try_begin_batch_session(
+                                        cumulative,
+                                        sole_state_store.clone(),
+                                        block.index(),
+                                    );
+                                }
+                                if let Some(session) = state_root_session.as_mut() {
+                                    if state.apply_block_for_state_root_session(
+                                        cumulative,
+                                        session,
+                                        &block,
+                                        &block_hash,
+                                        count - idx,
+                                    )? {
+                                        batch.record_direct_committed_block();
+                                        if parallel_enabled {
+                                            self.execution_stats.record_serial_fallback();
+                                        }
+                                        let block_idx = block.index();
+                                        deferred_runtime_blocks
+                                            .push((block_hash, block.into_payload_block()));
+                                        last_empty_fast_block = Some((block_idx, block_hash));
+                                        continue;
+                                    }
+                                    // Concurrent validated root or conflict detected: flush deferred
+                                    // writes and hand off cleanly to standard per-block commit.
+                                    state.flush_deferred_writes(cumulative, false)?;
+                                    if let Some(session) = state_root_session.take() {
+                                        session
+                                            .finish_for_handoff()
+                                            .map_err(|error| error.to_string())?;
+                                        state_advanced = true;
+                                    }
+                                }
+                                let block_snapshot = batch.open_logical_snapshot();
+                                if state
+                                    .apply_block_writes_with_receipts(
+                                        &block_snapshot,
+                                        &block,
+                                        &block_hash,
+                                        false,
+                                        raw_ledger_for_empty_batch,
+                                        raw_ledger_for_empty_batch,
+                                    )?
+                                    .is_some()
+                                {
+                                    let block_idx = block.index();
+                                    self.commit_fast_batch_logical_block(
+                                        &context,
+                                        batch.as_ref(),
+                                        &block_snapshot,
+                                        block,
+                                        block_hash,
+                                        &batch_participants,
+                                        &mut staged,
+                                        fast_sync,
+                                        defer_runtime_cache,
+                                        parallel_enabled,
+                                        &mut deferred_runtime_blocks,
+                                    )?;
+                                    last_empty_fast_block = Some((block_idx, block_hash));
+                                    state_advanced = true;
+                                    continue;
+                                } else if raw_ledger_for_empty_batch && state_advanced {
+                                    return Err(
                                     "empty-block fast batch unexpectedly fell back after staging commit-only ledger entries"
                                         .to_string(),
                                 );
+                                }
+                            } else {
+                                let block_snapshot = batch.open_logical_snapshot();
+                                if state
+                                    .apply_block_writes_with_receipts(
+                                        &block_snapshot,
+                                        &block,
+                                        &block_hash,
+                                        false,
+                                        raw_ledger_for_empty_batch,
+                                        raw_ledger_for_empty_batch,
+                                    )?
+                                    .is_some()
+                                {
+                                    let block_idx = block.index();
+                                    self.commit_fast_batch_logical_block(
+                                        &context,
+                                        batch.as_ref(),
+                                        &block_snapshot,
+                                        block,
+                                        block_hash,
+                                        &batch_participants,
+                                        &mut staged,
+                                        fast_sync,
+                                        defer_runtime_cache,
+                                        parallel_enabled,
+                                        &mut deferred_runtime_blocks,
+                                    )?;
+                                    last_empty_fast_block = Some((block_idx, block_hash));
+                                    state_advanced = true;
+                                    continue;
+                                } else if raw_ledger_for_empty_batch && state_advanced {
+                                    return Err(
+                                    "empty-block fast batch unexpectedly fell back after staging commit-only ledger entries"
+                                        .to_string(),
+                                );
+                                }
                             }
                         }
-                    }
-                } else if allow_simple_tx_fast_path
-                    && !block.transactions.is_empty()
-                    && block.index() > 0
-                    && block.header.witnesses.len() == 1
-                    && let Some(batch) = store.block_batch()
-                {
-                    if let Some(mut st) = fast_state.take() {
-                        st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
-                    }
-                    if simple_fast_state.is_none() {
-                        simple_fast_state = SimpleTxFastState::try_init(
-                            &batch.cumulative_snapshot(),
-                            &context.settings(),
-                            &self.native_services,
-                            &self.native_method_cache,
-                            block.index(),
-                        )?;
-                    }
-                    if let Some(state) = simple_fast_state.as_mut() {
-                        let block_hash = block.hash();
-                        let tx_count = block.transactions.len();
-                        let parallel_started = parallel_enabled.then(std::time::Instant::now);
-                        if batch_participants.is_empty() {
-                            let cumulative = batch.cumulative_snapshot();
-                            if state.apply_block_deferred(
-                                &cumulative,
+                    } else if allow_simple_tx_fast_path
+                        && !block.transactions.is_empty()
+                        && block.index() > 0
+                        && block.header.witnesses.len() == 1
+                        && let Some(batch) = store.block_batch()
+                    {
+                        last_empty_fast_block = None;
+                        if let Some(mut st) = fast_state.take() {
+                            st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                        }
+                        if let Some(session) = state_root_session.take() {
+                            session
+                                .finish_for_handoff()
+                                .map_err(|error| error.to_string())?;
+                            state_advanced = true;
+                        }
+                        if simple_fast_state.is_none() {
+                            simple_fast_state = SimpleTxFastState::try_init(
+                                &batch.cumulative_snapshot(),
+                                &context.settings(),
                                 &self.native_services,
-                                &block,
-                                &block_hash,
-                                self.execution_stats.as_ref(),
-                            )? {
-                                batch.record_direct_committed_block();
-                                if let Some(started) = parallel_started {
-                                    self.record_fast_parallel_stats(
-                                        tx_count,
-                                        state.last_block_parallel_conflicts(),
-                                        started.elapsed(),
-                                    );
-                                }
-                                deferred_runtime_blocks
-                                    .push((block_hash, block.into_payload_block()));
-                                last_simple_fast_block = Some((
-                                    deferred_runtime_blocks.last().expect("pushed").1.index(),
-                                    block_hash,
-                                ));
-                                continue;
-                            }
-                        } else {
-                            let block_snapshot = batch.open_logical_snapshot();
-                            if state
-                                .apply_block_writes_with_receipts(
-                                    &block_snapshot,
+                                &self.native_method_cache,
+                                block.index(),
+                            )?;
+                        }
+                        if let Some(state) = simple_fast_state.as_mut() {
+                            let block_hash = block.hash();
+                            let tx_count = block.transactions.len();
+                            let parallel_started = parallel_enabled.then(std::time::Instant::now);
+                            if batch_participants.is_empty() {
+                                let cumulative = batch.cumulative_snapshot();
+                                if state.apply_block_deferred(
+                                    &cumulative,
                                     &self.native_services,
                                     &block,
                                     &block_hash,
-                                    false,
-                                    false,
                                     self.execution_stats.as_ref(),
-                                )?
-                                .is_some()
-                            {
-                                let block_idx = block.index();
-                                let conflicts = state.last_block_parallel_conflicts();
-                                self.commit_fast_batch_logical_block(
-                                    &context,
-                                    batch.as_ref(),
-                                    &block_snapshot,
-                                    block,
-                                    block_hash,
-                                    &batch_participants,
-                                    &mut staged,
-                                    fast_sync,
-                                    defer_runtime_cache,
-                                    false,
-                                    &mut deferred_runtime_blocks,
-                                )?;
-                                if let Some(started) = parallel_started {
-                                    self.record_fast_parallel_stats(
-                                        tx_count,
-                                        conflicts,
-                                        started.elapsed(),
-                                    );
+                                )? {
+                                    batch.record_direct_committed_block();
+                                    if let Some(started) = parallel_started {
+                                        self.record_fast_parallel_stats(
+                                            tx_count,
+                                            state.last_block_parallel_conflicts(),
+                                            started.elapsed(),
+                                        );
+                                    }
+                                    deferred_runtime_blocks
+                                        .push((block_hash, block.into_payload_block()));
+                                    last_simple_fast_block = Some((
+                                        deferred_runtime_blocks.last().expect("pushed").1.index(),
+                                        block_hash,
+                                    ));
+                                    continue;
                                 }
-                                last_simple_fast_block = Some((block_idx, block_hash));
-                                state_advanced = true;
-                                continue;
+                            } else {
+                                let block_snapshot = batch.open_logical_snapshot();
+                                if state
+                                    .apply_block_writes_with_receipts(
+                                        &block_snapshot,
+                                        &self.native_services,
+                                        &block,
+                                        &block_hash,
+                                        false,
+                                        false,
+                                        self.execution_stats.as_ref(),
+                                    )?
+                                    .is_some()
+                                {
+                                    let block_idx = block.index();
+                                    let conflicts = state.last_block_parallel_conflicts();
+                                    self.commit_fast_batch_logical_block(
+                                        &context,
+                                        batch.as_ref(),
+                                        &block_snapshot,
+                                        block,
+                                        block_hash,
+                                        &batch_participants,
+                                        &mut staged,
+                                        fast_sync,
+                                        defer_runtime_cache,
+                                        false,
+                                        &mut deferred_runtime_blocks,
+                                    )?;
+                                    if let Some(started) = parallel_started {
+                                        self.record_fast_parallel_stats(
+                                            tx_count,
+                                            conflicts,
+                                            started.elapsed(),
+                                        );
+                                    }
+                                    last_simple_fast_block = Some((block_idx, block_hash));
+                                    state_advanced = true;
+                                    continue;
+                                }
                             }
                         }
                     }
-                }
 
-                last_simple_fast_block = None;
+                    last_empty_fast_block = None;
+                    last_simple_fast_block = None;
+                    if let Some(mut state) = fast_state.take()
+                        && let Some(batch) = store.block_batch()
+                    {
+                        state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    }
+                    if let Some(session) = state_root_session.take() {
+                        session
+                            .finish_for_handoff()
+                            .map_err(|error| error.to_string())?;
+                        state_advanced = true;
+                    }
+                    if let Some(mut state) = simple_fast_state.take()
+                        && let Some(batch) = store.block_batch()
+                    {
+                        state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    }
+                    if !deferred_runtime_blocks.is_empty() {
+                        state_advanced = true;
+                        context.record_blocks_batch(std::mem::take(&mut deferred_runtime_blocks));
+                    }
+                    batch_recorder.reset_for_next_block();
+                    self.persist_block_with_store_and_resources(
+                        block,
+                        true,
+                        execution_mode,
+                        &store,
+                        false,
+                        Some(&batch_recorder),
+                        Some(&batch_participants),
+                        Some(&native_engine_pool),
+                    )?;
+                    state_advanced = true;
+                }
+                let mut retained_empty_state = None;
                 if let Some(mut state) = fast_state.take()
                     && let Some(batch) = store.block_batch()
                 {
-                    state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    if state_root_session.is_some() || batch_participants.is_empty() {
+                        state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
+                    } else if raw_ledger_for_empty_batch {
+                        state.flush_deferred_current_block(&batch.cumulative_snapshot())?;
+                    } else {
+                        state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
+                    }
+                    if state.is_clean_for_reuse()
+                        && let Some((last_height, last_hash)) = last_empty_fast_block
+                    {
+                        retained_empty_state = Some(SingleEmptyFastCache::from_state(
+                            state,
+                            last_height,
+                            last_hash,
+                            0,
+                        ));
+                    }
                 }
+                let mut retained_simple_state = None;
                 if let Some(mut state) = simple_fast_state.take()
                     && let Some(batch) = store.block_batch()
                 {
-                    state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    state.flush_deferred_writes(
+                        &batch.cumulative_snapshot(),
+                        !participants_require_ledger,
+                    )?;
+                    if let Some((last_height, last_hash)) = last_simple_fast_block {
+                        retained_simple_state = Some(SingleSimpleTxFastCache::from_state(
+                            state,
+                            last_height,
+                            last_hash,
+                            0,
+                        ));
+                    }
                 }
-                if !deferred_runtime_blocks.is_empty() {
-                    state_advanced = true;
-                    context.record_blocks_batch(std::mem::take(&mut deferred_runtime_blocks));
-                }
-                batch_recorder.reset_for_next_block();
-                self.persist_block_with_store_and_resources(
-                    block,
-                    true,
-                    execution_mode,
-                    &store,
-                    false,
-                    Some(&batch_recorder),
-                    Some(&batch_participants),
-                    Some(&native_engine_pool),
-                )?;
-                state_advanced = true;
-            }
-            if let Some(mut state) = fast_state.take()
-                && let Some(batch) = store.block_batch()
-            {
-                if raw_ledger_for_empty_batch {
-                    state.flush_deferred_current_block(&batch.cumulative_snapshot())?;
-                } else {
-                    state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
-                }
-            }
-            let mut retained_simple_state = None;
-            if let Some(mut state) = simple_fast_state.take()
-                && let Some(batch) = store.block_batch()
-            {
-                state.flush_deferred_writes(
-                    &batch.cumulative_snapshot(),
-                    !participants_require_ledger,
-                )?;
-                if let Some((last_height, last_hash)) = last_simple_fast_block {
-                    retained_simple_state = Some(SingleSimpleTxFastCache::from_state(
-                        state,
-                        last_height,
-                        last_hash,
-                    ));
-                }
-            }
+                let staged_state_root = state_root_session
+                    .take()
+                    .map(|session| {
+                        session
+                            .stage_and_detach()
+                            .map_err(|error| error.to_string())
+                    })
+                    .transpose()?;
+                (
+                    staged_state_root,
+                    retained_empty_state,
+                    retained_simple_state,
+                )
+            };
             store.finish_block_batch()?;
-            if let Some(retained) = retained_simple_state {
+            if let Some(staged_root) = staged_state_root {
+                staged_root.commit();
+            }
+            if let Some(mut retained) = retained_empty_state {
+                retained.set_store_generation(self.store().state_generation());
+                *self.empty_fast_cache.lock() = Some(retained);
+            }
+            if let Some(mut retained) = retained_simple_state {
+                retained.set_store_generation(self.store().state_generation());
                 *self.simple_tx_fast_cache.lock() = Some(retained);
             }
             if !deferred_runtime_blocks.is_empty() {
@@ -749,15 +904,57 @@ impl NeoSystem {
             return Ok(Err(block));
         }
 
-        let committing = context.committing_handlers.read().clone();
-        let committed = context.committed_handlers.read().clone();
+        let (committing, committed) = {
+            let c_in = context.committing_handlers.read();
+            let c_out = context.committed_handlers.read();
+            if c_in.is_empty() && c_out.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                (c_in.clone(), c_out.clone())
+            }
+        };
         let fast_sync = context.is_fast_sync_mode();
         if committing.iter().any(|handler| {
             (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
         }) {
             return Ok(Err(block));
         }
-        let cached = self.empty_fast_cache.lock().take();
+        let mut cached = self.empty_fast_cache.lock().take();
+        if committing.is_empty()
+            && committed.is_empty()
+            && let Some(fast_cache) = cached.as_mut()
+        {
+            let block_hash = block.hash();
+            if let Some(receipts) = fast_cache.try_apply_direct_to_store(
+                self.store().as_ref(),
+                &block,
+                &block_hash,
+                capture_receipts,
+            )? {
+                let block_height = block.index();
+                let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
+                let block_hash_str = emit_event.then(|| block_hash.to_string());
+                if update_runtime_cache {
+                    context
+                        .record_block(block.into_payload_block())
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    context.ledger_handle().record_tip(block_height);
+                }
+                if let Some(block_hash) = block_hash_str {
+                    context.broadcast_plugin_event(PluginEvent::BlockReceived {
+                        block_hash,
+                        block_height,
+                    });
+                }
+                if self.is_parallel_execution_enabled() {
+                    self.execution_stats.record_serial_fallback();
+                }
+                self.simple_tx_fast_cache.lock().take();
+                *self.empty_fast_cache.lock() = cached;
+                return Ok(Ok(receipts));
+            }
+        }
         let config = DataCacheConfig {
             track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
             enable_read_cache: false,
@@ -765,16 +962,17 @@ impl NeoSystem {
             ..Default::default()
         };
         let snapshot = self.store().snapshot();
+        let store_generation = snapshot.store().state_generation();
         let transaction = StoreTransaction::from_snapshot_with_config(snapshot, config);
         let raw_ledger_writes = !committing.iter().any(|handler| {
             (!fast_sync || handler.run_during_fast_sync())
                 && handler.requires_ledger_writes_visible_in_snapshot()
         });
 
-        let (fast_cache, receipts) = {
+        let (mut fast_cache, receipts) = {
             let snapshot = transaction.cache().data_cache();
             let mut fast_cache = match cached {
-                Some(cache) if cache.matches(&block) => cache,
+                Some(cache) if cache.matches(&block, store_generation) => cache,
                 _ => match SingleEmptyFastCache::try_init_for_block(
                     snapshot,
                     context.settings(),
@@ -811,6 +1009,7 @@ impl NeoSystem {
             self.execution_stats.record_serial_fallback();
         }
         self.simple_tx_fast_cache.lock().take();
+        fast_cache.set_store_generation(self.store().state_generation());
         *self.empty_fast_cache.lock() = Some(fast_cache);
         Ok(Ok(receipts))
     }
@@ -855,8 +1054,15 @@ impl NeoSystem {
             return Ok(Err(block));
         }
 
-        let committing = context.committing_handlers.read().clone();
-        let committed = context.committed_handlers.read().clone();
+        let (committing, committed) = {
+            let c_in = context.committing_handlers.read();
+            let c_out = context.committed_handlers.read();
+            if c_in.is_empty() && c_out.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                (c_in.clone(), c_out.clone())
+            }
+        };
         let fast_sync = context.is_fast_sync_mode();
         if committing.iter().any(|handler| {
             (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
@@ -871,16 +1077,17 @@ impl NeoSystem {
             ..Default::default()
         };
         let snapshot = self.store().snapshot();
+        let store_generation = snapshot.store().state_generation();
         let transaction = StoreTransaction::from_snapshot_with_config(snapshot, config);
         let raw_ledger_writes = !committing.iter().any(|handler| {
             (!fast_sync || handler.run_during_fast_sync())
                 && handler.requires_ledger_writes_visible_in_snapshot()
         });
 
-        let (fast_cache, receipts) = {
+        let (mut fast_cache, receipts) = {
             let snapshot = transaction.cache().data_cache();
             let mut fast_cache = match cached {
-                Some(cache) if cache.matches(&block) => cache,
+                Some(cache) if cache.matches(&block, store_generation) => cache,
                 _ => match SingleSimpleTxFastCache::try_init_for_block(
                     snapshot,
                     &context.settings(),
@@ -922,6 +1129,7 @@ impl NeoSystem {
             self.record_fast_parallel_stats(tx_count, conflicts, started.elapsed());
         }
         self.empty_fast_cache.lock().take();
+        fast_cache.set_store_generation(self.store().state_generation());
         *self.simple_tx_fast_cache.lock() = Some(fast_cache);
         Ok(Ok(receipts))
     }
@@ -1046,6 +1254,45 @@ impl NeoSystem {
             Vec::new()
         };
         Ok(executed)
+    }
+
+    /// Returns `Some(handlers)` when `StateServiceCommitHandlers` is the sole
+    /// registered committing + committed participant and no event/profile sinks
+    /// require per-block callbacks, enabling a batch-scoped `StateRootBatchSession`.
+    fn sole_state_service_handlers(
+        &self,
+        context: &NeoSystemContext,
+    ) -> Option<Arc<crate::state_service::StateServiceCommitHandlers>> {
+        let handlers = self.state_commit_handlers()?;
+        if !handlers.is_state_root_enabled()
+            || handlers.profile_sink_registered()
+            || handlers.has_event_sink()
+        {
+            return None;
+        }
+        if context
+            .event_stream()
+            .subscriber_count::<neo_state_service::PostPersistCommit>()
+            > 0
+            || context
+                .event_stream()
+                .subscriber_count::<neo_state_service::ValidatedRootPersisted>()
+                > 0
+        {
+            return None;
+        }
+        let committing = context.committing_handlers.read();
+        let committed = context.committed_handlers.read();
+        if committing.len() != 1 || committed.len() != 1 {
+            return None;
+        }
+        let expected_ptr = Arc::as_ptr(&handlers).cast::<()>();
+        if Arc::as_ptr(&committing[0]).cast::<()>() != expected_ptr
+            || Arc::as_ptr(&committed[0]).cast::<()>() != expected_ptr
+        {
+            return None;
+        }
+        Some(handlers)
     }
 
     fn commit_participants(

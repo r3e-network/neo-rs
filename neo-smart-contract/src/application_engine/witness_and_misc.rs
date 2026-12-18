@@ -230,20 +230,10 @@ impl ApplicationEngine {
                 Ok(self.get_calling_script_hash() == Some(*hash))
             }
             WitnessCondition::CalledByEntry => {
-                let calling_context = {
-                    let state_arc = self
-                        .current_execution_state()
-                        .map_err(|e| Error::invalid_operation(e.to_string()))?;
-                    let state = state_arc.lock();
-                    state.calling_context.clone()
-                };
-                let Some(calling_ctx) = calling_context else {
-                    return Ok(true);
-                };
-                let calling_state_arc = calling_ctx
-                    .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-                let calling_state = calling_state_arc.lock();
-                Ok(calling_state.calling_context.is_none())
+                if self.vm_engine.engine().current_context().is_none() {
+                    return Err(Error::invalid_operation("No current execution context"));
+                }
+                Ok(self.current_called_by_entry)
             }
             WitnessCondition::Group { group } => {
                 if !self.has_call_flags(CallFlags::READ_STATES) {
@@ -339,7 +329,7 @@ impl ApplicationEngine {
         let Some(contract_id) = self.get_contract_id_by_hash(contract_hash) else {
             return Vec::new();
         };
-        let search_key = StorageKey::new(contract_id, prefix.to_vec());
+        let search_key = StorageKey::from_slice(contract_id, prefix);
         self.snapshot_cache
             .find(Some(&search_key), SeekDirection::Forward)
             .collect()
@@ -664,7 +654,13 @@ impl ApplicationEngine {
         if let Some(current_context) = self.vm_engine.engine().current_context() {
             let state_arc = current_context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-            let (stored_script_hash, call_flags, calling_script_hash, context_snapshot) = {
+            let (
+                stored_script_hash,
+                call_flags,
+                calling_script_hash,
+                called_by_entry,
+                context_snapshot,
+            ) = {
                 let state = state_arc.lock();
                 let stored_script_hash = state.script_hash;
                 let calling_script_hash = state
@@ -685,6 +681,7 @@ impl ApplicationEngine {
                     stored_script_hash,
                     state.call_flags,
                     calling_script_hash,
+                    state.called_by_entry,
                     state.snapshot_cache.clone(),
                 )
             };
@@ -699,6 +696,7 @@ impl ApplicationEngine {
             }
             self.call_flags = call_flags;
             self.calling_script_hash = calling_script_hash;
+            self.current_called_by_entry = called_by_entry;
             self.snapshot_cache =
                 context_snapshot.unwrap_or_else(|| Arc::clone(&self.original_snapshot_cache));
         } else {
@@ -706,6 +704,7 @@ impl ApplicationEngine {
             // Preserve an explicitly set calling_script_hash override when no
             // execution context is loaded (e.g. direct call_native_contract).
             self.calling_script_hash = self.native_calling_override;
+            self.current_called_by_entry = true;
             self.entry_script_hash = None;
             self.call_flags = CallFlags::ALL;
             self.snapshot_cache = Arc::clone(&self.original_snapshot_cache);

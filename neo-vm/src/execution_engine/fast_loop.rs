@@ -101,6 +101,7 @@ mod op {
     pub(super) const WITHIN: u8 = OpCode::WITHIN.byte();
     pub(super) const INVERT: u8 = OpCode::INVERT.byte();
     pub(super) const ISNULL: u8 = OpCode::ISNULL.byte();
+    pub(super) const PACK: u8 = OpCode::PACK.byte();
 }
 
 #[inline(always)]
@@ -1612,6 +1613,28 @@ impl ExecutionEngine {
                         ref_count -= 2;
                         ip += step;
                     }
+                    op::PACK => {
+                        let Some(count_i64) = items.last().and_then(fast_i64) else {
+                            break;
+                        };
+                        if count_i64 < 0 || count_i64 > max_stack as i64 {
+                            break;
+                        }
+                        let count = count_i64 as usize;
+                        if items.len() <= count || ref_count > max_stack {
+                            break;
+                        }
+                        items.pop();
+                        let split = items.len() - count;
+                        let mut packed = Vec::with_capacity(count);
+                        for item in items.drain(split..).rev() {
+                            packed.push(item);
+                        }
+                        let arr = crate::stack_item::Array::new(packed);
+                        arr.increment_stack_references(1);
+                        items.push(StackItem::Array(arr));
+                        ip += step;
+                    }
                     _ => break,
                 }
 
@@ -1915,5 +1938,26 @@ mod tests {
             limits.max_instructions = max_insns;
             assert_burst_matches_step_by_step(bytes.clone(), 1, limits);
         }
+    }
+
+    #[test]
+    fn fast_loop_pack_matches_canonical_steps() {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::PUSHNULL);
+        sb.emit_push_int(1_000_000);
+        sb.emit_push(&[0x11; 20]);
+        sb.emit_push(&[0x22; 20]);
+        sb.emit_opcode(OpCode::PUSH4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_opcode(OpCode::PUSH0);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_opcode(OpCode::PUSH2);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_opcode(OpCode::RET);
+        let bytes = sb.to_array();
+        assert_burst_matches_step_by_step(bytes.clone(), 1, ExecutionEngineLimits::default());
+        let mut tight = ExecutionEngineLimits::default();
+        tight.max_stack_size = 5;
+        assert_burst_matches_step_by_step(bytes, 1, tight);
     }
 }

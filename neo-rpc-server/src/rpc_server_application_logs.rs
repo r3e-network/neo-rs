@@ -25,12 +25,11 @@ impl RpcServerApplicationLogs {
         let hash = expect_hex_hash_param(params, 0, "getapplicationlog")?;
         let trigger_filter = match params.get(1) {
             None | Some(Value::Null) => None,
-            Some(Value::String(v)) if v.trim().is_empty() => None,
+            Some(Value::String(v)) if v.is_empty() => None,
             Some(Value::String(v)) => {
-                let trimmed = v.trim();
-                TriggerType::from_str(trimmed)
-                    .map_err(|_| invalid_params("Invalid trigger type"))?;
-                Some(trimmed.to_string())
+                TriggerType::from_str(v)
+                    .map_err(|_| invalid_params(format!("Invalid trigger type: {v}")))?;
+                Some(v.clone())
             }
             _ => {
                 return Err(invalid_params(
@@ -86,6 +85,16 @@ mod tests {
         ];
         let err = (handler.callback())(&server, &params).expect_err("invalid triggerType");
         assert_eq!(err.code(), -32602);
+
+        // C# `LogReader.cs:121-125`: whitespace-only or padded strings are rejected.
+        for bad in [" ", " Application "] {
+            let params = [
+                Value::String(UInt256::zero().to_string()),
+                Value::String(bad.to_string()),
+            ];
+            let err = (handler.callback())(&server, &params).expect_err("padded triggerType");
+            assert_eq!(err.code(), -32602);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

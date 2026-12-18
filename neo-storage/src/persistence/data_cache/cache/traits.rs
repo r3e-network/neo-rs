@@ -28,7 +28,7 @@ impl ReadOnlyStore for PersistenceDataCache {
         let mut deleted_keys = std::collections::HashSet::new();
         let mut overlay_live = Vec::new();
         {
-            let state = self.state.read();
+            let state = self.shared.inner.read();
             for (key, trackable) in &state.dictionary {
                 if !key_matches_prefix(key, prefix_bytes.as_deref()) || !inside_cursor(key) {
                     continue;

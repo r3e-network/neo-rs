@@ -1,10 +1,11 @@
 use crate::persistence::data_cache::prefetch::PrefetchConfig;
-use crate::persistence::read_cache::ReadCacheConfig;
+use crate::persistence::read_cache::{ReadCacheConfig, raw_storage_key_namespace_bit};
 use crate::types::{StorageItem, StorageKey};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashTable};
 use parking_lot::RwLock;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use thiserror::Error;
 
 /// Represents an entry in the cache.
@@ -137,6 +138,9 @@ pub struct RawWriteArena {
     bytes: Vec<u8>,
     /// `(key_start, val_start, val_end)` byte offsets into `bytes`.
     spans: Vec<(usize, usize, usize)>,
+    /// Coarse 64-bit bitmask of storage namespaces staged in this arena
+    /// (matching [`raw_storage_key_namespace_bit`]) for O(1) read-cache invalidation filtering.
+    namespace_mask: u64,
 }
 
 impl RawWriteArena {
@@ -147,6 +151,7 @@ impl RawWriteArena {
         Self {
             bytes: Vec::new(),
             spans: Vec::new(),
+            namespace_mask: 0,
         }
     }
 
@@ -155,6 +160,20 @@ impl RawWriteArena {
     #[must_use]
     pub fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Total key + value payload bytes staged in this arena.
+    #[inline]
+    #[must_use]
+    pub fn total_payload_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Coarse 64-bit namespace bitmask across all staged keys.
+    #[inline]
+    #[must_use]
+    pub const fn namespace_mask(&self) -> u64 {
+        self.namespace_mask
     }
 
     /// Returns `true` when no pairs are staged.
@@ -169,6 +188,7 @@ impl RawWriteArena {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.spans.clear();
+        self.namespace_mask = 0;
     }
 
     /// Reserves space for additional entries and approximate total bytes.
@@ -178,15 +198,23 @@ impl RawWriteArena {
         self.bytes.reserve(additional_bytes);
     }
 
-    /// Appends one `(key, value)` pair by copying directly into the contiguous arena.
+    /// Appends one `(key, value)` pair with a precomputed namespace bit.
     #[inline]
-    pub fn push(&mut self, key: &[u8], value: &[u8]) {
+    pub(crate) fn push_with_namespace_bit(&mut self, key: &[u8], value: &[u8], ns_bit: u64) {
         let key_start = self.bytes.len();
         self.bytes.extend_from_slice(key);
         let val_start = self.bytes.len();
         self.bytes.extend_from_slice(value);
         let val_end = self.bytes.len();
         self.spans.push((key_start, val_start, val_end));
+        self.namespace_mask |= ns_bit;
+    }
+
+    /// Appends one `(key, value)` pair by copying directly into the contiguous arena.
+    #[inline]
+    pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        let ns_bit = raw_storage_key_namespace_bit(key);
+        self.push_with_namespace_bit(key, value, ns_bit);
     }
 
     /// Appends every entry from `other` with a single contiguous byte copy.
@@ -200,6 +228,21 @@ impl RawWriteArena {
         for &(k, v, e) in &other.spans {
             self.spans.push((base + k, base + v, base + e));
         }
+        self.namespace_mask |= other.namespace_mask;
+    }
+
+    /// Returns the borrowed key slice at index `idx`.
+    #[inline]
+    pub(crate) fn get_key(&self, idx: usize) -> &[u8] {
+        let (k, v, _) = self.spans[idx];
+        &self.bytes[k..v]
+    }
+
+    /// Returns the borrowed value slice at index `idx`.
+    #[inline]
+    pub(crate) fn get_value(&self, idx: usize) -> &[u8] {
+        let (_, v, e) = self.spans[idx];
+        &self.bytes[v..e]
     }
 
     /// Iterates borrowed `(key, value)` slices in insertion order.
@@ -223,6 +266,186 @@ impl RawWriteArena {
     }
 }
 
+const RAW_INDEX_OWNED_BIT: u32 = 1 << 31;
+const RAW_INDEX_MASK: u32 = !RAW_INDEX_OWNED_BIT;
+/// Below this combined entry count, linear reverse scan beats hash-table setup.
+const RAW_INDEX_LINEAR_THRESHOLD: usize = 16;
+
+/// Lazy incremental O(1) lookup index over `bulk_raw_writes` + `owned_raw_writes`.
+///
+/// Stores only 4-byte tagged indices into the append-only raw buffers (zero key
+/// duplication) and pays zero cost on write-only paths that never probe staged
+/// bulk raw entries before commit.
+#[derive(Debug, Default)]
+pub(crate) struct RawWriteIndex {
+    indexed_bulk_len: usize,
+    indexed_owned_len: usize,
+    table: HashTable<u32>,
+}
+
+impl RawWriteIndex {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.indexed_bulk_len = 0;
+        self.indexed_owned_len = 0;
+        if !self.table.is_empty() {
+            self.table.clear();
+        }
+    }
+
+    #[inline]
+    fn entry_key<'a>(
+        bulk: &'a RawWriteArena,
+        owned: &'a [(Vec<u8>, Vec<u8>)],
+        tag: u32,
+    ) -> &'a [u8] {
+        if (tag & RAW_INDEX_OWNED_BIT) != 0 {
+            owned[(tag & RAW_INDEX_MASK) as usize].0.as_slice()
+        } else {
+            bulk.get_key((tag & RAW_INDEX_MASK) as usize)
+        }
+    }
+
+    #[inline]
+    fn entry_value<'a>(
+        bulk: &'a RawWriteArena,
+        owned: &'a [(Vec<u8>, Vec<u8>)],
+        tag: u32,
+    ) -> &'a [u8] {
+        if (tag & RAW_INDEX_OWNED_BIT) != 0 {
+            owned[(tag & RAW_INDEX_MASK) as usize].1.as_slice()
+        } else {
+            bulk.get_value((tag & RAW_INDEX_MASK) as usize)
+        }
+    }
+
+    #[inline]
+    fn hash_raw_key(raw_key: &[u8], seed: u64) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(raw_key, seed)
+    }
+
+    #[inline]
+    fn is_up_to_date(&self, bulk_len: usize, owned_len: usize) -> bool {
+        self.indexed_bulk_len == bulk_len && self.indexed_owned_len == owned_len
+    }
+
+    fn sync(&mut self, bulk: &RawWriteArena, owned: &[(Vec<u8>, Vec<u8>)]) {
+        let bulk_len = bulk.len();
+        let owned_len = owned.len();
+        if self.indexed_bulk_len > bulk_len || self.indexed_owned_len > owned_len {
+            self.clear();
+        }
+        let seed = process_storage_hash_seed();
+        let new_entries = (bulk_len - self.indexed_bulk_len) + (owned_len - self.indexed_owned_len);
+        if new_entries == 0 {
+            return;
+        }
+        self.table.reserve(new_entries, |&tag| {
+            Self::hash_raw_key(Self::entry_key(bulk, owned, tag), seed)
+        });
+
+        for i in self.indexed_bulk_len..bulk_len {
+            let key = bulk.get_key(i);
+            let hash = Self::hash_raw_key(key, seed);
+            let new_tag = i as u32;
+            if let Some(slot) = self
+                .table
+                .find_mut(hash, |&tag| Self::entry_key(bulk, owned, tag) == key)
+            {
+                // `owned_raw_writes` commits after `bulk_raw_writes`, so never let a bulk
+                // write shadow a staged owned write for the same key.
+                if (*slot & RAW_INDEX_OWNED_BIT) == 0 {
+                    *slot = new_tag;
+                }
+            } else {
+                self.table.insert_unique(hash, new_tag, |&tag| {
+                    Self::hash_raw_key(Self::entry_key(bulk, owned, tag), seed)
+                });
+            }
+        }
+        self.indexed_bulk_len = bulk_len;
+
+        for (offset, (key, _)) in owned[self.indexed_owned_len..].iter().enumerate() {
+            let i = self.indexed_owned_len + offset;
+            let key_slice = key.as_slice();
+            let hash = Self::hash_raw_key(key_slice, seed);
+            let new_tag = RAW_INDEX_OWNED_BIT | (i as u32);
+            if let Some(slot) = self
+                .table
+                .find_mut(hash, |&tag| Self::entry_key(bulk, owned, tag) == key_slice)
+            {
+                *slot = new_tag;
+            } else {
+                self.table.insert_unique(hash, new_tag, |&tag| {
+                    Self::hash_raw_key(Self::entry_key(bulk, owned, tag), seed)
+                });
+            }
+        }
+        self.indexed_owned_len = owned_len;
+    }
+
+    #[inline]
+    fn get<'a>(
+        &self,
+        bulk: &'a RawWriteArena,
+        owned: &'a [(Vec<u8>, Vec<u8>)],
+        raw_key: &[u8],
+        seed: u64,
+    ) -> Option<&'a [u8]> {
+        let hash = Self::hash_raw_key(raw_key, seed);
+        let &tag = self
+            .table
+            .find(hash, |&tag| Self::entry_key(bulk, owned, tag) == raw_key)?;
+        Some(Self::entry_value(bulk, owned, tag))
+    }
+}
+
+/// Consolidated shared cache state stored behind a single `Arc` so overlay
+/// creation, cloning, and teardown pay 1 atomic/heap allocation instead of 5.
+pub(crate) struct SharedCacheState {
+    /// Lock-free gate tracking whether `inner.dictionary` may contain any entries.
+    pub(crate) dictionary_non_empty: AtomicBool,
+    /// Lock-free bitmask tracking which `STATE_ROOT_STORAGE_ID` prefix bytes are staged
+    /// in `bulk_raw_writes` / `owned_raw_writes`.
+    pub(crate) bulk_raw_prefix_mask: AtomicU64,
+    /// Lock-free bitmask tracking prefix bits staged in `singleton_raw_writes`.
+    pub(crate) singleton_raw_prefix_mask: AtomicU64,
+    /// Lock-free bitmask of negative native contract IDs (-1..-32) with pending writes.
+    pub(crate) pending_native_writes_mask: AtomicU32,
+    /// Protected dictionary, live cells, and staged raw buffers.
+    pub(crate) inner: RwLock<InnerState>,
+}
+
+impl SharedCacheState {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            dictionary_non_empty: AtomicBool::new(false),
+            bulk_raw_prefix_mask: AtomicU64::new(0),
+            singleton_raw_prefix_mask: AtomicU64::new(0),
+            pending_native_writes_mask: AtomicU32::new(0),
+            inner: RwLock::new(InnerState::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_parts(
+        inner: InnerState,
+        dictionary_non_empty: bool,
+        bulk_raw_prefix_mask: u64,
+        singleton_raw_prefix_mask: u64,
+        pending_native_writes_mask: u32,
+    ) -> Self {
+        Self {
+            dictionary_non_empty: AtomicBool::new(dictionary_non_empty),
+            bulk_raw_prefix_mask: AtomicU64::new(bulk_raw_prefix_mask),
+            singleton_raw_prefix_mask: AtomicU64::new(singleton_raw_prefix_mask),
+            pending_native_writes_mask: AtomicU32::new(pending_native_writes_mask),
+            inner: RwLock::new(inner),
+        }
+    }
+}
+
 /// Internal state protected by RwLock for thread-safe Copy-on-Write
 pub(crate) struct InnerState {
     pub(crate) dictionary: HashMap<StorageKey, Trackable, FastStorageHashBuilder>,
@@ -237,6 +460,8 @@ pub(crate) struct InnerState {
     /// `PREFIX_LOCAL_ROOT_INDEX`) kept separate from `bulk_raw_writes` so dedup and
     /// child-to-parent merges remain O(1) even across multi-thousand-entry batches.
     pub(crate) singleton_raw_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Lazy O(1) lookup index over `bulk_raw_writes` + `owned_raw_writes`.
+    pub(crate) raw_write_index: RwLock<RawWriteIndex>,
     /// Bitmask of `STATE_ROOT_STORAGE_ID` (`i32::MIN`) prefix bytes present in `dictionary`.
     pub(crate) state_root_dict_prefix_mask: u64,
 }
@@ -249,7 +474,119 @@ impl InnerState {
             bulk_raw_writes: RawWriteArena::new(),
             owned_raw_writes: Vec::new(),
             singleton_raw_writes: Vec::new(),
+            raw_write_index: RwLock::new(RawWriteIndex::default()),
             state_root_dict_prefix_mask: 0,
+        }
+    }
+
+    #[inline]
+    fn can_use_raw_write_index(&self) -> bool {
+        let bulk_len = self.bulk_raw_writes.len();
+        let owned_len = self.owned_raw_writes.len();
+        bulk_len.saturating_add(owned_len) > RAW_INDEX_LINEAR_THRESHOLD
+            && bulk_len < (RAW_INDEX_OWNED_BIT as usize)
+            && owned_len < (RAW_INDEX_OWNED_BIT as usize)
+    }
+
+    #[inline]
+    fn lookup_bulk_or_owned_linear(&self, raw_key: &[u8]) -> Option<&[u8]> {
+        if !self.owned_raw_writes.is_empty()
+            && let Some((_, value)) = self
+                .owned_raw_writes
+                .iter()
+                .rev()
+                .find(|(candidate, _)| candidate.as_slice() == raw_key)
+        {
+            return Some(value.as_slice());
+        }
+        self.bulk_raw_writes
+            .iter()
+            .rev()
+            .find(|(candidate, _)| *candidate == raw_key)
+            .map(|(_, value)| value)
+    }
+
+    /// Looks up a single uncommitted raw key in `owned_raw_writes` / `bulk_raw_writes`
+    /// in O(1) amortized time once more than `RAW_INDEX_LINEAR_THRESHOLD` writes are staged.
+    #[inline]
+    pub(crate) fn lookup_bulk_or_owned_raw(&self, raw_key: &[u8]) -> Option<&[u8]> {
+        if self.bulk_raw_writes.is_empty() && self.owned_raw_writes.is_empty() {
+            return None;
+        }
+        if !self.can_use_raw_write_index() {
+            return self.lookup_bulk_or_owned_linear(raw_key);
+        }
+        let bulk_len = self.bulk_raw_writes.len();
+        let owned_len = self.owned_raw_writes.len();
+        let seed = process_storage_hash_seed();
+        {
+            let index = self.raw_write_index.read();
+            if index.is_up_to_date(bulk_len, owned_len) {
+                return index.get(&self.bulk_raw_writes, &self.owned_raw_writes, raw_key, seed);
+            }
+        }
+        let mut index = self.raw_write_index.write();
+        if !index.is_up_to_date(bulk_len, owned_len) {
+            index.sync(&self.bulk_raw_writes, &self.owned_raw_writes);
+        }
+        index.get(&self.bulk_raw_writes, &self.owned_raw_writes, raw_key, seed)
+    }
+
+    /// Prepares a batch lookup handle over `owned_raw_writes` + `bulk_raw_writes`,
+    /// acquiring the lazy `RawWriteIndex` lock at most once for the whole batch.
+    #[inline]
+    pub(crate) fn bulk_or_owned_raw_lookup(&self) -> RawWriteLookup<'_> {
+        if !self.can_use_raw_write_index() {
+            return RawWriteLookup::Linear(self);
+        }
+        let bulk_len = self.bulk_raw_writes.len();
+        let owned_len = self.owned_raw_writes.len();
+        let seed = process_storage_hash_seed();
+        {
+            let guard = self.raw_write_index.read();
+            if guard.is_up_to_date(bulk_len, owned_len) {
+                return RawWriteLookup::Indexed {
+                    state: self,
+                    guard,
+                    seed,
+                };
+            }
+        }
+        {
+            let mut guard = self.raw_write_index.write();
+            if !guard.is_up_to_date(bulk_len, owned_len) {
+                guard.sync(&self.bulk_raw_writes, &self.owned_raw_writes);
+            }
+        }
+        let guard = self.raw_write_index.read();
+        RawWriteLookup::Indexed {
+            state: self,
+            guard,
+            seed,
+        }
+    }
+}
+
+pub(crate) enum RawWriteLookup<'a> {
+    Linear(&'a InnerState),
+    Indexed {
+        state: &'a InnerState,
+        guard: parking_lot::RwLockReadGuard<'a, RawWriteIndex>,
+        seed: u64,
+    },
+}
+
+impl<'a> RawWriteLookup<'a> {
+    #[inline]
+    pub(crate) fn get(&self, raw_key: &[u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Linear(state) => state.lookup_bulk_or_owned_linear(raw_key),
+            Self::Indexed { state, guard, seed } => guard.get(
+                &state.bulk_raw_writes,
+                &state.owned_raw_writes,
+                raw_key,
+                *seed,
+            ),
         }
     }
 }

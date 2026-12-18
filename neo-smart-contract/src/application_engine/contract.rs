@@ -90,7 +90,7 @@ pub(crate) fn register_contract_interops(
 }
 fn contract_call_handler(
     app: &mut ApplicationEngine,
-    _engine: &mut ExecutionEngine,
+    engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
     // C# parity (Neo.Extensions.ScriptBuilderExtensions.EmitDynamicCall):
     // stack before SYSCALL: [args_array, call_flags, method, contract_hash]
@@ -98,21 +98,66 @@ fn contract_call_handler(
     //   CallContract(UInt160 contractHash, string method, CallFlags callFlags, Array args)
     // so we must pop: hash -> method -> flags -> args.
     let result = (|| {
-        let hash_bytes = app.pop_bytes()?;
-        let method = app.pop_string()?;
-        let call_flags_value = app.pop_integer()?;
-        let args = app.pop_array()?;
-        if hash_bytes.len() != 20 {
-            return Err("Contract hash must be 20 bytes".to_string());
-        }
-        let contract_hash =
-            UInt160::from_bytes(&hash_bytes).map_err(|e| format!("Invalid contract hash: {e}"))?;
+        let hash_item = engine.pop().map_err(|e| e.to_string())?;
+        let contract_hash = match &hash_item {
+            StackItem::ByteString(bytes) => {
+                if bytes.len() != 20 {
+                    return Err("Contract hash must be 20 bytes".to_string());
+                }
+                UInt160::from_bytes(bytes).map_err(|e| format!("Invalid contract hash: {e}"))?
+            }
+            _ => {
+                let hash_bytes = hash_item.as_bytes().map_err(|e| e.to_string())?;
+                if hash_bytes.len() != 20 {
+                    return Err("Contract hash must be 20 bytes".to_string());
+                }
+                UInt160::from_bytes(&hash_bytes)
+                    .map_err(|e| format!("Invalid contract hash: {e}"))?
+            }
+        };
+
+        let method_item = engine.pop().map_err(|e| e.to_string())?;
+        let method_owned: String;
+        let method: &str = match &method_item {
+            StackItem::ByteString(bytes) => {
+                std::str::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 string: {e}"))?
+            }
+            _ => {
+                let bytes = method_item.as_bytes().map_err(|e| e.to_string())?;
+                method_owned =
+                    String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 string: {e}"))?;
+                method_owned.as_str()
+            }
+        };
+
+        let flags_item = engine.pop().map_err(|e| e.to_string())?;
+        let call_flags_value = match &flags_item {
+            StackItem::Integer(neo_vm::stack_item::VmInteger::Small(v)) => *v,
+            _ => flags_item
+                .as_int()
+                .map_err(|e| e.to_string())?
+                .to_i64()
+                .ok_or_else(|| "Integer out of i64 range".to_string())?,
+        };
         if call_flags_value < 0 || call_flags_value > u8::MAX as i64 {
             return Err("Invalid call flags value".to_string());
         }
         let call_flags = CallFlags::from_bits(call_flags_value as u8)
             .ok_or_else(|| "Call flags contain unsupported bits".to_string())?;
-        app.call_contract_dynamic(&contract_hash, &method, call_flags, args)
+
+        let args_item = engine.pop().map_err(|e| e.to_string())?;
+        let args = match args_item {
+            StackItem::Array(arr) => arr.into_items(),
+            StackItem::Struct(s) => s.into_items(),
+            other => {
+                return Err(format!(
+                    "Expected Array or Struct, got {:?}",
+                    other.stack_item_type()
+                ));
+            }
+        };
+
+        app.call_contract_dynamic(&contract_hash, method, call_flags, args)
             .map_err(|e| e.to_string())
     })();
     interop_service_result("System.Contract.Call", result)
@@ -261,57 +306,160 @@ fn contract_call_native_handler(
             .map_err(|e| e.to_string())?;
         let return_nullable = prepared.nullable;
         let huyao_enabled = app.is_hardfork_enabled(neo_protocol::hardfork::Hardfork::HfHuyao);
+        let trace_enabled = native_call_trace_enabled();
         let limits = *engine.limits();
-        let mut args = Vec::with_capacity(arg_count);
-        let mut null_mask: u32 = 0;
-        let mut any_null_mask: u32 = 0;
-        let mut any_items: Option<Vec<Option<StackItem>>> = None;
-        let mut extra_pops: usize = 0;
+        let mut peeked = Vec::with_capacity(arg_count);
         for index in 0..arg_count {
             // C# NativeContract.Invoke uses EvaluationStack.Peek(i) and only pops
             // arguments after any queued callbacks finish cleanly, preserving stack
             // references and HF_Huyao refsDelta during callbacks.
-            let item = engine.peek(index).map_err(|e| e.to_string())?;
-            if matches!(item, StackItem::Null) && index < 32 {
-                null_mask |= 1u32 << index;
+            peeked.push(engine.peek(index).map_err(|e| e.to_string())?);
+        }
+
+        let (total_pops, return_item) = if !trace_enabled {
+            let profiler = app.profiler.clone();
+            let started = profiler.as_ref().map(|_| std::time::Instant::now());
+            if let Some(direct_result) =
+                app.try_invoke_prepared_native_stack_items(&prepared, &peeked, huyao_enabled)
+            {
+                if let (Some(profiler), Some(started)) = (profiler, started) {
+                    profiler.record_contract_call(
+                        script_hash,
+                        &method_name,
+                        arg_count,
+                        started.elapsed(),
+                    );
+                }
+                let item = direct_result.map_err(|e| e.to_string())?;
+                (
+                    arg_count,
+                    return_type
+                        .filter(|rt| *rt != ContractParameterType::Void)
+                        .map(|_| item),
+                )
+            } else {
+                let mut args = Vec::with_capacity(arg_count);
+                let mut null_mask: u32 = 0;
+                let mut any_null_mask: u32 = 0;
+                let mut any_items: Option<Vec<Option<StackItem>>> = None;
+                let mut extra_pops: usize = 0;
+                for (index, item) in peeked.into_iter().enumerate() {
+                    if matches!(item, StackItem::Null) && index < 32 {
+                        null_mask |= 1u32 << index;
+                    }
+                    let bytes = match parameter_types.get(index) {
+                        Some(ContractParameterType::Any) => {
+                            if matches!(item, StackItem::Null) && index < 32 {
+                                any_null_mask |= 1u32 << index;
+                            } else {
+                                any_items.get_or_insert_with(|| vec![None; arg_count])[index] =
+                                    Some(item);
+                            }
+                            Vec::new()
+                        }
+                        Some(ContractParameterType::InteropInterface) => {
+                            stack_item_to_interop_bytes(item)?
+                        }
+                        Some(&param_type) => {
+                            let is_nullable = is_native_param_nullable(
+                                prepared.native.name(),
+                                &method_name,
+                                index,
+                                huyao_enabled,
+                            );
+                            marshal_native_argument(
+                                item,
+                                param_type,
+                                is_nullable,
+                                &limits,
+                                engine,
+                                arg_count,
+                                &mut extra_pops,
+                            )?
+                        }
+                        None => ApplicationEngine::stack_item_to_bytes(item)?,
+                    };
+                    args.push(bytes);
+                }
+                let prev_stack_override = app.native_stack_item_override.take();
+                let prev_null_mask = app
+                    .native_arg_null_mask
+                    .replace(NativeArgNullMask(null_mask));
+                let next_any_args = any_items.map(NativeAnyArgs);
+                let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+                let prev_any_null_mask =
+                    std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
+                let call_result = app.invoke_prepared_native_contract(prepared, &args);
+                if let (Some(profiler), Some(started)) = (profiler, started) {
+                    profiler.record_contract_call(
+                        script_hash,
+                        &method_name,
+                        arg_count,
+                        started.elapsed(),
+                    );
+                }
+                app.native_arg_null_mask = prev_null_mask;
+                app.native_any_args = prev_any_args;
+                app.native_any_null_mask = prev_any_null_mask;
+                let stack_override =
+                    std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
+                let result_bytes = call_result.map_err(|e| e.to_string())?;
+                let item = if let Some(override_item) = stack_override {
+                    Some(override_item.0)
+                } else if let Some(ret_type) = return_type {
+                    decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
+                } else {
+                    None
+                };
+                (arg_count.saturating_add(extra_pops), item)
             }
-            if native_call_trace_enabled() {
+        } else {
+            let mut args = Vec::with_capacity(arg_count);
+            let mut null_mask: u32 = 0;
+            let mut any_null_mask: u32 = 0;
+            let mut any_items: Option<Vec<Option<StackItem>>> = None;
+            let mut extra_pops: usize = 0;
+            for (index, item) in peeked.into_iter().enumerate() {
+                if matches!(item, StackItem::Null) && index < 32 {
+                    null_mask |= 1u32 << index;
+                }
                 let stack_type = item.stack_item_type();
                 let bytes_len = item.as_bytes().map(|value| value.len());
                 eprintln!(
                     "call_native stack_item[{index}] vm_type={stack_type:?} as_bytes_len={bytes_len:?}"
                 );
-            }
-            let bytes = match parameter_types.get(index) {
-                Some(ContractParameterType::Any) => {
-                    if matches!(item, StackItem::Null) && index < 32 {
-                        any_null_mask |= 1u32 << index;
-                    } else {
-                        any_items.get_or_insert_with(|| vec![None; arg_count])[index] = Some(item);
+                let bytes = match parameter_types.get(index) {
+                    Some(ContractParameterType::Any) => {
+                        if matches!(item, StackItem::Null) && index < 32 {
+                            any_null_mask |= 1u32 << index;
+                        } else {
+                            any_items.get_or_insert_with(|| vec![None; arg_count])[index] =
+                                Some(item);
+                        }
+                        Vec::new()
                     }
-                    Vec::new()
-                }
-                Some(ContractParameterType::InteropInterface) => stack_item_to_interop_bytes(item)?,
-                Some(&param_type) => {
-                    let is_nullable = is_native_param_nullable(
-                        prepared.native.name(),
-                        &method_name,
-                        index,
-                        huyao_enabled,
-                    );
-                    marshal_native_argument(
-                        item,
-                        param_type,
-                        is_nullable,
-                        &limits,
-                        engine,
-                        arg_count,
-                        &mut extra_pops,
-                    )?
-                }
-                None => ApplicationEngine::stack_item_to_bytes(item)?,
-            };
-            if native_call_trace_enabled() {
+                    Some(ContractParameterType::InteropInterface) => {
+                        stack_item_to_interop_bytes(item)?
+                    }
+                    Some(&param_type) => {
+                        let is_nullable = is_native_param_nullable(
+                            prepared.native.name(),
+                            &method_name,
+                            index,
+                            huyao_enabled,
+                        );
+                        marshal_native_argument(
+                            item,
+                            param_type,
+                            is_nullable,
+                            &limits,
+                            engine,
+                            arg_count,
+                            &mut extra_pops,
+                        )?
+                    }
+                    None => ApplicationEngine::stack_item_to_bytes(item)?,
+                };
                 let preview_len = bytes.len().min(24);
                 eprintln!(
                     "call_native arg[{index}] type={:?} len={} preview=0x{}",
@@ -319,46 +467,47 @@ fn contract_call_native_handler(
                     bytes.len(),
                     Hex::encode(&bytes[..preview_len])
                 );
+                args.push(bytes);
             }
-            args.push(bytes);
-        }
-        let prev_stack_override = app.native_stack_item_override.take();
-        let prev_null_mask = app
-            .native_arg_null_mask
-            .replace(NativeArgNullMask(null_mask));
-        let next_any_args = any_items.map(NativeAnyArgs);
-        let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
-        let prev_any_null_mask = std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
-        let profiler = app.profiler.clone();
-        let started = profiler.as_ref().map(|_| std::time::Instant::now());
-        let call_result = app.invoke_prepared_native_contract(prepared, &args);
-        if let (Some(profiler), Some(started)) = (profiler, started) {
-            profiler.record_contract_call(script_hash, &method_name, arg_count, started.elapsed());
-        }
-        app.native_arg_null_mask = prev_null_mask;
-        app.native_any_args = prev_any_args;
-        app.native_any_null_mask = prev_any_null_mask;
-        let stack_override =
-            std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
-        let result_bytes = match call_result {
-            Ok(bytes) => bytes,
-            Err(e) => return Err(e.to_string()),
-        };
-        if native_call_trace_enabled() {
+            let prev_stack_override = app.native_stack_item_override.take();
+            let prev_null_mask = app
+                .native_arg_null_mask
+                .replace(NativeArgNullMask(null_mask));
+            let next_any_args = any_items.map(NativeAnyArgs);
+            let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+            let prev_any_null_mask =
+                std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
+            let profiler = app.profiler.clone();
+            let started = profiler.as_ref().map(|_| std::time::Instant::now());
+            let call_result = app.invoke_prepared_native_contract(prepared, &args);
+            if let (Some(profiler), Some(started)) = (profiler, started) {
+                profiler.record_contract_call(
+                    script_hash,
+                    &method_name,
+                    arg_count,
+                    started.elapsed(),
+                );
+            }
+            app.native_arg_null_mask = prev_null_mask;
+            app.native_any_args = prev_any_args;
+            app.native_any_null_mask = prev_any_null_mask;
+            let stack_override =
+                std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
+            let result_bytes = call_result.map_err(|e| e.to_string())?;
             let preview_len = result_bytes.len().min(24);
             eprintln!(
                 "call_native result contract={script_hash} method={method_name} len={} preview=0x{}",
                 result_bytes.len(),
                 Hex::encode(&result_bytes[..preview_len])
             );
-        }
-        let total_pops = arg_count.saturating_add(extra_pops);
-        let return_item = if let Some(override_item) = stack_override {
-            Some(override_item.0)
-        } else if let Some(ret_type) = return_type {
-            decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
-        } else {
-            None
+            let item = if let Some(override_item) = stack_override {
+                Some(override_item.0)
+            } else if let Some(ret_type) = return_type {
+                decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
+            } else {
+                None
+            };
+            (arg_count.saturating_add(extra_pops), item)
         };
         if let Some(ref item) = return_item
             && let Ok(interop) = item.as_interface::<IteratorInterop>()

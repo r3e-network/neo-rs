@@ -22,6 +22,7 @@ mod proof;
 mod update;
 
 pub use proof::verify_proof;
+pub(crate) use update::BatchItem;
 
 /// Merkle Patricia Trie backed by an [`MptStoreSnapshot`].
 pub struct Trie<S>
@@ -34,6 +35,7 @@ where
     profile: Option<Arc<MptProfile>>,
     nibble_arena: Vec<u8>,
     batch_ranges: Vec<(usize, usize)>,
+    batch_items: Vec<BatchItem>,
     prefetch_frontier: Vec<UInt256>,
     prefetch_active: Vec<usize>,
     flush_out: MptEncodedNodes,
@@ -84,6 +86,7 @@ where
             profile: None,
             nibble_arena: Vec::new(),
             batch_ranges: Vec::new(),
+            batch_items: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
             flush_out: MptEncodedNodes::new(),
@@ -117,6 +120,7 @@ where
             profile: None,
             nibble_arena: Vec::new(),
             batch_ranges: Vec::new(),
+            batch_items: Vec::new(),
             prefetch_frontier: Vec::new(),
             prefetch_active: Vec::new(),
             flush_out: MptEncodedNodes::new(),
@@ -139,6 +143,8 @@ where
         nibble_arena.clear();
         let mut batch_ranges = std::mem::take(&mut scratch.batch_ranges);
         batch_ranges.clear();
+        let mut batch_items = std::mem::take(&mut scratch.batch_items);
+        batch_items.clear();
         let mut prefetch_frontier = std::mem::take(&mut scratch.prefetch_frontier);
         prefetch_frontier.clear();
         let mut prefetch_active = std::mem::take(&mut scratch.prefetch_active);
@@ -152,6 +158,7 @@ where
             profile: None,
             nibble_arena,
             batch_ranges,
+            batch_items,
             prefetch_frontier,
             prefetch_active,
             flush_out,
@@ -164,11 +171,13 @@ where
         self.cache.return_scratch(scratch);
         self.nibble_arena.clear();
         self.batch_ranges.clear();
+        self.batch_items.clear();
         self.prefetch_frontier.clear();
         self.prefetch_active.clear();
         self.flush_out.clear();
         scratch.nibble_arena = std::mem::take(&mut self.nibble_arena);
         scratch.batch_ranges = std::mem::take(&mut self.batch_ranges);
+        scratch.batch_items = std::mem::take(&mut self.batch_items);
         scratch.prefetch_frontier = std::mem::take(&mut self.prefetch_frontier);
         scratch.prefetch_active = std::mem::take(&mut self.prefetch_active);
         scratch.flush_out = std::mem::take(&mut self.flush_out);
@@ -295,10 +304,10 @@ where
                 "key length {nibble_len} exceeds maximum {MAX_KEY_LENGTH}"
             )));
         }
-        for (i, &byte) in key.iter().enumerate() {
-            let offset = i * 2;
-            buf[offset] = byte >> 4;
-            buf[offset + 1] = byte & 0x0F;
+        let out = &mut buf[..nibble_len];
+        for (dst, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(key.iter()) {
+            dst[0] = byte >> 4;
+            dst[1] = byte & 0x0F;
         }
         Ok(&buf[..nibble_len])
     }

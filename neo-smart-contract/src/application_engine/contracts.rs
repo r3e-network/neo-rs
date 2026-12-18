@@ -263,6 +263,7 @@ impl ApplicationEngine {
             .invalidate_contract_states();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_contract_context(
         &mut self,
         contract: Arc<ContractState>,
@@ -272,6 +273,7 @@ impl ApplicationEngine {
         previous_context: Option<ExecutionContext>,
         previous_hash: Option<UInt160>,
         has_return_value: bool,
+        is_dynamic_call: bool,
     ) -> Result<ExecutionContext> {
         if method.offset < 0 {
             return Err(Error::invalid_operation(
@@ -337,14 +339,17 @@ impl ApplicationEngine {
                 state.return_type = Some(return_type);
                 state.parameter_types = parameter_types;
                 state.native_calling_script_hash = None;
-                state.is_dynamic_call = false;
+                state.is_dynamic_call = is_dynamic_call;
                 state.calling_context = previous_context;
                 state.calling_script_hash = prev_hash;
             })?;
-        if let Some(init) = contract.manifest.abi.get_method_ref(
-            ContractBasicMethod::INITIALIZE,
-            ContractBasicMethod::INITIALIZE_P_COUNT as usize,
-        ) {
+        // Native contracts (`id < 0`) never define `_initialize`; skip the ABI scan.
+        if !is_native
+            && let Some(init) = contract.manifest.abi.get_method_ref(
+                ContractBasicMethod::INITIALIZE,
+                ContractBasicMethod::INITIALIZE_P_COUNT as usize,
+            )
+        {
             if init.offset < 0 {
                 return Err(Error::invalid_operation(
                     "Initialization method offset cannot be negative".to_string(),
@@ -359,14 +364,16 @@ impl ApplicationEngine {
         }
         Ok(context)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn call_contract_internal(
         &mut self,
         contract: &Arc<ContractState>,
         method: &ContractMethodDescriptor,
         mut flags: CallFlags,
         has_return_value: bool,
-        args: &[StackItem],
+        args: Vec<StackItem>,
         calling_context_override: Option<ExecutionContext>,
+        is_dynamic_call: bool,
     ) -> Result<ExecutionContext> {
         if args.len() != method.parameters.len() {
             return Err(Error::invalid_operation(format!(
@@ -427,14 +434,6 @@ impl ApplicationEngine {
             }
         }
         flags &= calling_flags;
-        if args.len() != method.parameters.len() {
-            return Err(Error::invalid_operation(format!(
-                "Method {} Expects {} Arguments But Receives {} Arguments",
-                method.name,
-                method.parameters.len(),
-                args.len()
-            )));
-        }
         let whitelisted_fixed_fee = if self.is_hardfork_enabled(Hardfork::HfFaun) {
             self.whitelisted_native_fee(contract.hash, &method.name, method.parameters.len())?
         } else {
@@ -449,6 +448,7 @@ impl ApplicationEngine {
             Some(previous_context),
             Some(previous_hash),
             has_return_value,
+            is_dynamic_call,
         )?;
         if let Some(fixed_fee) = whitelisted_fixed_fee {
             // The callee's fixed fee is payable even when the caller's execution is
@@ -467,12 +467,12 @@ impl ApplicationEngine {
                 .current_context_mut()
                 .ok_or_else(|| Error::invalid_operation("No current execution context"))?;
             // The native CALLNATIVE handler pops arguments in declaration order
-            // (arg[0] first).  Therefore arg[0] must be the topmost item here;
+            // (arg[0] first). Therefore arg[0] must be the topmost item here;
             // push in reverse order to match C# CallContractInternal's stack
             // layout and preserve the original argument order for the callee.
-            for arg in args.iter().rev() {
+            for arg in args.into_iter().rev() {
                 context_mut
-                    .push(arg.clone())
+                    .push(arg)
                     .map_err(|err| Error::invalid_operation(err.to_string()))?;
             }
         }
@@ -564,17 +564,15 @@ impl ApplicationEngine {
             tracing::warn!(target: "neo", block_index = block_idx, %contract_hash, method, offset = method_descriptor.offset, "TRACE: method found, calling internal");
         }
         let has_return_value = method_descriptor.return_type != ContractParameterType::Void;
-        let context = self.call_contract_internal(
+        let _context = self.call_contract_internal(
             &contract,
             method_descriptor,
             call_flags,
             has_return_value,
-            &args,
+            args,
             None,
+            true,
         )?;
-        let state_arc =
-            context.get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
-        state_arc.lock().is_dynamic_call = true;
         Ok(())
     }
 
@@ -657,12 +655,12 @@ impl ApplicationEngine {
             None,
             Some(entry_hash),
             has_return_value,
+            true,
         )?;
         let native_overlay = {
             let state_arc = new_context
                 .get_state_with_factory::<ExecutionContextState, _>(ExecutionContextState::new);
             let mut state = state_arc.lock();
-            state.is_dynamic_call = true;
             if whitelisted_fixed_fee.is_some() {
                 state.whitelisted = true;
             }
@@ -681,9 +679,9 @@ impl ApplicationEngine {
         let context_mut = engine
             .current_context_mut()
             .ok_or_else(|| Error::invalid_operation("No current execution context"))?;
-        for arg in args.iter().rev() {
+        for arg in args.into_iter().rev() {
             context_mut
-                .push(arg.clone())
+                .push(arg)
                 .map_err(|err| Error::invalid_operation(err.to_string()))?;
         }
         Ok(native_overlay)
@@ -744,8 +742,9 @@ impl ApplicationEngine {
             method_descriptor,
             CallFlags::ALL,
             has_return_value,
-            &args,
+            args,
             calling_context_override,
+            false,
         )?;
         self.native_callback_depths.push(target_depth);
         let state_arc =

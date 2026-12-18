@@ -64,7 +64,7 @@ pub trait BloomFilterKey {
 /// Computes the 64-bit namespace bit for a serialized `StorageKey` byte slice
 /// (`4-byte LE contract_id || suffix`), matching [`StorageKey::namespace_mask_bit`].
 #[inline]
-pub(super) fn raw_storage_key_namespace_bit(raw_key: &[u8]) -> u64 {
+pub(crate) fn raw_storage_key_namespace_bit(raw_key: &[u8]) -> u64 {
     if raw_key.len() < 4 {
         return 1u64 << 63;
     }

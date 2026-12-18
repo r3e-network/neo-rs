@@ -538,14 +538,147 @@ fn pre_domovoi_call_contract_uses_live_snapshot_not_cached_context_contract() {
     // Post-Domovoi: reads cached `state.contract` and enforces permission denial.
     let mut post = build_engine(0);
     assert!(
-        post.call_contract_internal(&target, &target_method, CallFlags::ALL, false, &[], None)
-            .is_err()
+        post.call_contract_internal(
+            &target,
+            &target_method,
+            CallFlags::ALL,
+            false,
+            Vec::new(),
+            None,
+            false
+        )
+        .is_err()
     );
 
     // Pre-Domovoi: ignores cached `state.contract` and reads live snapshot (absent -> allowed).
     let mut pre = build_engine(u32::MAX);
     assert!(
-        pre.call_contract_internal(&target, &target_method, CallFlags::ALL, false, &[], None)
-            .is_ok()
+        pre.call_contract_internal(
+            &target,
+            &target_method,
+            CallFlags::ALL,
+            false,
+            Vec::new(),
+            None,
+            false
+        )
+        .is_ok()
     );
+}
+
+#[test]
+fn called_by_entry_tracks_nested_calls_without_initialize_and_runtime_load_script() {
+    use crate::manifest::{
+        ContractAbi, ContractManifest, ContractMethodDescriptor, ContractPermission,
+    };
+    use crate::{ContractState, NefFile};
+    use neo_primitives::WitnessScope;
+
+    let signer_account = UInt160::from_bytes(&[0x77; 20]).unwrap();
+    let mut tx = Transaction::new();
+    tx.add_signer(Signer::new(signer_account, WitnessScope::CALLED_BY_ENTRY));
+    let container: Arc<dyn Verifiable> = Arc::new(tx);
+
+    let make_contract = |id: i32, hash_byte: u8, name: &str| {
+        let method = ContractMethodDescriptor {
+            name: "run".to_string(),
+            parameters: Vec::new(),
+            return_type: ContractParameterType::Void,
+            offset: 0,
+            safe: false,
+        };
+        let mut manifest = ContractManifest::new(name.to_string());
+        manifest.abi = ContractAbi::new(vec![method.clone()], Vec::new());
+        manifest.permissions = vec![ContractPermission::default_wildcard()];
+        (
+            Arc::new(ContractState {
+                id,
+                update_counter: 0,
+                hash: UInt160::from_bytes(&[hash_byte; 20]).unwrap(),
+                nef: NefFile::new("test".to_string(), vec![OpCode::RET.byte()]),
+                manifest,
+            }),
+            method,
+        )
+    };
+
+    let (contract_a, method_a) = make_contract(1, 0xA1, "ContractA");
+    let (contract_b, method_b) = make_contract(2, 0xB2, "ContractB");
+
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(container),
+        Arc::new(PersistenceDataCache::new(false)),
+        None,
+        ProtocolSettings::default(),
+        TEST_MODE_GAS,
+        None,
+        test_services(),
+    )
+    .unwrap();
+
+    // Depth 0: entry script -> CalledByEntry is true.
+    engine
+        .load_script(vec![OpCode::RET.byte()], CallFlags::ALL, None)
+        .unwrap();
+    assert!(engine.check_witness(&signer_account).unwrap());
+
+    // Entry -> System.Runtime.LoadScript -> immediate caller is entry -> CalledByEntry is true.
+    engine
+        .runtime_load_script(vec![OpCode::RET.byte()], CallFlags::READ_ONLY, Vec::new())
+        .unwrap();
+    assert!(engine.check_witness(&signer_account).unwrap());
+    engine.vm_engine.engine_mut().execute_next().unwrap();
+    assert!(engine.check_witness(&signer_account).unwrap());
+
+    // Depth 1: Entry -> ContractA (no `_initialize`) -> CalledByEntry is true.
+    engine
+        .call_contract_internal(
+            &contract_a,
+            &method_a,
+            CallFlags::ALL,
+            false,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(engine.check_witness(&signer_account).unwrap());
+
+    // Depth 2 (Bug #1): Entry -> ContractA -> ContractB (no `_initialize`) -> CalledByEntry MUST be false!
+    engine
+        .call_contract_internal(
+            &contract_b,
+            &method_b,
+            CallFlags::ALL,
+            false,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        !engine.check_witness(&signer_account).unwrap(),
+        "Entry -> ContractA -> ContractB (without _initialize) must NOT satisfy CalledByEntry"
+    );
+
+    // Unwind ContractB -> back in ContractA -> CalledByEntry MUST be true again.
+    engine.vm_engine.engine_mut().execute_next().unwrap();
+    assert!(
+        engine.check_witness(&signer_account).unwrap(),
+        "Returning to ContractA must restore CalledByEntry == true"
+    );
+
+    // Depth 2 (Bug #2): Entry -> ContractA -> System.Runtime.LoadScript -> CalledByEntry MUST be false!
+    engine
+        .runtime_load_script(vec![OpCode::RET.byte()], CallFlags::READ_ONLY, Vec::new())
+        .unwrap();
+    assert!(
+        !engine.check_witness(&signer_account).unwrap(),
+        "Entry -> ContractA -> System.Runtime.LoadScript must NOT satisfy CalledByEntry"
+    );
+
+    // Unwind dynamically loaded script -> back in ContractA -> CalledByEntry is true again.
+    engine.vm_engine.engine_mut().execute_next().unwrap();
+    assert!(engine.check_witness(&signer_account).unwrap());
 }

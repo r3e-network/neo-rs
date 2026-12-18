@@ -7,7 +7,8 @@ fn item(value: &[u8]) -> StorageItem {
 
 fn state_of(cache: &PersistenceDataCache, key: &StorageKey) -> Option<TrackState> {
     cache
-        .state
+        .shared
+        .inner
         .read()
         .dictionary
         .get(key)
@@ -665,7 +666,8 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
     cache.add(key.clone(), item(b"\x01\x00\x00\x00\x00\x00rest"));
     assert_eq!(state_of(&cache, &key), Some(TrackState::Added));
     let raw_ptr = cache
-        .state
+        .shared
+        .inner
         .read()
         .dictionary
         .get(&key)
@@ -682,7 +684,8 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
     assert_eq!(
         raw_ptr,
         cache
-            .state
+            .shared
+            .inner
             .read()
             .dictionary
             .get(&key)
@@ -774,7 +777,7 @@ fn isolated_fork_commit_and_drain_is_isolated_and_child_preserves_bulk_raw_write
         .stage_commit_only_raw_writes(vec![(raw_key.clone(), b"raw-1".to_vec())])
         .expect("stage drain raw");
     child_drain.commit_and_drain().expect("child drain");
-    assert_eq!(parent.state.read().owned_raw_writes.len(), 1);
+    assert_eq!(parent.shared.inner.read().owned_raw_writes.len(), 1);
 
     let child_commit = parent.clone_cache();
     let raw_key2 = StorageKey::new(i32::MIN, vec![0xAB, 0x02]).to_array();
@@ -782,5 +785,211 @@ fn isolated_fork_commit_and_drain_is_isolated_and_child_preserves_bulk_raw_write
         .stage_commit_only_raw_writes(vec![(raw_key2.clone(), b"raw-2".to_vec())])
         .expect("stage commit raw");
     child_commit.commit();
-    assert_eq!(parent.state.read().owned_raw_writes.len(), 2);
+    assert_eq!(parent.shared.inner.read().owned_raw_writes.len(), 2);
+}
+
+#[test]
+fn raw_write_index_handles_bulk_owned_precedence_and_incremental_updates() {
+    use std::collections::HashMap;
+
+    let backing: Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>> = Arc::new(RwLock::new(HashMap::new()));
+    let getter_map = Arc::clone(&backing);
+    let multi_map = Arc::clone(&backing);
+    let mut cache = PersistenceDataCache::new_with_store(
+        false,
+        Some(Arc::new(move |key| {
+            getter_map
+                .read()
+                .get(&key.to_array())
+                .cloned()
+                .map(StorageItem::from_bytes)
+        })),
+        None,
+    );
+    cache.set_store_multi_get_raw(move |keys| {
+        let guard = multi_map.read();
+        keys.iter().map(|k| guard.get(*k).cloned()).collect()
+    });
+
+    // Stage 64 prefixed MPT-style nodes into RawWriteArena (> RAW_INDEX_LINEAR_THRESHOLD).
+    let prefix = [0x00u8, 0x00, 0x00, 0x80, 0xf0];
+    let suffixes: Vec<[u8; 4]> = (0u32..64).map(u32::to_be_bytes).collect();
+    let values: Vec<Vec<u8>> = (0u32..64).map(|i| vec![b'a', (i & 0xff) as u8]).collect();
+    cache
+        .stage_bulk_raw_prefixed_nodes(
+            &prefix,
+            values.iter().map(Vec::len).sum(),
+            suffixes
+                .iter()
+                .zip(values.iter())
+                .map(|(s, v)| (s.as_slice(), v.as_slice())),
+        )
+        .expect("stage prefixed bulk");
+
+    // Probe via contains_state_root_key_cached + try_get_uncached + try_multi_get_raw_uncached_for_state_root.
+    let key10 = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, &10u32.to_be_bytes());
+    let raw10 = key10.to_array();
+    let key_missing = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, &999u32.to_be_bytes());
+    let raw_missing = key_missing.to_array();
+    assert!(cache.contains_state_root_key_cached(0xf0, &raw10));
+    assert!(!cache.contains_state_root_key_cached(0xf0, &raw_missing));
+    assert_eq!(
+        cache.try_get_uncached(&key10).unwrap().to_value(),
+        vec![b'a', 10]
+    );
+
+    // Overwrite key 10 via owned_raw_writes (higher precedence) and append newer bulk write for key 10
+    // (must NOT shadow owned_raw_writes because owned commits after bulk).
+    cache
+        .stage_bulk_raw_write(raw10.clone(), b"owned-wins".to_vec())
+        .expect("stage owned overwrite");
+    cache
+        .stage_bulk_raw_slice(&raw10, b"bulk-loses")
+        .expect("stage trailing bulk");
+    // Also overwrite key 20 via trailing bulk slice (must win over earlier bulk slice).
+    let key20 = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, &20u32.to_be_bytes());
+    let raw20 = key20.to_array();
+    cache
+        .stage_bulk_raw_slice(&raw20, b"bulk-updated")
+        .expect("stage bulk update");
+
+    let fetched = cache
+        .try_multi_get_raw_uncached_for_state_root(&[&raw10, &raw20, &raw_missing])
+        .expect("raw multi_get");
+    assert_eq!(fetched[0].as_deref(), Some(b"owned-wins".as_slice()));
+    assert_eq!(fetched[1].as_deref(), Some(b"bulk-updated".as_slice()));
+    assert_eq!(fetched[2], None);
+
+    // Clear on reset must invalidate the index cleanly.
+    cache.reset();
+    assert!(!cache.contains_state_root_key_cached(0xf0, &raw10));
+}
+
+#[test]
+fn memory_store_commit_preserves_owned_raw_over_bulk_raw_precedence() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let key = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, b"precedence-key");
+    let raw_key = key.to_array();
+
+    // Case 1: shared commit path (`with_tracked_and_owned_raw_entries`).
+    let store_shared = Arc::new(MemoryStore::new());
+    let mut cache_shared = StoreCache::new_from_snapshot(store_shared.snapshot());
+    assert!(cache_shared.data_cache().can_stage_bulk_raw_writes());
+    cache_shared
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key, b"bulk-initial")
+        .expect("stage bulk");
+    cache_shared
+        .data_cache()
+        .stage_bulk_raw_write(raw_key.clone(), b"owned-wins".to_vec())
+        .expect("stage owned");
+    // Trailing bulk write must still lose to owned_raw_writes (matching read precedence & RocksDB).
+    cache_shared
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key, b"bulk-trailing-loses")
+        .expect("stage trailing bulk");
+    assert_eq!(
+        cache_shared
+            .try_get(&key)
+            .expect("in-cache read")
+            .to_value(),
+        b"owned-wins"
+    );
+    cache_shared.try_commit().expect("shared commit");
+    assert_eq!(
+        store_shared
+            .try_get(&key)
+            .expect("committed value")
+            .to_value(),
+        b"owned-wins"
+    );
+
+    // Case 2: exclusive owned commit path (`drain_owned_entry_changes`).
+    let store_owned = Arc::new(MemoryStore::new());
+    let mut cache_owned = StoreCache::new_from_snapshot(store_owned.snapshot());
+    assert!(cache_owned.data_cache().can_stage_bulk_raw_writes());
+    cache_owned
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key, b"bulk-initial")
+        .expect("stage bulk");
+    cache_owned
+        .data_cache()
+        .stage_bulk_raw_write(raw_key.clone(), b"owned-wins".to_vec())
+        .expect("stage owned");
+    cache_owned
+        .data_cache()
+        .stage_bulk_raw_slice(&raw_key, b"bulk-trailing-loses")
+        .expect("stage trailing bulk");
+    cache_owned
+        .try_commit_releasing_read_pin()
+        .expect("owned commit");
+    assert_eq!(
+        store_owned
+            .try_get(&key)
+            .expect("committed value")
+            .to_value(),
+        b"owned-wins"
+    );
+}
+
+#[test]
+fn stage_bulk_raw_prefixed_nodes_short_prefix_updates_prefix_mask() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let store_cache = StoreCache::new_from_snapshot(store.snapshot());
+    let cache = store_cache.data_cache();
+    assert!(cache.can_stage_bulk_raw_writes());
+
+    // 4-byte prefix (contract id only, < 5 bytes) where the 5th byte lives in each suffix.
+    let short_prefix = i32::MIN.to_le_bytes();
+    let suffix_a = [0xf0u8, 0x01, 0x02, 0x03];
+    let suffix_b = [0xf1u8, 0x04, 0x05, 0x06];
+    cache
+        .stage_bulk_raw_prefixed_nodes(
+            &short_prefix,
+            10,
+            [
+                (suffix_a.as_slice(), b"val-a".as_slice()),
+                (suffix_b.as_slice(), b"val-b".as_slice()),
+            ]
+            .into_iter(),
+        )
+        .expect("stage short prefix");
+
+    let key_a = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf0, &[0x01, 0x02, 0x03]);
+    let key_b = StorageKey::from_prefix_and_suffix(i32::MIN, 0xf1, &[0x04, 0x05, 0x06]);
+    let raw_a = key_a.to_array();
+    let raw_b = key_b.to_array();
+    assert!(cache.contains_state_root_key_cached(0xf0, &raw_a));
+    assert!(cache.contains_state_root_key_cached(0xf1, &raw_b));
+    assert_eq!(cache.try_get_uncached(&key_a).unwrap().to_value(), b"val-a");
+    assert_eq!(cache.try_get_uncached(&key_b).unwrap().to_value(), b"val-b");
+    let multi = cache
+        .try_multi_get_raw_uncached_for_state_root(&[&raw_a, &raw_b])
+        .expect("multi get");
+    assert_eq!(multi[0].as_deref(), Some(b"val-a".as_slice()));
+    assert_eq!(multi[1].as_deref(), Some(b"val-b".as_slice()));
+}
+
+#[test]
+fn merge_from_child_and_children_ignore_cloned_self_handle() {
+    let cache = PersistenceDataCache::new(false);
+    let key = StorageKey::new(1, b"self-key".to_vec());
+    cache.add(key.clone(), StorageItem::from_bytes(b"intact".to_vec()));
+
+    let alias = cache.clone();
+    cache.merge_from_child(&alias);
+    cache.merge_from_children(&[Arc::new(cache.clone()), Arc::new(alias)]);
+
+    assert_eq!(
+        cache
+            .try_get(&key)
+            .expect("value must survive self-merge")
+            .to_value(),
+        b"intact"
+    );
 }

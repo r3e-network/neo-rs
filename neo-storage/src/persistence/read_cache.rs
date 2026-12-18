@@ -12,6 +12,7 @@ use tracing::{debug, trace};
 
 mod bloom_filter;
 mod prefetch;
+pub(crate) use bloom_filter::raw_storage_key_namespace_bit;
 pub use bloom_filter::{BloomFilterKey, NegativeLookupBloom};
 pub use prefetch::PrefetchHint;
 
@@ -828,11 +829,21 @@ where
     where
         I: IntoIterator<Item = &'a [u8]>,
     {
+        self.remove_batch_raw_with_namespace_mask(u64::MAX, raw_keys);
+    }
+
+    /// Variant of [`Self::remove_batch_raw`] that first checks a precomputed
+    /// 64-bit namespace bitmask for the batch in O(1), skipping the entire
+    /// iteration when none of the batch's namespaces are present in this cache.
+    pub fn remove_batch_raw_with_namespace_mask<'a, I>(&self, batch_ns_mask: u64, raw_keys: I)
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
         if self.stats.current_entries.load(Ordering::Relaxed) == 0 {
             return;
         }
         let ns_mask = self.cached_namespace_mask.load(Ordering::Acquire);
-        if ns_mask == 0 {
+        if (ns_mask & batch_ns_mask) == 0 {
             return;
         }
         let bloom = if self.config.enable_bloom_filter {

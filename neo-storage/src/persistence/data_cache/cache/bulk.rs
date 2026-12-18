@@ -13,15 +13,15 @@ impl PersistenceDataCache {
         self.store_multi_get_raw = Some(Arc::new(multi_get_raw));
     }
 
-    /// Returns `true` when no other clone shares this cache's backing `InnerState`.
+    /// Returns `true` when no other clone shares this cache's backing `SharedCacheState`.
     #[inline]
     pub(crate) fn is_exclusively_owned(&self) -> bool {
-        Arc::strong_count(&self.state) == 1
+        Arc::strong_count(&self.shared) == 1
     }
 
     /// Returns the number of pending changes.
     pub fn pending_change_count(&self) -> usize {
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         let dict_count = state
             .dictionary
             .values()
@@ -40,13 +40,17 @@ impl PersistenceDataCache {
 
     /// Returns true if there are any pending changes.
     pub fn has_pending_changes(&self) -> bool {
-        if !self.dictionary_non_empty.load(Ordering::Acquire)
-            && self.bulk_raw_prefix_mask.load(Ordering::Acquire) == 0
-            && self.singleton_raw_prefix_mask.load(Ordering::Acquire) == 0
+        if !self.shared.dictionary_non_empty.load(Ordering::Acquire)
+            && self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) == 0
+            && self
+                .shared
+                .singleton_raw_prefix_mask
+                .load(Ordering::Acquire)
+                == 0
         {
             return false;
         }
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         !state.bulk_raw_writes.is_empty()
             || !state.owned_raw_writes.is_empty()
             || !state.singleton_raw_writes.is_empty()
@@ -98,41 +102,35 @@ impl PersistenceDataCache {
             return None;
         }
         let prefix_bit = Self::storage_key_raw_prefix_bit(key);
-        let singleton_maybe =
-            (self.singleton_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
-        let bulk_maybe = (self.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
+        let singleton_maybe = (self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            & prefix_bit)
+            != 0;
+        let bulk_maybe =
+            (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0;
         if !singleton_maybe && !bulk_maybe {
             return None;
         }
-        let raw_key = key.to_array();
-        let state = self.state.read();
-        if singleton_maybe
-            && let Some((_, value)) = state
-                .singleton_raw_writes
-                .iter()
-                .rev()
-                .find(|(candidate, _)| candidate.as_slice() == raw_key.as_slice())
-        {
-            return Some(StorageItem::from_bytes(value.clone()));
-        }
-        if bulk_maybe {
-            if !state.owned_raw_writes.is_empty()
+        key.with_serialized_bytes(|raw_key| {
+            let state = self.shared.inner.read();
+            if singleton_maybe
                 && let Some((_, value)) = state
-                    .owned_raw_writes
+                    .singleton_raw_writes
                     .iter()
                     .rev()
-                    .find(|(candidate, _)| candidate.as_slice() == raw_key.as_slice())
+                    .find(|(candidate, _)| candidate.as_slice() == raw_key)
             {
                 return Some(StorageItem::from_bytes(value.clone()));
             }
-            return state
-                .bulk_raw_writes
-                .iter()
-                .rev()
-                .find(|(candidate, _)| *candidate == raw_key.as_slice())
-                .map(|(_, value)| StorageItem::from_bytes(value.to_vec()));
-        }
-        None
+            if bulk_maybe {
+                return state
+                    .lookup_bulk_or_owned_raw(raw_key)
+                    .map(|value| StorageItem::from_bytes(value.to_vec()));
+            }
+            None
+        })
     }
 
     /// Reads a batch of raw `STATE_ROOT_STORAGE_ID` (`i32::MIN`) keys directly through
@@ -157,14 +155,18 @@ impl PersistenceDataCache {
             requested_mask |= Self::raw_key_prefix_bit(raw_key);
         }
 
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         if (state.state_root_dict_prefix_mask & requested_mask) != 0 {
             return None;
         }
         let bulk_has_requested =
-            (self.bulk_raw_prefix_mask.load(Ordering::Acquire) & requested_mask) != 0;
-        let singleton_has_requested =
-            (self.singleton_raw_prefix_mask.load(Ordering::Acquire) & requested_mask) != 0;
+            (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & requested_mask) != 0;
+        let singleton_has_requested = (self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            & requested_mask)
+            != 0;
         if (!bulk_has_requested
             || (state.bulk_raw_writes.is_empty() && state.owned_raw_writes.is_empty()))
             && (!singleton_has_requested || state.singleton_raw_writes.is_empty())
@@ -183,25 +185,16 @@ impl PersistenceDataCache {
         }
         let store_multi_get_raw = self.store_multi_get_raw.as_ref();
 
-        // Rare case where a caller already staged raw writes on this uncommitted snapshot.
+        // Lookup staged raw writes via lazy O(1) RawWriteIndex under a single lock.
         let mut results = vec![None; raw_keys.len()];
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
-        for (idx, &raw_key) in raw_keys.iter().enumerate() {
-            let found = if singleton_has_requested {
-                state
-                    .singleton_raw_writes
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.as_slice() == raw_key)
-                    .map(|(_, v)| v.as_slice())
-            } else {
-                None
-            }
-            .or_else(|| {
-                if bulk_has_requested && !state.owned_raw_writes.is_empty() {
+        if bulk_has_requested {
+            let lookup_bulk = state.bulk_or_owned_raw_lookup();
+            for (idx, &raw_key) in raw_keys.iter().enumerate() {
+                let found = if singleton_has_requested {
                     state
-                        .owned_raw_writes
+                        .singleton_raw_writes
                         .iter()
                         .rev()
                         .find(|(k, _)| k.as_slice() == raw_key)
@@ -209,24 +202,28 @@ impl PersistenceDataCache {
                 } else {
                     None
                 }
-            })
-            .or_else(|| {
-                if bulk_has_requested && !state.bulk_raw_writes.is_empty() {
-                    state
-                        .bulk_raw_writes
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| *k == raw_key)
-                        .map(|(_, v)| v)
+                .or_else(|| lookup_bulk.get(raw_key));
+                if let Some(val) = found {
+                    results[idx] = Some(val.to_vec());
                 } else {
-                    None
+                    miss_indices.push(idx);
+                    miss_keys.push(raw_key);
                 }
-            });
-            if let Some(val) = found {
-                results[idx] = Some(val.to_vec());
-            } else {
-                miss_indices.push(idx);
-                miss_keys.push(raw_key);
+            }
+        } else {
+            for (idx, &raw_key) in raw_keys.iter().enumerate() {
+                let found = state
+                    .singleton_raw_writes
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.as_slice() == raw_key)
+                    .map(|(_, v)| v.as_slice());
+                if let Some(val) = found {
+                    results[idx] = Some(val.to_vec());
+                } else {
+                    miss_indices.push(idx);
+                    miss_keys.push(raw_key);
+                }
             }
         }
         drop(state);
@@ -267,13 +264,15 @@ impl PersistenceDataCache {
         }
 
         let mut mask = 0u64;
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.owned_raw_writes.reserve(entries.len());
         for (key, value) in entries {
             mask |= Self::raw_key_prefix_bit(&key);
             state.owned_raw_writes.push((key, value));
         }
-        self.bulk_raw_prefix_mask.fetch_or(mask, Ordering::Release);
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
@@ -290,9 +289,11 @@ impl PersistenceDataCache {
         }
 
         let mask = Self::raw_key_prefix_bit(key);
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.bulk_raw_writes.push(key, value);
-        self.bulk_raw_prefix_mask.fetch_or(mask, Ordering::Release);
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
@@ -328,14 +329,20 @@ impl PersistenceDataCache {
             return self.try_update_batch_uncached(wrapped);
         }
 
-        let mask = Self::raw_key_prefix_bit(key_prefix);
+        let mut mask = if key_prefix.len() >= 5 {
+            Self::raw_key_prefix_bit(key_prefix)
+        } else {
+            0u64
+        };
+        let shared_ns_bit =
+            (key_prefix.len() >= 5).then(|| raw_storage_key_namespace_bit(key_prefix));
         let mut stack_key = [0u8; 64];
         let prefix_len = key_prefix.len();
         if prefix_len <= stack_key.len() {
             stack_key[..prefix_len].copy_from_slice(key_prefix);
         }
         let mut heap_key = Vec::new();
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.bulk_raw_writes.reserve(
             count,
             count
@@ -346,17 +353,32 @@ impl PersistenceDataCache {
             let total_key_len = prefix_len.saturating_add(suffix.len());
             if total_key_len <= stack_key.len() {
                 stack_key[prefix_len..total_key_len].copy_from_slice(suffix);
-                state
-                    .bulk_raw_writes
-                    .push(&stack_key[..total_key_len], value);
+                let full_key = &stack_key[..total_key_len];
+                if let Some(ns_bit) = shared_ns_bit {
+                    state
+                        .bulk_raw_writes
+                        .push_with_namespace_bit(full_key, value, ns_bit);
+                } else {
+                    mask |= Self::raw_key_prefix_bit(full_key);
+                    state.bulk_raw_writes.push(full_key, value);
+                }
             } else {
                 heap_key.clear();
                 heap_key.extend_from_slice(key_prefix);
                 heap_key.extend_from_slice(suffix);
-                state.bulk_raw_writes.push(&heap_key, value);
+                if let Some(ns_bit) = shared_ns_bit {
+                    state
+                        .bulk_raw_writes
+                        .push_with_namespace_bit(&heap_key, value, ns_bit);
+                } else {
+                    mask |= Self::raw_key_prefix_bit(&heap_key);
+                    state.bulk_raw_writes.push(&heap_key, value);
+                }
             }
         }
-        self.bulk_raw_prefix_mask.fetch_or(mask, Ordering::Release);
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
@@ -382,13 +404,15 @@ impl PersistenceDataCache {
         for (key, _) in &entries {
             mask |= Self::raw_key_prefix_bit(key);
         }
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {
             state.owned_raw_writes.extend(entries);
         }
-        self.bulk_raw_prefix_mask.fetch_or(mask, Ordering::Release);
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
@@ -402,9 +426,11 @@ impl PersistenceDataCache {
         }
 
         let mask = Self::raw_key_prefix_bit(&key);
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.owned_raw_writes.push((key, value));
-        self.bulk_raw_prefix_mask.fetch_or(mask, Ordering::Release);
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
@@ -418,7 +444,7 @@ impl PersistenceDataCache {
         }
 
         let mask = Self::raw_key_prefix_bit(&key);
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if let Some((_, existing_val)) = state
             .singleton_raw_writes
             .iter_mut()
@@ -428,30 +454,33 @@ impl PersistenceDataCache {
             return Ok(());
         }
         state.singleton_raw_writes.push((key, value));
-        self.singleton_raw_prefix_mask
+        self.shared
+            .singleton_raw_prefix_mask
             .fetch_or(mask, Ordering::Release);
         Ok(())
     }
 
     pub(crate) fn merge_bulk_raw_arena(&self, arena: RawWriteArena, raw_mask: u64) {
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if state.bulk_raw_writes.is_empty() {
             state.bulk_raw_writes = arena;
         } else {
             state.bulk_raw_writes.append_arena(&arena);
         }
-        self.bulk_raw_prefix_mask
+        self.shared
+            .bulk_raw_prefix_mask
             .fetch_or(raw_mask, Ordering::Release);
     }
 
     pub(crate) fn merge_owned_raw_entries(&self, entries: Vec<(Vec<u8>, Vec<u8>)>, raw_mask: u64) {
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {
             state.owned_raw_writes.extend(entries);
         }
-        self.bulk_raw_prefix_mask
+        self.shared
+            .bulk_raw_prefix_mask
             .fetch_or(raw_mask, Ordering::Release);
     }
 
@@ -459,7 +488,7 @@ impl PersistenceDataCache {
     where
         I: IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
     {
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         for (k, v) in entries {
             if let Some((_, existing_val)) = state
                 .singleton_raw_writes
@@ -472,7 +501,8 @@ impl PersistenceDataCache {
             }
         }
         if singleton_mask != 0 {
-            self.singleton_raw_prefix_mask
+            self.shared
+                .singleton_raw_prefix_mask
                 .fetch_or(singleton_mask, Ordering::Release);
         }
     }
@@ -495,10 +525,11 @@ impl PersistenceDataCache {
             return self.try_update_batch_uncached(wrapped);
         }
 
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.owned_raw_writes.extend(entries);
         // Mark bulk_raw_prefix_mask non-zero so merge_from_child/commit_and_drain see staged commit-only puts.
-        self.bulk_raw_prefix_mask
+        self.shared
+            .bulk_raw_prefix_mask
             .fetch_or(1u64 << 63, Ordering::Release);
         Ok(())
     }
@@ -525,13 +556,14 @@ impl PersistenceDataCache {
             return self.try_update_batch_uncached(wrapped);
         }
 
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if state.owned_raw_writes.is_empty() {
             state.owned_raw_writes = entries;
         } else {
             state.owned_raw_writes.extend(entries);
         }
-        self.bulk_raw_prefix_mask
+        self.shared
+            .bulk_raw_prefix_mask
             .fetch_or(1u64 << 63, Ordering::Release);
         Ok(())
     }
@@ -548,7 +580,7 @@ impl PersistenceDataCache {
             &[(Vec<u8>, Vec<u8>)],
         ) -> R,
     ) -> R {
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         let mut entries: Vec<(&StorageKey, Option<&[u8]>)> =
             Vec::with_capacity(state.dictionary.len());
         let mut needs_cow = false;
@@ -598,6 +630,46 @@ impl PersistenceDataCache {
         )
     }
 
+    /// Takes staged raw writes in canonical last-write-wins precedence order:
+    /// `bulk_raw_writes` -> `owned_raw_writes` -> `singleton_raw_writes`.
+    fn take_ordered_raw_puts(&self, state: &mut InnerState) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let raw_arena = std::mem::take(&mut state.bulk_raw_writes);
+        let owned_puts = std::mem::take(&mut state.owned_raw_writes);
+        let singleton_puts = std::mem::take(&mut state.singleton_raw_writes);
+        state.raw_write_index.get_mut().clear();
+        if !raw_arena.is_empty() || !owned_puts.is_empty() {
+            self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+        }
+        if !singleton_puts.is_empty() {
+            self.shared
+                .singleton_raw_prefix_mask
+                .store(0, Ordering::Release);
+        }
+        let mut raw_puts = if raw_arena.is_empty() {
+            owned_puts
+        } else {
+            let mut combined = Vec::with_capacity(
+                raw_arena
+                    .len()
+                    .saturating_add(owned_puts.len())
+                    .saturating_add(singleton_puts.len()),
+            );
+            for (k, v) in raw_arena.iter() {
+                combined.push((k.to_vec(), v.to_vec()));
+            }
+            combined.extend(owned_puts);
+            combined
+        };
+        if !singleton_puts.is_empty() {
+            if raw_puts.is_empty() {
+                raw_puts = singleton_puts;
+            } else {
+                raw_puts.extend(singleton_puts);
+            }
+        }
+        raw_puts
+    }
+
     /// Owned-raw variant that hands over staged raw puts for backends opting into
     /// `supports_owned_raw_commit()` without copying already-owned `(Vec<u8>, Vec<u8>)`
     /// batches.
@@ -605,32 +677,8 @@ impl PersistenceDataCache {
         &self,
         f: impl FnOnce(&mut [(&StorageKey, Option<&[u8]>)], Vec<(Vec<u8>, Vec<u8>)>) -> R,
     ) -> R {
-        let mut state = self.state.write();
-        let raw_arena = std::mem::take(&mut state.bulk_raw_writes);
-        let owned_puts = std::mem::take(&mut state.owned_raw_writes);
-        let singleton_puts = std::mem::take(&mut state.singleton_raw_writes);
-        let mut raw_puts = owned_puts;
-        if !raw_arena.is_empty() {
-            if raw_puts.is_empty() {
-                raw_puts = raw_arena.to_owned_pairs();
-            } else {
-                raw_puts.reserve(raw_arena.len());
-                for (k, v) in raw_arena.iter() {
-                    raw_puts.push((k.to_vec(), v.to_vec()));
-                }
-            }
-        }
-        if !raw_puts.is_empty() {
-            self.bulk_raw_prefix_mask.store(0, Ordering::Release);
-        }
-        if !singleton_puts.is_empty() {
-            self.singleton_raw_prefix_mask.store(0, Ordering::Release);
-            if raw_puts.is_empty() {
-                raw_puts = singleton_puts;
-            } else {
-                raw_puts.extend(singleton_puts);
-            }
-        }
+        let mut state = self.shared.inner.write();
+        let raw_puts = self.take_ordered_raw_puts(&mut state);
         let mut entries: Vec<(&StorageKey, Option<&[u8]>)> =
             Vec::with_capacity(state.dictionary.len());
         let mut needs_cow = false;
@@ -677,37 +725,17 @@ impl PersistenceDataCache {
     pub(crate) fn drain_owned_entry_changes(
         &self,
     ) -> (Vec<(Vec<u8>, Option<Vec<u8>>)>, Vec<(Vec<u8>, Vec<u8>)>) {
-        let mut state = self.state.write();
-        let raw_arena = std::mem::take(&mut state.bulk_raw_writes);
-        let owned_puts = std::mem::take(&mut state.owned_raw_writes);
-        let singleton_puts = std::mem::take(&mut state.singleton_raw_writes);
-        let mut raw_puts = owned_puts;
-        if !raw_arena.is_empty() {
-            if raw_puts.is_empty() {
-                raw_puts = raw_arena.to_owned_pairs();
-            } else {
-                raw_puts.reserve(raw_arena.len());
-                for (k, v) in raw_arena.iter() {
-                    raw_puts.push((k.to_vec(), v.to_vec()));
-                }
-            }
-        }
-        if !raw_puts.is_empty() {
-            self.bulk_raw_prefix_mask.store(0, Ordering::Release);
-        }
-        if !singleton_puts.is_empty() {
-            self.singleton_raw_prefix_mask.store(0, Ordering::Release);
-            if raw_puts.is_empty() {
-                raw_puts = singleton_puts;
-            } else {
-                raw_puts.extend(singleton_puts);
-            }
-        }
+        let mut state = self.shared.inner.write();
+        let raw_puts = self.take_ordered_raw_puts(&mut state);
         let dict = std::mem::take(&mut state.dictionary);
         state.live_cells.clear();
         state.state_root_dict_prefix_mask = 0;
-        self.dictionary_non_empty.store(false, Ordering::Release);
-        self.pending_native_writes_mask.store(0, Ordering::Release);
+        self.shared
+            .dictionary_non_empty
+            .store(false, Ordering::Release);
+        self.shared
+            .pending_native_writes_mask
+            .store(0, Ordering::Release);
         let mut entries = Vec::with_capacity(dict.len());
         for (key, trackable) in dict {
             match trackable.state {
@@ -730,8 +758,8 @@ impl PersistenceDataCache {
         }
         self.refresh_if_store_changed();
 
-        let missing: Vec<StorageKey> = if self.dictionary_non_empty.load(Ordering::Acquire) {
-            let state = self.state.read();
+        let missing: Vec<StorageKey> = if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            let state = self.shared.inner.read();
             keys.iter()
                 .filter(|key| !state.dictionary.contains_key(*key))
                 .cloned()
@@ -744,7 +772,7 @@ impl PersistenceDataCache {
         }
 
         let fetched = self.try_multi_get_unobserved(&missing);
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         let mut inserted_any = false;
         for (key, item_opt) in missing.into_iter().zip(fetched) {
             if state.dictionary.len() < self.config.max_entries
@@ -767,7 +795,9 @@ impl PersistenceDataCache {
             }
         }
         if inserted_any {
-            self.dictionary_non_empty.store(true, Ordering::Release);
+            self.shared
+                .dictionary_non_empty
+                .store(true, Ordering::Release);
         }
     }
 }

@@ -46,6 +46,11 @@ pub struct ExecutionContextState {
     /// Indicates whether this context is whitelisted for fixed fees
     pub whitelisted: bool,
 
+    /// Cached `WitnessCondition::CalledByEntry` truth for this context:
+    /// `true` for entry contexts (`calling_context.is_none()`) and direct
+    /// callees of an entry context.
+    pub called_by_entry: bool,
+
     /// Name of the method currently executing
     pub method_name: Option<String>,
 
@@ -98,6 +103,7 @@ impl ExecutionContextState {
             notification_count: 0,
             is_dynamic_call: false,
             whitelisted: false,
+            called_by_entry: true,
             method_name: None,
             argument_count: 0,
             return_type: None,

@@ -424,6 +424,8 @@ pub struct ApplicationEngine {
     next_iterator_id: u32,
     current_script_hash: Option<UInt160>,
     calling_script_hash: Option<UInt160>,
+    /// Cached `WitnessCondition::CalledByEntry` truth for the active execution context.
+    current_called_by_entry: bool,
     /// Explicitly set calling script hash override that persists across
     /// `refresh_context_tracking` when no execution context exists.
     native_calling_override: Option<UInt160>,

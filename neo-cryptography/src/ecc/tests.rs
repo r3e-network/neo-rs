@@ -409,3 +409,32 @@ fn ec_point_validates_serde_deserialize_and_infinity_is_non_empty() {
         vec![0x00]
     );
 }
+
+#[test]
+fn verify_prehash_uses_cached_verifying_key_and_rejects_forged_uncompressed_y() {
+    use crate::{Crypto, Secp256r1Crypto};
+
+    let _guard = VALIDATED_P256_POINTS_TEST_LOCK.lock();
+    validated_p256_points().clear();
+
+    let signing_key = p256_signing_key();
+    let affine = *signing_key.verifying_key().as_affine();
+    let compressed = affine.to_sec1_point(true).as_bytes().to_vec();
+    let uncompressed = affine.to_sec1_point(false).as_bytes().to_vec();
+    let msg = b"cached-verifying-key-prehash";
+    let digest = Crypto::sha256(msg);
+    let sig: P256Signature = signing_key.sign(msg);
+    let sig_raw: [u8; 64] = sig.to_bytes().into();
+
+    // Cold and warm calls on both compressed and uncompressed SEC1 encodings must match.
+    assert!(Secp256r1Crypto::verify_prehash(&digest, &sig_raw, &compressed).unwrap());
+    assert!(Secp256r1Crypto::verify_prehash(&digest, &sig_raw, &compressed).unwrap());
+    assert!(Secp256r1Crypto::verify_prehash(&digest, &sig_raw, &uncompressed).unwrap());
+    assert!(Secp256r1Crypto::verify_prehash(&digest, &sig_raw, &uncompressed).unwrap());
+
+    // Forge an off-curve uncompressed point sharing the exact same X and Y-parity bit.
+    let mut forged = uncompressed.clone();
+    forged[33] ^= 0x01; // Alters Y while preserving lowest parity bit forged[64] & 1.
+    assert!(Secp256r1Crypto::verify_prehash(&digest, &sig_raw, &forged).is_err());
+    assert!(ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &forged).is_err());
+}

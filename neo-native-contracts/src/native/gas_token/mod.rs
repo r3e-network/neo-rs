@@ -361,14 +361,16 @@ impl GasToken {
         StorageKey::create(Self::ID, PREFIX_TOTAL_SUPPLY)
     }
 
-    fn total_supply_suffix() -> Vec<u8> {
-        vec![PREFIX_TOTAL_SUPPLY]
+    #[inline]
+    fn total_supply_suffix() -> [u8; 1] {
+        [PREFIX_TOTAL_SUPPLY]
     }
 
-    fn account_suffix(account: &UInt160) -> Vec<u8> {
-        let mut suffix = Vec::with_capacity(1 + neo_primitives::UINT160_SIZE);
-        suffix.push(ACCOUNT_PREFIX);
-        suffix.extend_from_slice(&account.as_bytes());
+    #[inline]
+    fn account_suffix(account: &UInt160) -> [u8; 1 + neo_primitives::UINT160_SIZE] {
+        let mut suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+        suffix[0] = ACCOUNT_PREFIX;
+        suffix[1..].copy_from_slice(&account.as_bytes());
         suffix
     }
 
@@ -413,7 +415,7 @@ impl GasToken {
 
     /// Encodes an `AccountState` with `i128` balance into a stack buffer matching `BinarySerializer`.
     #[inline]
-    pub(crate) fn encode_account_state_i128_fast(balance: i128) -> ([u8; 20], usize) {
+    pub fn encode_account_state_i128_fast(balance: i128) -> ([u8; 20], usize) {
         let mut buf = [0u8; 20];
         buf[0] = neo_vm::StackItemType::Struct.to_byte();
         buf[1] = 1;
@@ -509,6 +511,25 @@ impl GasToken {
                 .map(|balance| (balance, true)),
             None => Some((0, false)),
         }
+    }
+
+    /// Encodes the raw 25-byte serialized storage key (`id_le || ACCOUNT_PREFIX || account`)
+    /// for a GAS account balance without heap allocation.
+    #[inline]
+    pub fn raw_account_key(account: &UInt160) -> [u8; 4 + 1 + neo_primitives::UINT160_SIZE] {
+        let mut raw = [0u8; 4 + 1 + neo_primitives::UINT160_SIZE];
+        raw[..4].copy_from_slice(&Self::ID.to_le_bytes());
+        raw[4] = ACCOUNT_PREFIX;
+        raw[5..].copy_from_slice(&account.as_bytes());
+        raw
+    }
+
+    /// Encodes the raw 5-byte serialized storage key (`id_le || PREFIX_TOTAL_SUPPLY`)
+    /// for GAS `totalSupply` without heap allocation.
+    #[inline]
+    pub const fn raw_total_supply_key() -> [u8; 5] {
+        let id = Self::ID.to_le_bytes();
+        [id[0], id[1], id[2], id[3], PREFIX_TOTAL_SUPPLY]
     }
 
     /// Encodes a single `GasToken` account balance `(StorageKey, StorageItem)` pair.

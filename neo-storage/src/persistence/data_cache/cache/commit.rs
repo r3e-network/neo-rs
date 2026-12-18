@@ -63,7 +63,9 @@ impl PersistenceDataCache {
                     }
                     match Self::apply_add_in_state(state, key, trackable.item) {
                         Ok(()) => {
-                            self.dictionary_non_empty.store(true, Ordering::Release);
+                            self.shared
+                                .dictionary_non_empty
+                                .store(true, Ordering::Release);
                             self.mark_pending_contract_write(contract_id);
                         }
                         Err(_) => warn!("attempted to add to read-only PersistenceDataCache"),
@@ -80,7 +82,9 @@ impl PersistenceDataCache {
                         cache.put(key.clone(), trackable.item.clone(), size);
                     }
                     if Self::apply_update_in_state(state, key, trackable.item).is_ok() {
-                        self.dictionary_non_empty.store(true, Ordering::Release);
+                        self.shared
+                            .dictionary_non_empty
+                            .store(true, Ordering::Release);
                         self.mark_pending_contract_write(contract_id);
                     }
                 }
@@ -194,7 +198,7 @@ impl PersistenceDataCache {
 
         let mut deferred_deletes: Vec<StorageKey> = Vec::new();
         {
-            let mut state = self.state.write();
+            let mut state = self.shared.inner.write();
             self.merge_entries_into_locked_state(
                 &mut state,
                 entries,
@@ -280,9 +284,11 @@ impl PersistenceDataCache {
 
     fn apply_add(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         let contract_id = key.id;
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         Self::apply_add_in_state(&mut state, key, value)?;
-        self.dictionary_non_empty.store(true, Ordering::Release);
+        self.shared
+            .dictionary_non_empty
+            .store(true, Ordering::Release);
         self.mark_pending_contract_write(contract_id);
         Ok(())
     }
@@ -394,12 +400,14 @@ impl PersistenceDataCache {
 
                 let notifications: Vec<(StorageKey, StorageItem)> = entries.clone();
                 {
-                    let mut state = self.state.write();
+                    let mut state = self.shared.inner.write();
                     state.dictionary.reserve(entries.len());
                     for (key, value) in entries {
                         let contract_id = key.id;
                         if Self::apply_update_in_state(&mut state, key, value).is_ok() {
-                            self.dictionary_non_empty.store(true, Ordering::Release);
+                            self.shared
+                                .dictionary_non_empty
+                                .store(true, Ordering::Release);
                             self.mark_pending_contract_write(contract_id);
                         }
                     }
@@ -418,12 +426,14 @@ impl PersistenceDataCache {
             }
         }
 
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.dictionary.reserve(entries.len());
         for (key, value) in entries {
             let contract_id = key.id;
             if Self::apply_update_in_state(&mut state, key, value).is_ok() {
-                self.dictionary_non_empty.store(true, Ordering::Release);
+                self.shared
+                    .dictionary_non_empty
+                    .store(true, Ordering::Release);
                 self.mark_pending_contract_write(contract_id);
             }
         }
@@ -463,7 +473,7 @@ impl PersistenceDataCache {
             }
             return Ok(());
         }
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.dictionary.reserve(entries.len());
         for (key, value, existed) in entries {
             let contract_id = key.id;
@@ -473,7 +483,9 @@ impl PersistenceDataCache {
                 Self::apply_add_in_state(&mut state, key, value)
             };
             result?;
-            self.dictionary_non_empty.store(true, Ordering::Release);
+            self.shared
+                .dictionary_non_empty
+                .store(true, Ordering::Release);
             self.mark_pending_contract_write(contract_id);
         }
         Ok(())
@@ -506,7 +518,7 @@ impl PersistenceDataCache {
             return Ok(());
         }
         let observer = self.current_access_observer();
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.dictionary.reserve(N);
         for (key, value, existed) in entries {
             let contract_id = key.id;
@@ -520,7 +532,9 @@ impl PersistenceDataCache {
                 Self::apply_add_in_state(&mut state, key, item)
             };
             result?;
-            self.dictionary_non_empty.store(true, Ordering::Release);
+            self.shared
+                .dictionary_non_empty
+                .store(true, Ordering::Release);
             self.mark_pending_contract_write(contract_id);
         }
         Ok(())
@@ -556,7 +570,7 @@ impl PersistenceDataCache {
         }
         let observer = self.current_access_observer();
         {
-            let mut state = self.state.write();
+            let mut state = self.shared.inner.write();
             let InnerState {
                 dictionary,
                 live_cells,
@@ -598,7 +612,9 @@ impl PersistenceDataCache {
                 Some(&entry.item),
             );
             entry.state = new_state;
-            self.dictionary_non_empty.store(true, Ordering::Release);
+            self.shared
+                .dictionary_non_empty
+                .store(true, Ordering::Release);
             self.mark_pending_contract_write(key.id);
         }
         if let Some(observer) = observer {
@@ -661,9 +677,11 @@ impl PersistenceDataCache {
 
     fn apply_update(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         let contract_id = key.id;
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         Self::apply_update_in_state(&mut state, key, value)?;
-        self.dictionary_non_empty.store(true, Ordering::Release);
+        self.shared
+            .dictionary_non_empty
+            .store(true, Ordering::Release);
         self.mark_pending_contract_write(contract_id);
         Ok(())
     }
@@ -690,7 +708,7 @@ impl PersistenceDataCache {
         use hashbrown::hash_map::Entry;
 
         {
-            let mut state = self.state.write();
+            let mut state = self.shared.inner.write();
             let InnerState {
                 dictionary,
                 live_cells,
@@ -707,7 +725,9 @@ impl PersistenceDataCache {
                                 live_cells.remove(&removed_key);
                             }
                             if dictionary.is_empty() {
-                                self.dictionary_non_empty.store(false, Ordering::Release);
+                                self.shared
+                                    .dictionary_non_empty
+                                    .store(false, Ordering::Release);
                             }
                             log_watched_storage_event(
                                 "delete",
@@ -728,7 +748,9 @@ impl PersistenceDataCache {
                             let entry = occupied.get_mut();
                             entry.item = StorageItem::default();
                             entry.state = TrackState::Deleted;
-                            self.dictionary_non_empty.store(true, Ordering::Release);
+                            self.shared
+                                .dictionary_non_empty
+                                .store(true, Ordering::Release);
                             self.mark_pending_contract_write(contract_id);
                             if !live_cells.is_empty() {
                                 live_cells.remove(key);
@@ -780,7 +802,7 @@ impl PersistenceDataCache {
             return;
         }
 
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         if !state.live_cells.is_empty() {
             state.live_cells.remove(key);
         }
@@ -792,7 +814,9 @@ impl PersistenceDataCache {
             TrackState::Added => {
                 state.dictionary.remove(key);
                 if state.dictionary.is_empty() {
-                    self.dictionary_non_empty.store(false, Ordering::Release);
+                    self.shared
+                        .dictionary_non_empty
+                        .store(false, Ordering::Release);
                 }
                 log_watched_storage_event(
                     "delete",
@@ -812,7 +836,9 @@ impl PersistenceDataCache {
                     key.clone(),
                     Trackable::new(StorageItem::default(), TrackState::Deleted),
                 );
-                self.dictionary_non_empty.store(true, Ordering::Release);
+                self.shared
+                    .dictionary_non_empty
+                    .store(true, Ordering::Release);
                 self.mark_pending_contract_write(contract_id);
                 log_watched_storage_event(
                     "delete",
@@ -867,12 +893,16 @@ impl PersistenceDataCache {
                 parent.merge_tracked_items(&tracked);
             }
             let (raw_mask, singleton_mask, raw_puts, owned_puts, singleton_puts) = {
-                let mut state = self.state.write();
-                let mask = self.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
-                let singleton_mask = self.singleton_raw_prefix_mask.swap(0, Ordering::AcqRel);
+                let mut state = self.shared.inner.write();
+                let mask = self.shared.bulk_raw_prefix_mask.swap(0, Ordering::AcqRel);
+                let singleton_mask = self
+                    .shared
+                    .singleton_raw_prefix_mask
+                    .swap(0, Ordering::AcqRel);
                 let puts = std::mem::take(&mut state.bulk_raw_writes);
                 let owned = std::mem::take(&mut state.owned_raw_writes);
                 let singletons = std::mem::take(&mut state.singleton_raw_writes);
+                state.raw_write_index.get_mut().clear();
                 (mask, singleton_mask, puts, owned, singletons)
             };
             if !raw_puts.is_empty() {
@@ -916,9 +946,12 @@ impl PersistenceDataCache {
         } else if let Some(apply) = &self.commit_apply {
             let mut tracked = self.tracked_items();
             let (raw_puts, owned_puts, singleton_puts) = {
-                let mut state = self.state.write();
-                self.bulk_raw_prefix_mask.store(0, Ordering::Release);
-                self.singleton_raw_prefix_mask.store(0, Ordering::Release);
+                let mut state = self.shared.inner.write();
+                self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+                self.shared
+                    .singleton_raw_prefix_mask
+                    .store(0, Ordering::Release);
+                state.raw_write_index.get_mut().clear();
                 (
                     std::mem::take(&mut state.bulk_raw_writes),
                     std::mem::take(&mut state.owned_raw_writes),
@@ -951,18 +984,20 @@ impl PersistenceDataCache {
             }
         }
 
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         let InnerState {
             dictionary,
             live_cells,
             bulk_raw_writes,
             owned_raw_writes,
             singleton_raw_writes,
+            raw_write_index,
             state_root_dict_prefix_mask,
         } = &mut *state;
         bulk_raw_writes.clear();
         owned_raw_writes.clear();
         singleton_raw_writes.clear();
+        raw_write_index.get_mut().clear();
         *state_root_dict_prefix_mask = 0;
         dictionary.retain(|_, trackable| match trackable.state {
             TrackState::Added | TrackState::Changed => {
@@ -976,26 +1011,39 @@ impl PersistenceDataCache {
             live_cells.retain(|key, _| dictionary.contains_key(key));
         }
         if dictionary.is_empty() {
-            self.dictionary_non_empty.store(false, Ordering::Release);
+            self.shared
+                .dictionary_non_empty
+                .store(false, Ordering::Release);
         }
-        self.bulk_raw_prefix_mask.store(0, Ordering::Release);
-        self.singleton_raw_prefix_mask.store(0, Ordering::Release);
-        self.pending_native_writes_mask.store(0, Ordering::Release);
+        self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+        self.shared
+            .singleton_raw_prefix_mask
+            .store(0, Ordering::Release);
+        self.shared
+            .pending_native_writes_mask
+            .store(0, Ordering::Release);
     }
 
     /// Resets the cache for reuse.
     pub fn reset(&self) {
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         state.dictionary.clear();
         state.live_cells.clear();
         state.bulk_raw_writes.clear();
         state.owned_raw_writes.clear();
         state.singleton_raw_writes.clear();
+        state.raw_write_index.get_mut().clear();
         state.state_root_dict_prefix_mask = 0;
-        self.dictionary_non_empty.store(false, Ordering::Release);
-        self.bulk_raw_prefix_mask.store(0, Ordering::Release);
-        self.singleton_raw_prefix_mask.store(0, Ordering::Release);
-        self.pending_native_writes_mask.store(0, Ordering::Release);
+        self.shared
+            .dictionary_non_empty
+            .store(false, Ordering::Release);
+        self.shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+        self.shared
+            .singleton_raw_prefix_mask
+            .store(0, Ordering::Release);
+        self.shared
+            .pending_native_writes_mask
+            .store(0, Ordering::Release);
         drop(state);
         self.clear_read_cache();
         if let Some(ref cache) = self.hot_key_cache {
@@ -1016,7 +1064,7 @@ impl PersistenceDataCache {
     where
         W: crate::persistence::write_store::WriteStore<Vec<u8>, Vec<u8>> + ?Sized,
     {
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         let mut any_written = false;
         for (key, trackable) in &state.dictionary {
             match trackable.state {

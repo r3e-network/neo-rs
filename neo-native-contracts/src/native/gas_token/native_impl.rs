@@ -309,6 +309,202 @@ impl GasToken {
         emit_gas_transfer_notification_i128(engine, contract_hash, Some(from), Some(to), amount)?;
         Ok(Some(true))
     }
+
+    fn emit_canonical_transfer_and_callback_i64(
+        &self,
+        engine: &mut ApplicationEngine,
+        contract_hash: UInt160,
+        from: &UInt160,
+        to: &UInt160,
+        amount_i64: i64,
+        data: &StackItem,
+    ) -> CoreResult<()> {
+        let from_item = StackItem::from_byte_string(from.to_bytes());
+        let to_item = StackItem::from_byte_string(to.to_bytes());
+        let amount_item = StackItem::from_i64(amount_i64);
+        engine
+            .send_notification(
+                contract_hash,
+                "Transfer".to_string(),
+                vec![from_item, to_item, amount_item],
+            )
+            .map_err(CoreError::native_contract)?;
+        if engine.is_deployed_contract_cached(to)? {
+            engine.queue_contract_call_from_native(
+                contract_hash,
+                *to,
+                "onNEP17Payment",
+                false,
+                vec![
+                    StackItem::from_byte_string(from.to_bytes()),
+                    StackItem::from_i64(amount_i64),
+                    data.clone(),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    fn try_transfer_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        args: &[StackItem],
+    ) -> Option<CoreResult<StackItem>> {
+        if args.len() != 4 || Self::has_watched_account() {
+            return None;
+        }
+        let StackItem::ByteString(from_bytes) = &args[0] else {
+            return None;
+        };
+        if from_bytes.len() != neo_primitives::UINT160_SIZE {
+            return None;
+        }
+        let StackItem::ByteString(to_bytes) = &args[1] else {
+            return None;
+        };
+        if to_bytes.len() != neo_primitives::UINT160_SIZE {
+            return None;
+        }
+        let StackItem::Integer(neo_vm::stack_item::VmInteger::Small(amount_i64)) = &args[2] else {
+            return None;
+        };
+        if *amount_i64 < 0 {
+            return None;
+        }
+        let Ok(from) = UInt160::from_bytes(from_bytes) else {
+            return None;
+        };
+        let Ok(to) = UInt160::from_bytes(to_bytes) else {
+            return None;
+        };
+        let amount_i64 = *amount_i64;
+        let amount = i128::from(amount_i64);
+        let data = &args[3];
+
+        let _guard = match SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer) {
+            Ok(guard) => guard,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let witness_verified = if engine.get_calling_script_hash() == Some(from) {
+            true
+        } else {
+            match engine.check_witness_hash(&from) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            }
+        };
+        if !witness_verified {
+            return Some(Ok(StackItem::from_bool(false)));
+        }
+
+        let contract_hash = self.hash();
+        if amount == 0 {
+            return Some(
+                self.emit_canonical_transfer_and_callback_i64(
+                    engine,
+                    contract_hash,
+                    &from,
+                    &to,
+                    0,
+                    data,
+                )
+                .map(|()| StackItem::from_bool(true)),
+            );
+        }
+
+        let snapshot = engine.snapshot_cache();
+        let from_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &from);
+        let from_balance = match snapshot.try_get(&from_key) {
+            Some(item) => {
+                let val = Self::decode_account_balance_i128_fast(item.value_bytes().as_ref())?;
+                if val < 0 {
+                    return None;
+                }
+                val
+            }
+            None => return Some(Ok(StackItem::from_bool(false))),
+        };
+        if from_balance < amount {
+            return Some(Ok(StackItem::from_bool(false)));
+        }
+
+        if from == to {
+            from_balance.checked_add(amount)?;
+            drop(snapshot);
+            return Some(
+                self.emit_canonical_transfer_and_callback_i64(
+                    engine,
+                    contract_hash,
+                    &from,
+                    &to,
+                    amount_i64,
+                    data,
+                )
+                .map(|()| StackItem::from_bool(true)),
+            );
+        }
+
+        let to_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &to);
+        let (to_existed, to_balance) = match snapshot.try_get(&to_key) {
+            Some(item) => {
+                let val = Self::decode_account_balance_i128_fast(item.value_bytes().as_ref())?;
+                if val < 0 {
+                    return None;
+                }
+                (true, val)
+            }
+            None => (false, 0i128),
+        };
+        let new_from = from_balance - amount;
+        let new_to = to_balance.checked_add(amount)?;
+        drop(snapshot);
+
+        let context = StorageContext {
+            id: Self::ID,
+            is_read_only: false,
+        };
+        let (to_buf, to_len) = Self::encode_account_state_i128_fast(new_to);
+        let write_result = if new_from == 0 {
+            let mut from_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+            from_suffix[0] = ACCOUNT_PREFIX;
+            from_suffix[1..].copy_from_slice(&from.as_bytes());
+            engine
+                .delete_storage_item(&context, &from_suffix)
+                .and_then(|()| {
+                    engine.put_native_storage_item_with_hint(
+                        &context,
+                        to_key,
+                        to_buf[..to_len].to_vec(),
+                        to_existed,
+                    )
+                })
+        } else {
+            let (from_buf, from_len) = Self::encode_account_state_i128_fast(new_from);
+            engine.put_native_storage_items_batch_with_hints_array(
+                &context,
+                [
+                    (from_key, from_buf[..from_len].to_vec(), true),
+                    (to_key, to_buf[..to_len].to_vec(), to_existed),
+                ],
+            )
+        };
+        if let Err(err) = write_result {
+            return Some(Err(err));
+        }
+
+        Some(
+            self.emit_canonical_transfer_and_callback_i64(
+                engine,
+                contract_hash,
+                &from,
+                &to,
+                amount_i64,
+                data,
+            )
+            .map(|()| StackItem::from_bool(true)),
+        )
+    }
 }
 
 impl NativeContract for GasToken {
@@ -321,6 +517,47 @@ impl NativeContract for GasToken {
 
     fn id(&self) -> i32 {
         Self::ID
+    }
+
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<StackItem>> {
+        match method {
+            "transfer" => self.try_transfer_stack_items(engine, args),
+            "balanceOf" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(bytes).ok()?;
+                let snapshot = engine.snapshot_cache();
+                let bal = self.balance_of_i128_snapshot(snapshot.as_ref(), &account)?;
+                Some(Ok(if let Ok(small) = i64::try_from(bal) {
+                    StackItem::from_i64(small)
+                } else {
+                    StackItem::from_int(BigInt::from(bal))
+                }))
+            }
+            "totalSupply" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                let supply = self.total_supply_i128_snapshot(snapshot.as_ref())?;
+                Some(Ok(if let Ok(small) = i64::try_from(supply) {
+                    StackItem::from_i64(small)
+                } else {
+                    StackItem::from_int(BigInt::from(supply))
+                }))
+            }
+            _ => None,
+        }
     }
 
     fn try_direct_transfer_plain_i128(

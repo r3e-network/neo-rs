@@ -171,7 +171,7 @@ impl PolicyContract {
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
         let mut blocked = std::collections::HashSet::new();
-        let prefix = StorageKey::new(Self::ID, vec![Self::PREFIX_BLOCKED_ACCOUNT]);
+        let prefix = StorageKey::create(Self::ID, Self::PREFIX_BLOCKED_ACCOUNT);
         for (key, _) in snapshot.find(
             Some(&prefix),
             neo_storage::persistence::seek_direction::SeekDirection::Forward,
@@ -308,7 +308,7 @@ impl PolicyContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let prefix = StorageKey::new(Self::ID, Self::whitelist_fee_contract_prefix(contract_hash));
+        let prefix = Self::whitelist_fee_contract_prefix_key(contract_hash);
         snapshot
             .find(
                 Some(&prefix),

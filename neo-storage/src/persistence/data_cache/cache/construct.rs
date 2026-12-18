@@ -38,7 +38,7 @@ impl PersistenceDataCache {
         let window_cap = prefetch_window_capacity(&config);
 
         Self {
-            state: Arc::new(RwLock::new(InnerState::new())),
+            shared: Arc::new(SharedCacheState::new()),
             read_only,
             on_read: OnceLock::new(),
             has_on_read: AtomicBool::new(false),
@@ -65,10 +65,6 @@ impl PersistenceDataCache {
             store_token: 0,
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
-            dictionary_non_empty: Arc::new(AtomicBool::new(false)),
-            bulk_raw_prefix_mask: Arc::new(AtomicU64::new(0)),
-            singleton_raw_prefix_mask: Arc::new(AtomicU64::new(0)),
-            pending_native_writes_mask: Arc::new(AtomicU32::new(0)),
             benefits_from_prewarm: false,
         }
     }
@@ -163,7 +159,8 @@ impl PersistenceDataCache {
     #[inline]
     pub(super) fn mark_pending_contract_write(&self, contract_id: i32) {
         if let Some(bit) = Self::native_contract_bit(contract_id) {
-            self.pending_native_writes_mask
+            self.shared
+                .pending_native_writes_mask
                 .fetch_or(bit, Ordering::Release);
         }
     }
@@ -190,18 +187,28 @@ impl PersistenceDataCache {
             return true;
         }
         if let Some(bit) = Self::native_contract_bit(contract_id) {
-            return (self.pending_native_writes_mask.load(Ordering::Acquire) & bit) != 0;
+            return (self
+                .shared
+                .pending_native_writes_mask
+                .load(Ordering::Acquire)
+                & bit)
+                != 0;
         }
         if !self.has_pending_changes() {
             return false;
         }
-        self.state.read().dictionary.iter().any(|(key, trackable)| {
-            key.id == contract_id
-                && matches!(
-                    trackable.state,
-                    TrackState::Added | TrackState::Changed | TrackState::Deleted
-                )
-        })
+        self.shared
+            .inner
+            .read()
+            .dictionary
+            .iter()
+            .any(|(key, trackable)| {
+                key.id == contract_id
+                    && matches!(
+                        trackable.state,
+                        TrackState::Added | TrackState::Changed | TrackState::Deleted
+                    )
+            })
     }
 
     /// Discards cached reads after the backing store changed outside this cache.
@@ -219,7 +226,7 @@ impl PersistenceDataCache {
         }
 
         {
-            let mut state = self.state.write();
+            let mut state = self.shared.inner.write();
             let InnerState {
                 dictionary,
                 live_cells,
@@ -230,7 +237,9 @@ impl PersistenceDataCache {
                 live_cells.retain(|key, _| dictionary.contains_key(key));
             }
             if dictionary.is_empty() {
-                self.dictionary_non_empty.store(false, Ordering::Release);
+                self.shared
+                    .dictionary_non_empty
+                    .store(false, Ordering::Release);
             }
         }
         if let Some(ref cache) = self.read_cache {
@@ -301,7 +310,7 @@ impl PersistenceDataCache {
         let observer = self.current_access_observer();
         let has_observer = observer.is_some();
         Self {
-            state: Arc::new(RwLock::new(InnerState::new())),
+            shared: Arc::new(SharedCacheState::new()),
             read_only: false,
             on_read: OnceLock::new(),
             has_on_read: AtomicBool::new(false),
@@ -333,10 +342,6 @@ impl PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
-            dictionary_non_empty: Arc::new(AtomicBool::new(false)),
-            bulk_raw_prefix_mask: Arc::new(AtomicU64::new(0)),
-            singleton_raw_prefix_mask: Arc::new(AtomicU64::new(0)),
-            pending_native_writes_mask: Arc::new(AtomicU32::new(0)),
             benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }
@@ -359,12 +364,15 @@ impl PersistenceDataCache {
 
     /// Drains tracked changes and bulk raw writes from a child cache into this cache without cloning.
     pub fn merge_from_child(&self, child: &PersistenceDataCache) {
-        if std::ptr::eq(self, child) {
+        if Arc::ptr_eq(&self.shared, &child.shared) {
             return;
         }
-        let dict_non_empty = child.dictionary_non_empty.load(Ordering::Acquire);
-        let raw_mask = child.bulk_raw_prefix_mask.load(Ordering::Acquire);
-        let singleton_mask = child.singleton_raw_prefix_mask.load(Ordering::Acquire);
+        let dict_non_empty = child.shared.dictionary_non_empty.load(Ordering::Acquire);
+        let raw_mask = child.shared.bulk_raw_prefix_mask.load(Ordering::Acquire);
+        let singleton_mask = child
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire);
         if !dict_non_empty && raw_mask == 0 && singleton_mask == 0 {
             return;
         }
@@ -376,14 +384,26 @@ impl PersistenceDataCache {
             // `child`'s backing Vec/RawWriteArena capacities across block reuse.
             let mut deferred_deletes: Vec<StorageKey> = Vec::new();
             {
-                let mut state = self.state.write();
-                let mut child_state = child.state.write();
+                let mut state = self.shared.inner.write();
+                let mut child_state = child.shared.inner.write();
                 child_state.live_cells.clear();
                 child_state.state_root_dict_prefix_mask = 0;
-                child.pending_native_writes_mask.store(0, Ordering::Release);
-                child.dictionary_non_empty.store(false, Ordering::Release);
-                child.bulk_raw_prefix_mask.store(0, Ordering::Release);
-                child.singleton_raw_prefix_mask.store(0, Ordering::Release);
+                child
+                    .shared
+                    .pending_native_writes_mask
+                    .store(0, Ordering::Release);
+                child
+                    .shared
+                    .dictionary_non_empty
+                    .store(false, Ordering::Release);
+                child
+                    .shared
+                    .bulk_raw_prefix_mask
+                    .store(0, Ordering::Release);
+                child
+                    .shared
+                    .singleton_raw_prefix_mask
+                    .store(0, Ordering::Release);
                 if dict_non_empty && !child_state.dictionary.is_empty() {
                     let len = child_state.dictionary.len();
                     self.merge_entries_into_locked_state(
@@ -403,9 +423,11 @@ impl PersistenceDataCache {
                     if !child_state.owned_raw_writes.is_empty() {
                         state
                             .owned_raw_writes
-                            .extend(child_state.owned_raw_writes.drain(..));
+                            .append(&mut child_state.owned_raw_writes);
                     }
-                    self.bulk_raw_prefix_mask
+                    child_state.raw_write_index.get_mut().clear();
+                    self.shared
+                        .bulk_raw_prefix_mask
                         .fetch_or(raw_mask, Ordering::Release);
                 }
                 if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
@@ -420,7 +442,8 @@ impl PersistenceDataCache {
                             state.singleton_raw_writes.push((k, v));
                         }
                     }
-                    self.singleton_raw_prefix_mask
+                    self.shared
+                        .singleton_raw_prefix_mask
                         .fetch_or(singleton_mask, Ordering::Release);
                 }
             }
@@ -440,13 +463,26 @@ impl PersistenceDataCache {
             Vec<(Vec<u8>, Vec<u8>)>,
             Vec<(Vec<u8>, Vec<u8>)>,
         ) = {
-            let mut child_state = child.state.write();
+            let mut child_state = child.shared.inner.write();
             child_state.live_cells.clear();
             child_state.state_root_dict_prefix_mask = 0;
-            child.pending_native_writes_mask.store(0, Ordering::Release);
-            child.dictionary_non_empty.store(false, Ordering::Release);
-            child.bulk_raw_prefix_mask.store(0, Ordering::Release);
-            child.singleton_raw_prefix_mask.store(0, Ordering::Release);
+            child_state.raw_write_index.get_mut().clear();
+            child
+                .shared
+                .pending_native_writes_mask
+                .store(0, Ordering::Release);
+            child
+                .shared
+                .dictionary_non_empty
+                .store(false, Ordering::Release);
+            child
+                .shared
+                .bulk_raw_prefix_mask
+                .store(0, Ordering::Release);
+            child
+                .shared
+                .singleton_raw_prefix_mask
+                .store(0, Ordering::Release);
             let drained_dict = if !dict_non_empty || child_state.dictionary.is_empty() {
                 Vec::new()
             } else if child_state.dictionary.len() <= INLINE_CAP {
@@ -548,14 +584,17 @@ impl PersistenceDataCache {
 
         let can_stage_raw = self.can_stage_bulk_raw_writes();
         let mut deferred_deletes: Vec<StorageKey> = Vec::new();
-        let mut state = self.state.write();
+        let mut state = self.shared.inner.write();
         for child in children {
-            if std::ptr::eq(self, child.as_ref()) {
+            if Arc::ptr_eq(&self.shared, &child.shared) {
                 continue;
             }
-            let dict_non_empty = child.dictionary_non_empty.load(Ordering::Acquire);
-            let raw_mask = child.bulk_raw_prefix_mask.load(Ordering::Acquire);
-            let singleton_mask = child.singleton_raw_prefix_mask.load(Ordering::Acquire);
+            let dict_non_empty = child.shared.dictionary_non_empty.load(Ordering::Acquire);
+            let raw_mask = child.shared.bulk_raw_prefix_mask.load(Ordering::Acquire);
+            let singleton_mask = child
+                .shared
+                .singleton_raw_prefix_mask
+                .load(Ordering::Acquire);
             if !dict_non_empty && raw_mask == 0 && singleton_mask == 0 {
                 continue;
             }
@@ -565,16 +604,28 @@ impl PersistenceDataCache {
                     self.apply_delete(&key);
                 }
                 self.merge_from_child(child);
-                state = self.state.write();
+                state = self.shared.inner.write();
                 continue;
             }
-            let mut child_state = child.state.write();
+            let mut child_state = child.shared.inner.write();
             child_state.live_cells.clear();
             child_state.state_root_dict_prefix_mask = 0;
-            child.pending_native_writes_mask.store(0, Ordering::Release);
-            child.dictionary_non_empty.store(false, Ordering::Release);
-            child.bulk_raw_prefix_mask.store(0, Ordering::Release);
-            child.singleton_raw_prefix_mask.store(0, Ordering::Release);
+            child
+                .shared
+                .pending_native_writes_mask
+                .store(0, Ordering::Release);
+            child
+                .shared
+                .dictionary_non_empty
+                .store(false, Ordering::Release);
+            child
+                .shared
+                .bulk_raw_prefix_mask
+                .store(0, Ordering::Release);
+            child
+                .shared
+                .singleton_raw_prefix_mask
+                .store(0, Ordering::Release);
             if dict_non_empty && !child_state.dictionary.is_empty() {
                 let len = child_state.dictionary.len();
                 self.merge_entries_into_locked_state(
@@ -594,9 +645,11 @@ impl PersistenceDataCache {
                 if !child_state.owned_raw_writes.is_empty() {
                     state
                         .owned_raw_writes
-                        .extend(child_state.owned_raw_writes.drain(..));
+                        .append(&mut child_state.owned_raw_writes);
                 }
-                self.bulk_raw_prefix_mask
+                child_state.raw_write_index.get_mut().clear();
+                self.shared
+                    .bulk_raw_prefix_mask
                     .fetch_or(raw_mask, Ordering::Release);
             }
             if singleton_mask != 0 && !child_state.singleton_raw_writes.is_empty() {
@@ -611,7 +664,8 @@ impl PersistenceDataCache {
                         state.singleton_raw_writes.push((k, v));
                     }
                 }
-                self.singleton_raw_prefix_mask
+                self.shared
+                    .singleton_raw_prefix_mask
                     .fetch_or(singleton_mask, Ordering::Release);
             }
         }
@@ -627,13 +681,14 @@ impl PersistenceDataCache {
     /// parent's LRU would let speculative fork writes (and speculative reads
     /// that the parent can never invalidate) leak into the parent's view.
     pub fn fork_isolated(&self) -> Self {
-        let state = self.state.read();
+        let state = self.shared.inner.read();
         let cloned_state = InnerState {
             dictionary: state.dictionary.clone(),
             live_cells: InnerState::new().live_cells,
             bulk_raw_writes: state.bulk_raw_writes.clone(),
             owned_raw_writes: state.owned_raw_writes.clone(),
             singleton_raw_writes: state.singleton_raw_writes.clone(),
+            raw_write_index: RwLock::new(RawWriteIndex::default()),
             state_root_dict_prefix_mask: state.state_root_dict_prefix_mask,
         };
         let fork_non_empty = !cloned_state.dictionary.is_empty();
@@ -671,7 +726,17 @@ impl PersistenceDataCache {
         let has_observer = observer.is_some();
 
         Self {
-            state: Arc::new(RwLock::new(cloned_state)),
+            shared: Arc::new(SharedCacheState::from_parts(
+                cloned_state,
+                fork_non_empty,
+                fork_raw_mask,
+                self.shared
+                    .singleton_raw_prefix_mask
+                    .load(Ordering::Acquire),
+                self.shared
+                    .pending_native_writes_mask
+                    .load(Ordering::Acquire),
+            )),
             read_only: self.read_only,
             on_read,
             has_on_read: AtomicBool::new(self.has_on_read.load(Ordering::Acquire)),
@@ -702,14 +767,6 @@ impl PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
-            dictionary_non_empty: Arc::new(AtomicBool::new(fork_non_empty)),
-            bulk_raw_prefix_mask: Arc::new(AtomicU64::new(fork_raw_mask)),
-            singleton_raw_prefix_mask: Arc::new(AtomicU64::new(
-                self.singleton_raw_prefix_mask.load(Ordering::Acquire),
-            )),
-            pending_native_writes_mask: Arc::new(AtomicU32::new(
-                self.pending_native_writes_mask.load(Ordering::Acquire),
-            )),
             benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }

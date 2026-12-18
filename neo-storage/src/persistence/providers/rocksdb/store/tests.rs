@@ -452,3 +452,89 @@ fn stage_commit_only_raw_writes_commits_to_rocksdb() {
 
     assert_eq!(store.try_get(&key).unwrap().to_value(), b"raw-hash");
 }
+
+#[test]
+fn wire_encoded_write_batch_matches_rocksdb_write_batch_bit_for_bit() {
+    let k1 = StorageKey::new(-4, vec![0x01, 0x02]);
+    let k2 = StorageKey::new(7, vec![0xAA; 200]); // triggers multi-byte varint32 (> 127)
+    let k3 = StorageKey::new(7, b"del-me".to_vec());
+    let v1 = b"small-val".as_slice();
+    let v2_owned = vec![0x5Bu8; 16_500]; // triggers 3-byte varint32 (> 16383)
+    let entries = vec![
+        (&k1, Some(v1)),
+        (&k2, Some(v2_owned.as_slice())),
+        (&k3, None),
+    ];
+
+    let mut arena = crate::persistence::data_cache::RawWriteArena::new();
+    arena.push(b"\x00\x00\x00\x80\xf0node1", b"mpt-payload-1");
+    arena.push(b"\x00\x00\x00\x80\xf0node2", b""); // empty value edge case
+
+    let owned = vec![(b"owned-k".to_vec(), b"owned-v".to_vec())];
+    let singletons = vec![(b"\x00\x00\x00\x80\x05".to_vec(), b"root-idx".to_vec())];
+
+    let wire_batch =
+        build_write_batch_from_tracked_and_raw(&entries, Some(&arena), &owned, &singletons);
+
+    let mut ref_batch = WriteBatch::default();
+    for (k, v) in &entries {
+        k.with_serialized_bytes(|raw| match v {
+            Some(val) => ref_batch.put(raw, val),
+            None => ref_batch.delete(raw),
+        });
+    }
+    for (k, v) in arena.iter() {
+        ref_batch.put(k, v);
+    }
+    for (k, v) in owned.iter().chain(singletons.iter()) {
+        ref_batch.put(k, v);
+    }
+
+    assert_eq!(wire_batch.len(), ref_batch.len());
+    assert_eq!(wire_batch.data(), ref_batch.data());
+
+    // Round-trip through a real RocksDB instance including deletes and multi-byte varints.
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = StorageConfig {
+        path: temp.path().join("wire-batch"),
+        ..StorageConfig::default()
+    };
+    let store =
+        RocksDbStore::open(&config, WriteBatchConfig::default(), &None, false, false).unwrap();
+    assert!(store.supports_direct_commit());
+    store.put_raw(k3.to_array(), b"prior".to_vec()).unwrap();
+    let mut entries_mut = entries;
+    store
+        .commit_tracked_and_raw_arena_impl(
+            &mut entries_mut,
+            Some(&arena),
+            &owned,
+            &singletons,
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.try_get(&k1).unwrap().to_value(), v1);
+    assert_eq!(store.try_get(&k2).unwrap().to_value(), v2_owned);
+    assert!(store.try_get(&k3).is_none());
+    assert_eq!(
+        store
+            .try_get(&StorageKey::from_bytes(b"\x00\x00\x00\x80\xf0node1"))
+            .unwrap()
+            .to_value(),
+        b"mpt-payload-1"
+    );
+    assert_eq!(
+        store
+            .try_get(&StorageKey::from_bytes(b"\x00\x00\x00\x80\xf0node2"))
+            .unwrap()
+            .to_value(),
+        b""
+    );
+    assert_eq!(
+        store
+            .try_get(&StorageKey::from_bytes(b"\x00\x00\x00\x80\x05"))
+            .unwrap()
+            .to_value(),
+        b"root-idx"
+    );
+}

@@ -31,10 +31,11 @@ impl MemoryPool {
                     let _ = self.try_remove_unverified(tx_hash);
                 }
 
-                if !tx
-                    .attributes()
-                    .iter()
-                    .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
+                if tx.attributes().is_empty()
+                    || !tx
+                        .attributes()
+                        .iter()
+                        .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
                 {
                     continue;
                 }
@@ -261,7 +262,7 @@ impl MemoryPool {
                 break;
             }
 
-            let hash = item.transaction.hash();
+            let hash = item.priority.hash;
             if !self.unverified.contains_key(&hash) {
                 continue;
             }
@@ -330,31 +331,33 @@ impl MemoryPool {
             }
         }
 
-        let now = SystemTime::now();
-        let mut blocks_till_rebroadcast = BLOCKS_TILL_REBROADCAST.max(1);
-        if self.count() as i32 > self.rebroadcast_multiplier_threshold() {
-            let scaled = (BLOCKS_TILL_REBROADCAST as i64)
-                .saturating_mul(self.count() as i64)
-                .saturating_div(self.rebroadcast_multiplier_threshold() as i64);
-            blocks_till_rebroadcast = scaled.clamp(1, i32::MAX as i64) as i32;
-        }
+        if !reverified_hashes.is_empty() {
+            let now = SystemTime::now();
+            let mut blocks_till_rebroadcast = BLOCKS_TILL_REBROADCAST.max(1);
+            if self.count() as i32 > self.rebroadcast_multiplier_threshold() {
+                let scaled = (BLOCKS_TILL_REBROADCAST as i64)
+                    .saturating_mul(self.count() as i64)
+                    .saturating_div(self.rebroadcast_multiplier_threshold() as i64);
+                blocks_till_rebroadcast = scaled.clamp(1, i32::MAX as i64) as i32;
+            }
 
-        let time_per_block = resolve_time_per_block(snapshot, settings);
-        let rebroadcast_duration = time_per_block
-            .checked_mul(blocks_till_rebroadcast as u32)
-            .unwrap_or_else(|| Duration::from_secs(0));
-        let rebroadcast_cutoff = now
-            .checked_sub(rebroadcast_duration)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+            let time_per_block = resolve_time_per_block(snapshot, settings);
+            let rebroadcast_duration = time_per_block
+                .checked_mul(blocks_till_rebroadcast as u32)
+                .unwrap_or_else(|| Duration::from_secs(0));
+            let rebroadcast_cutoff = now
+                .checked_sub(rebroadcast_duration)
+                .unwrap_or(SystemTime::UNIX_EPOCH);
 
-        for hash in &reverified_hashes {
-            if let Some(stored) = self.verified.get_mut(hash)
-                && stored.last_broadcast_timestamp < rebroadcast_cutoff
-            {
-                if let Some(relay) = &self.transaction_relay {
-                    relay(&stored.transaction);
+            for hash in &reverified_hashes {
+                if let Some(stored) = self.verified.get_mut(hash)
+                    && stored.last_broadcast_timestamp < rebroadcast_cutoff
+                {
+                    if let Some(relay) = &self.transaction_relay {
+                        relay(&stored.transaction);
+                    }
+                    stored.last_broadcast_timestamp = now;
                 }
-                stored.last_broadcast_timestamp = now;
             }
         }
 

@@ -180,6 +180,7 @@ impl ApplicationEngine {
             next_iterator_id: 1,
             current_script_hash: None,
             calling_script_hash: None,
+            current_called_by_entry: true,
             native_calling_override: None,
             entry_script_hash: None,
             invocation_counter: HashMap::new(),
@@ -364,6 +365,7 @@ impl ApplicationEngine {
         self.next_iterator_id = 1;
         self.current_script_hash = None;
         self.calling_script_hash = None;
+        self.current_called_by_entry = true;
         self.native_calling_override = None;
         self.entry_script_hash = None;
         self.invocation_counter.clear();

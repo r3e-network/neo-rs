@@ -182,6 +182,32 @@ impl ProtocolMessage {
         Self::deserialize_payload(command, data)
     }
 
+    fn serialize_payload_into(&self, writer: &mut BinaryWriter) -> P2PResult<()> {
+        match self {
+            Self::Version(p) => p.serialize(writer),
+            Self::Addr(p) => p.serialize(writer),
+            Self::Ping(p) => p.serialize(writer),
+            Self::Pong(p) => p.serialize(writer),
+            Self::GetHeaders(p) => p.serialize(writer),
+            Self::Headers(p) => p.serialize(writer),
+            Self::GetBlocks(p) => p.serialize(writer),
+            Self::Inv(p) => p.serialize(writer),
+            Self::GetData(p) => p.serialize(writer),
+            Self::GetBlockByIndex(p) => p.serialize(writer),
+            Self::NotFound(p) => p.serialize(writer),
+            Self::Transaction(p) => p.serialize(writer),
+            Self::Block(p) => p.serialize(writer),
+            Self::Extensible(p) => p.serialize(writer),
+            Self::FilterLoad(p) => p.serialize(writer),
+            Self::FilterAdd(p) => p.serialize(writer),
+            Self::MerkleBlock(p) => p.serialize(writer),
+            Self::Verack | Self::GetAddr | Self::Mempool | Self::FilterClear => Ok(()),
+            Self::Alert(bytes) | Self::Reject(bytes) => writer.write_bytes(bytes),
+            Self::Unknown { bytes, .. } => writer.write_bytes(bytes),
+        }
+        .map_err(|e| P2PMessageError::Io(e.to_string()))
+    }
+
     fn serialize_payload(&self) -> P2PResult<Vec<u8>> {
         match self {
             Self::Version(p) => serialize_typed(p),
@@ -306,13 +332,37 @@ impl NetworkMessage {
     ///
     /// `allow_compression` mirrors the C# `Message.ToArray(bool)` behaviour.
     pub fn to_bytes(&self, allow_compression: bool) -> P2PResult<Vec<u8>> {
+        let try_compress = allow_compression && self.payload.should_try_compress();
+        let payload_size = self.payload.wire_payload_size();
+        if payload_size > super::message::PAYLOAD_MAX_SIZE {
+            return Err(P2PMessageError::InvalidMessage(format!(
+                "Payload exceeds maximum size ({payload_size} > {})",
+                super::message::PAYLOAD_MAX_SIZE
+            )));
+        }
+        if !try_compress || payload_size <= neo_codec::COMPRESSION_MIN_SIZE {
+            let header_len = 2 + neo_codec::var_int::encoded_len(payload_size as u64);
+            let mut writer = BinaryWriter::with_capacity(header_len + payload_size);
+            writer
+                .write_u8(MessageFlags::NONE.to_byte())
+                .map_err(|e| P2PMessageError::Io(e.to_string()))?;
+            writer
+                .write_u8(self.header.command.to_byte())
+                .map_err(|e| P2PMessageError::Io(e.to_string()))?;
+            writer
+                .write_var_int(payload_size as u64)
+                .map_err(|e| P2PMessageError::Io(e.to_string()))?;
+            self.payload.serialize_payload_into(&mut writer)?;
+            let bytes = writer.into_bytes();
+            if bytes.len() - header_len == payload_size {
+                return Ok(bytes);
+            }
+            return Message::encode_wire_bytes(self.header.command, &bytes[header_len..], false)
+                .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()));
+        }
         let payload_bytes = self.payload.to_bytes()?;
-        Message::encode_wire_bytes(
-            self.header.command,
-            &payload_bytes,
-            allow_compression && self.payload.should_try_compress(),
-        )
-        .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))
+        Message::encode_wire_bytes(self.header.command, &payload_bytes, true)
+            .map_err(|e| P2PMessageError::InvalidMessage(e.to_string()))
     }
 
     /// Decodes a message from raw wire bytes (flags + command + var payload).

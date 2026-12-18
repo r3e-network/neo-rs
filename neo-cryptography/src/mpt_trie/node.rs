@@ -6,7 +6,7 @@ mod tests;
 use super::error::{MptError, MptResult};
 use super::node_type::NodeType;
 use neo_primitives::UInt256;
-use parking_lot::RwLock;
+use smallvec::SmallVec;
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
@@ -27,8 +27,9 @@ pub const MAX_VALUE_LENGTH: usize = MAX_STORAGE_VALUE_SIZE + mem::size_of::<bool
 /// Maximum deserialization recursion depth (key nibble count plus bounded headroom).
 pub const MAX_NODE_DESERIALIZE_DEPTH: usize = MAX_KEY_LENGTH + 16;
 
-#[derive(Debug)]
-pub(super) struct CachedPreimage(pub(super) Vec<u8>);
+/// Inline-capable extension nibble key (`<= 16` nibbles stored inline with the
+/// exact same 24-byte stack footprint as `Vec<u8>`).
+pub(super) type ExtensionKey = SmallVec<[u8; 16]>;
 
 #[derive(Debug)]
 pub(super) enum NodeBody {
@@ -36,7 +37,7 @@ pub(super) enum NodeBody {
     Hash(UInt256),
     Leaf(Vec<u8>),
     Extension {
-        key: Vec<u8>,
+        key: ExtensionKey,
         next: Option<Arc<Node>>,
     },
     Branch(Box<[Option<Arc<Node>>; BRANCH_CHILD_COUNT]>),
@@ -60,8 +61,6 @@ pub struct Node {
     /// Uses a lock-free [`OnceLock`] because a clean node's hash is write-once and read
     /// on every clean-child traversal in the MPT flush hot path.
     pub(super) cached_hash: OnceLock<UInt256>,
-    /// Cached serialized preimage (without reference suffix) for non-fast-commit paths.
-    pub(super) cached_preimage: RwLock<Option<Box<CachedPreimage>>>,
     /// Variant-specific payload.
     pub(super) body: NodeBody,
 }
@@ -94,7 +93,6 @@ impl Clone for Node {
                 dirty: false,
                 reference: self.reference,
                 cached_hash: OnceLock::new(),
-                cached_preimage: RwLock::new(None),
                 body: NodeBody::Hash(*hash),
             },
             NodeBody::Branch(children) => {
@@ -104,7 +102,6 @@ impl Clone for Node {
                     dirty: self.dirty,
                     reference: self.reference,
                     cached_hash: clone_cached_hash(cloned_hash),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Branch(Box::new(std::array::from_fn(|i| {
                         children[i].as_ref().map(Arc::clone)
                     }))),
@@ -117,7 +114,6 @@ impl Clone for Node {
                     dirty: self.dirty,
                     reference: self.reference,
                     cached_hash: clone_cached_hash(cloned_hash),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Extension {
                         key: key.clone(),
                         next: next.as_ref().map(Arc::clone),
@@ -131,7 +127,6 @@ impl Clone for Node {
                     dirty: self.dirty,
                     reference: self.reference,
                     cached_hash: clone_cached_hash(cloned_hash),
-                    cached_preimage: RwLock::new(None),
                     body: NodeBody::Leaf(value.clone()),
                 }
             }
@@ -148,7 +143,6 @@ impl Node {
             dirty: false,
             reference: 0,
             cached_hash: OnceLock::new(),
-            cached_preimage: RwLock::new(None),
             body: NodeBody::Empty,
         }
     }
@@ -168,13 +162,24 @@ impl Node {
             dirty: true,
             reference: 1,
             cached_hash: OnceLock::new(),
-            cached_preimage: RwLock::new(None),
             body: NodeBody::Branch(Box::new([const { None }; BRANCH_CHILD_COUNT])),
         }
     }
 
     /// Creates a new extension node with the given path and child.
     pub fn new_extension(key: Vec<u8>, next: Self) -> MptResult<Self> {
+        Self::new_extension_inline(ExtensionKey::from_vec(key), next)
+    }
+
+    /// Creates a new extension node from a borrowed nibble slice (zero heap allocation
+    /// when `key.len() <= 16`).
+    #[inline]
+    pub fn new_extension_from_slice(key: &[u8], next: Self) -> MptResult<Self> {
+        Self::new_extension_inline(ExtensionKey::from_slice(key), next)
+    }
+
+    #[inline]
+    pub(super) fn new_extension_inline(key: ExtensionKey, next: Self) -> MptResult<Self> {
         if key.is_empty() {
             return Err(MptError::invalid("extension node requires non-empty key"));
         }
@@ -189,7 +194,6 @@ impl Node {
             dirty: true,
             reference: 1,
             cached_hash: OnceLock::new(),
-            cached_preimage: RwLock::new(None),
             body: NodeBody::Extension {
                 key,
                 next: Some(next_arc),
@@ -205,7 +209,6 @@ impl Node {
             dirty: true,
             reference: 1,
             cached_hash: OnceLock::new(),
-            cached_preimage: RwLock::new(None),
             body: NodeBody::Leaf(value),
         }
     }
@@ -218,7 +221,6 @@ impl Node {
             dirty: false,
             reference: 0,
             cached_hash: OnceLock::new(),
-            cached_preimage: RwLock::new(None),
             body: NodeBody::Hash(hash),
         }
     }
@@ -262,12 +264,19 @@ impl Node {
         }
     }
 
-    /// Returns a mutable reference to the extension key for extension nodes.
+    /// Appends `suffix` to an extension node's nibble key in place.
     #[inline]
-    pub fn key_mut(&mut self) -> Option<&mut Vec<u8>> {
-        match &mut self.body {
-            NodeBody::Extension { key, .. } => Some(key),
-            _ => None,
+    pub(super) fn extend_key(&mut self, suffix: &[u8]) {
+        if let NodeBody::Extension { key, .. } = &mut self.body {
+            key.extend_from_slice(suffix);
+        }
+    }
+
+    /// Prepends a single nibble byte to an extension node's key in place.
+    #[inline]
+    pub(super) fn prepend_key_byte(&mut self, byte: u8) {
+        if let NodeBody::Extension { key, .. } = &mut self.body {
+            key.insert(0, byte);
         }
     }
 
@@ -275,17 +284,23 @@ impl Node {
     #[inline]
     pub fn set_key(&mut self, new_key: Vec<u8>) {
         if let NodeBody::Extension { key, .. } = &mut self.body {
-            *key = new_key;
+            *key = ExtensionKey::from_vec(new_key);
         }
     }
 
-    /// Takes the extension key out of an extension node, leaving an empty `Vec`.
+    /// Takes the inline extension key out of an extension node, leaving it empty.
     #[inline]
-    pub fn take_key(&mut self) -> Vec<u8> {
+    pub(super) fn take_key_inline(&mut self) -> ExtensionKey {
         match &mut self.body {
             NodeBody::Extension { key, .. } => std::mem::take(key),
-            _ => Vec::new(),
+            _ => ExtensionKey::new(),
         }
+    }
+
+    /// Takes the extension key out of an extension node, leaving an empty key.
+    #[inline]
+    pub fn take_key(&mut self) -> Vec<u8> {
+        self.take_key_inline().into_vec()
     }
 
     /// Returns the next node handle for an extension node, if present.
@@ -330,6 +345,18 @@ impl Node {
     pub fn set_value(&mut self, new_value: Vec<u8>) {
         if let NodeBody::Leaf(value) = &mut self.body {
             *value = new_value;
+        }
+    }
+
+    /// Overwrites a leaf node's stored value from a borrowed slice in place,
+    /// reusing its existing buffer capacity and marking the node dirty.
+    #[inline]
+    pub(super) fn overwrite_leaf_value_in_place(&mut self, new_value: &[u8]) {
+        if let NodeBody::Leaf(value) = &mut self.body {
+            value.clear();
+            value.extend_from_slice(new_value);
+            self.reference = 1;
+            self.set_dirty();
         }
     }
 

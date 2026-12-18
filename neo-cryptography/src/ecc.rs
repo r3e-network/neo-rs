@@ -20,4 +20,7 @@ pub use ordering::{
     verify_signature_secp256r1,
 };
 pub use point::ECPoint;
-pub(crate) use point::{cached_or_decompress_p256_uncompressed, is_supported_sec1_point};
+pub(crate) use point::{
+    cached_or_decompress_p256_uncompressed, cached_or_decompress_p256_verifying_key,
+    is_supported_sec1_point,
+};

@@ -12,15 +12,22 @@ use neo_native_contracts::{
 use neo_primitives::{TriggerType, UInt160, UInt256};
 use neo_protocol::execution::{ApplicationExecuted, Block};
 use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_storage::persistence::PersistenceDataCache;
+use neo_storage::persistence::{PersistenceDataCache, Store};
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::{NotifyEventArgs, StackItem, VmState};
 use std::sync::Arc;
 
 pub(super) struct EmptyBatchFastState {
     settings: Arc<ProtocolSettings>,
+    config_hardfork_heights: [Option<u32>; Hardfork::COUNT],
     policy_hardfork_heights: [Option<u32>; Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
+    activation_heights: Vec<u32>,
+    max_activation_height: u32,
+    gorgon_enabled_at_init: bool,
+    temp_storage_checked: bool,
     committee_script_hashes: Vec<UInt160>,
+    committee_raw_account_keys: Vec<[u8; 4 + 1 + neo_primitives::UINT160_SIZE]>,
     committee_balances: Vec<Option<i128>>,
     dirty_committee_balances: Vec<bool>,
     total_supply: Option<i128>,
@@ -29,10 +36,11 @@ pub(super) struct EmptyBatchFastState {
     temp_storage_empty: bool,
     can_fast_refresh_committee: bool,
     committee_refresh_key: StorageKey,
+    committee_refresh_raw_key: Vec<u8>,
     encoded_committee: Vec<u8>,
     skip_committee_write: bool,
     dirty_committee_refresh: bool,
-    voter_rewards: Vec<(StorageKey, i128, Option<i128>)>,
+    voter_rewards: Vec<(StorageKey, Vec<u8>, i128, Option<i128>)>,
     dirty_voter_rewards: bool,
     last_current_block: Option<(UInt256, u32)>,
     pending_raw_ledger_writes: Vec<(Vec<u8>, Vec<u8>)>,
@@ -40,23 +48,65 @@ pub(super) struct EmptyBatchFastState {
     gas: GasToken,
 }
 
-/// Cross-block fast-path cache for contiguous single empty blocks persisted via
-/// `NeoSystem::persist_block`.
+/// Cross-block fast-path cache for contiguous empty blocks persisted via
+/// `NeoSystem::persist_block` or `NeoSystem::persist_block_batch`.
 ///
 /// Keyed by `(expected_height, expected_prev_hash)` and invalidated whenever
-/// any canonical or batch persistence path runs, or whenever a block does not
-/// match the expected contiguous tip or crosses a hardfork activation height.
+/// any canonical or non-empty persistence path runs, or whenever a block does
+/// not match the expected contiguous tip or crosses a hardfork activation height.
 pub(crate) struct SingleEmptyFastCache {
     expected_height: u32,
     expected_prev_hash: UInt256,
+    store_generation: u64,
     state: EmptyBatchFastState,
 }
 
 impl SingleEmptyFastCache {
-    pub(super) fn matches(&self, block: &Block) -> bool {
-        self.expected_height == block.index()
+    pub(super) fn from_state(
+        state: EmptyBatchFastState,
+        last_height: u32,
+        last_hash: UInt256,
+        store_generation: u64,
+    ) -> Self {
+        Self {
+            expected_height: last_height.saturating_add(1),
+            expected_prev_hash: last_hash,
+            store_generation,
+            state,
+        }
+    }
+
+    pub(super) fn set_store_generation(&mut self, store_generation: u64) {
+        self.store_generation = store_generation;
+    }
+
+    pub(super) fn into_state(self) -> EmptyBatchFastState {
+        self.state
+    }
+
+    pub(super) fn matches(&self, block: &Block, store_generation: u64) -> bool {
+        self.store_generation != 0
+            && self.store_generation == store_generation
+            && self.expected_height == block.index()
             && self.expected_prev_hash == block.header.previous_hash
+            && self.state.can_reuse_for_range(block.index(), block.index())
             && self.state.can_handle_block(block)
+    }
+
+    pub(super) fn matches_for_batch(
+        &self,
+        first_block: &Block,
+        max_height: u32,
+        store_generation: u64,
+    ) -> bool {
+        self.store_generation != 0
+            && self.store_generation == store_generation
+            && self.expected_height == first_block.index()
+            && self.expected_prev_hash == first_block.header.previous_hash
+            && self
+                .state
+                .can_reuse_for_range(first_block.index(), max_height)
+            && self.state.can_handle_block(first_block)
     }
 
     pub(super) fn try_init_for_block(
@@ -65,15 +115,60 @@ impl SingleEmptyFastCache {
         block: &Block,
     ) -> Option<Self> {
         let height = block.index();
-        let state = EmptyBatchFastState::try_init(snapshot, settings, height, height)?;
+        let mut state = EmptyBatchFastState::try_init(snapshot, settings, height, height)?;
         if !state.can_handle_block(block) {
             return None;
         }
+        state.preload_cached_balances_and_rewards(snapshot);
         Some(Self {
             expected_height: height,
             expected_prev_hash: block.header.previous_hash,
+            store_generation: 0,
             state,
         })
+    }
+
+    /// Directly commits an eligible contiguous empty block to `store` without
+    /// opening a `StoreSnapshot`, `StoreTransaction`, or `PersistenceDataCache`
+    /// whenever `store_generation` proves no external writes occurred and all
+    /// required balances/rewards are already cached in memory.
+    pub(super) fn try_apply_direct_to_store(
+        &mut self,
+        store: &dyn Store,
+        block: &Block,
+        block_hash: &UInt256,
+        capture_receipts: bool,
+    ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
+        if !store.supports_direct_commit() || !self.matches(block, store.state_generation()) {
+            return Ok(None);
+        }
+        let Some(prepared) = self
+            .state
+            .prepare_block_state_updates_cached(block.index())?
+        else {
+            return Ok(None);
+        };
+        let raw_puts = self
+            .state
+            .encode_direct_single_block_raw_writes(prepared, block, block_hash)?;
+        let commit_result = if store.supports_owned_raw_commit() {
+            store.commit_tracked_and_owned_raw_entries(&mut [], raw_puts, None)
+        } else {
+            store.commit_tracked_and_raw_entries(&mut [], &raw_puts, None)
+        };
+        let Some(commit_result) = commit_result else {
+            return Ok(None);
+        };
+        commit_result.map_err(|error| error.to_string())?;
+        self.state.commit_prepared_state(prepared, false);
+        self.expected_height = block.index().saturating_add(1);
+        self.expected_prev_hash = *block_hash;
+        self.store_generation = store.state_generation();
+        if !capture_receipts {
+            return Ok(Some(Vec::new()));
+        }
+        let reward_account = self.state.committee_script_hashes[prepared.reward_index];
+        Ok(Some(self.state.build_receipts(&reward_account)))
     }
 
     pub(super) fn apply_block_writes_with_receipts(
@@ -125,6 +220,12 @@ impl EmptyBatchFastState {
             return None;
         }
 
+        let mut config_hardfork_heights = [None; Hardfork::COUNT];
+        for hf in Hardfork::ALL {
+            config_hardfork_heights[usize::from(hf.index())] = settings.hardforks.get(&hf).copied();
+        }
+        let last_config_managed_height =
+            config_hardfork_heights[usize::from(Hardfork::LAST_CONFIG_MANAGED.index())];
         let mut policy_hardfork_heights = [None; Hardfork::COUNT];
         for (hardfork, height) in PolicyContract::all_hardfork_heights(snapshot) {
             policy_hardfork_heights[usize::from(hardfork.index())] = Some(height);
@@ -149,20 +250,32 @@ impl EmptyBatchFastState {
         {
             return None;
         }
+        let committee_raw_account_keys = committee_script_hashes
+            .iter()
+            .map(GasToken::raw_account_key)
+            .collect();
 
         let member_count = committee_script_hashes.len();
         let mut state = Self {
             settings,
+            config_hardfork_heights,
             policy_hardfork_heights,
+            last_config_managed_height,
+            activation_heights: Vec::new(),
+            max_activation_height: 0,
+            gorgon_enabled_at_init: false,
+            temp_storage_checked: false,
             committee_balances: vec![None; member_count],
             dirty_committee_balances: vec![false; member_count],
             committee_script_hashes,
+            committee_raw_account_keys,
             total_supply: None,
             dirty_total_supply: false,
             committee_reward,
             temp_storage_empty: true,
             can_fast_refresh_committee: false,
-            committee_refresh_key: StorageKey::new(0, Vec::new()),
+            committee_refresh_key: StorageKey::create(0, 0),
+            committee_refresh_raw_key: Vec::new(),
             encoded_committee: Vec::new(),
             skip_committee_write: false,
             dirty_committee_refresh: false,
@@ -173,12 +286,32 @@ impl EmptyBatchFastState {
             ledger: LedgerContract::new(),
             gas: GasToken::new(),
         };
+        let mut activation_heights = Vec::new();
+        for hf in Hardfork::ALL {
+            for candidate in [
+                state.config_hardfork_heights[usize::from(hf.index())],
+                state.policy_hardfork_heights[usize::from(hf.index())],
+            ] {
+                if let Some(h) = candidate
+                    && h > 0
+                    && state.hardfork_activation_height_at(hf, h) == Some(h)
+                    && !activation_heights.contains(&h)
+                {
+                    activation_heights.push(h);
+                }
+            }
+        }
+        state.max_activation_height = activation_heights.iter().copied().max().unwrap_or(0);
+        state.activation_heights = activation_heights;
+
         if state.is_hardfork_enabled_at(Hardfork::HfHuyao, max_height) {
             state.temp_storage_empty = !TemporaryStorage::has_any_valid_till_entries(snapshot);
+            state.temp_storage_checked = true;
         }
 
         let gorgon_start = state.is_hardfork_enabled_at(Hardfork::HfGorgon, start_height);
         let gorgon_end = state.is_hardfork_enabled_at(Hardfork::HfGorgon, max_height);
+        state.gorgon_enabled_at_init = gorgon_start;
         if gorgon_start == gorgon_end
             && let Ok(Some(plan)) = neo.committee_refresh_plan_snapshot(
                 snapshot,
@@ -191,15 +324,41 @@ impl EmptyBatchFastState {
         {
             state.can_fast_refresh_committee = true;
             state.skip_committee_write = plan.skip_committee_write;
+            state.committee_refresh_raw_key = plan.committee_key.to_array();
             state.committee_refresh_key = plan.committee_key;
             state.encoded_committee = plan.encoded_committee;
             state.voter_rewards = plan
                 .voter_reward_deltas
                 .into_iter()
-                .map(|(key, delta)| (key, delta, None))
+                .map(|(key, delta)| {
+                    let raw = key.to_array();
+                    (key, raw, delta, None)
+                })
                 .collect();
         }
         Some(state)
+    }
+
+    #[inline]
+    pub(super) fn can_reuse_for_range(&self, start_height: u32, max_height: u32) -> bool {
+        start_height > 0
+            && !GasToken::has_watched_account()
+            && self.is_hardfork_enabled_at(Hardfork::HfGorgon, start_height)
+                == self.gorgon_enabled_at_init
+            && self.is_hardfork_enabled_at(Hardfork::HfGorgon, max_height)
+                == self.gorgon_enabled_at_init
+            && (!self.is_hardfork_enabled_at(Hardfork::HfHuyao, max_height)
+                || (self.temp_storage_checked && self.temp_storage_empty))
+    }
+
+    #[inline]
+    pub(super) fn is_clean_for_reuse(&self) -> bool {
+        self.pending_raw_ledger_writes.is_empty()
+            && self.last_current_block.is_none()
+            && !self.dirty_total_supply
+            && !self.dirty_committee_refresh
+            && !self.dirty_voter_rewards
+            && self.dirty_committee_balances.iter().all(|&dirty| !dirty)
     }
 
     #[inline]
@@ -207,10 +366,10 @@ impl EmptyBatchFastState {
         let from_policy = !hardfork.is_config_managed()
             || (index > 0
                 && self
-                    .settings
-                    .is_hardfork_enabled(Hardfork::LAST_CONFIG_MANAGED, index - 1));
+                    .last_config_managed_height
+                    .is_some_and(|height| index > height));
         if !from_policy {
-            return self.settings.hardforks.get(&hardfork).copied();
+            return self.config_hardfork_heights[usize::from(hardfork.index())];
         }
         self.policy_hardfork_heights[usize::from(hardfork.index())]
     }
@@ -220,9 +379,10 @@ impl EmptyBatchFastState {
         if block_height == 0 {
             return true;
         }
-        Hardfork::ALL
-            .into_iter()
-            .any(|hf| self.hardfork_activation_height_at(hf, block_height) == Some(block_height))
+        if block_height > self.max_activation_height {
+            return false;
+        }
+        self.activation_heights.contains(&block_height)
     }
 
     #[inline]
@@ -241,8 +401,33 @@ impl EmptyBatchFastState {
     }
 
     pub(super) fn can_handle_height_range(&self, start_height: u32, end_height: u32) -> bool {
-        start_height <= end_height
-            && (start_height..=end_height).all(|height| self.can_handle_height(height))
+        if start_height == 0 || start_height > end_height {
+            return false;
+        }
+        if self.is_hardfork_enabled_at(Hardfork::HfHuyao, end_height) && !self.temp_storage_empty {
+            return false;
+        }
+        if start_height <= self.max_activation_height
+            && self
+                .activation_heights
+                .iter()
+                .any(|&h| h >= start_height && h <= end_height)
+        {
+            return false;
+        }
+        if !self.can_fast_refresh_committee {
+            let interval = self.committee_script_hashes.len() as u32;
+            let rem = start_height % interval;
+            let first_refresh = if rem == 0 {
+                start_height
+            } else {
+                start_height.saturating_add(interval - rem)
+            };
+            if first_refresh <= end_height {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -263,7 +448,7 @@ impl EmptyBatchFastState {
             if !self.can_fast_refresh_committee {
                 return Ok(None);
             }
-            for (key, delta, cached) in &mut self.voter_rewards {
+            for (key, _, delta, cached) in &mut self.voter_rewards {
                 let Some(current) = (match *cached {
                     Some(v) => Some(v),
                     None => NeoToken::read_non_negative_i128(snapshot, key),
@@ -318,6 +503,183 @@ impl EmptyBatchFastState {
         }))
     }
 
+    fn preload_cached_balances_and_rewards(&mut self, snapshot: &PersistenceDataCache) {
+        if self.committee_reward > 0 {
+            if self.total_supply.is_none() {
+                self.total_supply = self.gas.total_supply_i128_snapshot(snapshot);
+            }
+            for (idx, account) in self.committee_script_hashes.iter().enumerate() {
+                if self.committee_balances[idx].is_none() {
+                    self.committee_balances[idx] =
+                        self.gas.balance_of_i128_snapshot(snapshot, account);
+                }
+            }
+        }
+        if self.can_fast_refresh_committee {
+            for (key, _, _, cached) in &mut self.voter_rewards {
+                if cached.is_none() {
+                    *cached = NeoToken::read_non_negative_i128(snapshot, key);
+                }
+            }
+        }
+    }
+
+    fn prepare_block_state_updates_cached(
+        &self,
+        height: u32,
+    ) -> Result<Option<PreparedBlockUpdates>, String> {
+        let is_refresh =
+            NeoToken::should_refresh_committee_at(height, self.committee_script_hashes.len());
+        if is_refresh {
+            if !self.can_fast_refresh_committee {
+                return Ok(None);
+            }
+            for (_, _, delta, cached) in &self.voter_rewards {
+                let Some(current) = *cached else {
+                    return Ok(None);
+                };
+                if current.checked_add(*delta).is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let committee_count = u32::try_from(self.committee_script_hashes.len())
+            .map_err(|_| "committee size exceeds u32".to_string())?;
+        let reward_index = (height % committee_count) as usize;
+
+        let mut next_balance = None;
+        let mut next_supply = None;
+        if self.committee_reward > 0 {
+            if GasToken::has_watched_account() {
+                return Ok(None);
+            }
+            let Some(balance) = self.committee_balances[reward_index] else {
+                return Ok(None);
+            };
+            let Some(new_balance) = balance.checked_add(self.committee_reward) else {
+                return Ok(None);
+            };
+            let Some(supply) = self.total_supply else {
+                return Ok(None);
+            };
+            let Some(new_supply) = supply.checked_add(self.committee_reward) else {
+                return Ok(None);
+            };
+            next_balance = Some(new_balance);
+            next_supply = Some(new_supply);
+        }
+
+        Ok(Some(PreparedBlockUpdates {
+            is_refresh,
+            reward_index,
+            next_balance,
+            next_supply,
+        }))
+    }
+
+    fn encode_direct_single_block_raw_writes(
+        &self,
+        prepared: PreparedBlockUpdates,
+        block: &Block,
+        block_hash: &UInt256,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let ((raw_hash_key, raw_hash_val), (raw_block_key, raw_block_val)) = self
+            .ledger
+            .encode_empty_block_raw_entries(&block.header, block_hash)
+            .map_err(|error| error.to_string())?;
+        let (raw_cur_key, raw_cur_val) = self
+            .ledger
+            .encode_current_block_raw_entry(block_hash, block.index())
+            .map_err(|error| error.to_string())?;
+
+        let extra = if prepared.next_balance.is_some() && prepared.next_supply.is_some() {
+            2
+        } else {
+            0
+        } + if prepared.is_refresh {
+            usize::from(!self.skip_committee_write) + self.voter_rewards.len()
+        } else {
+            0
+        };
+        let mut raw_puts = Vec::with_capacity(3 + extra);
+        raw_puts.push((raw_hash_key, raw_hash_val));
+        raw_puts.push((raw_block_key, raw_block_val));
+        raw_puts.push((raw_cur_key, raw_cur_val));
+
+        if let (Some(new_balance), Some(new_supply)) = (prepared.next_balance, prepared.next_supply)
+        {
+            let (acct_val, acct_len) = GasToken::encode_account_state_i128_fast(new_balance);
+            raw_puts.push((
+                self.committee_raw_account_keys[prepared.reward_index].to_vec(),
+                acct_val[..acct_len].to_vec(),
+            ));
+            let (supply_val, supply_len) = GasToken::encode_i128_signed_le(new_supply);
+            raw_puts.push((
+                GasToken::raw_total_supply_key().to_vec(),
+                supply_val[..supply_len].to_vec(),
+            ));
+        }
+        if prepared.is_refresh {
+            if !self.skip_committee_write {
+                raw_puts.push((
+                    self.committee_refresh_raw_key.clone(),
+                    self.encoded_committee.clone(),
+                ));
+            }
+            for (_, raw_key, delta, cached) in &self.voter_rewards {
+                if let Some(current) = *cached {
+                    let (buf, len) = GasToken::encode_i128_signed_le(current + *delta);
+                    raw_puts.push((raw_key.clone(), buf[..len].to_vec()));
+                }
+            }
+        }
+        Ok(raw_puts)
+    }
+
+    fn build_receipts(&self, reward_account: &UInt160) -> Vec<ApplicationExecuted> {
+        let on_persist = ApplicationExecuted::new(
+            None,
+            TriggerType::OnPersist,
+            VmState::HALT,
+            None,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let post_notifications = if self.committee_reward > 0 {
+            let amount_item = if let Ok(small) = i64::try_from(self.committee_reward) {
+                StackItem::from_i64(small)
+            } else {
+                StackItem::from_int(self.committee_reward)
+            };
+            vec![NotifyEventArgs::new_with_optional_container(
+                None,
+                self.gas.hash(),
+                "Transfer".to_string(),
+                vec![
+                    StackItem::null(),
+                    StackItem::from_byte_string(reward_account.to_bytes()),
+                    amount_item,
+                ],
+            )]
+        } else {
+            Vec::new()
+        };
+        let post_persist = ApplicationExecuted::new(
+            None,
+            TriggerType::PostPersist,
+            VmState::HALT,
+            None,
+            0,
+            Vec::new(),
+            post_notifications,
+            Vec::new(),
+        );
+        vec![on_persist, post_persist]
+    }
+
     fn commit_prepared_state(&mut self, prepared: PreparedBlockUpdates, mark_dirty: bool) {
         if let (Some(new_balance), Some(new_supply)) = (prepared.next_balance, prepared.next_supply)
         {
@@ -329,7 +691,7 @@ impl EmptyBatchFastState {
             }
         }
         if prepared.is_refresh {
-            for (_, delta, cached) in &mut self.voter_rewards {
+            for (_, _, delta, cached) in &mut self.voter_rewards {
                 *cached = Some(cached.expect("preloaded voter reward") + *delta);
             }
             if mark_dirty {
@@ -432,7 +794,7 @@ impl EmptyBatchFastState {
                     StorageItem::from_bytes(self.encoded_committee.clone()),
                 ));
             }
-            for (key, _, cached) in &self.voter_rewards {
+            for (key, _, _, cached) in &self.voter_rewards {
                 if let Some(updated) = *cached {
                     let (buf, len) = GasToken::encode_i128_signed_le(updated);
                     writes.push((key.clone(), StorageItem::from_bytes(buf[..len].to_vec())));
@@ -466,46 +828,113 @@ impl EmptyBatchFastState {
             return Ok(Some(Vec::new()));
         }
 
-        let on_persist = ApplicationExecuted::new(
-            None,
-            TriggerType::OnPersist,
-            VmState::HALT,
-            None,
-            0,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let post_notifications = if self.committee_reward > 0 {
-            let amount_item = if let Ok(small) = i64::try_from(self.committee_reward) {
-                StackItem::from_i64(small)
-            } else {
-                StackItem::from_int(self.committee_reward)
-            };
-            vec![NotifyEventArgs::new_with_optional_container(
-                None,
-                self.gas.hash(),
-                "Transfer".to_string(),
-                vec![
-                    StackItem::null(),
-                    StackItem::from_byte_string(reward_account.to_bytes()),
-                    amount_item,
-                ],
-            )]
-        } else {
-            Vec::new()
+        Ok(Some(self.build_receipts(&reward_account)))
+    }
+
+    /// Accumulates writes across contiguous empty blocks while advancing a batch-scoped
+    /// [`neo_state_service::StateRootBatchSession`] directly on stack-encoded contract
+    /// storage changes, avoiding per-block logical overlays and HashMap extraction while
+    /// producing every exact intermediate `StateRoot(h)` and full-state MPT node.
+    pub(super) fn apply_block_for_state_root_session(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+        session: &mut neo_state_service::StateRootBatchSession<'_, '_>,
+        block: &Block,
+        block_hash: &UInt256,
+        expected_remaining: usize,
+    ) -> Result<bool, String> {
+        let Some(prepared) = self.prepare_block_state_updates(snapshot, block.index())? else {
+            return Ok(false);
         };
-        let post_persist = ApplicationExecuted::new(
-            None,
-            TriggerType::PostPersist,
-            VmState::HALT,
-            None,
-            0,
-            Vec::new(),
-            post_notifications,
-            Vec::new(),
-        );
-        Ok(Some(vec![on_persist, post_persist]))
+        let ((raw_hash_key, raw_hash_val), (raw_block_key, raw_block_val)) = self
+            .ledger
+            .encode_empty_block_raw_entries(&block.header, block_hash)
+            .map_err(|error| error.to_string())?;
+
+        let supply_raw_key = GasToken::raw_total_supply_key();
+        let advanced = if !prepared.is_refresh {
+            if let (Some(new_balance), Some(new_supply)) =
+                (prepared.next_balance, prepared.next_supply)
+            {
+                let (acct_val, acct_len) = GasToken::encode_account_state_i128_fast(new_balance);
+                let (supply_val, supply_len) = GasToken::encode_i128_signed_le(new_supply);
+                let puts = [
+                    (
+                        self.committee_raw_account_keys[prepared.reward_index].as_slice(),
+                        &acct_val[..acct_len],
+                    ),
+                    (supply_raw_key.as_slice(), &supply_val[..supply_len]),
+                ];
+                session
+                    .advance_block_puts(block.index(), &puts)
+                    .map_err(|error| error.to_string())?
+            } else {
+                session
+                    .advance_block_puts(block.index(), &[])
+                    .map_err(|error| error.to_string())?
+            }
+        } else {
+            let mut gas_acct_val = ([0u8; 20], 0usize);
+            let mut gas_supply_val = ([0u8; 16], 0usize);
+            let has_gas = if let (Some(new_balance), Some(new_supply)) =
+                (prepared.next_balance, prepared.next_supply)
+            {
+                gas_acct_val = GasToken::encode_account_state_i128_fast(new_balance);
+                gas_supply_val = GasToken::encode_i128_signed_le(new_supply);
+                true
+            } else {
+                false
+            };
+            let voter_vals: Vec<([u8; 16], usize)> = self
+                .voter_rewards
+                .iter()
+                .map(|(_, _, delta, cached)| {
+                    GasToken::encode_i128_signed_le(
+                        cached.expect("preloaded voter reward") + *delta,
+                    )
+                })
+                .collect();
+            let mut puts: Vec<(&[u8], &[u8])> = Vec::with_capacity(3 + voter_vals.len());
+            if has_gas {
+                puts.push((
+                    self.committee_raw_account_keys[prepared.reward_index].as_slice(),
+                    &gas_acct_val.0[..gas_acct_val.1],
+                ));
+                puts.push((
+                    supply_raw_key.as_slice(),
+                    &gas_supply_val.0[..gas_supply_val.1],
+                ));
+            }
+            if !self.skip_committee_write {
+                puts.push((
+                    self.committee_refresh_raw_key.as_slice(),
+                    self.encoded_committee.as_slice(),
+                ));
+            }
+            for ((_, raw_key, _, _), (buf, len)) in self.voter_rewards.iter().zip(voter_vals.iter())
+            {
+                puts.push((raw_key.as_slice(), &buf[..*len]));
+            }
+            session
+                .advance_block_puts(block.index(), &puts)
+                .map_err(|error| error.to_string())?
+        };
+
+        if !advanced {
+            return Ok(false);
+        }
+
+        self.commit_prepared_state(prepared, true);
+        if self.pending_raw_ledger_writes.capacity() == 0 {
+            self.pending_raw_ledger_writes
+                .reserve(expected_remaining.saturating_mul(2));
+        }
+        self.pending_raw_ledger_writes
+            .push((raw_hash_key, raw_hash_val));
+        self.pending_raw_ledger_writes
+            .push((raw_block_key, raw_block_val));
+        self.last_current_block = Some((*block_hash, block.index()));
+        Ok(true)
     }
 
     /// Accumulates writes across contiguous empty blocks in memory (Case A, no commit
@@ -616,7 +1045,7 @@ impl EmptyBatchFastState {
         }
         if self.dirty_voter_rewards {
             self.dirty_voter_rewards = false;
-            for (key, _, cached) in &self.voter_rewards {
+            for (key, _, _, cached) in &self.voter_rewards {
                 if let Some(updated) = *cached {
                     let (buf, len) = GasToken::encode_i128_signed_le(updated);
                     tracked_writes

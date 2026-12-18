@@ -67,7 +67,7 @@ pub fn state_root_record_key(index: u32) -> StorageKey {
 /// Appending a big-endian height yields the full 9-byte record key.
 #[must_use]
 pub fn state_root_record_prefix() -> Vec<u8> {
-    StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_STATE_ROOT]).to_array()
+    StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_STATE_ROOT).to_array()
 }
 
 /// Storage key of the validator-signed root record persisted for `index`, when
@@ -108,13 +108,13 @@ pub fn trie_node_key(mpt_key: &[u8]) -> StorageKey {
 /// local block (its backing block exists on this node).
 #[must_use]
 pub fn local_root_cursor_key() -> StorageKey {
-    StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_LOCAL_ROOT_INDEX])
+    StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_LOCAL_ROOT_INDEX)
 }
 
 /// Storage key of the quorum-validated (network) cursor.
 #[must_use]
 pub fn validated_root_cursor_key() -> StorageKey {
-    StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_VALIDATED_ROOT_INDEX])
+    StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_VALIDATED_ROOT_INDEX)
 }
 
 /// What the state service keeps in the chain store, each record group with

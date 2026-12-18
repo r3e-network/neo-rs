@@ -1,10 +1,9 @@
 use super::super::error::MptResult;
 use super::super::node_type::NodeType;
 use super::super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
-use super::{BRANCH_CHILD_COUNT, CachedPreimage, Node, NodeBody};
+use super::{BRANCH_CHILD_COUNT, Node, NodeBody};
 use crate::Crypto;
 use neo_primitives::UInt256;
-use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
@@ -33,12 +32,6 @@ impl Node {
     pub fn set_dirty(&mut self) {
         self.dirty = !matches!(self.body, NodeBody::Hash(_));
         let _ = self.cached_hash.take();
-        *self.cached_preimage.get_mut() = None;
-    }
-
-    /// Lock-free `&mut Node` variant of preimage extraction.
-    pub(crate) fn take_hash_preimage_mut(&mut self) -> Option<Vec<u8>> {
-        self.cached_preimage.get_mut().take().map(|boxed| boxed.0)
     }
 
     /// Converts a committed node into the compact representation stored in `GlobalNodeCache`,
@@ -51,7 +44,6 @@ impl Node {
                 dirty: false,
                 reference: self.reference,
                 cached_hash: cached_hash_lock(hash),
-                cached_preimage: RwLock::new(None),
                 body: NodeBody::Branch(Box::new(std::array::from_fn(|i| {
                     children[i].as_ref().and_then(|c| match c.node_type {
                         NodeType::Empty => None,
@@ -65,7 +57,6 @@ impl Node {
                 dirty: false,
                 reference: self.reference,
                 cached_hash: cached_hash_lock(hash),
-                cached_preimage: RwLock::new(None),
                 body: NodeBody::Extension {
                     key: key.clone(),
                     next: next.as_ref().map(|n| match n.node_type {
@@ -80,7 +71,6 @@ impl Node {
                 dirty: false,
                 reference: self.reference,
                 cached_hash: cached_hash_lock(hash),
-                cached_preimage: RwLock::new(None),
                 body: NodeBody::Leaf(value.clone()),
             },
             NodeBody::Hash(_) => Self::new_hash(hash),
@@ -103,14 +93,7 @@ impl Node {
                 continue;
             }
             nodes += 1;
-            let preimage_cap = node
-                .cached_preimage
-                .read()
-                .as_ref()
-                .map_or(0, |v| v.0.len());
-            bytes = bytes
-                .saturating_add(mem::size_of::<Self>())
-                .saturating_add(preimage_cap);
+            bytes = bytes.saturating_add(mem::size_of::<Self>());
             match &node.body {
                 NodeBody::Branch(children) => {
                     bytes = bytes
@@ -118,7 +101,9 @@ impl Node {
                     pending.extend(children.iter().flatten().map(Arc::as_ref));
                 }
                 NodeBody::Extension { key, next } => {
-                    bytes = bytes.saturating_add(key.capacity());
+                    if key.spilled() {
+                        bytes = bytes.saturating_add(key.capacity());
+                    }
                     if let Some(next) = next {
                         pending.push(next.as_ref());
                     }
@@ -301,7 +286,6 @@ impl Node {
         };
         let hash = UInt256::from(hash_bytes);
         let _ = self.cached_hash.set(hash);
-        *self.cached_preimage.write() = Some(Box::new(CachedPreimage(data)));
         Ok(hash)
     }
 
@@ -327,8 +311,34 @@ impl Node {
         };
         let hash = UInt256::from(hash_bytes);
         let _ = self.cached_hash.set(hash);
-        *self.cached_preimage.get_mut() = Some(Box::new(CachedPreimage(data)));
         Ok(hash)
+    }
+
+    /// Serializes the node body once (without reference) and returns both its
+    /// cached/computed hash and the serialized preimage, avoiding per-node
+    /// `cached_preimage` storage on `Node`.
+    pub(crate) fn try_hash_and_encode_mut(
+        &mut self,
+        profile: Option<&MptProfile>,
+    ) -> MptResult<(UInt256, Vec<u8>)> {
+        let data = {
+            let _timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+            self.to_array_without_reference_profiled(profile)?
+        };
+        let hash = if let NodeBody::Hash(hash) = self.body {
+            hash
+        } else if let Some(hash) = self.cached_hash.get_mut() {
+            *hash
+        } else {
+            let hash_bytes = {
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                Crypto::hash256(&data)
+            };
+            let hash = UInt256::from(hash_bytes);
+            let _ = self.cached_hash.set(hash);
+            hash
+        };
+        Ok((hash, data))
     }
 }
 

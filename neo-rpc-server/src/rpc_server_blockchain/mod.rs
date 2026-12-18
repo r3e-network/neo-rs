@@ -496,13 +496,14 @@ impl RpcServerBlockchain {
 
     fn parse_verbose(arg: Option<&Value>) -> Result<bool, RpcException> {
         match arg {
-            None => Ok(false),
+            None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(value)) => Ok(*value),
-            Some(Value::Number(number)) => match number.as_u64() {
-                Some(0) => Ok(false),
-                Some(1) => Ok(true),
-                _ => Err(invalid_params("verbose flag must be a boolean or 0/1")),
-            },
+            Some(Value::Number(number)) => number
+                .as_f64()
+                .map(|v| v != 0.0)
+                .ok_or_else(|| invalid_params("verbose flag must be a boolean or number")),
+            Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(true),
+            Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(false),
             _ => Err(invalid_params("verbose flag must be a boolean")),
         }
     }

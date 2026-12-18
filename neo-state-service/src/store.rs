@@ -360,7 +360,7 @@ impl StateStoreService for StateRootStore {
 }
 
 fn progress_key(prefix: u8) -> StorageKey {
-    StorageKey::new(STATE_ROOT_STORAGE_ID, vec![prefix])
+    StorageKey::create(STATE_ROOT_STORAGE_ID, prefix)
 }
 
 fn read_progress(cache: &StoreCache, prefix: u8) -> Result<Option<u32>, StateServiceError> {

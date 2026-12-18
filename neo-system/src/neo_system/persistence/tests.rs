@@ -1239,3 +1239,316 @@ async fn simple_tx_fast_path_receipts_omit_script_container_on_persist_hooks() {
         .await
         .expect("canonical shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_batches_and_handoff()
+{
+    let settings = ProtocolSettings::testnet();
+    let ss_cfg = Some(crate::state_service::StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+    });
+    let batch_system =
+        NeoSystem::new_with_state_service(settings.clone(), None, None, ss_cfg.clone())
+            .expect("batch system");
+    let single_system = NeoSystem::new_with_state_service(settings.clone(), None, None, ss_cfg)
+        .expect("single system");
+
+    let make_empty = |index: u32, prev_hash: UInt256| -> Block {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(1_700_000_000_000 + u64::from(index) * 15_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        Block::from(&payload)
+    };
+
+    let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x55u8; 20]).expect("recipient");
+
+    let mut all_blocks = Vec::with_capacity(50);
+    let mut prev_hash = batch_system.genesis_block().hash();
+    for h in 1..=50u32 {
+        let block = if h == 48 {
+            let mut payload = transfer_block(
+                &batch_system,
+                bft_account,
+                recipient,
+                1_000_000,
+                bft_account,
+            );
+            payload.header.set_index(h);
+            payload.header.set_prev_hash(prev_hash);
+            payload
+                .header
+                .set_timestamp(1_700_000_000_000 + u64::from(h) * 15_000);
+            payload.rebuild_merkle_root();
+            Block::from(&payload)
+        } else {
+            make_empty(h, prev_hash)
+        };
+        prev_hash = block.hash();
+        all_blocks.push(block);
+    }
+
+    // Persist on reference system one block at a time.
+    for block in all_blocks.clone() {
+        single_system.persist_block(block).expect("single persist");
+    }
+
+    // Persist on batch system across 3 batches:
+    // 1) 1..=25 (crosses committee refresh at 21 via StateRootBatchSession)
+    // 2) 26..=45 (reuses SingleEmptyFastCache + opens fresh StateRootBatchSession)
+    // 3) 46..=50 (empty blocks -> mid-batch handoff to tx block 48 -> empty blocks 49..=50)
+    assert_eq!(
+        batch_system
+            .persist_block_batch(all_blocks[0..25].to_vec())
+            .expect("batch 1"),
+        25
+    );
+    assert_eq!(
+        batch_system
+            .persist_block_batch(all_blocks[25..45].to_vec())
+            .expect("batch 2"),
+        20
+    );
+    assert_eq!(
+        batch_system
+            .persist_block_batch(all_blocks[45..50].to_vec())
+            .expect("batch 3"),
+        5
+    );
+
+    let batch_handlers = batch_system
+        .state_commit_handlers()
+        .expect("batch handlers");
+    let single_handlers = single_system
+        .state_commit_handlers()
+        .expect("single handlers");
+    let batch_state_store = batch_system
+        .context()
+        .state_store_typed()
+        .expect("state store")
+        .expect("some state store");
+    assert_eq!(batch_state_store.local_root_index_opt(), Some(50));
+
+    let gas_hash = GasToken::new().hash();
+    let supply_key = GasToken::raw_total_supply_key();
+    let batch_store_cache = batch_system.store_cache();
+    let single_store_cache = single_system.store_cache();
+    for h in 0..=50u32 {
+        let batch_root = batch_handlers.get_state_root(h).expect("batch root");
+        let single_root = single_handlers.get_state_root(h).expect("single root");
+        assert_eq!(
+            batch_root.root_hash, single_root.root_hash,
+            "StateRoot hash mismatch at height {h}"
+        );
+        if matches!(h, 1 | 10 | 21 | 25 | 30 | 45 | 48 | 50) {
+            let batch_proof = neo_state_service::proofs::get_proof(
+                &batch_store_cache,
+                batch_root.root_hash,
+                &gas_hash,
+                &supply_key[4..],
+            )
+            .expect("batch proof");
+            let single_proof = neo_state_service::proofs::get_proof(
+                &single_store_cache,
+                single_root.root_hash,
+                &gas_hash,
+                &supply_key[4..],
+            )
+            .expect("single proof");
+            let batch_val =
+                neo_state_service::proofs::verify_proof(batch_root.root_hash, &batch_proof)
+                    .expect("batch verify proof");
+            let single_val =
+                neo_state_service::proofs::verify_proof(single_root.root_hash, &single_proof)
+                    .expect("single verify proof");
+            assert_eq!(
+                batch_val, single_val,
+                "MPT proven value mismatch at height {h}"
+            );
+            let mut batch_decoded = neo_cryptography::mpt_trie::StateProof::decode(&batch_proof)
+                .expect("decode batch proof");
+            let mut single_decoded = neo_cryptography::mpt_trie::StateProof::decode(&single_proof)
+                .expect("decode single proof");
+            batch_decoded.nodes.sort();
+            single_decoded.nodes.sort();
+            assert_eq!(
+                batch_decoded, single_decoded,
+                "MPT inclusion proof node set mismatch at height {h}"
+            );
+        }
+    }
+
+    let batch_entries: Vec<(Vec<u8>, Vec<u8>)> = batch_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    let single_entries: Vec<(Vec<u8>, Vec<u8>)> = single_system
+        .store()
+        .find(None, SeekDirection::Forward)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    assert_eq!(
+        batch_entries, single_entries,
+        "full store contents must match byte-for-byte after StateRootBatchSession"
+    );
+
+    batch_system.shutdown().await.expect("batch shutdown");
+    single_system.shutdown().await.expect("single shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_caches_invalidate_when_store_mutated_externally() {
+    use neo_native_contracts::{GasToken, NativeHelpers, NeoToken};
+    use neo_protocol::payloads::{Header, Witness};
+    use neo_storage::persistence::StoreCache;
+    use neo_storage::{StorageItem, StorageKey};
+    use num_bigint::BigInt;
+
+    let settings = ProtocolSettings::testnet();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("system");
+
+    let external_set_gas_balance = |account: &UInt160, balance: i128| {
+        let raw_key = GasToken::raw_account_key(account);
+        let (buf, len) = GasToken::encode_account_state_i128_fast(balance);
+        let mut sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        sc.update(
+            StorageKey::from_bytes(&raw_key),
+            StorageItem::from_bytes(buf[..len].to_vec()),
+        );
+        sc.try_commit().expect("external store commit");
+    };
+
+    let make_empty = |index: u32, prev_hash: UInt256| -> Block {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(1_700_000_000_000 + u64::from(index) * 15_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        Block::from(&payload)
+    };
+
+    // 1) Populate `empty_fast_cache` with block 1.
+    let block1 = make_empty(1, system.genesis_block().hash());
+    let hash1 = block1.hash();
+    system.persist_block(block1).expect("persist block 1");
+
+    // Mutate committee member #2's GAS balance directly in the backing store
+    // (simulating an out-of-band store write that bumps `state_generation()`).
+    let committee = NeoToken::new()
+        .committee_script_hashes_snapshot(system.store_cache().data_cache(), &settings)
+        .expect("committee");
+    let target_member = committee[2 % committee.len()];
+    let gas = GasToken::new();
+    let before_balance = gas
+        .balance_of_i128_snapshot(system.store_cache().data_cache(), &target_member)
+        .expect("before balance");
+    let injected_delta: i128 = 123_456_789;
+    let mutated_balance = before_balance + injected_delta;
+    external_set_gas_balance(&target_member, mutated_balance);
+
+    // Persist block 2 (rewards `committee[2 % len]`): cache must detect generation change
+    // and preserve `injected_delta` rather than overwriting with stale cached balance.
+    let block2 = make_empty(2, hash1);
+    let hash2 = block2.hash();
+    system.persist_block(block2).expect("persist block 2");
+
+    let reward = NeoToken::committee_reward_i128(
+        &NeoToken::new().get_gas_per_block_snapshot(system.store_cache().data_cache(), 3),
+    )
+    .expect("committee reward");
+    let after_block2 = gas
+        .balance_of_i128_snapshot(system.store_cache().data_cache(), &target_member)
+        .expect("after block 2");
+    assert_eq!(
+        after_block2,
+        mutated_balance + reward,
+        "SingleEmptyFastCache must invalidate on external store mutation"
+    );
+
+    // 2) External store mutation before `persist_block_batch` must ALSO invalidate
+    //    `SingleEmptyFastCache` rather than letting `matches_for_batch` reuse stale balances.
+    let member3 = committee[3 % committee.len()];
+    let before_member3 = gas
+        .balance_of_i128_snapshot(system.store_cache().data_cache(), &member3)
+        .expect("before member 3");
+    let mutated_member3 = before_member3 + injected_delta;
+    external_set_gas_balance(&member3, mutated_member3);
+
+    let block3 = make_empty(3, hash2);
+    let hash3 = block3.hash();
+    let block4 = make_empty(4, hash3);
+    let hash4 = block4.hash();
+    assert_eq!(
+        system
+            .persist_block_batch(vec![block3, block4])
+            .expect("persist empty batch"),
+        2
+    );
+    let after_batch_member3 = gas
+        .balance_of_i128_snapshot(system.store_cache().data_cache(), &member3)
+        .expect("after batch member 3");
+    assert_eq!(
+        after_batch_member3,
+        mutated_member3 + reward,
+        "SingleEmptyFastCache must invalidate before persist_block_batch on external store mutation"
+    );
+
+    // 3) External store mutation between two simple-tx blocks must invalidate `SingleSimpleTxFastCache`.
+    let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x66u8; 20]).expect("recipient");
+    let mut tx_payload5 = transfer_block(&system, bft_account, recipient, 1_000_000, bft_account);
+    tx_payload5.header.set_index(5);
+    tx_payload5.header.set_prev_hash(hash4);
+    tx_payload5
+        .header
+        .set_timestamp(1_700_000_000_000 + 5 * 15_000);
+    tx_payload5.rebuild_merkle_root();
+    let block5 = Block::from(&tx_payload5);
+    let hash5 = block5.hash();
+    system.persist_block(block5).expect("persist tx block 5");
+
+    let recipient_after_5 = gas.balance_of_snapshot(system.store_cache().data_cache(), &recipient);
+    assert_eq!(recipient_after_5, BigInt::from(1_000_000u64));
+
+    let extra_recipient: i128 = 777_000;
+    external_set_gas_balance(&recipient, 1_000_000 + extra_recipient);
+
+    let mut tx_payload6 = transfer_block(&system, bft_account, recipient, 500_000, bft_account);
+    tx_payload6.header.set_index(6);
+    tx_payload6.header.set_prev_hash(hash5);
+    tx_payload6
+        .header
+        .set_timestamp(1_700_000_000_000 + 6 * 15_000);
+    tx_payload6.rebuild_merkle_root();
+    let block6 = Block::from(&tx_payload6);
+    system.persist_block(block6).expect("persist tx block 6");
+
+    let recipient_after_6 = gas.balance_of_snapshot(system.store_cache().data_cache(), &recipient);
+    assert_eq!(
+        recipient_after_6,
+        BigInt::from(1_000_000 + extra_recipient + 500_000),
+        "SingleSimpleTxFastCache must invalidate on external store mutation"
+    );
+
+    system.shutdown().await.expect("shutdown");
+}

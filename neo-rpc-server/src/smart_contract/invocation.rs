@@ -37,6 +37,20 @@ use super::helpers::{
     snapshot_diagnostic_storage_changes_budgeted, stack_item_to_json_with_mode,
 };
 
+fn parse_use_diagnostic(arg: Option<&Value>) -> Result<bool, RpcException> {
+    match arg {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map(|v| v != 0.0)
+            .ok_or_else(|| invalid_params("useDiagnostic must be a boolean")),
+        Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err(invalid_params("useDiagnostic must be a boolean")),
+    }
+}
+
 /// Runs a dynamically built contract call for simulation only.
 ///
 /// The optional `signers`/`witnesses` are used solely to give the simulated
@@ -59,10 +73,7 @@ pub(super) fn invoke_function(server: &RpcServer, params: &[Value]) -> Result<Va
 
     let parameters = parse_contract_parameters(params.get(2))?;
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(3))?;
-    let use_diagnostic = params
-        .get(4)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let use_diagnostic = parse_use_diagnostic(params.get(4))?;
 
     let script = build_dynamic_call_script(script_hash, &operation, &parameters)?;
     execute_script(server, script, signers, witnesses, use_diagnostic)
@@ -85,10 +96,7 @@ pub(super) fn invoke_script(server: &RpcServer, params: &[Value]) -> Result<Valu
     tracing::debug!(script_length = script.len(), "Invoking script");
 
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
-    let use_diagnostic = params
-        .get(2)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let use_diagnostic = parse_use_diagnostic(params.get(2))?;
 
     execute_script(server, script, signers, witnesses, use_diagnostic)
 }
