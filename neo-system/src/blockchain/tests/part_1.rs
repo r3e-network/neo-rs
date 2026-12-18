@@ -248,6 +248,20 @@ async fn state_service_payload_ingests_into_shared_state_store() {
         .process_state_service_payload(&system.context(), &payload)
         .expect("state service payload");
     assert!(accepted);
+    // Matching C# `StateStore`: a signed root for future height 1 is buffered in memory
+    // (`_cache`) and promoted only once local height 1 commits with a matching root hash.
+    assert_eq!(state_store.validated_root_index(), 0);
+
+    let local_root = StateRoot::new_current(height, root_hash);
+    let mut local_writer = StoreCache::new_from_store(system.store(), false);
+    local_writer.data_cache().add(
+        crate::state_service::record_schema::state_root_record_key(height),
+        StorageItem::from_bytes(
+            crate::state_service::record_schema::encode_state_root_record(&local_root),
+        ),
+    );
+    local_writer.commit();
+    assert!(state_store.on_new_state_root(local_root));
     assert_eq!(state_store.validated_root_index(), height as u64);
 }
 

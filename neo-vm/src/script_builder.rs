@@ -23,102 +23,117 @@ impl ScriptBuilder {
         Self { script: Vec::new() }
     }
 
-    /// Emits a single byte to the script.
+    /// Creates a new script builder with preallocated byte capacity.
     #[inline]
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            script: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Emits a single byte to the script.
+    #[inline(always)]
     pub fn emit(&mut self, op: u8) -> &mut Self {
         self.script.push(op);
         self
     }
 
     /// Emits an opcode to the script.
-    #[inline]
+    #[inline(always)]
     pub fn emit_opcode(&mut self, op: OpCode) -> &mut Self {
         self.script.push(op.byte());
         self
     }
 
     /// Emits raw bytes to the script.
-    #[inline]
+    #[inline(always)]
     pub fn emit_bytes(&mut self, bytes: &[u8]) -> &mut Self {
         self.script.extend_from_slice(bytes);
         self
     }
 
     /// Emits raw bytes without interpretation (utility for parity helpers).
-    #[inline]
+    #[inline(always)]
     pub fn emit_raw(&mut self, bytes: &[u8]) -> &mut Self {
         self.emit_bytes(bytes)
     }
 
     /// Emits an opcode followed by the provided operand bytes.
-    #[inline]
+    #[inline(always)]
     pub fn emit_instruction(&mut self, opcode: OpCode, operand: &[u8]) -> &mut Self {
-        self.emit_opcode(opcode);
-        self.emit_bytes(operand);
+        self.script.reserve(1 + operand.len());
+        self.script.push(opcode.byte());
+        self.script.extend_from_slice(operand);
         self
     }
 
     /// Emits a push operation with the given data.
+    #[inline]
     pub fn emit_push(&mut self, data: &[u8]) -> &mut Self {
         let len = data.len();
 
         if len <= 0xFF {
             // Always use PUSHDATA1 for small payloads to mirror C# implementation
-            self.emit_opcode(OpCode::PUSHDATA1);
-            self.emit(len as u8);
+            self.script.reserve(2 + len);
+            self.script.push(OpCode::PUSHDATA1.byte());
+            self.script.push(len as u8);
             self.script.extend_from_slice(data);
         } else if len <= 0xFFFF {
             // PUSHDATA2
-            self.emit_opcode(OpCode::PUSHDATA2);
-            self.emit((len & 0xFF) as u8);
-            self.emit((len >> 8) as u8);
+            self.script.reserve(3 + len);
+            self.script.push(OpCode::PUSHDATA2.byte());
+            self.script.extend_from_slice(&(len as u16).to_le_bytes());
             self.script.extend_from_slice(data);
         } else {
             // PUSHDATA4
-            self.emit_opcode(OpCode::PUSHDATA4);
-            self.emit((len & 0xFF) as u8);
-            self.emit(((len >> 8) & 0xFF) as u8);
-            self.emit(((len >> 16) & 0xFF) as u8);
-            self.emit(((len >> 24) & 0xFF) as u8);
+            self.script.reserve(5 + len);
+            self.script.push(OpCode::PUSHDATA4.byte());
+            self.script.extend_from_slice(&(len as u32).to_le_bytes());
             self.script.extend_from_slice(data);
         }
 
         self
     }
 
-    /// Emits a push operation for an integer.
+    /// Emits a push operation for an integer (zero heap allocations, exact C# parity).
+    #[inline(always)]
     pub fn emit_push_int(&mut self, value: i64) -> &mut Self {
         if value == -1 {
-            return self.emit_opcode(OpCode::PUSHM1);
+            self.script.push(OpCode::PUSHM1.byte());
+            return self;
         }
         if (0..=16).contains(&value) {
-            let opcode_value = OpCode::PUSH0.byte() + (value as u8);
-            self.emit(opcode_value);
+            self.script.push(OpCode::PUSH0.byte() + (value as u8));
             return self;
         }
 
-        // Match C# Neo.VM.ScriptBuilder.EmitPush(BigInteger) for integer encoding:
-        // use PUSHINT8/16/32/64 with right-padding for sign extension.
-        let negative = value < 0;
-        let bytes = crate::encode_integer(value);
-        let bytes_written = bytes.len();
-
-        let (opcode, target_len) = match bytes_written {
-            1 => (OpCode::PUSHINT8, 1usize),
-            2 => (OpCode::PUSHINT16, 2usize),
-            3 | 4 => (OpCode::PUSHINT32, 4usize),
-            5..=8 => (OpCode::PUSHINT64, 8usize),
-            _ => (OpCode::PUSHINT64, 8usize),
-        };
-
-        let mut operand = Vec::with_capacity(target_len);
-        operand.extend_from_slice(&bytes);
-        let fill = if negative { 0xFF } else { 0x00 };
-        while operand.len() < target_len {
-            operand.push(fill);
+        // Match C# Neo.VM.ScriptBuilder.EmitPush(BigInteger) using the crate's
+        // canonical zero-allocation two's-complement integer encoder.
+        let (b, len) = crate::encode_integer_fixed(value);
+        match len {
+            0 | 1 => self
+                .script
+                .extend_from_slice(&[OpCode::PUSHINT8.byte(), b[0]]),
+            2 => self
+                .script
+                .extend_from_slice(&[OpCode::PUSHINT16.byte(), b[0], b[1]]),
+            3 | 4 => {
+                self.script
+                    .extend_from_slice(&[OpCode::PUSHINT32.byte(), b[0], b[1], b[2], b[3]])
+            }
+            _ => self.script.extend_from_slice(&[
+                OpCode::PUSHINT64.byte(),
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+            ]),
         }
-
-        self.emit_instruction(opcode, &operand);
         self
     }
 
@@ -351,6 +366,13 @@ impl ScriptBuilder {
     #[must_use]
     pub fn to_array(&self) -> Vec<u8> {
         self.script.clone()
+    }
+
+    /// Consumes the builder and returns the backing script bytes without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_array(self) -> Vec<u8> {
+        self.script
     }
 
     /// Returns the current script length.

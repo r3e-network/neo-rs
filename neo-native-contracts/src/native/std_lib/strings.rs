@@ -231,7 +231,7 @@ fn is_incb_consonant(c: char) -> bool {
 /// sequences across `InCB=Linker`), whereas .NET's `StringInfo` splits after each
 /// `InCB=Linker` before a trailing `InCB=Consonant`. Splitting those GB9c joins preserves
 /// pre-Huyao consensus parity.
-fn count_pre_huyao_text_elements(s: &str) -> usize {
+pub(super) fn count_pre_huyao_text_elements(s: &str) -> usize {
     let mut count = 0usize;
     for cluster in s.graphemes(true) {
         let mut chars = cluster.chars();

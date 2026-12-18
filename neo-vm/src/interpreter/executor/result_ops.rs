@@ -1,9 +1,10 @@
 use super::super::runtime_types::{StackValue, discard_values, release_values, to_abi_stack};
-use super::super::state::{
-    LAST_RESULT_LIMIT, LAST_RESULT_STACK_LEN, LAST_RESULT_STAGE, PendingException,
-};
+use super::super::state::PendingException;
+#[cfg(target_arch = "riscv32")]
+use super::super::state::{LAST_RESULT_LIMIT, LAST_RESULT_STACK_LEN, LAST_RESULT_STAGE};
 use crate::{ExecutionResult, VmState};
 use alloc::{string::String, vec, vec::Vec};
+#[cfg(target_arch = "riscv32")]
 use core::sync::atomic::Ordering;
 
 pub(super) fn fault_result(
@@ -66,18 +67,44 @@ pub(super) fn finish_halt_result(
     pending_error: Option<PendingException>,
     result_stack_limit: Option<usize>,
 ) -> ExecutionResult {
-    LAST_RESULT_STAGE.store(1, Ordering::Relaxed);
-    LAST_RESULT_STACK_LEN.store(stack.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
-    LAST_RESULT_LIMIT.store(
-        result_stack_limit
-            .unwrap_or(usize::MAX)
-            .min(u32::MAX as usize) as u32,
-        Ordering::Relaxed,
-    );
+    #[cfg(not(target_arch = "riscv32"))]
+    if stack.is_empty()
+        && locals.is_empty()
+        && args.is_empty()
+        && static_fields.is_empty()
+        && method_initial_stack.is_empty()
+        && consumed_mutations.is_empty()
+        && pending_error.is_none()
+    {
+        return ExecutionResult {
+            fee_consumed_pico: 0,
+            state: VmState::Halt,
+            stack: Vec::new(),
+            fault_message: None,
+            fault_ip: None,
+            fault_locals: None,
+        };
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    {
+        LAST_RESULT_STAGE.store(1, Ordering::Relaxed);
+        LAST_RESULT_STACK_LEN.store(stack.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
+        LAST_RESULT_LIMIT.store(
+            result_stack_limit
+                .unwrap_or(usize::MAX)
+                .min(u32::MAX as usize) as u32,
+            Ordering::Relaxed,
+        );
+    }
     trim_halt_stack_for_result_limit(&mut stack, result_stack_limit);
-    LAST_RESULT_STAGE.store(2, Ordering::Relaxed);
-    LAST_RESULT_STACK_LEN.store(stack.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    #[cfg(target_arch = "riscv32")]
+    {
+        LAST_RESULT_STAGE.store(2, Ordering::Relaxed);
+        LAST_RESULT_STACK_LEN.store(stack.len().min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    }
     let abi_stack = to_abi_stack(&stack);
+    #[cfg(target_arch = "riscv32")]
     LAST_RESULT_STAGE.store(3, Ordering::Relaxed);
 
     discard_values(stack);
@@ -87,6 +114,7 @@ pub(super) fn finish_halt_result(
     discard_values(method_initial_stack);
     discard_values(consumed_mutations);
     discard_pending_error(pending_error);
+    #[cfg(target_arch = "riscv32")]
     LAST_RESULT_STAGE.store(4, Ordering::Relaxed);
 
     ExecutionResult {

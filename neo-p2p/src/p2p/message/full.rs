@@ -9,6 +9,7 @@ use crate::{MessageCommand, MessageFlags};
 use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::NetworkError;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 pub(super) use crate::message::PAYLOAD_MAX_SIZE;
 
@@ -21,7 +22,7 @@ const COMPRESSION_THRESHOLD: usize = neo_codec::COMPRESSION_THRESHOLD;
 const DEFAULT_MESSAGE_CAPACITY: usize = 256;
 
 /// Neo network message (parity with `Neo.Network.P2P.Message`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Message {
     /// Message flags (e.g. compression bit).
     pub flags: MessageFlags,
@@ -29,8 +30,92 @@ pub struct Message {
     pub command: MessageCommand,
     /// Uncompressed payload bytes (matches `_payloadRaw` in C#).
     pub payload_raw: Vec<u8>,
-    /// Wire-format payload bytes (matches `_payloadCompressed` in C#).
-    pub payload_compressed: Vec<u8>,
+    /// Wire-format compressed payload bytes (populated lazily when compressed and
+    /// never duplicated for uncompressed frames).
+    payload_compressed: OnceLock<Vec<u8>>,
+    /// Exact on-wire compressed byte length when decoded from a compressed frame,
+    /// allowing `size()` to match C# `Message.Size` in O(1) without re-compressing.
+    wire_compressed_len: Option<usize>,
+}
+
+impl Clone for Message {
+    fn clone(&self) -> Self {
+        let payload_compressed = OnceLock::new();
+        if let Some(bytes) = self.payload_compressed.get() {
+            let _ = payload_compressed.set(bytes.clone());
+        }
+        Self {
+            flags: self.flags,
+            command: self.command,
+            payload_raw: self.payload_raw.clone(),
+            payload_compressed,
+            wire_compressed_len: self.wire_compressed_len,
+        }
+    }
+}
+
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        self.flags == other.flags
+            && self.command == other.command
+            && self.payload_raw == other.payload_raw
+    }
+}
+
+impl Eq for Message {}
+
+impl Serialize for Message {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            flags: MessageFlags,
+            command: MessageCommand,
+            payload_raw: &'a [u8],
+            payload_compressed: &'a [u8],
+        }
+        Wire {
+            flags: self.flags,
+            command: self.command,
+            payload_raw: &self.payload_raw,
+            payload_compressed: self.payload_compressed(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            flags: MessageFlags,
+            command: MessageCommand,
+            payload_raw: Vec<u8>,
+            #[serde(default)]
+            payload_compressed: Vec<u8>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let payload_compressed = OnceLock::new();
+        let wire_compressed_len =
+            if wire.flags.is_compressed() && !wire.payload_compressed.is_empty() {
+                let len = wire.payload_compressed.len();
+                let _ = payload_compressed.set(wire.payload_compressed);
+                Some(len)
+            } else {
+                None
+            };
+        Ok(Self {
+            flags: wire.flags,
+            command: wire.command,
+            payload_raw: wire.payload_raw,
+            payload_compressed,
+            wire_compressed_len,
+        })
+    }
 }
 
 type Result<T> = std::result::Result<T, NetworkError>;
@@ -82,26 +167,30 @@ impl Message {
             )));
         }
 
-        let mut message = Self {
-            flags: MessageFlags::NONE,
-            command,
-            payload_raw: payload_bytes.clone(),
-            payload_compressed: payload_bytes,
-        };
+        let mut flags = MessageFlags::NONE;
+        let payload_compressed = OnceLock::new();
+        let mut wire_compressed_len = None;
 
         // C# uses strict > comparison for compression threshold
         // Match this exactly to ensure cross-implementation compatibility
         if enable_compression
             && command.allows_compression()
-            && message.payload_compressed.len() > COMPRESSION_MIN_SIZE
-            && let Ok(compressed) = neo_codec::compress_lz4(&message.payload_compressed)
-            && compressed.len() + COMPRESSION_THRESHOLD < message.payload_compressed.len()
+            && payload_bytes.len() > COMPRESSION_MIN_SIZE
+            && let Ok(compressed) = neo_codec::compress_lz4(&payload_bytes)
+            && compressed.len() + COMPRESSION_THRESHOLD < payload_bytes.len()
         {
-            message.payload_compressed = compressed;
-            message.flags = MessageFlags::COMPRESSED;
+            wire_compressed_len = Some(compressed.len());
+            let _ = payload_compressed.set(compressed);
+            flags = MessageFlags::COMPRESSED;
         }
 
-        Ok(message)
+        Ok(Self {
+            flags,
+            command,
+            payload_raw: payload_bytes,
+            payload_compressed,
+            wire_compressed_len,
+        })
     }
 
     /// Encodes `payload_bytes` directly into a wire frame without cloning `payload_bytes`
@@ -144,49 +233,51 @@ impl Message {
         command: MessageCommand,
         wire_payload: &[u8],
     ) -> Result<Self> {
-        let mut message = Self {
+        let payload_raw = Self::decode_wire_payload(flags, command, wire_payload)?;
+        Ok(Self {
             flags,
             command,
-            payload_raw: Vec::new(),
-            payload_compressed: wire_payload.to_vec(),
-        };
-        message.decompress_payload()?;
-        Ok(message)
+            payload_raw,
+            payload_compressed: OnceLock::new(),
+            wire_compressed_len: (flags.is_compressed() && !wire_payload.is_empty())
+                .then_some(wire_payload.len()),
+        })
     }
 
     /// Reconstructs a message from uncompressed payload bytes while preserving
     /// an explicit flag state supplied by a higher protocol layer.
     pub fn from_payload_with_flags(
-        flags: MessageFlags,
+        mut flags: MessageFlags,
         command: MessageCommand,
         payload_bytes: Vec<u8>,
     ) -> Self {
-        let mut message = Self {
-            flags,
-            command,
-            payload_raw: payload_bytes,
-            payload_compressed: Vec::new(),
-        };
-
-        if message.is_compressed() {
-            match neo_codec::compress_lz4(&message.payload_raw) {
-                Ok(compressed) => message.payload_compressed = compressed,
+        let payload_compressed = OnceLock::new();
+        let mut wire_compressed_len = None;
+        if flags.is_compressed() {
+            match neo_codec::compress_lz4(&payload_bytes) {
+                Ok(compressed) => {
+                    wire_compressed_len = Some(compressed.len());
+                    let _ = payload_compressed.set(compressed);
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "neo::p2p",
                         error = %err,
-                        command = ?message.command,
+                        command = ?command,
                         "failed to recompress payload for message handlers"
                     );
-                    message.flags = MessageFlags::NONE;
-                    message.payload_compressed.clone_from(&message.payload_raw);
+                    flags = MessageFlags::NONE;
                 }
             }
-        } else {
-            message.payload_compressed.clone_from(&message.payload_raw);
         }
 
-        message
+        Self {
+            flags,
+            command,
+            payload_raw: payload_bytes,
+            payload_compressed,
+            wire_compressed_len,
+        }
     }
 
     /// Returns `true` when the payload is currently compressed.
@@ -201,14 +292,41 @@ impl Message {
 
     /// Returns the payload as it will be written on the wire.
     pub fn payload_compressed(&self) -> &[u8] {
-        &self.payload_compressed
+        self.try_payload_compressed().unwrap_or(&self.payload_raw)
+    }
+
+    fn try_payload_compressed(&self) -> Option<&[u8]> {
+        if !self.is_compressed() || self.payload_raw.is_empty() {
+            return Some(&self.payload_raw);
+        }
+        if let Some(bytes) = self.payload_compressed.get() {
+            return Some(bytes.as_slice());
+        }
+        let compressed = neo_codec::compress_lz4(&self.payload_raw).ok()?;
+        Some(
+            self.payload_compressed
+                .get_or_init(|| compressed)
+                .as_slice(),
+        )
     }
 
     /// Selects the wire payload: compressed bytes unless the caller forbids
-    /// compression, in which case the raw payload is written with no flag.
+    /// compression (or lazy re-compression fails), in which case the raw
+    /// payload is written with the compression bit cleared.
     fn wire_parts(&self, enable_compression: bool) -> (MessageFlags, &[u8]) {
-        if enable_compression || !self.is_compressed() {
-            (self.flags, self.payload_compressed())
+        if enable_compression && self.is_compressed() {
+            if let Some(compressed) = self.try_payload_compressed() {
+                (self.flags, compressed)
+            } else {
+                (
+                    MessageFlags::from_byte(
+                        self.flags.to_byte() & !MessageFlags::COMPRESSED.to_byte(),
+                    ),
+                    self.payload(),
+                )
+            }
+        } else if !self.is_compressed() {
+            (self.flags, self.payload())
         } else {
             (MessageFlags::NONE, self.payload())
         }
@@ -260,41 +378,46 @@ impl Message {
         Ok(buffer.len() - start_len)
     }
 
-    /// Decompress payload when needed (matches `DecompressPayload`).
-    fn decompress_payload(&mut self) -> Result<()> {
-        if self.payload_compressed.is_empty() {
-            self.payload_raw.clear();
-            return Ok(());
+    /// Decodes a borrowed on-wire payload slice directly into `payload_raw` without
+    /// allocating an intermediate compressed copy.
+    fn decode_wire_payload(
+        flags: MessageFlags,
+        command: MessageCommand,
+        wire_payload: &[u8],
+    ) -> Result<Vec<u8>> {
+        if wire_payload.is_empty() {
+            return Ok(Vec::new());
         }
 
         // C# checks the limit before inflating or deserializing: bound both
         // Transaction and small control/handshake commands so compressed frames
         // cannot trigger oversized allocations.
         let max_length =
-            super::super::framed_codec::command_max_uncompressed_payload_size(self.command, true);
+            super::super::framed_codec::command_max_uncompressed_payload_size(command, true);
 
-        if self.is_compressed() {
-            let decompressed = neo_codec::decompress_lz4(&self.payload_compressed, max_length)
-                .map_err(|err| {
-                    NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
-                })?;
-            self.payload_raw = decompressed;
+        if flags.is_compressed() {
+            neo_codec::decompress_lz4(wire_payload, max_length).map_err(|err| {
+                NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
+            })
         } else {
-            if self.payload_compressed.len() > max_length {
+            if wire_payload.len() > max_length {
                 return Err(NetworkError::InvalidMessage(format!(
-                    "The {:?} payload size exceeds the maximum of {max_length} bytes.",
-                    self.command
+                    "The {command:?} payload size exceeds the maximum of {max_length} bytes."
                 )));
             }
-            self.payload_raw.clone_from(&self.payload_compressed);
+            Ok(wire_payload.to_vec())
         }
-
-        Ok(())
     }
 
     /// Get payload size (matches C# `Size` property).
     pub fn size(&self) -> usize {
-        Self::wire_len(self.payload_compressed.len())
+        let payload_len = if self.is_compressed() {
+            self.wire_compressed_len
+                .unwrap_or_else(|| self.payload_compressed().len())
+        } else {
+            self.payload_raw.len()
+        };
+        Self::wire_len(payload_len)
     }
 
     /// Attempts to deserialize the payload into a strongly typed representation.
@@ -330,26 +453,28 @@ impl Serializable for Message {
                 "The {command:?} payload size exceeds the maximum of {max_tx} bytes."
             )));
         }
-        let payload_compressed = reader.read_bytes(payload_len)?;
+        let pos = reader.position();
+        let end = pos.checked_add(payload_len).ok_or(IoError::Format)?;
+        let wire_slice = reader.as_slice().get(pos..end).ok_or(IoError::Format)?;
+        let payload_raw = Self::decode_wire_payload(flags, command, wire_slice)
+            .map_err(|err| IoError::invalid_data(err.to_string()))?;
+        reader.set_position(end)?;
 
-        let mut message = Self {
+        Ok(Self {
             flags,
             command,
-            payload_raw: Vec::new(),
-            payload_compressed,
-        };
-
-        message
-            .decompress_payload()
-            .map_err(|err| IoError::invalid_data(err.to_string()))?;
-
-        Ok(message)
+            payload_raw,
+            payload_compressed: OnceLock::new(),
+            wire_compressed_len: (flags.is_compressed() && !wire_slice.is_empty())
+                .then_some(wire_slice.len()),
+        })
     }
 
     fn serialize(&self, writer: &mut BinaryWriter) -> neo_codec::IoResult<()> {
-        writer.write_u8(self.flags.to_byte())?;
+        let (flags, payload) = self.wire_parts(true);
+        writer.write_u8(flags.to_byte())?;
         writer.write_u8(self.command.to_byte())?;
-        writer.write_var_bytes(self.payload_compressed())?;
+        writer.write_var_bytes(payload)?;
         Ok(())
     }
 

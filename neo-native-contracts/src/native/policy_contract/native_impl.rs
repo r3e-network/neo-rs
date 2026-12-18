@@ -20,6 +20,126 @@ impl NativeContract for PolicyContract {
         self.id
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "isBlocked" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != ADDRESS_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(bytes).ok()?;
+                Some((|| {
+                    let context = engine.get_native_storage_context(&self.hash)?;
+                    let key = Self::blocked_account_suffix(&account);
+                    Ok(StackItem::Boolean(
+                        engine.get_storage_item(&context, &key).is_some(),
+                    ))
+                })())
+            }
+            "getFeePerByte" if args.is_empty() => Some(
+                self.read_i64_setting(
+                    engine,
+                    Self::fee_per_byte_key().suffix(),
+                    Self::DEFAULT_FEE_PER_BYTE as i64,
+                )
+                .map(StackItem::from_i64),
+            ),
+            "getExecFeeFactor" if args.is_empty() => Some((|| {
+                let faun_enabled = engine.is_hardfork_enabled(Hardfork::HfFaun);
+                let default = if faun_enabled {
+                    Self::DEFAULT_EXEC_FEE_FACTOR
+                        * neo_smart_contract::application_engine::FEE_FACTOR as u32
+                } else {
+                    Self::DEFAULT_EXEC_FEE_FACTOR
+                };
+                let value =
+                    self.read_u32_setting(engine, Self::exec_fee_factor_key().suffix(), default)?;
+                let out = if faun_enabled {
+                    value / neo_smart_contract::application_engine::FEE_FACTOR as u32
+                } else {
+                    value
+                };
+                Ok(StackItem::from_i64(i64::from(out)))
+            })()),
+            "getExecPicoFeeFactor" if args.is_empty() => Some(
+                self.read_u32_setting(
+                    engine,
+                    Self::exec_fee_factor_key().suffix(),
+                    Self::DEFAULT_EXEC_FEE_FACTOR
+                        * neo_smart_contract::application_engine::FEE_FACTOR as u32,
+                )
+                .map(|v| StackItem::from_i64(i64::from(v))),
+            ),
+            "getStoragePrice" if args.is_empty() => Some(
+                self.read_u32_setting(
+                    engine,
+                    Self::storage_price_key().suffix(),
+                    Self::DEFAULT_STORAGE_PRICE,
+                )
+                .map(|v| StackItem::from_i64(i64::from(v))),
+            ),
+            "getMillisecondsPerBlock" if args.is_empty() => {
+                let default = engine.protocol_settings().milliseconds_per_block;
+                Some(
+                    self.read_u32_setting(
+                        engine,
+                        Self::milliseconds_per_block_key().suffix(),
+                        default,
+                    )
+                    .map(|v| StackItem::from_i64(i64::from(v))),
+                )
+            }
+            "getMaxValidUntilBlockIncrement" if args.is_empty() => {
+                let default = engine.protocol_settings().max_valid_until_block_increment;
+                Some(
+                    self.read_u32_setting(
+                        engine,
+                        Self::max_valid_until_block_increment_key().suffix(),
+                        default,
+                    )
+                    .map(|v| StackItem::from_i64(i64::from(v))),
+                )
+            }
+            "getMaxTraceableBlocks" if args.is_empty() => {
+                let default = engine.protocol_settings().max_traceable_blocks;
+                Some(
+                    self.read_u32_setting(
+                        engine,
+                        Self::max_traceable_blocks_key().suffix(),
+                        default,
+                    )
+                    .map(|v| StackItem::from_i64(i64::from(v))),
+                )
+            }
+            "getAttributeFee" if args.len() == 1 => {
+                let StackItem::Integer(v) = &args[0] else {
+                    return None;
+                };
+                let attribute_type = v.to_i64().and_then(|n| u8::try_from(n).ok())?;
+                Some((|| {
+                    let allow_notary_assisted = engine.is_hardfork_enabled(Hardfork::HfEchidna);
+                    Self::validate_attribute_type(attribute_type, allow_notary_assisted)?;
+                    let value = self.read_u32_setting(
+                        engine,
+                        &Self::attribute_fee_suffix(attribute_type),
+                        Self::DEFAULT_ATTRIBUTE_FEE,
+                    )?;
+                    Ok(StackItem::from_i64(i64::from(value)))
+                })())
+            }
+            _ => None,
+        }
+    }
+
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();

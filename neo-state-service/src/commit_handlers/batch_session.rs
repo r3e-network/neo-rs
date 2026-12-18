@@ -22,6 +22,7 @@ pub struct StateRootBatchSession<'h, 's> {
     trie: Option<Trie<BlockTrieNodeStore<'s>>>,
     previous_root: Option<UInt256>,
     highest_persisted: Option<u32>,
+    has_preexisting_state_root_staged: bool,
     last_state_root: Option<StateRoot>,
     blocks_applied: usize,
     crossed_dehydration_boundary: bool,
@@ -141,8 +142,15 @@ impl StateServiceCommitHandlers {
             persisted: self.node_store.as_ref(),
             snapshot,
         });
-        let root_node =
-            root_node.unwrap_or_else(|| previous_root.map_or_else(Node::new, Node::new_hash));
+        let root_node = root_node.unwrap_or_else(|| match previous_root {
+            None => Node::new(),
+            Some(root)
+                if root.is_zero() || root == Trie::<BlockTrieNodeStore<'_>>::empty_root_hash() =>
+            {
+                Node::new()
+            }
+            Some(root) => Node::new_hash(root),
+        });
         let trie = Trie::new_with_root_node_and_scratch(
             block_store,
             root_node,
@@ -151,6 +159,8 @@ impl StateServiceCommitHandlers {
             &mut scratch,
         );
 
+        let has_preexisting_state_root_staged =
+            snapshot.has_state_root_prefix_staged(PREFIX_STATE_ROOT);
         Some(StateRootBatchSession {
             handlers: self,
             snapshot,
@@ -158,6 +168,7 @@ impl StateServiceCommitHandlers {
             trie: Some(trie),
             previous_root,
             highest_persisted,
+            has_preexisting_state_root_staged,
             last_state_root: None,
             blocks_applied: 0,
             crossed_dehydration_boundary: false,
@@ -191,28 +202,20 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             return Ok(false);
         }
         let raw_root_key = state_root_record_raw_key(height);
-        if self
-            .snapshot
-            .contains_state_root_key_cached(PREFIX_STATE_ROOT, &raw_root_key)
+        if self.has_preexisting_state_root_staged
+            && self
+                .snapshot
+                .contains_state_root_key_cached(PREFIX_STATE_ROOT, &raw_root_key)
         {
             return Ok(false);
         }
 
         let root_hash = if puts.is_empty() {
-            match self
-                .last_state_root
+            self.last_state_root
                 .as_ref()
                 .map(|r| r.root_hash)
                 .or(self.previous_root)
-            {
-                Some(prev) => prev,
-                None => {
-                    return Err(StateServiceError::new(
-                        "cannot compute a state root: the state trie is empty \
-                         (no previous root and no storage changes in this block)",
-                    ));
-                }
-            }
+                .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash)
         } else {
             let trie = self
                 .trie
@@ -224,11 +227,8 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             }
             trie.commit_with_parallelism(false)
                 .map_err(|e| StateServiceError::new(format!("MPT commit failed: {e}")))?;
-            trie.root_hash().ok_or_else(|| {
-                StateServiceError::new(
-                    "cannot compute a state root: applying this block left the state trie empty",
-                )
-            })?
+            trie.root_hash()
+                .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash)
         };
 
         let state_root = StateRoot::new_current(height, root_hash);

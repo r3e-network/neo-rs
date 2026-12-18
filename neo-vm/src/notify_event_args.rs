@@ -4,10 +4,9 @@ use crate::StackItem;
 use crate::interoperable::Interoperable;
 use neo_primitives::{UInt160, Verifiable};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The EventArgs of ApplicationEngine.Notify (matches C# NotifyEventArgs)
-#[derive(Clone)]
 pub struct NotifyEventArgs {
     /// The container that containing the executed script.
     /// This can be None when the contract is invoked by system (e.g., OnPersist/PostPersist).
@@ -21,6 +20,26 @@ pub struct NotifyEventArgs {
 
     /// The arguments of the event
     pub state: Vec<StackItem>,
+
+    /// Lazily initialized read-only `Array` handle mirroring C# `NotifyEventArgs.State`
+    /// so pre-`HF_Domovoi` `GetNotifications` calls observe identical `State` reference identity.
+    state_array: OnceLock<StackItem>,
+}
+
+impl Clone for NotifyEventArgs {
+    fn clone(&self) -> Self {
+        let state_array = OnceLock::new();
+        if let Some(existing) = self.state_array.get() {
+            let _ = state_array.set(existing.clone());
+        }
+        Self {
+            script_container: self.script_container.clone(),
+            script_hash: self.script_hash,
+            event_name: self.event_name.clone(),
+            state: self.state.clone(),
+            state_array,
+        }
+    }
 }
 
 impl NotifyEventArgs {
@@ -36,6 +55,7 @@ impl NotifyEventArgs {
             script_hash,
             event_name,
             state,
+            state_array: OnceLock::new(),
         }
     }
 
@@ -51,7 +71,25 @@ impl NotifyEventArgs {
             script_hash,
             event_name,
             state,
+            state_array: OnceLock::new(),
         }
+    }
+
+    /// Returns the lazily initialized read-only `StackItem::Array` representing `State`.
+    ///
+    /// Repeated calls return clones pointing to the same underlying `Array` handle,
+    /// matching C# `NotifyEventArgs.State` identity prior to `HF_Domovoi`.
+    #[must_use]
+    pub fn shared_state_array(&self) -> StackItem {
+        self.state_array
+            .get_or_init(|| {
+                let state_array = StackItem::from_array(self.state.clone());
+                if let StackItem::Array(arr) = &state_array {
+                    arr.set_read_only(true);
+                }
+                state_array
+            })
+            .clone()
     }
 }
 
@@ -74,16 +112,11 @@ impl Interoperable for NotifyEventArgs {
     }
 
     fn to_stack_item(&self) -> Result<StackItem, crate::VmError> {
-        // Returns an array with [ScriptHash, EventName, State].
-        // C# SendNotification marks State read-only via DeepCopy(asImmutable: true).
-        let state_array = StackItem::from_array(self.state.clone());
-        if let StackItem::Array(arr) = &state_array {
-            arr.set_read_only(true);
-        }
+        // Matches C# `NotifyEventArgs.ToStackItem()`: returns `[ScriptHash, EventName, State]`.
         Ok(StackItem::from_array(vec![
             StackItem::from_byte_string(self.script_hash.to_bytes()),
             StackItem::from_byte_string(self.event_name.clone().into_bytes()),
-            state_array,
+            self.shared_state_array(),
         ]))
     }
 

@@ -1,7 +1,7 @@
 //! ApplicationEngine.Helper - matches C# Neo.SmartContract.ApplicationEngine helper methods exactly
 use super::*;
 use neo_cryptography::{ECCurve, ECPoint};
-use neo_vm::{BinarySerializer, Interoperable};
+use neo_vm::BinarySerializer;
 use std::fmt::Write;
 impl ApplicationEngine {
     /// Provides detailed stack information when the engine faults.
@@ -222,20 +222,82 @@ impl ApplicationEngine {
         }
         Ok(count)
     }
-    /// Helper to get notifications
+    /// Helper to get notifications (matches C# `NotifyEventArgs.ToStackItem(engine)`
+    /// across `HF_Domovoi`: deep-copy immutable state post-Domovoi, shared read-only `State`
+    /// array pre-Domovoi).
     pub fn get_notifications(&self, hash: Option<UInt160>) -> Result<Vec<StackItem>, String> {
-        let limits = self.execution_limits();
-        let mut result = Vec::new();
+        let count = self.count_matching_notifications(hash);
+        if count > self.execution_limits().max_stack_size as usize {
+            return Err("Too many notifications".to_string());
+        }
+        self.build_notifications_array(hash, count)
+    }
+
+    pub(crate) fn count_matching_notifications(&self, hash: Option<UInt160>) -> usize {
+        self.notifications()
+            .iter()
+            .filter(|notification| hash.is_none_or(|expected| notification.script_hash == expected))
+            .count()
+    }
+
+    pub(crate) fn build_notifications_array(
+        &self,
+        hash: Option<UInt160>,
+        capacity: usize,
+    ) -> Result<Vec<StackItem>, String> {
+        let is_domovoi = self.is_hardfork_enabled(Hardfork::HfDomovoi);
+        let mut result = Vec::with_capacity(capacity);
         for notification in self.notifications() {
             if hash.is_none_or(|expected| notification.script_hash == expected) {
-                result.push(notification.to_stack_item().map_err(|e| e.to_string())?);
-                if result.len() > limits.max_stack_size as usize {
-                    return Err("Too many notifications".to_string());
-                }
+                result.push(notification_to_stack_item_for_engine(
+                    notification,
+                    is_domovoi,
+                )?);
             }
         }
         Ok(result)
     }
+}
+
+fn notification_to_stack_item_for_engine(
+    notification: &NotifyEventArgs,
+    is_domovoi: bool,
+) -> Result<StackItem, String> {
+    let state_array = if is_domovoi {
+        // Post-HF_Domovoi (`NotifyEventArgs.cs:78-86`): `State.DeepCopy(true)` creates a
+        // fresh immutable `Array` and deep-copies every compound descendant on every call.
+        let all_immutable_primitives = notification.state.iter().all(|item| {
+            matches!(
+                item,
+                StackItem::Null
+                    | StackItem::Boolean(_)
+                    | StackItem::Integer(_)
+                    | StackItem::ByteString(_)
+                    | StackItem::Pointer(_)
+                    | StackItem::InteropInterface(_)
+            )
+        });
+        let copied = if all_immutable_primitives {
+            notification.state.clone()
+        } else {
+            clone_notification_state_counted(&notification.state)?.0
+        };
+        let state_array = StackItem::from_array(copied);
+        if let StackItem::Array(arr) = &state_array {
+            arr.set_read_only(true);
+        }
+        state_array
+    } else {
+        // Pre-HF_Domovoi (`NotifyEventArgs.cs:88-93`): returns the original read-only
+        // `State` `Array` handle directly.
+        notification.shared_state_array()
+    };
+
+    Ok(StackItem::from_array(vec![
+        StackItem::from_byte_string(notification.script_hash.to_bytes()),
+        StackItem::from_byte_string(notification.event_name.as_bytes().to_vec()),
+        state_array,
+    ]))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CompoundKey {
@@ -600,5 +662,71 @@ mod tests {
             .expect("spawn small-stack test thread")
             .join()
             .expect("deep notification clone should not overflow stack");
+    }
+
+    #[test]
+    fn notification_to_stack_item_respects_hf_domovoi_deep_copy_vs_shared_identity() {
+        let inner = StackItem::from_array(vec![StackItem::from_int(7)]);
+        let (copied, _) = clone_notification_state_counted(&[inner]).expect("initial deep copy");
+        let notification = NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "Evt".to_string(),
+            copied,
+        );
+
+        // Pre-HF_Domovoi: repeated calls share the exact same read-only `State` Array handle.
+        let pre_a = notification_to_stack_item_for_engine(&notification, false).expect("pre A");
+        let pre_b = notification_to_stack_item_for_engine(&notification, false).expect("pre B");
+        let (StackItem::Array(pre_a_outer), StackItem::Array(pre_b_outer)) = (&pre_a, &pre_b)
+        else {
+            panic!("expected outer notification arrays");
+        };
+        let (StackItem::Array(pre_state_a), StackItem::Array(pre_state_b)) = (
+            &pre_a_outer.get(2).expect("state A"),
+            &pre_b_outer.get(2).expect("state B"),
+        ) else {
+            panic!("expected State arrays");
+        };
+        assert!(pre_state_a.is_read_only());
+        assert_eq!(
+            pre_state_a.id(),
+            pre_state_b.id(),
+            "pre-HF_Domovoi GetNotifications must reuse NotifyEventArgs.State reference"
+        );
+
+        // Post-HF_Domovoi: every call deep-copies `State` and nested compounds as fresh read-only instances.
+        let post_a = notification_to_stack_item_for_engine(&notification, true).expect("post A");
+        let post_b = notification_to_stack_item_for_engine(&notification, true).expect("post B");
+        let (StackItem::Array(post_a_outer), StackItem::Array(post_b_outer)) = (&post_a, &post_b)
+        else {
+            panic!("expected outer notification arrays");
+        };
+        let (StackItem::Array(post_state_a), StackItem::Array(post_state_b)) = (
+            &post_a_outer.get(2).expect("state A"),
+            &post_b_outer.get(2).expect("state B"),
+        ) else {
+            panic!("expected State arrays");
+        };
+        assert!(post_state_a.is_read_only());
+        assert!(post_state_b.is_read_only());
+        assert_ne!(
+            post_state_a.id(),
+            post_state_b.id(),
+            "post-HF_Domovoi GetNotifications must allocate a fresh State array per call"
+        );
+        let (StackItem::Array(post_inner_a), StackItem::Array(post_inner_b)) = (
+            &post_state_a.get(0).expect("inner A"),
+            &post_state_b.get(0).expect("inner B"),
+        ) else {
+            panic!("expected inner nested arrays");
+        };
+        assert!(post_inner_a.is_read_only());
+        assert!(post_inner_b.is_read_only());
+        assert_ne!(
+            post_inner_a.id(),
+            post_inner_b.id(),
+            "post-HF_Domovoi GetNotifications must deep-copy nested compounds"
+        );
     }
 }

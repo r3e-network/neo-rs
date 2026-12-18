@@ -34,6 +34,37 @@ impl NeoAccountState {
         Self::from_stack_value(stack_value)
     }
 
+    /// Fast field-0 balance decoder for canonical serialized `NeoAccountState` structs
+    /// (`[Struct(0x41), count>=4, Integer(0x21), len<=8, le_bytes...]`), bypassing
+    /// full `BinarySerializer` allocation and secp256r1 `ECPoint` decompression.
+    #[inline]
+    pub(super) fn decode_balance_i64_fast(bytes: &[u8]) -> Option<i64> {
+        if bytes.len() < 5
+            || bytes[0] != neo_vm::StackItemType::Struct.to_byte()
+            || bytes[1] < 4
+            || bytes[1] >= 0xFD
+            || bytes[2] != neo_vm::StackItemType::Integer.to_byte()
+        {
+            return None;
+        }
+        let int_len = bytes[3] as usize;
+        if int_len > 8 || 4 + int_len >= bytes.len() {
+            return None;
+        }
+        if int_len == 0 {
+            return Some(0);
+        }
+        let slice = &bytes[4..4 + int_len];
+        let sign_fill = if (slice[int_len - 1] & 0x80) != 0 {
+            0xFF
+        } else {
+            0x00
+        };
+        let mut buf = [sign_fill; 8];
+        buf[..int_len].copy_from_slice(slice);
+        Some(i64::from_le_bytes(buf))
+    }
+
     pub(super) fn from_stack_value(value: StackValue) -> Result<Self, String> {
         match value {
             StackValue::Struct(entries) => {

@@ -142,6 +142,13 @@ pub trait NativeContract: Any + Send + Sync {
         self.is_initialize_block_with(&|hf| settings.hardforks.get(&hf).copied(), index)
     }
 
+    /// Returns `true` when this native contract's generated `ContractState`
+    /// depends exclusively on its concrete Rust type, `(hash, id)`, and the
+    /// active hardfork bitmask (safe for process-wide `Arc<ContractState>` caching).
+    fn has_static_contract_state(&self) -> bool {
+        false
+    }
+
     /// Returns the contract state metadata using `hf_checker` for hardfork checks.
     fn contract_state_with(
         &self,
@@ -572,6 +579,10 @@ macro_rules! impl_native_contract {
 
         fn as_any(&self) -> &dyn ::std::any::Any {
             self
+        }
+
+        fn has_static_contract_state(&self) -> bool {
+            true
         }
 
         $(fn events_with(

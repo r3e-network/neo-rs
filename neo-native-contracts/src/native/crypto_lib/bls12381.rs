@@ -64,6 +64,189 @@ fn validate_and_negate_bls_scalar(scalar: &[u8], neg: bool) -> Result<[u8; 32]> 
 }
 
 impl CryptoLib {
+    /// Zero-marshaling `StackItem` dispatch for BLS12-381 methods, downcasting
+    /// `Bls12381Interop` handles directly and returning `StackItem::from_interface`
+    /// without intermediate byte re-encoding.
+    pub(super) fn try_invoke_bls12381_stack_items(
+        &self,
+        engine: &ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+    ) -> Option<Result<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "bls12381Equal" if args.len() == 2 => {
+                let x = args[0].as_interface::<Bls12381Interop>().ok()?;
+                let y = args[1].as_interface::<Bls12381Interop>().ok()?;
+                if x.kind() != y.kind() {
+                    return Some(Err(Error::native_contract(
+                        "BLS12-381 type mismatch".to_string(),
+                    )));
+                }
+                Some(Ok(StackItem::Boolean(x.bytes() == y.bytes())))
+            }
+            "bls12381Add" if args.len() == 2 => {
+                let x = args[0].as_interface::<Bls12381Interop>().ok()?;
+                let y = args[1].as_interface::<Bls12381Interop>().ok()?;
+                Some((|| {
+                    if x.kind().group() != y.kind().group() {
+                        return Err(Error::native_contract(
+                            "BLS12-381 type mismatch".to_string(),
+                        ));
+                    }
+                    let (output_kind, bytes) = match x.kind().group() {
+                        Bls12381Group::G1 => {
+                            let p1 = self.deserialize_g1(x.bytes())?;
+                            let p2 = self.deserialize_g1(y.bytes())?;
+                            let result = self.g1_add(&p1, &p2);
+                            (Bls12381Kind::G1Projective, self.serialize_g1(&result)?)
+                        }
+                        Bls12381Group::G2 => {
+                            let p1 = self.deserialize_g2(x.bytes())?;
+                            let p2 = self.deserialize_g2(y.bytes())?;
+                            let result = self.g2_add(&p1, &p2);
+                            (Bls12381Kind::G2Projective, self.serialize_g2(&result)?)
+                        }
+                        Bls12381Group::Gt => {
+                            let p1 = self.deserialize_gt(x.bytes())?;
+                            let p2 = self.deserialize_gt(y.bytes())?;
+                            let result = self.gt_add(&p1, &p2);
+                            (Bls12381Kind::Gt, self.serialize_gt(&result)?)
+                        }
+                    };
+                    Ok(StackItem::from_interface(Bls12381Interop::new(
+                        output_kind,
+                        bytes,
+                    )?))
+                })())
+            }
+            "bls12381Mul" if args.len() == 2 || args.len() == 3 => {
+                let point = args[0].as_interface::<Bls12381Interop>().ok()?;
+                let StackItem::ByteString(scalar) = &args[1] else {
+                    return None;
+                };
+                let neg = if args.len() == 3 {
+                    match &args[2] {
+                        StackItem::Boolean(b) => *b,
+                        _ => return None,
+                    }
+                } else {
+                    false
+                };
+                Some((|| {
+                    let scalar_bytes = validate_and_negate_bls_scalar(scalar, neg)?;
+                    let (output_kind, bytes) = match point.kind().group() {
+                        Bls12381Group::G1 => {
+                            let p = self.deserialize_g1(point.bytes())?;
+                            let result = self.g1_mul(&p, &scalar_bytes, false);
+                            (Bls12381Kind::G1Projective, self.serialize_g1(&result)?)
+                        }
+                        Bls12381Group::G2 => {
+                            let p = self.deserialize_g2(point.bytes())?;
+                            let result = self.g2_mul(&p, &scalar_bytes, false);
+                            (Bls12381Kind::G2Projective, self.serialize_g2(&result)?)
+                        }
+                        Bls12381Group::Gt => {
+                            let p = self.deserialize_gt(point.bytes())?;
+                            let result = self.gt_mul(&p, &scalar_bytes, false);
+                            (Bls12381Kind::Gt, self.serialize_gt(&result)?)
+                        }
+                    };
+                    Ok(StackItem::from_interface(Bls12381Interop::new(
+                        output_kind,
+                        bytes,
+                    )?))
+                })())
+            }
+            "bls12381Pairing" if args.len() == 2 => {
+                let g1_point = args[0].as_interface::<Bls12381Interop>().ok()?;
+                let g2_point = args[1].as_interface::<Bls12381Interop>().ok()?;
+                Some((|| {
+                    if g1_point.kind().group() != Bls12381Group::G1
+                        || g2_point.kind().group() != Bls12381Group::G2
+                    {
+                        return Err(Error::native_contract(
+                            "BLS12-381 type mismatch".to_string(),
+                        ));
+                    }
+                    let p1 = self.deserialize_g1(g1_point.bytes())?;
+                    let p2 = self.deserialize_g2(g2_point.bytes())?;
+                    let bytes = self.compute_pairing(&p1, &p2)?;
+                    Ok(StackItem::from_interface(Bls12381Interop::new(
+                        Bls12381Kind::Gt,
+                        bytes,
+                    )?))
+                })())
+            }
+            "bls12381Serialize" if args.len() == 1 => {
+                let interop = args[0].as_interface::<Bls12381Interop>().ok()?;
+                Some((|| {
+                    let data = interop.bytes();
+                    let bytes = match interop.kind().group() {
+                        Bls12381Group::G1 => {
+                            let point = self.deserialize_g1(data)?;
+                            let mut proj = blst_p1::default();
+                            // SAFETY: `point` is a validated G1 affine point from `deserialize_g1`.
+                            unsafe {
+                                blst::blst_p1_from_affine(&mut proj, &point);
+                            }
+                            self.serialize_g1(&proj)?
+                        }
+                        Bls12381Group::G2 => {
+                            let point = self.deserialize_g2(data)?;
+                            let mut proj = blst_p2::default();
+                            // SAFETY: `point` is a validated G2 affine point from `deserialize_g2`.
+                            unsafe {
+                                blst::blst_p2_from_affine(&mut proj, &point);
+                            }
+                            self.serialize_g2(&proj)?
+                        }
+                        Bls12381Group::Gt => {
+                            let point = self.deserialize_gt(data)?;
+                            self.serialize_gt(&point)?
+                        }
+                    };
+                    Ok(StackItem::from_byte_string(bytes))
+                })())
+            }
+            "bls12381Deserialize" if args.len() == 1 => {
+                let StackItem::ByteString(data) = &args[0] else {
+                    return None;
+                };
+                Some((|| {
+                    let (kind, bytes) = match data.len() {
+                        48 => {
+                            let _ = self.deserialize_g1(data)?;
+                            (Bls12381Kind::G1Affine, data.clone())
+                        }
+                        96 => {
+                            if Self::is_compressed_infinity(data)
+                                && !engine.is_hardfork_enabled(Hardfork::HfIara)
+                            {
+                                return Err(Error::native_contract("Invalid G2 point"));
+                            }
+                            let _ = self.deserialize_g2(data)?;
+                            (Bls12381Kind::G2Affine, data.clone())
+                        }
+                        576 => {
+                            let _ = self.deserialize_gt(data)?;
+                            (Bls12381Kind::Gt, data.clone())
+                        }
+                        _ => {
+                            return Err(Error::native_contract(
+                                "Invalid BLS12-381 serialized point size".to_string(),
+                            ));
+                        }
+                    };
+                    Ok(StackItem::from_interface(Bls12381Interop::new(
+                        kind, bytes,
+                    )?))
+                })())
+            }
+            _ => None,
+        }
+    }
+
     /// BLS12-381 point addition
     pub(super) fn bls12381_add(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
         if args.len() < 2 {

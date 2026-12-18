@@ -187,7 +187,7 @@ fn rollback_discards_staged_local_root_marker() {
 }
 
 #[test]
-fn validated_root_before_local_recovers_independent_progress() {
+fn validated_root_before_local_is_buffered_until_local_commit_matching_csharp() {
     let fixture = fixture();
     let state_store = StateRootStore::new(
         fixture.store.clone(),
@@ -197,23 +197,85 @@ fn validated_root_before_local_recovers_independent_progress() {
     .unwrap();
     let root_hash = UInt256::from([2u8; 32]);
     let signed = signed_root(&fixture, HEIGHT, root_hash);
-    assert!(state_store.on_new_state_root(signed));
+
+    // Matching C# `StateStore._cache`: a future signed root is buffered in memory,
+    // NEVER written into `PREFIX_STATE_ROOT` or `PREFIX_VALIDATED_STATE_ROOT` before
+    // the corresponding local block commits.
+    assert!(state_store.on_new_state_root(signed.clone()));
+    // Duplicate entry for the same future height is rejected (C# `_cache.TryAdd`).
+    assert!(!state_store.on_new_state_root(signed));
     assert_eq!(state_store.local_root_index(), 0);
+    assert_eq!(state_store.validated_root_index(), 0);
+    assert!(
+        read_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_validated_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .is_none()
+    );
+
+    // Once the local block commits, the buffered signed root is automatically verified
+    // and promoted without modifying the unsigned local `PREFIX_STATE_ROOT` record.
+    let local = StateRoot::new_current(HEIGHT, root_hash);
+    persist_root(&fixture.store, &local);
+    assert!(state_store.on_new_state_root(local));
+    assert_eq!(state_store.local_root_index(), u64::from(HEIGHT));
     assert_eq!(state_store.validated_root_index(), u64::from(HEIGHT));
+    let persisted_local = read_state_root_record(&fixture.cache, HEIGHT)
+        .unwrap()
+        .expect("local record persisted");
+    assert!(persisted_local.witness.is_none());
     let validated = read_validated_state_root_record(&fixture.cache, HEIGHT)
         .unwrap()
-        .expect("the signed root accepted first is stored on its own");
+        .expect("buffered signed root promoted on local commit");
     assert!(validated.witness.is_some());
     assert_eq!(validated.root_hash, root_hash);
 
     let recovered = reopen(&fixture);
-    assert_eq!(recovered.local_root_index(), 0);
+    assert_eq!(recovered.local_root_index(), u64::from(HEIGHT));
     assert_eq!(recovered.validated_root_index(), u64::from(HEIGHT));
+}
 
-    assert!(recovered.on_new_state_root(StateRoot::new_current(HEIGHT, root_hash)));
-    let recovered_again = reopen(&fixture);
-    assert_eq!(recovered_again.local_root_index(), u64::from(HEIGHT));
-    assert_eq!(recovered_again.validated_root_index(), u64::from(HEIGHT));
+#[test]
+fn mismatched_future_validated_root_does_not_abort_local_block_commit() {
+    let fixture = fixture();
+    let state_store = StateRootStore::new(
+        fixture.store.clone(),
+        fixture.cache.clone(),
+        fixture.settings.clone(),
+    )
+    .unwrap();
+    let rogue_hash = UInt256::from([0xEE; 32]);
+    let genuine_hash = UInt256::from([0x11; 32]);
+
+    // A rogue StateValidator broadcasts a validly signed root with a wrong hash ahead
+    // of block persistence. It must be buffered only in memory and never poison DB.
+    assert!(state_store.on_new_state_root(signed_root(&fixture, HEIGHT, rogue_hash)));
+    assert!(
+        read_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .is_none()
+    );
+
+    // Genuine local block commits without any conflict; the mismatched buffered root
+    // is silently dropped and `validated_root_index` does not advance.
+    let local = StateRoot::new_current(HEIGHT, genuine_hash);
+    persist_root(&fixture.store, &local);
+    assert!(state_store.on_new_state_root(local));
+    assert_eq!(state_store.local_root_index(), u64::from(HEIGHT));
+    assert_eq!(state_store.validated_root_index(), 0);
+    assert!(
+        read_validated_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .is_none()
+    );
+
+    // An honest signed root arriving afterward is accepted cleanly.
+    assert!(state_store.on_new_state_root(signed_root(&fixture, HEIGHT, genuine_hash)));
+    assert_eq!(state_store.validated_root_index(), u64::from(HEIGHT));
 }
 
 #[test]
@@ -461,6 +523,22 @@ fn commit_failure_does_not_advance_validated_progress_or_persist_root() {
             StorageItem::from_bytes(serialize_role_public_keys(&[public_key])),
         )
         .unwrap();
+    let root_hash = UInt256::from([6u8; 32]);
+    let local = StateRoot::new_current(HEIGHT, root_hash);
+    writer
+        .data_cache()
+        .try_add(
+            state_root_record_key(HEIGHT),
+            StorageItem::from_bytes(serialize_state_root_record(&local)),
+        )
+        .unwrap();
+    writer
+        .data_cache()
+        .try_add(
+            progress_key(PREFIX_LOCAL_ROOT_INDEX),
+            StorageItem::from_bytes(u64::from(HEIGHT).to_be_bytes().to_vec()),
+        )
+        .unwrap();
     writer.try_commit().unwrap();
 
     fixture.store = Arc::new(FailingStore { inner });
@@ -471,14 +549,9 @@ fn commit_failure_does_not_advance_validated_progress_or_persist_root() {
         fixture.settings.clone(),
     )
     .unwrap();
-    assert!(!state_store.on_new_state_root(signed_root(
-        &fixture,
-        HEIGHT,
-        UInt256::from([6u8; 32]),
-    )));
+    assert!(!state_store.on_new_state_root(signed_root(&fixture, HEIGHT, root_hash)));
     assert_eq!(state_store.validated_root_index(), 0);
     assert_eq!(state_store.validated_root_index_opt(), None);
-    assert!(fixture.cache.get(&state_root_record_key(HEIGHT)).is_none());
     assert!(
         fixture
             .cache
@@ -524,4 +597,121 @@ fn root_index_opt_distinguishes_absent_from_block_zero() {
     let reopened = reopen(&fixture);
     assert_eq!(reopened.local_root_index_opt(), Some(0));
     assert_eq!(reopened.validated_root_index_opt(), None);
+}
+
+#[test]
+fn physical_batch_defers_local_root_advance_and_promotes_future_roots_with_event() {
+    let fixture = fixture();
+    let state_store = StateRootStore::new(
+        fixture.store.clone(),
+        fixture.cache.clone(),
+        fixture.settings.clone(),
+    )
+    .unwrap();
+    let promoted = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let promoted_sink = Arc::clone(&promoted);
+    state_store.set_validated_root_sink(Arc::new(move |event| {
+        promoted_sink.lock().push(event.index);
+    }));
+
+    let root_hash = UInt256::from([0x5Au8; 32]);
+    let signed = signed_root(&fixture, HEIGHT, root_hash);
+    // Future root ahead of local height is accepted (buffered) but NOT persisted yet.
+    assert_eq!(
+        state_store.on_new_state_root_status(signed),
+        (true, false),
+        "buffered future root must not report persisted=true"
+    );
+    assert!(promoted.lock().is_empty());
+
+    // Simulate a coalesced physical batch: stage & logically commit BEFORE DB flush.
+    state_store.begin_physical_batch();
+    let local = StateRoot::new_current(HEIGHT, root_hash);
+    let mut batch_cache = StoreCache::new_from_store(fixture.store.clone(), false);
+    batch_cache
+        .data_cache()
+        .try_add(
+            state_root_record_key(HEIGHT),
+            StorageItem::from_bytes(serialize_state_root_record(&local)),
+        )
+        .unwrap();
+    assert!(state_store.stage_local_root(&local, batch_cache.data_cache()));
+    assert!(state_store.on_local_root_committed(&local));
+
+    // Mid-batch (before physical DB commit): local_root_index must NOT advance early
+    // and buffered future roots must NOT be drained/dropped.
+    assert_eq!(state_store.local_root_index_opt(), None);
+    assert_eq!(state_store.validated_root_index_opt(), None);
+
+    // Physical commit completes, then finish_physical_batch(true) advances & promotes.
+    batch_cache.try_commit().unwrap();
+    state_store.finish_physical_batch(true);
+
+    assert_eq!(state_store.local_root_index_opt(), Some(HEIGHT));
+    assert_eq!(state_store.validated_root_index_opt(), Some(HEIGHT));
+    assert_eq!(*promoted.lock(), vec![HEIGHT]);
+    assert!(
+        read_validated_state_root_record(&fixture.cache, HEIGHT)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn verified_future_root_replaces_unverified_squatter_in_cache() {
+    let fixture = fixture();
+    let state_store = StateRootStore::new(
+        fixture.store.clone(),
+        fixture.cache.clone(),
+        fixture.settings.clone(),
+    )
+    .unwrap();
+    let future_height = HEIGHT + 5; // beyond current_ledger_index + 1 -> unverified on initial arrival
+    let fake_hash = UInt256::from([0xAA; 32]);
+    let mut squatter = signed_root(&fixture, future_height, fake_hash);
+    squatter
+        .witness
+        .as_mut()
+        .unwrap()
+        .set_invocation_script(vec![0x00, 0x01]);
+    assert_eq!(
+        state_store.on_new_state_root_status(squatter),
+        (true, false)
+    );
+
+    // Advance ledger tip to future_height - 1 (without committing local state root yet)
+    // so the genuine signed root is now within `current_ledger_index + 1` and verified.
+    let mut writer = StoreCache::new(fixture.store.clone());
+    writer
+        .data_cache()
+        .try_update(
+            StorageKey::new(
+                neo_native_contracts::LedgerContract::new().id(),
+                vec![neo_native_contracts::ledger_contract::PREFIX_CURRENT_BLOCK],
+            ),
+            StorageItem::from_bytes({
+                let mut buf = vec![0u8; 36];
+                buf[32..36].copy_from_slice(&(future_height - 1).to_le_bytes());
+                buf
+            }),
+        )
+        .unwrap();
+    writer.try_commit().unwrap();
+
+    let genuine_hash = UInt256::from([0xBB; 32]);
+    let genuine = signed_root(&fixture, future_height, genuine_hash);
+    assert_eq!(
+        state_store.on_new_state_root_status(genuine),
+        (true, false),
+        "verified root must replace unverified squatter at the same height"
+    );
+
+    let local = StateRoot::new_current(future_height, genuine_hash);
+    persist_root(&fixture.store, &local);
+    assert!(state_store.on_new_state_root(local));
+    assert_eq!(state_store.validated_root_index_opt(), Some(future_height));
+    let validated = read_validated_state_root_record(&fixture.cache, future_height)
+        .unwrap()
+        .expect("genuine verified root promoted");
+    assert_eq!(validated.root_hash, genuine_hash);
 }

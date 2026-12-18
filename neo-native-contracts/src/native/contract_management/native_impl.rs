@@ -50,6 +50,62 @@ impl NativeContract for ContractManagement {
         self.id
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "isContract" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let hash = UInt160::from_bytes(bytes).ok()?;
+                Some(
+                    Self::is_contract(engine.snapshot_cache().as_ref(), &hash)
+                        .map(StackItem::Boolean),
+                )
+            }
+            "getMinimumDeploymentFee" if args.is_empty() => Some(
+                self.get_minimum_deployment_fee_from_snapshot(engine.snapshot_cache().as_ref())
+                    .map(StackItem::from_i64),
+            ),
+            "hasMethod" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(hash_bytes),
+                    StackItem::ByteString(method_bytes),
+                    StackItem::Integer(pcount_val),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                if hash_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let hash = UInt160::from_bytes(hash_bytes).ok()?;
+                let method_str = std::str::from_utf8(method_bytes).ok()?;
+                let pcount = pcount_val.to_i64().and_then(|v| i32::try_from(v).ok())?;
+                Some(
+                    self.has_method_from_snapshot(
+                        engine.snapshot_cache().as_ref(),
+                        &hash,
+                        method_str,
+                        pcount,
+                    )
+                    .map(StackItem::Boolean),
+                )
+            }
+            "getContract" | "getContractById" => None,
+            _ => None,
+        }
+    }
+
     fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
         self.hydrate_from_engine(engine)
     }

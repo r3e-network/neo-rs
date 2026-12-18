@@ -93,7 +93,7 @@ impl NativeContractsCache {
             policy_hardfork_heights: include_policy_cache
                 .then_some(self.policy_hardfork_heights)
                 .flatten(),
-            fee_whitelist: if include_policy_cache {
+            fee_whitelist: if include_policy_cache && include_contract_presence {
                 Arc::clone(&self.fee_whitelist)
             } else {
                 Arc::default()
@@ -109,6 +109,89 @@ impl NativeContractsCache {
                 Arc::default()
             },
             ..Self::default()
+        }
+    }
+
+    /// Merges read-only metadata learned by a speculative worker back into a
+    /// shared block cache when the wave committed with zero writes to the
+    /// corresponding native contract (`PolicyContract` / `ContractManagement`).
+    pub fn merge_learned_metadata(
+        &mut self,
+        worker: &Self,
+        include_policy_cache: bool,
+        include_contract_presence: bool,
+    ) {
+        if !Arc::ptr_eq(&self.entries, &worker.entries)
+            && worker
+                .entries
+                .keys()
+                .any(|id| !self.entries.contains_key(id))
+        {
+            let target = Arc::make_mut(&mut self.entries);
+            for (&id, entry) in worker.entries.iter() {
+                target.entry(id).or_insert_with(|| Arc::clone(entry));
+            }
+        }
+        if include_policy_cache {
+            if !Arc::ptr_eq(&self.blocked_accounts, &worker.blocked_accounts)
+                && worker
+                    .blocked_accounts
+                    .keys()
+                    .any(|account| !self.blocked_accounts.contains_key(account))
+            {
+                let map = Arc::make_mut(&mut self.blocked_accounts);
+                for (&account, &blocked) in worker.blocked_accounts.iter() {
+                    if map.contains_key(&account) {
+                        continue;
+                    }
+                    if map.len() >= MAX_CACHED_BLOCKED_ACCOUNTS {
+                        break;
+                    }
+                    map.insert(account, blocked);
+                }
+            }
+            if include_contract_presence
+                && !Arc::ptr_eq(&self.fee_whitelist, &worker.fee_whitelist)
+                && worker.fee_whitelist.iter().any(|(group_key, methods)| {
+                    methods.keys().any(|method| {
+                        !self
+                            .fee_whitelist
+                            .get(group_key)
+                            .is_some_and(|m| m.contains_key(method))
+                    })
+                })
+            {
+                let map = Arc::make_mut(&mut self.fee_whitelist);
+                for (group_key, methods) in worker.fee_whitelist.iter() {
+                    for (method, &fee) in methods {
+                        if map.len() >= MAX_FEE_WHITELIST_GROUPS && !map.contains_key(group_key) {
+                            break;
+                        }
+                        map.entry(*group_key)
+                            .or_default()
+                            .entry(method.clone())
+                            .or_insert(fee);
+                    }
+                }
+            }
+        }
+        if include_contract_presence
+            && !Arc::ptr_eq(&self.contract_presence, &worker.contract_presence)
+            && worker
+                .contract_presence
+                .keys()
+                .any(|hash| !self.contract_presence.contains_key(hash))
+        {
+            let map = Arc::make_mut(&mut self.contract_presence);
+            for (&hash, &present) in worker.contract_presence.iter() {
+                if map.contains_key(&hash) {
+                    continue;
+                }
+                if map.len() >= MAX_CACHED_CONTRACT_PRESENCE {
+                    break;
+                }
+                map.insert(hash, present);
+            }
         }
     }
 

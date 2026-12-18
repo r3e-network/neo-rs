@@ -171,6 +171,11 @@ impl StateServiceCommitHandlers {
         root_hash: &UInt256,
         index: u32,
     ) -> Result<(), StateServiceError> {
+        // An empty MPT trie has no stored node in the DB; its canonical root hash
+        // is `Hash256([NodeType::Empty])` (matching C# `Trie.Root.Hash`).
+        if *root_hash == Trie::<TrieNodeStore>::empty_root_hash() {
+            return Ok(());
+        }
         // The node-key layout belongs to `neo-cryptography`'s trie module; the state
         // service only namespaces whatever key the trie uses.
         let node = self

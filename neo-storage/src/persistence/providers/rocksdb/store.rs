@@ -1,4 +1,5 @@
 use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
+use crate::persistence::read_cache::raw_storage_key_namespace_bit;
 use crate::{
     error::{StorageError, StorageResult},
     persistence::{
@@ -46,6 +47,33 @@ pub use snapshot::RocksDbSnapshot;
 const ROCKSDB_WRITE_BATCH_HEADER_LEN: usize = 12;
 const ROCKSDB_TYPE_DELETION: u8 = 0x00;
 const ROCKSDB_TYPE_VALUE: u8 = 0x01;
+const MAX_RETAINED_WIRE_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static WRITE_BATCH_WIRE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_wire_scratch<R>(capacity: usize, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    WRITE_BATCH_WIRE_SCRATCH.with(|cell| {
+        if let Ok(mut wire) = cell.try_borrow_mut() {
+            wire.clear();
+            if wire.capacity() < capacity {
+                wire.reserve(capacity);
+            }
+            let result = f(&mut wire);
+            if wire.capacity() > MAX_RETAINED_WIRE_SCRATCH_BYTES {
+                wire.clear();
+                wire.shrink_to(MAX_RETAINED_WIRE_SCRATCH_BYTES);
+            }
+            result
+        } else {
+            let mut wire = Vec::with_capacity(capacity);
+            f(&mut wire)
+        }
+    })
+}
 
 struct SyncWriteOptions(WriteOptions);
 
@@ -172,24 +200,25 @@ fn build_write_batch_from_tracked_and_raw(
         return batch;
     }
 
-    let mut wire = Vec::with_capacity(capacity);
-    wire.extend_from_slice(&0u64.to_le_bytes());
-    wire.extend_from_slice(&(total_count as u32).to_le_bytes());
-    for (key, value) in entries {
-        key.with_serialized_bytes(|raw| match value {
-            Some(val) => encode_write_batch_put(&mut wire, raw, val),
-            None => encode_write_batch_delete(&mut wire, raw),
-        });
-    }
-    if let Some(arena) = raw_arena {
-        for (k, v) in arena.iter() {
-            encode_write_batch_put(&mut wire, k, v);
+    with_wire_scratch(capacity, |wire| {
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&(total_count as u32).to_le_bytes());
+        for (key, value) in entries {
+            key.with_serialized_bytes(|raw| match value {
+                Some(val) => encode_write_batch_put(wire, raw, val),
+                None => encode_write_batch_delete(wire, raw),
+            });
         }
-    }
-    for (k, v) in owned_puts.iter().chain(singletons.iter()) {
-        encode_write_batch_put(&mut wire, k, v);
-    }
-    WriteBatch::from_data(&wire)
+        if let Some(arena) = raw_arena {
+            for (k, v) in arena.iter() {
+                encode_write_batch_put(wire, k, v);
+            }
+        }
+        for (k, v) in owned_puts.iter().chain(singletons.iter()) {
+            encode_write_batch_put(wire, k, v);
+        }
+        WriteBatch::from_data(wire)
+    })
 }
 
 pub(super) fn build_write_batch_from_ordered_pending(
@@ -220,16 +249,17 @@ pub(super) fn build_write_batch_from_ordered_pending(
         }
         return batch;
     }
-    let mut wire = Vec::with_capacity(capacity);
-    wire.extend_from_slice(&0u64.to_le_bytes());
-    wire.extend_from_slice(&(ordered.len() as u32).to_le_bytes());
-    for (key, value) in ordered {
-        match value {
-            Some(val) => encode_write_batch_put(&mut wire, key, val),
-            None => encode_write_batch_delete(&mut wire, key),
+    with_wire_scratch(capacity, |wire| {
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&(ordered.len() as u32).to_le_bytes());
+        for (key, value) in ordered {
+            match value {
+                Some(val) => encode_write_batch_put(wire, key, val),
+                None => encode_write_batch_delete(wire, key),
+            }
         }
-    }
-    WriteBatch::from_data(&wire)
+        WriteBatch::from_data(wire)
+    })
 }
 
 /// RocksDB-backed byte store implementing the workspace [`Store`]/[`WriteStore`]
@@ -619,7 +649,12 @@ impl RocksDbStore {
                     );
                 }
                 if !owned_puts.is_empty() || !singletons.is_empty() {
-                    cache.remove_batch_raw(
+                    let mut mask = 0u64;
+                    for (raw_key, _) in owned_puts.iter().chain(singletons.iter()) {
+                        mask |= raw_storage_key_namespace_bit(raw_key);
+                    }
+                    cache.remove_batch_raw_with_namespace_mask(
+                        mask,
                         owned_puts
                             .iter()
                             .chain(singletons.iter())

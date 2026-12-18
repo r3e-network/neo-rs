@@ -80,10 +80,23 @@ fn storage_key_namespace_bit(id: i32, suffix: &[u8]) -> u64 {
         // never collide with cached cursors or native contracts.
         let prefix = suffix.first().copied().unwrap_or(31);
         1u64 << (prefix & 31)
-    } else if (-32..=-1).contains(&id) {
-        // Native contracts (`-1..=-32`): dedicated bits 32..62.
-        let slot = ((-id - 1) as u32).min(30);
+    } else if id == -4 {
+        // Sub-partition `LedgerContract` (`id = -4`) so immutable append-only block/hash/tx
+        // writes (`0x05`, `0x09`, `0x0B`) do not collide with the cached `CurrentBlock` (`0x0C`)
+        // namespace bit (`35`), letting `ReadCache` skip invalidating bulk ledger batches in O(1).
+        match suffix.first().copied() {
+            Some(0x0C) => 1u64 << 35,
+            Some(0x05) => 1u64 << 58,
+            Some(0x09) => 1u64 << 59,
+            Some(0x0B) => 1u64 << 60,
+            _ => 1u64 << 61,
+        }
+    } else if (-26..=-1).contains(&id) {
+        // Native contracts (`-1..=-26`, excluding `-4` sub-partitioned above): bits 32..57.
+        let slot = (-id - 1) as u32;
         1u64 << (32 + slot)
+    } else if (-32..=-27).contains(&id) {
+        1u64 << 62
     } else {
         // User contracts: bit 63.
         1u64 << 63

@@ -18,22 +18,16 @@ use std::sync::{Arc, OnceLock};
 
 /// Registers standard contracts with a fresh ContractManagement for every engine.
 pub fn standard_registry() -> NativeRegistry {
-    static TEMPLATE: OnceLock<NativeRegistry> = OnceLock::new();
-    let mut registry = TEMPLATE
-        .get_or_init(|| {
-            let stateless = shared_stateless_native_contracts();
-            let mut base = NativeRegistry::with_capacity(1 + stateless.len());
-            base.register(Arc::new(ContractManagement::new()));
-            for contract in stateless {
-                base.register(Arc::clone(contract));
-            }
-            base
-        })
-        .clone();
-    // Replace only slot 0 (`ContractManagement`) with a fresh stateful instance so
-    // the 11 stateless native contracts never re-hash or re-insert into the IndexMap.
-    registry.register(Arc::new(ContractManagement::new()));
-    registry
+    static STATELESS_TEMPLATE: OnceLock<NativeRegistry> = OnceLock::new();
+    let template = STATELESS_TEMPLATE.get_or_init(|| {
+        let stateless = shared_stateless_native_contracts();
+        let mut base = NativeRegistry::with_capacity(stateless.len());
+        for contract in stateless {
+            base.register(Arc::clone(contract));
+        }
+        base
+    });
+    NativeRegistry::with_primary_and_template(Arc::new(ContractManagement::new()), template)
 }
 
 /// Composes native services without depending on a ledger resolver implementation.

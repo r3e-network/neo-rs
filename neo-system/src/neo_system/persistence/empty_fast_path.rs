@@ -12,6 +12,7 @@ use neo_native_contracts::{
 use neo_primitives::{TriggerType, UInt160, UInt256};
 use neo_protocol::execution::{ApplicationExecuted, Block};
 use neo_protocol::{Hardfork, ProtocolSettings};
+use neo_storage::persistence::data_cache::RawWriteArena;
 use neo_storage::persistence::{PersistenceDataCache, Store};
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::{NotifyEventArgs, StackItem, VmState};
@@ -43,7 +44,13 @@ pub(super) struct EmptyBatchFastState {
     voter_rewards: Vec<(StorageKey, Vec<u8>, i128, Option<i128>)>,
     dirty_voter_rewards: bool,
     last_current_block: Option<(UInt256, u32)>,
-    pending_raw_ledger_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Grouped strictly-ascending `0x09` (`PREFIX_BLOCK_HASH`) entries for O(1) RocksDB
+    /// `InsertWithHint` splicing and zero per-block heap allocations.
+    pending_block_hash_arena: RawWriteArena,
+    /// Grouped `0x05` (`PREFIX_BLOCK`) trimmed block payloads, de-interleaved from `0x09`.
+    pending_block_body_arena: RawWriteArena,
+    /// Reusable block header serializer eliminating per-block `Vec<u8>` allocations.
+    block_writer: neo_codec::BinaryWriter,
     ledger: LedgerContract,
     gas: GasToken,
 }
@@ -282,7 +289,9 @@ impl EmptyBatchFastState {
             voter_rewards: Vec::new(),
             dirty_voter_rewards: false,
             last_current_block: None,
-            pending_raw_ledger_writes: Vec::new(),
+            pending_block_hash_arena: RawWriteArena::new(),
+            pending_block_body_arena: RawWriteArena::new(),
+            block_writer: neo_codec::BinaryWriter::with_capacity(192),
             ledger: LedgerContract::new(),
             gas: GasToken::new(),
         };
@@ -353,7 +362,8 @@ impl EmptyBatchFastState {
 
     #[inline]
     pub(super) fn is_clean_for_reuse(&self) -> bool {
-        self.pending_raw_ledger_writes.is_empty()
+        self.pending_block_hash_arena.is_empty()
+            && self.pending_block_body_arena.is_empty()
             && self.last_current_block.is_none()
             && !self.dirty_total_supply
             && !self.dirty_committee_refresh
@@ -846,9 +856,9 @@ impl EmptyBatchFastState {
         let Some(prepared) = self.prepare_block_state_updates(snapshot, block.index())? else {
             return Ok(false);
         };
-        let ((raw_hash_key, raw_hash_val), (raw_block_key, raw_block_val)) = self
+        let (raw_hash_key, raw_block_key) = self
             .ledger
-            .encode_empty_block_raw_entries(&block.header, block_hash)
+            .encode_empty_block_raw_into(&block.header, block_hash, &mut self.block_writer)
             .map_err(|error| error.to_string())?;
 
         let supply_raw_key = GasToken::raw_total_supply_key();
@@ -925,14 +935,16 @@ impl EmptyBatchFastState {
         }
 
         self.commit_prepared_state(prepared, true);
-        if self.pending_raw_ledger_writes.capacity() == 0 {
-            self.pending_raw_ledger_writes
-                .reserve(expected_remaining.saturating_mul(2));
+        if self.pending_block_hash_arena.is_empty() {
+            self.pending_block_hash_arena
+                .reserve(expected_remaining, expected_remaining.saturating_mul(41));
+            self.pending_block_body_arena
+                .reserve(expected_remaining, expected_remaining.saturating_mul(200));
         }
-        self.pending_raw_ledger_writes
-            .push((raw_hash_key, raw_hash_val));
-        self.pending_raw_ledger_writes
-            .push((raw_block_key, raw_block_val));
+        self.pending_block_hash_arena
+            .push(&raw_hash_key, block_hash.as_ref());
+        self.pending_block_body_arena
+            .push(&raw_block_key, self.block_writer.as_bytes());
         self.last_current_block = Some((*block_hash, block.index()));
         Ok(true)
     }
@@ -950,21 +962,23 @@ impl EmptyBatchFastState {
         let Some(prepared) = self.prepare_block_state_updates(snapshot, block.index())? else {
             return Ok(false);
         };
-        let ((raw_hash_key, raw_hash_val), (raw_block_key, raw_block_val)) = self
+        let (raw_hash_key, raw_block_key) = self
             .ledger
-            .encode_empty_block_raw_entries(&block.header, block_hash)
+            .encode_empty_block_raw_into(&block.header, block_hash, &mut self.block_writer)
             .map_err(|error| error.to_string())?;
 
         self.commit_prepared_state(prepared, true);
 
-        if self.pending_raw_ledger_writes.capacity() == 0 {
-            self.pending_raw_ledger_writes
-                .reserve(expected_remaining.saturating_mul(2));
+        if self.pending_block_hash_arena.is_empty() {
+            self.pending_block_hash_arena
+                .reserve(expected_remaining, expected_remaining.saturating_mul(41));
+            self.pending_block_body_arena
+                .reserve(expected_remaining, expected_remaining.saturating_mul(200));
         }
-        self.pending_raw_ledger_writes
-            .push((raw_hash_key, raw_hash_val));
-        self.pending_raw_ledger_writes
-            .push((raw_block_key, raw_block_val));
+        self.pending_block_hash_arena
+            .push(&raw_hash_key, block_hash.as_ref());
+        self.pending_block_body_arena
+            .push(&raw_block_key, self.block_writer.as_bytes());
         self.last_current_block = Some((*block_hash, block.index()));
         Ok(true)
     }
@@ -999,15 +1013,19 @@ impl EmptyBatchFastState {
         snapshot: &PersistenceDataCache,
         direct_raw_to_store: bool,
     ) -> Result<(), String> {
-        if self.pending_raw_ledger_writes.is_empty() && self.last_current_block.is_none() {
+        if self.pending_block_hash_arena.is_empty()
+            && self.pending_block_body_arena.is_empty()
+            && self.last_current_block.is_none()
+        {
             return Ok(());
         }
 
-        let raw_ledger = std::mem::take(&mut self.pending_raw_ledger_writes);
+        let hash_arena = std::mem::take(&mut self.pending_block_hash_arena);
+        let body_arena = std::mem::take(&mut self.pending_block_body_arena);
         let extra_tracked = if direct_raw_to_store {
             0
         } else {
-            raw_ledger.len()
+            hash_arena.len() + body_arena.len()
         };
         let mut tracked_writes = Vec::with_capacity(
             2 + self.committee_script_hashes.len() + self.voter_rewards.len() + extra_tracked,
@@ -1059,13 +1077,16 @@ impl EmptyBatchFastState {
                 .try_update_batch_uncached(tracked_writes)
                 .map_err(|error| error.to_string())?;
             snapshot
-                .stage_commit_only_raw_writes(raw_ledger)
+                .stage_commit_only_raw_arena(hash_arena)
+                .map_err(|error| error.to_string())?;
+            snapshot
+                .stage_commit_only_raw_arena(body_arena)
                 .map_err(|error| error.to_string())
         } else {
-            for (raw_key, raw_val) in raw_ledger {
+            for (raw_key, raw_val) in hash_arena.iter().chain(body_arena.iter()) {
                 tracked_writes.push((
-                    StorageKey::from_bytes(&raw_key),
-                    StorageItem::from_bytes(raw_val),
+                    StorageKey::from_bytes(raw_key),
+                    StorageItem::from_bytes(raw_val.to_vec()),
                 ));
             }
             snapshot

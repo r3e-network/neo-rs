@@ -691,14 +691,14 @@ impl Blockchain {
             return Ok(true);
         };
 
-        let accepted = state_store.on_new_state_root(state_root.clone());
-        if accepted {
+        let (accepted, persisted) = state_store.on_new_state_root_status(state_root.clone());
+        if persisted {
             context.actor_system.event_stream().publish(
                 crate::state_service::ValidatedRootPersisted {
                     index: state_root.index,
                 },
             );
-        } else {
+        } else if !accepted {
             debug!(
                 target: "state",
                 index = state_root.index,

@@ -827,6 +827,33 @@ impl PersistenceDataCache {
         self.try_get_bulk_raw_state_root_entry(key).is_some()
     }
 
+    /// Returns whether any `STATE_ROOT_STORAGE_ID` (`i32::MIN`) entry with the
+    /// given `prefix` byte is currently staged in this cache's overlay (dictionary,
+    /// singleton, or bulk raw buffers).
+    ///
+    /// O(1) bitmask check used by batch sessions to avoid per-block `RawWriteIndex`
+    /// probes when no preexisting state-root records exist in the snapshot.
+    #[inline]
+    #[must_use]
+    pub fn has_state_root_prefix_staged(&self, prefix: u8) -> bool {
+        let prefix_bit = 1u64 << (prefix & 63);
+        if (self
+            .shared
+            .singleton_raw_prefix_mask
+            .load(Ordering::Acquire)
+            & prefix_bit)
+            != 0
+            || (self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) & prefix_bit) != 0
+        {
+            return true;
+        }
+        if !self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.shared.inner.read();
+        (state.state_root_dict_prefix_mask & prefix_bit) != 0
+    }
+
     /// Returns whether a `STATE_ROOT_STORAGE_ID` (`i32::MIN`) entry encoded as
     /// `raw_key = [i32::MIN.to_le_bytes(), prefix, ...]` exists in this cache's
     /// in-memory overlay, avoiding `StorageKey` allocation on negative probes.

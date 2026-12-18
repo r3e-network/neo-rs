@@ -5,6 +5,36 @@ use super::write_back::EmptyBlockProfileGuard;
 use super::*;
 use neo_ledger::persistence::{CommitContext, StageContext};
 
+/// RAII scope bracketing a coalesced physical write-back batch so `StateStoreService`
+/// defers advancing `local_root_index` and promoting buffered future validated roots
+/// until `store.finish_block_batch()?` durably commits storage.
+struct PhysicalBatchGuard {
+    state_store: Option<Arc<dyn crate::services::StateStoreService>>,
+}
+
+impl PhysicalBatchGuard {
+    fn enter(state_store: Option<Arc<dyn crate::services::StateStoreService>>) -> Self {
+        if let Some(ref store) = state_store {
+            store.begin_physical_batch();
+        }
+        Self { state_store }
+    }
+
+    fn commit(mut self) {
+        if let Some(store) = self.state_store.take() {
+            store.finish_physical_batch(true);
+        }
+    }
+}
+
+impl Drop for PhysicalBatchGuard {
+    fn drop(&mut self) {
+        if let Some(store) = self.state_store.take() {
+            store.finish_physical_batch(false);
+        }
+    }
+}
+
 impl NeoSystem {
     /// Persists a block through the configured execution and commit pipeline.
     pub fn persist_block(&self, block: Block) -> Result<(), String> {
@@ -212,6 +242,8 @@ impl NeoSystem {
         let mut state_advanced = false;
 
         let result = (|| {
+            let physical_batch_guard =
+                PhysicalBatchGuard::enter(context.state_store().ok().flatten());
             let (staged_state_root, retained_empty_state, retained_simple_state) = {
                 let batch_cumulative = store.block_batch().map(|b| b.cumulative_snapshot());
                 let mut state_root_session: Option<
@@ -574,6 +606,7 @@ impl NeoSystem {
                 )
             };
             store.finish_block_batch()?;
+            physical_batch_guard.commit();
             if let Some(staged_root) = staged_state_root {
                 staged_root.commit();
             }
@@ -653,6 +686,8 @@ impl NeoSystem {
         // Every step below may advance process-local state before the batch's
         // physical commit, so any failure must poison this instance.
         let result = (|| {
+            let physical_batch_guard =
+                PhysicalBatchGuard::enter(context.state_store().ok().flatten());
             let mut executions = Vec::with_capacity(blocks.len());
             for block in blocks {
                 batch_recorder.reset_for_next_block();
@@ -668,6 +703,7 @@ impl NeoSystem {
                 )?);
             }
             store.finish_block_batch()?;
+            physical_batch_guard.commit();
             Ok(executions)
         })();
         if result.is_err() {

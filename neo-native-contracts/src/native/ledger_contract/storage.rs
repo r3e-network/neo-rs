@@ -469,6 +469,37 @@ impl LedgerContract {
         ))
     }
 
+    /// Encodes the two unique storage entries (`block_hash`, `trimmed_block`) for an
+    /// empty block directly onto stack-allocated raw keys and a caller-reused
+    /// `BinaryWriter` (zero per-block heap allocations).
+    pub fn encode_empty_block_raw_into(
+        &self,
+        header: &neo_protocol::execution::BlockHeader,
+        block_hash: &UInt256,
+        writer: &mut neo_codec::BinaryWriter,
+    ) -> Result<([u8; 9], [u8; 37])> {
+        use neo_codec::Serializable;
+        writer.clear();
+        <neo_protocol::execution::BlockHeader as Serializable>::serialize(header, writer)
+            .map_err(|e| Error::serialization(e.to_string()))?;
+        writer
+            .write_var_uint(0)
+            .map_err(|e| Error::serialization(e.to_string()))?;
+
+        let id_bytes = self.id.to_le_bytes();
+        let mut raw_hash_key = [0u8; 9];
+        raw_hash_key[..4].copy_from_slice(&id_bytes);
+        raw_hash_key[4] = super::PREFIX_BLOCK_HASH;
+        raw_hash_key[5..9].copy_from_slice(&header.index().to_be_bytes());
+
+        let mut raw_block_key = [0u8; 37];
+        raw_block_key[..4].copy_from_slice(&id_bytes);
+        raw_block_key[4] = super::PREFIX_BLOCK;
+        raw_block_key[5..37].copy_from_slice(block_hash.as_ref());
+
+        Ok((raw_hash_key, raw_block_key))
+    }
+
     /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for an empty block
     /// directly as raw serialized store `(key, value)` pairs without wrapping `StorageKey`/`StorageItem`.
     pub fn encode_empty_block_raw_entries(

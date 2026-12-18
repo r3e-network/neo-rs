@@ -24,6 +24,37 @@ impl NativeContract for NeoToken {
         Self::ID
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "symbol" if args.is_empty() => Some(Ok(StackItem::from_byte_string(b"NEO".to_vec()))),
+            "decimals" if args.is_empty() => Some(Ok(StackItem::from_i64(0))),
+            "totalSupply" if args.is_empty() => Some(Ok(StackItem::from_i64(Self::TOTAL_SUPPLY))),
+            "balanceOf" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(bytes).ok()?;
+                let snapshot = engine.snapshot_cache();
+                let bal = self.balance_of_i64_snapshot(snapshot.as_ref(), &account)?;
+                Some(Ok(StackItem::from_i64(bal)))
+            }
+            _ => None,
+        }
+    }
+
     fn is_active_with(
         &self,
         _hf_checker: &dyn Fn(Hardfork, u32) -> bool,

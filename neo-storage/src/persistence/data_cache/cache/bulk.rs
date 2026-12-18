@@ -534,6 +534,40 @@ impl PersistenceDataCache {
         Ok(())
     }
 
+    /// Stages a pre-packed [`RawWriteArena`] strictly for commit time without
+    /// allocating per-entry `Vec<u8>` buffers or entering `dictionary`, preserving
+    /// its exact `namespace_mask` for O(1) read-cache invalidation filtering.
+    ///
+    /// Falls back cleanly to [`Self::try_update_batch_uncached`] on observed caches
+    /// or caches without a raw multi-get backing view.
+    pub fn stage_commit_only_raw_arena(&self, arena: RawWriteArena) -> DataCacheResult {
+        self.ensure_writable()?;
+        if arena.is_empty() {
+            return Ok(());
+        }
+        if !self.can_stage_bulk_raw_writes() {
+            let mut wrapped = Vec::with_capacity(arena.len());
+            for (k, v) in arena.iter() {
+                wrapped.push((
+                    StorageKey::from_bytes(k),
+                    StorageItem::from_bytes(v.to_vec()),
+                ));
+            }
+            return self.try_update_batch_uncached(wrapped);
+        }
+
+        let mut state = self.shared.inner.write();
+        if state.bulk_raw_writes.is_empty() {
+            state.bulk_raw_writes = arena;
+        } else {
+            state.bulk_raw_writes.append_arena(&arena);
+        }
+        self.shared
+            .bulk_raw_prefix_mask
+            .fetch_or(1u64 << 63, Ordering::Release);
+        Ok(())
+    }
+
     /// Stages pre-serialized raw `(key, value)` writes strictly for commit time
     /// (bypassing `dictionary`, sorting, and `bulk_raw_prefix_mask`), falling back to
     /// `try_update_batch_uncached` when raw bulk writes cannot bypass overlays/observers.

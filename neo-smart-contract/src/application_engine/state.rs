@@ -320,8 +320,10 @@ impl ApplicationEngine {
         self.states.clear();
         self.event_observer = None;
         self.profiler = None;
-        if self.rw_set_tracking.swap(false, Ordering::Relaxed) {
-            *self.rw_set_tracker.lock() = None;
+        if self.rw_set_tracking.swap(false, Ordering::Relaxed)
+            && let Some(slot) = &self.rw_set_tracker
+        {
+            *slot.lock() = None;
         }
         self.vm_engine.engine_mut().reset_for_reuse();
 
@@ -442,27 +444,23 @@ impl ApplicationEngine {
     /// the block height this engine executes at. Without this, the engine used
     /// a single shift semantic regardless of the active hardfork (report R06).
     fn select_hardfork_vm_semantics(&mut self) {
+        let persisting_idx = self.persisting_index();
+        let hf_mask = self.compute_hardfork_mask(persisting_idx);
+        self.select_hardfork_vm_semantics_with(persisting_idx, hf_mask);
+    }
+
+    pub(super) fn select_hardfork_vm_semantics_with(&mut self, persisting_idx: u32, hf_mask: u32) {
         let mut limits = neo_vm::ExecutionEngineLimits::DEFAULT;
-        let gorgon_enabled = self.is_hardfork_enabled(Hardfork::HfGorgon);
+        let gorgon_enabled = (hf_mask & (1u32 << Hardfork::HfGorgon.index())) != 0;
         limits.zero_shift_converts_to_integer = gorgon_enabled;
         limits.pre_gorgon_collection_semantics = !gorgon_enabled;
         self.vm_engine.engine_mut().set_limits(limits);
         // JumpTable is already selected in ApplicationEngine::with_state.
-        self.select_pricing_mode();
-    }
-    /// Selects how instruction prices are charged, mirroring the C#
-    /// `ApplicationEngine` constructor: before `HF_Huyao` every instruction is
-    /// charged from the static price table *before* it runs, from `HF_Huyao` it is
-    /// charged from the opcode's [`RunStats`](neo_vm::run_stats::RunStats)
-    /// *after* it runs.
-    ///
-    /// The C# constructor reads `ProtocolSettings` directly here (rather than
-    /// the on-chain Policy state), so the switch follows the configured Huyao
-    /// height.
-    fn select_pricing_mode(&mut self) {
+        // Mirrors C# constructor: pre-Huyao charges statically before each opcode,
+        // Huyao+ charges dynamically from RunStats after execution.
         self.use_dynamic_pricing = self
             .protocol_settings
-            .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
+            .is_hardfork_enabled(Hardfork::HfHuyao, persisting_idx);
     }
     /// Returns the timestamp of the block currently being persisted.
     pub fn current_block_timestamp(&self) -> Result<u64, String> {
@@ -487,7 +485,7 @@ impl ApplicationEngine {
     }
     /// Computes the active hardfork bitmask at `persisting` using the same
     /// configuration/Policy resolution as [`Self::is_hardfork_enabled_at`].
-    fn compute_hardfork_mask(&self, persisting: u32) -> u32 {
+    pub(super) fn compute_hardfork_mask(&self, persisting: u32) -> u32 {
         let policy_backed = self.config_hardfork_policy_backed_at(persisting);
         let mut bits = 0u32;
         for hf in Hardfork::ALL {

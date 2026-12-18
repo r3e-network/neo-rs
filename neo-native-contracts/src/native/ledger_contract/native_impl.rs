@@ -48,6 +48,210 @@ impl NativeContract for LedgerContract {
         self.id
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<StackItem>> {
+        match method {
+            "currentIndex" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                Some(
+                    self.current_index(snapshot.as_ref())
+                        .map(|idx| StackItem::from_i64(i64::from(idx))),
+                )
+            }
+            "currentHash" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                Some(
+                    self.current_hash(snapshot.as_ref())
+                        .map(|hash| StackItem::from_byte_string(hash.to_bytes())),
+                )
+            }
+            "getBlock" if args.len() == 1 => {
+                let target = match &args[0] {
+                    StackItem::Integer(v) => {
+                        HashOrIndex::Index(v.to_i64().and_then(|n| u32::try_from(n).ok())?)
+                    }
+                    StackItem::ByteString(bytes) if bytes.len() == neo_primitives::UINT256_SIZE => {
+                        HashOrIndex::Hash(UInt256::from_bytes(bytes).ok()?)
+                    }
+                    _ => return None,
+                };
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    let snapshot = snapshot.as_ref();
+                    let maybe_trimmed = match &target {
+                        HashOrIndex::Hash(hash) => self.get_trimmed_block(snapshot, hash)?,
+                        HashOrIndex::Index(index) => {
+                            if let Some(hash) = self.load_block_hash(snapshot, *index)? {
+                                self.get_trimmed_block(snapshot, &hash)?
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    match maybe_trimmed {
+                        Some(trimmed)
+                            if Self::is_traceable_block(
+                                current_index,
+                                trimmed.index(),
+                                max_traceable_blocks,
+                            ) =>
+                        {
+                            trimmed
+                                .to_stack_item()
+                                .map_err(|e| Error::native_contract(e.to_string()))
+                        }
+                        _ => Ok(StackItem::null()),
+                    }
+                })())
+            }
+            "getTransaction" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT256_SIZE {
+                    return None;
+                }
+                let hash = UInt256::from_bytes(bytes).ok()?;
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    if let Some(state) = self.get_transaction_state_if_traceable(
+                        snapshot.as_ref(),
+                        &hash,
+                        current_index,
+                        max_traceable_blocks,
+                    )? {
+                        transaction_to_stack_item(state.transaction())
+                            .map_err(|e| Error::native_contract(e.to_string()))
+                    } else {
+                        Ok(StackItem::null())
+                    }
+                })())
+            }
+            "getTransactionFromBlock" if args.len() == 2 => {
+                let target = match &args[0] {
+                    StackItem::Integer(v) => {
+                        HashOrIndex::Index(v.to_i64().and_then(|n| u32::try_from(n).ok())?)
+                    }
+                    StackItem::ByteString(bytes) if bytes.len() == neo_primitives::UINT256_SIZE => {
+                        HashOrIndex::Hash(UInt256::from_bytes(bytes).ok()?)
+                    }
+                    _ => return None,
+                };
+                let StackItem::Integer(tx_idx_val) = &args[1] else {
+                    return None;
+                };
+                let tx_index = tx_idx_val.to_i64().and_then(|n| i32::try_from(n).ok())?;
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    let snapshot = snapshot.as_ref();
+                    let block_hash = match target {
+                        HashOrIndex::Hash(hash) => Some(hash),
+                        HashOrIndex::Index(index) => self.load_block_hash(snapshot, index)?,
+                    };
+                    if let Some(block_hash) = block_hash
+                        && let Some(tx) = self.get_transaction_from_block(
+                            snapshot,
+                            &block_hash,
+                            tx_index,
+                            current_index,
+                            max_traceable_blocks,
+                        )?
+                    {
+                        transaction_to_stack_item(tx.transaction())
+                            .map_err(|e| Error::native_contract(e.to_string()))
+                    } else {
+                        Ok(StackItem::null())
+                    }
+                })())
+            }
+            "getTransactionHeight" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT256_SIZE {
+                    return None;
+                }
+                let hash = UInt256::from_bytes(bytes).ok()?;
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    if let Some(state) = self.get_transaction_state_if_traceable(
+                        snapshot.as_ref(),
+                        &hash,
+                        current_index,
+                        max_traceable_blocks,
+                    )? {
+                        Ok(StackItem::from_i64(i64::from(state.block_index())))
+                    } else {
+                        Ok(StackItem::from_i64(-1))
+                    }
+                })())
+            }
+            "getTransactionSigners" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT256_SIZE {
+                    return None;
+                }
+                let hash = UInt256::from_bytes(bytes).ok()?;
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    if let Some(state) = self.get_transaction_state_if_traceable(
+                        snapshot.as_ref(),
+                        &hash,
+                        current_index,
+                        max_traceable_blocks,
+                    )? {
+                        let items = state
+                            .transaction()
+                            .signers()
+                            .iter()
+                            .map(signer_to_stack_item)
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(|e| Error::native_contract(e.to_string()))?;
+                        Ok(StackItem::from_array(items))
+                    } else {
+                        Ok(StackItem::null())
+                    }
+                })())
+            }
+            "getTransactionVMState" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT256_SIZE {
+                    return None;
+                }
+                let hash = UInt256::from_bytes(bytes).ok()?;
+                Some((|| {
+                    let (snapshot, current_index, max_traceable_blocks) =
+                        self.ledger_read_context(engine)?;
+                    if let Some(state) = self.get_transaction_state_if_traceable(
+                        snapshot.as_ref(),
+                        &hash,
+                        current_index,
+                        max_traceable_blocks,
+                    )? {
+                        Ok(StackItem::from_i64(i64::from(state.vm_state_raw())))
+                    } else {
+                        Ok(StackItem::from_i64(0))
+                    }
+                })())
+            }
+            _ => None,
+        }
+    }
+
     fn initialize(&self, _engine: &mut ApplicationEngine) -> CoreResult<()> {
         Ok(())
     }

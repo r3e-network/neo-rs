@@ -28,6 +28,16 @@ impl EvaluationStack {
         }
     }
 
+    /// Creates a new evaluation stack with zero initial heap capacity (lazy allocation).
+    #[inline]
+    #[must_use]
+    pub fn new_empty(reference_counter: ReferenceCounter) -> Self {
+        Self {
+            stack: Vec::new(),
+            reference_counter,
+        }
+    }
+
     /// Creates an evaluation stack that uses a recycled backing allocation.
     ///
     /// `buffer` must be empty; a non-empty buffer would carry entries that the

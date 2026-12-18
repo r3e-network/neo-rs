@@ -616,11 +616,8 @@ pub(crate) fn build_db_options_with_caches(
     // (new accounts, Storage.Put checks, state roots) avoid SST disk reads.
     options.set_optimize_filters_for_hits(false);
 
-    if let Some(write_buffer) = config.write_buffer_size {
-        options.set_write_buffer_size(write_buffer);
-    } else {
-        options.set_write_buffer_size(256 * 1024 * 1024); // 256MB for fewer flushes during sync
-    }
+    let write_buffer_size = config.write_buffer_size.unwrap_or(256 * 1024 * 1024); // 256MB for fewer flushes during sync
+    options.set_write_buffer_size(write_buffer_size);
     options.set_max_write_buffer_number(6);
     options.set_min_write_buffer_number_to_merge(2);
 
@@ -638,9 +635,9 @@ pub(crate) fn build_db_options_with_caches(
     options.set_enable_pipelined_write(true);
     // Memtable bloom filters only help whole-key point lookups: no prefix
     // extractor is configured, so a prefix-only filter would never match.
-    // `optimize_for_point_lookup` used to set both implicitly (at ratio 0.02);
-    // they are pinned here so dropping that call cannot weaken point lookups.
-    options.set_memtable_prefix_bloom_ratio(0.1); // better hit rate on memtable lookups
+    // Keep 0.1 (10% of write_buffer_size) so high-volume StateService MPT point
+    // lookups avoid false-positive skiplist probes across large memtables.
+    options.set_memtable_prefix_bloom_ratio(0.1);
     options.set_memtable_whole_key_filtering(true);
     // Delay write stalls during heavy initial sync
     options.set_level_zero_slowdown_writes_trigger(30);

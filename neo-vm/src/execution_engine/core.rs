@@ -36,7 +36,7 @@ impl ExecutionEngine {
 
     fn new_without_interops_cow(jump_table: Cow<'static, JumpTable>) -> Self {
         let reference_counter = ReferenceCounter::new();
-        let result_stack = EvaluationStack::new(reference_counter.clone());
+        let result_stack = EvaluationStack::new_empty(reference_counter.clone());
         Self {
             state: VMState::BREAK,
             is_jumping: false,
@@ -67,7 +67,7 @@ impl ExecutionEngine {
     ) -> Self {
         // ReferenceCounter is Arc-based, so cloning is cheap (just bumps ref count)
         // but we only need one clone here for the result_stack
-        let result_stack = EvaluationStack::new(reference_counter.clone());
+        let result_stack = EvaluationStack::new_empty(reference_counter.clone());
         Self {
             state: VMState::BREAK,
             is_jumping: false,
@@ -385,7 +385,7 @@ impl ExecutionEngine {
         self.reference_counter.break_unreachable_cycles();
         if !self.reference_counter.try_reset_in_place() {
             let rc = ReferenceCounter::new();
-            self.result_stack = EvaluationStack::new(rc.clone());
+            self.result_stack = EvaluationStack::new_empty(rc.clone());
             self.reference_counter = rc;
         }
         self.run_stats = RunStats::default();

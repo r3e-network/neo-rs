@@ -256,6 +256,199 @@ impl NativeContract for CryptoLib {
     fn id(&self) -> i32 {
         self.id
     }
+
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<Result<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "sha256" if args.len() == 1 => {
+                let StackItem::ByteString(data) = &args[0] else {
+                    return None;
+                };
+                Some(Ok(StackItem::from_byte_string(
+                    Crypto::sha256(data).to_vec(),
+                )))
+            }
+            "ripemd160" if args.len() == 1 => {
+                let StackItem::ByteString(data) = &args[0] else {
+                    return None;
+                };
+                Some(Ok(StackItem::from_byte_string(
+                    Crypto::ripemd160(data).to_vec(),
+                )))
+            }
+            "keccak256" if args.len() == 1 => {
+                let StackItem::ByteString(data) = &args[0] else {
+                    return None;
+                };
+                Some(Ok(StackItem::from_byte_string(
+                    Crypto::keccak256(data).to_vec(),
+                )))
+            }
+            "murmur32" if args.len() == 2 => {
+                let (StackItem::ByteString(data), StackItem::Integer(seed_val)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                let Some(seed) = seed_val.to_i64().and_then(|v| u32::try_from(v).ok()) else {
+                    return Some(Err(Error::invalid_argument(
+                        "Invalid murmur32 seed".to_string(),
+                    )));
+                };
+                Some(Ok(StackItem::from_byte_string(
+                    murmur32(data, seed).to_le_bytes().to_vec(),
+                )))
+            }
+            "verifyWithECDsa" if args.len() == 4 => {
+                let (
+                    StackItem::ByteString(message),
+                    StackItem::ByteString(public_key),
+                    StackItem::ByteString(signature),
+                    StackItem::Integer(curve_val),
+                ) = (&args[0], &args[1], &args[2], &args[3])
+                else {
+                    return None;
+                };
+                Some((|| {
+                    let cockatrice_enabled = engine.is_hardfork_enabled(Hardfork::HfCockatrice);
+                    let gorgon_enabled = engine.is_hardfork_enabled(Hardfork::HfGorgon);
+                    let reject_with_false = cockatrice_enabled && !gorgon_enabled;
+                    let curve_byte = curve_val
+                        .to_i64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| {
+                            Error::invalid_argument(
+                                "Invalid curve hash for verifyWithECDsa".to_string(),
+                            )
+                        })?;
+                    let curve_hash = match NamedCurveHash::from_byte(curve_byte) {
+                        Some(value) => value,
+                        None if reject_with_false => return Ok(StackItem::Boolean(false)),
+                        None => {
+                            return Err(Error::invalid_argument(
+                                "Invalid curve hash for verifyWithECDsa".to_string(),
+                            ));
+                        }
+                    };
+                    if !cockatrice_enabled
+                        && !matches!(
+                            curve_hash,
+                            NamedCurveHash::Secp256k1SHA256 | NamedCurveHash::Secp256r1SHA256
+                        )
+                    {
+                        return Err(Error::invalid_argument(
+                            "Unsupported curve hash for legacy verifyWithECDsa".to_string(),
+                        ));
+                    }
+                    if signature.len() != 64 || public_key.is_empty() {
+                        if gorgon_enabled {
+                            return Err(Error::invalid_argument(
+                                "Invalid signature or public key for verifyWithECDsa".to_string(),
+                            ));
+                        }
+                        return Ok(StackItem::Boolean(false));
+                    }
+                    let curve = curve_hash.curve();
+                    if gorgon_enabled
+                        && neo_cryptography::ECPoint::from_bytes_with_curve(curve, public_key)
+                            .is_err()
+                    {
+                        return Err(Error::invalid_argument(
+                            "Invalid public key for verifyWithECDsa".to_string(),
+                        ));
+                    }
+                    let hash_algorithm = if cockatrice_enabled {
+                        curve_hash.hash_algorithm()
+                    } else {
+                        HashAlgorithm::Sha256
+                    };
+                    let is_valid = Crypto::verify_signature_with_curve(
+                        message,
+                        signature,
+                        public_key,
+                        &curve,
+                        hash_algorithm,
+                    );
+                    Ok(StackItem::Boolean(is_valid))
+                })())
+            }
+            "verifyWithEd25519" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(message),
+                    StackItem::ByteString(public_key),
+                    StackItem::ByteString(signature),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                Some((|| {
+                    let gorgon_enabled = engine.is_hardfork_enabled(Hardfork::HfGorgon);
+                    let Ok(sig_bytes): std::result::Result<[u8; 64], _> =
+                        signature.as_slice().try_into()
+                    else {
+                        if gorgon_enabled {
+                            return Err(Error::invalid_argument(
+                                "Invalid signature or public key for verifyWithEd25519".to_string(),
+                            ));
+                        }
+                        return Ok(StackItem::Boolean(false));
+                    };
+                    let Ok(pub_bytes): std::result::Result<[u8; 32], _> =
+                        public_key.as_slice().try_into()
+                    else {
+                        if gorgon_enabled {
+                            return Err(Error::invalid_argument(
+                                "Invalid signature or public key for verifyWithEd25519".to_string(),
+                            ));
+                        }
+                        return Ok(StackItem::Boolean(false));
+                    };
+                    let is_valid = match Ed25519Crypto::verify(message, &sig_bytes, &pub_bytes) {
+                        Ok(valid) => valid,
+                        Err(_) if gorgon_enabled => {
+                            return Err(Error::invalid_argument(
+                                "Invalid public key for verifyWithEd25519".to_string(),
+                            ));
+                        }
+                        Err(_) => false,
+                    };
+                    Ok(StackItem::Boolean(is_valid))
+                })())
+            }
+            "recoverSecp256K1" if args.len() == 2 => {
+                let (StackItem::ByteString(message_hash), StackItem::ByteString(signature)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                let result = if huyao_enabled {
+                    neo_cryptography::Secp256k1Crypto::recover_public_key(message_hash, signature)
+                } else {
+                    neo_cryptography::Secp256k1Crypto::recover_public_key_v0(
+                        message_hash,
+                        signature,
+                    )
+                };
+                Some(Ok(match result {
+                    Ok(public_key) => StackItem::from_byte_string(public_key),
+                    Err(_) => StackItem::Null,
+                }))
+            }
+            "bls12381Add"
+            | "bls12381Equal"
+            | "bls12381Mul"
+            | "bls12381Pairing"
+            | "bls12381Serialize"
+            | "bls12381Deserialize" => self.try_invoke_bls12381_stack_items(engine, method, args),
+            _ => None,
+        }
+    }
 }
 
 neo_storage::impl_default_via_new!(CryptoLib);

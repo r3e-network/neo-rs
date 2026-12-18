@@ -74,8 +74,7 @@ impl Transaction {
         }
         Ok(())
     }
-    /// Deserializes unsigned data with the existing structural bounds.
-    pub fn deserialize_unsigned(reader: &mut MemoryReader) -> IoResult<Self> {
+    fn deserialize_unsigned_inner(reader: &mut MemoryReader) -> IoResult<TransactionInner> {
         let version = reader.read_u8()?;
         if version > 0 {
             return Err(IoError::invalid_data("Invalid transaction version"));
@@ -100,20 +99,26 @@ impl Transaction {
         if script.is_empty() {
             return Err(IoError::invalid_data("Script length cannot be zero"));
         }
+        Ok(TransactionInner {
+            version,
+            nonce,
+            system_fee,
+            network_fee,
+            valid_until_block,
+            signers,
+            attributes,
+            script,
+            witnesses: Vec::new(),
+            _hash: std::sync::OnceLock::new(),
+            _wire_size: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Deserializes unsigned data with the existing structural bounds.
+    pub fn deserialize_unsigned(reader: &mut MemoryReader) -> IoResult<Self> {
+        let inner = Self::deserialize_unsigned_inner(reader)?;
         Ok(Self {
-            inner: Arc::new(TransactionInner {
-                version,
-                nonce,
-                system_fee,
-                network_fee,
-                valid_until_block,
-                signers,
-                attributes,
-                script,
-                witnesses: Vec::new(),
-                _hash: std::sync::OnceLock::new(),
-                _wire_size: std::sync::atomic::AtomicUsize::new(0),
-            }),
+            inner: Arc::new(inner),
             _size: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -192,25 +197,23 @@ impl Transaction {
     /// unsigned wire slice directly whenever the wire encoding is provably canonical.
     pub(crate) fn deserialize_with_hash(reader: &mut MemoryReader) -> IoResult<(Self, UInt256)> {
         let start_position = reader.position();
-        let mut tx = Self::deserialize_unsigned(reader)?;
+        let mut inner = Self::deserialize_unsigned_inner(reader)?;
         let unsigned_end = reader.position();
-        let witness_count = tx.inner.signers.len();
-        {
-            let inner = Arc::make_mut(&mut tx.inner);
-            inner.witnesses =
-                deserialize_exact_array(reader, witness_count, "Witness count mismatch")?;
-        }
+        let witness_count = inner.signers.len();
+        inner.witnesses = deserialize_exact_array(reader, witness_count, "Witness count mismatch")?;
         let wire_size = reader.position().saturating_sub(start_position);
         if wire_size > MAX_TRANSACTION_SIZE {
             return Err(IoError::invalid_data(format!(
                 "Transaction size exceeds the maximum of {MAX_TRANSACTION_SIZE} bytes."
             )));
         }
-        tx._size
-            .store(wire_size, std::sync::atomic::Ordering::Relaxed);
-        tx.inner
+        inner
             ._wire_size
             .store(wire_size, std::sync::atomic::Ordering::Relaxed);
+        let tx = Self {
+            inner: Arc::new(inner),
+            _size: std::sync::atomic::AtomicUsize::new(wire_size),
+        };
 
         // When there are no attributes and no signer scopes that can normalize ECPoints on
         // deserialize, every field in the unsigned section has a unique encoding of its

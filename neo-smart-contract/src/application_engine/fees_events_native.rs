@@ -529,7 +529,8 @@ impl ApplicationEngine {
         method: &str,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        let prepared = self.prepare_native_contract_call(contract_hash, method, args.len())?;
+        let prepared =
+            self.prepare_native_contract_call(contract_hash, method.to_string(), args.len())?;
         self.invoke_prepared_native_contract(prepared, args)
     }
 
@@ -541,9 +542,10 @@ impl ApplicationEngine {
     pub(super) fn prepare_native_contract_call(
         &mut self,
         contract_hash: UInt160,
-        method: &str,
+        method: String,
         arg_count: usize,
     ) -> Result<PreparedNativeCall> {
+        let method_ref = method.as_str();
         self.refresh_context_tracking()?;
         let native = self
             .native_registry
@@ -571,13 +573,13 @@ impl ApplicationEngine {
         let (method_meta, cached_whitelist) = {
             let mut cache = cache_arc.lock();
             let meta = cache.get_or_build(native.as_ref()).get_method_shared_with(
-                method,
+                method_ref,
                 arg_count,
                 |hf, h| self.is_hardfork_enabled_at(hf, h),
                 block_height,
             )?;
             let whitelisted = if check_shared_fee_cache && meta.is_some() {
-                cache.whitelisted_fee(contract_hash, method, arg_count as u32)
+                cache.whitelisted_fee(contract_hash, method_ref, arg_count as u32)
             } else {
                 None
             };
@@ -585,20 +587,20 @@ impl ApplicationEngine {
         };
         let method_meta = method_meta.ok_or_else(|| {
             Error::invalid_operation(format!(
-                "Method '{method}({arg_count})' not found in native contract {} at height {block_height}",
+                "Method '{method_ref}({arg_count})' not found in native contract {} at height {block_height}",
                 native.name()
             ))
         })?;
         let required_flags =
             CallFlags::from_bits(method_meta.required_call_flags).ok_or_else(|| {
                 Error::invalid_operation(format!(
-                    "Method '{method}' in native contract {} specifies invalid call flags",
+                    "Method '{method_ref}' in native contract {} specifies invalid call flags",
                     native.name()
                 ))
             })?;
         if !self.call_flags.contains(required_flags) {
             return Err(Error::invalid_operation(format!(
-                "Call flags {:?} do not satisfy required permissions {required_flags:?} for {method}",
+                "Call flags {:?} do not satisfy required permissions {required_flags:?} for {method_ref}",
                 self.call_flags
             )));
         }
@@ -608,7 +610,7 @@ impl ApplicationEngine {
             self.record_rw_whitelist_read(&contract_hash);
             fee.is_some()
         } else {
-            self.whitelisted_native_fee(contract_hash, method, arg_count)?
+            self.whitelisted_native_fee(contract_hash, method_ref, arg_count)?
                 .is_some()
         };
         if Self::should_trace_block(block_height)
@@ -616,7 +618,7 @@ impl ApplicationEngine {
                 < 1_000_000 * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER)
         {
             eprintln!(
-                "TRACE native block={block_height} contract={} hash={contract_hash} method={method} cpu_fee={} storage_fee={} consumed_femto={} remaining_femto={} whitelisted={is_whitelisted}",
+                "TRACE native block={block_height} contract={} hash={contract_hash} method={method_ref} cpu_fee={} storage_fee={} consumed_femto={} remaining_femto={} whitelisted={is_whitelisted}",
                 native.name(),
                 method_meta.cpu_fee,
                 method_meta.storage_fee,
@@ -649,18 +651,18 @@ impl ApplicationEngine {
             }
         }
         let changes_policy_fees = contract_hash == self.policy_hash
-            && matches!(method, "setExecFeeFactor" | "setStoragePrice");
+            && matches!(method_ref, "setExecFeeFactor" | "setStoragePrice");
         let changes_fee_whitelist = contract_hash == self.policy_hash
             && matches!(
-                method,
+                method_ref,
                 "setWhitelistFeeContract" | "removeWhitelistFeeContract"
             );
         let changes_blocked_accounts = contract_hash == self.policy_hash
-            && matches!(method, "blockAccount" | "unblockAccount");
+            && matches!(method_ref, "blockAccount" | "unblockAccount");
         Ok(PreparedNativeCall {
             native,
             contract_hash,
-            method: method.to_string(),
+            method,
             nullable: method_meta.nullable,
             changes_policy_fees,
             changes_fee_whitelist,
@@ -767,9 +769,9 @@ impl ApplicationEngine {
             ));
         }
         let block_height = self.native_persist_height();
-        let contracts = self.native_registry.contracts_arc();
+        let (primary, contracts) = self.native_registry.snapshot_parts();
         let profiling = native_on_persist_perf_enabled();
-        for contract in contracts.values() {
+        for contract in primary.iter().chain(contracts.values()) {
             if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
                 continue;
             }
@@ -818,8 +820,8 @@ impl ApplicationEngine {
             ));
         }
         let block_height = self.native_persist_height();
-        let contracts = self.native_registry.contracts_arc();
-        for contract in contracts.values() {
+        let (primary, contracts) = self.native_registry.snapshot_parts();
+        for contract in primary.iter().chain(contracts.values()) {
             if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
                 continue;
             }

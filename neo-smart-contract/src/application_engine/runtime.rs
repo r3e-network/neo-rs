@@ -295,17 +295,20 @@ impl ApplicationEngine {
             }
             Some(UInt160::from_bytes(&bytes).map_err(|e| e.to_string())?)
         };
-        // Get notifications for the specified contract (or all if None)
-        let notifications = self.get_notifications(hash)?;
-        // C# v3.11.2: Huyao prices each returned notification, on top of the
-        // syscall's `[InteropPrice]` base.
-        if self.is_hardfork_enabled(Hardfork::HfHuyao) && !notifications.is_empty() {
+        // C# `ApplicationEngine.Runtime.cs:541-550`: check MaxStackSize and charge the
+        // HF_Huyao per-notification fee before allocating/deep-copying `notifyArray`.
+        let matching_count = self.count_matching_notifications(hash);
+        if matching_count > self.execution_limits().max_stack_size as usize {
+            return Err("Too many notifications".to_string());
+        }
+        if self.is_hardfork_enabled(Hardfork::HfHuyao) && matching_count > 0 {
             let femto = op_code_prices_v1::GET_NOTIFICATIONS_PRICE_PER_NOTIFICATION
-                .checked_mul(notifications.len() as i64)
+                .checked_mul(matching_count as i64)
                 .and_then(|value| value.checked_mul(i64::from(self.exec_fee_factor)))
                 .ok_or_else(|| "GetNotifications fee overflow".to_string())?;
             self.add_femto_gas(femto, true).map_err(|e| e.to_string())?;
         }
+        let notifications = self.build_notifications_array(hash, matching_count)?;
         self.push_array(notifications)
     }
     /// Burns gas

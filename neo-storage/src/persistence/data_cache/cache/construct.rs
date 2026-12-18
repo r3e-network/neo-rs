@@ -22,12 +22,13 @@ impl PersistenceDataCache {
         if config.prefetch.enabled {
             config.prefetch = config.prefetch.sanitized();
         }
-        let read_cache = if config.enable_read_cache {
+        let has_store = store_get.is_some() || config.prefetch.enabled;
+        let read_cache = if has_store && config.enable_read_cache {
             Some(Arc::new(ReadCache::new(config.read_cache_config)))
         } else {
             None
         };
-        let hot_key_cache = config.enable_hot_key_cache.then(|| {
+        let hot_key_cache = (has_store && config.enable_hot_key_cache).then(|| {
             Arc::new(HotKeyCache::new(
                 config.hot_key_cache_capacity,
                 HOT_KEY_CACHE_SHARDS,
@@ -52,7 +53,7 @@ impl PersistenceDataCache {
             read_cache,
             hot_key_cache,
             prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
-            prefetch_metrics: (prefetch_enabled || config.enable_read_cache)
+            prefetch_metrics: (prefetch_enabled || (has_store && config.enable_read_cache))
                 .then(|| Arc::new(PrefetchMetrics::new())),
             config,
             pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
@@ -107,6 +108,14 @@ impl PersistenceDataCache {
             + 'static,
     {
         self.store_seek = Some(Arc::new(seek));
+        if self.read_cache.is_none() && self.config.enable_read_cache {
+            self.read_cache = Some(Arc::new(ReadCache::new(self.config.read_cache_config)));
+        }
+        if self.prefetch_metrics.is_none()
+            && (self.config.prefetch.enabled || self.config.enable_read_cache)
+        {
+            self.prefetch_metrics = Some(Arc::new(PrefetchMetrics::new()));
+        }
     }
 
     /// Installs a batched lookup delegate used by `try_multi_get_uncached`.

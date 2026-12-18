@@ -29,10 +29,33 @@ impl NeoToken {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let state = self.get_account_state(snapshot, account)?;
-        Ok(state.map_or_else(BigInt::zero, |account_state| {
-            account_state.balance().clone()
-        }))
+        let key = StorageKey::create_with_uint160(Self::ID, PREFIX_ACCOUNT, account);
+        let Some(item) = snapshot.try_get(&key) else {
+            return Ok(BigInt::zero());
+        };
+        if let Some(borrowed) = item.borrowed_value()
+            && let Some(bal) = NeoAccountState::decode_balance_i64_fast(borrowed)
+        {
+            return Ok(BigInt::from(bal));
+        }
+        let state =
+            NeoAccountState::from_storage_item(&item).map_err(CoreError::native_contract)?;
+        Ok(state.balance().clone())
+    }
+
+    /// Zero-allocation `i64` fast path for `NEO.balanceOf` (NEO supply <= 100_000_000).
+    pub fn balance_of_i64_snapshot<S>(&self, snapshot: &S, account: &UInt160) -> Option<i64>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = StorageKey::create_with_uint160(Self::ID, PREFIX_ACCOUNT, account);
+        let Some(item) = snapshot.try_get(&key) else {
+            return Some(0);
+        };
+        if let Some(borrowed) = item.borrowed_value() {
+            return NeoAccountState::decode_balance_i64_fast(borrowed);
+        }
+        NeoAccountState::decode_balance_i64_fast(&item.value_bytes())
     }
 
     pub(super) fn get_account_state<S>(

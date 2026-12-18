@@ -191,16 +191,23 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
                 .lock()
                 .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean);
             let window_slice = &transactions[window_start..window_end];
-            let worker_count = (window_slice.len() / 6)
+            // Target ~16 txs per Rayon worker so small blocks (e.g. 32 txs) launch 2
+            // workers instead of 5+, avoiding Windows Rayon wakeup and engine-open
+            // overhead while keeping 128-512 tx blocks fully scaled across cores.
+            let worker_count = (window_slice.len() / 16)
                 .clamp(2, rayon::current_num_threads().max(2))
                 .min(window_slice.len());
             let chunk_size = window_slice.len().div_ceil(worker_count);
-            let chunk_results: Vec<Vec<Option<SpeculatedTransaction>>> = window_slice
+            let chunk_results: Vec<(
+                Vec<Option<SpeculatedTransaction>>,
+                Option<NativeCacheHandle>,
+            )> = window_slice
                 .par_chunks(chunk_size)
                 .enumerate()
                 .map(|(chunk_idx, chunk)| {
                     let base_offset = window_start + chunk_idx * chunk_size;
                     let mut worker_port: Option<Box<dyn ApplicationEnginePort>> = None;
+                    let mut worker_native_cache: Option<NativeCacheHandle> = None;
                     let mut out = Vec::with_capacity(chunk.len());
                     for (offset, transaction) in chunk.iter().enumerate() {
                         out.push(speculate(
@@ -213,15 +220,20 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
                             policy_clean,
                             contract_mgmt_clean,
                             &mut worker_port,
+                            &mut worker_native_cache,
                         ));
                     }
-                    out
+                    (out, worker_native_cache)
                 })
                 .collect();
             let mut speculations: Vec<Option<SpeculatedTransaction>> =
                 Vec::with_capacity(window_slice.len());
-            for chunk in chunk_results {
+            let mut worker_caches: Vec<NativeCacheHandle> = Vec::with_capacity(chunk_results.len());
+            for (chunk, cache_opt) in chunk_results {
                 speculations.extend(chunk);
+                if let Some(cache) = cache_opt {
+                    worker_caches.push(cache);
+                }
             }
 
             // A partially speculative window is not partially committed; if it
@@ -255,6 +267,25 @@ impl TransactionLoopStrategy for ParallelTransactionLoop {
                 &mut replay_overlay,
                 &mut replay_port,
             )?;
+
+            // Propagate read-only metadata learned by wave-clean workers back into the
+            // shared block cache so subsequent blocks/windows hit warm presence,
+            // blocked-account, and fee-whitelist entries without re-reading storage.
+            let post_policy_clean = policy_clean
+                && !context
+                    .base_snapshot
+                    .has_pending_contract_writes(POLICY_CONTRACT_ID);
+            let post_cm_clean = contract_mgmt_clean
+                && !context
+                    .base_snapshot
+                    .has_pending_contract_writes(CONTRACT_MANAGEMENT_ID);
+            if !worker_caches.is_empty() && (post_policy_clean || post_cm_clean) {
+                let mut shared = context.native_cache.lock();
+                for worker_cache in &worker_caches {
+                    let guard = worker_cache.lock();
+                    shared.merge_learned_metadata(&guard, post_policy_clean, post_cm_clean);
+                }
+            }
         }
 
         if let Some(fallback_start) = serial_fallback_from {
@@ -329,6 +360,7 @@ impl ParallelTransactionLoop {
         let mut respeculation_disabled = false;
         let window_len = speculations.len();
         let mut pending_merges: Vec<Arc<PersistenceDataCache>> = Vec::with_capacity(window_len);
+        let mut pending_huyao_states: Vec<(UInt256, VmState)> = Vec::new();
 
         for local_index in 0..window_len {
             let index = window_start + local_index;
@@ -343,10 +375,11 @@ impl ParallelTransactionLoop {
             });
 
             let Some(candidate) = accepted else {
-                if !pending_merges.is_empty() {
-                    context.base_snapshot.merge_from_children(&pending_merges);
-                    pending_merges.clear();
-                }
+                flush_pending_window_writes(
+                    context.base_snapshot,
+                    &mut pending_merges,
+                    &mut pending_huyao_states,
+                )?;
                 self.stats.record_speculative_conflict();
                 self.stats.record_speculative_reexecution();
                 wave_conflicts += 1;
@@ -412,7 +445,7 @@ impl ParallelTransactionLoop {
                             .lock()
                             .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean);
                         let chunk_size = invalidated.len().div_ceil(
-                            (invalidated.len() / 6)
+                            (invalidated.len() / 16)
                                 .clamp(2, rayon::current_num_threads().max(2))
                                 .min(invalidated.len()),
                         );
@@ -422,6 +455,7 @@ impl ParallelTransactionLoop {
                                 .map(|chunk| {
                                     let mut worker_port: Option<Box<dyn ApplicationEnginePort>> =
                                         None;
+                                    let mut worker_native_cache: Option<NativeCacheHandle> = None;
                                     let mut out = Vec::with_capacity(chunk.len());
                                     for &j in chunk {
                                         out.push((
@@ -436,6 +470,7 @@ impl ParallelTransactionLoop {
                                                 policy_clean,
                                                 contract_mgmt_clean,
                                                 &mut worker_port,
+                                                &mut worker_native_cache,
                                             ),
                                         ));
                                     }
@@ -488,21 +523,10 @@ impl ParallelTransactionLoop {
                         outcome.receipts.push(receipt);
                     }
                     if huyao_enabled {
-                        if !pending_merges.is_empty() {
-                            context.base_snapshot.merge_from_children(&pending_merges);
-                            pending_merges.clear();
-                        }
-                        record_huyao_transaction_vm_state(
-                            true,
-                            context.base_snapshot,
-                            &mut committed_waves[current_wave],
-                            &tx_hash,
-                            receipt_vm_state,
-                        )?;
-                        context.base_snapshot.merge_from_child(&overlay);
-                    } else {
-                        pending_merges.push(overlay);
+                        pending_huyao_states.push((tx_hash, receipt_vm_state));
+                        record_huyao_tx_rw_write(&mut committed_waves[current_wave], &tx_hash);
                     }
+                    pending_merges.push(overlay);
                     invalidate_native_caches_if_needed(&execution.rw_set, context.native_cache);
                     committed_waves[current_wave].merge_committed_owned(execution.rw_set);
                 }
@@ -529,13 +553,10 @@ impl ParallelTransactionLoop {
                     if context.detailed {
                         outcome.receipts.push(receipt);
                     }
-                    record_huyao_transaction_vm_state(
-                        huyao_enabled,
-                        context.base_snapshot,
-                        &mut committed_waves[current_wave],
-                        &tx_hash,
-                        receipt_vm_state,
-                    )?;
+                    if huyao_enabled {
+                        pending_huyao_states.push((tx_hash, receipt_vm_state));
+                        record_huyao_tx_rw_write(&mut committed_waves[current_wave], &tx_hash);
+                    }
                     drop(overlay);
                     stage_fault(
                         &mut outcome.faults,
@@ -561,9 +582,11 @@ impl ParallelTransactionLoop {
             }
         }
 
-        if !pending_merges.is_empty() {
-            context.base_snapshot.merge_from_children(&pending_merges);
-        }
+        flush_pending_window_writes(
+            context.base_snapshot,
+            &mut pending_merges,
+            &mut pending_huyao_states,
+        )?;
 
         Ok(())
     }
@@ -584,6 +607,7 @@ fn speculate(
     policy_clean: bool,
     contract_mgmt_clean: bool,
     worker_port: &mut Option<Box<dyn ApplicationEnginePort>>,
+    worker_native_cache: &mut Option<NativeCacheHandle>,
 ) -> Option<SpeculatedTransaction> {
     let overlay = Arc::new(context.base_snapshot.clone_cache_from_arc());
     let container: Arc<dyn Verifiable> = Arc::new(BlockTransactionView::new(
@@ -608,10 +632,13 @@ fn speculate(
             // seeded with immutable compiled native ABI descriptors plus wave-clean
             // policy/presence caches (every speculative hit records its exact storage
             // key in `RwSetTracker`).
-            let native_cache: NativeCacheHandle = Arc::new(Mutex::new(
-                base_native_entries
-                    .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean),
-            ));
+            let native_cache: NativeCacheHandle =
+                Arc::clone(worker_native_cache.get_or_insert_with(|| {
+                    Arc::new(Mutex::new(
+                        base_native_entries
+                            .fork_for_speculation_with_metadata(policy_clean, contract_mgmt_clean),
+                    ))
+                }));
             engines
                 .open_application(
                     container,
@@ -807,6 +834,31 @@ fn fault_category(has_exception: bool) -> FaultCategory {
     }
 }
 
+#[inline]
+fn record_huyao_tx_rw_write(committed: &mut RwSetTracker, tx_hash: &UInt256) {
+    let mut suffix = [0u8; 1 + neo_primitives::UINT256_SIZE];
+    suffix[0] = neo_native_contracts::ledger_contract::PREFIX_TRANSACTION;
+    suffix[1..].copy_from_slice(tx_hash.as_ref());
+    committed.record_write(RwKey::from_contract_and_suffix(LedgerContract::ID, &suffix));
+}
+
+fn flush_pending_window_writes(
+    base_snapshot: &PersistenceDataCache,
+    pending_merges: &mut Vec<Arc<PersistenceDataCache>>,
+    pending_huyao_states: &mut Vec<(UInt256, VmState)>,
+) -> LedgerResult<()> {
+    if !pending_merges.is_empty() {
+        base_snapshot.merge_from_children(pending_merges);
+        pending_merges.clear();
+    }
+    if !pending_huyao_states.is_empty() {
+        for (tx_hash, vm_state) in pending_huyao_states.drain(..) {
+            persist_huyao_transaction_vm_state(base_snapshot, &tx_hash, vm_state)?;
+        }
+    }
+    Ok(())
+}
+
 fn record_huyao_transaction_vm_state(
     huyao_enabled: bool,
     base_snapshot: &PersistenceDataCache,
@@ -818,9 +870,7 @@ fn record_huyao_transaction_vm_state(
         return Ok(());
     }
     persist_huyao_transaction_vm_state(base_snapshot, tx_hash, vm_state)?;
-    committed.record_write(RwKey::new(
-        LedgerContract::transaction_storage_key_static(tx_hash).to_array(),
-    ));
+    record_huyao_tx_rw_write(committed, tx_hash);
     Ok(())
 }
 

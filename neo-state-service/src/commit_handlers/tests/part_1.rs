@@ -251,16 +251,33 @@ fn store_scoped_node_cache_matches_uncached_and_cold_restart_roots() {
 }
 
 #[test]
-fn test_empty_block_without_prior_root_is_rejected() {
-    let store = Arc::new(MemoryStore::new());
-    let cache = Arc::new(StoreCache::new(store));
+fn test_empty_block_without_prior_root_uses_canonical_empty_root_hash() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store.clone()));
     let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
 
-    // An empty state trie has no representable root: fail closed.
-    let result = handlers.commit_block(1, &empty_snapshot());
-    assert!(result.is_err());
-    assert!(result.unwrap_err().message.contains("empty"));
-    assert!(handlers.trie_state.lock().pending_state_root.is_none());
+    // C# `StateStore.UpdateLocalStateRootSnapshot`: an empty trie has canonical
+    // `Trie.Root.Hash == Hash256([NodeType.Empty])`.
+    let empty_hash = Trie::<TrieNodeStore>::empty_root_hash();
+    let empty_snap = empty_snapshot();
+    handlers
+        .commit_block(1, &empty_snap)
+        .expect("empty block should compute canonical empty root hash");
+    assert_eq!(pending_root(&handlers), empty_hash);
+    finish_commit(&handlers, 1, &empty_snap);
+    stage_local_cursor(&handlers, 1);
+    persist_to_store(&handlers, &store);
+
+    // Recovery accepts the canonical empty root without requiring a stored trie node,
+    // and subsequent writes cleanly extend the empty trie.
+    let recovered =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store)), true).unwrap();
+    assert_eq!(recovered.recover_from_storage().unwrap(), Some(1));
+    assert_eq!(recovered.current_root_hash(), Some(empty_hash));
+
+    let next = snapshot_with_changes(&[(1, b"account".to_vec(), b"v1".to_vec())]);
+    recovered.commit_block(2, &next).unwrap();
+    assert_ne!(pending_root(&recovered), empty_hash);
 }
 
 #[test]

@@ -100,16 +100,19 @@ impl ApplicationEngine {
         let nonce_data =
             Self::initialize_nonce_data(script_container.as_ref(), persisting_block.as_deref());
         let original_snapshot_cache = Arc::clone(&snapshot_cache);
-        let persisting_idx = persisting_block.as_deref().map_or_else(
-            || {
-                native_services
+        let (current_block_idx, persisting_idx) = match persisting_block.as_deref() {
+            Some(block) => {
+                let idx = block.header.index();
+                (idx, idx)
+            }
+            None => {
+                let cur = native_services
                     .state_reader
                     .current_index(snapshot_cache.as_ref())
-                    .unwrap_or(0)
-                    .saturating_add(1)
-            },
-            |block| block.header.index(),
-        );
+                    .unwrap_or(0);
+                (cur, cur.saturating_add(1))
+            }
+        };
         let jump_table = if protocol_settings.is_hardfork_enabled(Hardfork::HfHuyao, persisting_idx)
         {
             JumpTable::static_default()
@@ -199,24 +202,27 @@ impl ApplicationEngine {
             states: HashMap::new(),
             event_observer: None,
             profiler: None,
-            rw_set_tracker: Arc::new(Mutex::new(None)),
+            rw_set_tracker: None,
             rw_set_tracking: AtomicBool::new(false),
         };
-        app.select_hardfork_vm_semantics();
-        app.configured_hardfork_surface = (
-            app.is_hardfork_enabled(Hardfork::HfFaun),
-            app.is_hardfork_enabled(Hardfork::HfHuyao),
-            app.use_dynamic_pricing,
-        );
+        let persisting_hf_mask = app.compute_hardfork_mask(persisting_idx);
+        if app.persisting_block.is_some() {
+            let _ = app.cached_hardfork_mask.set(persisting_hf_mask);
+        }
+        let faun_enabled = (persisting_hf_mask & (1u32 << Hardfork::HfFaun.index())) != 0;
+        let huyao_enabled = (persisting_hf_mask & (1u32 << Hardfork::HfHuyao.index())) != 0;
+        app.select_hardfork_vm_semantics_with(persisting_idx, persisting_hf_mask);
+        app.configured_hardfork_surface = (faun_enabled, huyao_enabled, app.use_dynamic_pricing);
 
         // No `attach_host` here: the engine is returned by value, so a pointer
         // taken now would dangle the moment the caller receives it. The host
         // pointer is attached at the entry points that actually execute the VM.
         if register_natives {
-            app.register_native_contracts();
+            let block_hf_mask = (current_block_idx == persisting_idx).then_some(persisting_hf_mask);
+            app.register_native_contracts_at(current_block_idx, block_hf_mask);
         }
-        app.refresh_policy_settings();
-        app.install_default_interops()?;
+        app.refresh_policy_settings_at(persisting_idx, faun_enabled);
+        app.install_default_interops_for(faun_enabled, huyao_enabled)?;
         // Ignore any fees incurred during engine initialization (native contract setup, policy reads).
         app.fee_consumed = 0;
         app.gas_consumed = 0;
@@ -294,9 +300,8 @@ impl ApplicationEngine {
         if self.contracts.is_empty() {
             return HashMap::new();
         }
-        let native_map = self.native_registry.contracts_arc();
-        let mut seeded = HashMap::with_capacity(native_map.len());
-        for hash in native_map.keys() {
+        let mut seeded = HashMap::with_capacity(self.native_registry.len());
+        for hash in self.native_registry.hashes_iter() {
             if let Some(state) = self.contracts.get(hash) {
                 seeded.insert(*hash, Arc::clone(state));
             }
@@ -402,7 +407,9 @@ impl ApplicationEngine {
         {
             self.rw_set_tracking
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            *self.rw_set_tracker.lock() = None;
+            if let Some(slot) = &self.rw_set_tracker {
+                *slot.lock() = None;
+            }
         }
     }
 
@@ -573,11 +580,12 @@ impl ApplicationEngine {
         // attach.
         unsafe { self.vm_engine.engine_mut().set_interop_host(host_ptr) };
     }
-    fn install_default_interops(&mut self) -> Result<()> {
-        let shared = default_interops(
-            self.is_hardfork_enabled(Hardfork::HfFaun),
-            self.is_hardfork_enabled(Hardfork::HfHuyao),
-        )?;
+    fn install_default_interops_for(
+        &mut self,
+        faun_enabled: bool,
+        huyao_enabled: bool,
+    ) -> Result<()> {
+        let shared = default_interops(faun_enabled, huyao_enabled)?;
         self.vm_engine
             .engine_mut()
             .set_interop_service(shared.service.clone());

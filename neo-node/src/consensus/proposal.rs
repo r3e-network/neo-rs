@@ -288,6 +288,7 @@ impl ConsensusActor {
         let mut missing = HashSet::new();
 
         let ledger = LedgerContract::new();
+        let max_traceable_blocks = self.system.max_traceable_blocks();
         for (hash, entry) in resolved {
             let already_on_chain = ledger
                 .contains_transaction(snapshot, &hash)
@@ -319,7 +320,7 @@ impl ConsensusActor {
                         snapshot,
                         &hash,
                         &signer_accounts(tx),
-                        settings.max_traceable_blocks,
+                        max_traceable_blocks,
                     )
                     .unwrap_or(false),
                 conflicts_with_proposal: conflicts_with_context_indexed(

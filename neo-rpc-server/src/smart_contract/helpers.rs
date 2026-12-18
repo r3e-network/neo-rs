@@ -546,12 +546,12 @@ mod tests {
     #[test]
     fn notification_to_json_charges_state_once_plus_wrapper_overhead() {
         let payload = vec![0x42u8; 64];
-        let notification = NotifyEventArgs {
-            script_container: None,
-            script_hash: UInt160::zero(),
-            event_name: "Transfer".to_string(),
-            state: vec![StackItem::from_byte_string(payload)],
-        };
+        let notification = NotifyEventArgs::new_with_optional_container(
+            None,
+            UInt160::zero(),
+            "Transfer".to_string(),
+            vec![StackItem::from_byte_string(payload)],
+        );
 
         let mut unlimited = usize::MAX;
         let rendered =

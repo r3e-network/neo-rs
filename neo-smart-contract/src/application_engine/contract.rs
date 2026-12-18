@@ -252,9 +252,14 @@ fn contract_call_native_handler(
 ) -> VmResult<()> {
     let result = (|| -> Result<(), String> {
         let version_item = engine.pop().map_err(|e| e.to_string())?;
-        let version_big = version_item.as_int().map_err(|e| e.to_string())?;
-        if !version_big.is_zero() {
-            return Err(format!("Unsupported native contract version {version_big}"));
+        match &version_item {
+            StackItem::Integer(v) if v.is_zero() => {}
+            _ => {
+                let version_big = version_item.as_int().map_err(|e| e.to_string())?;
+                if !version_big.is_zero() {
+                    return Err(format!("Unsupported native contract version {version_big}"));
+                }
+            }
         }
         let (state_arc, stack_len) = {
             let context = engine
@@ -302,30 +307,46 @@ fn contract_call_native_handler(
         // upfront CpuFee/StorageFee BEFORE marshaling parameters (matches C#
         // NativeContract.Invoke).
         let prepared = app
-            .prepare_native_contract_call(script_hash, &method_name, arg_count)
+            .prepare_native_contract_call(script_hash, method_name, arg_count)
             .map_err(|e| e.to_string())?;
         let return_nullable = prepared.nullable;
         let huyao_enabled = app.is_hardfork_enabled(neo_protocol::hardfork::Hardfork::HfHuyao);
         let trace_enabled = native_call_trace_enabled();
         let limits = *engine.limits();
-        let mut peeked = Vec::with_capacity(arg_count);
-        for index in 0..arg_count {
-            // C# NativeContract.Invoke uses EvaluationStack.Peek(i) and only pops
-            // arguments after any queued callbacks finish cleanly, preserving stack
-            // references and HF_Huyao refsDelta during callbacks.
-            peeked.push(engine.peek(index).map_err(|e| e.to_string())?);
+        // Stack-buffer up to 8 peeked arguments to avoid per-call Vec heap allocations
+        // on the 99.9% common case (`arg_count <= 8`, including zero-arg calls).
+        const INLINE_ARGS: usize = 8;
+        let mut inline_peeked: [StackItem; INLINE_ARGS] = std::array::from_fn(|_| StackItem::Null);
+        let mut heap_peeked: Vec<StackItem> = Vec::new();
+        if arg_count <= INLINE_ARGS {
+            for (index, slot) in inline_peeked.iter_mut().take(arg_count).enumerate() {
+                // C# NativeContract.Invoke uses EvaluationStack.Peek(i) and only pops
+                // arguments after any queued callbacks finish cleanly, preserving stack
+                // references and HF_Huyao refsDelta during callbacks.
+                *slot = engine.peek(index).map_err(|e| e.to_string())?;
+            }
+        } else {
+            heap_peeked.reserve(arg_count);
+            for index in 0..arg_count {
+                heap_peeked.push(engine.peek(index).map_err(|e| e.to_string())?);
+            }
         }
 
         let (total_pops, return_item) = if !trace_enabled {
             let profiler = app.profiler.clone();
             let started = profiler.as_ref().map(|_| std::time::Instant::now());
+            let peeked_slice: &[StackItem] = if arg_count <= INLINE_ARGS {
+                &inline_peeked[..arg_count]
+            } else {
+                &heap_peeked
+            };
             if let Some(direct_result) =
-                app.try_invoke_prepared_native_stack_items(&prepared, &peeked, huyao_enabled)
+                app.try_invoke_prepared_native_stack_items(&prepared, peeked_slice, huyao_enabled)
             {
                 if let (Some(profiler), Some(started)) = (profiler, started) {
                     profiler.record_contract_call(
                         script_hash,
-                        &method_name,
+                        &prepared.method,
                         arg_count,
                         started.elapsed(),
                     );
@@ -343,7 +364,7 @@ fn contract_call_native_handler(
                 let mut any_null_mask: u32 = 0;
                 let mut any_items: Option<Vec<Option<StackItem>>> = None;
                 let mut extra_pops: usize = 0;
-                for (index, item) in peeked.into_iter().enumerate() {
+                let mut marshal_one = |index: usize, item: StackItem| -> Result<(), String> {
                     if matches!(item, StackItem::Null) && index < 32 {
                         null_mask |= 1u32 << index;
                     }
@@ -363,7 +384,7 @@ fn contract_call_native_handler(
                         Some(&param_type) => {
                             let is_nullable = is_native_param_nullable(
                                 prepared.native.name(),
-                                &method_name,
+                                &prepared.method,
                                 index,
                                 huyao_enabled,
                             );
@@ -380,6 +401,17 @@ fn contract_call_native_handler(
                         None => ApplicationEngine::stack_item_to_bytes(item)?,
                     };
                     args.push(bytes);
+                    Ok(())
+                };
+                if arg_count <= INLINE_ARGS {
+                    for (index, slot) in inline_peeked.iter_mut().take(arg_count).enumerate() {
+                        let item = std::mem::replace(slot, StackItem::Null);
+                        marshal_one(index, item)?;
+                    }
+                } else {
+                    for (index, item) in heap_peeked.into_iter().enumerate() {
+                        marshal_one(index, item)?;
+                    }
                 }
                 let prev_stack_override = app.native_stack_item_override.take();
                 let prev_null_mask = app
@@ -389,11 +421,18 @@ fn contract_call_native_handler(
                 let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
                 let prev_any_null_mask =
                     std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
+                let call_method = if profiler.is_some() {
+                    Some(prepared.method.clone())
+                } else {
+                    None
+                };
                 let call_result = app.invoke_prepared_native_contract(prepared, &args);
-                if let (Some(profiler), Some(started)) = (profiler, started) {
+                if let (Some(profiler), Some(started), Some(call_method)) =
+                    (profiler, started, call_method)
+                {
                     profiler.record_contract_call(
                         script_hash,
-                        &method_name,
+                        &call_method,
                         arg_count,
                         started.elapsed(),
                     );
@@ -414,6 +453,11 @@ fn contract_call_native_handler(
                 (arg_count.saturating_add(extra_pops), item)
             }
         } else {
+            let peeked: Vec<StackItem> = if arg_count <= INLINE_ARGS {
+                inline_peeked[..arg_count].to_vec()
+            } else {
+                heap_peeked
+            };
             let mut args = Vec::with_capacity(arg_count);
             let mut null_mask: u32 = 0;
             let mut any_null_mask: u32 = 0;
@@ -444,7 +488,7 @@ fn contract_call_native_handler(
                     Some(&param_type) => {
                         let is_nullable = is_native_param_nullable(
                             prepared.native.name(),
-                            &method_name,
+                            &prepared.method,
                             index,
                             huyao_enabled,
                         );
@@ -479,11 +523,12 @@ fn contract_call_native_handler(
                 std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
             let profiler = app.profiler.clone();
             let started = profiler.as_ref().map(|_| std::time::Instant::now());
+            let trace_method = prepared.method.clone();
             let call_result = app.invoke_prepared_native_contract(prepared, &args);
             if let (Some(profiler), Some(started)) = (profiler, started) {
                 profiler.record_contract_call(
                     script_hash,
-                    &method_name,
+                    &trace_method,
                     arg_count,
                     started.elapsed(),
                 );
@@ -496,7 +541,7 @@ fn contract_call_native_handler(
             let result_bytes = call_result.map_err(|e| e.to_string())?;
             let preview_len = result_bytes.len().min(24);
             eprintln!(
-                "call_native result contract={script_hash} method={method_name} len={} preview=0x{}",
+                "call_native result contract={script_hash} method={trace_method} len={} preview=0x{}",
                 result_bytes.len(),
                 Hex::encode(&result_bytes[..preview_len])
             );

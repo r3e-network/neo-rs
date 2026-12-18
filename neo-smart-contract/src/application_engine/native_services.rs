@@ -146,15 +146,24 @@ impl std::fmt::Debug for EngineNativeServices {
 /// Ordered native interface container, without standard contract construction.
 #[derive(Clone)]
 pub struct NativeRegistry {
+    /// Optional per-engine leading slot (typically stateful `ContractManagement`)
+    /// kept outside the shared `Arc<IndexMap>` so `standard_registry()` never
+    /// triggers `Arc::make_mut` deep clones of the stateless native contracts.
+    primary: Option<(UInt160, Arc<dyn NativeContract>)>,
     contracts: Arc<IndexMap<UInt160, Arc<dyn NativeContract>>>,
 }
 
 impl std::fmt::Debug for NativeRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let contracts: Vec<(UInt160, &str)> = self
-            .contracts
+            .primary
             .iter()
             .map(|(hash, contract)| (*hash, contract.name()))
+            .chain(
+                self.contracts
+                    .iter()
+                    .map(|(hash, contract)| (*hash, contract.name())),
+            )
             .collect();
         f.debug_struct("NativeRegistry")
             .field("contracts", &contracts)
@@ -166,6 +175,7 @@ impl NativeRegistry {
     /// Creates an empty registry for explicit composition.
     pub fn empty() -> Self {
         Self {
+            primary: None,
             contracts: Arc::new(IndexMap::new()),
         }
     }
@@ -173,23 +183,72 @@ impl NativeRegistry {
     /// Creates an empty registry preallocated for `capacity` contracts.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            primary: None,
             contracts: Arc::new(IndexMap::with_capacity(capacity)),
+        }
+    }
+
+    /// Creates a registry combining an unshared leading primary contract with the
+    /// immutable shared tail of `template` (zero `IndexMap` cloning or hashing on
+    /// the common disjoint stateless-template path).
+    #[inline]
+    pub fn with_primary_and_template(primary: Arc<dyn NativeContract>, template: &Self) -> Self {
+        let primary_hash = primary.hash();
+        if template.primary.is_none() && !template.contracts.contains_key(&primary_hash) {
+            return Self {
+                primary: Some((primary_hash, primary)),
+                contracts: Arc::clone(&template.contracts),
+            };
+        }
+        let mut contracts = IndexMap::with_capacity(
+            template.contracts.len() + usize::from(template.primary.is_some()),
+        );
+        if let Some((old_hash, old_primary)) = &template.primary
+            && *old_hash != primary_hash
+        {
+            contracts.insert(*old_hash, Arc::clone(old_primary));
+        }
+        for (hash, contract) in template.contracts.iter() {
+            if *hash != primary_hash {
+                contracts.insert(*hash, Arc::clone(contract));
+            }
+        }
+        Self {
+            primary: Some((primary_hash, primary)),
+            contracts: Arc::new(contracts),
         }
     }
 
     /// Registers a native contract.
     pub fn register(&mut self, contract: Arc<dyn NativeContract>) {
         let hash = contract.hash();
+        if let Some((primary_hash, primary_contract)) = &mut self.primary
+            && *primary_hash == hash
+        {
+            *primary_contract = contract;
+            return;
+        }
         Arc::make_mut(&mut self.contracts).insert(hash, contract);
     }
 
     /// Gets a native contract by hash.
+    #[inline]
     pub fn get(&self, hash: &UInt160) -> Option<Arc<dyn NativeContract>> {
+        if let Some((primary_hash, primary_contract)) = &self.primary
+            && primary_hash == hash
+        {
+            return Some(Arc::clone(primary_contract));
+        }
         self.contracts.get(hash).cloned()
     }
 
     /// Gets a native contract by name.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<dyn NativeContract>> {
+        if let Some((_, primary_contract)) = &self.primary
+            && primary_contract.name().eq_ignore_ascii_case(name)
+        {
+            return Some(Arc::clone(primary_contract));
+        }
         self.contracts
             .values()
             .find(|contract| contract.name().eq_ignore_ascii_case(name))
@@ -205,18 +264,31 @@ impl NativeRegistry {
 
     /// Removes and returns the registered native contract whose name matches (case-insensitive).
     pub fn take_contract_by_name(&mut self, name: &str) -> Option<Arc<dyn NativeContract>> {
+        if let Some((_, primary_contract)) = &self.primary
+            && primary_contract.name().eq_ignore_ascii_case(name)
+        {
+            return self.primary.take().map(|(_, contract)| contract);
+        }
         let hash = self.find_hash_by_name(name)?;
         Arc::make_mut(&mut self.contracts).shift_remove(&hash)
     }
 
     /// Checks if a contract hash is a native contract.
+    #[inline]
     pub fn is_native(&self, hash: &UInt160) -> bool {
-        self.contracts.contains_key(hash)
+        self.primary
+            .as_ref()
+            .is_some_and(|(primary_hash, _)| primary_hash == hash)
+            || self.contracts.contains_key(hash)
     }
 
     /// Gets all native contract hashes.
     pub fn all_hashes(&self) -> Vec<UInt160> {
-        self.contracts.keys().copied().collect()
+        self.primary
+            .iter()
+            .map(|(hash, _)| *hash)
+            .chain(self.contracts.keys().copied())
+            .collect()
     }
 
     /// Returns all registered native contracts in deterministic registration order.
@@ -224,12 +296,42 @@ impl NativeRegistry {
     /// Persistence order is consensus-critical. This follows the same declaration order
     /// as neo-project/neo `NativeContract.Contracts`.
     pub fn contracts(&self) -> impl Iterator<Item = Arc<dyn NativeContract>> + '_ {
-        self.contracts.values().cloned()
+        self.primary
+            .iter()
+            .map(|(_, contract)| Arc::clone(contract))
+            .chain(self.contracts.values().cloned())
     }
 
-    /// Cheap shared handle to the ordered native contract registry map.
-    pub(crate) fn contracts_arc(&self) -> Arc<IndexMap<UInt160, Arc<dyn NativeContract>>> {
-        Arc::clone(&self.contracts)
+    /// Cheap shared handles `(optional primary, shared tail map)` preserving exact
+    /// registration order with zero collection allocation.
+    #[inline]
+    pub(crate) fn snapshot_parts(
+        &self,
+    ) -> (
+        Option<Arc<dyn NativeContract>>,
+        Arc<IndexMap<UInt160, Arc<dyn NativeContract>>>,
+    ) {
+        (
+            self.primary
+                .as_ref()
+                .map(|(_, contract)| Arc::clone(contract)),
+            Arc::clone(&self.contracts),
+        )
+    }
+
+    /// Total number of registered native contracts.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.primary.is_some()) + self.contracts.len()
+    }
+
+    /// Iterates every registered native contract hash in registration order without allocating.
+    #[inline]
+    pub(crate) fn hashes_iter(&self) -> impl Iterator<Item = &UInt160> + '_ {
+        self.primary
+            .iter()
+            .map(|(hash, _)| hash)
+            .chain(self.contracts.keys())
     }
 }
 

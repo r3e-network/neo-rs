@@ -96,13 +96,10 @@ impl Extensible {
 
         // 4. Check sender against whitelist
         // The whitelist contains addresses authorized to send extensible payloads
-        // of this category (typically consensus nodes for dBFT messages)
+        // of this category (typically consensus nodes for dBFT messages).
+        // Empty category ("") is permitted by C# `ExtensiblePayload.DeserializeUnsigned`
+        // (`ReadVarString(32)`) and `Verify`.
         if !whitelist.contains(&self.sender) {
-            return false;
-        }
-
-        // 5. Additional validation: category should not be empty
-        if self.category.is_empty() {
             return false;
         }
 
@@ -449,5 +446,24 @@ mod tests {
         let cached = payload.try_hash().expect("try_hash");
         assert_eq!(direct, cached);
         assert_eq!(neo_primitives::Verifiable::hash(&payload).unwrap(), cached);
+    }
+
+    #[test]
+    fn verify_accepts_empty_category_matching_csharp() {
+        let sender = UInt160::from_bytes(&[0x33; 20]).expect("sender");
+        let mut payload = Extensible::new();
+        payload.category = String::new();
+        payload.valid_block_start = 0;
+        payload.valid_block_end = 10;
+        payload.sender = sender;
+        payload.data = vec![1, 2, 3];
+
+        let mut whitelist = std::collections::HashSet::new();
+        whitelist.insert(sender);
+        assert!(payload.verify(
+            &crate::protocol_settings::ProtocolSettings::mainnet(),
+            &(),
+            &whitelist
+        ));
     }
 }

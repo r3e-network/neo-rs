@@ -527,6 +527,8 @@ impl NativeContract for GasToken {
         _huyao_enabled: bool,
     ) -> Option<CoreResult<StackItem>> {
         match method {
+            "symbol" if args.is_empty() => Some(Ok(StackItem::from_byte_string(b"GAS".to_vec()))),
+            "decimals" if args.is_empty() => Some(Ok(StackItem::from_i64(8))),
             "transfer" => self.try_transfer_stack_items(engine, args),
             "balanceOf" => {
                 if args.len() != 1 {

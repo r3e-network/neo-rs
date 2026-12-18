@@ -450,13 +450,19 @@ impl StateServiceCommitHandlers {
             return match previous_root {
                 Some(previous_root) => {
                     let root_node = root_node.unwrap_or_else(|| {
-                        neo_cryptography::mpt_trie::Node::new_hash(previous_root)
+                        if previous_root.is_zero()
+                            || previous_root == Trie::<BlockTrieNodeStore<'_>>::empty_root_hash()
+                        {
+                            neo_cryptography::mpt_trie::Node::new()
+                        } else {
+                            neo_cryptography::mpt_trie::Node::new_hash(previous_root)
+                        }
                     });
                     Ok((previous_root, root_node))
                 }
-                None => Err(StateServiceError::new(
-                    "cannot compute a state root: the state trie is empty \
-                     (no previous root and no storage changes in this block)",
+                None => Ok((
+                    Trie::<BlockTrieNodeStore<'_>>::empty_root_hash(),
+                    neo_cryptography::mpt_trie::Node::new(),
                 )),
             };
         }
@@ -469,10 +475,14 @@ impl StateServiceCommitHandlers {
         // only when this block commits. Trie updates detach shared Arc subtrees
         // copy-on-write, so historical roots stay immutable; on abort or rollback
         // the baseline is rebuilt lazily from the persisted previous root.
-        let root_node = root_node.unwrap_or_else(|| {
-            previous_root.map_or_else(neo_cryptography::mpt_trie::Node::new, |root| {
-                neo_cryptography::mpt_trie::Node::new_hash(root)
-            })
+        let root_node = root_node.unwrap_or_else(|| match previous_root {
+            None => neo_cryptography::mpt_trie::Node::new(),
+            Some(root)
+                if root.is_zero() || root == Trie::<BlockTrieNodeStore<'_>>::empty_root_hash() =>
+            {
+                neo_cryptography::mpt_trie::Node::new()
+            }
+            Some(root) => neo_cryptography::mpt_trie::Node::new_hash(root),
         });
         let mut trie = Trie::new_with_root_node_and_scratch(
             block_store,
@@ -506,12 +516,9 @@ impl StateServiceCommitHandlers {
             drop(trie);
             return Err(StateServiceError::new(format!("MPT commit failed: {e}")));
         }
-        let Some(root_hash) = trie.root_hash() else {
-            drop(trie);
-            return Err(StateServiceError::new(
-                "cannot compute a state root: applying this block left the state trie empty",
-            ));
-        };
+        let root_hash = trie
+            .root_hash()
+            .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash);
         let next_root = trie.into_root_node_and_scratch(scratch);
         Ok((root_hash, next_root))
     }

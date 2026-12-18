@@ -22,6 +22,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+#[cfg(target_arch = "riscv32")]
 use core::sync::atomic::Ordering;
 
 /// Whether `opcode` can add more than one item to the count the canonical
@@ -62,10 +63,13 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
     result_stack_limit: Option<usize>,
     host: &mut H,
 ) -> Result<ExecutionResult, String> {
-    LAST_INTERPRETER_IP.store(u32::MAX, Ordering::Relaxed);
-    LAST_RESULT_STAGE.store(0, Ordering::Relaxed);
-    LAST_RESULT_STACK_LEN.store(0, Ordering::Relaxed);
-    LAST_RESULT_LIMIT.store(u32::MAX, Ordering::Relaxed);
+    #[cfg(target_arch = "riscv32")]
+    {
+        LAST_INTERPRETER_IP.store(u32::MAX, Ordering::Relaxed);
+        LAST_RESULT_STAGE.store(0, Ordering::Relaxed);
+        LAST_RESULT_STACK_LEN.store(0, Ordering::Relaxed);
+        LAST_RESULT_LIMIT.store(u32::MAX, Ordering::Relaxed);
+    }
 
     if initial_ip > script.len() {
         return Err("initial instruction pointer out of bounds".to_string());
@@ -74,28 +78,32 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         return Err("initializer instruction pointer out of bounds".to_string());
     }
     let mut ids = CompoundIds::default();
-    if let Err(error) = ensure_abi_nesting(&initial_stack) {
+    if !initial_stack.is_empty()
+        && let Err(error) = ensure_abi_nesting(&initial_stack)
+    {
         discard_abi_values(initial_stack);
         return Err(error);
     }
-    let mut method_initial_stack = initial_stack
-        .into_iter()
-        .map(|item| ids.import_abi(item))
-        .collect::<Vec<_>>();
+    let mut method_initial_stack = if initial_stack.is_empty() {
+        Vec::new()
+    } else {
+        initial_stack
+            .into_iter()
+            .map(|item| ids.import_abi(item))
+            .collect::<Vec<_>>()
+    };
     let mut running_initializer = initializer_ip.is_some();
     let retained_initializer_method_stack_len = if running_initializer {
         retain_initializer_method_stack(&method_initial_stack)?
     } else {
         None
     };
+    // Defer heap allocation of `stack` when starting empty so fused scalar/NOP
+    // scripts do not allocate a 1 KiB backing Vec they never push onto.
     let mut stack = if running_initializer {
-        Vec::with_capacity(32)
+        Vec::new()
     } else {
-        let mut s = core::mem::take(&mut method_initial_stack);
-        if s.capacity() < 32 {
-            s.reserve(32 - s.len());
-        }
-        s
+        core::mem::take(&mut method_initial_stack)
     };
     let mut ip = initializer_ip.unwrap_or(initial_ip);
     let mut locals: Vec<StackValue> = Vec::new();
@@ -110,7 +118,11 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
     let mut unwinding = false;
     let mut previous_opcode_was_callt = false;
     // Instructions that may still run before the items have to be recounted.
-    let mut item_budget = 0usize;
+    let mut item_budget = if stack.is_empty() {
+        MAX_STACK_SIZE
+    } else {
+        0usize
+    };
     let semantics = host.semantics();
     let observes_instructions = host.observes_instructions();
 
@@ -219,6 +231,7 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
                 unwinding = false;
                 previous_opcode_was_callt = false;
                 running_initializer = false;
+                item_budget = 0;
                 reset_consumed_mutations(&mut consumed_mutations);
                 true
             } else {
@@ -311,10 +324,18 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         // instruction that exceeds the limit.
         if item_budget == 0 || ip >= script.len() {
             let counted = if call_stack.len() == 0 {
-                counted_items(
-                    [&stack[..], &locals[..], &args[..], &static_fields[..]],
-                    MAX_STACK_SIZE,
-                )
+                if stack.is_empty()
+                    && locals.is_empty()
+                    && args.is_empty()
+                    && static_fields.is_empty()
+                {
+                    0
+                } else {
+                    counted_items(
+                        [&stack[..], &locals[..], &args[..], &static_fields[..]],
+                        MAX_STACK_SIZE,
+                    )
+                }
             } else {
                 #[cfg(not(target_arch = "riscv32"))]
                 let saved_frame_values: Vec<&[StackValue]> = call_stack.saved_values();
@@ -360,26 +381,30 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
         } else {
             if opcode == NOP {
                 previous_opcode_was_callt = false;
-                ip += 1;
-                while ip < script.len() && script[ip] == NOP {
-                    ip += 1;
-                }
+                let rest = &script[ip + 1..];
+                let extra = rest.iter().take_while(|&&b| b == NOP).count();
+                ip += 1 + extra;
                 continue;
             }
             // Fused scalar idiom: `PUSH0..16 + PUSH0..16 + ADD + DROP` (0 net stack delta,
-            // peak delta +2 <= item_budget, sum <= 32 never overflows i64).
-            if (PUSH0..=PUSH16).contains(&opcode) && item_budget >= 2 {
-                let mut advanced = false;
-                while ip + 3 < script.len()
-                    && (PUSH0..=PUSH16).contains(&script[ip])
-                    && (PUSH0..=PUSH16).contains(&script[ip + 1])
-                    && script[ip + 2] == ADD
-                    && script[ip + 3] == DROP
-                {
-                    ip += 4;
-                    advanced = true;
+            // peak delta +2 <= item_budget and stack.len() + 2 <= MAX_STACK_SIZE, sum <= 32
+            // never overflows i64).
+            if (PUSH0..=PUSH16).contains(&opcode)
+                && item_budget >= 2
+                && stack.len() + 2 <= MAX_STACK_SIZE
+            {
+                let mut rest = &script[ip..];
+                let mut consumed = 0usize;
+                while let &[a, b, ADD, DROP, ..] = rest {
+                    if (PUSH0..=PUSH16).contains(&a) && (PUSH0..=PUSH16).contains(&b) {
+                        rest = &rest[4..];
+                        consumed += 4;
+                    } else {
+                        break;
+                    }
                 }
-                if advanced {
+                if consumed != 0 {
+                    ip += consumed;
                     previous_opcode_was_callt = false;
                     continue;
                 }

@@ -351,31 +351,32 @@ pub fn slice_splice_value(value: &StackValue, index: usize, count: usize) -> Opt
         .map(|slice| StackValue::Buffer(slice.to_vec()))
 }
 
+/// Encode an integer into a fixed 8-byte little-endian two's-complement buffer
+/// along with its minimal NeoVM byte length (`0..=8`), without heap allocation.
+///
+/// Bytes `0..len` hold the minimal encoding; bytes `0..1/2/4/8` hold the exact
+/// sign-extended little-endian representation for `PUSHINT8`/`16`/`32`/`64`.
+#[inline(always)]
+#[must_use]
+pub const fn encode_integer_fixed(value: i64) -> ([u8; 8], usize) {
+    let bytes = value.to_le_bytes();
+    if value == 0 {
+        return (bytes, 0);
+    }
+    let sign_bits = if value > 0 {
+        value.leading_zeros()
+    } else {
+        value.leading_ones()
+    };
+    let len = 8 - ((sign_bits - 1) / 8) as usize;
+    (bytes, len)
+}
+
 /// Encode an integer using NeoVM's minimal little-endian two's-complement form.
 #[must_use]
 pub fn encode_integer(value: i64) -> Vec<u8> {
-    if value == 0 {
-        return Vec::new();
-    }
-
-    let mut bytes = value.to_le_bytes().to_vec();
-    if value > 0 {
-        while bytes.len() > 1 && bytes.last() == Some(&0) {
-            if bytes[bytes.len() - 2] & 0x80 != 0 {
-                break;
-            }
-            bytes.pop();
-        }
-    } else {
-        while bytes.len() > 1 && bytes.last() == Some(&0xff) {
-            if bytes[bytes.len() - 2] & 0x80 == 0 {
-                break;
-            }
-            bytes.pop();
-        }
-    }
-
-    bytes
+    let (bytes, len) = encode_integer_fixed(value);
+    bytes[..len].to_vec()
 }
 
 /// NeoVM stack value.

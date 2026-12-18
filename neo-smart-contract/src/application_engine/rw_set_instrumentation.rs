@@ -116,33 +116,42 @@ impl ApplicationEngine {
     /// site is a single relaxed atomic load, so callers that never schedule
     /// speculatively pay neither allocations nor bookkeeping.
     pub fn enable_rw_set_tracking(&mut self) {
-        *self.rw_set_tracker.lock() = Some(RwSetTracker::new());
+        let tracker = self
+            .rw_set_tracker
+            .get_or_insert_with(|| Arc::new(Mutex::new(None)));
+        *tracker.lock() = Some(RwSetTracker::new());
         self.rw_set_tracking.store(true, Ordering::Relaxed);
         self.snapshot_cache
             .set_access_observer(Some(Arc::new(RwSetCacheObserver {
-                tracker: Arc::clone(&self.rw_set_tracker),
+                tracker: Arc::clone(tracker),
             })));
     }
 
     /// Enables recording positioned at `generation`, the version of the state
     /// the transaction is about to observe.
     pub fn enable_rw_set_tracking_at_generation(&mut self, generation: u64) {
-        *self.rw_set_tracker.lock() = Some(RwSetTracker::with_generation(generation));
+        let tracker = self
+            .rw_set_tracker
+            .get_or_insert_with(|| Arc::new(Mutex::new(None)));
+        *tracker.lock() = Some(RwSetTracker::with_generation(generation));
         self.rw_set_tracking.store(true, Ordering::Relaxed);
         self.snapshot_cache
             .set_access_observer(Some(Arc::new(RwSetCacheObserver {
-                tracker: Arc::clone(&self.rw_set_tracker),
+                tracker: Arc::clone(tracker),
             })));
     }
 
     /// Enables conflict-only read-write set recording positioned at `generation`,
     /// skipping per-key version maps when the scheduler only runs conflict checks.
     pub fn enable_rw_set_tracking_conflict_only(&mut self, generation: u64) {
-        *self.rw_set_tracker.lock() = Some(RwSetTracker::new_conflict_only(generation));
+        let tracker = self
+            .rw_set_tracker
+            .get_or_insert_with(|| Arc::new(Mutex::new(None)));
+        *tracker.lock() = Some(RwSetTracker::new_conflict_only(generation));
         self.rw_set_tracking.store(true, Ordering::Relaxed);
         self.snapshot_cache
             .set_access_observer(Some(Arc::new(RwSetCacheObserver {
-                tracker: Arc::clone(&self.rw_set_tracker),
+                tracker: Arc::clone(tracker),
             })));
     }
 
@@ -157,8 +166,8 @@ impl ApplicationEngine {
         const PREFIX_EXEC_FEE_FACTOR: u8 = 18;
         const PREFIX_STORAGE_PRICE: u8 = 19;
         const PREFIX_HARDFORK: u8 = 25;
-        {
-            let mut guard = self.rw_set_tracker.lock();
+        if let Some(slot) = &self.rw_set_tracker {
+            let mut guard = slot.lock();
             let Some(tracker) = guard.as_mut() else {
                 return;
             };
@@ -174,6 +183,8 @@ impl ApplicationEngine {
                 tracker.record_read_prefix(storage_rw_key(POLICY_CONTRACT_ID, &[PREFIX_HARDFORK]));
                 return;
             }
+        } else {
+            return;
         }
         let exec_key = StorageKey::create(POLICY_CONTRACT_ID, PREFIX_EXEC_FEE_FACTOR);
         let price_key = StorageKey::create(POLICY_CONTRACT_ID, PREFIX_STORAGE_PRICE);
@@ -193,13 +204,17 @@ impl ApplicationEngine {
     /// Disables recording and drops everything recorded so far.
     pub fn disable_rw_set_tracking(&mut self) {
         self.snapshot_cache.set_access_observer(None);
-        *self.rw_set_tracker.lock() = None;
+        if let Some(slot) = &self.rw_set_tracker {
+            *slot.lock() = None;
+        }
         self.rw_set_tracking.store(false, Ordering::Relaxed);
     }
 
     /// Returns whether read-write set recording is enabled.
     pub fn is_rw_set_tracking_enabled(&self) -> bool {
-        self.rw_set_tracker.lock().is_some()
+        self.rw_set_tracker
+            .as_ref()
+            .is_some_and(|slot| slot.lock().is_some())
     }
 
     /// Positions the enabled tracker on the shared version clock.
@@ -208,14 +223,16 @@ impl ApplicationEngine {
     /// it with the committed set's `write_clock()` before executing, which makes
     /// the transaction's reads comparable with the committed writes.
     pub fn set_rw_set_generation(&self, generation: u64) {
-        if let Some(tracker) = self.rw_set_tracker.lock().as_mut() {
+        if let Some(slot) = &self.rw_set_tracker
+            && let Some(tracker) = slot.lock().as_mut()
+        {
             tracker.set_generation(generation);
         }
     }
 
     /// Returns a copy of the recorded set stamped with the gas consumed.
     pub fn rw_set(&self) -> Option<RwSetTracker> {
-        let mut set = self.rw_set_tracker.lock().clone()?;
+        let mut set = self.rw_set_tracker.as_ref()?.lock().clone()?;
         set.set_gas_used(
             self.gas_consumed
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
@@ -227,7 +244,7 @@ impl ApplicationEngine {
     pub fn take_rw_set(&mut self) -> Option<RwSetTracker> {
         self.snapshot_cache.set_access_observer(None);
         self.rw_set_tracking.store(false, Ordering::Relaxed);
-        let mut set = self.rw_set_tracker.lock().take()?;
+        let mut set = self.rw_set_tracker.as_ref()?.lock().take()?;
         set.set_gas_used(
             self.gas_consumed
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
@@ -240,7 +257,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -257,7 +277,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -269,7 +292,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -281,7 +307,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -293,7 +322,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -305,7 +337,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };
@@ -324,7 +359,10 @@ impl ApplicationEngine {
         if !self.rw_set_tracking.load(Ordering::Relaxed) {
             return;
         }
-        let mut guard = self.rw_set_tracker.lock();
+        let Some(slot) = &self.rw_set_tracker else {
+            return;
+        };
+        let mut guard = slot.lock();
         let Some(tracker) = guard.as_mut() else {
             return;
         };

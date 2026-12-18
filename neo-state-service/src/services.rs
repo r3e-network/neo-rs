@@ -15,6 +15,34 @@ pub trait StateStoreService: Send + Sync {
     /// Records a newly validated state root in the store.
     fn on_new_state_root(&self, state_root: StateRoot) -> bool;
 
+    /// Records a newly validated state root and reports `(accepted, persisted)`.
+    ///
+    /// Returns `(true, true)` when the root was durably persisted, `(true, false)`
+    /// when a future root was buffered in memory ahead of `local_root_index`
+    /// (C# `StateStore._cache`), and `(false, false)` when rejected.
+    fn on_new_state_root_status(&self, state_root: StateRoot) -> (bool, bool) {
+        let accepted = self.on_new_state_root(state_root);
+        (accepted, accepted)
+    }
+
+    /// Registers a callback invoked whenever a previously buffered future
+    /// validated root is promoted to durable storage after its local block commits.
+    fn set_validated_root_sink(
+        &self,
+        _sink: Arc<dyn Fn(crate::ValidatedRootPersisted) + Send + Sync>,
+    ) {
+    }
+
+    /// Marks the start of a coalesced physical write-back batch so
+    /// `on_local_root_committed` defers advancing `local_root_index` and
+    /// promoting buffered future roots until physical storage has committed.
+    fn begin_physical_batch(&self) {}
+
+    /// Marks the end of a coalesced physical write-back batch. When `committed`
+    /// is `true`, flushes deferred local-root advancements and promotes ready
+    /// buffered future roots; when `false`, discards deferred batch markers.
+    fn finish_physical_batch(&self, _committed: bool) {}
+
     /// Stages local-root progress in the block's atomic precommit snapshot.
     fn stage_local_root(
         &self,

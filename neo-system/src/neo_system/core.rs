@@ -516,6 +516,10 @@ impl NeoSystem {
                 )
                 .map_err(|error| CoreError::invalid_operation(&error.message))?,
             );
+            let event_stream = actor_system.event_stream();
+            state_store.set_validated_root_sink(Arc::new(move |event| {
+                event_stream.publish(event);
+            }));
             Some(state_store as Arc<dyn StateStoreService>)
         } else {
             None

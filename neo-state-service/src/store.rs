@@ -8,6 +8,7 @@ use super::commit_handlers::{
 };
 use super::state_root::CURRENT_VERSION;
 use crate::StateStoreService;
+use neo_native_contracts::LedgerContract;
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
 use neo_storage::persistence::data_cache::DataCacheConfig;
@@ -15,7 +16,7 @@ use neo_storage::persistence::store::Store;
 use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStore, SeekDirection, StoreCache};
 use neo_storage::{StorageItem, StorageKey};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
@@ -39,13 +40,32 @@ fn decode_root_index(raw: u64) -> Option<u32> {
 pub(crate) const PREFIX_LOCAL_ROOT_INDEX: u8 = 0xf2;
 pub(crate) const PREFIX_VALIDATED_ROOT_INDEX: u8 = 0xf3;
 
-/// Fast-path container for in-flight staged local roots: keeps the common
-/// single-block staged entry in an inline slot without hashing or allocating,
-/// spilling to `overflow` only if multiple heights are staged concurrently.
+/// Maximum number of future signed state roots buffered ahead of `local_root_index`,
+/// matching C# `StateStore.MaxCacheCount = 100`.
+const MAX_FUTURE_ROOT_CACHE: usize = 100;
+
+struct BufferedFutureRoot {
+    root: StateRoot,
+    verified: bool,
+}
+
+enum DeferredBatchLocalRoot {
+    Staged(u32),
+    Unstaged(StateRoot),
+}
+
+/// Fast-path container for in-flight staged local roots and buffered future network roots:
+/// keeps the common single-block staged entry in an inline slot without hashing or allocating,
+/// spilling to `overflow` only if multiple heights are staged concurrently, and buffers
+/// out-of-order signed roots in `future_roots` (mirroring C# `StateStore._cache`) without
+/// ever writing unverified/pre-local network roots into `PREFIX_STATE_ROOT`.
 #[derive(Default)]
 struct StagedLocalRoots {
     latest: Option<(u32, UInt256)>,
     overflow: HashMap<u32, UInt256>,
+    future_roots: BTreeMap<u32, BufferedFutureRoot>,
+    physical_batch_depth: usize,
+    deferred_batch_local_roots: Vec<DeferredBatchLocalRoot>,
 }
 
 impl StagedLocalRoots {
@@ -75,6 +95,57 @@ impl StagedLocalRoots {
         self.overflow.remove(&index)
     }
 
+    fn cache_future_root(&mut self, state_root: StateRoot, verified: bool) -> bool {
+        if let Some(existing) = self.future_roots.get_mut(&state_root.index) {
+            if !existing.verified && verified {
+                *existing = BufferedFutureRoot {
+                    root: state_root,
+                    verified: true,
+                };
+                return true;
+            }
+            return false;
+        }
+        if self.future_roots.len() >= MAX_FUTURE_ROOT_CACHE {
+            if verified
+                && let Some(evict_key) = self
+                    .future_roots
+                    .iter()
+                    .rev()
+                    .find(|(_, entry)| !entry.verified)
+                    .map(|(&key, _)| key)
+            {
+                self.future_roots.remove(&evict_key);
+            } else {
+                return false;
+            }
+        }
+        self.future_roots.insert(
+            state_root.index,
+            BufferedFutureRoot {
+                root: state_root,
+                verified,
+            },
+        );
+        true
+    }
+
+    fn drain_ready_future_roots(&mut self, up_to_index: u32) -> Vec<StateRoot> {
+        if self.future_roots.is_empty() {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        while let Some(first_key) = self.future_roots.keys().next().copied() {
+            if first_key > up_to_index {
+                break;
+            }
+            if let Some(entry) = self.future_roots.remove(&first_key) {
+                ready.push(entry.root);
+            }
+        }
+        ready
+    }
+
     #[cfg(test)]
     fn contains_key(&self, index: &u32) -> bool {
         self.latest.is_some_and(|(cur_idx, _)| cur_idx == *index)
@@ -101,6 +172,7 @@ pub struct StateRootStore {
     local_root_index: AtomicU64,
     validated_root_index: AtomicU64,
     reference_root_fetcher: Mutex<Option<Arc<dyn Fn(u32) -> Option<UInt256> + Send + Sync>>>,
+    validated_root_sink: Mutex<Option<Arc<dyn Fn(crate::ValidatedRootPersisted) + Send + Sync>>>,
     /// Serializes root writers and holds the roots staged in live block
     /// snapshots; entries are consumed on commit or rollback. Combining both in
     /// one lock keeps staging and committing to a single acquisition.
@@ -140,6 +212,7 @@ impl StateRootStore {
             local_root_index: AtomicU64::new(encode_root_index(local_index)),
             validated_root_index: AtomicU64::new(encode_root_index(validated_index)),
             reference_root_fetcher: Mutex::new(None),
+            validated_root_sink: Mutex::new(None),
             write_lock: Mutex::new(StagedLocalRoots::default()),
         })
     }
@@ -182,15 +255,19 @@ impl StateRootStore {
         true
     }
 
-    fn accept_validated_root(&self, state_root: StateRoot) -> bool {
+    /// Returns `(accepted, persisted)` for a validated network state root:
+    /// - `(true, true)`: verified against the matching durable local root and persisted;
+    /// - `(true, false)`: buffered in `future_roots` ahead of `local_root_index`;
+    /// - `(false, false)`: rejected.
+    fn accept_validated_root_status(&self, state_root: StateRoot) -> (bool, bool) {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_none() {
-            return false;
+            return (false, false);
         }
         if self
             .validated_root_index_opt()
             .is_some_and(|current| state_root.index <= current)
         {
-            return false;
+            return (false, false);
         }
         // Invoke external reference_root_fetcher and cryptographic witness verification
         // without holding `self.write_lock`, avoiding re-entrant deadlocks and stalls
@@ -206,85 +283,202 @@ impl StateRootStore {
                 actual = %state_root.root_hash,
                 "rejecting state root that differs from the configured reference"
             );
-            return false;
+            return (false, false);
+        }
+
+        // Mirror C# `StateStore.OnNewStateRoot`: a signed root ahead of our local
+        // height is buffered in memory (up to `MaxCacheCount = 100`) and NEVER
+        // persisted into `PREFIX_STATE_ROOT`. Once the local block commits, the
+        // cached root is verified against the locally computed `StateRoot` and
+        // promoted only if hashes match (a mismatched validator root is dropped
+        // without ever aborting valid consensus block persistence).
+        let local_opt = self.local_root_index_opt();
+        if local_opt.is_none_or(|local| state_root.index > local) {
+            let upper_bound = local_opt.map_or(MAX_FUTURE_ROOT_CACHE as u32, |local| {
+                local.saturating_add(MAX_FUTURE_ROOT_CACHE as u32)
+            });
+            if state_root.index >= upper_bound {
+                return (false, false);
+            }
+            let snapshot = lightweight_store_cache(self.store.clone(), true)
+                .data_cache()
+                .clone_cache();
+            let current_ledger_index = LedgerContract::new().current_index(&snapshot).unwrap_or(0);
+            let verified = state_root.index <= current_ledger_index.saturating_add(1);
+            if verified && !state_root.verify(&self.settings, &snapshot) {
+                return (false, false);
+            }
+
+            let mut guard = self.write_lock.lock();
+            if self
+                .validated_root_index_opt()
+                .is_some_and(|current| state_root.index <= current)
+            {
+                return (false, false);
+            }
+            let fresh_local = self.local_root_index_opt();
+            if fresh_local.is_none_or(|local| state_root.index > local) {
+                let fresh_upper = fresh_local.map_or(MAX_FUTURE_ROOT_CACHE as u32, |local| {
+                    local.saturating_add(MAX_FUTURE_ROOT_CACHE as u32)
+                });
+                if state_root.index >= fresh_upper {
+                    return (false, false);
+                }
+                return (guard.cache_future_root(state_root, verified), false);
+            }
+            // Local block committed while we checked: fall through to persist below.
+            drop(guard);
         }
 
         let snapshot = lightweight_store_cache(self.store.clone(), true)
             .data_cache()
             .clone_cache();
         if !state_root.verify(&self.settings, &snapshot) {
-            return false;
+            return (false, false);
         }
 
-        let _write_guard = self.write_lock.lock();
+        let mut guard = self.write_lock.lock();
         if self
             .validated_root_index_opt()
             .is_some_and(|current| state_root.index <= current)
         {
-            return false;
+            return (false, false);
         }
 
         let key = state_root_record_key(state_root.index);
         let mut cache = lightweight_store_cache(self.store.clone(), false);
-        let existing_item = cache.get(&key);
-        if let Some(item) = &existing_item {
-            let Some(existing) = deserialize_state_root_record(state_root.index, item.value())
-            else {
-                return false;
-            };
-            if existing.version != state_root.version || existing.root_hash != state_root.root_hash
-            {
-                return false;
-            }
+        let Some(existing_item) = cache.get(&key) else {
+            return (false, false);
+        };
+        let Some(existing) = deserialize_state_root_record(state_root.index, existing_item.value())
+        else {
+            return (false, false);
+        };
+        if existing.version != state_root.version || existing.root_hash != state_root.root_hash {
+            warn!(
+                target: "neo::state_service",
+                index = state_root.index,
+                local_root = %existing.root_hash,
+                network_root = %state_root.root_hash,
+                "dropping validated state root that mismatches locally computed root"
+            );
+            return (false, false);
         }
 
-        // Do not replace an unsigned local record merely to attach the network
-        // witness: the local cursor and recovery read that record. The validated
-        // cursor records quorum acceptance independently, and the signed root
-        // goes to a record of its own, preserving local and network progress
-        // across restart.
-        if existing_item.is_none() {
-            let item = StorageItem::from_bytes(serialize_state_root_record(&state_root));
-            if cache.data_cache().try_add(key, item).is_err() {
-                return false;
-            }
-        }
+        // Preserve the unsigned local record intact under `PREFIX_STATE_ROOT` and
+        // store the quorum-signed root under `PREFIX_VALIDATED_STATE_ROOT`, matching
+        // C# `StateStore` (`ValidatedRootIndex <= LocalRootIndex`, local root immutable).
         let validated_key = validated_state_root_record_key(state_root.index);
+        if cache.get(&validated_key).is_some() {
+            return (false, false);
+        }
         let item = StorageItem::from_bytes(serialize_state_root_record(&state_root));
-        let staged = if cache.get(&validated_key).is_some() {
-            cache.data_cache().try_update(validated_key, item)
-        } else {
-            cache.data_cache().try_add(validated_key, item)
-        };
-        if staged.is_err() {
-            return false;
+        if cache.data_cache().try_add(validated_key, item).is_err() {
+            return (false, false);
         }
         if self
             .validated_root_index_opt()
             .is_none_or(|current| current < state_root.index)
             && stage_progress(&cache, PREFIX_VALIDATED_ROOT_INDEX, state_root.index).is_err()
         {
-            return false;
+            return (false, false);
         }
         if cache.try_commit().is_err() {
-            return false;
+            return (false, false);
         }
         self.validated_root_index
             .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
-        true
+        let _ = guard.drain_ready_future_roots(state_root.index);
+        (true, true)
+    }
+
+    fn promote_ready_future_roots(&self, ready: Vec<StateRoot>) {
+        let mut persisted_indices = Vec::new();
+        for cached in ready {
+            let index = cached.index;
+            let (_, persisted) = self.accept_validated_root_status(cached);
+            if persisted {
+                persisted_indices.push(index);
+            }
+        }
+        if !persisted_indices.is_empty()
+            && let Some(sink) = self.validated_root_sink.lock().clone()
+        {
+            for index in persisted_indices {
+                sink(crate::ValidatedRootPersisted { index });
+            }
+        }
     }
 }
 
 impl StateStoreService for StateRootStore {
     fn on_new_state_root(&self, state_root: StateRoot) -> bool {
+        self.on_new_state_root_status(state_root).0
+    }
+
+    fn on_new_state_root_status(&self, state_root: StateRoot) -> (bool, bool) {
         // Root records and monotonic progress share transactions. Serializing
         // writes under `write_lock` prevents an older concurrent notification from
         // overwriting a newer cursor; heavy verification runs before locking.
         if state_root.witness.is_none() {
-            let _guard = self.write_lock.lock();
-            self.accept_local_root(&state_root)
+            let ready = {
+                let mut guard = self.write_lock.lock();
+                if !self.accept_local_root(&state_root) {
+                    return (false, false);
+                }
+                guard.drain_ready_future_roots(state_root.index)
+            };
+            self.promote_ready_future_roots(ready);
+            (true, true)
         } else {
-            self.accept_validated_root(state_root)
+            self.accept_validated_root_status(state_root)
+        }
+    }
+
+    fn set_validated_root_sink(
+        &self,
+        sink: Arc<dyn Fn(crate::ValidatedRootPersisted) + Send + Sync>,
+    ) {
+        *self.validated_root_sink.lock() = Some(sink);
+    }
+
+    fn begin_physical_batch(&self) {
+        self.write_lock.lock().physical_batch_depth += 1;
+    }
+
+    fn finish_physical_batch(&self, committed: bool) {
+        let ready = {
+            let mut staged = self.write_lock.lock();
+            staged.physical_batch_depth = staged.physical_batch_depth.saturating_sub(1);
+            if staged.physical_batch_depth > 0 {
+                return;
+            }
+            if !committed {
+                staged.deferred_batch_local_roots.clear();
+                return;
+            }
+            let deferred = std::mem::take(&mut staged.deferred_batch_local_roots);
+            let mut highest: Option<u32> = None;
+            for entry in deferred {
+                match entry {
+                    DeferredBatchLocalRoot::Staged(index) => {
+                        self.local_root_index
+                            .fetch_max(encode_root_index(Some(index)), Ordering::AcqRel);
+                        highest = Some(highest.map_or(index, |cur| cur.max(index)));
+                    }
+                    DeferredBatchLocalRoot::Unstaged(root) => {
+                        if self.accept_local_root(&root) {
+                            highest = Some(highest.map_or(root.index, |cur| cur.max(root.index)));
+                        }
+                    }
+                }
+            }
+            highest
+                .map(|max_idx| staged.drain_ready_future_roots(max_idx))
+                .unwrap_or_default()
+        };
+        if !ready.is_empty() {
+            self.promote_ready_future_roots(ready);
         }
     }
 
@@ -311,18 +505,38 @@ impl StateStoreService for StateRootStore {
         if state_root.version != CURRENT_VERSION || state_root.witness.is_some() {
             return false;
         }
-        let mut staged_local_roots = self.write_lock.lock();
-        if let Some(expected) = staged_local_roots.remove(state_root.index) {
-            if expected != state_root.root_hash {
+        let ready = {
+            let mut staged_local_roots = self.write_lock.lock();
+            if staged_local_roots.physical_batch_depth > 0 {
+                if let Some(expected) = staged_local_roots.remove(state_root.index) {
+                    if expected != state_root.root_hash {
+                        return false;
+                    }
+                    staged_local_roots
+                        .deferred_batch_local_roots
+                        .push(DeferredBatchLocalRoot::Staged(state_root.index));
+                } else {
+                    staged_local_roots
+                        .deferred_batch_local_roots
+                        .push(DeferredBatchLocalRoot::Unstaged(state_root.clone()));
+                }
+                return true;
+            }
+            if let Some(expected) = staged_local_roots.remove(state_root.index) {
+                if expected != state_root.root_hash {
+                    return false;
+                }
+                self.local_root_index
+                    .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
+            } else if !self.accept_local_root(state_root) {
+                // Compatibility for direct embedders that do not use the canonical
+                // precommit hook. This path retains the committed-record checks.
                 return false;
             }
-            self.local_root_index
-                .fetch_max(encode_root_index(Some(state_root.index)), Ordering::AcqRel);
-            return true;
-        }
-        // Compatibility for direct embedders that do not use the canonical
-        // precommit hook. This path retains the committed-record checks.
-        self.accept_local_root(state_root)
+            staged_local_roots.drain_ready_future_roots(state_root.index)
+        };
+        self.promote_ready_future_roots(ready);
+        true
     }
 
     fn discard_staged_local_root(&self, index: u32) {

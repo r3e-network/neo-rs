@@ -714,12 +714,39 @@ impl ApplicationEngine {
     /// Registers native contracts in the contracts HashMap so they can be found
     pub(super) fn register_native_contracts(&mut self) {
         let block_height = self.current_block_index();
+        self.register_native_contracts_at(block_height, None);
+    }
+
+    pub(super) fn register_native_contracts_at(
+        &mut self,
+        block_height: u32,
+        precomputed_hf_mask: Option<u32>,
+    ) {
+        type NativeContractStateKey = (std::any::TypeId, UInt160, i32, u32);
+        static NATIVE_CONTRACT_STATE_CACHE: OnceLock<
+            parking_lot::RwLock<HashMap<NativeContractStateKey, Arc<ContractState>>>,
+        > = OnceLock::new();
+
         if !self.has_hardfork_activation_at(block_height) {
             return;
         }
-        let contracts = self.native_registry.contracts_arc();
-        for contract in contracts.values() {
-            if !contract.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height) {
+        let block_hf_mask =
+            precomputed_hf_mask.unwrap_or_else(|| self.compute_hardfork_mask(block_height));
+        let (primary, contracts) = self.native_registry.snapshot_parts();
+        let cache =
+            NATIVE_CONTRACT_STATE_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+        for contract in primary.iter().chain(contracts.values()) {
+            let is_active = contract.is_active_with(
+                &|hf, h| {
+                    if h == block_height {
+                        (block_hf_mask & (1u32 << hf.index())) != 0
+                    } else {
+                        self.is_hardfork_enabled_at(hf, h)
+                    }
+                },
+                block_height,
+            );
+            if !is_active {
                 continue;
             }
             let (should_initialize, _hardforks_now) = contract
@@ -728,12 +755,55 @@ impl ApplicationEngine {
                 continue;
             }
             let hash = contract.hash();
-            if !self.contracts.contains_key(&hash)
-                && let Some(state) = contract
-                    .contract_state_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
-            {
-                self.contracts.insert(hash, Arc::new(state));
-                self.contracts_dirty = true;
+            if !self.contracts.contains_key(&hash) {
+                let state_arc = if contract.has_static_contract_state() {
+                    let cache_key = (
+                        contract.as_any().type_id(),
+                        hash,
+                        contract.id(),
+                        block_hf_mask,
+                    );
+                    if let Some(cached) = cache.read().get(&cache_key).cloned() {
+                        Some(cached)
+                    } else {
+                        contract
+                            .contract_state_with(
+                                &|hf, h| {
+                                    if h == block_height {
+                                        (block_hf_mask & (1u32 << hf.index())) != 0
+                                    } else {
+                                        self.is_hardfork_enabled_at(hf, h)
+                                    }
+                                },
+                                block_height,
+                            )
+                            .map(|state| {
+                                let arc = Arc::new(state);
+                                let mut guard = cache.write();
+                                if guard.len() < 1024 {
+                                    guard.insert(cache_key, Arc::clone(&arc));
+                                }
+                                arc
+                            })
+                    }
+                } else {
+                    contract
+                        .contract_state_with(
+                            &|hf, h| {
+                                if h == block_height {
+                                    (block_hf_mask & (1u32 << hf.index())) != 0
+                                } else {
+                                    self.is_hardfork_enabled_at(hf, h)
+                                }
+                            },
+                            block_height,
+                        )
+                        .map(Arc::new)
+                };
+                if let Some(state_arc) = state_arc {
+                    self.contracts.insert(hash, state_arc);
+                    self.contracts_dirty = true;
+                }
             }
             // Initialization runs from ContractManagement.OnPersist so genesis
             // notifications stay in C# order: initialize, then Deploy, per
@@ -742,9 +812,13 @@ impl ApplicationEngine {
         }
     }
     pub(super) fn refresh_policy_settings(&mut self) {
+        let block_height = self.persisting_index();
+        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
+        self.refresh_policy_settings_at(block_height, faun_enabled);
+    }
+
+    pub(super) fn refresh_policy_settings_at(&mut self, block_height: u32, faun_enabled: bool) {
         if let Some(policy) = self.policy_contract() {
-            let block_height = self.persisting_index();
-            let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
             let on_persist_transition = self.trigger == TriggerType::OnPersist
                 && block_height > 0
                 && !self.is_hardfork_enabled_at(Hardfork::HfFaun, block_height - 1);

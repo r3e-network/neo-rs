@@ -462,7 +462,7 @@ pub struct ApplicationEngine {
     /// performs no allocation and no bookkeeping at all. The mutex is only
     /// needed because read-only storage paths must record too; it is never
     /// contended, since one engine is owned by one execution thread.
-    rw_set_tracker: Arc<Mutex<Option<RwSetTracker>>>,
+    rw_set_tracker: Option<Arc<Mutex<Option<RwSetTracker>>>>,
     /// Lock-free gate every recording site checks before touching
     /// `rw_set_tracker`, so the disabled path costs one relaxed load and never
     /// enters the mutex. It mirrors `rw_set_tracker.is_some()`, is only written

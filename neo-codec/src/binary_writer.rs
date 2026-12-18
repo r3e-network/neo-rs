@@ -139,6 +139,12 @@ impl BinaryWriter {
         self.write_var_bytes(value.as_bytes())
     }
 
+    /// Clears the internal buffer while preserving its allocated capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+    }
+
     /// Returns a reference to the internal buffer without cloning (zero-copy).
     ///
     /// Use this when you only need to read the serialized bytes without taking ownership.

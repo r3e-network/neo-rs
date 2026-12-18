@@ -64,7 +64,7 @@ pub fn decompress_lz4(data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>
         )));
     }
 
-    let decompressed = lz4_flex::block::decompress_size_prepended(data)
+    let decompressed = lz4_flex::block::decompress(&data[4..], declared_size)
         .map_err(|e| IoError::invalid_data(e.to_string()))?;
 
     if decompressed.len() != declared_size {
