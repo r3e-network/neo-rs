@@ -132,7 +132,7 @@ impl PrivacyEncryption {
         match section.encryption_mode.as_str() {
             "committee_key" => {
                 let allow_plaintext =
-                    neo_primitives::env::flag("NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY", false);
+                    crate::env::flag("NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY", false);
                 if !cfg!(debug_assertions) && !allow_plaintext {
                     return Err(
                         "privacy: plaintext committee_epoch_key_hex in TOML is refused in release \
@@ -267,7 +267,7 @@ impl TeeRuntime {
         info!(target: "neo::tee", "Initializing TEE runtime");
 
         // Create enclave configuration
-        let backend = match neo_primitives::env::value("NEO_TEE_BACKEND") {
+        let backend = match crate::env::value("NEO_TEE_BACKEND") {
             Some(raw) => raw.parse::<neo_wallets::tee::TeeBackend>().map_err(|msg| {
                 neo_wallets::tee::TeeError::enclave_init_error(
                     neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
@@ -276,7 +276,7 @@ impl TeeRuntime {
             })?,
             None => neo_wallets::tee::TeeBackend::IntelSgx,
         };
-        let allow_simulation = neo_primitives::env::flag("NEO_TEE_ALLOW_SIMULATION", false);
+        let allow_simulation = crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false);
         let simulation = backend == neo_wallets::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx");
         if simulation && !cfg!(debug_assertions) && !allow_simulation {
             return Err(neo_wallets::tee::TeeError::enclave_init_error(
@@ -285,7 +285,7 @@ impl TeeRuntime {
             ));
         }
 
-        let pins = pinned_sgx_identity(neo_primitives::env::value)?;
+        let pins = pinned_sgx_identity(crate::env::value)?;
         if pins.is_pinned() && (simulation || backend != neo_wallets::tee::TeeBackend::IntelSgx) {
             return Err(neo_wallets::tee::TeeError::enclave_init_error(
                 neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
@@ -296,7 +296,7 @@ impl TeeRuntime {
         }
 
         let allow_ephemeral_cvm_key =
-            neo_primitives::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false);
+            crate::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false);
 
         let enclave_config = EnclaveConfig {
             backend,

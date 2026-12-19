@@ -305,7 +305,7 @@ pub(super) fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> Te
         encryption_mode: privacy
             .map(|privacy| privacy.encryption_mode.clone())
             .unwrap_or_default(),
-        allow_simulation: neo_primitives::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
+        allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
         attestation_verified: facts.tee_hardware_attested,
         wallet_sealed: facts.tee_wallet_enabled,
         notes,

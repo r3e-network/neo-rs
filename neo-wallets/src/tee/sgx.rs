@@ -119,10 +119,11 @@ pub(crate) fn verify_runtime_evidence(
 
 pub(crate) fn verify_quote_signature(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
     let outcome = verify_quote_with_dcap(quote)?;
+    let cfg = crate::tee::sgx_env::current();
     enforce_dcap_policy(
         outcome,
-        neo_primitives::env::flag(ENV_SGX_ALLOW_NON_TERMINAL_QV, false),
-        neo_primitives::env::flag(ENV_SGX_ALLOW_EXPIRED_COLLATERAL, false),
+        cfg.allow_non_terminal_qv,
+        cfg.allow_expired_collateral,
     )?;
     Ok(outcome)
 }
@@ -147,10 +148,11 @@ pub(crate) fn verify_quote_evidence(
     })?;
 
     let outcome = verify_quote_with_dcap(quote)?;
+    let cfg = crate::tee::sgx_env::current();
     enforce_dcap_policy(
         outcome,
-        neo_primitives::env::flag(ENV_SGX_ALLOW_NON_TERMINAL_QV, false),
-        neo_primitives::env::flag(ENV_SGX_ALLOW_EXPIRED_COLLATERAL, false),
+        cfg.allow_non_terminal_qv,
+        cfg.allow_expired_collateral,
     )?;
 
     if let Some(expected) = expected_mrenclave
@@ -228,7 +230,7 @@ fn ensure_hardware_prerequisites() -> TeeResult<()> {
 }
 
 fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
-    if let Ok(hex_quote) = std::env::var(ENV_SGX_QUOTE_HEX) {
+    if let Some(hex_quote) = crate::tee::sgx_env::current().quote_hex {
         let trimmed = normalize_hex_input(&hex_quote);
         let decoded = Hex::try_decode(trimmed).map_err(|e| {
             TeeError::enclave_init_error(
@@ -245,8 +247,8 @@ fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
         return Ok(decoded);
     }
 
-    let quote_path = neo_primitives::env::value(ENV_SGX_QUOTE_PATH)
-        .map(PathBuf::from)
+    let quote_path = crate::tee::sgx_env::current()
+        .quote_path
         .unwrap_or_else(|| sealed_data_path.join("sgx.quote"));
     let quote = fs::read(&quote_path).map_err(|e| {
         TeeError::enclave_init_error(
@@ -269,7 +271,8 @@ fn load_quote_bytes(sealed_data_path: &Path) -> TeeResult<Vec<u8>> {
 }
 
 fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
-    let allow_host_key = neo_primitives::env::flag("NEO_TEE_ALLOW_HOST_SEALING_KEY", false);
+    let sgx_cfg = crate::tee::sgx_env::current();
+    let allow_host_key = sgx_cfg.allow_host_sealing_key;
     if !allow_host_key {
         return Err(TeeError::enclave_init_error(
             EnclaveInitError::HardwareUnavailable,
@@ -277,7 +280,7 @@ fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
         ));
     }
 
-    if let Ok(hex_key) = std::env::var(ENV_SGX_SEALING_KEY_HEX) {
+    if let Some(hex_key) = sgx_cfg.sealing_key_hex {
         return decode_sealing_key_from_hex(&hex_key).map_err(|e| {
             TeeError::enclave_init_error(
                 EnclaveInitError::HardwareUnavailable,
@@ -286,8 +289,8 @@ fn load_sealing_key(sealed_data_path: &Path) -> TeeResult<[u8; 32]> {
         });
     }
 
-    let key_path = neo_primitives::env::value(ENV_SGX_SEALING_KEY_PATH)
-        .map(PathBuf::from)
+    let key_path = sgx_cfg
+        .sealing_key_path
         .unwrap_or_else(|| sealed_data_path.join("sgx.sealing_key"));
     let raw = fs::read(&key_path).map_err(|e| {
         TeeError::enclave_init_error(
@@ -403,7 +406,7 @@ fn verify_quote_with_dcap(quote: &[u8]) -> TeeResult<DcapVerificationOutcome> {
 }
 
 fn load_quoteverify_library() -> TeeResult<Library> {
-    if let Ok(custom_path) = std::env::var(ENV_SGX_QV_LIB_PATH) {
+    if let Some(custom_path) = crate::tee::sgx_env::current().qv_lib_path {
         // SAFETY: loading a shared object requested by operator configuration.
         let lib = unsafe { Library::new(&custom_path) }.map_err(|e| {
             TeeError::enclave_init_error(

@@ -118,13 +118,13 @@ pub(super) fn indexed_resume_position(
 }
 
 pub(super) fn import_stop_height_from_env() -> Option<u32> {
-    neo_primitives::env::parse("NEO_IMPORT_STOP_HEIGHT")
+    crate::env::parse("NEO_IMPORT_STOP_HEIGHT")
 }
 
 /// Reads `name` as a positive integer; an absent, unparsable or zero value
 /// yields `default`.
 fn positive_env_u64(name: &str, default: u64) -> u64 {
-    neo_primitives::env::parse::<u64>(name)
+    crate::env::parse::<u64>(name)
         .filter(|value| *value > 0)
         .unwrap_or(default)
 }
@@ -144,7 +144,7 @@ pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {
 /// of that length; anything above what the persistence layer accepts is clamped
 /// by [`clamp_empty_batch_size`] before it reaches a write-back.
 pub(super) fn import_empty_batch_size_from_env_or(default: usize) -> usize {
-    neo_primitives::env::parse("NEO_IMPORT_EMPTY_BATCH_SIZE").unwrap_or(default)
+    crate::env::parse("NEO_IMPORT_EMPTY_BATCH_SIZE").unwrap_or(default)
 }
 
 pub(super) fn import_flush_interval_from_env() -> u64 {
@@ -158,7 +158,7 @@ pub(super) fn import_flush_interval_from_env() -> u64 {
 /// once up front is much cheaper than paying the read amplification on every
 /// subsequent block, so it is available as an explicit opt-in maintenance step.
 pub(super) fn import_compact_on_start_from_env() -> bool {
-    neo_primitives::env::flag("NEO_IMPORT_COMPACT_ON_START", false)
+    crate::env::flag("NEO_IMPORT_COMPACT_ON_START", false)
 }
 
 /// Returns whether persistence-stage profiling was requested for this import.
@@ -168,7 +168,7 @@ pub(super) fn import_compact_on_start_from_env() -> bool {
 /// import starts its own sample so the reported deltas describe exactly this
 /// run instead of the process lifetime.
 pub(super) fn import_persistence_profile_from_env() -> bool {
-    neo_primitives::env::flag("NEO_IMPORT_PERSISTENCE_PROFILE", false)
+    crate::env::flag("NEO_IMPORT_PERSISTENCE_PROFILE", false)
 }
 
 /// Returns the accepted-record byte cap an import session uses.
@@ -178,5 +178,5 @@ pub(super) fn import_persistence_profile_from_env() -> bool {
 /// which is the historical per-block write pattern; the default is
 /// [`DEFAULT_ACCEPTED_BYTE_CAP`].
 pub(super) fn import_logs_byte_cap_from_env() -> u64 {
-    neo_primitives::env::parse("NEO_IMPORT_LOGS_BYTE_CAP").unwrap_or(DEFAULT_ACCEPTED_BYTE_CAP)
+    crate::env::parse("NEO_IMPORT_LOGS_BYTE_CAP").unwrap_or(DEFAULT_ACCEPTED_BYTE_CAP)
 }

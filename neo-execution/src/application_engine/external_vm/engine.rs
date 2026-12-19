@@ -4,9 +4,7 @@ impl ApplicationEngine {
         // The bridge remains an explicit experiment until it supports method slots
         // and beats canonical execution in no-profiler A/B replay. Keep the disable
         // switch as well so one experimental binary can run alternating comparisons.
-        if !neo_primitives::process_flag!("NEO_RS_ENABLE_EXTERNAL_VM", false)
-            || neo_primitives::process_switch!("NEO_RS_DISABLE_EXTERNAL_VM")
-        {
+        if !crate::env_flags::external_vm_enabled() {
             return None;
         }
         if external_vm_depth_exhausted() {

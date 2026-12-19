@@ -19,7 +19,7 @@ fn native_on_persist_perf_enabled() -> bool {
     crate::env_flags::persist_profile_enabled()
 }
 pub(super) fn native_fee_cache_enabled() -> bool {
-    !neo_primitives::process_switch!("NEO_RS_DISABLE_NATIVE_FEE_CACHE")
+    crate::env_flags::native_fee_cache_enabled()
 }
 fn duration_to_u64_ns(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64

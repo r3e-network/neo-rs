@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
         hold_dispatch: args.hold_dispatch,
     };
     if (args.attest_clock_skew_ms != 0 || args.attest_delay_ms != 0 || args.hold_dispatch)
-        && !neo_primitives::env::is_set("NEO_SIGNER_SERVER_ALLOW_FAULTS")
+        && std::env::var_os("NEO_SIGNER_SERVER_ALLOW_FAULTS").is_none()
     {
         bail!(
             "fault-injection flags require NEO_SIGNER_SERVER_ALLOW_FAULTS=1; \
@@ -190,7 +190,7 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "signclient-grpc")]
     let grpc_handle = if let Some(grpc_bind) = args.signclient_grpc_bind {
-        let allow_plaintext = neo_primitives::env::is_set("NEO_SIGNCLIENT_ALLOW_PLAINTEXT");
+        let allow_plaintext = std::env::var_os("NEO_SIGNCLIENT_ALLOW_PLAINTEXT").is_some();
         let service_ref = server.service();
         let cfg = service_ref.config();
         let tls_config = if allow_plaintext {

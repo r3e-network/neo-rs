@@ -35,7 +35,7 @@ pub struct NativeAnyArgs(pub Vec<Option<StackItem>>);
 #[derive(Debug)]
 pub struct NativeStackItemOverride(pub StackItem);
 fn native_call_trace_enabled() -> bool {
-    neo_primitives::process_flag!("NEO_TRACE_CALL_NATIVE", false)
+    crate::env_flags::trace_call_native_enabled()
 }
 pub(crate) fn register_contract_interops(
     engine: &mut dyn super::state::InteropRegistration,

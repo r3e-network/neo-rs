@@ -17,7 +17,7 @@ use crate::storage_context::StorageContext;
 use neo_vm::ExecutionEngineLimits;
 
 fn contract_query_cache_enabled() -> bool {
-    !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_QUERY_CACHE")
+    crate::env_flags::contract_query_cache_enabled()
 }
 
 fn put_storage_if_changed(

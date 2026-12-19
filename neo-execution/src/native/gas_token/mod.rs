@@ -33,7 +33,6 @@ use neo_vm::StackValue;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::sync::LazyLock;
-use std::sync::OnceLock;
 
 static GAS_HASH: LazyLock<UInt160> =
     LazyLock::new(|| Helper::get_contract_hash(&UInt160::zero(), 0, "GasToken"));
@@ -686,28 +685,7 @@ impl GasToken {
     }
 
     fn watched_account() -> Option<&'static UInt160> {
-        static WATCHED: OnceLock<Option<UInt160>> = OnceLock::new();
-        WATCHED
-            .get_or_init(|| {
-                let raw = std::env::var("NEO_GAS_WATCH_ACCOUNT").ok()?;
-                let normalized = raw.trim();
-                if normalized.is_empty() {
-                    return None;
-                }
-                match UInt160::parse(normalized) {
-                    Ok(value) => Some(value),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "neo",
-                            account = normalized,
-                            error = %err,
-                            "invalid NEO_GAS_WATCH_ACCOUNT; gas watch disabled"
-                        );
-                        None
-                    }
-                }
-            })
-            .as_ref()
+        crate::env_flags::gas_watch_account()
     }
 
     fn is_watched_account(account: &UInt160) -> bool {

@@ -122,6 +122,21 @@ pub struct MemoryPressureController {
     state: Arc<Mutex<SamplerState>>,
 }
 
+static DEFAULT_RSS_LIMIT_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFAULT_RSS_BUDGET_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Configures the process-wide default P2P RSS budget (in MiB; `0` means auto).
+pub fn configure_default_rss_limits(rss_limit_mb: Option<u64>, rss_budget_mib: Option<u64>) {
+    DEFAULT_RSS_LIMIT_MB.store(
+        rss_limit_mb.unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    DEFAULT_RSS_BUDGET_MIB.store(
+        rss_budget_mib.unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 impl std::fmt::Debug for MemoryPressureController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state.lock();
@@ -164,8 +179,8 @@ impl MemoryPressureController {
             .unwrap_or(host_limit)
     }
 
-    /// Builds a controller honoring `NEO_P2P_RSS_LIMIT_MB` (falling back to
-    /// `NEO_RSS_BUDGET_MIB` or 75% of host physical RAM, minimum 512 MiB).
+    /// Creates a controller using host memory and process-wide limits configured via
+    /// [`configure_default_rss_limits`].
     #[must_use]
     pub fn from_env_and_host() -> Self {
         #[cfg(target_os = "linux")]
@@ -181,9 +196,17 @@ impl MemoryPressureController {
         };
         #[cfg(not(target_os = "linux"))]
         let total_memory = sys.total_memory();
+        let limit_mb = match DEFAULT_RSS_LIMIT_MB.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            v => Some(v.to_string()),
+        };
+        let budget_mib = match DEFAULT_RSS_BUDGET_MIB.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            v => Some(v.to_string()),
+        };
         let soft_limit_bytes = Self::resolve_soft_limit_bytes(
-            std::env::var("NEO_P2P_RSS_LIMIT_MB").ok().as_deref(),
-            std::env::var("NEO_RSS_BUDGET_MIB").ok().as_deref(),
+            limit_mb.as_deref(),
+            budget_mib.as_deref(),
             total_memory,
         );
 

@@ -4,11 +4,11 @@ use crate::iterators::IteratorInterop;
 use neo_primitives::constants::{MAX_STORAGE_KEY_SIZE, MAX_STORAGE_VALUE_SIZE};
 
 fn trace_storage_get() -> bool {
-    neo_primitives::process_switch!("NEO_TRACE_STORAGE_GET")
+    crate::env_flags::trace_storage_get_enabled()
 }
 
 fn trace_storage_put() -> bool {
-    neo_primitives::process_switch!("NEO_TRACE_STORAGE_PUT")
+    crate::env_flags::trace_storage_put_enabled()
 }
 impl ApplicationEngine {
     /// Gets storage context for reading

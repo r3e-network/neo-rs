@@ -22,8 +22,7 @@ thread_local! {
 }
 
 fn strict_security_enforced() -> bool {
-    // Keep historical strict behavior for unit tests only.
-    neo_primitives::process_flag!("NEO_NATIVE_STRICT_SECURITY", cfg!(test))
+    crate::env_flags::native_strict_security_enabled()
 }
 
 /// Types of operations that need reentrancy protection

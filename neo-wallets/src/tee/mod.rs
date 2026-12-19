@@ -72,6 +72,8 @@ pub mod providers;
 #[cfg(feature = "tee-sgx")]
 pub(crate) mod sgx;
 #[cfg(feature = "tee-sgx")]
+pub mod sgx_env;
+#[cfg(feature = "tee-sgx")]
 pub(crate) mod sgx_quote_service;
 pub mod wallet;
 pub mod wallet_adapter;

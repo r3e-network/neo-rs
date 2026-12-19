@@ -50,7 +50,7 @@ impl OfflineBlockSource {
         let height = self.next_height;
         let block_offset = self.file.stream_position()?;
         let size = read_u32_le(&mut self.file, "offline block length")? as usize;
-        if size == 0 || size > neo_system::network::p2p::PAYLOAD_MAX_SIZE {
+        if size == 0 || size > neo_p2p::p2p::PAYLOAD_MAX_SIZE {
             bail!("offline block {height} has invalid length {size}");
         }
         let mut raw = vec![0_u8; size];

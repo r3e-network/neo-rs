@@ -62,8 +62,6 @@ pub mod contract_parameter_type;
 #[cfg(feature = "std")]
 pub mod durable_fs;
 /// Process configuration read from the environment.
-#[cfg(feature = "std")]
-pub mod env;
 pub mod error;
 pub mod find_options;
 pub mod hardfork;

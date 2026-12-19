@@ -50,26 +50,22 @@ impl QuoteServiceConfig {
     /// data directory. `NEO_TEE_SGX_QUOTE_PATH` (when set) overrides where
     /// fresh quotes are expected, mirroring the init-time evidence source.
     pub(crate) fn from_env(sealed_data_path: &Path) -> Self {
-        let quote_path = neo_primitives::env::value(ENV_SGX_QUOTE_PATH)
-            .map(PathBuf::from)
+        let cfg = crate::tee::sgx_env::current();
+        let quote_path = cfg
+            .quote_path
             .unwrap_or_else(|| sealed_data_path.join(QUOTE_FILE));
         Self {
             request_path: sealed_data_path.join(QUOTE_REQUEST_FILE),
             quote_path,
-            timeout: Duration::from_millis(
-                neo_primitives::env::parse(ENV_SGX_QUOTE_TIMEOUT_MS)
-                    .unwrap_or(DEFAULT_QUOTE_TIMEOUT_MS),
-            ),
-            poll_interval: Duration::from_millis(
-                neo_primitives::env::parse(ENV_SGX_QUOTE_POLL_MS).unwrap_or(DEFAULT_QUOTE_POLL_MS),
-            ),
+            timeout: Duration::from_millis(cfg.quote_timeout_ms.unwrap_or(DEFAULT_QUOTE_TIMEOUT_MS)),
+            poll_interval: Duration::from_millis(cfg.quote_poll_ms.unwrap_or(DEFAULT_QUOTE_POLL_MS)),
         }
     }
 }
 
 /// Whether the operator opted into the quote service handshake.
 pub(crate) fn enabled_from_env() -> bool {
-    neo_primitives::env::flag(ENV_SGX_QUOTE_SERVICE, false)
+    crate::tee::sgx_env::current().quote_service_enabled
 }
 
 /// Write the report data the node needs attested. Owner-only permissions:

@@ -20,6 +20,7 @@ mod cli;
 mod config;
 mod consensus;
 mod deferred_relay;
+mod env;
 mod doctor;
 mod export_acc;
 // NGD data-package fast sync (automatic bootstrap before P2P start).
@@ -133,7 +134,7 @@ fn maybe_enable_import_batch_profile(cli: &NodeCli) {
     if cli.import_acc.is_none() {
         return;
     }
-    if !neo_primitives::env::is_set("NEO_MDBX_SYNC_PROFILE") {
+    if !crate::env::is_set("NEO_MDBX_SYNC_PROFILE") {
         set_env_var("NEO_MDBX_SYNC_PROFILE", "catch_up");
         info!(
             target: "neo",

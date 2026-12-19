@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 neo-storage = { workspace = true, features = ["mdbx"] }
 neo-execution.workspace = true
+neo-p2p.workspace = true
 neo-system.workspace = true
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
 neo-primitives.workspace = true

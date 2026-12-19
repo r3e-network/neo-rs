@@ -749,7 +749,7 @@ fn pop_vm_bytes(
         .ok_or_else(|| format!("{syscall} expects a byte-convertible argument, got {value:?}"))
 }
 fn external_vm_trace_enabled() -> bool {
-    neo_primitives::process_flag!("NEO_TRACE_EXTERNAL_VM", false)
+    crate::env_flags::trace_external_vm_enabled()
 }
 
 fn external_vm_fault_message(message: Option<String>, ip: Option<u32>) -> String {

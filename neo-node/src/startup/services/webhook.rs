@@ -229,7 +229,7 @@ fn parse_webhook_config_from(
         })
         .unwrap_or_default();
 
-    let allow_private = neo_primitives::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
+    let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
     let target =
         WebhookTarget::new_with_policy(raw_url, secret.as_bytes().to_vec(), events, allow_private)
             .map_err(|err| anyhow::anyhow!("invalid webhook configuration: {err}"))?;
@@ -301,7 +301,7 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
     network: u32,
 ) -> Result<()> {
     let webhook_config = parse_webhook_config_from_env()?;
-    let ws_enabled = webhook_config.is_some() || neo_primitives::env::is_set("NEO_WS_ENABLED");
+    let ws_enabled = webhook_config.is_some() || crate::env::is_set("NEO_WS_ENABLED");
     if !ws_enabled {
         return Ok(());
     }
@@ -327,7 +327,7 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
 
     if let Some(config) = webhook_config {
         let target_urls: Vec<String> = config.targets.iter().map(|t| t.url().to_string()).collect();
-        let allow_private = neo_primitives::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
+        let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
         let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout);

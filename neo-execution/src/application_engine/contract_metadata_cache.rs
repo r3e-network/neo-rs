@@ -31,9 +31,6 @@ use std::sync::{Arc, OnceLock};
 /// by the NEF script-size limit, so the bound also bounds retained memory.
 pub const CONTRACT_METADATA_CACHE_CAPACITY: usize = 512;
 
-/// Environment variable that disables the process-wide contract metadata cache.
-const CONTRACT_METADATA_CACHE_DISABLE_ENV: &str = "NEO_RS_DISABLE_CONTRACT_METADATA_CACHE";
-
 /// Cache key: a contract hash is only meaningful together with the contract ID
 /// and update counter that produced its NEF and manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,7 +219,7 @@ impl ContractMetadataCache {
 }
 
 fn cache_enabled() -> bool {
-    !neo_primitives::process_switch!(CONTRACT_METADATA_CACHE_DISABLE_ENV)
+    crate::env_flags::contract_metadata_cache_enabled()
 }
 
 /// Whether the process-wide metadata cache is enabled for this process.

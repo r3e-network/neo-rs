@@ -169,8 +169,16 @@ where
     }
 }
 
+static FULL_STATE_FAST_COMMIT_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Configures whether full-state MPT fast commit is enabled (defaults to `true`).
+pub fn set_full_state_fast_commit_enabled(enabled: bool) {
+    FULL_STATE_FAST_COMMIT_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn fast_full_state_commit_enabled() -> bool {
-    !neo_primitives::process_switch!("NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT")
+    FULL_STATE_FAST_COMMIT_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<S> MptCache<S>

@@ -6,11 +6,11 @@
 use criterion::{Criterion, black_box};
 use neo_primitives::UInt160;
 use neo_primitives::WitnessScope;
+use neo_p2p::p2p::{Message, NetworkMessage, ProtocolMessage};
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::{block::Block, transaction::Transaction};
 use neo_protocol::witness::Witness;
-use neo_system::network::p2p::{Message, NetworkMessage, ProtocolMessage};
 
 fn block_message(transaction_count: usize) -> NetworkMessage {
     let mut block = Block::new();

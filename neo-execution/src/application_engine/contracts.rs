@@ -4,7 +4,7 @@ use super::contract_metadata_cache::{
 use super::contract_script_cache::cached_contract_script;
 use super::*;
 use neo_primitives::ContractBasicMethod;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 // NOTE: The two integration tests that originally lived here
 // (`call_contract_uses_execution_state_script_hash_for_caller` and
@@ -16,22 +16,10 @@ use std::sync::{Arc, OnceLock};
 // which legitimately owns both the engine and the concrete natives. No test
 // behaviour is dropped; only ownership moves. See the task-96 handoff.
 fn trace_block_range() -> Option<(u32, u32)> {
-    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *RANGE.get_or_init(|| {
-        neo_primitives::env::value("NEO_TRACE_BLOCK").and_then(|raw| {
-            if let Some((start, end)) = raw.split_once('-') {
-                let start = start.trim().parse::<u32>().ok()?;
-                let end = end.trim().parse::<u32>().ok()?;
-                Some((start, end))
-            } else {
-                let block = raw.parse::<u32>().ok()?;
-                Some((block, block))
-            }
-        })
-    })
+    crate::env_flags::trace_block_range()
 }
 fn contract_state_cache_enabled() -> bool {
-    !neo_primitives::process_switch!("NEO_RS_DISABLE_CONTRACT_STATE_CACHE")
+    crate::env_flags::contract_state_cache_enabled()
 }
 impl ApplicationEngine {
     #[inline]

@@ -32,9 +32,6 @@ pub const CONTRACT_SCRIPT_CACHE_CAPACITY: usize = 256;
 /// Maximum retained NEF byte code, in bytes, across all cached scripts.
 pub const CONTRACT_SCRIPT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Environment variable that disables the process-wide script cache.
-const CONTRACT_SCRIPT_CACHE_DISABLE_ENV: &str = "NEO_RS_DISABLE_CONTRACT_SCRIPT_CACHE";
-
 /// Observation-only counters for the parsed script cache.
 #[derive(Debug, Default)]
 pub(super) struct ContractScriptCacheStats {
@@ -258,7 +255,7 @@ impl ParsedContractScriptCache {
 }
 
 fn cache_enabled() -> bool {
-    !neo_primitives::process_switch!(CONTRACT_SCRIPT_CACHE_DISABLE_ENV)
+    crate::env_flags::contract_script_cache_enabled()
 }
 
 /// The single process-wide script cache instance.

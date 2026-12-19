@@ -125,22 +125,31 @@ enum ListPluginsCompat {
     Fixture,
 }
 
+static LIST_PLUGINS_FIXTURE_COMPAT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PLUGIN_VERSION_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Configures `listplugins` compatibility mode and optional version override
+/// supplied by the host binary (defaults to runtime mode and crate version).
+pub fn configure_list_plugins(fixture_compat: bool, version_override: Option<String>) {
+    LIST_PLUGINS_FIXTURE_COMPAT.store(fixture_compat, std::sync::atomic::Ordering::Relaxed);
+    let _ = PLUGIN_VERSION_OVERRIDE.set(version_override.and_then(|v| {
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    }));
+}
+
 fn list_plugins_compat() -> ListPluginsCompat {
-    let Ok(raw) = std::env::var("NEO_LISTPLUGINS_COMPAT") else {
-        return ListPluginsCompat::Runtime;
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fixture" | "fixtures" | "legacy" => ListPluginsCompat::Fixture,
-        _ => ListPluginsCompat::Runtime,
+    if LIST_PLUGINS_FIXTURE_COMPAT.load(std::sync::atomic::Ordering::Relaxed) {
+        ListPluginsCompat::Fixture
+    } else {
+        ListPluginsCompat::Runtime
     }
 }
 
 fn plugin_version(compat: ListPluginsCompat) -> String {
-    if let Ok(value) = std::env::var("NEO_PLUGIN_VERSION") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return normalize_version(trimmed);
-        }
+    if let Some(Some(value)) = PLUGIN_VERSION_OVERRIDE.get() {
+        return normalize_version(value);
     }
     if compat == ListPluginsCompat::Fixture {
         return "3.0.0.0".to_string();
