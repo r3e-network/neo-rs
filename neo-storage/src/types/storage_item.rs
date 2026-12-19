@@ -244,6 +244,20 @@ impl StorageItem {
         }
     }
 
+    /// Returns a cloned shared `Arc<[u8]>` handle when this item holds an
+    /// immutable >32B shared buffer (allowing zero-copy handoff to `VmBytes`).
+    #[inline]
+    #[must_use]
+    pub fn as_shared_arc(&self) -> Option<Arc<[u8]>> {
+        if self.value.is_empty() && self.cache.is_some() {
+            return None;
+        }
+        match &self.value {
+            StorageBytes::Shared(arc) => Some(Arc::clone(arc)),
+            StorageBytes::Inline { .. } | StorageBytes::Owned(_) => None,
+        }
+    }
+
     /// Returns the value bytes, borrowing when possible and falling back to
     /// cache materialisation when the raw bytes are empty.
     #[must_use]

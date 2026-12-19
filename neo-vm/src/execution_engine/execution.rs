@@ -50,7 +50,7 @@ impl ExecutionEngine {
         {
             return false;
         }
-        let (ir, script_sha256) = {
+        let script_sha256 = {
             let Some(context) = self.invocation_stack.first() else {
                 return false;
             };
@@ -61,71 +61,91 @@ impl ExecutionEngine {
             {
                 return false;
             }
-            let Some(ir) = crate::register_ir::RegisterIrProgram::lower(context.script()) else {
+            context.script().sha256()
+        };
+        let key = crate::jit::JitCacheKey {
+            script_hash: script_sha256,
+            hardfork_mask: 0,
+            limits_digest: u64::from(self.limits.max_stack_size),
+        };
+        let step_budget = self.limits.max_instructions;
+
+        // Warm JIT cache hit: execute finalized W^X native code directly without
+        // re-lowering NeoVM bytecode to RegisterIR.
+        let warm_compiled = self.jit_compiler.as_ref().and_then(|jit| jit.get(&key));
+        let (out_stack, insn_count, spent_gas) = if let Some(compiled) = warm_compiled {
+            if !compiled
+                .matches_entry_limits(step_budget, self.limits.max_stack_size as usize)
+            {
+                return false;
+            }
+            let (opcode_femto, gas_budget) = match host.as_deref_mut() {
+                Some(h) => {
+                    let Some(plan) = h.prepare_fast_gas(self) else {
+                        return false;
+                    };
+                    if !compiled.all_opcodes_fast_priced(plan.opcode_femto) {
+                        return false;
+                    }
+                    (plan.opcode_femto, plan.budget_femto)
+                }
+                None => (&crate::register_ir::ZERO_GAS_TABLE, u64::MAX),
+            };
+            let mut buf = Vec::with_capacity(compiled.output_len());
+            let Some((count, gas)) = compiled.execute_into_with_budget_and_gas(
+                &[],
+                &[],
+                step_budget,
+                opcode_femto,
+                gas_budget,
+                &mut buf,
+            ) else {
                 return false;
             };
-            (ir, context.script().sha256())
-        };
-        if ir.min_locals != 0
-            || ir.min_args != 0
-            || (!ir.has_branches && ir.neovm_instruction_count > self.limits.max_instructions)
-            || ir.reg_count > self.limits.max_stack_size as usize
-        {
-            return false;
-        }
-
-        let (opcode_femto, gas_budget) = match host.as_deref_mut() {
-            Some(h) => {
-                let Some(plan) = h.prepare_fast_gas(self) else {
+            (buf, count, gas)
+        } else {
+            let Some(ir) = self
+                .invocation_stack
+                .first()
+                .and_then(|context| crate::register_ir::RegisterIrProgram::lower(context.script()))
+            else {
+                return false;
+            };
+            if ir.min_locals != 0
+                || ir.min_args != 0
+                || (!ir.has_branches && ir.neovm_instruction_count > step_budget)
+                || ir.reg_count > self.limits.max_stack_size as usize
+            {
+                return false;
+            }
+            let (opcode_femto, gas_budget) = match host.as_deref_mut() {
+                Some(h) => {
+                    let Some(plan) = h.prepare_fast_gas(self) else {
+                        return false;
+                    };
+                    if !ir.all_opcodes_fast_priced(plan.opcode_femto) {
+                        return false;
+                    }
+                    (plan.opcode_femto, plan.budget_femto)
+                }
+                None => (&crate::register_ir::ZERO_GAS_TABLE, u64::MAX),
+            };
+            if let Some(jit) = self.jit_compiler.as_ref() {
+                let mut buf = Vec::with_capacity(ir.live_stack.len());
+                let Some((count, gas)) = jit.execute_into_with_jit_or_ir_and_gas(
+                    key,
+                    &ir,
+                    &mut [],
+                    &mut [],
+                    step_budget,
+                    opcode_femto,
+                    gas_budget,
+                    &mut buf,
+                ) else {
                     return false;
                 };
-                if !ir.all_opcodes_fast_priced(plan.opcode_femto) {
-                    return false;
-                }
-                (plan.opcode_femto, plan.budget_femto)
-            }
-            None => (&crate::register_ir::ZERO_GAS_TABLE, u64::MAX),
-        };
-
-        let step_budget = self.limits.max_instructions;
-        let (out_stack, insn_count, spent_gas) = {
-            #[cfg(feature = "jit")]
-            {
-                if let Some(jit) = self.jit_compiler.as_ref() {
-                    let key = crate::jit::JitCacheKey {
-                        script_hash: script_sha256,
-                        hardfork_mask: 0,
-                        limits_digest: u64::from(self.limits.max_stack_size),
-                    };
-                    let mut buf = Vec::with_capacity(ir.live_stack.len());
-                    let Some((count, gas)) = jit.execute_into_with_jit_or_ir_and_gas(
-                        key,
-                        &ir,
-                        &mut [],
-                        &mut [],
-                        step_budget,
-                        opcode_femto,
-                        gas_budget,
-                        &mut buf,
-                    ) else {
-                        return false;
-                    };
-                    (buf, count, gas)
-                } else {
-                    let Some((res, gas)) = ir.execute_with_budget_and_gas(
-                        &mut [],
-                        &mut [],
-                        step_budget,
-                        opcode_femto,
-                        gas_budget,
-                    ) else {
-                        return false;
-                    };
-                    (res.stack, res.neovm_instruction_count, gas)
-                }
-            }
-            #[cfg(not(feature = "jit"))]
-            {
+                (buf, count, gas)
+            } else {
                 let Some((res, gas)) = ir.execute_with_budget_and_gas(
                     &mut [],
                     &mut [],

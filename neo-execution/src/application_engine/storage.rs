@@ -30,6 +30,26 @@ impl ApplicationEngine {
         }
         Ok(StorageContext::read_write(context.id))
     }
+    /// Gets a storage value directly as a VM [`StackItem`] (zero heap alloc
+    /// for inline `<= 32B` and `Arc<[u8]>` shared values).
+    pub(super) fn storage_get_stack_item(
+        &mut self,
+        context: &StorageContext,
+        key: &[u8],
+    ) -> Result<Option<StackItem>, String> {
+        if !self.has_call_flags(CallFlags::READ_STATES) {
+            return Err("Read states not allowed".to_string());
+        }
+        Ok(self.get_storage_stack_item(context, key))
+    }
+    /// Gets a value from the current contract's storage context directly as a VM [`StackItem`].
+    pub(super) fn storage_get_local_stack_item(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<StackItem>, String> {
+        let context = self.storage_get_read_only_context()?;
+        self.storage_get_stack_item(&context, key)
+    }
     /// Gets a storage value
     pub fn storage_get(
         &mut self,
@@ -145,6 +165,33 @@ fn pop_storage_context(engine: &mut ExecutionEngine, service: &str) -> VmResult<
         .pop()
         .map_err(|e| interop_service_error(service, e.to_string()))?;
     StorageContext::from_stack_item(&item).map_err(|e| interop_service_error(service, e))
+}
+fn with_storage_key_bytes<R>(
+    engine: &mut ExecutionEngine,
+    service: &str,
+    label: &str,
+    f: impl FnOnce(&[u8]) -> VmResult<R>,
+) -> VmResult<R> {
+    let item = engine
+        .pop()
+        .map_err(|e| interop_service_error(service, e.to_string()))?;
+    if item.is_null() {
+        return Err(interop_service_error(
+            service,
+            format!("Storage {label} conversion failed for Any: The argument can't be null."),
+        ));
+    }
+    if let StackItem::ByteString(ref bytes) = item {
+        return f(bytes.as_slice());
+    }
+    let item_type = item.stack_item_type();
+    let owned = item.into_bytes().map_err(|error| {
+        interop_service_error(
+            service,
+            format!("Storage {label} conversion failed for {item_type:?}: {error}"),
+        )
+    })?;
+    f(&owned)
 }
 fn pop_storage_bytes(
     engine: &mut ExecutionEngine,

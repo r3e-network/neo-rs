@@ -120,6 +120,8 @@ pub struct CompiledRegProgram {
     min_args: usize,
     output_len: usize,
     neovm_instruction_count: u64,
+    has_branches: bool,
+    opcode_bitmap: [u64; 4],
     /// Virtual-register count retained for diagnostics.
     pub reg_count: usize,
 }
@@ -137,6 +139,43 @@ impl std::fmt::Debug for CompiledRegProgram {
 }
 
 impl CompiledRegProgram {
+    /// Returns `true` when this compiled entry block has zero locals/args and
+    /// fits within `max_instructions` and `max_stack_size`.
+    #[inline]
+    #[must_use]
+    pub const fn matches_entry_limits(&self, max_instructions: u64, max_stack_size: usize) -> bool {
+        self.min_locals == 0
+            && self.min_args == 0
+            && (self.has_branches || self.neovm_instruction_count <= max_instructions)
+            && self.reg_count <= max_stack_size
+    }
+
+    /// Returns `true` when every NeoVM opcode executed by this block has a
+    /// static fast-gas price in `opcode_femto`.
+    #[inline]
+    #[must_use]
+    pub fn all_opcodes_fast_priced(&self, opcode_femto: &[u64; 256]) -> bool {
+        for (word_idx, &word) in self.opcode_bitmap.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let opcode = (word_idx * 64) + bit;
+                if opcode_femto[opcode] == crate::interop_service::FAST_GAS_SLOW_OPCODE {
+                    return false;
+                }
+                bits &= bits - 1;
+            }
+        }
+        true
+    }
+
+    /// Pre-allocated output register count for caller buffer reservation.
+    #[inline]
+    #[must_use]
+    pub const fn output_len(&self) -> usize {
+        self.output_len
+    }
+
     /// Executes the finalized native program over `locals` and `args` into
     /// caller-owned `out` using [`DEFAULT_MAX_IR_STEPS`] and fixed stack buffers.
     #[must_use]
@@ -984,6 +1023,12 @@ pub fn compile_register_ir(ir: &RegisterIrProgram) -> Result<CompiledRegProgram,
     // Cranelift signature exactly matches `JitEntryFn`.
     let entry: JitEntryFn = unsafe { std::mem::transmute::<*const u8, JitEntryFn>(raw_ptr) };
 
+    let mut opcode_bitmap = [0u64; 4];
+    for op in &ir.ops {
+        if let crate::register_ir::RegOp::Step { opcode, .. } = *op {
+            opcode_bitmap[(opcode as usize) / 64] |= 1u64 << ((opcode as usize) % 64);
+        }
+    }
     Ok(CompiledRegProgram {
         _owner: Arc::new(JitModuleOwner {
             module: ManuallyDrop::new(module),
@@ -993,6 +1038,8 @@ pub fn compile_register_ir(ir: &RegisterIrProgram) -> Result<CompiledRegProgram,
         min_args: ir.min_args,
         output_len: ir.live_stack.len(),
         neovm_instruction_count: ir.neovm_instruction_count,
+        has_branches: ir.has_branches,
+        opcode_bitmap,
         reg_count: ir.reg_count,
     })
 }

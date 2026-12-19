@@ -31,6 +31,32 @@ impl ApplicationEngine {
         present
     }
 
+    /// Reads a storage entry directly into a VM [`StackItem`] without forcing
+    /// an intermediate `Vec<u8>` allocation for inline `<= 32B` values or shared
+    /// `Arc<[u8]>` values (`> 32B`).
+    #[inline]
+    pub fn get_storage_stack_item(
+        &self,
+        context: &StorageContext,
+        key: &[u8],
+    ) -> Option<StackItem> {
+        let storage_key = StorageKey::from_slice(context.id, key);
+        let item = self.snapshot_cache.get_tracked(&storage_key);
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
+        }
+        item.map(|item| {
+            let bytes = if let Some(shared) = item.as_shared_arc() {
+                neo_vm::stack_item::VmBytes::from_arc(shared)
+            } else if let Some(raw) = item.borrowed_value() {
+                neo_vm::stack_item::VmBytes::from_slice(raw)
+            } else {
+                neo_vm::stack_item::VmBytes::from_vec(item.into_bytes())
+            };
+            StackItem::ByteString(bytes)
+        })
+    }
+
     #[inline]
     fn get_storage_item_with_key(
         &self,
