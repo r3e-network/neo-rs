@@ -21,6 +21,7 @@ use neo_execution::application_engine::execution_strategy::{
 };
 use neo_execution::{GasToken, NeoToken};
 use neo_primitives::UInt160;
+use neo_protocol::contract_scripts::{OP_PUSHDATA1, OP_SYSCALL, contract_call_hash};
 use neo_protocol::payloads::Transaction;
 use std::collections::HashMap;
 
@@ -137,6 +138,7 @@ impl DagPartition {
         let mut dynamic_indices = Vec::new();
         let mut uf = UnionFind::new(len);
         let mut last_touch: HashMap<(i32, UInt160), usize> = HashMap::with_capacity(len * 2);
+        let mut last_contract_touch: HashMap<UInt160, usize> = HashMap::new();
         let mut predecessor = vec![None; len];
         let mut has_dynamic = false;
         let mut all_fast_eligible = true;
@@ -181,6 +183,16 @@ impl DagPartition {
             all_fast_eligible = false;
             dynamic_indices.push(idx);
             footprints.push(TxFootprint::Dynamic);
+            // Group dynamic transactions that statically target the same contract
+            // (`PUSHDATA1(20B) + SYSCALL(System.Contract.Call)`) into one ordered
+            // component so hot DEX/dApp contracts run without speculative rollbacks.
+            for target in scan_static_contract_calls(script) {
+                if let Some(prev) = last_contract_touch.insert(target, idx) {
+                    uf.union(prev, idx);
+                    predecessor[idx] =
+                        predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                }
+            }
         }
 
         let mut root_to_comp: HashMap<usize, usize> = HashMap::with_capacity(len);
@@ -220,4 +232,87 @@ impl DagPartition {
     pub fn is_contention_free(&self) -> bool {
         !self.has_dynamic && self.max_chain_len <= 1
     }
+}
+
+/// Scans NeoVM bytecode for literal `PUSHDATA1(20B) + SYSCALL(System.Contract.Call)`
+/// sequences so dynamic calls targeting the same contract share a scheduling component.
+///
+/// Only acts as a conservative scheduling hint; `MvMemory` still verifies exact runtime
+/// read/write sets before committing.
+fn scan_static_contract_calls(script: &[u8]) -> Vec<UInt160> {
+    let call_hash = contract_call_hash();
+    let mut targets = Vec::new();
+    let mut ip = 0usize;
+    while ip < script.len() {
+        let op = script[ip];
+        if op == OP_PUSHDATA1 {
+            let Some(&data_len) = script.get(ip + 1) else {
+                break;
+            };
+            let len = usize::from(data_len);
+            let data_start = ip + 2;
+            let Some(data_end) = data_start.checked_add(len) else {
+                break;
+            };
+            if data_end > script.len() {
+                break;
+            }
+            if len == UInt160::LENGTH
+                && script.get(data_end) == Some(&OP_SYSCALL)
+                && script.get(data_end + 1..data_end + 5) == Some(call_hash.as_slice())
+                && let Ok(hash) = UInt160::from_bytes(&script[data_start..data_end])
+                && !targets.contains(&hash)
+            {
+                targets.push(hash);
+                ip = data_end + 5;
+                continue;
+            }
+            ip = data_end;
+            continue;
+        }
+        let step = match op {
+            0x00 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2A | 0x2C | 0x2E | 0x30 | 0x32 | 0x34 | 0x3D
+            | 0x56 | 0x5F | 0x67 | 0x6F | 0x77 | 0x7F | 0x87 | 0xDB | 0xDC => 2,
+            0x01 | 0x37 | 0x3B | 0x57 => 3,
+            0x02 | 0x0A | 0x23 | 0x25 | 0x27 | 0x29 | 0x2B | 0x2D | 0x2F | 0x31 | 0x33 | 0x35
+            | 0x3E | 0x41 => 5,
+            0x03 | 0x3C => 9,
+            0x04 => 17,
+            0x05 => 33,
+            0x0D => {
+                let Some(len_bytes) = script.get(ip + 1..ip + 3) else {
+                    break;
+                };
+                let data_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                match (ip + 3).checked_add(data_len) {
+                    Some(next) if next <= script.len() => {
+                        ip = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            0x0E => {
+                let Some(len_bytes) = script.get(ip + 1..ip + 5) else {
+                    break;
+                };
+                let data_len =
+                    u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                        as usize;
+                match (ip + 5).checked_add(data_len) {
+                    Some(next) if next <= script.len() => {
+                        ip = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            _ => 1,
+        };
+        ip = match ip.checked_add(step) {
+            Some(next) if next <= script.len() => next,
+            _ => break,
+        };
+    }
+    targets
 }

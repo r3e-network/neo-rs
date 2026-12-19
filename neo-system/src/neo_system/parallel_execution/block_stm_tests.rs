@@ -211,6 +211,44 @@ fn dag_partition_groups_chains_and_separates_tokens_and_dynamic() {
 }
 
 #[test]
+fn dag_partition_groups_hot_dynamic_contract_calls_and_separates_disjoint_contracts() {
+    let dex_a = UInt160::from_bytes(&[0xA1; 20]).expect("dex_a");
+    let dex_b = UInt160::from_bytes(&[0xB2; 20]).expect("dex_b");
+    let nft_c = UInt160::from_bytes(&[0xC3; 20]).expect("nft_c");
+    let sender = account(0x10);
+
+    let call_script = |target: UInt160| {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::NEWARRAY0);
+        sb.emit_push_int(0x0F);
+        sb.emit_push(b"swap");
+        sb.emit_push(&target.to_bytes());
+        sb.emit_syscall("System.Contract.Call").expect("syscall");
+        sb.emit_opcode(OpCode::RET);
+        sb.to_array()
+    };
+
+    let txs = vec![
+        make_tx(10, sender, call_script(dex_a)),
+        make_tx(11, sender, call_script(dex_b)),
+        make_tx(12, sender, call_script(dex_a)),
+        make_tx(13, sender, call_script(nft_c)),
+        make_tx(14, sender, call_script(dex_a)),
+    ];
+
+    let part = DagPartition::analyze(&txs);
+    assert_eq!(part.components.len(), 3);
+    assert_eq!(part.components[0], vec![0, 2, 4]);
+    assert_eq!(part.components[1], vec![1]);
+    assert_eq!(part.components[2], vec![3]);
+    assert_eq!(part.predecessor[2], Some(0));
+    assert_eq!(part.predecessor[4], Some(2));
+    assert_eq!(part.max_chain_len, 3);
+    assert!(part.has_dynamic);
+    assert!(!part.all_fast_eligible);
+}
+
+#[test]
 fn mv_memory_tracks_versions_estimates_and_foreign_prefix_conflicts() {
     let mv = MvMemory::new();
     let key_a = RwKey::from_contract_and_suffix(-6, &[20, 1, 2, 3]);
@@ -817,9 +855,12 @@ async fn block_stm_isolates_policy_deploy_and_oracle_side_effects() {
             "deploy+oracle obs mismatch in {mode:?}"
         );
         assert_eq!(p_store, s_store, "deploy+oracle store mismatch in {mode:?}");
-        assert!(
-            p_stats.conflicts >= 1,
-            "deploy+oracle shared global ids must trigger conflict replay in {mode:?}"
+        // Static target grouping in DagPartition merges same-contract deploy calls
+        // and same-contract oracle caller calls into ordered components, eliminating
+        // wasted speculative conflict replays while preserving exact state parity.
+        assert_eq!(
+            p_stats.conflicts, 0,
+            "DagPartition static contract grouping should prevent wasted deploy+oracle replays in {mode:?}"
         );
         for (idx, obs) in s_obs[1..=5].iter().enumerate() {
             assert!(
